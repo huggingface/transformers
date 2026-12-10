@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from parameterized import parameterized
@@ -47,14 +48,18 @@ from transformers.testing_utils import (
 from transformers.utils import is_rocm_platform, is_torch_greater_or_equal
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...test_modeling_common import ids_tensor
 
 
 if is_torch_available():
     import torch
 
     from transformers import (
+        GptOssForCausalLM,
         GptOssModel,
     )
+    from transformers.models.gpt_oss import modeling_gpt_oss
+    from transformers.models.llama.modeling_llama import repeat_kv
 
     if torch.cuda.is_available():
         NUM_GPUS = torch.cuda.device_count()
@@ -159,6 +164,70 @@ class GptOssModelTest(CausalLMModelTest, unittest.TestCase):
 
     def test_reverse_loading_mapping(self, check_keys_were_modified=False):
         super().test_reverse_loading_mapping(check_keys_were_modified=False)
+
+    @parameterized.expand([("float32",), ("bfloat16",)])
+    def test_eager_attention_matches_repeat_kv(self, dtype):
+        """
+        The eager attention folds the query heads of each key/value head into its rows instead of repeating the
+        key/value states. Check it against the `repeat_kv` computation: a left-padded prefill and cached decoding steps
+        on sliding and full attention layers, with the attention weights, then a training step with attention dropout.
+        """
+        eager_attention_forward = modeling_gpt_oss.eager_attention_forward
+
+        def eager_attention_with_repeat_kv(module, query, key, value, *args, **kwargs):
+            # With as many key/value heads as query heads, there is nothing to fold: this is the `repeat_kv` computation
+            n_rep = query.shape[1] // key.shape[1]
+            return eager_attention_forward(
+                module, query, repeat_kv(key, n_rep), repeat_kv(value, n_rep), *args, **kwargs
+            )
+
+        config = self.model_tester.get_config()
+        config.num_attention_heads, config.num_key_value_heads = 8, 2
+        config.sliding_window = 4  # shorter than the prompt, so that the sliding layer masks some of it
+        config.attention_dropout = 0.5  # only applied in training
+        model = GptOssForCausalLM(config).to(torch_device, dtype=getattr(torch, dtype))
+        model.set_attn_implementation("eager")
+        tolerance = {"atol": 1e-5, "rtol": 1e-5} if dtype == "float32" else {"atol": 1e-2, "rtol": 1e-2}
+
+        input_ids = ids_tensor([3, 7], config.vocab_size).to(torch_device)
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[1, :2] = 0
+        attention_mask[2, :5] = 0
+        next_tokens = ids_tensor([3, 3], config.vocab_size).to(torch_device)
+
+        def prefill_and_decode():
+            outputs = model(input_ids, attention_mask=attention_mask, output_attentions=True)
+            logits, attentions, mask = [outputs.logits], list(outputs.attentions), attention_mask
+            for token in next_tokens.T:
+                mask = torch.cat([mask, mask.new_ones(3, 1)], dim=-1)
+                outputs = model(token[:, None], attention_mask=mask, cache=outputs.cache, output_attentions=True)
+                logits.append(outputs.logits)
+                attentions.extend(outputs.attentions)
+            return torch.cat(logits, dim=1), attentions
+
+        def training_step():
+            model.zero_grad()
+            torch.manual_seed(0)
+            loss = model(input_ids, attention_mask=attention_mask, labels=input_ids).loss
+            loss.backward()
+            return [loss] + [param.grad for param in model.parameters() if param.grad is not None]
+
+        model.eval()
+        with torch.no_grad():
+            logits, attentions = prefill_and_decode()
+            with patch.object(modeling_gpt_oss, "eager_attention_forward", eager_attention_with_repeat_kv):
+                expected_logits, expected_attentions = prefill_and_decode()
+        torch.testing.assert_close(logits, expected_logits, **tolerance)
+        self.assertEqual(len(attentions), 2 * 4)
+        for weights, expected_weights in zip(attentions, expected_attentions):
+            self.assertEqual(weights.shape[:3], (3, 8, weights.shape[2]))
+            torch.testing.assert_close(weights, expected_weights, **tolerance)
+
+        model.train()
+        loss_and_grads = training_step()
+        with patch.object(modeling_gpt_oss, "eager_attention_forward", eager_attention_with_repeat_kv):
+            expected_loss_and_grads = training_step()
+        torch.testing.assert_close(loss_and_grads, expected_loss_and_grads, **tolerance)
 
 
 RESULTS_PATH = Path(__file__).parent.parent.parent / "fixtures/gpt_oss/integration_tests.json"

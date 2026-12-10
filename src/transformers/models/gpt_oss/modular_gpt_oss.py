@@ -39,7 +39,6 @@ from ..llama.modeling_llama import (
     LlamaDecoderLayer,
     LlamaPreTrainedModel,
     LlamaRotaryEmbedding,
-    repeat_kv,
 )
 from ..mixtral.modeling_mixtral import (
     MixtralForCausalLM,
@@ -180,13 +179,17 @@ def eager_attention_forward(
     dropout: float | int = 0.0,
     **kwargs,
 ):
-    key_states = repeat_kv(key, module.num_key_value_groups)
-    value_states = repeat_kv(value, module.num_key_value_groups)
-    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    # The query heads sharing a key/value head are folded into its query rows: same products as with `repeat_kv`,
+    # without copying the key/value states (the whole cache when decoding) for every query head
+    batch, num_heads, q_len, head_dim = query.shape
+    num_kv_heads, kv_len = key.shape[1], key.shape[2]
+    rows = num_heads // num_kv_heads * q_len
+    attn_weights = torch.matmul(query.reshape(batch, num_kv_heads, rows, head_dim), key.transpose(2, 3))
+    attn_weights = attn_weights.view(batch, num_heads, q_len, kv_len) * scaling
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
-    sinks = module.sinks.reshape(1, -1, 1, 1).expand(query.shape[0], -1, query.shape[-2], -1)
+    sinks = module.sinks.reshape(1, -1, 1, 1).expand(batch, -1, q_len, -1)
     combined_logits = torch.cat([attn_weights, sinks], dim=-1)
 
     # This was not in the original implementation and slightly affect results; it prevents overflow in BF16/FP16
@@ -195,9 +198,9 @@ def eager_attention_forward(
     combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values
     probs = F.softmax(combined_logits, dim=-1, dtype=combined_logits.dtype)
     scores = probs[..., :-1]  # we drop the sink here
-    attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value_states.dtype)
-    attn_output = torch.matmul(attn_weights, value_states)
-    attn_output = attn_output.transpose(1, 2).contiguous()
+    attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value.dtype)
+    attn_output = torch.matmul(attn_weights.reshape(batch, num_kv_heads, rows, kv_len), value)
+    attn_output = attn_output.view(batch, num_heads, q_len, value.shape[-1]).transpose(1, 2).contiguous()
     return attn_output, attn_weights
 
 
