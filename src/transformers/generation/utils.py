@@ -3993,6 +3993,9 @@ class GenerationMixin(ContinuousMixin):
         cache = model_kwargs.get("cache")
         if cache is None:
             raise RuntimeError("Assisted decoding requires a cache")
+        # Make sure we can record past on the cache, before deciding below whether the forward can be compiled
+        # Note that the number of recurrent states to keep will be set dynamically below, as it cam change each iteration
+        cache.activate_past_recording()
 
         # Same tensor the stopping criteria are built from
         eos_token_id = getattr(generation_config, "_eos_token_tensor", None)
@@ -4008,9 +4011,6 @@ class GenerationMixin(ContinuousMixin):
             assistant_tokenizer=assistant_tokenizer,
             model_kwargs=model_kwargs,
         )
-
-        # Make sure we can record past on the cache
-        cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
         # init values
         do_sample = generation_config.do_sample
@@ -4069,9 +4069,10 @@ class GenerationMixin(ContinuousMixin):
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
 
-            # No intermediate recurrent states are needed if we have no drafts during prefill
-            if is_first_iteration and candidate_length == 0:
-                cache.activate_past_recording(recurrent_states_to_keep=0)
+            # Record one recurrent state per candidate of this round, so that any of them can be rolled back (a prefill
+            # without drafts needs none, and some candidate generators change the number of candidates between rounds)
+            # Note: we need the +1 to be able to correctly roll-back to the last prefill, or last "bonus" token if rejecting all candidates
+            cache.activate_past_recording(recurrent_states_to_keep=candidate_length + 1)
 
             # 2. Use the original model to obtain the next token logits given the candidate sequence. We obtain
             # `candidate_length + 1` relevant logits from this process: in the event that all candidates are correct,
