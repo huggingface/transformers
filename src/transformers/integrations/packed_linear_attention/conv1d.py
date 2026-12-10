@@ -19,6 +19,7 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation.continuous_batching import PagedAttentionCache
+from .utils import get_initial_states
 
 
 def packed_causal_conv1d_forward(
@@ -91,7 +92,7 @@ def conv1d_and_update_varlen(
         cu_seq_lens_q: Cumulative sequence lengths, shape [batch_size + 1].
         read_index: Index of the cached state each sequence starts from, shape [batch_size]. A sequence with no past
             reads a zero-filled state. Only used with a `conv_state`. If no read index is passed, we assume the conv
-            states have already been read, so neither this nor write index will be used.
+            states have already been read.
         write_index: Index at which the next state of each sequence is written, shape [batch_size]. Only used with
             a `conv_state`.
         activation: Name of the activation applied to the output or `None` for no activation.
@@ -106,26 +107,11 @@ def conv1d_and_update_varlen(
 
     dtype, device = hidden_states.dtype, hidden_states.device
 
-    # Check the inputs are coherent: if an index is passed, both must not be None and conv_state must not be None
-    use_indices = read_index is not None or write_index is not None
-    if use_indices:
-        not_nones = (read_index is not None, write_index is not None, conv_state is not None)
-        if not all(not_nones):
-            raise ValueError(f"A read or write index was passed, so these should all be True: {not_nones = }")
-
     # Use the conv states channels-last: [..., state_len, conv_dim]
     conv_state = conv_state.transpose(1, 2) if conv_state is not None else None
-
-    # If there are no conv states, start from zeroed initial states
-    if conv_state is None:
-        old_states = hidden_states.new_zeros(batch_size, state_len, conv_dim)
-    # If there are conv states and read and write indices, gather the old states
-    elif read_index is not None and write_index is not None:
-        read_index, write_index = read_index.long(), write_index.long()
-        old_states = conv_state[read_index]  # [batch_size, state_len, conv_dim]
-    # Otherwise, assume the states have already been gathered
-    else:
-        old_states = conv_state
+    # Retrieve the initial states to use
+    old_states_shape = (batch_size, state_len, conv_dim)
+    old_states = get_initial_states(hidden_states, conv_state, old_states_shape, read_index)
 
     # Use token-major tensors, and fp32 weights (which means the conv will be accumulated in fp32).
     hidden_states = hidden_states.transpose(0, 1)  # [num_tokens, conv_dim]
@@ -181,7 +167,7 @@ def conv1d_and_update_varlen(
         from_old_state = old_states[batch_idx, (state_len + new_state_positions).clamp_(max=state_len - 1)]
         is_new_token = (new_state_positions >= 0)[..., None]
         new_states = torch.where(is_new_token, from_new_tokens.to(old_states.dtype), from_old_state)
-        conv_state.index_copy_(0, write_index, new_states.to(conv_state.dtype))
+        conv_state.index_copy_(0, write_index.long(), new_states.to(conv_state.dtype))
 
     return output.transpose(0, 1).to(dtype)
 
@@ -208,7 +194,7 @@ def conv1d_and_update_decode(
             starts from a zeroed initial state and its next state is discarded.
         read_index: Index of the cached state each sequence starts from, shape [num_sequences]. A sequence with no
             past reads a zero-filled state. Only used with a `conv_state`. If no read index is passed, we assume the
-            conv states have already been read, so neither this nor write index will be used.
+            conv states have already been read.
         write_index: Index at which the next state of each sequence is written, shape [num_sequences]. Only used with
             a `conv_state`.
         activation: Name of the activation applied to the output or `None` for no activation.
@@ -219,30 +205,16 @@ def conv1d_and_update_decode(
     conv_dim, num_sequences = hidden_states.shape
     state_len = weight.shape[-1] - 1
 
-    # Check the inputs are coherent: if an index is passed, both must not be None and conv_state must not be None
-    use_indices = read_index is not None or write_index is not None
-    if use_indices:
-        not_nones = (read_index is not None, write_index is not None, conv_state is not None)
-        if not all(not_nones):
-            raise ValueError(f"A read or write index was passed, so these should all be True: {not_nones = }")
+    # Retrieve the initial states to use
+    old_states_shape = (num_sequences, conv_dim, state_len)
+    old_states = get_initial_states(hidden_states, conv_state, old_states_shape, read_index)
 
-    # If there are no conv states, start from zeroed initial states. The states are channels-first, as the conv expects
-    # them: [num_sequences, conv_dim, state_len]
-    if conv_state is None:
-        old_states = hidden_states.new_zeros(num_sequences, conv_dim, state_len)
-    # If there are conv states and read and write indices, gather the old states
-    elif read_index is not None and write_index is not None:
-        read_index, write_index = read_index.long(), write_index.long()
-        old_states = conv_state[read_index]
-    # Otherwise, assume the states have already been gathered
-    else:
-        old_states = conv_state
     # Append the new token: [num_sequences, conv_dim, conv_kernel_size]
     all_states = torch.cat([old_states, hidden_states.transpose(0, 1)[:, :, None].to(old_states.dtype)], dim=-1)
 
     # If needed, write the new states back to the cache
     if conv_state is not None and write_index is not None:
-        conv_state.index_copy_(0, write_index, all_states[:, :, 1:])
+        conv_state.index_copy_(0, write_index.long(), all_states[:, :, 1:])
 
     # Perform the convolution in the weight dtype (fp32 accumulation), then apply the activation if needed
     out = nn.functional.conv1d(all_states.to(weight.dtype), weight[:, None], bias, groups=conv_dim)[:, :, 0]
