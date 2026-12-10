@@ -20,6 +20,7 @@ import asyncio
 import itertools
 import json
 import multiprocessing
+import os
 import queue
 import threading
 from collections.abc import Callable
@@ -715,6 +716,14 @@ class ModelLoader:
         finally:
             if tqdm_class is not None:
                 logging.set_tqdm_hook(previous_hook)
+        # POC (opt-in): int8 weight-only matmul on MPS via the MLX Metal kernel. Decode on
+        # Apple GPUs is weight-bandwidth bound, so this ~halves weight bytes for a large
+        # single-stream speedup. Enable with TRANSFORMERS_SERVE_MLX_INT8=1.
+        if os.environ.get("TRANSFORMERS_SERVE_MLX_INT8") == "1" and not getattr(model, "_mlx_int8_loaded", False):
+            from .mlx_int8 import convert_to_mlx_int8
+
+            n_converted, skipped = convert_to_mlx_int8(model)
+            logger.info(f"MLX int8: converted {n_converted} Linear layers ({len(skipped)} skipped)")
         return model, processor
 
     def load_config(self, model_id: str) -> "tuple[PretrainedConfig, GenerationConfig]":
@@ -795,6 +804,20 @@ class ModelLoader:
         from transformers import AutoConfig
 
         repo, revision, gguf_file = parse_model_id(model_id)
+
+        # POC: stream a GGUF checkpoint straight into int8 on MPS, skipping the full fp16
+        # materialization (removes the ~2x-weights load spike). Opt-in; GGUF + MPS only.
+        if os.environ.get("TRANSFORMERS_SERVE_MLX_INT8") == "1" and gguf_file is not None:
+            import torch
+
+            if torch.backends.mps.is_available():
+                from .mlx_int8 import load_gguf_int8_model
+
+                device = "mps" if self.device in ("auto", None) else self.device
+                dtype = self.dtype if isinstance(self.dtype, torch.dtype) else torch.float16
+                model = load_gguf_int8_model(repo, gguf_file, device=device, dtype=dtype)
+                model._mlx_int8_loaded = True
+                return model
 
         model_kwargs = {
             "revision": revision,
