@@ -70,7 +70,11 @@ class LlavaOnevision2Processor(ProcessorMixin):
 
     @property
     def model_input_names(self):
-        return ["patch_positions_videos" if name == "patch_positions" else name for name in super().model_input_names]
+        return [
+            "patch_positions_videos" if name == "patch_positions" else name
+            for name in super().model_input_names
+            if name != "num_chunks_per_video"
+        ]
 
     def replace_image_token(self, image_inputs, image_idx, **kwargs):
         merge_size = kwargs.get("merge_size", self.image_processor.merge_size)
@@ -84,10 +88,11 @@ class LlavaOnevision2Processor(ProcessorMixin):
         coordinates = to_numpy(outputs["patch_positions_videos"])
         is_codec = outputs.pop("is_codec", False)
         separator = "\n" if is_codec else ""
-        replacements, offset = [], 0
-        for grid, times in zip(grids, outputs.pop("frame_timestamps")):
-            time, height, width = grid.tolist()
-            end = offset + time * height * width
+        replacements, offset, grid_offset = [], 0, 0
+        num_chunks = to_numpy(outputs.pop("num_chunks_per_video"))
+        for count, times in zip(num_chunks, outputs.pop("frame_timestamps")):
+            video_grids = grids[grid_offset : grid_offset + count]
+            end = offset + video_grids.prod(axis=-1).sum()
             if is_codec:
                 frame_ids = coordinates[offset:end, 0]
                 starts = np.flatnonzero(np.diff(frame_ids, prepend=-1))
@@ -98,20 +103,15 @@ class LlavaOnevision2Processor(ProcessorMixin):
                     if value >= 0
                 ]
             else:
-                runs = [(timestamp, height * width // self.video_processor.merge_size**2) for timestamp in times]
+                patch_counts = video_grids.prod(axis=-1) // self.video_processor.merge_size**2
+                runs = zip(times, patch_counts)
             replacement = separator.join(
                 f"<{timestamp:.1f} seconds><|vision_start|>{self.video_token * count}<|vision_end|>"
                 for timestamp, count in runs
             )
             replacements.append(replacement + separator)
             offset = end
-
-        if not is_codec:
-            # Keep sampled frames in separate attention segments.
-            frame_grids = np.repeat(grids, grids[:, 0], axis=0)
-            frame_grids[:, 0] = 1
-            outputs["video_grid_thw"] = frame_grids
-            outputs.convert_to_tensors(kwargs.get("return_tensors"))
+            grid_offset += count
         return outputs, replacements
 
 

@@ -21,8 +21,13 @@ import numpy as np
 
 from transformers import AutoImageProcessor, LlavaOnevision2Config
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
+from transformers.utils import is_torch_available
 
 from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
+
+
+if is_torch_available():
+    import torch
 
 
 class LlavaOnevision2ImageProcessingTester(ImageProcessingTester):
@@ -91,8 +96,6 @@ class LlavaOnevision2ImageProcessorTest(ImageProcessingTestMixin, unittest.TestC
                     self.assertEqual(tuple(pixels.shape), (4, 588))
 
     def test_patch_order_and_backends(self):
-        import torch
-
         image = np.arange(8 * 8 * 3, dtype=np.uint8).reshape(8, 8, 3)
         pil = self.image_processing_classes["pil"](**self.image_processor_dict)
         torchvision = self.image_processing_classes["torchvision"](**self.image_processor_dict)

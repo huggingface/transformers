@@ -327,6 +327,17 @@ class LlavaOnevision2PreTrainedModel(PreTrainedModel):
             init.copy_(module.inv_freq, module.compute_inv_freq())
 
 
+def split_video_grid(grid_thw: torch.Tensor, window_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    if not window_size:
+        return grid_thw, torch.ones_like(grid_thw[:, 0])
+    frame_counts = grid_thw[:, 0]
+    num_chunks = (frame_counts + window_size - 1) // window_size
+    chunks = grid_thw.repeat_interleave(num_chunks, dim=0)
+    chunks[:, 0] = window_size
+    chunks[num_chunks.cumsum(0) - 1, 0] = (frame_counts - 1) % window_size + 1
+    return chunks, num_chunks
+
+
 @auto_docstring
 class LlavaOnevision2VisionModel(LlavaOnevision2PreTrainedModel):
     config: LlavaOnevision2VisionConfig
@@ -367,18 +378,12 @@ class LlavaOnevision2VisionModel(LlavaOnevision2PreTrainedModel):
         patch_positions = patch_positions.reshape(-1, 3)
         if len(patch_positions) != len(hidden_states):
             raise ValueError("patch_positions must contain one coordinate per input patch")
-        if self.config.frame_windows_size:
-            frame_counts = image_grid_thw[:, 0]
-            spatial_sizes = image_grid_thw[:, 1:].prod(-1)
-            window = self.config.frame_windows_size
-            windows_per_grid = (frame_counts + window - 1) // window
-            sizes = spatial_sizes.repeat_interleave(windows_per_grid)
-            frames_per_window = torch.full_like(sizes, window)
-            frames_per_window[windows_per_grid.cumsum(0) - 1] = (frame_counts - 1) % window + 1
-            lengths = frames_per_window * sizes
-            cu_seqlens = nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
-        else:
-            cu_seqlens = get_vision_cu_seqlens(image_grid_thw, merge_temporal=True)
+        attention_grid = image_grid_thw
+        window_size = self.config.frame_windows_size
+        if window_size and (image_grid_thw[:, 0] > window_size).any():
+            # Standalone callers can still pass an unsplit video grid.
+            attention_grid, _ = split_video_grid(image_grid_thw, window_size)
+        cu_seqlens = get_vision_cu_seqlens(attention_grid, merge_temporal=True)
         cu_seqlens = cu_seqlens.to(hidden_states.device)
         max_seqlen = get_max_seqlen(cu_seqlens, self.config, kwargs=kwargs)
         position_embeddings = self.rotary_emb(patch_positions)

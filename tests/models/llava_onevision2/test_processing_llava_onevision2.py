@@ -15,14 +15,8 @@
 import unittest
 
 import numpy as np
-from tokenizers import Tokenizer, models, pre_tokenizers
 
-from transformers import (
-    LlavaOnevision2Processor,
-    LlavaOnevision2VideoProcessor,
-    Qwen2VLImageProcessorPil,
-    TokenizersBackend,
-)
+from transformers import LlavaOnevision2Processor
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 
 from ...test_processing_common import ProcessorTesterMixin
@@ -33,88 +27,82 @@ from ...test_processing_common import ProcessorTesterMixin
 @require_vision
 class LlavaOnevision2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = LlavaOnevision2Processor
+    model_id = "lmms-lab-encoder/LLaVA-OneVision-2-8B-Instruct"
+    videos_text_kwargs_max_length = 256
+    videos_unstructured_max_length = 256
 
-    @classmethod
-    def _setup_tokenizer(cls):
-        special_tokens = ["[UNK]", "[PAD]", "<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"]
-        tokens = special_tokens + ["lower", "newer", "upper", "older", "longer", "string"]
-        tokenizer = Tokenizer(models.WordLevel({token: i for i, token in enumerate(tokens)}, unk_token="[UNK]"))
-        tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
-        return TokenizersBackend(
-            tokenizer_object=tokenizer,
-            unk_token="[UNK]",
-            pad_token="[PAD]",
-            additional_special_tokens=special_tokens[2:],
-        )
-
-    @classmethod
-    def _setup_image_processor(cls):
-        return Qwen2VLImageProcessorPil(
-            patch_size=2, temporal_patch_size=1, size={"shortest_edge": 16, "longest_edge": 64}
-        )
-
-    @classmethod
-    def _setup_video_processor(cls):
-        return LlavaOnevision2VideoProcessor(patch_size=2, size={"shortest_edge": 16, "longest_edge": 64})
+    @property
+    def video_sampling_expectations(self):
+        patches_per_frame = 18 * 22
+        return [
+            {"num_frames": 3, "fps": None, "expected_dim": 0, "output_length": 3 * patches_per_frame},
+            {"num_frames": None, "fps": 10, "expected_dim": 0, "output_length": 3 * patches_per_frame},
+            {"do_sample_frames": False, "fps": 10, "expected_dim": 0, "output_length": 11 * patches_per_frame},
+            {"do_sample_frames": False, "expected_dim": 0, "output_length": 11 * patches_per_frame},
+            {"expected_dim": 0, "output_length": 8 * patches_per_frame},
+        ]
 
     def setUp(self):
         super().setUp()
-        self.processor = self.get_processor()
-        self.image = np.zeros((8, 8, 3), dtype=np.uint8)
-        self.image_prompt = "<|vision_start|><|image_pad|><|vision_end|>Describe."
+        self.image = np.zeros((56, 56, 3), dtype=np.uint8)
+        self.image_prompt = f"<|vision_start|>{self.image_token}<|vision_end|>Describe."
 
     def test_subprocessor_defaults_2_videos(self):
+        processor = self.get_processor()
         videos = self._prepare_modality_input("videos")
         for return_tensors in ("np", "pt"):
             with self.subTest(return_tensors=return_tensors):
                 kwargs = {"do_sample_frames": False, "return_tensors": return_tensors}
-                video_inputs = self.processor.video_processor(videos, **kwargs)
-                inputs = self.processor(videos=videos, videos_kwargs=kwargs)
+                video_inputs = processor.video_processor(videos, **kwargs)
+                inputs = processor(videos=videos, videos_kwargs=kwargs)
 
                 np.testing.assert_array_equal(inputs["pixel_values_videos"], video_inputs["pixel_values_videos"])
                 np.testing.assert_array_equal(inputs["patch_positions_videos"], video_inputs["patch_positions"])
                 video_grid = video_inputs["video_grid_thw"]
-                frame_grids = [
-                    [1, height, width] for frames, height, width in video_grid.tolist() for _ in range(frames)
-                ]
                 self.assertIsInstance(inputs["video_grid_thw"], type(video_grid))
-                np.testing.assert_array_equal(inputs["video_grid_thw"], frame_grids)
+                np.testing.assert_array_equal(inputs["video_grid_thw"], video_grid)
+                self.assertNotIn("num_chunks_per_video", inputs)
 
     def test_image_tokens_match_patches(self):
-        outputs = self.processor(images=self.image, text=self.image_prompt, return_tensors="pt")
-        self.assertEqual(outputs["pixel_values"].shape, (16, 12))
-        self.assertEqual((outputs["input_ids"] == self.processor.image_token_id).sum(), 4)
+        processor = self.get_processor()
+        outputs = processor(images=self.image, text=self.image_prompt, return_tensors="pt")
+        self.assertEqual(outputs["pixel_values"].shape, (16, 588))
+        self.assertEqual((outputs["input_ids"] == processor.image_token_id).sum(), 4)
         self.assertNotIn("patch_positions", outputs)
 
     def test_multiple_images(self):
-        outputs = self.processor(images=[self.image, self.image], text=self.image_prompt * 2, return_tensors="pt")
+        processor = self.get_processor()
+        outputs = processor(images=[self.image, self.image], text=self.image_prompt * 2, return_tensors="pt")
         self.assertEqual(outputs["image_grid_thw"].shape, (2, 3))
-        self.assertEqual((outputs["input_ids"] == self.processor.image_token_id).sum(), 8)
+        self.assertEqual((outputs["input_ids"] == processor.image_token_id).sum(), 8)
 
     def test_images_without_text(self):
-        outputs = self.processor(images=self.image, return_tensors="pt")
-        self.assertEqual(outputs["pixel_values"].shape, (16, 12))
+        outputs = self.get_processor()(images=self.image, return_tensors="pt")
+        self.assertEqual(outputs["pixel_values"].shape, (16, 588))
         self.assertNotIn("input_ids", outputs)
 
     def test_image_merge_size_override(self):
-        outputs = self.processor(
+        processor = self.get_processor()
+        outputs = processor(
             images=self.image, text=self.image_prompt, images_kwargs={"merge_size": 1}, return_tensors="np"
         )
-        self.assertEqual((outputs["input_ids"] == self.processor.image_token_id).sum(), len(outputs["pixel_values"]))
+        self.assertEqual((outputs["input_ids"] == processor.image_token_id).sum(), len(outputs["pixel_values"]))
 
     def test_truncated_visual_tokens(self):
+        processor = self.get_processor()
         with self.assertRaises(ValueError):
-            self.processor(images=self.image, text=self.image_prompt, truncation=True, max_length=2)
+            processor(images=self.image, text=self.image_prompt, truncation=True, max_length=2)
 
     def test_batch_with_unequal_visual_counts(self):
-        outputs = self.processor(
+        outputs = self.get_processor()(
             images=[self.image] * 3, text=[self.image_prompt, self.image_prompt * 2], padding=True, return_tensors="pt"
         )
         self.assertEqual(outputs["input_ids"].shape[0], 2)
         self.assertEqual(outputs["image_grid_thw"].shape[0], 3)
 
     def test_visual_input_count_validation(self):
+        processor = self.get_processor()
         with self.assertRaises((ValueError, StopIteration)):
-            self.processor(images=[self.image] * 2, text=self.image_prompt)
+            processor(images=[self.image] * 2, text=self.image_prompt)
         with self.assertRaises((ValueError, StopIteration)):
-            self.processor(images=self.image, text=self.image_prompt * 2)
+            processor(images=self.image, text=self.image_prompt * 2)
