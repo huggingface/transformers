@@ -19,7 +19,6 @@
 # limitations under the License.
 
 import math
-import re
 import unicodedata
 
 import numpy as np
@@ -43,10 +42,6 @@ if is_torchaudio_available():
 
 LANGUAGES = {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
 _NO_SPACE_LANGS = {"ja", "zh"}
-
-
-# a piece of the tokenizer's byte fallback: one UTF-8 byte of a character outside the vocabulary
-_BYTE_FALLBACK_PIECE = re.compile(r"<0x[0-9A-Fa-f]{2}>")
 
 
 def _place_word_boundaries(
@@ -774,12 +769,13 @@ class CohereAsrV2Processor(ProcessorMixin):
             # only decode together: a run of them gives its characters, each one a word
             words, byte_pieces = [], []
             for piece in self.tokenizer.tokenize(text):
-                if _BYTE_FALLBACK_PIECE.fullmatch(piece):
+                word = self.tokenizer.convert_tokens_to_string([piece])
+                if word == "\ufffd":
                     byte_pieces.append(piece)
-                    continue
-                words.extend(self.tokenizer.convert_tokens_to_string(byte_pieces))
-                words.append(self.tokenizer.convert_tokens_to_string([piece]))
-                byte_pieces = []
+                else:
+                    words.extend(self.tokenizer.convert_tokens_to_string(byte_pieces))
+                    words.append(word)
+                    byte_pieces = []
             words.extend(self.tokenizer.convert_tokens_to_string(byte_pieces))
             return words
         splitter = pre_tokenizers.Metaspace(replacement=self.word_start_token, prepend_scheme="never", split=True)
