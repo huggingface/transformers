@@ -107,12 +107,10 @@ def use_latents_for_attention(
     expensive checks are performed in `_attention_supports_latents`, which is cached.
     """
     # Special case: if the implementation is vLLM's MLA, we never expand the latent and leave the choice to vLLM
-    attn_implementation = module.config._attn_implementation  # type: ignore
-    if attn_implementation == "vllm_mla":
-        return True
     if not getattr(module, "is_mla", False):
         return False
 
+    attn_implementation = module.config._attn_implementation  # type: ignore
     expanded_dims = module.qk_nope_head_dim + module.v_head_dim
     return (
         _attention_supports_latents(
