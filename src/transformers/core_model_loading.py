@@ -198,6 +198,8 @@ class Concatenate(ConversionOps):
         input_dict: dict[str, list[torch.Tensor]],
         source_patterns: list[str],
         target_patterns: list[str],
+        full_layer_name: str | None = None,
+        model=None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
         target_pattern = self.get_target_pattern(target_patterns)
@@ -216,7 +218,91 @@ class Concatenate(ConversionOps):
                 all_tensors.extend(tensors)
             else:
                 all_tensors.append(tensors)
+
+        if any(callable(item) or isinstance(item, Future) for item in all_tensors):
+            return {target_pattern: self._streaming_cat(all_tensors, model=model, full_layer_name=full_layer_name)}
+
         return {target_pattern: torch.cat(all_tensors, dim=self.dim)}
+
+    def _streaming_cat(
+        self,
+        items: list[Any],
+        model=None,
+        full_layer_name: str | None = None,
+    ) -> torch.Tensor:
+        def _resolve(item: Any) -> torch.Tensor | None:
+            if isinstance(item, Future):
+                return item.result()
+            if callable(item):
+                return item()
+            return item
+
+        first: torch.Tensor | None = None
+        start_idx = 0
+        for i in range(len(items)):
+            item = items[i]
+            items[i] = None
+            first = _resolve(item)
+            if first is not None:
+                start_idx = i + 1
+                break
+
+        if first is None:
+            raise ValueError("Concatenate received no non-None tensors to concatenate.")
+
+        dim = self.dim % first.ndim
+
+        target_shape = None
+        if model is not None and full_layer_name is not None and not is_dtensor(first):
+            try:
+                target_param = model.get_parameter_or_buffer(full_layer_name)
+                if (
+                    target_param.ndim == first.ndim
+                    and target_param.shape[dim] >= first.shape[dim]
+                    and all(target_param.shape[d] == first.shape[d] for d in range(first.ndim) if d != dim)
+                ):
+                    target_shape = target_param.shape
+            except (AttributeError, KeyError, TypeError):
+                target_shape = None
+
+        if target_shape is None:
+            resolved = [first]
+            for i in range(start_idx, len(items)):
+                item = items[i]
+                items[i] = None
+                shard = _resolve(item)
+                if shard is not None:
+                    resolved.append(shard)
+            return torch.cat(resolved, dim=dim)
+
+        output = torch.empty(target_shape, dtype=first.dtype, device=first.device)
+        offset = first.shape[dim]
+        output.narrow(dim, 0, offset).copy_(first)
+        del first
+
+        overflow: list[torch.Tensor] | None = None
+        for i in range(start_idx, len(items)):
+            item = items[i]
+            items[i] = None
+            shard = _resolve(item)
+            if shard is None:
+                continue
+            shard_len = shard.shape[dim]
+            if overflow is None and offset + shard_len <= output.shape[dim]:
+                output.narrow(dim, offset, shard_len).copy_(shard)
+                offset += shard_len
+                del shard
+            else:
+                if overflow is None:
+                    overflow = [output.narrow(dim, 0, offset).clone()]
+                    del output
+                overflow.append(shard)
+
+        if overflow is not None:
+            return torch.cat(overflow, dim=dim)
+        if offset < output.shape[dim]:
+            return output.narrow(dim, 0, offset).clone()
+        return output
 
     def get_target_pattern(self, target_patterns: list[str]) -> str:
         # Here we always return the target pattern
@@ -1407,8 +1493,15 @@ class WeightConverter(WeightTransform):
         loading_info: LoadStateDictInfo | None = None,
     ):
         # Collect the tensors here - we use a new dictionary to avoid keeping them in memory in the internal
-        # attribute during the whole process
-        collected_tensors = self.materialize_tensors()
+        # attribute during the whole process. When the first op is a Concatenate over deferred callables
+        # (e.g. force_cpu large sharded embeddings or sync loading), hand them directly to Concatenate so it can
+        # stream shards one by one into a pre-allocated output tensor instead of materializing all shards upfront.
+        if isinstance(self.operations[0], Concatenate) and any(
+            tensors and callable(tensors[0]) for tensors in self.collected_tensors.values()
+        ):
+            collected_tensors = {key: self.collected_tensors.pop(key) for key in list(self.collected_tensors.keys())}
+        else:
+            collected_tensors = self.materialize_tensors()
 
         for op in self.operations:
             with log_conversion_errors(layer_name, loading_info, (len(collected_tensors), layer_name), op):
@@ -1946,12 +2039,16 @@ def convert_and_load_state_dict_in_model(
             # Very large params (e.g. qwen4_exp ple_embedding ~95 GiB) would blow up memory if sharded
             # on-device, so defer to "cpu"; accelerate moves them back afterwards. Only for `device_map`,
             # not `tp_plan`, since tp shards locally first and the conversion spike is small.
+            # Also defer eager thread_pool materialization so all shards are not materialized into CPU RAM
+            # simultaneously ahead of conversion.
             # TODO: move comment to the force_cpu doc, the flow is broken.
+            materialize_pool = thread_pool
             if sharding_op is None and isinstance(mapping, WeightConverter) and mapping.force_cpu:
                 param_device = "cpu"
+                materialize_pool = None
 
             future_or_tensor = spawn_materialize(
-                thread_pool,
+                materialize_pool,
                 tensor,
                 param_device,
                 _dtype,

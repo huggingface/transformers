@@ -1391,6 +1391,109 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         converter = WeightConverter("a", "b", operations=[Concatenate(dim=0)], force_cpu=True)
         self.assertTrue(converter.copy("c", "d", operations=converter.operations).force_cpu)
 
+    def test_force_cpu_concatenate_streams_shards(self):
+        import weakref
+
+        class _ShardEmbeddingModel(PreTrainedModel):
+            config_class = PreTrainedConfig
+
+            def __init__(self, config):
+                super().__init__(config)
+                self.ngram_embedding = nn.Embedding(16, 4)
+
+        shard_sizes = [3, 5, 2, 6]
+        expected_shards = [
+            torch.arange(size * 4, dtype=torch.float32).reshape(size, 4) + i * 100
+            for i, size in enumerate(shard_sizes)
+        ]
+
+        live = 0
+        max_live = 0
+
+        def _dec():
+            nonlocal live
+            live -= 1
+
+        class _LazySlice:
+            def __init__(self, data: torch.Tensor):
+                self._data = data
+
+            def __getitem__(self, key):
+                nonlocal live, max_live
+                live += 1
+                max_live = max(max_live, live)
+                copy = self._data.clone()
+                weakref.finalize(copy, _dec)
+                return copy
+
+        state_dict = {f"ngram_embedding.shard_{i}.weight": _LazySlice(t) for i, t in enumerate(expected_shards)}
+        weight_mapping = [
+            WeightConverter(
+                source_patterns="ngram_embedding.shard_*.weight",
+                target_patterns="ngram_embedding.weight",
+                operations=[Concatenate(dim=0)],
+                force_cpu=True,
+            )
+        ]
+
+        with torch.device("meta"):
+            model = _ShardEmbeddingModel(PreTrainedConfig())
+
+        loading_info, _ = convert_and_load_state_dict_in_model(
+            model,
+            state_dict,
+            LoadStateDictConfig(weight_mapping=weight_mapping, dtype=torch.float32),
+        )
+
+        self.assertEqual(loading_info.unexpected_keys, set())
+        self.assertEqual(loading_info.conversion_errors, {})
+        self.assertEqual(max_live, 1)
+        self.assertTrue(torch.equal(model.ngram_embedding.weight, torch.cat(expected_shards, dim=0)))
+
+    def test_streaming_concatenate_handles_dim_and_mismatched_target_shape(self):
+        class _SmallModel(PreTrainedModel):
+            config_class = PreTrainedConfig
+
+            def __init__(self, config):
+                super().__init__(config)
+                self.weight = nn.Parameter(torch.empty(2, 5))
+
+        with torch.device("meta"):
+            model = _SmallModel(PreTrainedConfig())
+
+        # Exact match along negative dim (-1)
+        s0 = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        s1 = torch.tensor([[5.0, 6.0, 7.0], [8.0, 9.0, 10.0]])
+        out = Concatenate(dim=-1).convert(
+            {"src": [lambda: s0.clone(), lambda: s1.clone()]},
+            source_patterns=["src"],
+            target_patterns=["weight"],
+            full_layer_name="weight",
+            model=model,
+        )
+        self.assertTrue(torch.equal(out["weight"], torch.cat([s0, s1], dim=-1)))
+
+        # Checkpoint larger than meta param falls back gracefully
+        s2 = torch.tensor([[11.0, 12.0], [13.0, 14.0]])
+        out_larger = Concatenate(dim=-1).convert(
+            {"src": [lambda: s0.clone(), lambda: s1.clone(), lambda: s2.clone()]},
+            source_patterns=["src"],
+            target_patterns=["weight"],
+            full_layer_name="weight",
+            model=model,
+        )
+        self.assertTrue(torch.equal(out_larger["weight"], torch.cat([s0, s1, s2], dim=-1)))
+
+        # Checkpoint smaller than meta param trims cleanly
+        out_smaller = Concatenate(dim=-1).convert(
+            {"src": [lambda: s0.clone()]},
+            source_patterns=["src"],
+            target_patterns=["weight"],
+            full_layer_name="weight",
+            model=model,
+        )
+        self.assertTrue(torch.equal(out_smaller["weight"], s0))
+
     def test_reverse_renames_the_converter_outputs_one_to_many(self):
         """Test that Converter and Renaming work well together even if they are applied on the same subkey during reverse conversion,
         in the case of a one-to-many conversion during reverse conversion."""
