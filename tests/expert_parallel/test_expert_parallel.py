@@ -152,7 +152,7 @@ class TestExpertParallelLayer(TestCasePlus):
             ({"nvcc_version": (12, 9)}, "toolkit ≥ 13.1 with `nvcc`, found 12.9"),
             ({"nccl_version": (2, 30, 7)}, "NCCL ≥ 2.32.3, but PyTorch loaded 2.30.7"),
             ({"kernel": None}, "Failed to load"),
-            ({"kernel": SimpleNamespace(EPBuffer=object)}, "missing functional"),
+            ({"kernel": SimpleNamespace(EPBuffer=object)}, "missing ops"),
         ):
             with self.subTest(env=env), _deepep_environment(**env):
                 self.assertFalse(deepep.is_deepep_loadable())
@@ -419,7 +419,7 @@ def _deepep_environment(
     nvcc_present=True,
     nvcc_version=(13, 1),
     nccl_version=(2, 32, 3),
-    kernel=SimpleNamespace(EPBuffer=object, functional=object),
+    kernel=SimpleNamespace(EPBuffer=object, ops=object),
 ):
     """A faked environment for `is_deepep_loadable`, a real toolkit directory holding `bin/nvcc` or not."""
     deepep.is_deepep_loadable.cache_clear()

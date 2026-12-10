@@ -17,7 +17,7 @@
 Provides:
 - `is_deepep_loadable` / `load_deepep_kernel`: whether DeepEP runs here, and the kernel's entry points.
 - `deepep_dispatch` / `deepep_combine`: DeepEP's dispatch and combine in its expanded layout, differentiable. They call
-  the kernel's functional ops, which run eagerly, under CUDA graph capture and under `torch.compile`.
+  the kernel's `ep_*` Torch ops, which run eagerly, under CUDA graph capture and under `torch.compile`.
 
 Requirements: CUDA, Hopper (SM90+), the NCCL PyTorch loads ≥ 2.32.3, and a CUDA toolkit ≥ 13.1 (`nvcc`) at runtime,
 since DeepEP JIT-compiles its kernels.
@@ -50,7 +50,7 @@ MIN_NVCC_VERSION = (13, 1)
 
 @dataclass(frozen=True)
 class DeepEPKernel:
-    """Entry points of `kernels-community/deep-ep`: its buffer and its functional dispatch and combine ops."""
+    """Entry points of `kernels-community/deep-ep`: its buffer and its dispatch and combine Torch ops."""
 
     ep_buffer: type
     dispatch: Callable
@@ -117,11 +117,7 @@ def is_deepep_loadable(raise_error: bool = False) -> bool:
         kernel = lazy_load_kernel("deep-ep")
     except Exception as error:  # a Hub or import failure: report it like the other unmet requirements
         return maybe_import_error(f"Failed to load `kernels-community/deep-ep`: {error}", raise_error=raise_error)
-    missing = (
-        ["the module"]
-        if kernel is None
-        else [name for name in ("EPBuffer", "functional") if not hasattr(kernel, name)]
-    )
+    missing = ["the module"] if kernel is None else [name for name in ("EPBuffer", "ops") if not hasattr(kernel, name)]
     if missing:
         return maybe_import_error(
             f"Failed to load `kernels-community/deep-ep` (missing {', '.join(missing)}): check that a build matches "
@@ -137,36 +133,35 @@ def load_deepep_kernel() -> DeepEPKernel:
     cannot run here."""
     is_deepep_loadable(raise_error=True)
     kernel = lazy_load_kernel("deep-ep")
-    functional = kernel.functional
     return DeepEPKernel(
         ep_buffer=kernel.EPBuffer,
-        dispatch=functional.dispatch,
-        cached_dispatch=functional.cached_dispatch,
-        combine=functional.combine,
+        dispatch=kernel.ops.ep_dispatch,
+        cached_dispatch=kernel.ops.ep_cached_dispatch,
+        combine=kernel.ops.ep_combine,
     )
 
 
 # ── Buffers ────────────────────────────────────────────────────────────────────
 
-# EP group name -> (kernel, DeepEP buffer, (tokens per rank, hidden size, top-k) it holds). Every layer of an EP group
-# shares the group's buffer, since the layers run one after another.
+# EP group name -> (kernel, DeepEP buffer, (tokens per rank, hidden size, top-k) it holds, SMs its ops use). Every
+# layer of an EP group shares the group's buffer, since the layers run one after another.
 _BUFFERS: dict[str, tuple] = {}
 
 
-def _get_buffer(group_name: str, capacity: int, hidden_dim: int, num_top_k: int):
-    """The kernel and the DeepEP buffer of the EP group `group_name`, the buffer rebuilt larger (a collective) when it
-    does not hold `capacity` tokens per rank of `hidden_dim` and `num_top_k`."""
-    kernel, buffer, size = _BUFFERS.get(group_name, (None, None, (0, 0, 0)))
+def _get_buffer(group_name: str, capacity: int, hidden_dim: int, num_top_k: int, num_experts: int):
+    """The kernel, the DeepEP buffer of the EP group `group_name` and the SMs its ops use, the buffer rebuilt larger (a
+    collective) when it does not hold `capacity` tokens per rank of `hidden_dim` and `num_top_k`."""
+    kernel, buffer, size, num_sms = _BUFFERS.get(group_name, (None, None, (0, 0, 0), 0))
     if buffer is not None and capacity <= size[0] and hidden_dim <= size[1] and num_top_k <= size[2]:
-        return kernel, buffer
-    return _build_buffer(group_name, capacity, hidden_dim, num_top_k)
+        return kernel, buffer, num_sms
+    return _build_buffer(group_name, capacity, hidden_dim, num_top_k, num_experts)
 
 
 # `torch.compile` graph-breaks here, so `fullgraph=True` needs the buffer built by an eager forward first
 @torch.compiler.disable
-def _build_buffer(group_name: str, capacity: int, hidden_dim: int, num_top_k: int):
+def _build_buffer(group_name: str, capacity: int, hidden_dim: int, num_top_k: int, num_experts: int):
     """Builds the buffer `_get_buffer` returns. Never under CUDA graph capture."""
-    _, buffer, size = _BUFFERS.get(group_name, (None, None, (0, 0, 0)))
+    _, buffer, size, _ = _BUFFERS.get(group_name, (None, None, (0, 0, 0), 0))
     if is_cuda_stream_capturing():
         raise RuntimeError(
             f"The DeepEP buffer of this expert-parallel group does not hold {capacity} tokens per rank yet, and it "
@@ -191,20 +186,22 @@ def _build_buffer(group_name: str, capacity: int, hidden_dim: int, num_top_k: in
         prefer_overlap_with_compute=False,
         explicitly_destroy=True,
     )
-    _BUFFERS[group_name] = (kernel, buffer, size)
-    return kernel, buffer
+    # DeepEP's bandwidth model, run here since `torch.compile` cannot trace it
+    num_sms = buffer.get_theoretical_num_sms(num_experts, size[2])
+    _BUFFERS[group_name] = (kernel, buffer, size, num_sms)
+    return kernel, buffer, num_sms
 
 
 def destroy_deepep_buffers():
     """Free the DeepEP buffers of every EP group. A collective: every rank calls it, before the process groups are
     destroyed."""
-    for _, buffer, _ in _BUFFERS.values():
+    for _, buffer, _, _ in _BUFFERS.values():
         buffer.destroy()
     _BUFFERS.clear()
 
 
 # ── Dispatch and combine ───────────────────────────────────────────────────────
-# The kernel's functional ops return DeepEP's layout as a tuple of tensors (`handle`), which the combine and the
+# The kernel's ops take the buffer by id and return DeepEP's layout as tensors (`handle`), which the combine and the
 # cached dispatch take back.
 
 
@@ -216,19 +213,14 @@ def _mask_padding(rows: torch.Tensor, psum_per_expert: torch.Tensor) -> torch.Te
 
 class _DeepEPDispatch(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden_states, top_k_index, top_k_weights, kernel, buffer, num_experts, capacity, cpu_sync):
-        recv_hidden_states, _, recv_weights, handle = kernel.dispatch(
-            buffer,
-            hidden_states,
-            top_k_index,
-            top_k_weights,
-            num_experts=num_experts,
-            num_max_tokens_per_rank=capacity,
-            do_cpu_sync=cpu_sync,
-            do_expand=True,
+    def forward(
+        ctx, hidden_states, top_k_index, top_k_weights, kernel, buffer_id, num_experts, capacity, num_sms, cpu_sync
+    ):
+        recv_hidden_states, recv_weights, *handle = kernel.dispatch(
+            buffer_id, hidden_states, top_k_index, top_k_weights, num_experts, capacity, num_sms, cpu_sync
         )
         ctx.save_for_backward(top_k_index, *handle)
-        ctx.args = (kernel, buffer, num_experts, capacity)
+        ctx.args = (kernel, buffer_id, num_experts, capacity, num_sms)
         ctx.mark_non_differentiable(*handle)
         return recv_hidden_states, recv_weights, *handle
 
@@ -237,53 +229,40 @@ class _DeepEPDispatch(torch.autograd.Function):
         # the combine sends each slot's gradient back to its token and sums them; the slot weights' gradients come
         # back as `[tokens, top-k]`
         top_k_index, *handle = ctx.saved_tensors
-        kernel, buffer, num_experts, capacity = ctx.args
+        kernel, buffer_id, num_experts, capacity, num_sms = ctx.args
         grad_hidden_states, grad_top_k_weights = kernel.combine(
-            buffer,
+            buffer_id,
             grad_hidden_states.contiguous(),
             top_k_index,
-            tuple(handle),
+            handle,
             None if grad_weights is None else grad_weights.float().contiguous(),
-            num_experts=num_experts,
-            num_max_tokens_per_rank=capacity,
-            use_expanded_layout=True,
+            num_experts,
+            capacity,
+            num_sms,
         )
         grad_top_k_weights = None if grad_weights is None else grad_top_k_weights
-        return grad_hidden_states, None, grad_top_k_weights, None, None, None, None, None
+        return grad_hidden_states, None, grad_top_k_weights, None, None, None, None, None, None
 
 
 class _DeepEPCombine(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, expert_output, top_k_index, handle, kernel, buffer, num_experts, capacity):
+    def forward(ctx, expert_output, top_k_index, handle, kernel, buffer_id, num_experts, capacity, num_sms):
         combined, _ = kernel.combine(
-            buffer,
-            expert_output,
-            top_k_index,
-            handle,
-            num_experts=num_experts,
-            num_max_tokens_per_rank=capacity,
-            use_expanded_layout=True,
+            buffer_id, expert_output, top_k_index, list(handle), None, num_experts, capacity, num_sms
         )
         ctx.save_for_backward(top_k_index, *handle)
-        ctx.args = (expert_output.size(0), kernel, buffer, num_experts, capacity)
+        ctx.args = (expert_output.size(0), kernel, buffer_id, num_experts, capacity, num_sms)
         return combined
 
     @staticmethod
     def backward(ctx, grad_combined):
         # dispatching the gradient along the forward's layout hands each slot its token's gradient
         top_k_index, *handle = ctx.saved_tensors
-        num_rows, kernel, buffer, num_experts, capacity = ctx.args
-        grad_expert_output, _ = kernel.cached_dispatch(
-            buffer,
-            grad_combined.contiguous(),
-            top_k_index,
-            tuple(handle),
-            num_expanded_tokens=num_rows,
-            num_experts=num_experts,
-            num_max_tokens_per_rank=capacity,
-            do_expand=True,
+        num_rows, kernel, buffer_id, num_experts, capacity, num_sms = ctx.args
+        grad_expert_output = kernel.cached_dispatch(
+            buffer_id, grad_combined.contiguous(), top_k_index, handle, num_rows, num_experts, capacity, num_sms
         )
-        return _mask_padding(grad_expert_output, handle[1]), None, None, None, None, None, None
+        return _mask_padding(grad_expert_output, handle[1]), None, None, None, None, None, None, None
 
 
 def deepep_dispatch(hidden_states, top_k_index, top_k_weights, group, num_experts, capacity, cpu_sync):
@@ -304,15 +283,18 @@ def deepep_dispatch(hidden_states, top_k_index, top_k_weights, group, num_expert
         # DeepEP's combine moves rows in chunks of 32 lanes x 8 bfloat16 values
         raise ValueError(f"DeepEP needs a hidden size that is a multiple of 256, got {hidden_states.size(-1)}.")
     top_k_index = top_k_index.to(torch.int64).contiguous()
-    kernel, buffer = _get_buffer(group.group_name, capacity, hidden_states.size(-1), top_k_index.size(-1))
+    kernel, buffer, num_sms = _get_buffer(
+        group.group_name, capacity, hidden_states.size(-1), top_k_index.size(-1), num_experts
+    )
     recv_hidden_states, recv_weights, *handle_tensors = _DeepEPDispatch.apply(
         hidden_states.to(torch.bfloat16).contiguous(),
         top_k_index,
         top_k_weights.float().contiguous(),
         kernel,
-        buffer,
+        buffer.runtime.id,
         num_experts,
         capacity,
+        num_sms,
         cpu_sync,
     )
     # inclusive prefix sum of the rows each local expert received: row -> local expert, `num_local_experts` past them
@@ -322,20 +304,30 @@ def deepep_dispatch(hidden_states, top_k_index, top_k_weights, group, num_expert
     if not cpu_sync:
         recv_hidden_states = _mask_padding(recv_hidden_states, psum_per_expert)
         recv_weights = _mask_padding(recv_weights, psum_per_expert)
-    handle = (top_k_index, tuple(handle_tensors), kernel, buffer, num_experts, capacity, hidden_states.dtype)
+    handle = (
+        top_k_index,
+        tuple(handle_tensors),
+        kernel,
+        buffer.runtime.id,
+        num_experts,
+        capacity,
+        num_sms,
+        hidden_states.dtype,
+    )
     return recv_hidden_states, expert_ids, recv_weights, handle
 
 
 def deepep_combine(expert_output, handle):
     """DeepEP's combine: sums the rows of each token, already weighted by the experts, back on the token's rank."""
-    top_k_index, handle_tensors, kernel, buffer, num_experts, capacity, dtype = handle
+    top_k_index, handle_tensors, kernel, buffer_id, num_experts, capacity, num_sms, dtype = handle
     combined = _DeepEPCombine.apply(
         expert_output.to(torch.bfloat16).contiguous(),
         top_k_index,
         handle_tensors,
         kernel,
-        buffer,
+        buffer_id,
         num_experts,
         capacity,
+        num_sms,
     )
     return combined.to(dtype)
