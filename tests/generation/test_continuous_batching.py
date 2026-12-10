@@ -80,6 +80,7 @@ from transformers.testing_utils import (
     require_deterministic_for_xpu,
     require_flash_attn,
     require_flash_attn_3,
+    require_flash_linear_attention,
     require_torch_accelerator,
     require_torch_gpu,
     require_torch_multi_accelerator,
@@ -1841,6 +1842,21 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
                 reference,
                 f"CB output diverges from generate() for prompt {i} (length {len(prompts[i])}, {sliding_window = })",
             )
+
+    @parameterized.expand([(False, False), (False, True), (True, True)])
+    @require_flash_linear_attention
+    @slow
+    def test_continuous_batching_linear_attention_parity(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
+        """A hybrid model with linear attention layers keeps its conv and recurrent states in the paged cache. With
+        CUDA graphs requested, the varlen graphs are turned off for its linear attention layers."""
+        continuous_batching_config = ContinuousBatchingConfig(
+            use_cuda_graph=use_cuda_graph, use_async_batching=use_async_batching
+        )
+        self._test_continuous_batching_parity(
+            model_id="hf-tiny-v2/tiny-random-Qwen3_5ForCausalLM",
+            continuous_batching_config=continuous_batching_config,
+            attn_implementation="sdpa",
+        )
 
     @parameterized.expand([(True, False), (False, True)])
     @require_flash_attn_3
