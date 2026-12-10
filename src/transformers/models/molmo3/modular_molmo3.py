@@ -1248,7 +1248,7 @@ class Molmo3Model(Molmo2Model):
             special_image_mask = inputs_embeds[..., None, :] == self.get_input_embeddings()(image_token_ids)
             special_image_mask = special_image_mask.all(-1).any(-1)
         else:
-            special_image_mask = (input_ids == self.config.image_patch_id) | (input_ids == self.config.image_low_res_id)
+            special_image_mask = (input_ids[..., None] == image_token_ids.to(input_ids.device)).any(-1)
             special_image_mask = special_image_mask.to(inputs_embeds.device)
 
         n_image_tokens = special_image_mask.sum()
