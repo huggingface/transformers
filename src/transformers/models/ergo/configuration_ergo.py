@@ -114,6 +114,7 @@ class ErgoConfig(PreTrainedConfig):
     pad_token_id: int | None = 0
     eos_token_id: int | list[int] | None = 1
     bos_token_id: int | None = 2
+    hidden_act: str = "relu2"
 
     def __post_init__(self, **kwargs):
         if self.layer_types is None:

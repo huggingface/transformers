@@ -209,8 +209,8 @@ def batched_mm_experts_forward(
     )  # (S, hidden_dim)
 
     # Apply optional post expert norm
-    if self.has_post_expert_norm:
-        proj_out = self._apply_post_expert_norm(proj_out, expert_ids)
+    if hasattr(self, "post_expert_norm"):
+        proj_out = self._call_post_expert_norm(proj_out, expert_ids)
 
     # Apply routing weights
     if sentinel_mask is not None:
@@ -566,8 +566,8 @@ def grouped_mm_experts_forward(
         proj_out = proj_out.masked_fill(sentinel_mask, 0.0)
 
     # Apply optional post expert norm
-    if self.has_post_expert_norm:
-        proj_out = self._apply_post_expert_norm(proj_out, expert_ids_g)
+    if hasattr(self, "post_expert_norm"):
+        proj_out = self._call_post_expert_norm(proj_out, expert_ids_g)
 
     # Restore original order
     proj_out = _unsort(proj_out, perm)  # (S, hidden_dim)
@@ -734,6 +734,17 @@ def _default_apply_gate(self, gate_up_out: torch.Tensor) -> torch.Tensor:
     return self.act_fn(gate) * up  # (S, intermediate_dim)
 
 
+def _call_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+    """
+    Calls ``self.post_expert_norm``, passing ``expert_ids`` only when the norm expects them.
+    The decorator caches ``_post_expert_norm_needs_expert_ids`` at init by checking whether
+    ``weight`` is 2-D (per-expert) or 1-D (shared).
+    """
+    if self._post_expert_norm_needs_expert_ids:
+        return self.post_expert_norm(proj_out, expert_ids)
+    return self.post_expert_norm(proj_out)
+
+
 def use_experts_implementation(
     experts_class: type[torch.nn.Module] | None = None,
     *,
@@ -742,7 +753,6 @@ def use_experts_implementation(
     is_transposed: bool = False,
     has_bias: bool = False,
     has_gate: bool = True,
-    has_post_expert_norm: bool = False,
 ) -> type[torch.nn.Module]:
     """Decorator to modify experts class to support different experts implementations.
 
@@ -761,9 +771,6 @@ def use_experts_implementation(
         has_gate (`bool`, *optional*, defaults to `True`):
             Whether the experts use a gating mechanism or not.
             Whether it has gate_up_proj weights or just up_proj weights.
-        has_post_expert_norm (`bool`, *optional*, defaults to `False`):
-            Whether a post norm is applied after each expert application (up (-> gate) -> down), with the
-            class's `_apply_post_expert_norm(proj_out, expert_ids)`.
 
     Returns:
         `type[torch.nn.Module]`: The modified experts class.
@@ -779,10 +786,14 @@ def use_experts_implementation(
             self.config = config
             self.has_gate = has_gate
             self.has_bias = has_bias
-            self.has_post_expert_norm = has_post_expert_norm
             self.is_transposed = is_transposed
             self.is_concatenated = is_concatenated
             self._is_expert_parallel = False
+            # Cache whether the norm needs expert_ids: 2-D weight = per-expert norm
+            norm = getattr(self, "post_expert_norm", None)
+            self._post_expert_norm_needs_expert_ids = (
+                norm is not None and getattr(norm, "weight", torch.empty(0)).ndim == 2
+            )
 
         @wraps(original_forward)
         def forward(self, *args, **kwargs):
@@ -791,7 +802,7 @@ def use_experts_implementation(
 
         if not hasattr(experts_class, "_apply_gate"):
             experts_class._apply_gate = _default_apply_gate
-
+        experts_class._call_post_expert_norm = _call_post_expert_norm
         experts_class.__init__ = __init__
         experts_class.forward = forward
         return experts_class
