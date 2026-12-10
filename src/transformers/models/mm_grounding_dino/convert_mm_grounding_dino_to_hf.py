@@ -457,7 +457,7 @@ def convert_mm_grounding_dino_checkpoint(
         results = hf_processor.post_process_grounded_object_detection(
             model_outputs,
             model_inputs.input_ids,
-            box_threshold=0.4,
+            threshold=0.4,
             text_threshold=0.3,
         )
         result = results[0]
