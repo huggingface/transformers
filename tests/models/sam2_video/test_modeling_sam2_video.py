@@ -23,7 +23,7 @@ from transformers.testing_utils import (
     backend_empty_cache,
     is_torch_bf16_available_on_device,
     is_torch_fp16_available_on_device,
-    require_torch,
+    require_torchvision,
     slow,
     torch_device,
 )
@@ -34,8 +34,13 @@ from transformers.video_utils import load_video
 if is_torch_available():
     import torch
 
-    from transformers import Sam2VideoConfig, Sam2VideoModel, Sam2VideoProcessor
-    from transformers.models.sam2_video.modeling_sam2_video import Sam2VideoInferenceSession
+    from transformers import (
+        Sam2ImageProcessor,
+        Sam2VideoConfig,
+        Sam2VideoModel,
+        Sam2VideoProcessor,
+        Sam2VideoVideoProcessor,
+    )
 
 
 if is_vision_available():
@@ -66,7 +71,7 @@ def prepare_video():
     return raw_video
 
 
-@require_torch
+@require_torchvision
 class Sam2VideoStreamingTest(unittest.TestCase):
     def test_streaming_without_history(self):
         config = Sam2VideoConfig(
@@ -94,18 +99,22 @@ class Sam2VideoStreamingTest(unittest.TestCase):
         )
         model = Sam2VideoModel(config).to(torch_device).eval()
         video = torch.rand(10, 3, 128, 128)
+        processor = Sam2VideoProcessor(Sam2ImageProcessor(), Sam2VideoVideoProcessor(), target_size=128)
 
-        def stream(keep_history):
-            session = Sam2VideoInferenceSession(
-                inference_device=torch_device, dtype=torch.float32, keep_history=keep_history
+        def stream(**session_kwargs):
+            session = processor.init_video_session(inference_device=torch_device, **session_kwargs)
+            processor.add_inputs_to_inference_session(
+                session,
+                frame_idx=0,
+                obj_ids=1,
+                input_points=[[[[64, 64]]]],
+                input_labels=[[[1]]],
+                original_size=(128, 128),
             )
-            points = {"point_coords": torch.full((1, 1, 1, 2), 64.0), "point_labels": torch.ones(1, 1, 1).int()}
-            session.add_point_inputs(session.obj_id_to_idx(1), 0, points)
-            session.obj_with_new_inputs = [1]
             masks = [model(inference_session=session, frame=frame).pred_masks for frame in video]
             return session, masks
 
-        full_session, expected_masks = stream(keep_history=True)
+        full_session, expected_masks = stream()
         session, masks = stream(keep_history=False)
 
         for mask, expected_mask in zip(masks, expected_masks):
@@ -116,7 +125,8 @@ class Sam2VideoStreamingTest(unittest.TestCase):
         self.assertEqual(list(session.processed_frames), [6, 7, 8, 9])
         self.assertEqual(list(session.output_dict_per_obj[0]["cond_frame_outputs"]), [0])
         self.assertEqual(list(session.output_dict_per_obj[0]["non_cond_frame_outputs"]), [6, 7, 8, 9])
-        self.assertNotIn("high_res_masks", session.output_dict_per_obj[0]["cond_frame_outputs"][0])
+        self.assertEqual(set(session.frames_tracked_per_obj[0]), {6, 7, 8, 9})
+        self.assertNotIn("high_res_masks", full_session.output_dict_per_obj[0]["cond_frame_outputs"][0])
 
 
 @slow

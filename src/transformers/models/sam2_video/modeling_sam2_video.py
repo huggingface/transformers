@@ -326,12 +326,16 @@ class Sam2VideoInferenceSession:
         """Get frame from video."""
         return self.processed_frames[frame_idx].to(self.inference_device, non_blocking=True)
 
-    def drop_history(self, frame_idx: int):
-        """Drop the frames before `frame_idx` and their outputs, except the outputs of conditioning frames."""
+    def _prune_history(self, frame_idx: int, window: int) -> None:
+        """Keep the history needed for the next streaming step, including all conditioning outputs."""
+        if self.keep_history:
+            return
+
+        oldest_frame_to_keep = frame_idx + 2 - window
         histories = [self.processed_frames, *self.frames_tracked_per_obj.values()]
         histories += [outputs["non_cond_frame_outputs"] for outputs in self.output_dict_per_obj.values()]
         for history in histories:
-            for old_frame_idx in [idx for idx in history if idx < frame_idx]:
+            for old_frame_idx in [idx for idx in history if idx < oldest_frame_to_keep]:
                 del history[old_frame_idx]
 
     def reset_tracking_data(self):
@@ -1893,10 +1897,10 @@ class Sam2VideoModel(Sam2VideoPreTrainedModel):
             is_mask_from_pts_per_obj=is_mask_from_pts_per_obj,
         )
 
-        if frame is not None and not inference_session.keep_history:
-            # the oldest frame that can be used to track the next one
-            window = max(self.num_maskmem, self.config.max_object_pointers_in_encoder)
-            inference_session.drop_history(frame_idx + 2 - window)
+        if frame is not None:
+            inference_session._prune_history(
+                frame_idx, max(self.num_maskmem, self.config.max_object_pointers_in_encoder)
+            )
 
         # Resize the output mask to the original video resolution (we directly use
         # the mask scores on GPU for output to avoid any CPU conversion in between)

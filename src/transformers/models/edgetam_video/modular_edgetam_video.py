@@ -1262,10 +1262,10 @@ class EdgeTamVideoModel(Sam2VideoModel):
                 # only for tracked frames, not for initial conditioning frames
                 inference_session.frames_tracked_per_obj[obj_idx][frame_idx] = {"reverse": reverse}
 
-        if frame is not None and not inference_session.keep_history:
-            # the oldest frame that can be used to track the next one
-            window = max(self.num_maskmem, self.config.max_object_pointers_in_encoder)
-            inference_session.drop_history(frame_idx + 2 - window)
+        if frame is not None:
+            inference_session._prune_history(
+                frame_idx, max(self.num_maskmem, self.config.max_object_pointers_in_encoder)
+            )
 
         # Resize the output mask to the original video resolution (we directly use
         # the mask scores on GPU for output to avoid any CPU conversion in between)
