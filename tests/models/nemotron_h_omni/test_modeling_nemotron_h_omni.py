@@ -334,14 +334,14 @@ class NemotronHOmniModelTestMixin:
     def test_reverse_loading_mapping(self):
         # The `vision_projector.vision_final_layernorm` rename only applies to MTP checkpoints, so build the MTP vision
         # norm here; otherwise the common test finds no saved key for that rule.
-        prepare = self.model_tester.prepare_config_and_inputs_for_common
+        prepare = self.model_tester.get_config
 
         def prepare_with_mtp_vision_norm():
-            config, inputs_dict = prepare()
+            config = prepare()
             config.text_config.num_nextn_predict_layers = 1
-            return config, inputs_dict
+            return config
 
-        with patch.object(self.model_tester, "prepare_config_and_inputs_for_common", prepare_with_mtp_vision_norm):
+        with patch.object(self.model_tester, "get_config", prepare_with_mtp_vision_norm):
             super().test_reverse_loading_mapping()
 
     @unittest.skip(reason="NemotronH needs at least 3 layers to test (mamba, moe, attention)")

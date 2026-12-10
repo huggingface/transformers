@@ -14,6 +14,7 @@
 """Testing suite for the PyTorch VipLlava model."""
 
 import copy
+import tempfile
 import unittest
 
 import pytest
@@ -193,6 +194,20 @@ class VipLlavaForConditionalGenerationModelTest(ModelTesterMixin, GenerationTest
 
     def test_config(self):
         self.config_tester.run_common_tests()
+
+    def test_config_from_pre_rename_checkpoint(self):
+        # The 7b checkpoint's config stores a stale `vision_feature_layer: -2` and the old `projector_layernorm` key
+        config = VipLlavaConfig.from_dict({"projector_layernorm": False, "vision_feature_layer": -2})
+        self.assertEqual(config.vision_feature_layer, VipLlavaConfig().vision_feature_layer)
+
+        # A deliberate `vision_feature_layer` value in a config saved after PR #49594 (from the 7b one, so it keeps
+        # `projector_layernorm`) must survive a reload
+        for vision_feature_layer in ([-2, -5], -1, [-1, -3, -5, -7, -9]):
+            config.vision_feature_layer = vision_feature_layer
+            with tempfile.TemporaryDirectory() as tmpdirname:
+                config.save_pretrained(tmpdirname)
+                reloaded = VipLlavaConfig.from_pretrained(tmpdirname)
+            self.assertEqual(reloaded.vision_feature_layer, vision_feature_layer)
 
     # Copied from tests.models.llava.test_modeling_llava.LlavaForConditionalGenerationModelTest.test_mismatching_num_image_tokens
     def test_mismatching_num_image_tokens(self):

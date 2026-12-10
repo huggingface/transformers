@@ -301,9 +301,6 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekOcr2ForConditionalGeneration)
         """
         return self.model.get_image_features(pixel_values, pixel_values_local, image_spatial_crop, **kwargs)
 
-    def pack_image_features(self):
-        raise AttributeError("Not needed for DeepseekVLV2")
-
     @can_return_tuple
     @auto_docstring
     def forward(
