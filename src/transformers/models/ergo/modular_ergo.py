@@ -430,7 +430,11 @@ class ErgoDecoderLayer(GradientCheckpointingLayer):
         cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        branch_dtype = self.self_attn.o_proj.weight.dtype
+        # Quantized weights are stored in their storage dtype (e.g. uint8), not the compute dtype
+        if hasattr(self.self_attn.config, "_is_quantized"):
+            branch_dtype = self.self_attn.config.dtype
+        else:
+            branch_dtype = self.self_attn.o_proj.weight.dtype
 
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states).to(branch_dtype)
