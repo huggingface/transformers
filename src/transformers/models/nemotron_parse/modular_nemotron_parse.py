@@ -271,8 +271,6 @@ class NemotronParsePreTrainedModel(PPFormulaNetPreTrainedModel):
     _keep_in_fp32_modules_strict = AttributeError()
     _supports_sdpa = True
     input_modalities = ("image", "text")
-    # the image processor normalizes the pixel values, so the RADIO input conditioner is not used
-    _keys_to_ignore_on_load_unexpected = [r"input_conditioner\."]
 
     def _init_weights(self, module):
         raise AttributeError("Not needed for NemotronParse")
@@ -281,6 +279,9 @@ class NemotronParsePreTrainedModel(PPFormulaNetPreTrainedModel):
 class NemotronParseMultiModalProjector(nn.Module):
     def __init__(self, config: NemotronParseVisionConfig):
         super().__init__()
+        self.patch_size = config.patch_size
+        self.summary_idxs = config.summary_idxs
+        self.num_summary_tokens = config.num_summary_tokens
         hidden_size = config.decoder_hidden_size
         self.conv1 = nn.Conv1d(config.hidden_size, hidden_size, kernel_size=1)
         self.layer_norm1 = nn.LayerNorm(hidden_size, eps=1e-6)
@@ -289,11 +290,16 @@ class NemotronParseMultiModalProjector(nn.Module):
         self.sum_proj = nn.Linear(len(config.summary_idxs) * config.hidden_size, hidden_size)
         self.layer_norm3 = nn.LayerNorm(hidden_size, eps=1e-6)
 
-    def forward(self, features: torch.Tensor, summary: torch.Tensor, grid: tuple[int, int]) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, image_size: tuple[int, int]) -> torch.Tensor:
+        summary = hidden_states[:, self.summary_idxs].flatten(1)
+        features = hidden_states[:, self.num_summary_tokens :]
+        grid = (image_size[0] // self.patch_size, image_size[1] // self.patch_size)
+
         features = self.layer_norm1(self.conv1(features.transpose(1, 2)).transpose(1, 2))
         features = self.conv2(features.transpose(1, 2).unflatten(2, grid))
         features = self.layer_norm2(features.flatten(2).transpose(1, 2))
         summary = self.layer_norm3(self.sum_proj(summary))
+
         return torch.cat([features, summary.unsqueeze(1)], dim=1)
 
 
@@ -324,8 +330,11 @@ class NemotronParseVisionAttention(Dinov2Attention):
 
 
 class NemotronParseVisionPreTrainedModel(RadioPreTrainedModel):
+    # RADIO's input conditioner is not used (the image processor normalizes), and its summary indices are in the config
+    _keys_to_ignore_on_load_unexpected = [r"input_conditioner\.", r"summary_idxs"]
+
     def _init_weights(self, module):
-        # RADIO's version also initializes the input conditioner this model drops
+        # RADIO's version also initializes the input conditioner and summary indices this model drops
         PreTrainedModel._init_weights(self, module)
         std = self.config.initializer_range
         if isinstance(module, NemotronParseVisionPatchEmbeddings):
@@ -333,8 +342,6 @@ class NemotronParseVisionPreTrainedModel(RadioPreTrainedModel):
             init.trunc_normal_(module.cls_register_token, mean=0.0, std=std)
         elif isinstance(module, NemotronParseVisionLayerScale):
             init.constant_(module.lambda1, self.config.layerscale_value)
-        elif isinstance(module, NemotronParseVisionModel):
-            init.copy_(module.summary_idxs, torch.tensor(self.config.summary_idxs, dtype=torch.long))
 
 
 @auto_docstring
@@ -342,6 +349,7 @@ class NemotronParseVisionModel(RadioModel):
     def __init__(self, config: NemotronParseVisionConfig):
         super().__init__(config)
         del self.input_conditioner
+        del self.summary_idxs
         self.multi_modal_projector = NemotronParseMultiModalProjector(config)
 
     def make_preprocessor_external(self):
@@ -359,16 +367,11 @@ class NemotronParseVisionModel(RadioModel):
         """
         hidden_states = self.embeddings(pixel_values.to(self.dtype))
         encoder_outputs = self.encoder(hidden_states, **kwargs)
-        last_hidden_state = encoder_outputs.last_hidden_state
 
-        summary = last_hidden_state[:, self.summary_idxs].flatten(1)
-        features = last_hidden_state[:, self.config.num_summary_tokens :]
-        grid = (pixel_values.shape[-2] // self.patch_size, pixel_values.shape[-1] // self.patch_size)
-
-        image_features = self.multi_modal_projector(features, summary, grid)
+        image_features = self.multi_modal_projector(encoder_outputs.last_hidden_state, pixel_values.shape[-2:])
 
         return BaseModelOutputWithPooling(
-            last_hidden_state=last_hidden_state,
+            last_hidden_state=encoder_outputs.last_hidden_state,
             pooler_output=image_features,
             hidden_states=encoder_outputs.hidden_states,
             attentions=encoder_outputs.attentions,
