@@ -440,6 +440,37 @@ class CacheTest(unittest.TestCase):
                 keys, _ = cache.update(states, states.clone(), layer_idx)
                 self.assertEqual(keys.device.type, torch.device(torch_device).type)
 
+    @require_torch_gpu
+    def test_offloaded_hybrid_cache_skips_linear_parts(self):
+        """
+        Test that full linear or hybrid linear+full layers keep the linear part on device all the time, i.e. they are not offloaded.
+        """
+        hybrid_classes = [
+            LinearAttentionAndFullAttentionLayer,
+            LinearAttentionAndSlidingWindowAttentionLayer,
+            LinearAttentionAndStaticFullAttentionLayer,
+            LinearAttentionAndStaticSlidingWindowAttentionLayer,
+        ]
+        layers = [cls(number_of_states=1, sliding_window=4096, max_cache_len=30) for cls in hybrid_classes]
+        cache = Cache(layers=layers, offloading=True, offload_only_non_sliding=False)
+
+        # Update conv parts
+        for i in range(len(layers)):
+            conv_state = torch.rand(1, 12, 4, device=torch_device)
+            cache.update_conv_state(conv_state, i)
+
+        # Now update the kv and check devices
+        for i in range(len(layers)):
+            k, v = torch.rand(1, 1, 1, 1, device=torch_device), torch.rand(1, 1, 1, 1, device=torch_device)
+            cache.update(k, v, i)
+            # sync in case some movements are not finished on some streams
+            torch.cuda.synchronize(torch_device)
+            # linear part should still be on device
+            self.assertTrue(cache.get_conv_state(i).device.type == torch_device)
+            # k/v should be offloaded
+            self.assertTrue(cache.layers[i].keys.device.type == "cpu")
+            self.assertTrue(cache.layers[i].values.device.type == "cpu")
+
     def test_chunked_prefill_static_cache_per_layer_head_shapes(self):
         """
         Regression test for heterogeneous models with per-layer head shapes. The static cache is eagerly initialized
