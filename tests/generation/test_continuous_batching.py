@@ -1780,6 +1780,23 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         finally:
             manager.stop(block=True, timeout=60)
 
+    @with_flush_memory
+    def test_warmup_requests_are_not_delivered(self) -> None:
+        """The warmup runs fake requests through the IO buffers. In async mode, stopping before any real batch ran
+        still flushes the last IO pair, so the warmup must leave no request there to be delivered as an output."""
+        if torch_device != "cuda":
+            self.skipTest("CUDA graph is only supported on CUDA devices. Skipping test.")
+
+        _, model = get_tokenizer_and_model("TinyLlama/TinyLlama-1.1B-Chat-v1.0", "sdpa", torch_device)
+        cb_config = ContinuousBatchingConfig(use_cuda_graph=True, use_async_batching=True, auto_switch_to_flash=False)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        manager.start(warmup=True)
+        manager.stop(block=True, timeout=15)
+
+        # An empty queue only means something if the loop did not crash
+        self.assertIsNone(manager.background_thread_status.fatal_error)
+        self.assertTrue(manager.output_router.output_queue.empty(), "Warmup requests were delivered as outputs")
+
     @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
     @slow
     @require_deterministic_for_xpu
@@ -2868,9 +2885,8 @@ def _tp_cancellation_worker(
 
     manager = model.init_continuous_batching(continuous_batching_config=cb_config)
     manager.logit_processor.clear()
-    # Warm up synchronously so CUDA-graph capture doesn't eat the streaming-loop deadline below
-    manager.warmup()
-    manager.start()
+    # Warm up before the requests so CUDA-graph capture doesn't eat the streaming-loop deadline below
+    manager.start(warmup=True)
     try:
         request_id = manager.add_request(inputs, max_new_tokens=max_new_tokens, streaming=True)
         chunks_seen = 0
@@ -2945,9 +2961,7 @@ def _tp_pause_generation_worker(
     )
     manager = model.init_continuous_batching(continuous_batching_config=cb_config)
     manager.logit_processor.clear()
-    # Warm up synchronously so that no CUDA-graph capture happens on the loop thread during the test
-    manager.warmup()
-    manager.start()
+    manager.start(warmup=True)
 
     tp_group = manager.distributed_helper.tp_group
     tp_size = manager.distributed_helper.tp_size
