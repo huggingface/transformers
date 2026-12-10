@@ -336,7 +336,7 @@ class GlmMoeDsaIndexer(nn.Module):
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
         # Score each token
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+        scores = torch.einsum("bshd,bgd->bshg", q.float(), k.float())
         scores = F.relu(scores * self.softmax_scale)
 
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
