@@ -33,15 +33,17 @@ def packed_causal_conv1d_forward(
     """Packed-sequence version of `causal_conv1d_forward`, with the same signature. The sequences are packed as a batch
     of one, of shape [1, conv_dim, num_tokens]. For caching, this function accepts either no cache, or a
     PagedAttentionCache with cache indices. The regular Cache is not supported because it does not plan for packed
-    sequences. Without read and write indices, every sequence starts from a blank state and its next state is discarded.
+    sequences. Without read and write indices, every sequence starts from a zeroed initial state and its next state is
+    discarded.
     """
+    max_length_q = kwargs.get("max_length_q", 0)
     cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
     if cu_seq_lens_q is None:
         raise ValueError("`cu_seq_lens_q` is required for packed-sequence convolution.")
     conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx, kwargs=kwargs) if cache is not None else None
 
     # If some prompts have more than one token, use the varlen path
-    if kwargs.get("max_length_q", 0) != 1:
+    if max_length_q != 1:
         out = conv1d_and_update_varlen(
             hidden_states[0],
             conv1d.weight.squeeze(1),
@@ -86,7 +88,7 @@ def conv1d_and_update_varlen(
         conv_state: Cache of shape [cache_size, conv_dim, state_len], updated in place. Since the conv only sees
             conv_kernel_size at a time, state_len = conv_kernel_size - 1. To avoid copies, this is expected to be the
             transpose of a [cache_size, state_len, conv_dim] tensor (channels-last). `None` for no cache: every sequence
-            starts from a blank state and its next state is discarded.
+            starts from a zeroed initial state and its next state is discarded.
         cu_seq_lens_q: Cumulative sequence lengths, shape [batch_size + 1].
         read_index: Index of the cached state each sequence starts from, shape [batch_size]. A sequence with no past
             reads a zero-filled state. Only used with a `conv_state`. If no read index is passed, we assume the conv
@@ -116,7 +118,7 @@ def conv1d_and_update_varlen(
     # Use the conv states channels-last: [..., state_len, conv_dim]
     conv_state = conv_state.transpose(1, 2) if conv_state is not None else None
 
-    # If there are no conv states, start from blank ones
+    # If there are no conv states, start from zeroed initial states
     if conv_state is None:
         old_states = hidden_states.new_zeros(batch_size, state_len, conv_dim)
     # If there are conv states and read and write indices, gather the old states
@@ -206,7 +208,7 @@ def conv1d_and_update_decode(
         conv_state: Cache of shape [cache_size, conv_dim, state_len], updated in place. Since the conv only sees
             conv_kernel_size at a time, state_len = conv_kernel_size - 1. To avoid copies, this is expected to be the
             transpose of a [cache_size, state_len, conv_dim] tensor (channels-last). `None` for no cache: every sequence
-            starts from a blank state and its next state is discarded.
+            starts from a zeroed initial state and its next state is discarded.
         read_index: Index of the cached state each sequence starts from, shape [num_sequences]. A sequence with no
             past reads a zero-filled state. Only used with a `conv_state`. If no read index is passed, we assume the
             conv states have already been read, so neither this nor write index will be used.
@@ -227,8 +229,8 @@ def conv1d_and_update_decode(
         if not all(not_nones):
             raise ValueError(f"A read or write index was passed, so these should all be True: {not_nones = }")
 
-    # If there are no conv states, start from blank ones. The states are channels-first, as the conv expects them:
-    # [num_sequences, conv_dim, state_len]
+    # If there are no conv states, start from zeroed initial states. The states are channels-first, as the conv expects
+    # them: [num_sequences, conv_dim, state_len]
     if conv_state is None:
         old_states = hidden_states.new_zeros(num_sequences, conv_dim, state_len)
     # If there are conv states and read and write indices, gather the old states
