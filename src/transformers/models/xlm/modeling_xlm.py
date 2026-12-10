@@ -752,7 +752,6 @@ class XLMModel(XLMPreTrainedModel):
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
-        next_sequence_length: int | None = None,
         **kwargs,  # Dummy kwargs for now
     ) -> tuple | BaseModelOutput:
         r"""
@@ -771,8 +770,6 @@ class XLMModel(XLMPreTrainedModel):
         cache (`dict[str, torch.Tensor]`, *optional*):
             Instance of `EncoderDecoderCache` that contains precomputed KV states. Can be used to speed up sequential
             decoding.
-        next_sequence_length (`int`, *optional*):
-            Number of new tokens to process when continuing generation with a cache.
         """
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
@@ -817,7 +814,7 @@ class XLMModel(XLMPreTrainedModel):
 
         # do not recompute cached elements
         if cache is not None and input_ids is not None:
-            _slen = next_sequence_length if next_sequence_length is not None else slen - cache.get_seq_length()
+            _slen = slen - cache.get_seq_length()
             input_ids = input_ids[:, -_slen:]
             position_ids = position_ids[:, -_slen:]
             if langs is not None:
