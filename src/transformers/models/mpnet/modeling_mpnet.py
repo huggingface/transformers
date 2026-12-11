@@ -208,7 +208,12 @@ class MPNetAttention(nn.Module):
         position_bias: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        attn_output, attn_weights = self.attn(hidden_states, attention_mask, position_bias, **kwargs)
+        attn_output, attn_weights = self.attn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_bias=position_bias,
+            **kwargs,
+        )
         attention_output = self.LayerNorm(self.dropout(attn_output) + hidden_states)
         return attention_output, attn_weights
 
@@ -258,7 +263,12 @@ class MPNetLayer(GradientCheckpointingLayer):
         position_bias: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        attention_output, _ = self.attention(hidden_states, attention_mask, position_bias, **kwargs)
+        attention_output, _ = self.attention(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_bias=position_bias,
+            **kwargs,
+        )
         intermediate_output = self.intermediate(attention_output)
         layer_output = self.output(intermediate_output, attention_output)
         return layer_output
@@ -280,7 +290,12 @@ class MPNetEncoder(nn.Module):
     ) -> BaseModelOutput:
         position_bias = self.compute_position_bias(hidden_states)
         for layer_module in self.layer:
-            hidden_states = layer_module(hidden_states, attention_mask, position_bias, **kwargs)
+            hidden_states = layer_module(
+                hidden_states,
+                attention_mask,
+                position_bias,  # as a positional argument for gradient checkpointing
+                **kwargs,
+            )
 
         return BaseModelOutput(last_hidden_state=hidden_states)
 
@@ -329,6 +344,8 @@ class MPNetPreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = True
     _supports_sdpa = True
     _supports_flex_attn = True
+
+    _can_compile_fullgraph = True
     _can_record_outputs = {
         "hidden_states": MPNetLayer,
         "attentions": MPNetSelfAttention,
@@ -361,6 +378,8 @@ class MPNetPooler(nn.Module):
 
 @auto_docstring
 class MPNetModel(MPNetPreTrainedModel):
+    _no_split_modules = ["MPNetEmbeddings", "MPNetLayer"]
+
     def __init__(self, config: MPNetConfig, add_pooling_layer=True):
         r"""
         add_pooling_layer (bool, *optional*, defaults to `True`):
