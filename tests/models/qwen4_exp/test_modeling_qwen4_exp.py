@@ -383,6 +383,36 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
             )
         torch.testing.assert_close(actual, expected[:, input_ids.shape[1] :])
 
+    def test_reverse_embedding_edge_cases(self):
+        config = self.model_tester.get_config()
+        model = Qwen4ExpTextModel(config).to(torch_device).eval()
+        with torch.no_grad():
+            # Force collisions on first and last columns to exercise prefiltering + full-row verification
+            model.embed_tokens.weight[10, 0] = model.embed_tokens.weight[5, 0]
+            model.embed_tokens.weight[11, 0] = model.embed_tokens.weight[5, 0]
+            model.embed_tokens.weight[11, -1] = model.embed_tokens.weight[5, -1]
+
+        input_ids = torch.tensor([[5, 6, 7, 11], [10, 5, 8, 9]], device=torch_device)
+        inputs_embeds = model.embed_tokens(input_ids).transpose(0, 1).contiguous().transpose(0, 1)
+        recovered = model.reverse_embedding(inputs_embeds)
+        torch.testing.assert_close(recovered, input_ids)
+
+        bad_embeds = inputs_embeds.clone()
+        bad_embeds[0, 1, 2] += 1.0
+        with self.assertRaises(RuntimeError):
+            model.reverse_embedding(bad_embeds)
+
+        with torch.no_grad():
+            model.embed_tokens.weight[12].copy_(model.embed_tokens.weight[5])
+        with self.assertRaises(RuntimeError):
+            model.reverse_embedding(inputs_embeds)
+
+        # Zero-match at pos 0 + duplicate-match at pos 1 must not cancel out by global count
+        combined_embeds = model.embed_tokens(torch.tensor([[6, 5]], device=torch_device)).clone()
+        combined_embeds[0, 0, 2] += 1.0
+        with self.assertRaises(RuntimeError):
+            model.reverse_embedding(combined_embeds)
+
 
 class Qwen4ExpVisionText2TextModelTester(VLMModelTester):
     config_class = Qwen4ExpConfig

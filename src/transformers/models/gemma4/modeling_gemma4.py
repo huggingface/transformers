@@ -1719,22 +1719,21 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
         # from `inputs_embeds` only as other models (otherwise it would need the value from both embeddings)
         if input_ids is None:
             with torch.no_grad():
-                input_ids = (
-                    (
-                        inputs_embeds[:, :, None, :]
-                        == self.embed_tokens.weight[None, None, :, :] * self.config.hidden_size**0.5
-                    )
-                    .all(dim=3)
-                    .nonzero()[:, 2]
-                )
-                try:
-                    input_ids = input_ids.view(inputs_embeds.shape[:2])
-                except RuntimeError:
+                flat_embeds = inputs_embeds.reshape(-1, inputs_embeds.shape[-1])
+                weight = self.embed_tokens.weight
+                scale = self.embed_tokens.embed_scale.to(weight.dtype)
+                token_idx, vocab_idx = (flat_embeds[:, None, 0] == weight[None, :, 0] * scale).nonzero(as_tuple=True)
+                keep = flat_embeds[token_idx, -1] == weight[vocab_idx, -1] * scale
+                token_idx, vocab_idx = token_idx[keep], vocab_idx[keep]
+                exact = (flat_embeds[token_idx] == weight[vocab_idx] * scale).all(dim=-1)
+                token_idx, input_ids = token_idx[exact], vocab_idx[exact]
+                if not torch.equal(token_idx, torch.arange(flat_embeds.shape[0], device=token_idx.device)):
                     raise RuntimeError(
                         "It seems like you tried to call `forward` from `inputs_embeds` without providing `input_ids`, and that "
                         "the `inputs_embeds` you provided do not exactly match the embedding weights. Since Gemma4 needs to reverse "
                         "the embedding to compute another embedding, make sure you provide exact `inputs_embeds`"
                     )
+                input_ids = input_ids.view(inputs_embeds.shape[:2])
 
         return self.embed_tokens_per_layer(input_ids).reshape(
             *input_ids.shape,
