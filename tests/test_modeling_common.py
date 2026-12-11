@@ -120,7 +120,7 @@ from ._helpers import (
 )
 from .exporters.test_export import ExportTesterMixin
 from .generation.test_utils import GenerationTesterMixin as GenerationTesterMixin
-from .test_inputs_agnostic_mixin import InputAgnosticTesterMixin, TesterInterfaceMixin
+from .test_inputs_agnostic_mixin import InputAgnosticTesterMixin, SetupSanityTesterMixin
 
 
 if is_torch_available():
@@ -651,7 +651,7 @@ def _test_eager_matches_batched_and_grouped_inference(self, name, dtype):
 
 
 @require_torch
-class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterfaceMixin):
+class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityTesterMixin):
     model_tester = None
     all_model_classes = ()
     test_resize_embeddings = True
