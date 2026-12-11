@@ -102,6 +102,10 @@ class DeepseekVLV2ModelTest(VLMModelTest, unittest.TestCase):
     def test_bc_cache_name_forward(self):
         pass
 
+    @unittest.skip(reason="SDPA can't dispatch on flash due to unsupported head dims (MLA: v_head_dim != qk_head_dim)")
+    def test_sdpa_can_dispatch_on_flash(self):
+        pass
+
 
 @slow
 @require_torch
