@@ -51,7 +51,7 @@ quantization_config = HqqConfig(nbits=4, group_size=64)
 model = AutoModelForCausalLM.from_pretrained(
     "Qwen/Qwen3-0.6B",
     quantization_config=quantization_config,
-    device_map="cuda",
+    device_map="auto",
 )
 ```
 
