@@ -952,19 +952,12 @@ def hook_cached_tensor_meta(
 ) -> dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]]:
     """Runs a forward pass on a hooked model to get the meta-data of the model's cached tensors."""
     cache = HookedDummyCache()
-    # One sequence with the varlen kwargs of a generation step, so attention takes the same path as in generation (e.g.
-    # attention sinks under FA2 only run there)
-    cu_seq_lens = torch.tensor([0, num_tokens], dtype=torch.int32, device=model.device)
     with torch.no_grad():
         model(
             input_ids=torch.zeros((1, num_tokens), dtype=torch.long, device=model.device),
             position_ids=torch.arange(num_tokens, device=model.device).unsqueeze(0),
             attention_mask=None,
             cache=cache,
-            cu_seq_lens_q=cu_seq_lens,
-            cu_seq_lens_k=cu_seq_lens,
-            max_length_q=num_tokens,
-            max_length_k=num_tokens,
         )
     # [scratch] Mamba layers keep their SSM state in the model's dtype, as vLLM does: in float32, the 4 MiB state per layer
     # and request of Granite-4.0-H-Small lets about 50 requests fit next to its weights on an H100
