@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from ..utils import logging
 from ..utils.generic import GeneralInterface
-from ..utils.import_utils import is_torch_available, is_torch_distributed_available
+from ..utils.import_utils import is_cuda_stream_capturing, is_torch_available, is_torch_distributed_available
 from .parallel_utils import ALL_PARALLEL_STYLES, _use_local_dtensor_params
 
 
@@ -35,10 +35,17 @@ if is_torch_available():
     import torch
 
 if is_torch_distributed_available():
-    from torch.distributed import all_gather_into_tensor, all_to_all_single, get_process_group_ranks
+    from torch.distributed import (
+        ReduceOp,
+        all_gather_into_tensor,
+        all_reduce,
+        all_to_all_single,
+        get_process_group_ranks,
+    )
     from torch.distributed._functional_collectives import all_to_all_single_autograd
     from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
+    from ..integrations.deepep import deepep_combine, deepep_dispatch, load_deepep_kernel
     from .parallel_utils import _AllReduceBackward, _AllReduceForward, _WaitTensor
 
 
@@ -112,6 +119,29 @@ class MoEParamShard(ExpertParallelLayer):
             distribute_tensor(meta, mesh, [self.placement], src_data_rank=None),
             requires_grad=meta.requires_grad,
         )
+
+
+def _slice_over_tp(tp_mesh, *tensors):
+    """Each rank of a TP group keeps a disjoint slice of the batch the group shares (`AllToAllEP` shows why)."""
+    if tp_mesh.size() == 1:
+        return tensors
+    # Replicate -> Shard(0) is a local chunk (no communication); its backward all-gathers the row gradients.
+    return tuple(
+        DTensor.from_local(t, tp_mesh, [Replicate()], run_check=False).redistribute(tp_mesh, [Shard(0)]).to_local()
+        for t in tensors
+    )
+
+
+def _gather_over_tp(tp_mesh, output, num_tokens):
+    """Gathers the slices `_slice_over_tp` kept back into the batch of `num_tokens` the TP group shares."""
+    if tp_mesh.size() == 1:
+        return output
+    # Shard(0) -> Replicate is one all-gather of the row slices, uneven or empty ones too.
+    hidden_dim = output.size(-1)
+    output = DTensor.from_local(
+        output.contiguous(), tp_mesh, [Shard(0)], shape=(num_tokens, hidden_dim), stride=(hidden_dim, 1)
+    )
+    return output.full_tensor()
 
 
 class EPImplementation:
@@ -200,14 +230,9 @@ class AllToAllEP(EPImplementation):
         """Each (token, expert) pair to the expert's rank: the rows this rank's experts run on, their local expert ids
         and weights, and what `_combine_tokens` needs to bring the results back."""
         num_tokens = hidden_states.size(0)
-        if self.tp_mesh.size() > 1:
-            # Replicate -> Shard(0) is a local chunk (no communication); its backward all-gathers the row gradients.
-            hidden_states, top_k_index, top_k_weights = (
-                DTensor.from_local(t, self.tp_mesh, [Replicate()], run_check=False)
-                .redistribute(self.tp_mesh, [Shard(0)])
-                .to_local()
-                for t in (hidden_states, top_k_index, top_k_weights)
-            )
+        hidden_states, top_k_index, top_k_weights = _slice_over_tp(
+            self.tp_mesh, hidden_states, top_k_index, top_k_weights
+        )
         ep_group, ep_size = self.ep_mesh.get_group(), self.ep_mesh.size()
         num_top_k = top_k_index.size(-1)
 
@@ -246,17 +271,7 @@ class AllToAllEP(EPImplementation):
         token_outputs[state.order] = recv_out
         token_outputs = token_outputs.view(*state.top_k_weights.shape, hidden_dim)
         output = (token_outputs * state.top_k_weights.unsqueeze(-1)).sum(dim=1)
-        if self.tp_mesh.size() == 1:
-            return output
-        # Shard(0) -> Replicate is one all-gather of the row slices, uneven or empty ones too.
-        output = DTensor.from_local(
-            output.contiguous(),
-            self.tp_mesh,
-            [Shard(0)],
-            shape=(state.num_tokens, hidden_dim),
-            stride=(hidden_dim, 1),
-        )
-        return output.full_tensor()
+        return _gather_over_tp(self.tp_mesh, output, state.num_tokens)
 
 
 class AllReduceEP(EPImplementation):
@@ -291,6 +306,56 @@ class AllReduceEP(EPImplementation):
         local_index = torch.where(off_rank, self.num_local_experts, top_k_index % self.num_local_experts)
         expert_output = self.experts_forward(hidden_states, local_index, top_k_weights.masked_fill(off_rank, 0.0))
         return _AllReduceForward.apply(expert_output, ep_group)
+
+
+class DeepEP(AllToAllEP):
+    """
+    `AllToAllEP` with DeepEP's dispatch and combine (`kernels-community/deep-ep`). Each rank receives one row per
+    (token, local expert), with that row's routing weight, and the combine sums each token's rows back.
+
+    - Eagerly, DeepEP reads the received counts back to the host, like the all-to-all.
+    - Under CUDA graph capture or `torch.compile`, it skips that sync. The rows are sized for the worst case and the
+      unused ones are skipped by the experts, so decode captures in a CUDA graph. The ranks of the EP group must then
+      run batches of the same size.
+    - Every layer of an EP group shares one buffer, which grows with the batch. Warm up eagerly at the largest batch
+      before capturing or compiling with `fullgraph=True`.
+    - `transformers.integrations.deepep.destroy_deepep_buffers()` frees the buffers.
+    """
+
+    def __init__(self, experts: nn.Module, ep_mesh: DeviceMesh, tp_mesh: DeviceMesh):
+        super().__init__(experts, ep_mesh, tp_mesh)
+        load_deepep_kernel()
+
+    def _dispatch_tokens(self, hidden_states, top_k_index, top_k_weights):
+        num_tokens = hidden_states.size(0)
+        sync_free = torch.compiler.is_compiling() or is_cuda_stream_capturing()
+        # The most tokens a rank sends (the largest TP slice), the same on every rank: ranks holding different batches
+        # agree on it eagerly. Rounded up to a power of two, so batch sizes share a buffer.
+        tokens = max(1, -(-num_tokens // self.tp_mesh.size()))
+        if not (sync_free or self.shares_batch):
+            tokens = torch.tensor([tokens], device=hidden_states.device)
+            all_reduce(tokens, op=ReduceOp.MAX, group=self.ep_mesh.get_group())
+            tokens = int(tokens.item())
+        capacity = 1 << (tokens - 1).bit_length()
+        hidden_states, top_k_index, top_k_weights = _slice_over_tp(
+            self.tp_mesh, hidden_states, top_k_index, top_k_weights
+        )
+        tokens, expert_ids, weights, handle = deepep_dispatch(
+            hidden_states,
+            top_k_index,
+            top_k_weights,
+            self.ep_mesh.get_group(),
+            self.num_local_experts * self.ep_mesh.size(),
+            capacity,
+            cpu_sync=not sync_free,
+        )
+        # one slot per row: the experts run top-1 and apply the slot's routing weight, the combine only sums
+        tokens = tokens.to(hidden_states.dtype)
+        return tokens, expert_ids.unsqueeze(-1), weights.unsqueeze(-1).to(tokens.dtype), (handle, num_tokens)
+
+    def _combine_tokens(self, expert_output, state):
+        handle, num_tokens = state
+        return _gather_over_tp(self.tp_mesh, deepep_combine(expert_output, handle), num_tokens)
 
 
 def _uses_megamoe(experts: nn.Module) -> bool:
@@ -372,6 +437,7 @@ class EPImplementationInterface(GeneralInterface):
         "auto": AutoEP,
         "all_to_all": AllToAllEP,
         "all_reduce": AllReduceEP,
+        "deepep": DeepEP,
         "deepgemm_megamoe": MegaMoeEP,
     }
 

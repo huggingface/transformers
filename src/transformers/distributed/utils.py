@@ -83,6 +83,14 @@ def _get_torch_distributed_world_size() -> int:
     return torch.distributed.get_world_size()
 
 
+def get_process_group(group_name: str) -> torch.distributed.ProcessGroup:
+    """The process group registered under `group_name`. Custom ops take groups by name, like PyTorch's functional
+    collectives, and resolve them here."""
+    from torch.distributed.distributed_c10d import _resolve_process_group
+
+    return _resolve_process_group(group_name)
+
+
 def is_local_dist_rank_0() -> bool:
     return _is_torch_distributed_initialized() and int(os.environ.get("LOCAL_RANK", "-1")) == 0
 
