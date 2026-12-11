@@ -1203,7 +1203,6 @@ class WavLMForCTC(WavLMPreTrainedModel):
 class WavLMForSequenceClassification(WavLMPreTrainedModel):
     def __init__(self, config: WavLMConfig):
         super().__init__(config)
-        self.loss_type = "ForSequenceClassification"
 
         if hasattr(config, "add_adapter") and config.add_adapter:
             raise ValueError(

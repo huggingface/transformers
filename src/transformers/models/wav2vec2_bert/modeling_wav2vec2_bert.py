@@ -1147,7 +1147,6 @@ class Wav2Vec2BertForCTC(Wav2Vec2BertPreTrainedModel):
 class Wav2Vec2BertForSequenceClassification(Wav2Vec2BertPreTrainedModel):
     def __init__(self, config: Wav2Vec2BertConfig):
         super().__init__(config)
-        self.loss_type = "ForSequenceClassification"
 
         if hasattr(config, "add_adapter") and config.add_adapter:
             raise ValueError(

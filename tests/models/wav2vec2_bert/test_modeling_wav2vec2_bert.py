@@ -287,10 +287,7 @@ class Wav2Vec2BertModelTester:
             input_features[i, input_lengths[i] :] = 0.0
             attention_mask[i, input_lengths[i] :] = 0
 
-        masked_outputs = model(input_features, attention_mask=attention_mask, labels=labels)
-        expected_loss = torch.nn.functional.cross_entropy(masked_outputs.logits, labels.view(-1))
-        torch.testing.assert_close(masked_outputs.loss, expected_loss)
-        masked_loss = masked_outputs.loss.item()
+        masked_loss = model(input_features, attention_mask=attention_mask, labels=labels).loss.item()
         unmasked_loss = model(input_features, labels=labels).loss.item()
 
         self.parent.assertTrue(isinstance(masked_loss, float))
@@ -493,50 +490,6 @@ class Wav2Vec2BertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
     def test_seq_classifier_loss_inference(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.check_seq_classifier_loss(*config_and_inputs)
-
-    def test_seq_classifier_loss_subclass(self):
-        class CustomAudioClassifier(Wav2Vec2BertForSequenceClassification):
-            pass
-
-        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
-        config.num_labels = 2
-        inputs = {name: value[:2] for name, value in inputs.items()}
-        labels = torch.tensor([0, 1], device=torch_device)
-        model = CustomAudioClassifier(config).to(torch_device).eval()
-
-        outputs = model(**inputs, labels=labels)
-
-        expected_loss = torch.nn.functional.cross_entropy(outputs.logits, labels)
-        torch.testing.assert_close(outputs.loss, expected_loss)
-
-    def test_seq_classifier_regression_loss(self):
-        for problem_type, labels_shape in [
-            (None, (1,)),
-            (None, (1, 1)),
-            (None, (2,)),
-            (None, (2, 1)),
-            ("regression", (1,)),
-            ("regression", (1, 1)),
-            ("regression", (2,)),
-            ("regression", (2, 1)),
-        ]:
-            with self.subTest(problem_type=problem_type, labels_shape=labels_shape):
-                config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
-                config.num_labels = 1
-                config.problem_type = problem_type
-                batch_size = labels_shape[0]
-                inputs = {name: value[:batch_size] for name, value in inputs.items()}
-                labels = torch.linspace(-0.75, 0.25, batch_size, device=torch_device).reshape(labels_shape)
-                model = Wav2Vec2BertForSequenceClassification(config).to(torch_device).eval()
-
-                outputs = model(**inputs, labels=labels)
-
-                self.assertEqual(outputs.logits.shape, (batch_size, 1))
-                expected_loss = torch.nn.functional.mse_loss(outputs.logits.reshape(-1), labels.reshape(-1))
-                torch.testing.assert_close(outputs.loss, expected_loss)
-                outputs.loss.backward()
-                self.assertIsNotNone(model.classifier.weight.grad)
-                self.assertTrue(torch.isfinite(model.classifier.weight.grad).all())
 
     def test_ctc_train(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()

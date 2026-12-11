@@ -1223,7 +1223,6 @@ class UniSpeechForCTC(UniSpeechPreTrainedModel):
 class UniSpeechForSequenceClassification(UniSpeechPreTrainedModel):
     def __init__(self, config: UniSpeechConfig):
         super().__init__(config)
-        self.loss_type = "ForSequenceClassification"
 
         if hasattr(config, "add_adapter") and config.add_adapter:
             raise ValueError(

@@ -1651,7 +1651,6 @@ class Wav2Vec2ForCTC(Wav2Vec2PreTrainedModel):
 class Wav2Vec2ForSequenceClassification(Wav2Vec2PreTrainedModel):
     def __init__(self, config: Wav2Vec2Config):
         super().__init__(config)
-        self.loss_type = "ForSequenceClassification"
 
         if hasattr(config, "add_adapter") and config.add_adapter:
             raise ValueError(

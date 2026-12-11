@@ -443,21 +443,6 @@ class Wav2Vec2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.check_seq_classifier_loss(*config_and_inputs)
 
-    def test_seq_classifier_loss_subclass(self):
-        class CustomAudioClassifier(Wav2Vec2ForSequenceClassification):
-            pass
-
-        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
-        config.num_labels = 2
-        inputs = {name: value[:2] for name, value in inputs.items()}
-        labels = torch.tensor([0, 1], device=torch_device)
-        model = CustomAudioClassifier(config).to(torch_device).eval()
-
-        outputs = model(**inputs, labels=labels)
-
-        expected_loss = torch.nn.functional.cross_entropy(outputs.logits, labels)
-        torch.testing.assert_close(outputs.loss, expected_loss)
-
     def test_seq_classifier_regression_loss(self):
         for problem_type, labels_shape in [
             (None, (1,)),

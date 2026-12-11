@@ -1427,7 +1427,6 @@ class SEWDForCTC(SEWDPreTrainedModel):
 class SEWDForSequenceClassification(SEWDPreTrainedModel):
     def __init__(self, config: SEWDConfig):
         super().__init__(config)
-        self.loss_type = "ForSequenceClassification"
 
         if hasattr(config, "add_adapter") and config.add_adapter:
             raise ValueError(

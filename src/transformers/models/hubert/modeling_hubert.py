@@ -1030,7 +1030,6 @@ class HubertForCTC(HubertPreTrainedModel):
 class HubertForSequenceClassification(HubertPreTrainedModel):
     def __init__(self, config: HubertConfig):
         super().__init__(config)
-        self.loss_type = "ForSequenceClassification"
 
         if hasattr(config, "add_adapter") and config.add_adapter:
             raise ValueError(

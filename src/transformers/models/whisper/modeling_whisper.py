@@ -1288,7 +1288,6 @@ class WhisperForCausalLM(WhisperPreTrainedModel, GenerationMixin):
 class WhisperForAudioClassification(WhisperPreTrainedModel):
     def __init__(self, config: WhisperConfig):
         super().__init__(config)
-        self.loss_type = "ForAudioClassification"
 
         self.encoder = WhisperEncoder(config)
         num_layers = config.num_hidden_layers + 1  # transformer layers + input embeddings
