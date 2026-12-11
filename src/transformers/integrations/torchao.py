@@ -22,7 +22,7 @@ from transformers.utils.import_utils import get_current_accelerator, is_torch_av
 
 
 if is_torch_available():
-    from ..core_model_loading import QuantizationOp
+    from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name
 
 

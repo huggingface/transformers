@@ -24,7 +24,8 @@ if is_torch_available():
     import torch
     from torch import nn
 
-from ..core_model_loading import ConversionOps, QuantizationOp, _IdentityOp
+from ..core_model_loading import ConversionOps, _IdentityOp
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, on_device, should_convert_module
 
 
@@ -111,15 +112,19 @@ class Mxfp4Dequantize(QuantizationOp):
         **kwargs,
     ) -> dict[str, torch.Tensor]:
         proj = "gate_up_proj" if "gate_up_proj" in full_layer_name else "down_proj"
-        blocks = input_dict.get("weight", input_dict.get(f"{proj}_blocks"))
-        scales = input_dict.get("scales", input_dict.get(f"{proj}_scales"))
+        blocks = input_dict.get("_blocks", input_dict.get("weight", input_dict.get(f"{proj}_blocks")))
+        scales = input_dict.get("_scales", input_dict.get("scales", input_dict.get(f"{proj}_scales")))
         blocks = blocks[0] if isinstance(blocks, list) else blocks
         scales = scales[0] if isinstance(scales, list) else scales
 
         module, tensor_name = get_module_from_name(model, full_layer_name)
         dtype = getattr(module, tensor_name).dtype
         dequantized = dequantize_convertops(blocks, scales, dtype)
-        return {"": dequantized} if "weight" in input_dict else {full_layer_name: dequantized}
+        return (
+            {"": dequantized}
+            if ("_blocks" in input_dict or "weight" in input_dict)
+            else {full_layer_name: dequantized}
+        )
 
     @property
     def reverse_op(self) -> "ConversionOps":
@@ -139,8 +144,8 @@ class Mxfp4Deserialize(QuantizationOp):
         **kwargs,
     ) -> dict[str, torch.Tensor]:
         proj = "gate_up_proj" if "gate_up_proj" in full_layer_name else "down_proj"
-        blocks = input_dict.get("weight", input_dict.get(f"{proj}_blocks"))
-        scales = input_dict.get("scales", input_dict.get(f"{proj}_scales"))
+        blocks = input_dict.get("_blocks", input_dict.get("weight", input_dict.get(f"{proj}_blocks")))
+        scales = input_dict.get("_scales", input_dict.get("scales", input_dict.get(f"{proj}_scales")))
         blocks = blocks[0] if isinstance(blocks, list) else blocks
         scales = scales[0] if isinstance(scales, list) else scales
 

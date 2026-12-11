@@ -212,21 +212,20 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
 
         return Fp8Quantize(self.quantization_config)
 
-    # `weight` first: its converter takes `*.down_proj.weight` before the experts' own-name `down_proj` does
     serialized_names = {
-        "weight": {"weight": "weight", "scale": "weight_scale_inv", "activation_scale": "activation_scale"},
-        "gate_up_proj": {
-            "weight": "gate_up_proj",
-            "scale": "gate_up_proj_scale_inv",
-            "activation_scale": "gate_up_proj_activation_scale",
-        },
-        "down_proj": {
-            "weight": "down_proj",
-            "scale": "down_proj_scale_inv",
-            "activation_scale": "down_proj_activation_scale",
-        },
-        "w13_weight": {"weight": "w13_weight", "scale": "w13_weight_scale"},
-        "w2_weight": {"weight": "w2_weight", "scale": "w2_weight_scale"},
+        "weight": "weight",
+        "weight_scale_inv": "weight",
+        "activation_scale": "weight",
+        "gate_up_proj": "gate_up_proj",
+        "gate_up_proj_scale_inv": "gate_up_proj",
+        "gate_up_proj_activation_scale": "gate_up_proj",
+        "down_proj": "down_proj",
+        "down_proj_scale_inv": "down_proj",
+        "down_proj_activation_scale": "down_proj",
+        "w13_weight": "w13_weight",
+        "w13_weight_scale": "w13_weight",
+        "w2_weight": "w2_weight",
+        "w2_weight_scale": "w2_weight",
     }
 
     def get_load_operations(self):

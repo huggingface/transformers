@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from ..core_model_loading import QuantizationOp
+from ..quantizers.base import QuantizationOp
 from ..utils import is_torch_available, logging
 
 
@@ -40,7 +40,7 @@ class EetqQuantize(QuantizationOp):
         int8_weight = int8_weight.to(value_device)
         scales = scales.to(value_device)
 
-        return {"weight": int8_weight, "weight_scales": scales}
+        return {"": int8_weight, "_scales": scales}
 
 
 eetq_kernels_hub = None

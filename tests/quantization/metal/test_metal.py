@@ -428,13 +428,14 @@ class MetalConversionOpsTest(unittest.TestCase):
         return quantizer
 
     def test_metal_quantize_produces_correct_keys(self):
+        from transformers.core_model_loading import resolve_leaf
         from transformers.integrations.metal_quantization import MetalQuantize
 
         quantizer = self._make_quantizer()
         op = MetalQuantize(quantizer)
         weight = torch.randn(64, 256)
         result = op.convert({"": weight})
-        resolved = {quantizer.resolve_key("model.layer.weight", comp): t for comp, t in result.items()}
+        resolved = {resolve_leaf("model.layer.weight", comp): t for comp, t in result.items()}
         self.assertIn("model.layer.weight", resolved)
         self.assertIn("model.layer.scales", resolved)
         self.assertIn("model.layer.qbiases", resolved)

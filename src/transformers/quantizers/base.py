@@ -501,9 +501,11 @@ class HfQuantizer(ABC):
         if hasattr(self, "map_module_to_quantizer"):
             self.map_module_to_quantizer(model, weight_mapping)
         if self.pre_quantized and self.checkpoint_renames:
+            import re
+
             model_leaves = {name.rpartition(".")[2] for name, _ in model.named_parameters()}
             renames = [
-                WeightRenaming(rf"\.{src.replace('.', r'\.')}$", f".{dst}")
+                WeightRenaming(rf"\.{re.escape(src)}$", f".{dst}")
                 for src, dst in self.checkpoint_renames.items()
                 if src not in model_leaves
             ]

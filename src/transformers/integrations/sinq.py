@@ -18,7 +18,7 @@ from typing import Any
 
 from transformers.utils import is_torch_available, logging
 
-from ..core_model_loading import QuantizationOp
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name
 
 
@@ -80,6 +80,8 @@ class SinqDeserialize(QuantizationOp):
     The returned dict is {} because we load directly into the module.
     """
 
+    skip_components: tuple[str, ...] = ()
+
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
@@ -94,9 +96,9 @@ class SinqDeserialize(QuantizationOp):
             if isinstance(v, list):
                 input_dict[k] = v[0]
 
-        W_q = input_dict.get(".W_q")
-        meta = input_dict.get(".meta")
-        bias = input_dict.get(".bias")
+        W_q = input_dict.get("W_q")
+        meta = input_dict.get("meta")
+        bias = input_dict.get("bias")
 
         # Fallback path: if W_q or meta is missing, this is not a valid SINQ checkpoint.
         # Return the tensor as-is so standard HF weight loading can handle it.

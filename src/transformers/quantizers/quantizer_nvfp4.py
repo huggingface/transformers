@@ -138,39 +138,29 @@ class NVFP4HfQuantizer(HfQuantizer):
 
     # Unique component keys per format role (`input_scale` and `outer_scale_denominator` stay distinct)
     serialized_names = {
-        "weight": {
-            "weight": "weight",
-            "scale": "weight_scale",
-            "scale_2": "weight_scale_2",
-            "input_scale": "input_scale",
-            "sf": "weight_sf",
-        },
-        "gate_up_proj": {
-            "weight": "gate_up_proj",
-            "scale": "gate_up_proj_scale",
-            "scale_2": "gate_up_proj_scale_2",
-            "input_scale": "gate_up_proj_input_scale",
-            "sf": "gate_up_proj_sf",
-        },
-        "down_proj": {
-            "weight": "down_proj",
-            "scale": "down_proj_scale",
-            "scale_2": "down_proj_scale_2",
-            "input_scale": "down_proj_input_scale",
-            "sf": "down_proj_sf",
-        },
-        "w13_weight": {
-            "weight": "w13_weight",
-            "scale": "w13_weight_scale",
-            "scale_2": "w13_weight_amax",
-            "outer_scale_denominator": "w13_weight_outer_scale_denominator",
-        },
-        "w2_weight": {
-            "weight": "w2_weight",
-            "scale": "w2_weight_scale",
-            "scale_2": "w2_weight_amax",
-            "outer_scale_denominator": "w2_weight_outer_scale_denominator",
-        },
+        "weight": "weight",
+        "weight_scale": "weight",
+        "weight_scale_2": "weight",
+        "input_scale": "weight",
+        "weight_sf": "weight",
+        "gate_up_proj": "gate_up_proj",
+        "gate_up_proj_scale": "gate_up_proj",
+        "gate_up_proj_scale_2": "gate_up_proj",
+        "gate_up_proj_input_scale": "gate_up_proj",
+        "gate_up_proj_sf": "gate_up_proj",
+        "down_proj": "down_proj",
+        "down_proj_scale": "down_proj",
+        "down_proj_scale_2": "down_proj",
+        "down_proj_input_scale": "down_proj",
+        "down_proj_sf": "down_proj",
+        "w13_weight": "w13_weight",
+        "w13_weight_scale": "w13_weight",
+        "w13_weight_amax": "w13_weight",
+        "w13_weight_outer_scale_denominator": "w13_weight",
+        "w2_weight": "w2_weight",
+        "w2_weight_scale": "w2_weight",
+        "w2_weight_amax": "w2_weight",
+        "w2_weight_outer_scale_denominator": "w2_weight",
     }
 
     def get_load_operations(self):

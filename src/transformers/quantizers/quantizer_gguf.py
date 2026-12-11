@@ -188,7 +188,7 @@ class GgufHfQuantizer(HfQuantizer):
         model._weight_conversions = None
         return model
 
-    serialized_names = {"weight": {"weight": "weight"}}
+    serialized_names = {"weight": "weight"}
 
     def get_load_operations(self):
         """The dequantize op unpacks GGUF blocks and casts to the model's dtype.

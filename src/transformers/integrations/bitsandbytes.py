@@ -1,6 +1,6 @@
 import inspect
 
-from ..core_model_loading import QuantizationOp
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, should_convert_module
 from ..utils import (
     get_available_devices,
@@ -54,7 +54,7 @@ class Bnb4bitQuantize(QuantizationOp):
         old_value = model.get_parameter_or_buffer(full_layer_name)
         new_value = bnb.nn.Params4bit(value, requires_grad=False, **old_value.__dict__).to(value.device)
         module._is_hf_initialized = True
-        return {"weight": new_value}
+        return {"": new_value}
 
 
 class Bnb4bitDeserialize(QuantizationOp):
@@ -74,22 +74,19 @@ class Bnb4bitDeserialize(QuantizationOp):
         if len(input_dict) == 1:
             return input_dict
 
-        for key, value in input_dict.items():
-            if isinstance(value, list):
-                input_dict[key] = value[0]
-
-        key_weight = "weight"
-        weight = input_dict.pop(key_weight)
+        unwrapped = {key: (value[0] if isinstance(value, list) else value) for key, value in input_dict.items()}
+        weight = unwrapped.pop("", unwrapped.pop("weight", None))
+        stats = {f"weight{k}" if k.startswith(".") else k: v for k, v in unwrapped.items()}
         module, _ = get_module_from_name(model, full_layer_name)
         new_value = bnb.nn.Params4bit.from_prequantized(
             data=weight,
-            quantized_stats=input_dict,
+            quantized_stats=stats,
             requires_grad=False,
             device=weight.device,
             module=module,
         )
         module._is_hf_initialized = True
-        return {key_weight: new_value}
+        return {"": new_value}
 
 
 class Bnb8bitQuantize(QuantizationOp):
@@ -116,7 +113,7 @@ class Bnb8bitQuantize(QuantizationOp):
         params_kwargs = model.get_parameter_or_buffer(full_layer_name).__dict__
         params_kwargs.pop("SCB", None)
         new_value = bnb.nn.Int8Params(value.to("cpu"), requires_grad=False, **params_kwargs).to(value_device)
-        return {"weight": new_value}
+        return {"": new_value}
 
 
 class Bnb8bitDeserialize(QuantizationOp):
@@ -144,13 +141,12 @@ class Bnb8bitDeserialize(QuantizationOp):
 
         module, _ = get_module_from_name(model, full_layer_name)
 
-        key_weight = "weight"
-        weight = input_dict[key_weight]
+        weight = input_dict.get("", input_dict.get("weight"))
         kwargs = model.get_parameter_or_buffer(full_layer_name).__dict__
         kwargs["SCB"] = input_dict["SCB"]
         new_value = bnb.nn.Int8Params(weight, requires_grad=False, **kwargs).to(weight.device)
         module._is_hf_initialized = True
-        return {key_weight: new_value}
+        return {"": new_value}
 
 
 def replace_with_bnb_linear(

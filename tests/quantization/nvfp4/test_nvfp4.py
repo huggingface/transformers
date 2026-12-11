@@ -158,10 +158,11 @@ class NVFP4IntegrationTest(unittest.TestCase):
 
     @patch("transformers.integrations.nvfp4.load_nvfp4_kernel")
     def test_quantize_produces_all_buffers(self, mock_load):
+        from transformers.core_model_loading import resolve_leaf
+
         mock_load.side_effect = _fake_kernel
-        quantizer = NVFP4HfQuantizer(NVFP4Config())
         output = NVFP4Quantize(torch.device("cpu")).convert({"": torch.randn(32, 64)})
-        resolved = {quantizer.resolve_key("model.proj.weight", comp): t for comp, t in output.items()}
+        resolved = {resolve_leaf("model.proj.weight", comp): t for comp, t in output.items()}
         self.assertEqual(
             set(resolved),
             {
@@ -175,19 +176,21 @@ class NVFP4IntegrationTest(unittest.TestCase):
 
     @patch("transformers.integrations.nvfp4.load_nvfp4_kernel")
     def test_modelopt_checkpoint_round_trip(self, mock_load):
+        from transformers.core_model_loading import resolve_leaf
+
         mock_load.side_effect = _fake_kernel
         weight = torch.randn(128, 64)
         packed, weight_scale, weight_scale_2 = _modelopt_quantize(weight)
         checkpoint = {
-            "weight": packed,
-            "scale": weight_scale,
-            "scale_2": weight_scale_2,
+            "": packed,
+            "_scale": weight_scale,
+            "_scale_2": weight_scale_2,
             "input_scale": torch.tensor(1 / 448),
         }
 
         quantizer = NVFP4HfQuantizer(NVFP4Config())
         deserialized = NVFP4Deserialize(quantizer).convert(dict(checkpoint))
-        buffers = {quantizer.resolve_key("weight", comp): tensor for comp, tensor in deserialized.items()}
+        buffers = {resolve_leaf("weight", comp): tensor for comp, tensor in deserialized.items()}
         self.assertEqual(set(buffers), set(NVFP4Linear(64, 128).state_dict()))
 
         model = SimpleNamespace(get_parameter_or_buffer=lambda name: torch.empty(0))

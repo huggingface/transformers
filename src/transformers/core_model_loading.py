@@ -80,12 +80,14 @@ def build_glob_alternation(
 
 def resolve_leaf(name: str, component: str) -> str:
     """Re-attach a variant component (`bias`, `_scale_inv`, `.absmax`, `SCB`, ...) onto canonical `name`."""
-    if not component or "." not in name:
+    if not component:
         return name
     if component.startswith(("_", ".")):
         return f"{name}{component}"
-    prefix, _, leaf = name.rpartition(".")
-    return name if component == leaf else f"{prefix}.{component}"
+    prefix, dot, leaf = name.rpartition(".")
+    if component == leaf:
+        return name
+    return f"{prefix}.{component}" if dot else component
 
 
 def split_variant(key: str, variants: dict[str, str], multi_dot: tuple[str, ...] = ()) -> tuple[str, str]:

@@ -138,8 +138,8 @@ class FPQuantHfQuantizer(HfQuantizer):
 
     @property
     def serialized_names(self):
-        name = ".dqweight" if self.quantization_config.pseudoquantization else ".qweight"
-        return {name: {name: name}}
+        name = "dqweight" if self.quantization_config.pseudoquantization else "qweight"
+        return {name: name}
 
     def get_load_operations(self):
         from ..integrations.fp_quant import FpQuantDeserialize

@@ -1,4 +1,4 @@
-from ..core_model_loading import QuantizationOp
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name
 from ..utils import is_torch_available, logging
 
@@ -293,10 +293,10 @@ class BitNetDeserialize(QuantizationOp):
         full_layer_name: str | None = None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
-        weight = input_dict["weight"]
+        key, weight = next(iter(input_dict.items()))
         weight = weight[0] if isinstance(weight, list) else weight
         module, _ = get_module_from_name(model, full_layer_name)
         # packed checkpoints hold VALUES_PER_ITEM ternary rows per stored row
         if isinstance(module, AutoBitLinear) and weight.shape[0] * VALUES_PER_ITEM == module.out_features:
             weight = unpack_weights(weight.to(torch.uint8), dtype=module.weight.dtype)
-        return {"weight": weight}
+        return {key: weight}

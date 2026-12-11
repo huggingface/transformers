@@ -128,7 +128,7 @@ class BitNetHfQuantizer(HfQuantizer):
             and self.quantization_config.quantization_mode == "online"
         )
 
-    serialized_names = {"weight": {"weight": "weight"}}
+    serialized_names = {"weight": "weight"}
 
     def get_load_operations(self):
         from ..integrations.bitnet import BitNetDeserialize

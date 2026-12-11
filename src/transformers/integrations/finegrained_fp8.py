@@ -23,7 +23,8 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 from ..activations import ACT2FN
-from ..core_model_loading import ConversionOps, QuantizationOp, _IdentityOp
+from ..core_model_loading import ConversionOps, _IdentityOp, resolve_leaf
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name
 from ..utils import logging
 from ..utils.import_utils import is_kernels_available
@@ -969,7 +970,7 @@ class Fp8Quantize(QuantizationOp):
         if len(quantized_dict) == 1:
             return {"": next(iter(quantized_dict.values()))}
         quantized, inv_scales = quantized_dict.values()
-        return {"weight": quantized, "scale": inv_scales}
+        return {"": quantized, "_scale_inv": inv_scales}
 
     @property
     def reverse_op(self) -> ConversionOps:
@@ -986,11 +987,7 @@ class Fp8Deserialize(QuantizationOp):
         for component, value in input_dict.items():
             value = value[0] if isinstance(value, list) else value
             value = value.flatten(1) if value.ndim == 4 else value
-            final_key = (
-                self.hf_quantizer.resolve_key(full_layer_name, component)
-                if component and self.hf_quantizer is not None
-                else full_layer_name
-            )
+            final_key = resolve_leaf(full_layer_name, component)
             param = None
             if model is not None:
                 try:
@@ -1096,9 +1093,13 @@ class Fp8Dequantize(QuantizationOp):
         **kwargs,
     ) -> dict[str, torch.Tensor]:
         output_dtype = self._get_target_dtype(model, full_layer_name, target_layer_name)
-        quantized = input_dict.get("weight", next(iter(input_dict.values())))
+        quantized = input_dict.get("", input_dict.get("weight", next(iter(input_dict.values()))))
         quantized = quantized[0] if isinstance(quantized, list) else quantized
-        scales = input_dict.get("scale", input_dict.get("weight_scale_inv"))
+        scales = (
+            input_dict.get("_scale_inv")
+            if "_scale_inv" in input_dict
+            else input_dict.get("_scale", input_dict.get("scale", input_dict.get("weight_scale_inv")))
+        )
         if scales is not None:
             scales = scales[0] if isinstance(scales, list) else scales
             return {"": self._dequantize_one(quantized, scales, output_dtype=output_dtype)}

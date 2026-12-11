@@ -156,7 +156,7 @@ class Bnb8BitHfQuantizer(HfQuantizer):
 
         return Bnb8bitQuantize(self)
 
-    serialized_names = {"weight": {"weight": "weight", "SCB": "SCB", "weight_format": "weight_format"}}
+    serialized_names = {"weight": "weight", "SCB": "weight", "weight_format": "weight"}
 
     def get_load_operations(self):
         from ..integrations.bitsandbytes import Bnb8bitDeserialize

@@ -15,7 +15,7 @@
 from functools import lru_cache
 
 from ..activations import ACT2FN
-from ..core_model_loading import QuantizationOp
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, on_device, should_convert_module
 from ..utils import (
     is_accelerate_available,
@@ -99,7 +99,7 @@ class FbgemmFp8Quantize(QuantizationOp):
                 new_value, weight_scale = quantize_fp8_per_row(value)
             weight_scale = torch.nn.Parameter(weight_scale.view(weight_scale.shape[0], 1))
 
-        return {"weight": torch.nn.Parameter(new_value), "scale": weight_scale}
+        return {"": torch.nn.Parameter(new_value), "_scale": weight_scale}
 
 
 class FbgemmFp8Linear(torch.nn.Linear):
