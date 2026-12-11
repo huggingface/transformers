@@ -24,7 +24,7 @@ logger = logging.get_logger(__name__)
 
 
 # Kept for BC because the model had subconfigs holding attn/ffn module params
-_ATTN_FIELDS = ("attn_pdrop", "clip_qkv", "kv_n_heads")
+_ATTN_FIELDS = ("attn_pdrop", "clip_qkv", "kv_n_heads", "rope_theta")
 _FFN_FIELDS = (
     "ffn_act_fn",
     "ffn_hidden_size",
@@ -90,7 +90,6 @@ class DbrxConfig(PreTrainedConfig):
         "hidden_size": "d_model",
         "num_hidden_layers": "n_layers",
         "max_position_embeddings": "max_seq_len",
-        "num_key_value_heads": "kv_n_heads",
     }
 
     d_model: int | None = 2048
