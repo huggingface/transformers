@@ -1434,7 +1434,7 @@ class MTPCandidateGenerator(CandidateGenerator):
             self.model_kwargs_overrides["tie_last_hidden_states"] = False
 
         # Create the mtp cache and allow it to keep its past before we crop it
-        self.mtp_cache = MtpCache(config=main_model.config.get_mtp_config())
+        self.mtp_cache = MtpCache(config=self.mtp_model.config)
         self.mtp_cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens)
 
         # Save those to know how to decode mtp tokens

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from .configuration_utils import PreTrainedConfig
+from .integrations.heterogeneity.cache_utils import get_generic_heterogeneous_modeling_cache_layer_types
 from .utils import (
     is_hqq_available,
     is_optimum_quanto_available,
@@ -2027,6 +2028,9 @@ class Cache:
         """Returns the sequence length of the cache for the given layer."""
         if layer_idx >= len(self.layers):
             return 0
+        # A `DummyLayer` has no length, so use the first layer that has one
+        if isinstance(self.layers[layer_idx], DummyLayer):
+            layer_idx = self.is_dummy.index(False)
         return self.layers[layer_idx].get_seq_length()
 
     def get_max_length(self, layer_idx: int | None = None) -> int:
@@ -2268,6 +2272,10 @@ def get_layer_types_and_kwargs(config: PreTrainedConfig) -> tuple[list[str], lis
 
     # Some models may have "moe" or "mlp" as layer_type, for layer that do not need any attention - replace them with "dummy"
     layer_types = ["dummy" if layer_type in ("moe", "mlp") else layer_type for layer_type in layer_types]
+
+    # Support generic heterogeneous modeling, in which skips can leave some of a layer's caches without writers
+    if config.used_for_generic_heterogeneous_modeling:
+        layer_types = get_generic_heterogeneous_modeling_cache_layer_types(config, layer_types)
 
     # Prepare additional kwargs that may be needed to __init__ each cache layer
     per_layer_kwargs = []
@@ -2521,13 +2529,13 @@ class QuantizedCache(Cache):
 
         config = config.get_text_config(decoder=True)
         layer_types, _ = get_layer_types_and_kwargs(config)
-        invalid_layer_types = set(layer_types) - {"full_attention"}
+        invalid_layer_types = set(layer_types) - {"full_attention", "dummy"}
         if len(invalid_layer_types) > 0:
             raise ValueError(
                 "`QuantizedCache` is only supported for models with only full attention layers. We found the following invalid layer "
                 f"types: {invalid_layer_types}"
             )
-        layers = [layer_class(**layer_kwargs) for _ in range(config.num_hidden_layers)]
+        layers = [DummyLayer() if layer_type == "dummy" else layer_class(**layer_kwargs) for layer_type in layer_types]
         super().__init__(layers=layers)
 
 
