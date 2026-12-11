@@ -6240,6 +6240,7 @@ class TokenHealingTestCase(unittest.TestCase):
             ("nothing_to_heal", "I read a book about", "I read a book about"),
             ("single_token", "I", "I"),
             ("empty_prompt", "", ""),
+            ("space_prefixed_tail", "I love New Yor", "I love New York"),
         ]
     )
     def test_prompts(self, name, input, expected):
