@@ -3994,7 +3994,7 @@ class GenerationMixin(ContinuousMixin):
         if cache is None:
             raise RuntimeError("Assisted decoding requires a cache")
         # Make sure we can record past on the cache, before deciding below whether the forward can be compiled
-        # Note that the number of recurrent states to keep will be set dynamically below, as it cam change each iteration
+        # Note that the number of recurrent states to keep will be set dynamically below, as it can change each iteration
         cache.activate_past_recording()
 
         # Same tensor the stopping criteria are built from

@@ -6213,13 +6213,13 @@ class GenerationIntegrationTests(unittest.TestCase):
         assistant_model.generation_config.num_assistant_tokens_schedule = "heuristic"
         assistant_model.generation_config.assistant_confidence_threshold = 0.0
 
-        # The bias makes both models continue the prompt with 11, 12, 13 (and 14 if one candidate is accepted), so the
-        # first round accepts its 2 candidates and the schedule drafts 4 in the next one, where the models disagree after
-        # the biased tokens
         input_ids = torch.tensor([[4, 5, 6, 7, 8, 9, 10]], device=torch_device)
         kwargs = {
             "max_new_tokens": 8,
             "do_sample": False,
+            # The bias makes both models continue the prompt with 11, 12, 13 (and 14 if one candidate is accepted), so the
+            # first round accepts its 2 candidates and the schedule drafts 4 in the next one, where the models disagree after
+            # the biased tokens
             "sequence_bias": {(token, token + 1): 100.0 for token in range(10, 13 + num_accepted)},
             "output_logits": True,
             "return_dict_in_generate": True,
