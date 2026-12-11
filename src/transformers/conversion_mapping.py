@@ -121,6 +121,8 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "llava_next_video": "llava_next",
     "llava_onevision": "llava_next",
     "pi05": "pi0",
+    "kolibri1": "bienenelfe1",
+    "kolibri1_1": "bienenelfe1_1",
     # class-based mappings
     "AriaModel": "LlavaModel",
     "PaliGemmaModel": "LlavaModel",
@@ -1641,6 +1643,18 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(source_patterns=r"\.self_attn\.norm_q\.", target_patterns=".self_attn.q_norm."),
             WeightRenaming(source_patterns=r"\.self_attn\.norm_k\.", target_patterns=".self_attn.k_norm."),
         ],
+        "phi3_v": [
+            WeightRenaming(r"^model\.vision_embed_tokens\.img_processor\.", "model.vision_tower."),
+            WeightRenaming(
+                r"^model\.vision_embed_tokens\.img_projection\.0\.", "model.multi_modal_projector.linear_1."
+            ),
+            WeightRenaming(
+                r"^model\.vision_embed_tokens\.img_projection\.2\.", "model.multi_modal_projector.linear_2."
+            ),
+            WeightRenaming(r"^model\.vision_embed_tokens\.sub_GN", "model.multi_modal_projector.image_newline"),
+            WeightRenaming(r"^model\.vision_embed_tokens\.glb_GN", "model.multi_modal_projector.image_separator"),
+            WeightRenaming(r"^model\.(embed_tokens|layers|norm)\.", r"model.language_model.\1."),
+        ],
         "phimoe": [
             WeightRenaming(".block_sparse_moe.", ".mlp."),
             WeightRenaming(".gate.weight", ".router.weight"),
@@ -2581,13 +2595,13 @@ def _build_checkpoint_conversion_mapping():
     mapping["exaone_moe"] = mapping["qwen2_moe"].copy()
     mapping["exaone_moe"] += [WeightRenaming("mlp.e_score_correction_bias", "mlp.gate.e_score_correction_bias")]
 
-    mapping["kolibri1"] = mapping["qwen2_moe"].copy()
-    mapping["kolibri1"] += [
+    mapping["bienenelfe1"] = mapping["qwen2_moe"].copy()
+    mapping["bienenelfe1"] += [
         WeightRenaming("moe.router.expert_bias", "mlp.gate.e_score_correction_bias"),
         WeightRenaming("post_attn_norm", "post_self_attn_layernorm"),
         WeightRenaming("post_ffn_norm", "post_mlp_layernorm"),
     ]
-    mapping["kolibri1_1"] = mapping["kolibri1"].copy()
+    mapping["bienenelfe1_1"] = mapping["bienenelfe1"].copy()
 
     mapping["mimo_v2_flash"] = mapping["qwen2_moe"].copy()
     mapping["mimo_v2_flash"] += [
