@@ -876,9 +876,9 @@ class Lfm3AudioAudioModel(Lfm3AudioPreTrainedModel):
             "sliding_attention": lambda: create_sliding_window_causal_mask(**mask_kwargs),
             "conv": lambda: create_recurrent_attention_mask(**mask_kwargs),
         }
-        causal_mask_mapping = {}
-        for layer_type in set(self.config.layer_types):
-            causal_mask_mapping[layer_type] = mask_creation_functions[layer_type]()
+        causal_mask_mapping = {
+            layer_type: mask_creation_functions[layer_type]() for layer_type in set(self.config.layer_types)
+        }
 
         hidden_states = inputs_embeds
         position_embeddings = {

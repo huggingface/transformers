@@ -15,7 +15,6 @@
 import copy
 from collections.abc import Iterator
 from dataclasses import dataclass
-from enum import IntEnum
 from typing import Any
 
 import torch
@@ -90,34 +89,21 @@ class Lfm3AudioWindowedRepetitionPenaltyLogitsProcessor(LogitsProcessor):
         return padded.scatter(1, past, score)[:, :num_codes]
 
 
-class Lfm3AudioOutputPhase(IntEnum):
-    # text tokens
-    TEXT = 0
-    # speech frames, opened by `<|audio_start|>`
-    SPEECH = 1
-    # text tokens of an interleaved block, opened by `<|mixed_start|>`
-    INTERLEAVED_TEXT = 2
-    # speech frames of an interleaved block
-    INTERLEAVED_SPEECH = 3
-    # speech frames after `<|text_end|>` closed the text of an interleaved answer
-    INTERLEAVED_TAIL = 4
-
-
-class Lfm3AudioOutputPhases:
+class Lfm3AudioPhaseTracker:
     """
-    Tracks, for each row of the batch, what the next generation step emits: a text token or a speech frame.
+    Per row, whether next step writes text token (text head) or speech frame (`<|audio_out|>` + depth decoder codes):
+    `speaking`. Set from prompt's last token.
 
-    Every step of the generation loop appends one position to each row. In a text phase the position is a token sampled
-    from the text head. In a speech phase it is the `<|audio_out|>` placeholder, and the depth decoder samples the
-    frame of codes that goes with it. `phase` holds the [`Lfm3AudioOutputPhase`] of each row and `update` moves it
-    after each step:
+    After each step, `_sample` calls `update`, which:
 
-    - `TEXT` (text): `<|audio_start|>` -> `SPEECH`, `<|mixed_start|>` -> `INTERLEAVED_TEXT`.
-    - `SPEECH` (speech): end-of-audio frame -> `TEXT`.
-    - `INTERLEAVED_TEXT` (text) / `INTERLEAVED_SPEECH` (speech): `interleaved_n_text` tokens, then
-      `interleaved_n_audio` frames, and again. `slots_left` counts what is left of the current run.
-      `<|text_end|>` in a text run -> `INTERLEAVED_TAIL`, end-of-audio frame -> `TEXT`.
-    - `INTERLEAVED_TAIL` (speech): the text is over, frames until an end-of-audio frame -> `TEXT`.
+    1. moves `speaking` from the written tokens:
+       - `<|audio_start|>`: speech until end-of-audio frame
+       - `<|mixed_start|>`: interleaved runs (`interleaved_n_text` tokens, `interleaved_n_audio` frames) until
+         `<|text_end|>`, then speech until end-of-audio frame
+       - else: text
+
+    2. returns rows that just wrote `<|text_end|>` in an interleaved answer: `<|text_end|>` is an end-of-sequence
+       token, but these rows still have speech to write, so `_sample` does not stop them.
     """
 
     def __init__(self, config, input_ids: torch.LongTensor, audio_input_ids: torch.Tensor | None):
@@ -129,88 +115,68 @@ class Lfm3AudioOutputPhases:
         self.interleaved_n_text = config.interleaved_n_text
         self.interleaved_n_audio = config.interleaved_n_audio
 
-        self.phase = self._prompt_phases(input_ids, audio_input_ids)
-        self.slots_left = torch.full_like(self.phase, self.interleaved_n_text)
+        batch_size = input_ids.shape[0]
+        self.speaking = torch.zeros(batch_size, dtype=torch.bool, device=input_ids.device)
+        self.interleaved = torch.zeros_like(self.speaking)
+        self.slots_left = torch.full((batch_size,), self.interleaved_n_text, device=input_ids.device)
+        # empty with `generate(inputs_embeds=...)`: plain text
+        if input_ids.shape[1]:
+            self._init_from_prompt(input_ids, audio_input_ids)
 
-    def _prompt_phases(self, input_ids: torch.LongTensor, audio_input_ids: torch.Tensor | None) -> torch.LongTensor:
-        """Phase per row, from the prompt's last token."""
-        if input_ids.shape[1] == 0:
-            return input_ids.new_full((input_ids.shape[0],), Lfm3AudioOutputPhase.TEXT)
-
+    def _init_from_prompt(self, input_ids: torch.LongTensor, audio_input_ids: torch.Tensor | None):
         last = input_ids[:, -1]
-        speaking = last == self.audio_start_token_id
+        self.interleaved = last == self.mixed_start_token_id
+        self.speaking = last == self.audio_start_token_id
+
+        # prompt ending on a speech frame: speech goes on, unless it is the end-of-audio frame
+        ends_on_frame = last == self.audio_out_token_id
         if audio_input_ids is not None and audio_input_ids.shape[0]:
-            # prompt ending on an end-of-audio frame: back to text
             counts = (input_ids == self.audio_out_token_id).sum(-1)
             last_frame = (counts.cumsum(0) - 1).clamp_min(0)
-            terminal = (counts > 0) & (audio_input_ids[last_frame] == self.audio_eos_code).any(-1)
-            speaking |= (last == self.audio_out_token_id) & ~terminal
-        else:
-            speaking |= last == self.audio_out_token_id
-
-        phases = torch.where(
-            last == self.mixed_start_token_id, Lfm3AudioOutputPhase.INTERLEAVED_TEXT, Lfm3AudioOutputPhase.TEXT
-        )
-        return torch.where(speaking, Lfm3AudioOutputPhase.SPEECH, phases)
+            ends_on_frame &= ~(audio_input_ids[last_frame] == self.audio_eos_code).any(-1)
+        self.speaking |= ends_on_frame
 
     def any_speech(self) -> bool:
-        """Whether a row speaks or will (an interleaved block always does)."""
-        return bool((self.phase != Lfm3AudioOutputPhase.TEXT).any())
-
-    def speaking_rows(self) -> torch.BoolTensor:
-        return (
-            (self.phase == Lfm3AudioOutputPhase.SPEECH)
-            | (self.phase == Lfm3AudioOutputPhase.INTERLEAVED_SPEECH)
-            | (self.phase == Lfm3AudioOutputPhase.INTERLEAVED_TAIL)
-        )
+        """Whether a row speaks or will (an interleaved answer always does)."""
+        return bool((self.speaking | self.interleaved).any())
 
     def update(
         self, next_tokens: torch.LongTensor, active: torch.BoolTensor, terminal: torch.BoolTensor
     ) -> torch.BoolTensor:
         """
-        Moves each row to the phase of its next step.
+        Moves each row past the token it wrote at this step.
 
         Args:
             next_tokens (`torch.LongTensor` of shape `(batch_size,)`):
-                The tokens appended at this step: the sampled text token, or `<|audio_out|>` for a speech frame.
+                The tokens written at this step: the sampled text token, or `<|audio_out|>` for a speech frame.
             active (`torch.BoolTensor` of shape `(batch_size,)`):
-                Rows that are still generating. The others keep their phase.
+                Rows that are still generating. The others keep their state.
             terminal (`torch.BoolTensor` of shape `(batch_size,)`):
-                Rows whose speech frame of this step is the end-of-audio frame: they go back to `TEXT`.
+                Rows whose frame of this step is the end-of-audio frame: back to plain text.
 
         Returns:
-            `torch.BoolTensor` of shape `(batch_size,)`: rows whose `<|text_end|>` closed the text of an interleaved
+            `torch.BoolTensor` of shape `(batch_size,)`: rows whose `<|text_end|>` ended the text of an interleaved
             answer at this step.
         """
-        phase = self.phase
-        # markers open a block from plain text only
-        in_text = active & (phase == Lfm3AudioOutputPhase.TEXT)
-        opens_speech = in_text & (next_tokens == self.audio_start_token_id)
-        opens_block = in_text & (next_tokens == self.mixed_start_token_id)
+        writes_text = active & ~self.speaking
+        # markers open speech or an interleaved answer from plain text only
+        plain_text = writes_text & ~self.interleaved
+        opens_speech = plain_text & (next_tokens == self.audio_start_token_id)
+        opens_interleaved = plain_text & (next_tokens == self.mixed_start_token_id)
+        # `<|text_end|>` ends the text of an interleaved answer: frames until the end-of-audio one
+        ends_interleaved_text = writes_text & self.interleaved & (next_tokens == self.text_end_token_id)
 
-        # `<|text_end|>`: text closed, speech goes on until end-of-audio
-        closes_text = (
-            active & (phase == Lfm3AudioOutputPhase.INTERLEAVED_TEXT) & (next_tokens == self.text_end_token_id)
-        )
+        # interleaved runs: switch between text and speech when the run is over
+        counting = active & self.interleaved & ~ends_interleaved_text
+        slots_left = self.slots_left - counting.long()
+        switches = counting & (slots_left == 0)
+        next_run = torch.where(self.speaking, self.interleaved_n_text, self.interleaved_n_audio)
+        slots_left = torch.where(switches, next_run, slots_left)
+        self.slots_left = torch.where(opens_interleaved, self.interleaved_n_text, slots_left)
 
-        counting = (
-            active
-            & ((phase == Lfm3AudioOutputPhase.INTERLEAVED_TEXT) | (phase == Lfm3AudioOutputPhase.INTERLEAVED_SPEECH))
-            & ~closes_text
-        )
-        slots_left = torch.where(counting, self.slots_left - 1, self.slots_left)
-        to_speech = counting & (slots_left == 0) & (phase == Lfm3AudioOutputPhase.INTERLEAVED_TEXT)
-        to_text = counting & (slots_left == 0) & (phase == Lfm3AudioOutputPhase.INTERLEAVED_SPEECH)
-        slots_left = torch.where(to_speech, self.interleaved_n_audio, slots_left)
-        self.slots_left = torch.where(to_text | opens_block, self.interleaved_n_text, slots_left)
-
-        phase = torch.where(to_speech, Lfm3AudioOutputPhase.INTERLEAVED_SPEECH, phase)
-        phase = torch.where(to_text | opens_block, Lfm3AudioOutputPhase.INTERLEAVED_TEXT, phase)
-        phase = torch.where(closes_text, Lfm3AudioOutputPhase.INTERLEAVED_TAIL, phase)
-        phase = torch.where(opens_speech, Lfm3AudioOutputPhase.SPEECH, phase)
-        self.phase = torch.where(terminal, Lfm3AudioOutputPhase.TEXT, phase)
-
-        return closes_text
+        self.speaking = ((self.speaking ^ switches) | opens_speech | ends_interleaved_text) & ~terminal
+        self.interleaved = (self.interleaved | opens_interleaved) & ~ends_interleaved_text & ~terminal
+        return ends_interleaved_text
 
 
 class Lfm3AudioChunkStreamer(BaseStreamer):
@@ -257,6 +223,14 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
         }
 
         generation_config, model_kwargs = super()._prepare_generation_config(generation_config, **kwargs)
+
+        # core's checks on the depth decoder settings: warns on sampling flags the caller set without sampling, not on
+        # ones inherited from the checkpoint
+        prefix = "depth_decoder_"
+        GenerationConfig(
+            **{key[len(prefix) :]: value for key, value in vars(generation_config).items() if key.startswith(prefix)}
+        ).update(**{key[len(prefix) :]: value for key, value in custom_kwargs.items() if key.startswith(prefix)})
+
         for key, value in custom_kwargs.items():
             setattr(generation_config, key, value)
 
@@ -297,9 +271,8 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
         if input_ids.shape[0] != 1:
             raise ValueError(f"Transcribing a stream takes one prompt, got a batch of {input_ids.shape[0]}")
 
-        attention_mask = kwargs.pop("attention_mask", None)
-        if attention_mask is None:
-            attention_mask = torch.ones_like(input_ids)
+        # one prompt, never padded
+        kwargs.pop("attention_mask", None)
 
         cache = kwargs.pop("cache", None)
         padding_cache = kwargs.pop("padding_cache", None)
@@ -322,13 +295,11 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
             num_tokens = -(num_frames // -subsampling_factor)
 
             input_ids = torch.cat((input_ids, input_ids.new_full((1, num_tokens), config.audio_token_id)), dim=-1)
-            attention_mask = torch.cat((attention_mask, attention_mask.new_ones((1, num_tokens))), dim=-1)
 
             chunk_outputs = super().generate(
                 input_ids,
                 self._audio_chunk_generation_config(generation_config, is_last),
                 streamer=chunk_streamer,
-                attention_mask=attention_mask,
                 input_features=features.to(self.device, self.dtype),
                 input_features_mask=None if features_mask is None else features_mask.to(self.device),
                 cache=cache,
@@ -347,9 +318,6 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
             if input_ids[0, -1] != text_end_token_id:
                 # budget exhausted: close the block anyway
                 input_ids = torch.cat((input_ids, input_ids.new_full((1, 1), text_end_token_id)), dim=-1)
-            attention_mask = torch.cat(
-                (attention_mask, attention_mask.new_ones((1, input_ids.shape[1] - attention_mask.shape[1]))), dim=-1
-            )
 
         if streamer is not None:
             streamer.end()
@@ -371,13 +339,10 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
     def _audio_chunk_generation_config(self, generation_config: GenerationConfig, is_last: bool) -> GenerationConfig:
         """Per-chunk generation config: token budget, end tokens, suppressed tokens."""
         config = self.config
-        text_end_token_id = config.text_end_token_id
-
         eos_token_ids = generation_config.eos_token_id
         eos_token_ids = [eos_token_ids] if isinstance(eos_token_ids, int) else list(eos_token_ids or [])
-        # `<|text_end|>` closes every block; other end tokens only on the last chunk
-        eos_token_ids = [token_id for token_id in eos_token_ids if token_id != text_end_token_id]
-
+        # `<|text_end|>` closes every chunk, the other end tokens only the last one
+        turn_end_token_ids = [token_id for token_id in eos_token_ids if token_id != config.text_end_token_id]
         # no speech output when transcribing
         suppress_tokens = [
             *(generation_config.suppress_tokens or []),
@@ -387,18 +352,16 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
 
         if is_last:
             max_new_tokens = getattr(generation_config, "max_new_tokens_last_audio_chunk", None) or 96
-            eos_token_ids = [text_end_token_id, *eos_token_ids]
         else:
             max_new_tokens = getattr(generation_config, "max_new_tokens_per_audio_chunk", None) or 48
-            # can not end before the last chunk
-            suppress_tokens = [*suppress_tokens, config.mixed_end_token_id, *eos_token_ids]
-            eos_token_ids = [text_end_token_id]
+            suppress_tokens += [config.mixed_end_token_id, *turn_end_token_ids]
+            turn_end_token_ids = []
 
         chunk_config = copy.deepcopy(generation_config)
         chunk_config.update(
             max_new_tokens=max_new_tokens,
             max_length=None,
-            eos_token_id=eos_token_ids,
+            eos_token_id=[config.text_end_token_id, *turn_end_token_ids],
             suppress_tokens=suppress_tokens,
             return_dict_in_generate=True,
         )
@@ -538,14 +501,14 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
         # *************** Lfm3Audio specific ***************
         config = self.config
         audio_streamer = model_kwargs.pop("audio_streamer", None)
-        phases = Lfm3AudioOutputPhases(config, input_ids, model_kwargs.get("audio_input_ids"))
+        phase_tracker = Lfm3AudioPhaseTracker(config, input_ids, model_kwargs.get("audio_input_ids"))
 
-        if phases.any_speech() and self.depth_decoder is None:
+        if phase_tracker.any_speech() and self.depth_decoder is None:
             raise ValueError("The prompt asks for speech, which `depth_decoder_config=None` dropped")
 
         # frames are fed back one per step: needs the cache
         if not model_kwargs.get("use_cache", True) and (
-            phases.any_speech() or model_kwargs.get("audio_input_ids") is not None
+            phase_tracker.any_speech() or model_kwargs.get("audio_input_ids") is not None
         ):
             raise ValueError("Speech frames are fed back through the cache: generating speech needs `use_cache=True`")
 
@@ -639,7 +602,7 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
 
             # *************** Lfm3Audio specific ***************
             active = unfinished_sequences.bool()
-            speaking = active & phases.speaking_rows()
+            speaking = active & phase_tracker.speaking
             next_tokens, step_frames, terminal = self._select_next_tokens(
                 next_token_scores,
                 outputs.last_hidden_state[:, -1],
@@ -662,7 +625,7 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
                     history = torch.where((speaking & ~terminal)[:, None, None], shifted, history)
 
             # interleaved: `<|text_end|>` starts the speech tail, the turn goes on
-            closes_text = phases.update(next_tokens, active, terminal)
+            ends_interleaved_text = phase_tracker.update(next_tokens, active, terminal)
             # ************* End Lfm3Audio specific *************
 
             # finished sentences should have their next token be a padding token
@@ -674,12 +637,12 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
 
             # *************** Lfm3Audio specific ***************
             is_done = stopping_criteria(input_ids, scores)
-            if closes_text.any():
+            if ends_interleaved_text.any():
                 # length / time criteria still apply
                 length_criteria = StoppingCriteriaList(
                     [criteria for criteria in stopping_criteria if not hasattr(criteria, "eos_token_id")]
                 )
-                is_done = torch.where(closes_text, length_criteria(input_ids, scores), is_done)
+                is_done = torch.where(ends_interleaved_text, length_criteria(input_ids, scores), is_done)
             unfinished_sequences = unfinished_sequences & ~is_done
             # ************* End Lfm3Audio specific *************
             this_peer_finished = stop_check(unfinished_sequences, next_tokens, input_ids.shape[1])

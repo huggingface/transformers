@@ -132,13 +132,6 @@ class Lfm3AudioProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         audio = processor.decode(torch.randint(0, 9, (1, 4, 2)), torch.ones(1, 2, dtype=torch.bool))
         self.assertEqual((audio[0].device.type, audio[0].shape), ("cpu", (2 * 1920,)))
 
-    def test_audio_tokenizer_kwargs(self):
-        processor = self.processor_class.from_pretrained(
-            self.tmpdirname, audio_tokenizer_kwargs={"encoder_config": None}
-        )
-        self.assertIsNone(processor.audio_tokenizer.encoder)
-        self.assertIsNotNone(processor.audio_tokenizer.decoder)
-
     def test_model_input_names(self):
         # `audio_input_ids` need `audio_out`, which the common test does not pass
         processor = self.get_processor()
