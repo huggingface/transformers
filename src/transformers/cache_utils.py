@@ -1766,6 +1766,31 @@ class Cache:
         # forward through all the layers
         return len(self.layers)
 
+    def __getstate__(self):
+        # `prefetch_stream` cannot be pickled. Drop it after waiting for pending non-blocking prefetch and offload
+        # copies so that the copied tensors are complete
+        state = self.__dict__.copy()
+        prefetch_stream = state.pop("prefetch_stream", None)
+        if prefetch_stream is not None:
+            devices = {prefetch_stream.device}
+            devices |= {
+                torch.device(layer_device)
+                for layer in self.layers
+                if (layer_device := getattr(layer, "device", None)) is not None
+            }
+            for device in devices:
+                if device.type == prefetch_stream.device.type:
+                    if _is_torch_greater_or_equal_than_2_7:
+                        torch.accelerator.synchronize(device)
+                    else:
+                        torch.cuda.synchronize(device)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if getattr(self, "offloading", False):
+            self.prefetch_stream = torch.Stream() if _is_torch_greater_or_equal_than_2_7 else torch.cuda.Stream()
+
     def prefetch(self, layer_idx: int, only_non_sliding: bool = True):
         """
         Prefetch the next offloaded layer on its device, starting at `layer_idx` and circling back to the beginning
