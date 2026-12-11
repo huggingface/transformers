@@ -1766,8 +1766,10 @@ class Cache:
     the Cache of each layer.
 
     Args:
-        layers (`list[CacheLayerMixin | LinearAttentionCacheLayerMixin | DummyLayer]`):
+        layers (`list[CacheLayerMixin | LinearAttentionCacheLayerMixin | DummyLayer]`, *optional*):
             A list of pre-created `CacheLayerMixin` or `LinearAttentionCacheLayerMixin`.
+        layer_class_to_replicate (`type[CacheLayerMixin | LinearAttentionCacheLayerMixin] | None`, *optional*):
+            Deprecated - should not be used.
         offloading (`bool`, *optional*, defaults to `False`):
             Whether to perform offloading of the layers to `cpu`, to save GPU memory.
         offload_only_non_sliding (`bool`, *optional*, defaults to `True`):
