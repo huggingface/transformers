@@ -15,12 +15,9 @@
 
 import copy
 import json
-import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
-import numpy as np
 import pytest
 from parameterized import parameterized
 
@@ -29,7 +26,6 @@ from transformers import (
     CohereAsrV2Config,
     CohereAsrV2EncoderConfig,
     is_torch_available,
-    pipeline,
 )
 from transformers.testing_utils import (
     require_flash_attn,
@@ -282,37 +278,6 @@ class CohereAsrV2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
 
     def test_config(self):
         self.config_tester.run_common_tests()
-
-    def test_asr_pipeline_builds_decoder_prompts_for_batched_chunks(self):
-        processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-processor-cohere-transcribe-2.0")
-        processor.feature_extractor.max_audio_clip_s = 0.25
-        processor.feature_extractor.overlap_chunk_second = 0.05
-        config = self.model_tester.get_config()
-        config.encoder_config.num_mel_bins = processor.feature_extractor.feature_size
-        config.vocab_size = config.decoder_config.vocab_size = len(processor.tokenizer)
-        config.decoder_start_token_id = processor.decoder_start_token_id
-        config.pad_token_id = config.decoder_config.pad_token_id = processor.tokenizer.pad_token_id
-        config.bos_token_id = config.decoder_config.bos_token_id = processor.tokenizer.bos_token_id
-        config.eos_token_id = config.decoder_config.eos_token_id = processor.tokenizer.eos_token_id
-        model = CohereAsrV2ForConditionalGeneration(config)
-
-        with tempfile.TemporaryDirectory() as directory:
-            model.save_pretrained(directory)
-            processor.save_pretrained(directory)
-            recognizer = pipeline("automatic-speech-recognition", model=directory, device=torch_device, language="en")
-
-        audio = [np.zeros(1600, dtype=np.float32), np.zeros(7200, dtype=np.float32)]
-        expected = processor.apply_transcription_request(
-            audio, language="en", transcript_mode="clean", return_tensors="pt"
-        )
-        with patch.object(recognizer.model, "generate", wraps=recognizer.model.generate) as generate:
-            outputs = recognizer(audio, transcript_mode="clean", batch_size=2, max_new_tokens=2)
-
-        prompts = torch.cat([call.kwargs["decoder_input_ids"].cpu() for call in generate.call_args_list])
-        torch.testing.assert_close(prompts, expected["decoder_input_ids"])
-        self.assertGreater(len(prompts), len(audio))
-        self.assertEqual(len(outputs), len(audio))
-        self.assertTrue(all(isinstance(output["text"], str) for output in outputs))
 
     def prepare_config_and_inputs_for_generate(self, batch_size=2):
         # `generate` needs a decoder prompt: the start token, which generation would otherwise begin with

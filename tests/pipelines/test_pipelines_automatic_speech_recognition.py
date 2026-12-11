@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -28,6 +29,8 @@ from transformers import (
     AutoModelForSpeechSeq2Seq,
     AutoProcessor,
     AutoTokenizer,
+    CohereAsrV2Config,
+    CohereAsrV2ForConditionalGeneration,
     ParakeetEncoderConfig,
     ParakeetForTDT,
     ParakeetTDTConfig,
@@ -552,6 +555,71 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
             _ = speech_recognizer(np.zeros(16000, dtype=np.float32))
         self.assertEqual(generate.call_args.kwargs["max_new_tokens"], 3)
         self.assertNotIn("num_beams", generate.call_args.kwargs)
+
+    @require_torch
+    def test_cohere_asr_v2_builds_decoder_prompts_for_batched_chunks(self):
+        # Audio longer than a chunk is split by the processor, and every chunk needs its own decoder prompt
+        processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-processor-cohere-transcribe-2.0")
+        processor.feature_extractor.max_audio_clip_s = 0.25
+        processor.feature_extractor.overlap_chunk_second = 0.05
+        tokenizer = processor.tokenizer
+        config = CohereAsrV2Config(
+            encoder_config={
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "conv_kernel_size": 9,
+                "subsampling_factor": 4,
+                "subsampling_conv_channels": 8,
+                "num_mel_bins": processor.feature_extractor.feature_size,
+                "max_position_embeddings": 512,
+            },
+            decoder_config={
+                "vocab_size": len(tokenizer),
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "max_position_embeddings": 512,
+                "pad_token_id": tokenizer.pad_token_id,
+                "bos_token_id": tokenizer.bos_token_id,
+                "eos_token_id": tokenizer.eos_token_id,
+            },
+            vocab_size=len(tokenizer),
+            decoder_start_token_id=processor.decoder_start_token_id,
+            pad_token_id=tokenizer.pad_token_id,
+            bos_token_id=tokenizer.bos_token_id,
+            eos_token_id=tokenizer.eos_token_id,
+            alignment_head_config={
+                "word_timestamp_layer": 0,
+                "vocab_size": 11,
+                "word_boundary_layer": 1,
+                "hidden_size": 8,
+                "word_boundary_dilations": (1, 2),
+            },
+        )
+        model = CohereAsrV2ForConditionalGeneration(config)
+
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            processor.save_pretrained(directory)
+            speech_recognizer = pipeline("automatic-speech-recognition", model=directory, language="en")
+
+        audio = [np.zeros(1600, dtype=np.float32), np.zeros(7200, dtype=np.float32)]
+        expected = processor.apply_transcription_request(
+            audio, language="en", transcript_mode="clean", return_tensors="pt"
+        )
+        with patch.object(speech_recognizer.model, "generate", wraps=speech_recognizer.model.generate) as generate:
+            outputs = speech_recognizer(audio, transcript_mode="clean", batch_size=2, max_new_tokens=2)
+
+        prompts = torch.cat([call.kwargs["decoder_input_ids"].cpu() for call in generate.call_args_list])
+        torch.testing.assert_close(prompts, expected["decoder_input_ids"])
+        self.assertGreater(len(prompts), len(audio))
+        self.assertEqual(len(outputs), len(audio))
+        self.assertTrue(all(isinstance(output["text"], str) for output in outputs))
 
     @require_torch
     def test_return_timestamps_in_init(self):

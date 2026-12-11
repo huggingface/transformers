@@ -19,6 +19,7 @@ import numpy as np
 from huggingface_hub.utils import httpx
 
 from ..generation import GenerationConfig
+from ..models.auto.processing_auto import AutoProcessor
 from ..tokenization_python import PreTrainedTokenizer
 from ..utils import is_torch_available, is_torchaudio_available, logging
 from .audio_utils import ffmpeg_read
@@ -188,6 +189,7 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
     """
 
     _pipeline_calls_generate = True
+    _load_processor = False
     _load_image_processor = False
     _load_feature_extractor = True
     _load_tokenizer = True
@@ -196,10 +198,6 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
         max_new_tokens=256,
         num_beams=5,  # follows openai's whisper implementation
     )
-
-    @staticmethod
-    def _load_processor(config):
-        return config.model_type == "cohere_asr_v2"
 
     def __init__(
         self,
@@ -238,7 +236,7 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             self._generation_defaults = {}
         elif self.type == "seq2seq_cohere_asr_v2":
             if self.processor is None:
-                raise ValueError("Cohere ASR v2 needs a processor to construct the transcription prompt.")
+                self.processor = AutoProcessor.from_pretrained(model.config._name_or_path)
             # Use the model's greedy default, which also supports alignment logits.
             self._generation_defaults.pop("num_beams", None)
         elif self.model.config.model_type == "kyutai_speech_to_text":

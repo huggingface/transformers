@@ -372,6 +372,25 @@ loss = model(**inputs).loss
 loss.backward()
 ```
 
+### Pipeline
+
+The [`pipeline`] API wraps the processor and the model. Pass `language` and `transcript_mode` when you call it, and
+`return_timestamps="word"` to get word timestamps in `chunks`. The pipeline splits long audio with the processor, so
+`chunk_length_s` is ignored and `stride_length_s` isn't supported.
+
+```python
+from transformers import pipeline
+
+pipe = pipeline("automatic-speech-recognition", model="CohereLabs/cohere-transcribe-2.0", device_map="auto")
+
+audio = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav"
+output = pipe(audio, language="en", transcript_mode="verbatim", return_timestamps="word")
+print(output["text"])
+# mister Quilter is the apostle of the middle classes and we are glad to welcome his gospel.
+print(output["chunks"][:2])
+# [{'text': 'mister', 'timestamp': (0.54, 0.79)}, {'text': 'Quilter', 'timestamp': (0.79, 1.26)}]
+```
+
 ## CohereAsrV2Config
 
 [[autodoc]] CohereAsrV2Config
