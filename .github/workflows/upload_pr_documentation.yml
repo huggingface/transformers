@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@d26805ec5ec7ff41528e68d4fccbafe495388713  # main
+    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@5fa42e9fd204dd1407faa555dfcb44681f44d836  # main
     with:
       package_name: transformers
     secrets:
