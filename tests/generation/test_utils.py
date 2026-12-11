@@ -4553,8 +4553,10 @@ class GenerationIntegrationTests(unittest.TestCase):
             handle.remove()
 
         self.assertGreaterEqual(len(recurrent_states_to_keep), 2)
-        self.assertEqual(recurrent_states_to_keep[0], int(draft_on_prefill))
-        self.assertTrue(all(n == 1 for n in recurrent_states_to_keep[1:]))
+        # Note: when drafting 1 new token we record 2 tokens, so that we can correctly crop back to the last bonus token if
+        # the drafted token is rejected
+        self.assertEqual(recurrent_states_to_keep[0], 2 if draft_on_prefill else 0)
+        self.assertTrue(all(n == 2 for n in recurrent_states_to_keep[1:]))
 
     def test_mtp_mask_creation_uses_per_layer_config(self):
         config = AutoConfig.for_model(
