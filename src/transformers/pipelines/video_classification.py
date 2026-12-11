@@ -51,7 +51,8 @@ class VideoClassificationPipeline(Pipeline):
 
     The pipeline supports models that use either an image processor (legacy video models such as VideoMAE, ViViT, and
     TimeSformer) or a video processor (newer models such as VJEPA2). When both are present the video processor takes
-    precedence; when neither is found the pipeline will raise an error.
+    precedence. The pipeline raises an error if neither processor is available. The legacy image processor path uses
+    PyAV to decode videos.
     """
 
     _load_processor = False
@@ -62,7 +63,6 @@ class VideoClassificationPipeline(Pipeline):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        requires_backends(self, "av")
         self.check_model_type(MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING_NAMES)
         if self.video_processor is None and self.image_processor is None:
             raise ValueError(
@@ -70,6 +70,7 @@ class VideoClassificationPipeline(Pipeline):
                 "Neither could be found for the given model."
             )
         if self.video_processor is None and self.image_processor is not None:
+            requires_backends(self, "av")
             logger.warning_once(
                 "Using `image_processor` for video classification is deprecated and will be removed in a future "
                 "version. Please add a `video_processor` to this model (open a PR if you don't own it)."
