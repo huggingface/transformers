@@ -613,19 +613,19 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
         torch.testing.assert_close(output.logits, expected.logits)
 
     def test_forward_with_inputs_embeds_nonzero_pad_embedding(self):
+        # Unlike `test_input_ids_matches_inputs_embeds` we don't init pad embedding
+        # all zeros. See https://github.com/huggingface/transformers/pull/51857
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = Gemma4ForConditionalGeneration(config).to(torch_device).eval()
-        # Real checkpoints can have a non-zero pad_token_id row; ensure pad replacement uses scaled embeddings.
         with torch.no_grad():
             model.get_input_embeddings().weight[config.text_config.pad_token_id].normal_()
 
-        inputs = self._prepare_for_class(inputs_dict, Gemma4ForConditionalGeneration)
-        input_ids = inputs.pop("input_ids")
+        input_ids = inputs_dict.pop("input_ids")
         inputs_embeds = model.get_input_embeddings()(input_ids)
 
         with torch.no_grad():
-            expected = model(input_ids=input_ids, **inputs)
-            output = model(inputs_embeds=inputs_embeds, **inputs)
+            expected = model(input_ids=input_ids, **inputs_dict)
+            output = model(inputs_embeds=inputs_embeds, **inputs_dict)
         torch.testing.assert_close(output.logits, expected.logits)
 
     @is_tensor_parallel_test
