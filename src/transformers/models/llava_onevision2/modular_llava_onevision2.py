@@ -160,6 +160,9 @@ class LlavaOnevision2Config(Qwen3VLConfig):
             model_type="qwen3",
             init_kwargs={
                 "num_hidden_layers": 36,
+                "max_window_layers": 36,
+                "bos_token_id": 151643,
+                "eos_token_id": 151645,
                 "intermediate_size": 12288,
                 "num_key_value_heads": 8,
                 "max_position_embeddings": 262144,
