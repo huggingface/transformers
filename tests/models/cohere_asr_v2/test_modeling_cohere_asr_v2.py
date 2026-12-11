@@ -52,6 +52,7 @@ if is_torch_available():
         CohereAsrV2Model,
         EncoderDecoderCache,
     )
+    from transformers.models.cohere_asr_v2.modeling_cohere_asr_v2 import CohereAsrV2EncoderConvolutionModule
 
 
 class CohereAsrV2EncoderModelTester:
@@ -142,6 +143,61 @@ class CohereAsrV2EncoderModelTest(ModelTesterMixin, unittest.TestCase):
     @unittest.skip(reason="CohereAsrV2Encoder does not use inputs_embeds")
     def test_model_get_set_embeddings(self):
         pass
+
+    def test_conv_module_masked_batch_norm(self):
+        config = self.model_tester.get_config()
+        ref_module = CohereAsrV2EncoderConvolutionModule(config).to(torch_device).train()
+        padded_module = copy.deepcopy(ref_module).train()
+
+        valid_len, padded_len = 7, 15
+        torch.manual_seed(0)
+        x_unpadded = torch.randn(1, valid_len, config.hidden_size, device=torch_device, requires_grad=True)
+        x_padded = torch.full((1, padded_len, config.hidden_size), 123.45, device=torch_device)
+        x_padded[:, :valid_len, :] = x_unpadded.detach()
+        x_padded.requires_grad_(True)
+
+        attention_mask = torch.zeros((1, 1, 1, padded_len), dtype=torch.bool, device=torch_device)
+        attention_mask[:, :, :, :valid_len] = True
+
+        out_unpadded = ref_module(x_unpadded, attention_mask=None)
+        out_padded = padded_module(x_padded, attention_mask=attention_mask)
+        torch.testing.assert_close(out_padded[:, :valid_len, :], out_unpadded, atol=1e-4, rtol=1e-4)
+
+        out_unpadded.sum().backward()
+        out_padded[:, :valid_len, :].sum().backward()
+        torch.testing.assert_close(x_padded.grad[:, :valid_len, :], x_unpadded.grad, atol=1e-4, rtol=1e-4)
+        for p_pad, p_ref in zip(padded_module.parameters(), ref_module.parameters()):
+            torch.testing.assert_close(p_pad.grad, p_ref.grad, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(padded_module.norm.running_mean, ref_module.norm.running_mean, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(padded_module.norm.running_var, ref_module.norm.running_var, atol=1e-4, rtol=1e-4)
+        self.assertEqual(padded_module.norm.num_batches_tracked, ref_module.norm.num_batches_tracked)
+
+        # Eval mode: padded positions after norm stay zeroed
+        padded_module.eval()
+        captured = {}
+        hook = padded_module.activation.register_forward_pre_hook(
+            lambda _mod, inputs: captured.setdefault("post_norm", inputs[0].detach())
+        )
+        try:
+            with torch.no_grad():
+                _ = padded_module(x_padded, attention_mask=attention_mask)
+        finally:
+            hook.remove()
+        self.assertTrue(torch.all(captured["post_norm"][:, :, valid_len:] == 0.0))
+
+        # Edge cases: all-masked (valid_count == 0) and single-valid-frame (valid_count == 1)
+        for valid_count in (0, 1):
+            edge_module = CohereAsrV2EncoderConvolutionModule(config).to(torch_device).train()
+            x_edge = torch.randn(2, 5, config.hidden_size, device=torch_device, requires_grad=True)
+            mask_edge = torch.zeros((2, 1, 1, 5), dtype=torch.bool, device=torch_device)
+            if valid_count == 1:
+                mask_edge[0, :, :, :1] = True
+            out_edge = edge_module(x_edge, attention_mask=mask_edge)
+            self.assertTrue(torch.isfinite(out_edge).all())
+            out_edge.sum().backward()
+            self.assertTrue(torch.isfinite(x_edge.grad).all())
+            self.assertTrue(torch.isfinite(edge_module.norm.running_mean).all())
+            self.assertTrue(torch.isfinite(edge_module.norm.running_var).all())
 
 
 class CohereAsrV2ModelTester:

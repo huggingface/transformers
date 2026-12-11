@@ -388,7 +388,58 @@ class CohereAsrV2EncoderConvolutionModule(nn.Module):
 
         # 1D Depthwise Conv
         hidden_states = self.depthwise_conv(hidden_states)
-        hidden_states = self.norm(hidden_states)
+        if attention_mask is None:
+            hidden_states = self.norm(hidden_states)
+        elif not self.norm.training:
+            hidden_states = self.norm(hidden_states).masked_fill(all_masked_rows, 0.0)
+        else:
+            valid_mask = (~all_masked_rows).to(dtype=torch.float32)
+            valid_count = valid_mask.sum()
+            denom = valid_count.clamp(min=1.0)
+
+            hidden_states_fp32 = hidden_states.to(dtype=torch.float32)
+            mean = (hidden_states_fp32 * valid_mask).sum(dim=(0, 2), keepdim=True) / denom
+            diff = (hidden_states_fp32 - mean) * valid_mask
+            var = (diff * diff).sum(dim=(0, 2), keepdim=True) / denom
+
+            out = (hidden_states_fp32 - mean) * torch.rsqrt(var + self.norm.eps)
+            if self.norm.affine:
+                out = out * self.norm.weight.to(dtype=torch.float32).view(1, -1, 1) + self.norm.bias.to(
+                    dtype=torch.float32
+                ).view(1, -1, 1)
+            out = out * valid_mask
+            hidden_states = out.to(dtype=hidden_states.dtype)
+
+            if self.norm.track_running_stats:
+                with torch.no_grad():
+                    has_valid = valid_count > 0
+                    has_multiple = valid_count > 1
+                    if self.norm.num_batches_tracked is not None:
+                        self.norm.num_batches_tracked.add_(has_valid.to(dtype=self.norm.num_batches_tracked.dtype))
+                    if self.norm.momentum is None:
+                        momentum = 1.0 / self.norm.num_batches_tracked.to(dtype=torch.float32).clamp(min=1.0)
+                    else:
+                        momentum = self.norm.momentum
+
+                    running_mean = self.norm.running_mean.to(dtype=torch.float32)
+                    batch_mean = mean.squeeze(0).squeeze(-1)
+                    new_running_mean = (1.0 - momentum) * running_mean + momentum * batch_mean
+                    self.norm.running_mean.copy_(
+                        torch.where(has_valid, new_running_mean, running_mean).to(dtype=self.norm.running_mean.dtype)
+                    )
+
+                    running_var = self.norm.running_var.to(dtype=torch.float32)
+                    bessel = torch.where(
+                        has_multiple,
+                        valid_count / (valid_count - 1.0).clamp(min=1.0),
+                        torch.ones_like(valid_count),
+                    )
+                    unbiased_var = var.squeeze(0).squeeze(-1) * bessel
+                    new_running_var = (1.0 - momentum) * running_var + momentum * unbiased_var
+                    self.norm.running_var.copy_(
+                        torch.where(has_multiple, new_running_var, running_var).to(dtype=self.norm.running_var.dtype)
+                    )
+
         hidden_states = self.activation(hidden_states)
         hidden_states = self.pointwise_conv2(hidden_states)
 
