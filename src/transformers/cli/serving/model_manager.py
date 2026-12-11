@@ -22,6 +22,7 @@ import json
 import multiprocessing
 import os
 import queue
+import secrets
 import socket
 import threading
 import time
@@ -609,9 +610,27 @@ class EngineClient:
         incoming_queue = peer_queue if (rank != 0 and peer_queue is not None) else requests
         while True:
             message = incoming_queue.get()
+            broadcast_message = message
+            if (
+                rank == 0
+                and world_size > 1
+                and message[0] == "generate"
+                and len(message) >= 4
+                and isinstance(message[3], dict)
+            ):
+                generation_kwargs = message[3]
+                if generation_state.seed is None and generation_kwargs.get("seed") is None:
+                    # Keep sampling in lockstep across TP ranks when neither --default-seed nor request seed is set.
+                    shared_seed = secrets.randbelow(2**31)
+                    broadcast_message = (*message[:3], {**generation_kwargs, "seed": shared_seed}, *message[4:])
+                    message = (*message[:3], {**generation_kwargs, "seed": shared_seed}, *message[4:])
+                elif "seed" in generation_kwargs:
+                    # Separate shallow copies so Rank 0's runner popping "seed" cannot race with Queue pickling.
+                    broadcast_message = (*message[:3], dict(generation_kwargs), *message[4:])
+                    message = (*message[:3], dict(generation_kwargs), *message[4:])
             if rank == 0 and broadcast_queues:
                 for peer_q in broadcast_queues:
-                    peer_q.put(message)
+                    peer_q.put(broadcast_message)
             method, request_id, *args = message
             try:
                 getattr(runner, method)(request_id, *args)

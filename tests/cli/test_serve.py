@@ -1158,6 +1158,88 @@ class TestDistributedTensorParallelServing(unittest.TestCase):
             self.assertEqual(tokens, [])
             self.assertEqual(finished, [(7, [3, 4])])
 
+    @parameterized.expand(
+        [
+            ("unseeded_generates_shared_seed", {"max_new_tokens": 2}, None),
+            ("explicit_request_seed_preserved", {"max_new_tokens": 2, "seed": 123}, None),
+            ("default_seed_skips_injection", {"max_new_tokens": 2}, 99),
+        ]
+    )
+    def test_run_engine_distributed_seed_synchronization(self, _name, request_kwargs, default_seed):
+        import os
+
+        import torch
+
+        requests_q: queue.Queue = queue.Queue()
+        peer_q: queue.Queue = queue.Queue()
+        results_q: queue.Queue = queue.Queue()
+        ready_reader, ready_writer = multiprocessing.Pipe(duplex=False)
+
+        fake_model = MagicMock()
+        fake_model.device = torch.device("cpu")
+        text_cfg = SimpleNamespace(max_position_embeddings=128)
+        fake_model.config = SimpleNamespace(max_position_embeddings=128, get_text_config=lambda: text_cfg)
+        fake_model.generate.return_value = torch.tensor([[1, 2, 3, 4]])
+        fake_processor = MagicMock()
+
+        def fake_load(on_progress=None):
+            return fake_model, fake_processor
+
+        caller_kwargs = dict(request_kwargs)
+        original_snapshot = dict(caller_kwargs)
+
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("transformers.cli.serving.utils.set_torch_seed") as mock_runner_seed,
+            patch("transformers.cli.serving.model_manager.set_torch_seed") as mock_startup_seed,
+        ):
+            worker = threading.Thread(
+                target=EngineClient.run_engine,
+                args=(
+                    fake_load,
+                    GenerationState(seed=default_seed),
+                    requests_q,
+                    [results_q],
+                    ready_writer,
+                    False,
+                    logging.WARNING,
+                    0,
+                    2,
+                    "127.0.0.1",
+                    29501,
+                    [peer_q],
+                ),
+                daemon=True,
+            )
+            worker.start()
+            self.assertIsNone(ready_reader.recv())
+
+            payload = ("generate", 9, {"input_ids": torch.tensor([[1, 2]])}, caller_kwargs, False)
+            requests_q.put(payload)
+
+            broadcasted = peer_q.get(timeout=5)
+            _, _, finished = results_q.get(timeout=5)
+            self.assertEqual(finished, [(9, [3, 4])])
+
+            # Caller's dict is never mutated.
+            self.assertEqual(caller_kwargs, original_snapshot)
+
+            if default_seed is None and "seed" not in original_snapshot:
+                shared_seed = broadcasted[3]["seed"]
+                self.assertIsInstance(shared_seed, int)
+                self.assertGreaterEqual(shared_seed, 0)
+                self.assertLess(shared_seed, 2**31)
+                mock_runner_seed.assert_called_once_with(shared_seed)
+                mock_startup_seed.assert_not_called()
+            elif "seed" in original_snapshot:
+                self.assertEqual(broadcasted[3]["seed"], original_snapshot["seed"])
+                mock_runner_seed.assert_called_once_with(original_snapshot["seed"])
+                mock_startup_seed.assert_not_called()
+            else:
+                self.assertNotIn("seed", broadcasted[3])
+                mock_runner_seed.assert_not_called()
+                mock_startup_seed.assert_called_once_with(default_seed)
+
 
 @slow
 @require_serve
