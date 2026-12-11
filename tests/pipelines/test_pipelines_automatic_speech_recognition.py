@@ -539,7 +539,7 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
             encoder_config=encoder.to_dict(),
             blank_token_id=len(tokenizer),
         )
-        model = ParakeetForTDT(config)
+        model = ParakeetForTDT(config).eval()
         model.generation_config.decoder_start_token_id = config.blank_token_id
         speech_recognizer = pipeline(
             task="automatic-speech-recognition",
