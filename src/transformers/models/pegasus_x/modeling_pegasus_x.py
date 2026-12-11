@@ -106,9 +106,10 @@ class PegasusXSinusoidalPositionalEmbedding(nn.Module):
         """`input_ids_shape` is expected to be [bsz x seqlen]."""
         batch_size, seq_len = inputs_embeds.shape[:2]
         if position_ids is None:
-            position_ids = torch.arange(
-                cache_length, cache_length + seq_len, dtype=torch.long, device=inputs_embeds.device
-            )[:, None]
+            # Offsetting a fixed-length arange keeps the length static when `cache_length` is data-dependent
+            position_ids = (torch.arange(seq_len, dtype=torch.long, device=inputs_embeds.device) + cache_length)[
+                :, None
+            ]
 
         pe = torch.zeros((seq_len, self.embed_dim), device=inputs_embeds.device, dtype=inputs_embeds.dtype)
         half_d_feature = self.embed_dim // 2
