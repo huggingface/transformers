@@ -821,22 +821,14 @@ class ContinuousBatchingManager:
         is_paged = target_implem == "paged|eager"
         # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
         is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
-        # Its kernels take head dims up to 256: a model with larger heads (e.g. Gemma 4, whose full-attention layers have
-        # 512) is not switched either
         head_dim = get_head_shapes(model.config.get_text_config(decoder=True))[1]
-        fits_flash = (max(head_dim) if isinstance(head_dim, list) else head_dim) <= 256
-        if (
-            not is_flash
-            and not is_paged
-            and is_half_precision
-            and fits_flash
-            and model._supports_flash_attn
-            and auto_switch_to_flash
-        ):
-            # Try to use FA3, then FA2, then give up. Both regular package or kernels is fine.
-            if is_flash_attn_3_available(kernels_fallback_ok=True):
+        max_head_dim = max(head_dim) if isinstance(head_dim, list) else head_dim
+        if not is_flash and not is_paged and is_half_precision and model._supports_flash_attn and auto_switch_to_flash:
+            # Try to use FA3, then FA2, then give up. Both regular package or kernels is fine. Both take head dims up to
+            # 256 (Gemma 4's full-attention layers have 512)
+            if is_flash_attn_3_available(kernels_fallback_ok=True) and max_head_dim <= 256:
                 version = 3
-            elif is_flash_attn_2_available(kernels_fallback_ok=True):
+            elif is_flash_attn_2_available(kernels_fallback_ok=True) and max_head_dim <= 256:
                 version = 2
             # TODO: add FA4 to this list
             else:
