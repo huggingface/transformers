@@ -297,6 +297,47 @@ class LightGlueModelTest(ModelTesterMixin, unittest.TestCase):
                     model(**model_inputs)
                 self.assertEqual(ValueError, cm.exception.__class__)
 
+    def test_early_stop_and_pruning_option_combinations(self):
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        config.num_hidden_layers = 3
+        model = LightGlueForKeypointMatching(config).to(torch_device).eval()
+
+        kpts = torch.rand(2, 2, 8, 2, device=torch_device) * 50
+        desc = torch.randn(2, 2, 8, config.keypoint_detector_config.descriptor_decoder_dim, device=torch_device)
+        mask = torch.ones(2, 2, 8, device=torch_device, dtype=torch.int64)
+        with torch.no_grad():
+            model.token_confidence[0].token.weight.fill_(5.0)
+            model.token_confidence[0].token.bias.fill_(0.0)
+            desc[0] = -2.0 + torch.randn_like(desc[0]) * 0.05
+            desc[1] = 2.0 + torch.randn_like(desc[1]) * 0.05
+
+            for depth_conf, width_conf in ((0.5, 0.5), (0.5, -1.0), (-1.0, 0.5), (-1.0, 0.99), (-1.0, -1.0)):
+                model.depth_confidence = depth_conf
+                model.width_confidence = width_conf
+                m_b, s_b, p_b, _, _ = model._match_image_pair(kpts, desc, 64, 64, mask=mask)
+                self.assertEqual(m_b.shape, (2, 2, 8))
+                self.assertEqual(s_b.shape, (2, 2, 8))
+                self.assertEqual(p_b.shape, (2, 2, 8))
+                for b in range(2):
+                    m_s, s_s, p_s, _, _ = model._match_image_pair(
+                        kpts[b : b + 1], desc[b : b + 1], 64, 64, mask=mask[b : b + 1]
+                    )
+                    self.assertTrue(torch.equal(m_b[b : b + 1], m_s))
+                    torch.testing.assert_close(s_b[b : b + 1], s_s, atol=1e-5, rtol=1e-5)
+                    self.assertTrue(torch.equal(p_b[b : b + 1], p_s))
+
+    def test_final_keypoint_pruning_ignores_padding_indices(self):
+        config = self.model_tester.get_config()
+        model = LightGlueForKeypointMatching(config).to(torch_device).eval()
+
+        indices = torch.tensor([[0, 1, 3, -1], [0, 1, 2, 3]], device=torch_device)
+        matches = torch.tensor([[0, 1, 2, -1], [0, 1, -1, 2]], device=torch_device)
+        mscores = torch.tensor([[0.9, 0.8, 0.77, 0.0], [0.9, 0.8, 0.0, 0.77]], device=torch_device)
+        out_matches, out_scores = model._do_final_keypoint_pruning(indices, matches, mscores, num_keypoints=4)
+        self.assertEqual(out_matches[0, 0, 3].item(), 2)
+        torch.testing.assert_close(out_scores[0, 0, 3], torch.tensor(0.77, device=torch_device))
+
 
 def prepare_imgs():
     dataset = load_dataset("hf-internal-testing/image-matching-test-dataset", split="train")
@@ -333,30 +374,30 @@ class LightGlueModelIntegrationTest(unittest.TestCase):
         predicted_matches_values1 = outputs.matches[1, 0, 10:30]
         predicted_matching_scores_values1 = outputs.matching_scores[1, 0, 10:30]
 
-        expected_number_of_matches0 = 866
+        expected_number_of_matches0 = 140
         expected_matches_values0 = torch.tensor(
-            [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+            [14, -1, -1, 15, 17, 13, -1, -1, -1, -1, -1, -1, 5, -1, -1, 19, -1, 10, -1, 11],
             dtype=torch.int64,
             device=torch_device,
         )
         expected_matching_scores_values0 = torch.tensor(
+            [0.3796, 0, 0, 0.3772, 0.4439, 0.2411, 0, 0, 0.0032, 0, 0, 0, 0.2997, 0, 0, 0.6762, 0, 0.8826, 0, 0.5583],
+            device=torch_device,
+        )
+
+        expected_number_of_matches1 = 866
+        expected_matches_values1 = torch.tensor(
+            [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+            dtype=torch.int64,
+            device=torch_device,
+        )
+        expected_matching_scores_values1 = torch.tensor(
             [
                 0.6188,0.7817,0.5686,0.9353,0.9801,0.9193,0.8632,0.9111,0.9821,0.5496,
                 0.9906,0.8682,0.9679,0.9914,0.9318,0.1910,0.9669,0.3240,0.9971,0.9923,
             ],
             device=torch_device
         )  # fmt:skip
-
-        expected_number_of_matches1 = 140
-        expected_matches_values1 = torch.tensor(
-            [14, -1, -1, 15, 17, 13, -1, -1, -1, -1, -1, -1, 5, -1, -1, 19, -1, 10, -1, 11],
-            dtype=torch.int64,
-            device=torch_device,
-        )
-        expected_matching_scores_values1 = torch.tensor(
-            [0.3796, 0, 0, 0.3772, 0.4439, 0.2411, 0, 0, 0.0032, 0, 0, 0, 0.2997, 0, 0, 0.6762, 0, 0.8826, 0, 0.5583],
-            device=torch_device,
-        )
 
         # expected_early_stopping_layer = 2
         # predicted_early_stopping_layer = torch.max(outputs.prune[1]).item()
