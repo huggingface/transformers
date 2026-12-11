@@ -106,6 +106,16 @@ class TestUlyssesAttention(unittest.TestCase):
             with self.subTest(message, sp_size=sp_size), self.assertRaisesRegex(ValueError, message):
                 UlyssesAttention().install_forward(MistralAttention(config, layer_idx=0), _mesh(sp_size))
 
+    @unittest.skipUnless(is_torch_greater_or_equal("2.9"), "Sequence parallelism requires torch>=2.9")
+    def test_refuses_heads_the_ranks_cannot_split_under_tensor_parallelism(self):
+        # tensor parallelism leaves `num_heads / tp_size` heads on each rank, and those are what Ulysses splits
+        for num_kv_heads, sp_size in ((2, 2), (4, 4)):
+            config = _config(num_attention_heads=8, num_key_value_heads=num_kv_heads)
+            config.distributed_config = DistributedConfig(tp_size=2, sp_size=sp_size)
+            with self.subTest(num_kv_heads=num_kv_heads, sp_size=sp_size):
+                with self.assertRaisesRegex(ValueError, r"`sp_size \* tp_size` must divide"):
+                    UlyssesAttention().install_forward(MistralAttention(config, layer_idx=0), _mesh(sp_size))
+
 
 class TestSplitSequenceParallel(unittest.TestCase):
     def test_splits_the_sequence(self):
@@ -199,7 +209,7 @@ class TestModelSequenceParallel(unittest.TestCase):
 
 @is_sequence_parallel_test
 class TestSequenceParallelWithOtherParallelism(unittest.TestCase):
-    """Sequence parallelism composed with FSDP and HSDP reproduces the unsharded run."""
+    """Sequence parallelism composed with TP, FSDP, and HSDP reproduces the unsharded run."""
 
     def setUp(self):
         if torch._C._get_accelerator().type == "mps":
@@ -219,6 +229,11 @@ class TestSequenceParallelWithOtherParallelism(unittest.TestCase):
         [
             ("fsdp_sp", "packed", {"fsdp_size": 2, "sp_size": 2}),
             ("hsdp_sp", "packed", {"dp_replicate_size": 2, "fsdp_size": 2, "sp_size": 2}),
+            ("tp_sp_unpacked", "unpacked", {"tp_size": 2, "sp_size": 2}),
+            ("tp_sp_packed", "packed", {"tp_size": 2, "sp_size": 2}),
+            ("tp_sp_padded", "padded", {"tp_size": 2, "sp_size": 2}),
+            ("fsdp_tp_sp", "packed", {"fsdp_size": 2, "tp_size": 2, "sp_size": 2}),
+            ("hsdp_tp_sp", "packed", {"dp_replicate_size": 2, "tp_size": 2, "sp_size": 2}),
         ]
     )
     def test_forward(self, _, case, parallel_kwargs):
@@ -228,6 +243,11 @@ class TestSequenceParallelWithOtherParallelism(unittest.TestCase):
         [
             ("fsdp_sp", "packed", {"fsdp_size": 2, "sp_size": 2}),
             ("hsdp_sp", "packed", {"dp_replicate_size": 2, "fsdp_size": 2, "sp_size": 2}),
+            ("tp_sp_unpacked", "unpacked", {"tp_size": 2, "sp_size": 2}),
+            ("tp_sp_packed", "packed", {"tp_size": 2, "sp_size": 2}),
+            ("tp_sp_padded", "padded", {"tp_size": 2, "sp_size": 2}),
+            ("fsdp_tp_sp", "packed", {"fsdp_size": 2, "tp_size": 2, "sp_size": 2}),
+            ("hsdp_tp_sp", "packed", {"dp_replicate_size": 2, "tp_size": 2, "sp_size": 2}),
         ]
     )
     def test_backward(self, _, case, parallel_kwargs):

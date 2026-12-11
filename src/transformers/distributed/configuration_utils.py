@@ -62,11 +62,12 @@ class DistributedConfig:
         sp_size (`int`, *optional*):
             Number of devices that split each sequence (sequence parallelism). The ranks of an `sp` group get the
             same batch, and each runs on a contiguous slice of every sequence, padded at its end to a multiple of
-            `sp_size`. Requires `torch>=2.9`.
+            `sp_size`. The ranks of a `tp` group get the same batch and the same slice. Requires `torch>=2.9`.
         sp_plan (`dict[str, str]`, *optional*):
             Sequence parallel plan. Leave as `None` to use the model's predefined `base_model_sp_plan` and class-level
             `_sp_plan`. Pass a dictionary to override individual rules; unspecified rules are kept. Applied only when
-            `sp_size > 1`.
+            `sp_size > 1`. `"sp_ulysses"` needs `sp_size * tp_size` to divide the number of attention and key/value
+            heads.
         pp_size (`int`, *optional*):
             Number of devices for pipeline parallelism. If `None` and another parallel mode is set, defaults to 1.
         ep_size (`int`, *optional*):
@@ -204,10 +205,10 @@ class DistributedConfig:
         if self.sp_size > 1:
             if not is_torch_greater_or_equal("2.9"):
                 raise OSError("Sequence parallelism requires `torch>=2.9`.")
-            if self.pp_size * self.tp_size * self.ep_size > 1:
+            if self.pp_size * self.ep_size > 1:
                 raise ValueError(
-                    "Sequence parallelism is not supported yet with `pp_size`, `tp_size`, or `ep_size`. "
-                    "Use `DistributedConfig(fsdp_size=N, sp_size=M)`."
+                    "Sequence parallelism is not supported yet with `pp_size` or `ep_size`. "
+                    "Use `DistributedConfig(fsdp_size=N, tp_size=T, sp_size=M)`."
                 )
 
         if self.dp_size > 1 and self.pp_size > 1:
