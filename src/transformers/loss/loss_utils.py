@@ -57,6 +57,7 @@ def ForCausalLMLoss(
     num_items_in_batch: torch.Tensor | None = None,
     ignore_index: int = -100,
     shift_labels: torch.Tensor | None = None,
+    stable_cross_entropy: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     # Upcast to float if we need to compute the loss to avoid potential precision issues
@@ -71,6 +72,20 @@ def ForCausalLMLoss(
     logits = logits.view(-1, vocab_size)
     shift_labels = shift_labels.view(-1)
     shift_labels = shift_labels.to(logits.device)
+    if stable_cross_entropy and vocab_size > 1:
+        active = shift_labels != ignore_index
+        scores = logits[active]
+        targets = shift_labels[active].unsqueeze(1)
+        target_scores = scores.gather(1, targets).squeeze(1)
+        competitors = scores.scatter(1, targets, -torch.inf)
+        # Compute the target's small residual probability without subtracting from one.
+        losses = nn.functional.softplus(torch.logsumexp(competitors, dim=-1) - target_scores)
+        if num_items_in_batch is None:
+            return losses.mean()
+        if torch.is_tensor(num_items_in_batch):
+            num_items_in_batch = num_items_in_batch.to(losses.device)
+        return losses.sum() / num_items_in_batch
+
     loss = fixed_cross_entropy(logits, shift_labels, num_items_in_batch, ignore_index, **kwargs)
     return loss
 
