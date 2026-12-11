@@ -42,6 +42,9 @@ class LayoutLMv3Config(PreTrainedConfig):
         The maximum number of relative 2D positions in the self-attention mechanism.
     has_spatial_attention_bias (`bool`, *optional*, defaults to `True`):
         Whether or not to use a spatial attention bias in the self-attention mechanism.
+    train_relative_position_bias (`bool`, *optional*, defaults to `False`):
+        Whether or not to compute gradients for the relative attention bias tables, so that they are trained. This makes
+        training slower. By default, the tables keep their current values during training.
     text_embed (`bool`, *optional*, defaults to `True`):
         Whether or not to add text embeddings.
     visual_embed (`bool`, *optional*, defaults to `True`):
@@ -90,6 +93,7 @@ class LayoutLMv3Config(PreTrainedConfig):
     rel_2d_pos_bins: int = 64
     max_rel_2d_pos: int = 256
     has_spatial_attention_bias: bool = True
+    train_relative_position_bias: bool = False
     text_embed: bool = True
     visual_embed: bool = True
     input_size: int = 224
