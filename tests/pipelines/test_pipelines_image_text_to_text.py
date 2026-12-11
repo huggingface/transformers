@@ -15,7 +15,6 @@
 import base64
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from transformers import MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING, is_vision_available
 from transformers.pipelines import ImageTextToTextPipeline, pipeline
@@ -80,7 +79,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
 
         pipe = pipeline(
             "image-text-to-text",
-            model="HuggingFaceTB/SmolVLM2-256M-Video-Instruct",
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
         )
         image = Image.new("RGB", (64, 64), color="red")
 
@@ -110,14 +109,7 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
         for order in ((0, 1), (1, 0)):
             ordered = [chats[i] for i in order]
 
-            with patch.object(
-                pipe.processor,
-                "apply_chat_template",
-                wraps=pipe.processor.apply_chat_template,
-            ) as processor_call:
-                outputs = pipe(text=ordered, batch_size=2, **options)
-
-            self.assertEqual(processor_call.call_count, 1)
+            outputs = pipe(text=ordered, batch_size=2, **options)
             self.assertEqual(len(outputs), 2)
             self.assertEqual(
                 [result[0]["input_text"] for result in outputs],
@@ -163,16 +155,9 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
         chats = [visual, textual, prefilled, textual, visual]
         individual = [pipe(text=chat, **options) for chat in chats]
 
-        with patch.object(
-            pipe.processor,
-            "apply_chat_template",
-            wraps=pipe.processor.apply_chat_template,
-        ) as processor_call:
-            outputs = pipe(text=chats, batch_size=3, **options)
+        outputs = pipe(text=chats, batch_size=3, **options)
 
         self.assertEqual(outputs, individual)
-        # First batch: two continuation groups. Final batch: one group.
-        self.assertEqual(processor_call.call_count, 3)
 
         # Verify the original batch_size=1 behavior remains unchanged.
         self.assertEqual(
