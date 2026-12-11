@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import operator
 import os
 import tempfile
 from collections.abc import Iterable
@@ -228,10 +229,33 @@ class NNCFOnnxQuantizer(_NNCFQuantizer):
         return onnx_ir.from_proto(quantized)
 
 
-def _slice_tensor_splits(model: torch.fx.GraphModule) -> None:
-    """Rewrite each part of a `tensor_split` (Mamba's chunked scan) as a `slice`: NNCF only knows `split_with_sizes`
-    as a split, finds no shape for the other's outputs and fails to build its graph."""
+def _prepare_graph_for_nncf(model: torch.fx.GraphModule) -> None:
+    """Rewrite the graph into what NNCF's TorchFX backend reads: each part of a `tensor_split` (Mamba's chunked scan)
+    as a `slice`, since NNCF only knows `split_with_sizes` as a split and finds no shape for the other's outputs; and a
+    weight cast or transposed on the way to its matmul (the batched MoE experts') as a constant, since NNCF reads a
+    weight only off one. The folded weight takes the original's place, so no weight is held twice."""
+    layout_ops = (
+        torch.ops.aten.to.dtype,
+        torch.ops.aten._to_copy.default,
+        torch.ops.aten.transpose.int,
+        torch.ops.aten.permute.default,
+        torch.ops.aten.t.default,
+    )
     for node in list(model.graph.nodes):
+        if node.target in layout_ops and node.args[0].op == "get_attr":
+            constant = node.args[0]
+            value = node.target(operator.attrgetter(constant.target)(model), *node.args[1:], **node.kwargs)
+            model.register_buffer(f"folded_{node.name}", value.detach())
+            with model.graph.inserting_before(node):
+                folded = model.graph.get_attr(f"folded_{node.name}")
+            folded.meta.update(node.meta)
+            node.replace_all_uses_with(folded)
+            model.graph.erase_node(node)
+            if not constant.users:
+                model.graph.erase_node(constant)
+                owner, _, name = constant.target.rpartition(".")
+                delattr(model.get_submodule(owner), name)
+            continue
         if node.target is not torch.ops.aten.tensor_split.indices:
             continue
         source, indices = node.args[:2]
@@ -276,6 +300,6 @@ class NNCFTorchFXQuantizer(_NNCFQuantizer):
     def quantize(
         self, model: torch.fx.GraphModule, sample_inputs: dict[str, Any], export_format: ExportFormat
     ) -> torch.fx.GraphModule:
-        _slice_tensor_splits(model)
+        _prepare_graph_for_nncf(model)
         with torch.no_grad():
             return self._quantize_with_nncf(model, self.traced_calibration(sample_inputs))

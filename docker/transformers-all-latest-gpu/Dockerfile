@@ -106,8 +106,8 @@ RUN python3 -m pip install --no-cache-dir git+https://github.com/huggingface/opt
 # graph on GPU for faster export testing)
 RUN python3 -m pip install --no-cache-dir onnxscript onnxruntime-gpu
 
-# For OpenVINO export tests (nncf for the OpenVINO quantization tests)
-RUN python3 -m pip install --no-cache-dir openvino nncf
+# For OpenVINO export tests, and the exporters quantization tests (nncf, and torchao for PT2E and NNCF TorchFX)
+RUN python3 -m pip install --no-cache-dir openvino nncf torchao
 
 # For video model testing
 RUN python3 -m pip install --no-cache-dir av
