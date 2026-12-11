@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import pickle
 import unittest
 from contextlib import contextmanager
 
@@ -553,6 +554,63 @@ class CacheTest(unittest.TestCase):
                 keys, values = cache.update(new_states, new_states.clone(), layer_idx)
                 torch.testing.assert_close(keys, torch.cat([states, new_states], dim=-2), rtol=0, atol=0)
                 torch.testing.assert_close(values, torch.cat([states, new_states], dim=-2), rtol=0, atol=0)
+
+    @require_torch_accelerator
+    def test_offloaded_cache_deepcopy_and_pickle(self):
+        """
+        Regression test for copying and pickling offloaded caches (e.g. prefix caching with `copy.deepcopy`).
+        `prefetch_stream` cannot be pickled and pending async transfers must finish before copying the tensors.
+        """
+        config = LlamaConfig(hidden_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4)
+        for cache_cls, kwargs in (
+            (DynamicCache, {"config": config, "offloading": True}),
+            (StaticCache, {"config": config, "max_cache_len": 16, "offloading": True}),
+        ):
+            cache = cache_cls(**kwargs)
+            prefill = [
+                (
+                    torch.rand(1, 4, 5, 16, device=torch_device),
+                    torch.rand(1, 4, 5, 16, device=torch_device),
+                )
+                for _ in range(2)
+            ]
+            for layer_idx, (k, v) in enumerate(prefill):
+                cache.update(k, v, layer_idx)
+
+            copied = copy.deepcopy(cache)
+            unpickled = pickle.loads(pickle.dumps(cache))
+
+            for clone in (copied, unpickled):
+                self.assertTrue(clone.offloading)
+                self.assertEqual(clone.only_non_sliding, cache.only_non_sliding)
+                self.assertIsNot(clone.prefetch_stream, cache.prefetch_stream)
+
+            # Interleave updates on the copies and the original to verify full isolation
+            step_inputs = [
+                [
+                    (
+                        torch.rand(1, 4, 1, 16, device=torch_device),
+                        torch.rand(1, 4, 1, 16, device=torch_device),
+                    )
+                    for _ in range(2)
+                ]
+                for _ in range(3)
+            ]
+            for layer_idx in range(2):
+                for target_cache, step in zip((copied, cache, unpickled), step_inputs):
+                    new_k, new_v = step[layer_idx]
+                    keys, values = target_cache.update(new_k, new_v, layer_idx)
+                    seq_len = target_cache.get_seq_length(layer_idx)
+                    expected_k = torch.cat([prefill[layer_idx][0], new_k], dim=-2)
+                    expected_v = torch.cat([prefill[layer_idx][1], new_v], dim=-2)
+                    torch.testing.assert_close(keys[:, :, :seq_len, :], expected_k, rtol=0, atol=0)
+                    torch.testing.assert_close(values[:, :, :seq_len, :], expected_v, rtol=0, atol=0)
+
+        # Ensure non-offloaded caches remain unchanged
+        plain = DynamicCache(config=config, offloading=False)
+        plain_copy = copy.deepcopy(plain)
+        self.assertFalse(plain_copy.offloading)
+        self.assertFalse(hasattr(plain_copy, "prefetch_stream"))
 
     @require_torch_accelerator
     def test_offloaded_static_cache_with_only_sliding_layers(self):
