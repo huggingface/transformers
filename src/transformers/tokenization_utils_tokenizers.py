@@ -19,8 +19,8 @@ see tokenization_utils.py
 import copy
 import json
 import os
+import re
 from collections import defaultdict
-from collections.abc import Iterable
 from shutil import copyfile
 from typing import Any
 
@@ -36,7 +36,7 @@ from tokenizers.trainers import BpeTrainer, UnigramTrainer, WordLevelTrainer, Wo
 from transformers.utils.hub import cached_file
 
 from .convert_slow_tokenizer import SpmConverter
-from .integrations.mistral.constants import is_tekken_vocab_filename
+from .integrations.mistral.constants import TEKKEN_VOCAB_FILE, is_tekken_vocab_filename
 from .tokenization_utils_base import (
     INIT_TOKENIZER_DOCSTRING,
     BatchEncoding,
@@ -82,6 +82,12 @@ MODEL_TO_TRAINER_MAPPING = {
 
 VOCAB_FILES_NAMES = {"tokenizer_file": TOKENIZER_FILE, "vocab_file": TIKTOKEN_VOCAB_FILE}
 
+CONVERT_FROM_PATTERNS = {
+    "sentencepiece": r".*\.model",
+    "tiktoken": f"{re.escape(TIKTOKEN_LEGACY_NAME)}|{re.escape(TIKTOKEN_VOCAB_FILE)}",
+    "tekken": re.escape(TEKKEN_VOCAB_FILE),
+}
+
 
 @add_end_docstrings(INIT_TOKENIZER_DOCSTRING)
 class TokenizersBackend(PreTrainedTokenizerBase):
@@ -97,9 +103,39 @@ class TokenizersBackend(PreTrainedTokenizerBase):
     specific vocabulary augmentation methods of the various underlying dictionary structures (BPE, sentencepiece...).
     """
 
+    backend = "tokenizers"
     vocab_files_names = VOCAB_FILES_NAMES
     model = None
     _tokenizer = None
+
+    @classmethod
+    def _find_vocab_file(cls, vocab_files: dict, repo_files: list[str], convert_from: str | None = None) -> dict:
+        """
+        Pick the file to build the tokenizer from among the checkpoint's `repo_files`. This is `tokenizer.json` by
+        default, or the vocabulary file of the `convert_from` format. Without `tokenizer.json`, it falls back to a
+        tekken or tiktoken file.
+        """
+        if convert_from is None:
+            if "tokenizer_file" not in vocab_files or vocab_files["tokenizer_file"] in repo_files:
+                return vocab_files
+            # Fall back to a tekken or tiktoken file when there's no `tokenizer.json`
+            pattern = f"{CONVERT_FROM_PATTERNS['tekken']}|{CONVERT_FROM_PATTERNS['tiktoken']}"
+        else:
+            if convert_from not in CONVERT_FROM_PATTERNS:
+                raise ValueError(
+                    f"Passed `convert_from` {convert_from} is not supported. `convert_from` should be one of "
+                    f"{', '.join(CONVERT_FROM_PATTERNS)}."
+                )
+            vocab_files.pop("tokenizer_file", None)
+            pattern = CONVERT_FROM_PATTERNS[convert_from]
+
+        matches = [file for file in repo_files if re.fullmatch(pattern, os.path.basename(file))]
+        if matches:
+            # Prioritize files at the root of the checkpoint, then subfolders
+            vocab_files["vocab_file"] = min(matches, key=lambda file: file.count("/"))
+        elif convert_from is not None:
+            raise OSError(f"Can't find a {convert_from} vocabulary file in the checkpoint.")
+        return vocab_files
 
     @classmethod
     def convert_to_native_format(cls, trust_remote_code=False, **kwargs):
@@ -111,15 +147,14 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         local_kwargs = dict(kwargs)
         fast_tokenizer_file = local_kwargs.pop("tokenizer_file", None)
 
-        if (
-            fast_tokenizer_file is not None
-            and os.path.isfile(fast_tokenizer_file)
-            and (cls is TokenizersBackend or "__init__" not in cls.__dict__ or trust_remote_code)
-        ):
+        has_tokenizer_file = fast_tokenizer_file is not None and os.path.isfile(fast_tokenizer_file)
+        if has_tokenizer_file:
+            local_kwargs["files_loaded"] = [os.path.basename(fast_tokenizer_file)]
+        if has_tokenizer_file and (cls is TokenizersBackend or "__init__" not in cls.__dict__ or trust_remote_code):
             # Let `__init__` load the file: passing a `tokenizer_object` would make it deepcopy the whole backend
             local_kwargs["tokenizer_file"] = fast_tokenizer_file
             return local_kwargs
-        elif fast_tokenizer_file is not None and os.path.isfile(fast_tokenizer_file):
+        elif has_tokenizer_file:
             # we extract vocab/merges and pass decoder/pre_tokenizer/post_processor
             # from the file so the reconstructed tokenizer matches the tokenizer.json
             with open(fast_tokenizer_file, encoding="utf-8") as tokenizer_handle:
@@ -207,12 +242,14 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         if isinstance(vocab_file, str) and os.path.isfile(vocab_file) and is_tekken_vocab_filename(vocab_file):
             from .integrations.mistral.tokenizer import MistralConverter
 
+            local_kwargs["files_loaded"] = [os.path.basename(vocab_file)]
             converter = MistralConverter(vocab_file)
             local_kwargs["tokenizer_object"] = converter.converted()
             return local_kwargs
 
         # SentencePiece model (with TikToken fallback)
         if isinstance(vocab_file, str) and os.path.isfile(vocab_file) and vocab_file.endswith(".model"):
+            local_kwargs["files_loaded"] = [os.path.basename(vocab_file)]
             # Unless the name is a known Tiktoken pattern, try to use SentencePiece
             sentencepiece_error = None
             if os.path.basename(vocab_file) != TIKTOKEN_LEGACY_NAME:
@@ -236,45 +273,21 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             return local_kwargs
 
         # Fallback to standard vocab/merges files if they existed!
+        local_kwargs["files_loaded"] = []
         if vocab is None and isinstance(vocab_file, str) and os.path.isfile(vocab_file):
             local_kwargs["vocab"] = vocab_file
-            vocab = local_kwargs["vocab"]
+            local_kwargs["files_loaded"].append(os.path.basename(vocab_file))
         if merges is None and isinstance(merges_file, str) and os.path.isfile(merges_file):
-            local_kwargs["merges"] = merges_file
-            merges = local_kwargs["merges"]
+            merges = local_kwargs["merges"] = merges_file
+            local_kwargs["files_loaded"].append(os.path.basename(merges_file))
 
-        # Generate merges automatically when not provided for BPE tokenizers
+        # Generate merges automatically when not provided for BPE tokenizers, skipping special tokens
         if merges is None and cls.model is not None and cls.model.__name__ == "BPE" and isinstance(vocab, dict):
-            # Gather special tokens from kwargs to skip in merge generation
-            def _iter_special_tokens(values: Iterable[Any]) -> list[str]:
-                collected: list[str] = []
-                for val in values:
-                    if val is None:
-                        continue
-                    if isinstance(val, (list, tuple)):
-                        collected.extend(_iter_special_tokens(val))
-                    else:
-                        collected.append(str(val))
-                return collected
-
-            special_tokens_keys = [
-                "pad_token",
-                "unk_token",
-                "bos_token",
-                "eos_token",
-                "sep_token",
-                "cls_token",
-                "mask_token",
-                "additional_special_tokens",
-                "extra_special_tokens",
-            ]
-            skip_tokens: set[str] = set()
-            for key in special_tokens_keys:
-                if key in local_kwargs:
-                    skip_tokens.update(_iter_special_tokens([local_kwargs[key]]))
-
-            merges = generate_merges(vocab, skip_tokens=skip_tokens)
-            local_kwargs["merges"] = merges
+            special_tokens = [local_kwargs.get(key) for key in cls.SPECIAL_TOKENS_ATTRIBUTES]
+            for key in ("additional_special_tokens", "extra_special_tokens"):
+                special_tokens.extend(local_kwargs.get(key) or [])
+            skip_tokens = {str(token) for token in special_tokens if token is not None}
+            local_kwargs["merges"] = generate_merges(vocab, skip_tokens=skip_tokens)
         return local_kwargs
 
     @classmethod
@@ -463,10 +476,6 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             kwargs.setdefault("padding_side", _padding["direction"])
             kwargs.setdefault("max_length", _padding["length"])
             kwargs.setdefault("pad_to_multiple_of", _padding["pad_to_multiple_of"])
-
-        # Set backend to "tokenizers" if not already set
-        if "backend" not in kwargs:
-            kwargs["backend"] = "tokenizers"
 
         explicit_bos_eos_in_kwargs = "add_bos_token" in kwargs or "add_eos_token" in kwargs
         self._add_bos_token = kwargs.get("add_bos_token", False)
