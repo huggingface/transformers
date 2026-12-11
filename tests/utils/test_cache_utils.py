@@ -41,7 +41,12 @@ from transformers.testing_utils import (
     slow,
     torch_device,
 )
-from transformers.utils import is_hqq_available, is_optimum_quanto_available, is_torch_greater_or_equal
+from transformers.utils import (
+    is_hqq_available,
+    is_kernels_available,
+    is_optimum_quanto_available,
+    is_torch_greater_or_equal,
+)
 
 
 if is_torch_available():
@@ -369,7 +374,7 @@ class CacheTest(unittest.TestCase):
         self.assertIsInstance(layers[3], StaticSlidingWindowLayer)
         self.assertEqual(layers[3].max_cache_len, 48)
 
-    def _sliding_window_model(self):
+    def _sliding_window_model(self, attn_implementation="sdpa"):
         config = Gemma3TextConfig(
             vocab_size=99,
             hidden_size=32,
@@ -382,13 +387,19 @@ class CacheTest(unittest.TestCase):
             layer_types=["sliding_attention", "full_attention"],
             pad_token_id=0,
         )
-        return AutoModelForCausalLM.from_config(config).to(torch_device).eval()
+        model = AutoModelForCausalLM.from_config(config).to(torch_device).eval()
+        # Flash attention applies its own causal and sliding windows, from the order of the keys
+        if attn_implementation.startswith("kernels-community/"):
+            if not (is_kernels_available() and torch_device == "cuda"):
+                self.skipTest("Flash attention needs the kernels library and a CUDA device")
+            model = model.to(torch.bfloat16)
+        model.set_attn_implementation(attn_implementation)
+        return model
 
-    @parameterized.expand([("sdpa",), ("eager",), ("flex_attention",)])
+    @parameterized.expand([("sdpa",), ("eager",), ("flex_attention",), ("kernels-community/flash-attn2",)])
     def test_static_cache_with_sliding_layers(self, attn_implementation):
         """Generation past the window of a ring buffer matches a dynamic cache, with or without padding."""
-        model = self._sliding_window_model()
-        model.set_attn_implementation(attn_implementation)
+        model = self._sliding_window_model(attn_implementation)
         generation_kwargs = {"max_new_tokens": 10, "min_new_tokens": 10, "do_sample": False}
         padded_ids = torch.randint(1, 99, (2, 7), device=torch_device)
         padded_ids[0, :3] = 0
@@ -405,11 +416,10 @@ class CacheTest(unittest.TestCase):
                 )
                 self.assertTrue(torch.equal(output, expected))
 
-    @parameterized.expand([("sdpa",), ("eager",), ("flex_attention",)])
+    @parameterized.expand([("sdpa",), ("eager",), ("flex_attention",), ("kernels-community/flash-attn2",)])
     def test_static_cache_with_sliding_layers_multi_token_updates(self, attn_implementation):
         """Chunks that wrap around the ring buffer attend to the same states as with a dynamic cache."""
-        model = self._sliding_window_model()
-        model.set_attn_implementation(attn_implementation)
+        model = self._sliding_window_model(attn_implementation)
         input_ids = torch.randint(1, 99, (1, 13), device=torch_device)
         for chunks in ([3, 3, 1, 1, 5], [2, 5, 6], [6, 1, 6]):
             static_cache = StaticCache(config=model.config, max_cache_len=20)
@@ -2099,6 +2109,48 @@ class CacheExportIntegrationTest(unittest.TestCase):
             dynamic_shapes=dynamic_shapes,
             strict=strict,
         )
+
+    @pytest.mark.torch_export_test
+    def test_hybrid_cache_export_decodes_past_sliding_window(self):
+        """The exported decode keeps the sliding layers and generates like eager once their window is full."""
+        from transformers.integrations.executorch import TorchExportableModuleWithHybridCache
+
+        config = Gemma3TextConfig(
+            vocab_size=99,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            sliding_window=4,
+            layer_types=["sliding_attention", "full_attention"],
+        )
+        torch.manual_seed(0)
+        model = AutoModelForCausalLM.from_config(config).eval()
+        prompt = torch.randint(1, 99, (1, 3))
+        new_tokens = 10
+        expected = model.generate(
+            prompt,
+            max_new_tokens=new_tokens,
+            min_new_tokens=new_tokens,
+            do_sample=False,
+            cache_implementation="static",
+        )[0].tolist()
+
+        module = TorchExportableModuleWithHybridCache(model, batch_size=1, max_cache_len=16)
+        self.assertIsInstance(module.cache.layers[0], StaticSlidingWindowLayer)
+        with torch.no_grad():
+            decode = torch.export.export(
+                module, (), {"input_ids": prompt[:, :1], "cache_position": torch.tensor([0])}, strict=False
+            ).module()
+            # Feed the prompt one token at a time, as the ExecuTorch runner does, then decode greedily
+            ids = prompt[0].tolist()
+            for position in range(prompt.shape[1] + new_tokens - 1):
+                logits = decode(input_ids=torch.tensor([[ids[position]]]), cache_position=torch.tensor([position]))
+                if position >= prompt.shape[1] - 1:
+                    ids.append(int(logits[0, -1].argmax()))
+        self.assertEqual(ids, expected)
 
 
 class SyntheticCacheTest(unittest.TestCase):

@@ -432,7 +432,7 @@ class DiffusionGemmaDecoderTextAttention(nn.Module):
             values = torch.cat([cache_layer.values, value_states], dim=-2)
         elif cache_layer.is_sliding:
             # As in `StaticSlidingWindowLayer.update`: the new states follow the window, unless it is empty
-            if cache_layer._is_empty:
+            if cache_layer.is_empty:
                 return key_states, value_states
             keys = torch.cat([cache_layer.in_order(cache_layer.keys), key_states], dim=-2)
             values = torch.cat([cache_layer.in_order(cache_layer.values), value_states], dim=-2)
@@ -1234,8 +1234,9 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
             mask_function = bidirectional_mask_function
             if layer_pattern == "sliding_attention" and cache.is_compileable:
                 # The static window already counts the canvas, and holds one more past state than a dynamic one
-                in_window = lambda b, h, q_idx, kv_idx: kv_idx > q_offset - text_config.sliding_window  # noqa: E731
-                mask_function = and_masks(mask_function, in_window)
+                mask_function = and_masks(
+                    mask_function, lambda b, h, q_idx, kv_idx: kv_idx > q_offset - text_config.sliding_window
+                )
             else:
                 kv_length += additional_kv_length  # Add current canvas length
 

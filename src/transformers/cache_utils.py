@@ -623,7 +623,7 @@ class StaticSlidingWindowLayer(StaticLayer):
         # This needs to be checked dynamically, as it's only True if we never go beyond the window
         self._is_croppable = max_cache_len <= sliding_window
         # Until the first update (and after `reset`), a prefill attends to its own states only
-        self._is_empty = True
+        self.is_empty = True
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
@@ -646,12 +646,12 @@ class StaticSlidingWindowLayer(StaticLayer):
         # Several tokens attend to the window before they overwrite it, so they get the window followed by their states,
         # in order so that attention kernels can apply their own causal and sliding window
         if kv_length > 1:
-            if self._is_empty:
+            if self.is_empty:
                 full_key_states, full_value_states = key_states, value_states
             else:
                 full_key_states = torch.cat((self.in_order(self.keys), key_states), dim=-2)
                 full_value_states = torch.cat((self.in_order(self.values), value_states), dim=-2)
-        self._is_empty = False
+        self.is_empty = False
 
         # Only the last `max_cache_len` states are kept, each in the slot of its position
         kept_length = min(kv_length, self.max_cache_len)
@@ -675,7 +675,7 @@ class StaticSlidingWindowLayer(StaticLayer):
         Return the length and offset of the cache, used to generate the attention mask. The offset is a tensor with
         one value per key (`kv_idx + kv_offset[kv_idx]` is the key position), negative for the slots not written yet.
         """
-        if self._is_empty and query_length > 1:
+        if self.is_empty and query_length > 1:
             return query_length, 0
         # Several tokens get the window in order (see `update`), from position `cumulative_length - max_cache_len` on
         if query_length > 1:
@@ -684,9 +684,8 @@ class StaticSlidingWindowLayer(StaticLayer):
         # A single token is written before it attends: slot `s` holds the last position `p <= cumulative_length` with
         # `p % max_cache_len == s`
         slots = torch.arange(self.max_cache_len, device=self.cumulative_length.device)
-        return self.max_cache_len, self.cumulative_length - slots - (
-            self.cumulative_length - slots
-        ) % self.max_cache_len
+        distance = (self.cumulative_length - slots) % self.max_cache_len
+        return self.max_cache_len, self.cumulative_length - distance - slots
 
     def in_order(self, states: torch.Tensor) -> torch.Tensor:
         """The cached `states` (keys or values) from the oldest to the newest, i.e. the ring buffer rolled."""
@@ -695,7 +694,7 @@ class StaticSlidingWindowLayer(StaticLayer):
 
     def reset(self) -> None:
         super().reset()
-        self._is_empty = True
+        self.is_empty = True
 
     @property
     def is_croppable(self) -> bool:
