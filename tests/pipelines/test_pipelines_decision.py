@@ -15,6 +15,7 @@
 import functools
 import json
 import re
+import tempfile
 import unittest
 
 from transformers import (
@@ -216,6 +217,34 @@ class DecisionPipelineTest(unittest.TestCase):
         self.assertEqual(answers["anger"]["legend"], {"0": "calm", "1": "annoyed", "2": "furious"})
         with self.assertRaises(ValueError):  # a request has its questions
             pipeline("decision", model=tiny_qwen2(self.tokenizer), tokenizer=self.tokenizer)("Where is my parcel?")
+
+    @require_torch
+    def test_checkpoint_without_head_of_a_decision_model_type(self):
+        # Qwen3.5 is in `MODEL_FOR_DECISION_MAPPING` for the checkpoints that ship a JEV head next to their weights: any
+        # other checkpoint of it is a plain chat model, scored by the next-token logits of its labels
+        from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+
+        text_config = {
+            "vocab_size": len(self.tokenizer),
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "linear_num_value_heads": 2,
+            "linear_num_key_heads": 1,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+        }
+        vision_config = {"depth": 1, "hidden_size": 16, "intermediate_size": 32, "num_heads": 2, "out_hidden_size": 16}
+        config = Qwen3_5Config(text_config=text_config, vision_config=vision_config)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            Qwen3_5ForConditionalGeneration(config).save_pretrained(tmp_dir)
+            self.tokenizer.save_pretrained(tmp_dir)
+            decide = pipeline("decision", model=tmp_dir, tokenizer=self.tokenizer)
+        self.assertEqual(type(decide.model).__name__, "Qwen3_5ForConditionalGeneration")
+        self.assertAlmostEqual(sum(decide(REQUEST)["intent"]["probabilities"].values()), 1.0, places=5)
 
     @slow
     @require_torch
