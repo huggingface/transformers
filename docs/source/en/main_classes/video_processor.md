@@ -34,7 +34,7 @@ processor = AutoVideoProcessor.from_pretrained("llava-hf/llava-onevision-qwen2-0
 
 Preprocessing runs on the input tensor's device, or on the CPU for other inputs. Set `device` to move videos to another device before preprocessing; this does not change the backend. You can also compile torchvision preprocessing with `torch.compile` when using an accelerator.
 
-Install PyAV (`pip install av`) to decode the video with `load_video` in the following example.
+`load_video` decodes with PyAV by default, so install it with `pip install av`.
 
 ```python
 import torch
