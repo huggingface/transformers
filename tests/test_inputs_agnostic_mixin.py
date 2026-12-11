@@ -1774,11 +1774,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
                 output_fields = set().union(
                     *(getattr(t, "__dataclass_fields__", {}).keys() for t in (get_args(return_type) or (return_type,)))
                 )
-                # Encoder-decoder models return them per stack, as `encoder_router_logits` and `decoder_router_logits`
-                self.assertTrue(
-                    any(field.endswith("router_logits") for field in output_fields),
-                    f"{model_class.__name__} does not return them.",
-                )
+                self.assertIn("router_logits", output_fields, f"{model_class.__name__} does not return them.")
 
     def test_format_of_can_record_outputs(self):
         """Test that that the attribute `_can_record_outputs` is correctly set for a model. It must either be "None" or

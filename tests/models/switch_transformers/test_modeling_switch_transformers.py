@@ -451,7 +451,6 @@ class SwitchTransformersModelTester(ModelTesterConfigMixin):
             "attention_mask": attention_mask,
             "decoder_input_ids": decoder_input_ids,
             "decoder_attention_mask": decoder_attention_mask,
-            "output_router_logits": False,
         }
         return config, inputs_dict
 
@@ -617,6 +616,13 @@ class SwitchTransformersModelTest(ModelTesterMixin, GenerationTesterMixin, Pipel
             outputs.decoder_aux_loss,
         ):
             self.assertTrue(torch.isfinite(value).all())
+
+    @unittest.skip(
+        reason="Router logits are returned per stack as `encoder_router_logits` and `decoder_router_logits`, checked in "
+        "`test_router_losses_are_computed_from_router_logits`"
+    )
+    def test_moe_models_record_router_logits(self):
+        pass
 
     @unittest.skipIf(torch_device == "cpu", "Can't do half precision")
     def test_model_fp16_forward(self):
