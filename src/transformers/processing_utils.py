@@ -144,12 +144,6 @@ class _LazyAutoProcessorMapping(dict):
 MODALITY_TO_AUTOPROCESSOR_MAPPING = _LazyAutoProcessorMapping()
 
 MODALITY_TO_BASE_CLASS_MAPPING = {
-    "audio_tokenizer": (
-        "HiggsAudioV2TokenizerModel",
-        "DacModel",
-        "LiquidCodecModel",
-        "PocketTTSAudioTokenizerModel",
-    ),  # TODO: @eustlb, to be replaced with PreTrainedAudioTokenizerBase
     "audio_processor": "FeatureExtractionMixin",
     "tokenizer": ("PreTrainedTokenizerBase", "MistralCommonBackend"),
     "feature_extractor": "FeatureExtractionMixin",
@@ -704,13 +698,12 @@ class ProcessorMixin(PushToHubMixin):
         # First, extract chat template from kwargs. It can never be a positional arg
         setattr(self, "chat_template", kwargs.pop("chat_template", None))
 
-        # Check audio tokenizer for its class but do not treat it as attr to avoid saving weights
+        # The audio tokenizer is not an attribute: it is a model from another repository, saved as a pointer to it
         if (audio_tokenizer := kwargs.pop("audio_tokenizer", None)) is not None:
-            proper_class = self.check_argument_for_proper_class("audio_tokenizer", audio_tokenizer)
             if not (is_torch_available() and isinstance(audio_tokenizer, PreTrainedAudioTokenizerBase)):
-                raise ValueError(
-                    f"Tried to use `{proper_class}` for audio tokenization. However, this class is not"
-                    " registered for audio tokenization."
+                raise TypeError(
+                    f"Received a {type(audio_tokenizer).__name__} for argument audio_tokenizer, but a "
+                    "PreTrainedAudioTokenizerBase was expected."
                 )
             setattr(self, "audio_tokenizer", audio_tokenizer)
 
@@ -1164,14 +1157,15 @@ class ProcessorMixin(PushToHubMixin):
         Returns:
             `dict[str, Any]`: Dictionary of all the attributes that make up this processor instance.
         """
-        # Exclude tokenizer attributes before deepcopying to avoid copying large vocab/token structures.
-        tokenizer_attributes = set()
+        # Exclude tokenizer attributes and the audio tokenizer (a model, saved as a pointer below) before deepcopying, to
+        # avoid copying large vocab/token structures or weights.
+        excluded_attributes = {"audio_tokenizer"}
         for attribute in self.__class__.get_attributes():
             if attribute in self.__dict__:
                 if _get_modality_for_attribute(attribute) == "tokenizer":
-                    tokenizer_attributes.add(attribute)
+                    excluded_attributes.add(attribute)
 
-        dict_to_copy = {k: v for k, v in self.__dict__.items() if k not in tokenizer_attributes}
+        dict_to_copy = {k: v for k, v in self.__dict__.items() if k not in excluded_attributes}
         output = copy.deepcopy(dict_to_copy)
 
         # Get the kwargs in `__init__`.
@@ -1198,7 +1192,7 @@ class ProcessorMixin(PushToHubMixin):
             return dictionary
 
         # Special case, add `audio_tokenizer` dict which points to model weights and path
-        if "audio_tokenizer" in output:
+        if "audio_tokenizer" in self.__dict__:
             audio_tokenizer_dict = {
                 "audio_tokenizer_class": self.audio_tokenizer.__class__.__name__,
                 "audio_tokenizer_name_or_path": self.audio_tokenizer.name_or_path,
@@ -1968,46 +1962,23 @@ class ProcessorMixin(PushToHubMixin):
         return cls.from_dict(processor_dict, **kwargs)
 
     @classmethod
-    def _resolve_audio_tokenizer(
-        cls, pretrained_model_name_or_path, processor_dict, audio_tokenizer=None, audio_tokenizer_kwargs=None, **kwargs
-    ):
+    def _load_audio_tokenizer_from_pretrained(cls, pointer, audio_tokenizer_kwargs=None, **kwargs):
         """
-        Loads the audio tokenizer `processor_dict` points to, unless one is passed. It lives in another repository: it
-        gets the Hub access and placement kwargs passed to the processor plus `audio_tokenizer_kwargs`, not the kwargs
-        that locate files in this repository (`revision`, `subfolder`).
+        Loads the audio tokenizer `pointer` points to. It lives in another repository: it gets the Hub access and
+        placement kwargs passed to the processor plus `audio_tokenizer_kwargs`, not the kwargs that locate files in this
+        repository (`revision`, `subfolder`).
         """
-        if audio_tokenizer is not None and audio_tokenizer_kwargs:
+        audio_tokenizer_kwargs = audio_tokenizer_kwargs or {}
+        # `None` / `False` are the defaults `from_pretrained` fills in: only values the caller set can conflict
+        set_by_caller = [key for key in AUDIO_TOKENIZER_KWARGS if kwargs.get(key) not in (None, False)]
+        if conflicts := sorted(set(set_by_caller) & set(audio_tokenizer_kwargs)):
             raise ValueError(
-                "Pass either `audio_tokenizer` (a loaded audio tokenizer) or `audio_tokenizer_kwargs` (options to load "
-                "the one the processor points to), not both."
+                f"{conflicts} passed both to `from_pretrained` and in `audio_tokenizer_kwargs`: pass them once."
             )
-        pointer = processor_dict.pop("audio_tokenizer", None)
-        if (audio_tokenizer is not None or audio_tokenizer_kwargs) and (
-            "audio_tokenizer" not in inspect.signature(cls.__init__).parameters
-            or (audio_tokenizer is None and pointer is None)
-        ):
-            raise ValueError(
-                "`audio_tokenizer` or `audio_tokenizer_kwargs` were passed, but "
-                f"{pretrained_model_name_or_path} has no audio tokenizer."
-            )
-
-        if audio_tokenizer is not None:
-            processor_dict["audio_tokenizer"] = audio_tokenizer
-        elif pointer is not None:
-            audio_tokenizer_kwargs = audio_tokenizer_kwargs or {}
-            # `None` / `False` are the defaults `from_pretrained` fills in: only values the caller set can conflict
-            set_by_caller = [key for key in AUDIO_TOKENIZER_KWARGS if kwargs.get(key) not in (None, False)]
-            if conflicts := sorted(set(set_by_caller) & set(audio_tokenizer_kwargs)):
-                raise ValueError(
-                    f"{conflicts} passed both to `from_pretrained` and in `audio_tokenizer_kwargs`: pass them once."
-                )
-            load_kwargs = {key: kwargs[key] for key in AUDIO_TOKENIZER_KWARGS if key in kwargs}
-            load_kwargs.update(audio_tokenizer_kwargs)
-            audio_tokenizer_class = cls.get_possibly_dynamic_module(pointer["audio_tokenizer_class"])
-            processor_dict["audio_tokenizer"] = audio_tokenizer_class.from_pretrained(
-                pointer["audio_tokenizer_name_or_path"], **load_kwargs
-            )
-        return processor_dict
+        load_kwargs = {key: kwargs[key] for key in AUDIO_TOKENIZER_KWARGS if key in kwargs}
+        load_kwargs.update(audio_tokenizer_kwargs)
+        audio_tokenizer_class = cls.get_possibly_dynamic_module(pointer["audio_tokenizer_class"])
+        return audio_tokenizer_class.from_pretrained(pointer["audio_tokenizer_name_or_path"], **load_kwargs)
 
     @classmethod
     def get_attributes(cls):
@@ -2110,13 +2081,28 @@ class ProcessorMixin(PushToHubMixin):
             pretrained_model_name_or_path: Path or model id to load from.
             processor_dict: Dict containing nested processor config (from `processor_config.json`).
         """
-        processor_dict = cls._resolve_audio_tokenizer(
-            pretrained_model_name_or_path,
-            processor_dict,
-            audio_tokenizer=kwargs.pop("audio_tokenizer", None),
-            audio_tokenizer_kwargs=kwargs.pop("audio_tokenizer_kwargs", None),
-            **kwargs,
-        )
+        audio_tokenizer = kwargs.pop("audio_tokenizer", None)
+        audio_tokenizer_kwargs = kwargs.pop("audio_tokenizer_kwargs", None)
+        audio_tokenizer_pointer = processor_dict.pop("audio_tokenizer", None)
+        if audio_tokenizer is not None and audio_tokenizer_kwargs:
+            raise ValueError(
+                "Pass either `audio_tokenizer` (a loaded audio tokenizer) or `audio_tokenizer_kwargs` (options to load "
+                "the one the processor points to), not both."
+            )
+        if (audio_tokenizer is not None or audio_tokenizer_kwargs) and (
+            "audio_tokenizer" not in inspect.signature(cls.__init__).parameters
+            or (audio_tokenizer is None and audio_tokenizer_pointer is None)
+        ):
+            raise ValueError(
+                "`audio_tokenizer` or `audio_tokenizer_kwargs` were passed, but "
+                f"{pretrained_model_name_or_path} has no audio tokenizer."
+            )
+        if audio_tokenizer is not None:
+            processor_dict["audio_tokenizer"] = audio_tokenizer
+        elif audio_tokenizer_pointer is not None:
+            processor_dict["audio_tokenizer"] = cls._load_audio_tokenizer_from_pretrained(
+                audio_tokenizer_pointer, audio_tokenizer_kwargs, **kwargs
+            )
 
         # Remove subfolder from kwargs to avoid duplicate keyword arguments
         keys_to_remove = set({"return_unused_kwargs"})

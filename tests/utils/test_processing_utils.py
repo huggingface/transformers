@@ -19,7 +19,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from transformers import TokenizersBackend
+from transformers import AutoTokenizer, TokenizersBackend
 from transformers.processing_utils import ProcessingKwargs, ProcessorMixin
 from transformers.testing_utils import CaptureLogger, require_tokenizers, require_torch
 from transformers.utils import AUDIO_TOKENIZER_NAME, is_torch_available, logging
@@ -28,7 +28,7 @@ from transformers.utils import AUDIO_TOKENIZER_NAME, is_torch_available, logging
 if is_torch_available():
     import torch
 
-    from transformers import DacConfig, DacModel
+    from transformers import DacConfig, DacModel, EncodecConfig, EncodecModel
 
 
 class DummyProcessingKwargs(ProcessingKwargs, total=False):
@@ -232,10 +232,13 @@ class FakeAudioTokenizer:
         cls.calls.append((pretrained_model_name_or_path, kwargs))
         return cls()
 
+    def __deepcopy__(self, memo):
+        raise AssertionError("the audio tokenizer, a model, must not be deep-copied")
+
 
 class AudioTokenizerProcessor(ProcessorMixin):
     def __init__(self, tokenizer=None, audio_tokenizer=None, chat_template=None):
-        # `ProcessorMixin.__init__` only accepts registered audio tokenizers
+        # `ProcessorMixin.__init__` only accepts `PreTrainedAudioTokenizerBase` models
         self.tokenizer = tokenizer
         if audio_tokenizer is not None:  # `to_dict` would serialize `None` as a pointer
             self.audio_tokenizer = audio_tokenizer
@@ -409,9 +412,28 @@ class ProcessorMixinAudioTokenizerTest(unittest.TestCase):
         self.assertNotIn("encoder_config", processor.tokenizer.init_kwargs)
 
 
+class AudioTokenizerCheckedProcessor(ProcessorMixin):
+    def __init__(self, tokenizer=None, audio_tokenizer=None, chat_template=None):
+        super().__init__(tokenizer, audio_tokenizer=audio_tokenizer, chat_template=chat_template)
+
+
 @require_torch
 @require_tokenizers
 class ProcessorMixinAudioTokenizerRoundTripTest(unittest.TestCase):
+    def test_audio_tokenizer_must_be_an_audio_tokenizer_model(self):
+        """
+        `ProcessorMixin.__init__` accepts any `PreTrainedAudioTokenizerBase` model as `audio_tokenizer` (not only a fixed list of classes), and raises a `TypeError` for anything else.
+        """
+        tokenizer = AutoTokenizer.from_pretrained(make_processor_repo(self))
+        audio_tokenizer = EncodecModel(
+            EncodecConfig(num_filters=2, hidden_size=4, upsampling_ratios=[2], codebook_size=4)
+        )
+
+        processor = AudioTokenizerCheckedProcessor(tokenizer, audio_tokenizer=audio_tokenizer)
+        self.assertIs(processor.audio_tokenizer, audio_tokenizer)
+        with self.assertRaisesRegex(TypeError, "PreTrainedAudioTokenizerBase"):
+            AudioTokenizerCheckedProcessor(tokenizer, audio_tokenizer=torch.nn.Linear(2, 2))
+
     def test_audio_tokenizer_round_trip(self):
         """
         A processor saved with a real audio tokenizer reloads it from the saved pointer, with `audio_tokenizer_kwargs` applied.
