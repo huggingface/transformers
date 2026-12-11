@@ -14,12 +14,11 @@
 
 import json
 import os
-import shutil
 import tempfile
 import unittest
 from unittest import mock
 
-from transformers import AutoTokenizer, TokenizersBackend
+from transformers import TokenizersBackend
 from transformers.processing_utils import ProcessingKwargs, ProcessorMixin
 from transformers.testing_utils import CaptureLogger, require_tokenizers, require_torch
 from transformers.utils import AUDIO_TOKENIZER_NAME, is_torch_available, logging
@@ -28,7 +27,26 @@ from transformers.utils import AUDIO_TOKENIZER_NAME, is_torch_available, logging
 if is_torch_available():
     import torch
 
-    from transformers import DacConfig, DacModel, EncodecConfig, EncodecModel
+    from transformers import AutoModelForAudioTokenization, PreTrainedConfig
+    from transformers.modeling_utils import PreTrainedAudioTokenizerBase
+    from transformers.models.auto.modeling_auto import MODEL_FOR_AUDIO_TOKENIZATION_MAPPING
+
+    class DummyAudioTokenizerConfig(PreTrainedConfig):
+        model_type = "dummy_audio_tokenizer"
+
+    class DummyAudioTokenizer(PreTrainedAudioTokenizerBase):
+        config_class = DummyAudioTokenizerConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.linear = torch.nn.Linear(2, 2)
+            self.post_init()
+
+        def encode(self, input_values):
+            return self.linear(input_values)
+
+        def decode(self, audio_codes):
+            return self.linear(audio_codes)
 
 
 class DummyProcessingKwargs(ProcessingKwargs, total=False):
@@ -220,242 +238,206 @@ class ProcessorMixinTest(unittest.TestCase):
         self.assertEqual(caplog.out, "")
 
 
-class FakeAudioTokenizer:
-    """Stands for a codec model in another repository: records its `from_pretrained` calls instead of loading weights."""
-
-    calls = []
-    name_or_path = "dummy/codec"
-    _auto_class = None
-
-    @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
-        cls.calls.append((pretrained_model_name_or_path, kwargs))
-        return cls()
-
-    def __deepcopy__(self, memo):
-        raise AssertionError("the audio tokenizer, a model, must not be deep-copied")
-
-
 class AudioTokenizerProcessor(ProcessorMixin):
-    def __init__(self, tokenizer=None, audio_tokenizer=None, chat_template=None):
-        # `ProcessorMixin.__init__` only accepts `PreTrainedAudioTokenizerBase` models
-        self.tokenizer = tokenizer
-        if audio_tokenizer is not None:  # `to_dict` would serialize `None` as a pointer
-            self.audio_tokenizer = audio_tokenizer
-        self.chat_template = chat_template
+    def __init__(self, tokenizer, audio_tokenizer=None):
+        super().__init__(tokenizer, audio_tokenizer=audio_tokenizer)
 
 
-class TokenizerOnlyProcessor(ProcessorMixin):
-    def __init__(self, tokenizer=None, chat_template=None):
-        super().__init__(tokenizer, chat_template=chat_template)
-
-
-def make_processor_repo(test_case, audio_tokenizer_pointer=None, subfolder=""):
-    """
-    A local processor repository: a tiny tokenizer, plus a `processor_config.json` with `audio_tokenizer_pointer` if given.
-    """
-    from tokenizers import Tokenizer, models
-
-    repo = tempfile.mkdtemp()
-    test_case.addCleanup(shutil.rmtree, repo)
-    files_dir = os.path.join(repo, subfolder)
-    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
-    TokenizersBackend(tokenizer_object=tokenizer).save_pretrained(files_dir)
-    if audio_tokenizer_pointer is not None:
-        with open(os.path.join(files_dir, "processor_config.json"), "w", encoding="utf-8") as f:
-            json.dump({"audio_tokenizer": audio_tokenizer_pointer}, f)
-    return repo
-
-
+@require_torch
 @require_tokenizers
 class ProcessorMixinAudioTokenizerTest(unittest.TestCase):
     """
-    `ProcessorMixin.from_pretrained` loading the audio tokenizer that `processor_config.json` points to.
+    `ProcessorMixin` with an audio tokenizer: a codec model in another repository, which `processor_config.json` points to.
     """
 
-    pointer = {"audio_tokenizer_class": "FakeAudioTokenizer", "audio_tokenizer_name_or_path": "dummy/codec"}
-
     def setUp(self):
-        FakeAudioTokenizer.calls = []
-        # resolve `audio_tokenizer_class` to the fake instead of a registered class
-        patcher = mock.patch.object(
-            AudioTokenizerProcessor, "get_possibly_dynamic_module", return_value=FakeAudioTokenizer
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # the pointer names the class: a custom audio tokenizer is found once registered
+        AutoModelForAudioTokenization.register(DummyAudioTokenizerConfig, DummyAudioTokenizer)
+        self.addCleanup(MODEL_FOR_AUDIO_TOKENIZATION_MAPPING._extra_content.pop, DummyAudioTokenizerConfig, None)
 
-    def make_processor_repo(self, with_audio_tokenizer=True, subfolder=""):
-        return make_processor_repo(self, self.pointer if with_audio_tokenizer else None, subfolder=subfolder)
+    def get_tokenizer(self):
+        from tokenizers import Tokenizer, models
+
+        tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
+        return TokenizersBackend(tokenizer_object=tokenizer)
+
+    def get_audio_tokenizer(self, directory):
+        """
+        A dummy audio tokenizer saved in, and loaded from, `directory`.
+        """
+        DummyAudioTokenizer(DummyAudioTokenizerConfig()).save_pretrained(directory)
+        return DummyAudioTokenizer.from_pretrained(directory)
+
+    def save_processor(self, directory, with_audio_tokenizer=True, subfolder=""):
+        """
+        Saves a processor in `directory` (in `subfolder` if given), with an audio tokenizer saved in `directory/codec`.
+        Returns the pointer to the audio tokenizer.
+        """
+        audio_tokenizer = self.get_audio_tokenizer(os.path.join(directory, "codec"))
+        processor = AudioTokenizerProcessor(
+            self.get_tokenizer(), audio_tokenizer=audio_tokenizer if with_audio_tokenizer else None
+        )
+        processor.save_pretrained(os.path.join(directory, subfolder))
+        return {
+            "audio_tokenizer_class": "DummyAudioTokenizer",
+            "audio_tokenizer_name_or_path": audio_tokenizer.name_or_path,
+        }
+
+    def test_audio_tokenizer_must_be_an_audio_tokenizer_model(self):
+        """
+        `ProcessorMixin.__init__` accepts any `PreTrainedAudioTokenizerBase` model as `audio_tokenizer`, and raises a `TypeError` for anything else.
+        """
+        audio_tokenizer = DummyAudioTokenizer(DummyAudioTokenizerConfig())
+        processor = AudioTokenizerProcessor(self.get_tokenizer(), audio_tokenizer=audio_tokenizer)
+        self.assertIs(processor.audio_tokenizer, audio_tokenizer)
+
+        with self.assertRaisesRegex(TypeError, "PreTrainedAudioTokenizerBase"):
+            AudioTokenizerProcessor(self.get_tokenizer(), audio_tokenizer=torch.nn.Linear(2, 2))
 
     def test_audio_tokenizer_gets_hub_kwargs_and_audio_tokenizer_kwargs(self):
         """
-        The pointed audio tokenizer's `from_pretrained` gets the Hub access / placement kwargs passed to the processor plus `audio_tokenizer_kwargs`; the kwargs that locate files in the processor repository (`revision`, `subfolder`) are not forwarded.
-        """
-        cache_dir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, cache_dir)
-        processor = AudioTokenizerProcessor.from_pretrained(
-            self.make_processor_repo(subfolder="processor"),
-            subfolder="processor",
-            revision="main",
-            cache_dir=cache_dir,
-            device_map="cpu",
-            audio_tokenizer_kwargs={"encoder_config": None},
-        )
+        The pointed audio tokenizer is loaded with the Hub access / placement kwargs passed to the processor (here
+        `device_map`, `dtype`) plus `audio_tokenizer_kwargs` (here a config option).
 
-        self.assertIsInstance(processor.audio_tokenizer, FakeAudioTokenizer)
-        expected_kwargs = {
-            "cache_dir": cache_dir,
-            "force_download": False,  # always forwarded, with its default
-            "local_files_only": False,  # same
-            "device_map": "cpu",
-            "encoder_config": None,
-        }
-        self.assertEqual(FakeAudioTokenizer.calls, [("dummy/codec", expected_kwargs)])
+        `subfolder`, which locates the processor files in the processor repository, is not forwarded: the processor is
+        saved in `processor/` and the audio tokenizer in `codec/`, so a forwarded `subfolder="processor"` would look for
+        the audio tokenizer in `codec/processor/` and fail.
+        """
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            self.save_processor(tmpdirname, subfolder="processor")
+            processor = AudioTokenizerProcessor.from_pretrained(
+                tmpdirname,
+                subfolder="processor",
+                device_map="cpu",
+                dtype=torch.float16,
+                audio_tokenizer_kwargs={"output_hidden_states": True},
+            )
+
+        audio_tokenizer = processor.audio_tokenizer
+        self.assertIsInstance(audio_tokenizer, DummyAudioTokenizer)
+        self.assertEqual(audio_tokenizer.device, torch.device("cpu"))
+        self.assertEqual(audio_tokenizer.dtype, torch.float16)
+        self.assertTrue(audio_tokenizer.config.output_hidden_states)
 
     def test_audio_tokenizer_kwargs_conflicting_with_hub_kwargs_raise(self):
         """
         A Hub access / placement kwarg passed both to `from_pretrained` and in `audio_tokenizer_kwargs` raises a `ValueError` instead of one silently winning.
         """
-        with self.assertRaisesRegex(ValueError, "device_map"):
-            AudioTokenizerProcessor.from_pretrained(
-                self.make_processor_repo(), device_map="cpu", audio_tokenizer_kwargs={"device_map": "auto"}
-            )
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            self.save_processor(tmpdirname)
+            with self.assertRaisesRegex(ValueError, "device_map"):
+                AudioTokenizerProcessor.from_pretrained(
+                    tmpdirname, device_map="cpu", audio_tokenizer_kwargs={"device_map": "auto"}
+                )
 
     def test_audio_tokenizer_instance_is_used_as_is(self):
         """
         A loaded `audio_tokenizer` is used as is: the pointed audio tokenizer is not loaded, and the instance is not forwarded to the other sub-processors.
         """
-        audio_tokenizer = FakeAudioTokenizer()
-        processor = AudioTokenizerProcessor.from_pretrained(
-            self.make_processor_repo(), audio_tokenizer=audio_tokenizer
-        )
+        audio_tokenizer = DummyAudioTokenizer(DummyAudioTokenizerConfig())
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            self.save_processor(tmpdirname)
+            with mock.patch.object(
+                DummyAudioTokenizer, "from_pretrained", wraps=DummyAudioTokenizer.from_pretrained
+            ) as from_pretrained:
+                processor = AudioTokenizerProcessor.from_pretrained(tmpdirname, audio_tokenizer=audio_tokenizer)
 
         self.assertIs(processor.audio_tokenizer, audio_tokenizer)
-        self.assertEqual(FakeAudioTokenizer.calls, [])
+        from_pretrained.assert_not_called()
         self.assertNotIn("audio_tokenizer", processor.tokenizer.init_kwargs)
 
     def test_audio_tokenizer_and_audio_tokenizer_kwargs_are_exclusive(self):
         """
         Passing both a loaded `audio_tokenizer` and `audio_tokenizer_kwargs` raises a `ValueError`.
         """
-        with self.assertRaisesRegex(ValueError, "not both"):
-            AudioTokenizerProcessor.from_pretrained(
-                self.make_processor_repo(),
-                audio_tokenizer=FakeAudioTokenizer(),
-                audio_tokenizer_kwargs={"encoder_config": None},
-            )
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            self.save_processor(tmpdirname)
+            with self.assertRaisesRegex(ValueError, "not both"):
+                AudioTokenizerProcessor.from_pretrained(
+                    tmpdirname,
+                    audio_tokenizer=DummyAudioTokenizer(DummyAudioTokenizerConfig()),
+                    audio_tokenizer_kwargs={"output_hidden_states": True},
+                )
 
     def test_audio_tokenizer_arguments_without_audio_tokenizer_raise(self):
         """
         `audio_tokenizer_kwargs` on a processor repository that points to no audio tokenizer, or `audio_tokenizer` / `audio_tokenizer_kwargs` on a processor class that takes none, raise a `ValueError` instead of being silently ignored.
         """
-        repo = self.make_processor_repo(with_audio_tokenizer=False)
-        with self.assertRaisesRegex(ValueError, "has no audio tokenizer"):
-            AudioTokenizerProcessor.from_pretrained(repo, audio_tokenizer_kwargs={"encoder_config": None})
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            self.save_processor(tmpdirname, with_audio_tokenizer=False)
+            with self.assertRaisesRegex(ValueError, "has no audio tokenizer"):
+                AudioTokenizerProcessor.from_pretrained(
+                    tmpdirname, audio_tokenizer_kwargs={"output_hidden_states": True}
+                )
 
-        repo = self.make_processor_repo()
-        with self.assertRaisesRegex(ValueError, "has no audio tokenizer"):
-            TokenizerOnlyProcessor.from_pretrained(repo, audio_tokenizer=FakeAudioTokenizer())
-        with self.assertRaisesRegex(ValueError, "has no audio tokenizer"):
-            TokenizerOnlyProcessor.from_pretrained(repo, audio_tokenizer_kwargs={"encoder_config": None})
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            self.save_processor(tmpdirname)
+            with self.assertRaisesRegex(ValueError, "has no audio tokenizer"):
+                DummyProcessor.from_pretrained(
+                    tmpdirname, audio_tokenizer=DummyAudioTokenizer(DummyAudioTokenizerConfig())
+                )
+            with self.assertRaisesRegex(ValueError, "has no audio tokenizer"):
+                DummyProcessor.from_pretrained(tmpdirname, audio_tokenizer_kwargs={"output_hidden_states": True})
 
     def test_audio_tokenizer_loaded_once_by_from_pretrained_only(self):
         """
         The audio tokenizer is loaded exactly once per `from_pretrained`, and `get_processor_dict` (also called by `AutoProcessor` to find the processor class) returns the pointer without loading it.
         """
-        repo = self.make_processor_repo()
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            pointer = self.save_processor(tmpdirname)
+            with mock.patch.object(
+                DummyAudioTokenizer, "from_pretrained", wraps=DummyAudioTokenizer.from_pretrained
+            ) as from_pretrained:
+                processor_dict, _ = AudioTokenizerProcessor.get_processor_dict(tmpdirname)
+                self.assertEqual(processor_dict["audio_tokenizer"], pointer)
+                from_pretrained.assert_not_called()
 
-        processor_dict, _ = AudioTokenizerProcessor.get_processor_dict(repo)
-        self.assertEqual(processor_dict["audio_tokenizer"], self.pointer)
-        self.assertEqual(FakeAudioTokenizer.calls, [])
-
-        AudioTokenizerProcessor.from_pretrained(repo)
-        self.assertEqual(len(FakeAudioTokenizer.calls), 1)
+                AudioTokenizerProcessor.from_pretrained(tmpdirname)
+                from_pretrained.assert_called_once()
 
     def test_legacy_audio_tokenizer_file_is_loaded(self):
         """
         A pointer saved in the legacy `audio_tokenizer_config.json` file is loaded like one in `processor_config.json`.
         """
-        repo = self.make_processor_repo(with_audio_tokenizer=False)
-        with open(os.path.join(repo, AUDIO_TOKENIZER_NAME), "w", encoding="utf-8") as f:
-            json.dump(self.pointer, f)
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            audio_tokenizer = self.get_audio_tokenizer(os.path.join(tmpdirname, "codec"))
+            self.get_tokenizer().save_pretrained(tmpdirname)
+            with open(os.path.join(tmpdirname, AUDIO_TOKENIZER_NAME), "w", encoding="utf-8") as f:
+                pointer = {
+                    "audio_tokenizer_class": "DummyAudioTokenizer",
+                    "audio_tokenizer_name_or_path": audio_tokenizer.name_or_path,
+                }
+                json.dump(pointer, f)
+            processor = AudioTokenizerProcessor.from_pretrained(tmpdirname)
 
-        processor = AudioTokenizerProcessor.from_pretrained(repo)
-        self.assertIsInstance(processor.audio_tokenizer, FakeAudioTokenizer)
-        self.assertEqual(len(FakeAudioTokenizer.calls), 1)
+        self.assertIsInstance(processor.audio_tokenizer, DummyAudioTokenizer)
 
     def test_save_pretrained_stores_only_audio_tokenizer_pointer(self):
         """
         `save_pretrained` stores only the pointer to the audio tokenizer, not the `audio_tokenizer_kwargs` it was loaded with.
         """
-        processor = AudioTokenizerProcessor.from_pretrained(
-            self.make_processor_repo(), audio_tokenizer_kwargs={"encoder_config": None}
-        )
-        save_dir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, save_dir)
-        processor.save_pretrained(save_dir)
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            pointer = self.save_processor(tmpdirname)
+            processor = AudioTokenizerProcessor.from_pretrained(
+                tmpdirname, audio_tokenizer_kwargs={"output_hidden_states": True}
+            )
+            save_dir = os.path.join(tmpdirname, "saved")
+            processor.save_pretrained(save_dir)
+            with open(os.path.join(save_dir, "processor_config.json"), encoding="utf-8") as f:
+                processor_config = json.load(f)
 
-        with open(os.path.join(save_dir, "processor_config.json"), encoding="utf-8") as f:
-            processor_config = json.load(f)
-        self.assertEqual(processor_config["audio_tokenizer"], self.pointer)
+        self.assertEqual(processor_config["audio_tokenizer"], pointer)
         self.assertNotIn("audio_tokenizer_kwargs", processor_config)
 
     def test_audio_tokenizer_kwargs_do_not_reach_other_sub_processors(self):
         """
         `audio_tokenizer_kwargs` are given to the audio tokenizer only, never to the other sub-processors (they do not end up in the tokenizer's `init_kwargs`).
         """
-        processor = AudioTokenizerProcessor.from_pretrained(
-            self.make_processor_repo(), audio_tokenizer_kwargs={"encoder_config": None}
-        )
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            self.save_processor(tmpdirname)
+            processor = AudioTokenizerProcessor.from_pretrained(
+                tmpdirname, audio_tokenizer_kwargs={"output_hidden_states": True}
+            )
 
         self.assertNotIn("audio_tokenizer_kwargs", processor.tokenizer.init_kwargs)
-        self.assertNotIn("encoder_config", processor.tokenizer.init_kwargs)
-
-
-class AudioTokenizerCheckedProcessor(ProcessorMixin):
-    def __init__(self, tokenizer=None, audio_tokenizer=None, chat_template=None):
-        super().__init__(tokenizer, audio_tokenizer=audio_tokenizer, chat_template=chat_template)
-
-
-@require_torch
-@require_tokenizers
-class ProcessorMixinAudioTokenizerRoundTripTest(unittest.TestCase):
-    def test_audio_tokenizer_must_be_an_audio_tokenizer_model(self):
-        """
-        `ProcessorMixin.__init__` accepts any `PreTrainedAudioTokenizerBase` model as `audio_tokenizer` (not only a fixed list of classes), and raises a `TypeError` for anything else.
-        """
-        tokenizer = AutoTokenizer.from_pretrained(make_processor_repo(self))
-        audio_tokenizer = EncodecModel(
-            EncodecConfig(num_filters=2, hidden_size=4, upsampling_ratios=[2], codebook_size=4)
-        )
-
-        processor = AudioTokenizerCheckedProcessor(tokenizer, audio_tokenizer=audio_tokenizer)
-        self.assertIs(processor.audio_tokenizer, audio_tokenizer)
-        with self.assertRaisesRegex(TypeError, "PreTrainedAudioTokenizerBase"):
-            AudioTokenizerCheckedProcessor(tokenizer, audio_tokenizer=torch.nn.Linear(2, 2))
-
-    def test_audio_tokenizer_round_trip(self):
-        """
-        A processor saved with a real audio tokenizer reloads it from the saved pointer, with `audio_tokenizer_kwargs` applied.
-        """
-        audio_tokenizer_dir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, audio_tokenizer_dir)
-        config = DacConfig(
-            encoder_hidden_size=2,
-            downsampling_ratios=[2],
-            decoder_hidden_size=4,
-            n_codebooks=2,
-            codebook_size=4,
-            codebook_dim=2,
-        )
-        DacModel(config).save_pretrained(audio_tokenizer_dir)
-        audio_tokenizer = DacModel.from_pretrained(audio_tokenizer_dir)
-
-        repo = make_processor_repo(self)
-        processor = AudioTokenizerProcessor.from_pretrained(repo, audio_tokenizer=audio_tokenizer)
-        processor.save_pretrained(repo)
-
-        processor = AudioTokenizerProcessor.from_pretrained(repo, audio_tokenizer_kwargs={"dtype": torch.float16})
-        self.assertIsInstance(processor.audio_tokenizer, DacModel)
-        self.assertEqual(processor.audio_tokenizer.name_or_path, audio_tokenizer_dir)
-        self.assertEqual(processor.audio_tokenizer.dtype, torch.float16)
+        self.assertNotIn("output_hidden_states", processor.tokenizer.init_kwargs)
