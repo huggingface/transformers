@@ -502,7 +502,8 @@ class Molmo3Adapter(Molmo2Adapter):
         image_features (`torch.Tensor` of shape `(num_crops, num_patches, hidden_size * len(vision_feature_layer))`):
             Concatenated intermediate ViT features of every crop, with their patch position embeddings.
         pooled_patches_idx (`torch.Tensor` of shape `(num_tokens, pool_h * pool_w)`):
-            Indices into the flattened patch sequence pooled by each output token; `-1` marks padding slots.
+            Indices into the flattened patch sequence pooled by each output token; `-1` marks padding slots within
+            a pooling window, and `-2` marks slots added to batch different pooling window sizes.
         """
         flat_features = image_features.reshape(-1, image_features.shape[-1])
 
@@ -514,6 +515,8 @@ class Molmo3Adapter(Molmo2Adapter):
         # Difference from Molmo2: a learned embedding of each pooling slot. It is added after masking, so it also
         # enters the mean over padding slots
         patches_to_pool = self.positional_embeddings(patches_to_pool)
+        # Batch padding is outside the original window and must not contribute position embeddings to the query.
+        patches_to_pool = patches_to_pool * (pooled_patches_idx != -2)[..., None].to(patches_to_pool.dtype)
 
         num_valid_patches = valid_mask.float().sum(-1).clamp(min=1)
         query = patches_to_pool.sum(-2, keepdim=True) / num_valid_patches[:, None, None].to(patches_to_pool.dtype)
@@ -1888,9 +1891,10 @@ class Molmo3Processor(ProcessorMixin):
             *(next(visuals[token]) for token in chain.from_iterable(visual_tokens))
         )
 
-        # Images pool fewer ViT patches per token than videos
+        # Images pool fewer ViT patches per token than videos. Distinguish batch padding from padding inside a window,
+        # whose position embeddings still contribute to the pooling query.
         num_subpatches = max(pooling.shape[1] for pooling in token_pooling)
-        token_pooling = [F.pad(pooling, (0, num_subpatches - pooling.shape[1]), value=-1) for pooling in token_pooling]
+        token_pooling = [F.pad(pooling, (0, num_subpatches - pooling.shape[1]), value=-2) for pooling in token_pooling]
 
         outputs.update(
             {
