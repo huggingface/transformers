@@ -25,7 +25,11 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, ModelOutput
+from ...modeling_outputs import (
+    BaseModelOutput,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, is_torchdynamo_compiling, logging, torch_compilable_check
@@ -39,19 +43,10 @@ from .configuration_qwen2_audio import Qwen2AudioConfig, Qwen2AudioEncoderConfig
 logger = logging.get_logger(__name__)
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for Qwen2Audio outputs, with hidden states and attentions.
-    """
-)
+@auto_docstring
 @dataclass
-class Qwen2AudioModelOutputWithPast(BaseModelOutputWithPast):
+class Qwen2AudioModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     r"""
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
-
-        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-        `cache` input) to speed up sequential decoding.
     attention_mask (`torch.Tensor`, *optional*):
         Attention mask, potentially updated by the audio merging logic so that audio tokens are unmasked.
     labels (`torch.LongTensor`, *optional*):
@@ -63,36 +58,14 @@ class Qwen2AudioModelOutputWithPast(BaseModelOutputWithPast):
     labels: torch.LongTensor | None = None
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for Qwen2Audio causal language model (or autoregressive) outputs.
-    """
-)
+@auto_docstring
 @dataclass
-class Qwen2AudioCausalLMOutputWithPast(ModelOutput):
+class Qwen2AudioCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     r"""
-    loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
-        Language modeling loss (for next-token prediction).
-    logits (`torch.Tensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-        Prediction scores of the language modeling head (scores for each vocabulary token before SoftMax).
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        Pre-computed hidden-states that can be used to speed up auto-regressive (sequential) decoding. There are
-        two sets of pre-computed hidden-states: key and values states in the self-attention blocks.
-        The `cache` are returned when `use_cache=True` is passed or when `config.use_cache=True`.
-        It is a [`~cache_utils.Cache`] instance.
-
-        If `cache` are used, the user can optionally input only the last `input_ids` (those
-        that don't have their past key value states given to this model) of shape `(batch_size, 1)` instead of
-        all `input_ids` of shape `(batch_size, sequence_length)`.
     attention_mask (`torch.Tensor`, *optional*):
         Attentions mask, used to update attention mask and position_ids.
     """
 
-    loss: torch.Tensor | None = None
-    logits: torch.Tensor | None = None
-    cache: Cache | None = None
-    hidden_states: tuple[torch.Tensor] | None = None
-    attentions: tuple[torch.Tensor] | None = None
     attention_mask: torch.Tensor | None = None
 
 
@@ -671,6 +644,7 @@ class Qwen2AudioModel(Qwen2AudioPreTrainedModel):
             input_features = input_features.to(target_device)
             feature_attention_mask = feature_attention_mask.to(target_device)
 
+        audio_outputs = None
         if inputs_embeds is None:
             # 1. Extract the input embeddings
             inputs_embeds = self.get_input_embeddings()(input_ids)
@@ -752,6 +726,7 @@ class Qwen2AudioModel(Qwen2AudioPreTrainedModel):
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             attention_mask=attention_mask,
+            audio_outputs=audio_outputs,
             labels=labels,
         )
 
@@ -860,6 +835,7 @@ class Qwen2AudioForConditionalGeneration(Qwen2AudioPreTrainedModel, GenerationMi
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             attention_mask=attention_mask,
+            audio_outputs=outputs.audio_outputs,
         )
 
 

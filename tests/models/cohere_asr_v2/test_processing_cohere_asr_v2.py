@@ -227,6 +227,42 @@ class CohereAsrV2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             self.assertAlmostEqual(chunk["timestamp"][0], start * self.frame_duration, places=2)
             self.assertAlmostEqual(chunk["timestamp"][1], end * self.frame_duration, places=2)
 
+    @require_torchaudio
+    def test_align_word_timestamps_of_byte_fallback_characters(self):
+        text = "野生児は捨てられた"
+        # "捨" is outside the tokenizer's vocabulary: three byte pieces, none of which decodes alone
+        pieces = self.processor.tokenizer.tokenize(text)
+        self.assertEqual(pieces[5:8], ["<0xE6>", "<0x8D>", "<0xA8>"])
+        words = ["野", "生", "児", "は", "捨", "て", "ら", "れた"]
+        self.assertEqual([word for word in self.processor._split_words(text, True) if word], words)
+
+        # one label per frame, a blank frame between the words
+        frame_labels, spans = [self.blank_id], []
+        for word in words:
+            start = len(frame_labels)
+            for label in self.processor.alignment_tokenizer(word, add_special_tokens=False)["input_ids"]:
+                if label == self.blank_id:
+                    continue
+                if frame_labels[-1] == label:
+                    frame_labels.append(self.blank_id)
+                frame_labels.append(label)
+            spans.append((start, len(frame_labels)))
+            frame_labels.append(self.blank_id)
+        num_frames = len(frame_labels)
+        logits = torch.full((1, num_frames, self.blank_id + 1), -10.0)
+        logits[0, torch.arange(num_frames), frame_labels] = 20.0
+        attention_mask = torch.ones(1, num_frames * 8, dtype=torch.long)
+
+        result = self.processor.align_word_timestamps(
+            text, CohereAsrV2AlignmentLogits(word_timestamp_logits=logits), attention_mask, language="ja"
+        )
+
+        self.assertIsNone(result["alignment_error"])
+        self.assertEqual([chunk["text"] for chunk in result["chunks"]], words)
+        for chunk, (start, end) in zip(result["chunks"], spans):
+            self.assertAlmostEqual(chunk["timestamp"][0], start * self.frame_duration, places=2)
+            self.assertAlmostEqual(chunk["timestamp"][1], end * self.frame_duration, places=2)
+
     def test_place_word_boundaries(self):
         start_scores, end_scores = np.full(101, -10.0), np.full(101, -10.0)
         start_scores[[10, 40]] = 0.0

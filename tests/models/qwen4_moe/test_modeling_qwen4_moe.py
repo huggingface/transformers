@@ -451,7 +451,7 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
         reference_cache.crop(0)
 
         # Process all speculative tokens, then reject the unwanted ones
-        speculative_cache.activate_past_recording(recurrent_states_to_keep=num_drafts)
+        speculative_cache.activate_past_recording(recurrent_states_to_keep=num_drafts + 1)
         layer(verification, cache=speculative_cache)
         speculative_cache.crop(-num_rejected)
 

@@ -14,7 +14,7 @@
 
 import unittest
 
-from transformers import XLMConfig, is_torch_available
+from transformers import CompileConfig, XLMConfig, is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
 from ..._helpers import ids_tensor, random_attention_mask
@@ -442,6 +442,28 @@ class XLMModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin,
     def test_xlm_lm_head(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_xlm_lm_head(*config_and_inputs)
+
+    def test_xlm_lm_head_static_cache(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = XLMWithLMHeadModel(config).to(torch_device).eval()
+        input_ids = inputs_dict["input_ids"].to(torch_device)
+        generation_kwargs = {"max_new_tokens": 2, "do_sample": False}
+
+        expected_tokens = model.generate(input_ids, cache_implementation="dynamic", **generation_kwargs)
+        actual_tokens = model.generate(
+            input_ids, cache_implementation="static", disable_compile=True, **generation_kwargs
+        )
+        torch.testing.assert_close(actual_tokens, expected_tokens)
+
+        compile_config = CompileConfig(backend="eager")
+        compile_config._compile_all_devices = True
+        compiled_tokens = model.generate(
+            input_ids,
+            cache_implementation="static",
+            compile_config=compile_config,
+            **generation_kwargs,
+        )
+        torch.testing.assert_close(compiled_tokens, expected_tokens)
 
     def test_xlm_simple_qa(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()

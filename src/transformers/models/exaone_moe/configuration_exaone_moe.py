@@ -127,12 +127,21 @@ class ExaoneMoeConfig(PreTrainedConfig):
         if self.sliding_window is None:
             self.sliding_window_pattern = 0
         if self.layer_types is None:
-            self.layer_types = [
-                "sliding_attention"
-                if ((i + 1) % (self.sliding_window_pattern) != 0 and i < self.num_hidden_layers)
-                else "full_attention"
-                for i in range(self.num_hidden_layers)
-            ]
+            pattern = self.sliding_window_pattern
+            if not pattern:
+                self.layer_types = ["full_attention"] * self.num_hidden_layers
+            elif isinstance(pattern, str):
+                self.layer_types = [
+                    "sliding_attention"
+                    if pattern[i % len(pattern)] == "L" and i < self.num_hidden_layers - 1
+                    else "full_attention"
+                    for i in range(self.num_hidden_layers)
+                ]
+            else:
+                self.layer_types = [
+                    "sliding_attention" if (i + 1) % pattern != 0 else "full_attention"
+                    for i in range(self.num_hidden_layers)
+                ]
 
         super().__post_init__(**kwargs)
 
