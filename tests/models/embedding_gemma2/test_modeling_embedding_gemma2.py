@@ -467,6 +467,46 @@ class EmbeddingGemma2ModelTest(ModelTesterMixin, unittest.TestCase):
             else:
                 self.assertIsInstance(outputs, tuple, "get_image_features() must return a tuple if return_dict=False")
 
+    def test_audio_merge_with_int64_attention_mask_preserves_distinct_rows(self):
+        config = self.model_tester.get_config()
+        model = EmbeddingGemma2Model(config).eval().to(torch_device)
+
+        input_features = floats_tensor([1, 16, 8])
+        bool_mask = torch.ones(1, 16, dtype=torch.bool, device=torch_device)
+        int_mask = torch.ones(1, 16, dtype=torch.long, device=torch_device)
+
+        with torch.no_grad():
+            n_audio_tokens = int(
+                model.get_audio_features(input_features, bool_mask, return_dict=True).attention_mask.sum()
+            )
+            input_ids = torch.full(
+                (1, n_audio_tokens + 1), config.audio_token_id, dtype=torch.long, device=torch_device
+            )
+            input_ids[:, -1] = 1
+
+            captured_embeds = []
+            hook = model.language_model.register_forward_pre_hook(
+                lambda _mod, _args, kwargs: captured_embeds.append(kwargs["inputs_embeds"].detach().clone()),
+                with_kwargs=True,
+            )
+            try:
+                out_bool = model(
+                    input_ids=input_ids,
+                    input_features=input_features,
+                    input_features_mask=bool_mask,
+                )
+                out_int = model(
+                    input_ids=input_ids,
+                    input_features=input_features,
+                    input_features_mask=int_mask,
+                )
+            finally:
+                hook.remove()
+
+        torch.testing.assert_close(out_int.last_hidden_state, out_bool.last_hidden_state)
+        audio_embeds = captured_embeds[1][0, :n_audio_tokens]
+        self.assertFalse(torch.allclose(audio_embeds[0], audio_embeds[1]))
+
 
 @slow
 @require_torch_accelerator
