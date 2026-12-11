@@ -1514,14 +1514,16 @@ class Molmo3Model(Molmo3PreTrainedModel):
             special_image_mask = inputs_embeds[..., None, :] == self.get_input_embeddings()(image_token_ids)
             special_image_mask = special_image_mask.all(-1).any(-1)
         else:
-            special_image_mask = (input_ids[..., None].to(inputs_embeds.device) == image_token_ids).any(-1)
+            special_image_mask = (input_ids[..., None] == image_token_ids.to(input_ids.device)).any(-1)
 
         n_image_tokens = special_image_mask.sum()
         n_image_features = image_features.shape[0]
-        special_image_mask = special_image_mask.unsqueeze(-1)
+        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
         torch_compilable_check(
             n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
-            lambda: f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}",
+            lambda: (
+                f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}"
+            ),
         )
         return special_image_mask
 

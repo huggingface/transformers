@@ -777,7 +777,8 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel):
                 )
                 boundary_mask = (inputs_embeds == boundary_embedding).all(dim=-1)
             else:
-                boundary_mask = (input_ids == boundary_token_id).to(inputs_embeds.device)
+                boundary_mask = input_ids == boundary_token_id
+            boundary_mask = boundary_mask.to(inputs_embeds.device)
             num_boundary_tokens = boundary_mask.sum()
             torch_compilable_check(
                 num_boundary_tokens == num_visual_inputs,
