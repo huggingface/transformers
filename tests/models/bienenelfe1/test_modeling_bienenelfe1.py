@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Testing suite for the PyTorch Kolibri1 model."""
+"""Testing suite for the PyTorch Bienenelfe1 model."""
 
 import unittest
 
@@ -22,7 +22,6 @@ from transformers.testing_utils import (
     Expectations,
     require_torch,
     require_torch_accelerator_memory,
-    require_torch_gpu,
     slow,
     torch_device,
 )
@@ -34,12 +33,12 @@ from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 if is_torch_available():
     import torch
 
-    from transformers import Kolibri1Config, Kolibri1ForCausalLM, Kolibri1Model
+    from transformers import Bienenelfe1Config, Bienenelfe1ForCausalLM, Bienenelfe1Model
 
 
-class Kolibri1ModelTester(CausalLMModelTester):
+class Bienenelfe1ModelTester(CausalLMModelTester):
     if is_torch_available():
-        base_model_class = Kolibri1Model
+        base_model_class = Bienenelfe1Model
 
     small_config_overrides = {
         "layer_types": ["sliding_attention", "full_attention"],
@@ -47,16 +46,16 @@ class Kolibri1ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Kolibri1ModelTest(CausalLMModelTest, unittest.TestCase):
-    model_tester_class = Kolibri1ModelTester
+class Bienenelfe1ModelTest(CausalLMModelTest, unittest.TestCase):
+    model_tester_class = Bienenelfe1ModelTester
 
     def test_sliding_window_required(self):
         with self.assertRaises(StrictDataclassClassValidationError):
-            Kolibri1Config(sliding_window=None)
+            Bienenelfe1Config(sliding_window=None)
 
     def test_no_load_balancing_loss(self):
         config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        model = Kolibri1ForCausalLM(config).to(torch_device).eval()
+        model = Bienenelfe1ForCausalLM(config).to(torch_device).eval()
         input_ids = input_dict["input_ids"]
 
         with torch.no_grad():
@@ -67,10 +66,10 @@ class Kolibri1ModelTest(CausalLMModelTest, unittest.TestCase):
         self.assertEqual(len(with_router_logits.router_logits), config.num_hidden_layers)
         torch.testing.assert_close(with_router_logits.loss, plain.loss)
 
-    @require_torch_gpu
+    @unittest.skipUnless(torch_device in ("cuda", "xpu"), "test requires CUDA or XPU")
     def test_router_with_activations_in_another_dtype(self):
         config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        model = Kolibri1ForCausalLM(config).to(torch_device, torch.bfloat16).eval()
+        model = Bienenelfe1ForCausalLM(config).to(torch_device, torch.bfloat16).eval()
         inputs_embeds = model.get_input_embeddings()(input_dict["input_ids"]).float()
 
         with torch.no_grad(), torch.autocast(torch_device, dtype=torch.bfloat16):
@@ -81,8 +80,8 @@ class Kolibri1ModelTest(CausalLMModelTest, unittest.TestCase):
 
 @slow
 @require_torch_accelerator_memory(memory=180)
-class Kolibri1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
-    TEST_MODEL_ID = "Aleph-Alpha/Kolibri-1-BF16"
+class Bienenelfe1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
+    TEST_MODEL_ID = "Aleph-Alpha/Bienenelfe-1-BF16"
 
     @classmethod
     def setUpClass(cls):
@@ -93,7 +92,7 @@ class Kolibri1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     @classmethod
     def get_model(cls):
         if cls.model is None:
-            cls.model = Kolibri1ForCausalLM.from_pretrained(
+            cls.model = Bienenelfe1ForCausalLM.from_pretrained(
                 cls.TEST_MODEL_ID, device_map="auto", experts_implementation="eager"
             )
         return cls.model

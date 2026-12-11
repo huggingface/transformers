@@ -83,6 +83,15 @@ jobs:
           clientId: ${{ vars.WIZ_CLI_CLIENT_ID }}
           clientSecret: ${{ secrets.WIZ_CLI_CLIENT_SECRET }}
 
+      # `continue-on-error`: Docker Hub is still where the CI pulls from.
+      - name: Copy to cr.hf.co
+        if: ${{ !inputs.image_postfix }}
+        continue-on-error: true
+        uses: ./.github/actions/copy-image-to-hf
+        with:
+          name: transformers-all-latest-gpu
+          hf-token: ${{ secrets.HF_CR_WRITE_TOKEN }}
+
       - name: Post to Slack
         if: always()
         uses: huggingface/hf-workflows/.github/actions/post-slack@63657f571a92cc9759159442936061c51d6d9ae4 # main
@@ -178,6 +187,15 @@ jobs:
             PYTHON_VERSION=${{ steps.python.outputs.version }}
           push: true
           tags: huggingface/transformers-pytorch-deepspeed-latest-gpu${{ inputs.image_postfix }}
+
+      # `continue-on-error`: Docker Hub is still where the CI pulls from.
+      - name: Copy to cr.hf.co
+        if: ${{ !inputs.image_postfix }}
+        continue-on-error: true
+        uses: ./.github/actions/copy-image-to-hf
+        with:
+          name: transformers-pytorch-deepspeed-latest-gpu
+          hf-token: ${{ secrets.HF_CR_WRITE_TOKEN }}
 
       - name: Post to Slack
         if: always()
@@ -478,6 +496,15 @@ jobs:
             PYTHON_VERSION=${{ steps.python.outputs.version }}
           push: true
           tags: huggingface/transformers-quantization-latest-gpu${{ inputs.image_postfix }}
+
+      # `continue-on-error`: Docker Hub is still where the CI pulls from.
+      - name: Copy to cr.hf.co
+        if: ${{ !inputs.image_postfix }}
+        continue-on-error: true
+        uses: ./.github/actions/copy-image-to-hf
+        with:
+          name: transformers-quantization-latest-gpu
+          hf-token: ${{ secrets.HF_CR_WRITE_TOKEN }}
 
       - name: Post to Slack
         if: always()

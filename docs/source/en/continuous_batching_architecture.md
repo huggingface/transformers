@@ -102,7 +102,7 @@ Shared pool (first two chunks reserved for padding / never allocated)
   chunk = pool unit sized so full and sliding blocks tile the same bytes
 ```
 
-Continuous batching supports two attention types only: `full_attention` (`FullAttentionCacheAllocator`) and `sliding_attention` (`SlidingAttentionCacheAllocator`). Hybrid models get one allocator of each kind. Attention type comes from the model (`layer_types` / `sliding_window`), not from [`ContinuousBatchingConfig`].
+Continuous batching supports two attention types: `full_attention` (`FullAttentionCacheAllocator`) and `sliding_attention` (`SlidingAttentionCacheAllocator`). Hybrid models get one allocator of each kind. Attention type comes from the model (`layer_types` / `sliding_window`), not from [`ContinuousBatchingConfig`].
 
 Sliding layers keep only a fixed window of recent tokens by recycling a small set of pages. They do not support kernel block tables or block sharing.
 
@@ -112,7 +112,7 @@ The cache reserves two chunks ahead of the data chunks for padding reads and wri
 
 ### Cache sizing
 
-The manager infers how many chunks fit at startup from free GPU memory. It accounts for KV tensors, attention masks, activations, and bookkeeping indices, then sizes the pool to fit inside `max_memory_percent` of the available memory. When unset, it defaults to a value according to the hardware and continuous batching parameters. MPS reserve less space for the cache, where the CPU and GPU share memory, to avoid swapping. `num_blocks` expresses capacity as whole model blocks of `page_size` tokens when you set it explicitly.
+The manager infers how many chunks fit at startup from free GPU memory. It builds a probe with a small cache and runs a few eager batches of `max_batch_tokens` tokens on fake requests to measure the memory of a batch: the static input and output tensors, the decoder activations and how they grow with each cached token read, and the LM head, logits processing and sampling. The memory left within `max_memory_percent` of the available memory then becomes cache. When unset, `max_memory_percent` defaults to 0.9, which leaves room for memory allocated outside of PyTorch like CUDA graphs. On MPS and CPU, it defaults to 0.6 to avoid swapping, since memory is shared with the host. Activations aren't measured on CPU, nor on MPS before torch 2.13, so that margin also has to absorb them. `num_blocks` expresses capacity as whole model blocks of `page_size` tokens when you set it explicitly, which skips the probe.
 
 You can pin the values in [`ContinuousBatchingConfig`].
 
@@ -153,11 +153,13 @@ Every generation step involves CPU overhead, from assembling the batch to dispat
 
 Because the batch shapes change every step, the continuous batching system handles this with padding and caching.
 
-1. Query lengths are padded to the nearest multiple of `q_padding_interval_size`.
-2. KV lengths are padded to the nearest multiple of `kv_padding_interval_size`.
-3. Recorded graphs are stored in a cache.
+1. Batches are either varlen batches, with any number of query tokens per request, or decode batches, with one query token per request. Each kind has its own CUDA graph and compile settings, and its batches are only padded if it uses CUDA graphs or compile.
+2. Query lengths of varlen batches are padded to a power of 2, with a lower bound of `q_padding_lower_bound` tokens (64 by default). Decode batches pad their number of requests to a power of 2, capped at `max_requests_per_batch`.
+3. The longest query of a request is padded to the number of query tokens for varlen batches, and stays 1 for decode batches.
+4. For batches that don't use the block table, KV lengths are padded to a power of 2, with a lower bound of `kv_padding_lower_bound` tokens (1024 by default), and the longest key of a request to a power of 4 of at least 1024.
+5. Recorded graphs are stored in a cache, keyed by the padded sizes.
 
-When a batch's padded shape matches a cached graph, the graph replays without any CPU dispatch. New shapes trigger a new graph capture.
+When a batch's padded sizes match a cached graph, the graph replays without any CPU dispatch. New sizes trigger a new graph capture. Since the longest query is part of the key, a varlen batch and a decode batch never share a graph.
 
 CUDA graphs require static control flow and are incompatible with attention masks. They're auto-detected by default and disabled when conditions aren't met.
 

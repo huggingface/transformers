@@ -170,6 +170,7 @@ URLS_FOR_TESTING_DATA = [
     "https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/chelsea.png",
     "https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/coffee.png",
     "https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/rocket.jpg",
+    "https://raw.githubusercontent.com/deepseek-ai/DeepSeek-VL2/main/images/monday.jpg",
 ]
 
 
