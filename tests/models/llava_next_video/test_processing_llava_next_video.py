@@ -49,21 +49,21 @@ class LlavaNextVideoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self,
         batch_size: int | None = None,
         num_frames: int = 8,
-        min_resolution: int = 30,
-        max_resolution: int = 400,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
         num_channels: int = 3,
-        equal_resolution: bool = False,
         return_tensors: str = "pil",
+        size: list[int] | None = None,
     ):
         # Use tiny frames to keep test_processor_text_has_no_visual memory-efficient.
         return super().prepare_videos_inputs(
             batch_size=batch_size,
             num_frames=2,
-            min_resolution=6,
-            max_resolution=8,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
             num_channels=num_channels,
-            equal_resolution=equal_resolution,
             return_tensors=return_tensors,
+            size=[8, 8],
         )
 
     # Copied from tests.models.llava.test_processing_llava.LlavaProcessorTest.test_get_num_vision_tokens

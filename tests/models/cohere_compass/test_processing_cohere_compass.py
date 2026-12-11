@@ -90,21 +90,21 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self,
         batch_size: int | None = None,
         num_frames: int = 8,
-        min_resolution: int = 30,
-        max_resolution: int = 400,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
         num_channels: int = 3,
-        equal_resolution: bool = False,
         return_tensors: str = "pil",
+        size: list[int] | None = None,
     ):
         # force small size of (56, 56) for all videos
         return super().prepare_videos_inputs(
             batch_size=batch_size,
             num_frames=num_frames,
             min_resolution=min_resolution,
-            max_resolution=56,
+            max_resolution=max_resolution,
             num_channels=num_channels,
-            equal_resolution=True,
             return_tensors=return_tensors,
+            size=[56, 56],
         )
 
     def test_image_placeholder_expansion(self):

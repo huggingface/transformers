@@ -121,11 +121,11 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self,
         batch_size: int | None = None,
         num_frames: int = 8,
-        min_resolution: int = 30,
-        max_resolution: int = 400,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
         num_channels: int = 3,
-        equal_resolution: bool = False,
         return_tensors: str = "pil",
+        size: list[int] | None = None,
     ):
         # 2 frames instead of 8: with 8 frames the expanded video token sequence exceeds the max_length
         # used in truncation tests, truncation cuts through video tokens, and _check_special_mm_tokens
@@ -136,8 +136,8 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             min_resolution=min_resolution,
             max_resolution=max_resolution,
             num_channels=num_channels,
-            equal_resolution=equal_resolution,
             return_tensors=return_tensors,
+            size=size,
         )
 
     def _count_embed_tokens(self, processor, inputs, modality):

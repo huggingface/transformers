@@ -72,6 +72,7 @@ def prepare_video_inputs(
     max_resolution,
     equal_resolution=False,
     return_tensors="pil",
+    size=None,
 ):
     """This function prepares a batch of videos: a list of list of PIL images, or a list of list of numpy arrays if
     one specifies return_tensors="np", or a list of list of PyTorch tensors if one specifies return_tensors="torch".
@@ -81,7 +82,9 @@ def prepare_video_inputs(
 
     video_inputs = []
     for i in range(batch_size):
-        if equal_resolution:
+        if size is not None:
+            height, width = size
+        elif equal_resolution:
             width = height = max_resolution
         else:
             width, height = np.random.choice(np.arange(min_resolution, max_resolution), 2)

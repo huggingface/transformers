@@ -539,8 +539,8 @@ class ProcessorTesterMixin:
         min_resolution: int = 30,
         max_resolution: int = 400,
         num_channels: int = 3,
-        equal_resolution: bool = False,
         return_tensors: str = "pil",
+        size: list[int] | None = None,
     ):
         """This function prepares a list of videos for testing"""
         return prepare_video_inputs(
@@ -549,8 +549,8 @@ class ProcessorTesterMixin:
             min_resolution=min_resolution,
             max_resolution=max_resolution,
             num_channels=num_channels,
-            equal_resolution=equal_resolution,
             return_tensors=return_tensors,
+            size=size,
         )
 
     def prepare_audio_inputs(self, batch_size: int | None = None, audio_lengths: list[int] | None = None):
