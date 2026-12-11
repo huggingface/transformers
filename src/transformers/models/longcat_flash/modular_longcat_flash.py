@@ -131,6 +131,7 @@ class LongcatFlashMLA(DeepseekV32Attention):
     def __init__(self, config: LongcatFlashConfig, layer_idx: int):
         super().__init__(config, layer_idx)
         del self.indexer
+        self.is_mla = True  # plain MLA: no indexer, unlike the DSA parent
         self.qk_head_dim = config.qk_head_dim  # qk_head_dim is a settable attribute in LongcatFlashConfig
         self.mla_scale_q_lora = (config.hidden_size / self.q_lora_rank) ** 0.5
         self.mla_scale_kv_lora = (config.hidden_size / self.kv_lora_rank) ** 0.5
@@ -173,7 +174,7 @@ class LongcatFlashMLA(DeepseekV32Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
