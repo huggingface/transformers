@@ -264,7 +264,9 @@ Sub-modules can be omitted at load time by passing `None` for their config:
 
 - **Transcription only (no depth decoder):** `depth_decoder_config=None`
 - **Speech output only (no speech encoder):** `audio_config=None`
-- **Codec decoder only (no codec encoder):** `audio_tokenizer_kwargs={"encoder_config": None}`
+- **Codec decoder only (no codec encoder):** `audio_tokenizer_kwargs={"encoder_config": None}`. The encoder only
+  turns `audio_out` waveforms (assistant speech in the conversation, e.g. a previous spoken answer or training
+  targets) into codes; to only generate speech, the decoder is enough.
 
 ```python
 from transformers import AutoModelForMultimodalLM, AutoProcessor

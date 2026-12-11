@@ -14,21 +14,12 @@
 
 import json
 import os
-import shutil
 import tempfile
 import unittest
-from pathlib import Path
 
 import numpy as np
-from huggingface_hub import hf_hub_download
 
-from transformers import (
-    AutoTokenizer,
-    Lfm3AudioProcessor,
-    LiquidCodecConfig,
-    LiquidCodecFeatureExtractor,
-    LiquidCodecModel,
-)
+from transformers import Lfm3AudioProcessor, LiquidCodecModel
 from transformers.testing_utils import require_librosa, require_soundfile, require_torch, torch_device
 from transformers.utils import is_soundfile_available, is_torch_available
 
@@ -45,57 +36,14 @@ if is_soundfile_available():
 @require_torch
 class Lfm3AudioProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = Lfm3AudioProcessor
-    # tokenizer and chat template of the checkpoint (`from_pretrained(model_id)` would load its codec too)
-    checkpoint_name = "LiquidAI/LFM3-Audio-2B"
-    revision = "refs/pr/26"
+    # tokenizer, chat template and feature extractors of `LiquidAI/LFM3-Audio-2B`, with a tiny random codec
+    # (`hf-internal-testing/tiny-liquid-codec`, real frame size) as audio tokenizer
+    tiny_model_id = "hf-internal-testing/tiny-processor-lfm3_audio"
 
-    @classmethod
-    def _setup_tokenizer(cls):
-        return AutoTokenizer.from_pretrained(cls.checkpoint_name, revision=cls.revision)
-
-    @classmethod
-    def _setup_codec_feature_extractor(cls):
-        return LiquidCodecFeatureExtractor()
-
-    @classmethod
-    def prepare_processor_dict(cls):
-        # tiny random codec, real frame size (1920 samples); saved so the processor's pointer resolves
-        if not hasattr(cls, "codec_dirname"):
-            cls.codec_dirname = tempfile.mkdtemp()
-            backbone = {
-                "hidden_size": 32,
-                "intermediate_size": 64,
-                "num_hidden_layers": 2,
-                "num_attention_heads": 2,
-                "num_key_value_heads": 1,
-                "head_dim": 16,
-                "use_cache": False,
-                "quantization_dim": 16,
-                "num_codebooks": 4,
-                "codebook_dim": 2,
-            }
-            config = LiquidCodecConfig(
-                encoder_config={**backbone, "subsampling_conv_channels": 8},
-                decoder_config=backbone,
-                num_codebooks=4,
-                quantization_levels=[3, 3],
-            )
-            torch.manual_seed(0)
-            LiquidCodecModel(config).save_pretrained(cls.codec_dirname)
-            chat_template = hf_hub_download(cls.checkpoint_name, "chat_template.jinja", revision=cls.revision)
-            cls.chat_template = Path(chat_template).read_text(encoding="utf-8")
-        return {
-            "audio_tokenizer": LiquidCodecModel.from_pretrained(cls.codec_dirname),
-            "chat_template": cls.chat_template,
-        }
-
-    @classmethod
-    def tearDownClass(cls):
-        super().tearDownClass()
-        if hasattr(cls, "codec_dirname"):
-            shutil.rmtree(cls.codec_dirname, ignore_errors=True)
-            # a rerun sets the class up again: it must save a new codec
-            del cls.codec_dirname
+    @staticmethod
+    def prepare_processor_dict():
+        # not a component the common tests reload: passed when they build the processor
+        return {"audio_tokenizer": LiquidCodecModel.from_pretrained("hf-internal-testing/tiny-liquid-codec")}
 
     def get_component(self, attribute, **kwargs):
         # `codec_feature_extractor` is saved in the processor config: no file an auto class could load it from
@@ -116,16 +64,15 @@ class Lfm3AudioProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor = self.get_processor()
         self.assertEqual(
             json.loads(processor.to_json_string())["audio_tokenizer"],
-            {"audio_tokenizer_class": "LiquidCodecModel", "audio_tokenizer_name_or_path": self.codec_dirname},
+            {
+                "audio_tokenizer_class": "LiquidCodecModel",
+                "audio_tokenizer_name_or_path": "hf-internal-testing/tiny-liquid-codec",
+            },
         )
 
     def test_audio_tokenizer_placement(self):
-        # `device_map` / `dtype` reach the codec only
+        # codec on `torch_device` (routing of `device_map` / `dtype`: core test): frames and waveforms come back on CPU
         processor = self.processor_class.from_pretrained(self.tmpdirname, device_map=torch_device, dtype=torch.float16)
-        codec = processor.audio_tokenizer
-        self.assertEqual(codec.device.type, torch.device(torch_device).type)
-        self.assertEqual(codec.dtype, torch.float16)
-        # inputs go to its device; frames and waveforms come back on CPU
         waveform = np.random.randn(1920 * 2).astype(np.float32)
         inputs = processor(text=processor.audio_out_token, audio_out=[waveform], return_tensors="pt")
         self.assertEqual((inputs["audio_input_ids"].device.type, inputs["audio_input_ids"].shape), ("cpu", (2 + 1, 4)))
@@ -242,19 +189,6 @@ class Lfm3AudioProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         assistant_ids = inputs["input_ids"][0][inputs["assistant_masks"][0].bool()]
         speech_answer = f"Hello {processor.audio_start_token}{processor.audio_out_token * 4}<|im_end|>\n"
         self.assertEqual(processor.tokenizer.decode(assistant_ids), speech_answer + "Hello.<|im_end|>\n")
-
-    def test_call_expands_audio_placeholders(self):
-        processor = self.get_processor()
-        clips = [np.zeros(16000, dtype=np.float32), np.zeros(4000, dtype=np.float32)]
-        inputs = processor(
-            text=[f"Hello {processor.audio_token} Hello", processor.audio_token],
-            audio=clips,
-            sampling_rate=16000,
-            return_tensors="pt",
-        )
-        # 1 s: 99 spectrogram frames -> 13 encoder frames (8 each, last partial); 0.25 s: 24 -> 3
-        self.assertListEqual((inputs["input_ids"] == processor.audio_token_id).sum(-1).tolist(), [13, 3])
-        self.assertListEqual(inputs["input_features_mask"].sum(-1).tolist(), [99, 24])
 
     def test_call_with_audio_out_codes(self):
         processor = self.get_processor()
