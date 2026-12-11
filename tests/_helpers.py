@@ -410,6 +410,5 @@ class ModelTesterHost(Protocol):
 
     # --- Opt-out flags, one per mixin/group ---
     test_resize_embeddings: ClassVar[bool]
-    test_mismatched_shapes: ClassVar[bool]
     test_missing_keys: ClassVar[bool]
     test_can_init_all_missing_weights_before_2023: ClassVar[bool]
