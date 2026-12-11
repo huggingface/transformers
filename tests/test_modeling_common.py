@@ -102,6 +102,8 @@ from transformers.utils import (
     CONFIG_NAME,
     GENERATION_CONFIG_NAME,
     ModelOutput,
+    is_flash_attn_3_available,
+    is_flash_attn_4_available,
     is_rocm_platform,
     is_torch_bf16_available_on_device,
     is_torch_fp16_available_on_device,
@@ -4502,3 +4504,66 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
                 else:
                     self.assertEqual(output_old_name.cache.get_seq_length(), output_new_name.cache.get_seq_length())
                     self.assertTrue(output_old_name.cache.get_seq_length() > 0)
+
+    @slow
+    @require_torch_gpu
+    def test_flash_attention_kv_latents_match_expanded_kv(self):
+        """
+        Tests that when decoding with FA3 or FA4, MLA layers attending to their KV latents (using the `qv` input) match
+        the same layers attending to the expanded KV.
+        """
+        # Only FA3 on Hopper and FA4 on Blackwell take the `qv` input
+        major = torch.cuda.get_device_capability()[0]
+        if major == 9 and is_flash_attn_3_available(kernels_fallback_ok=True):
+            attn_implementation = "flash_attention_3"
+        elif major in (10, 11) and is_flash_attn_4_available(kernels_fallback_ok=True):
+            attn_implementation = "flash_attention_4"
+        else:
+            self.skipTest("Attending to KV latents needs FA3 on Hopper or FA4 on Blackwell")
+
+        # Only generative text models with MLA layers have KV latents in their config
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        if not hasattr(config, "kv_lora_rank") or not self.all_generative_model_classes:
+            self.skipTest("Not a generative text model with KV latents")
+        model_classes = [c for c in self.all_generative_model_classes if c._supports_flash_attn]
+        if not model_classes:
+            self.skipTest("No generative model class supports flash attention")
+
+        # Use the latent dims of the real model (instance, to resolve derived defaults)
+        from transformers.integrations.latent_attention import _attention_supports_latents
+
+        real = type(config)()
+        dims = {k: getattr(real, k) for k in ("kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim")}
+        config, _ = type(self.model_tester)(self, **dims).prepare_config_and_inputs_for_common()
+
+        # Aux function to run the model with or without attention from latents
+        def decode_logits(model, input_ids, use_latents):
+            gate = "transformers.integrations.latent_attention.use_latents_for_attention"
+            cache = model(input_ids[:, :-2], use_cache=True).cache
+            with patch(gate, lambda *args, **kwargs: use_latents):
+                return model(input_ids[:, -2:], cache=cache).logits
+
+        for model_class in model_classes:
+            with self.subTest(model_class.__name__):
+                model = model_class._from_config(config, attn_implementation=attn_implementation, dtype=torch.bfloat16)
+                model = model.to(torch_device).eval()
+                # Some layers with KV latents always expand them, like DSA layers
+                if not any(getattr(module, "is_mla", False) for module in model.modules()):
+                    self.skipTest("No layer attends to its KV latents")
+                # Skip if the kernels don't take the latent dims of the real model. The check uses the implementation
+                # of the loaded model, which is a Hub kernel when the flash attention package is not installed
+                if not _attention_supports_latents(
+                    model.config._attn_implementation,
+                    real.qk_rope_head_dim,
+                    real.kv_lora_rank,
+                    real.num_attention_heads,
+                ):
+                    self.skipTest(f"{attn_implementation} cannot attend to KV latents with the dims of this model")
+
+                # Run the model with and without attention from latents
+                input_ids = ids_tensor([2, 8], config.vocab_size)
+                with torch.no_grad():
+                    expected = decode_logits(model, input_ids, use_latents=False)
+                    result = decode_logits(model, input_ids, use_latents=True)
+                # The two paths round differently in bf16
+                torch.testing.assert_close(result, expected, atol=1e-2, rtol=1e-2)

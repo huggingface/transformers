@@ -121,10 +121,16 @@ class AssistedCandidateGenerator(CandidateGenerator):
         # Set eos in assistant same as in target model
         self.assistant_generation_config.eos_token_id = generation_config.eos_token_id
 
+        self.generation_config = copy.deepcopy(generation_config)
+
         # Prepare the kwargs for the assistant model
         assistant_kwargs = {}
-        for key, value in model_kwargs.items():  # deepcopy crashes if we attempt to copy encoder outputs with grads
-            if key not in ("encoder_outputs", "cache"):
+        for key, value in model_kwargs.items():
+            # Set `use_cache` and `output_*` on the generation_config instead of assistant_kwargs to avoid generate warnings
+            if key == "use_cache" or key.startswith("output_"):
+                setattr(self.generation_config, key, value)
+            elif key not in ("encoder_outputs", "cache"):
+                # deepcopy crashes if we attempt to copy encoder outputs with grads
                 assistant_kwargs[key] = (
                     value.detach().to(device) if isinstance(value, torch.Tensor) else copy.deepcopy(value)
                 )
@@ -164,7 +170,6 @@ class AssistedCandidateGenerator(CandidateGenerator):
 
         # Prepare generation-related options.
         self.logits_processor = logits_processor if logits_processor is not None else LogitsProcessorList()
-        self.generation_config = copy.deepcopy(generation_config)
 
         self.generation_config.return_dict_in_generate = True
         self.generation_config.output_scores = True
@@ -315,11 +320,13 @@ class AssistedCandidateGenerator(CandidateGenerator):
 
     def _prepare_generation_args(self, input_ids: torch.LongTensor, min_new_tokens: int, max_new_tokens: int) -> dict:
         """Prepare arguments for the generation call."""
+        generation_config = copy.deepcopy(self.generation_config)
+        # Set those on the generation config directly as doing a mix generation_config + loose kwargs triggers warnings
+        generation_config.min_new_tokens = min_new_tokens
+        generation_config.max_new_tokens = max_new_tokens
         return {
             self.input_ids_key: input_ids,
-            "min_new_tokens": min_new_tokens,
-            "max_new_tokens": max_new_tokens,
-            "generation_config": self.generation_config,
+            "generation_config": generation_config,
             "logits_processor": self.logits_processor,
         }
 
