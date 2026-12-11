@@ -1115,7 +1115,7 @@ def pipeline(
                 " arguments might conflict, use only one.)"
             )
     if dtype is not None:
-        if isinstance(dtype, str) and hasattr(torch, dtype):
+        if isinstance(dtype, str) and is_torch_available() and hasattr(torch, dtype):
             dtype = getattr(torch, dtype)
         model_kwargs["dtype"] = dtype
 
@@ -1154,6 +1154,8 @@ def pipeline(
     load_video_processor = getattr(pipeline_class, "_load_video_processor")
     load_feature_extractor = getattr(pipeline_class, "_load_feature_extractor")
     load_processor = getattr(pipeline_class, "_load_processor")
+    if callable(load_processor):
+        load_processor = load_processor(model.config)
 
     tokenizer = _resolve_tokenizer(
         tokenizer=tokenizer,
