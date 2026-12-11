@@ -1,9 +1,9 @@
 name: vLLM CI setup
 description: >-
-  Setup shared by the CPU test jobs of `vllm-ci-caller.yml`: check out vLLM at the commit to test, create a Python 3.12
-  environment, install torch (the version pinned by vLLM), the transformers checkout, vLLM (prebuilt CPU wheel of that
-  commit) and the test dependencies. transformers must already be checked out in `transformers/`.
-  Everything is installed at runtime (no dedicated Docker image): the workflow runs once a day.
+  Setup shared by the test jobs of `vllm-ci-caller.yml` (CPU) and `vllm-ci-gpu-caller.yml` (GPU): check out vLLM at the
+  commit to test, create a Python 3.12 environment, install torch (the version pinned by vLLM), the transformers checkout,
+  vLLM (prebuilt CPU or CUDA wheel of that commit) and the test dependencies. transformers must already be checked out in
+  `transformers/`. Everything is installed at runtime (no dedicated Docker image): the workflows run at most once a day.
 
 inputs:
   vllm-commit:
@@ -21,6 +21,12 @@ inputs:
       page cache of the model files of each test after it (see the plugin's docstring).
     required: false
     default: "false"
+  wheel-variant:
+    description: >-
+      The vLLM prebuilt wheel variant of `vllm-commit` to install, also the PyTorch wheel index used for torch: `cpu`
+      (default) or a CUDA variant published on wheels.vllm.ai (e.g. `cu132`).
+    required: false
+    default: cpu
 
 runs:
   using: composite
@@ -46,6 +52,7 @@ runs:
       env:
         VLLM_COMMIT: ${{ inputs.vllm-commit }}
         EXTRA_PACKAGES: ${{ inputs.extra-packages }}
+        WHEEL_VARIANT: ${{ inputs.wheel-variant }}
       run: |
         # vLLM pins torch exactly (its compiled kernels are built against that version), so install
         # the torch version required by the vLLM commit under test instead of hard-coding it.
@@ -53,19 +60,25 @@ runs:
         # torchcodec does not pin torch, but torchcodec >= 0.12 supports torch >= 2.11 (see the
         # compatibility table in the torchcodec README), so the latest torchcodec is fine.
         # (first torch pin only, no `| head`: with `pipefail`, head closing the pipe can fail the step)
-        TORCH_VERSION=$(sed -nE '/^torch==[0-9.]+\+cpu/{s/^torch==([0-9.]+)\+cpu.*/\1/p;q}' vllm/requirements/cpu.txt)
+        if [ "$WHEEL_VARIANT" = "cpu" ]; then
+          TORCH_VERSION=$(sed -nE '/^torch==[0-9.]+\+cpu/{s/^torch==([0-9.]+)\+cpu.*/\1/p;q}' vllm/requirements/cpu.txt)
+          VLLM_TARGET="cpu"
+        else
+          TORCH_VERSION=$(sed -nE '/^torch==[0-9.]+/{s/^torch==([0-9.]+).*/\1/p;q}' vllm/requirements/cuda.txt)
+          VLLM_TARGET="cuda"
+        fi
         if [ -z "$TORCH_VERSION" ]; then
-          echo "ERROR: could not find the torch==<version>+cpu pin in vllm/requirements/cpu.txt" >&2
+          echo "ERROR: could not find the torch pin in vllm/requirements/ for the $WHEEL_VARIANT wheel variant" >&2
           exit 1
         fi
-        echo "torch version required by vLLM: $TORCH_VERSION"
-        uv pip install "torch==${TORCH_VERSION}" torchaudio torchvision torchcodec --index-url https://download.pytorch.org/whl/cpu
+        echo "torch version required by vLLM: $TORCH_VERSION ($WHEEL_VARIANT)"
+        uv pip install "torch==${TORCH_VERSION}" torchaudio torchvision torchcodec --index-url "https://download.pytorch.org/whl/$WHEEL_VARIANT"
         uv pip install --no-deps timm accelerate
         uv pip install librosa
         uv pip install -e 'transformers/[sklearn,sentencepiece,vision,testing,tiktoken,num2words,video]'
         uv pip install git+https://github.com/ydshieh/pytest.git@8.4.1-ydshieh
         uv pip install pytest-random-order 'transformers-ci[otel] @ git+https://github.com/huggingface/transformers-ci@main'
-        VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_VARIANT=cpu VLLM_TARGET_DEVICE=cpu VLLM_PRECOMPILED_WHEEL_COMMIT=$VLLM_COMMIT uv pip install --editable vllm/
+        VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_VARIANT=$WHEEL_VARIANT VLLM_TARGET_DEVICE=$VLLM_TARGET VLLM_PRECOMPILED_WHEEL_COMMIT=$VLLM_COMMIT uv pip install --editable vllm/
         # The job's extra requirements: split on spaces, no glob expansion (e.g. `mteb[bm25s]`).
         set -f
         read -r -a extra_packages <<< "$EXTRA_PACKAGES"

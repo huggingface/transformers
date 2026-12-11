@@ -220,7 +220,7 @@ class LagunaMLP(Qwen2MoeMLP):
 class LagunaTopKRouter(Qwen3_5MoeTopKRouter):
     def __init__(self, config):
         super().__init__()
-        self.e_score_correction_bias = nn.Parameter(torch.zeros(config.num_experts), requires_grad=False)
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(config.num_experts))
         self.router_logit_softcapping = config.moe_router_logit_softcapping
 
     def forward(

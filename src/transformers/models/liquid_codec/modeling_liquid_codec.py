@@ -190,7 +190,7 @@ class LiquidCodecFiniteScalarQuantization(nn.Module):
     Finite Scalar Quantization (FSQ) module that quantizes continuous latent representations into discrete codes.
     Original code: https://github.com/lucidrains/vector-quantize-pytorch/blob/353d46027888dfb140c3c65a67a7356f1492d71d/vector_quantize_pytorch/finite_scalar_quantization.py#L64
 
-    Original modeling uses `ResidualFSQ` with a single quantizer: https://huggingface.co/HKUSTAudio/liquid_codec/blob/main/vq/codec_decoder_vocos.py#L389
+    Original modeling uses `ResidualFSQ` with a single quantizer: https://huggingface.co/HKUSTAudio/xcodec2/blob/main/vq/codec_decoder_vocos.py#L389
     But we can directly use FSQ since a main feature of LiquidCodec is that it uses a single codebook.
     """
 
@@ -755,10 +755,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -766,6 +767,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)

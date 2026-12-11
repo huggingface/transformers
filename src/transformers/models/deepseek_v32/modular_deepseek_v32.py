@@ -174,6 +174,7 @@ class DeepseekV32RotaryEmbedding(LlamaRotaryEmbedding):
 def prepare_indexer_keys(
     keys: torch.Tensor,
     attention_mask: torch.Tensor,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
@@ -229,6 +230,7 @@ def select_indexer_tokens(
     scores: torch.Tensor,
     attention_mask: torch.Tensor,
     budget: int,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Select causal tokens, accounting for padding and packed sequence boundaries.
@@ -350,13 +352,13 @@ class DeepseekV32Indexer(nn.Module):
         k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
 
         # Get the raw tokens
-        k = prepare_indexer_keys(k, attention_mask)
+        k = prepare_indexer_keys(k, attention_mask, **kwargs)
 
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
         scores = F.relu(scores * self.softmax_scale)
 
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
@@ -364,7 +366,7 @@ class DeepseekV32Indexer(nn.Module):
         scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
         # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk)
+        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
 
 
 class DeepseekV32Attention(AXK1Attention):
@@ -375,6 +377,7 @@ class DeepseekV32Attention(AXK1Attention):
 
     def __init__(self, config: DeepseekV32Config, layer_idx: int):
         super().__init__(config, layer_idx)
+        self.is_mla = False  # DSA attention always expands the latents for now
         self.indexer = DeepseekV32Indexer(config, layer_idx)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -408,7 +411,7 @@ class DeepseekV32Attention(AXK1Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         # The indexer handles padding and causality; no dense causal mask is needed.
         topk_indices = self.indexer(

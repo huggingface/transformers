@@ -75,6 +75,10 @@ class Qwen4MoeTextConfig(PreTrainedConfig):
         Number of consecutive token keys averaged into one QSA index block.
     output_gate_type (`str`, *optional*):
         Activation used by the output gate of linear attention. If unset, `hidden_act` is used.
+    num_mtp_layers (`int`, *optional*):
+        Number of multi-token prediction (MTP) layers.
+    mtp_layer_types (`list[str]`, *optional*):
+        Attention type of each MTP layer. Defaults to `"indexed_attention"`.
     """
 
     model_type = "qwen4_moe_text"
@@ -160,7 +164,23 @@ class Qwen4MoeTextConfig(PreTrainedConfig):
     norm_topk_prob: bool = True
     output_gate_type: str | None = None
 
+    num_mtp_layers: int | None = None
+    mtp_layer_types: list[str] | None = None
+
     def __post_init__(self, **kwargs):
+        # BC with the original MTP configuration
+        if self.num_mtp_layers is None:
+            self.num_mtp_layers = kwargs.get("mtp_num_hidden_layers")
+
+        if self.num_mtp_layers and self.mtp_layer_types is None:
+            self.mtp_layer_types = (kwargs.get("mtp") or {}).get(
+                "layer_types", ["indexed_attention"] * self.num_mtp_layers
+            )
+
+        if self.mtp_layer_types is not None:
+            self.mtp_layer_types = [
+                "indexed_attention" if layer == "full_attention" else layer for layer in self.mtp_layer_types
+            ]
         self.ple_layer_ids = [] if self.ple_layer_ids is None else sorted(set(self.ple_layer_ids))
         self.ple_embed_dim = self.hidden_size if self.ple_embed_dim is None else self.ple_embed_dim
 

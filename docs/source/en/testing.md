@@ -36,9 +36,17 @@ RUN_SLOW=1 pytest tests/models/mymodel/ -v
 
 The Hugging Face CI runs model tests without `@slow` on every pull request, and slow tests run on a nightly schedule (see [Pull request checks](./pr_checks) for what the CI validates).
 
-## Run Model Integration Contracts locally
+## Model integration contracts
 
-MICs check published model usage paths against reviewed baselines using small fixtures.
+Model integration contracts (MICs) run the documented usage code of published models on small fixtures and compare the outputs with reviewed expected values (baselines).
+The contracts, fixtures and baselines are stored in the [huggingface-mic/transformers-fleet](https://huggingface.co/datasets/huggingface-mic/transformers-fleet) dataset on the Hub, and `tests/contracts.lock` pins the revision Transformers checks against. The [transformers-mic](https://github.com/huggingface/transformers-mic) package runs them.
+
+On every PR, the `fast-integration/transformers` job runs the contracts your changes select and lists each failing case in its summary.
+A bot comment lists the cases your PR breaks (see [Model integration contracts](./pr_checks#model-integration-contracts) for how it decides which ones count).
+You can run the same contracts locally, record new baselines from GitHub when a change is intended, and follow the results on the dashboards below.
+
+### Run Model integration contracts locally
+
 The runner (`transformers-mic`) and `hf-doc-builder` come with the `testing` extra. From your Transformers checkout:
 
 ```bash
@@ -68,8 +76,8 @@ Each runner uses `OMP_NUM_THREADS=4`, the thread count baselines are recorded wi
 to override it), so the thread count does not add to the differences with CI.
 `make run-mic` is a wrapper around the `mic` checker (`python utils/checkers.py mic`), which is opt-in
 and not part of `make check-repo` or CI because it needs network access and model runtimes. It does not create or publish contracts.
-Model-specific runtime dependencies and a reviewed baseline for your platform are required;
-a fixture pass does not validate the full checkpoint.
+You need each model's runtime dependencies installed, and a passing fixture doesn't validate the full checkpoint.
+If your platform (for example `cpu-arm64`) has no reviewed baseline for a fixture, the fixture still runs, but its outputs aren't compared. The summary warns that a regression in those outputs would go unnoticed locally.
 
 By default, changed files are the diff between the merge base with `origin/main` and your
 working tree, plus untracked files. This includes branch commits, staged and unstaged
@@ -89,7 +97,43 @@ use `ALL=1` when unsure whether indirect dependencies are covered.
 `model_type` defined in `models/bert`. Composite models that merely embed BERT are not run;
 use the default changed-files selection (or `ALL=1`) to include them.
 
-When your PR changes a model's outputs on purpose, see [Model integration contracts](./pr_checks#model-integration-contracts) to update its baselines.
+### Record new baselines
+
+`make run-mic` only checks: it never writes or publishes baselines. When your PR changes a model's outputs on purpose
+(a bug fix, a new default, a different but correct kernel), a GitHub workflow records the new values from the PR's own contracts run.
+Push your final changes and wait for the `fast-integration / transformers` job to finish, then someone with write access to the repository requests the recording in one of three ways:
+
+- Comment on the PR, with the models to update on the first line. Models can be named by model type (`gptj`), contract or target.
+
+  ```text
+  record-mic: gptj codegen
+  ```
+
+- Run `make record-mic` from a checkout of the branch. It needs the [GitHub CLI](https://cli.github.com/) (`gh auth login` first). Add `PR=<number>` when the branch has no PR.
+
+  ```bash
+  make record-mic MODEL="gptj codegen"
+  ```
+
+- Start the [`record-mic`](https://github.com/huggingface/transformers/actions/workflows/record-mic.yml) workflow from the Actions tab (**Run workflow**) with the PR number and the models.
+
+All three run the same workflow. It publishes the values from the PR's latest contracts run, for blocked cases only. A bot replies on the PR with the values to review, or with the reason it couldn't record them.
+The recording job doesn't run the PR's code, so it's safe on PRs from forks. The PR's next contracts run uses the new values, and they apply to every later run once the PR merges.
+`make run-mic` doesn't apply them: it checks against the fleet pinned in `tests/contracts.lock`, so the re-recorded cases stay red locally until that pin is updated.
+
+When recording isn't possible, a maintainer can add the `mic-intended-change` label instead. See [Model integration contracts](./pr_checks#model-integration-contracts) for the details.
+
+A **variant** is the dtype a contract is checked in, `default` or `bfloat16`; a run selects which variants it measures. A contract can declare a variant unmeasured, usually because of an open bug, and runs report it as a declared skip. To run those variants on a PR anyway, for example to check a fix, add the `mic-run-declared` label and push a commit or re-run the job.
+
+### MIC dashboards
+
+Three dashboards track contract results across CI.
+
+- [MIC failures](https://transformers-ci.huggingface.cool/d/mic-failures/mic-failures) shows every failing contract check in PR, merge-queue and `main` CI, grouped by model or by PR. Filter by branch, variant, platform, failure type and time window. Each failure links to its PR, CI run, trace and assertion details. Enable **Sticky failures only** to see the cases that are still failing.
+- [MIC coverage](https://huggingface.co/spaces/huggingface-mic/mic-coverage) shows which Transformers model types have a contract, and how each fixture was shrunk from its checkpoint.
+- [MIC impact](https://huggingface.co/spaces/huggingface-mic/mic-impact) tracks whether contract failures on PRs were real regressions, infrastructure problems or failures already on `main`, and suggests models that need a contract.
+
+To draft a contract for a model that has none, and record its baselines on your machine, see [Try it locally](https://github.com/huggingface/transformers-mic#try-it-locally) in the transformers-mic README. Maintainers then record the **cloud baselines** — the reviewed values measured on the project's CI runners, which every PR is checked against — and publish the contract to the fleet.
 
 ## Pick a base test class
 

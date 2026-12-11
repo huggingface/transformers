@@ -14,7 +14,7 @@
 
 import copy
 import unittest
-from unittest.mock import patch
+from contextlib import contextmanager
 
 import pytest
 from packaging import version
@@ -420,6 +420,56 @@ class CacheTest(unittest.TestCase):
                 keys, values = cache.update(new_states, new_states.clone(), layer_idx)
                 torch.testing.assert_close(keys, torch.cat([states, new_states], dim=-2), rtol=0, atol=0)
                 torch.testing.assert_close(values, torch.cat([states, new_states], dim=-2), rtol=0, atol=0)
+
+    @require_torch_accelerator
+    def test_offloaded_static_cache_with_only_sliding_layers(self):
+        """
+        Regression test for `offloaded_static` on models whose layers are all sliding (e.g. Mistral-7B-v0.1 or
+        Phi-3-mini). `StaticCache` only offloads the non-sliding layers by default, so no layer is offloaded, and
+        `update` used to raise `ValueError: True is not in list` while looking for a layer to prefetch.
+        """
+        config = LlamaConfig(
+            hidden_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4, sliding_window=8
+        )
+        cache = StaticCache(config=config, max_cache_len=32, offloading=True)
+        self.assertTrue(all(cache.is_sliding))
+
+        for seq_len in (5, 1):
+            for layer_idx in range(2):
+                states = torch.rand(1, 4, seq_len, 16, device=torch_device)
+                keys, _ = cache.update(states, states.clone(), layer_idx)
+                self.assertEqual(keys.device.type, torch.device(torch_device).type)
+
+    @require_torch_gpu
+    def test_offloaded_hybrid_cache_skips_linear_parts(self):
+        """
+        Test that full linear or hybrid linear+full layers keep the linear part on device all the time, i.e. they are not offloaded.
+        """
+        hybrid_classes = [
+            LinearAttentionAndFullAttentionLayer,
+            LinearAttentionAndSlidingWindowAttentionLayer,
+            LinearAttentionAndStaticFullAttentionLayer,
+            LinearAttentionAndStaticSlidingWindowAttentionLayer,
+        ]
+        layers = [cls(number_of_states=1, sliding_window=4096, max_cache_len=30) for cls in hybrid_classes]
+        cache = Cache(layers=layers, offloading=True, offload_only_non_sliding=False)
+
+        # Update conv parts
+        for i in range(len(layers)):
+            conv_state = torch.rand(1, 12, 4, device=torch_device)
+            cache.update_conv_state(conv_state, i)
+
+        # Now update the kv and check devices
+        for i in range(len(layers)):
+            k, v = torch.rand(1, 1, 1, 1, device=torch_device), torch.rand(1, 1, 1, 1, device=torch_device)
+            cache.update(k, v, i)
+            # sync in case some movements are not finished on some streams
+            torch.cuda.synchronize(torch_device)
+            # linear part should still be on device
+            self.assertTrue(cache.get_conv_state(i).device.type == torch_device)
+            # k/v should be offloaded
+            self.assertTrue(cache.layers[i].keys.device.type == "cpu")
+            self.assertTrue(cache.layers[i].values.device.type == "cpu")
 
     def test_chunked_prefill_static_cache_per_layer_head_shapes(self):
         """
@@ -1532,49 +1582,66 @@ class CacheHardIntegrationTest(unittest.TestCase):
         tokenizer = AutoTokenizer.from_pretrained(model_repo)
         inputs = tokenizer(["The quick brown fox jumps over the lazy dog"], return_tensors="pt").to(torch_device)
         generation_kwargs = {"max_new_tokens": 3, "do_sample": False, "cache_implementation": "static"}
+        batch_size, seq_len = inputs.input_ids.shape
+        prefill_chunk_size = max(seq_len // 2, 1)
+        generation_config = GenerationConfig(
+            prefill_chunk_size=prefill_chunk_size, num_return_sequences=batch_size, num_beams=0, **generation_kwargs
+        )
+
+        @contextmanager
+        def monitor_early_init():
+            original = Cache.early_initialization
+            COUNTER = [0]
+            CALL_KWARGS = {}
+
+            def _new_early_init(*args, **kwargs):
+                COUNTER[0] += 1
+                CALL_KWARGS.update(kwargs.copy())
+                original(*args, **kwargs)
+
+            try:
+                Cache.early_initialization = _new_early_init
+                yield COUNTER, CALL_KWARGS
+            finally:
+                Cache.early_initialization = original
 
         # Without chunked prefill, the static cache is left to lazily initialize on the (eager) prefill.
-        with patch.object(Cache, "early_initialization", autospec=True) as eager_init:
+        with monitor_early_init() as (call_count, call_kwargs):
             model.generate(**inputs, **generation_kwargs)
-        eager_init.assert_not_called()
+        self.assertEqual(call_count[0], 0)
 
-        # Drop the (now initialized) cache so the chunked-prefill call re-allocates and initializes a fresh one.
-        model._cache = None
         # With chunked prefill, `generate` must initialize the static cache itself, before the prefill runs.
-        prefill_chunk_size = max(inputs.input_ids.shape[-1] // 2, 1)
-        with patch.object(Cache, "early_initialization", autospec=True, wraps=Cache.early_initialization) as init:
+        with monitor_early_init() as (call_count, call_kwargs):
             model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-        init.assert_called_once()
+        self.assertEqual(call_count[0], 1)
 
         # Under TP, eager init is still used but the head count is sharded by `_tp_size` (one device per rank).
         tc = model.config.get_text_config(decoder=True)
         num_kv_heads = getattr(tc, "num_key_value_heads", None) or tc.num_attention_heads
-        model._cache = None
         model._tp_size = num_kv_heads  # divides evenly -> 1 head per rank
-        with patch.object(Cache, "early_initialization", autospec=True) as tp_init:
-            model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-        tp_init.assert_called_once()
-        self.assertEqual(tp_init.call_args.kwargs["num_heads"], 1)
+        with monitor_early_init() as (call_count, call_kwargs):
+            # We cannot actually call `generate` with TP here without crashing, so just call up to the cache's preparation
+            _ = model._prepare_cache_for_generation(generation_config, {}, None, batch_size, seq_len + 3)
+        self.assertEqual(call_count[0], 1)
+        self.assertEqual(call_kwargs["num_heads"], 1)
 
         # A plan that leaves the key projection unsharded keeps every head on each rank.
         tp_plan = model._tp_plan
         for plan in ({}, {"model.layers.*.self_attn.k_proj": "colwise_gather_output"}):
-            model._cache = None
             model._tp_plan = plan
-            with patch.object(Cache, "early_initialization", autospec=True) as tp_init:
-                model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-            tp_init.assert_called_once()
-            self.assertEqual(tp_init.call_args.kwargs["num_heads"], num_kv_heads)
+            with monitor_early_init() as (call_count, call_kwargs):
+                # We cannot actually call `generate` with TP here without crashing, so just call up to the cache's preparation
+                _ = model._prepare_cache_for_generation(generation_config, {}, None, batch_size, seq_len + 3)
+            self.assertEqual(call_count[0], 1)
+            self.assertEqual(call_kwargs["num_heads"], num_kv_heads)
         model._tp_plan = tp_plan
         model._tp_size = None
 
         # A multi-device `device_map` (single `model.device` can't cover all layers) skips eager init -> lazy.
-        model._cache = None
         model.hf_device_map = {"a": 0, "b": 1}
-        with patch.object(Cache, "early_initialization", autospec=True) as md_init:
-            model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-        md_init.assert_not_called()
-        del model.hf_device_map
+        with monitor_early_init() as (call_count, call_kwargs):
+            model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size, disable_compile=True)
+        self.assertEqual(call_count[0], 0)
 
     @require_torch_multi_accelerator
     @slow
@@ -2796,3 +2863,34 @@ class CacheCroppingTests(unittest.TestCase):
         update(layer, new_states[:, 1:])
         layer.crop(0)
         check_states(torch.cat((states[:, :-3], new_states), dim=1))
+
+    def test_crop_multiple_recurrent_states(self):
+        """Test that cropping restores independent recurrent states and handles uninitialized conv states."""
+        layer = LinearAttentionLayer(number_of_states=3)
+        layer.activate_past_recording(recurrent_states_to_keep=2)
+
+        # Initialize the convolution state and two independent recurrent states
+        layer.update_conv_state(
+            torch.randn(1, 8, 4),
+            conv_kernel_size=4,
+        )
+        layer.update_recurrent_state(torch.zeros(1, 2, 4, 4), state_idx=0)
+        layer.update_recurrent_state(torch.ones(1, 2, 4, 4), state_idx=1)
+        layer.crop(0)
+
+        states_0 = [torch.full((1, 2, 4, 4), float(i)) for i in range(2, 5)]
+        states_1 = [torch.full((1, 2, 4, 4), float(i)) for i in range(5, 8)]
+
+        layer.update_conv_state(torch.randn(1, 8, 3))
+        layer.update_recurrent_state(states_0, state_idx=0)
+        layer.update_recurrent_state(states_1, state_idx=1)
+
+        # Reject the last two tokens
+        layer.crop(-2)
+
+        torch.testing.assert_close(layer.recurrent_states[0], states_0[0])
+        torch.testing.assert_close(layer.recurrent_states[1], states_1[0])
+
+        self.assertEqual(layer.get_seq_length(), 5)
+        self.assertEqual(layer.recurrent_states_history[0], [])
+        self.assertEqual(layer.recurrent_states_history[1], [])

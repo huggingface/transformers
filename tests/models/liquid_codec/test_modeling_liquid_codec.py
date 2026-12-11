@@ -31,11 +31,18 @@ from transformers import (
     set_seed,
 )
 from transformers.audio_utils import load_audio
-from transformers.testing_utils import require_torch, require_torch_accelerator, slow, torch_device
+from transformers.testing_utils import (
+    get_json_expectation,
+    require_torch,
+    require_torch_accelerator,
+    slow,
+    torch_device,
+)
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -123,6 +130,8 @@ class LiquidCodecModelTester:
         inputs_dict = feature_extractor(
             clips, sampling_rate=feature_extractor.sampling_rate, return_tensors="pt", device=torch_device
         )
+        # model dtype: `_half_precision_tests` build the model in bfloat16
+        inputs_dict["input_features"] = inputs_dict["input_features"].to(torch.get_default_dtype())
         return config, dict(inputs_dict)
 
     def prepare_config_and_inputs_for_common(self):
@@ -156,11 +165,29 @@ class LiquidCodecModelTest(ModelTesterMixin, unittest.TestCase):
     _is_composite = True
     test_resize_embeddings = False
 
+    # as LFM3: the `causal_conv1d` kernel handles the conv width (7) in half precision only
+    _half_precision_tests = {
+        "test_cpu_offload",
+        "test_disk_offload_bin",
+        "test_disk_offload_safetensors",
+        "test_kernels_can_run_without_crashing_inference",
+        "test_kernels_can_run_without_crashing_training",
+        "test_model_parallelism",
+    }
+
     def setUp(self):
         self.model_tester = LiquidCodecModelTester(self)
         self.config_tester = ConfigTester(
             self, config_class=LiquidCodecConfig, common_properties=[], has_text_modality=False
         )
+        if self._testMethodName in self._half_precision_tests:
+            self._previous_dtype = torch.get_default_dtype()
+            torch.set_default_dtype(torch.bfloat16)
+
+    def tearDown(self):
+        if self._testMethodName in self._half_precision_tests:
+            torch.set_default_dtype(self._previous_dtype)
+        super().tearDown()
 
     def test_config(self):
         self.config_tester.run_common_tests()
@@ -255,6 +282,12 @@ class LiquidCodecIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     clips = ["librispeech_mr_quilter.wav", "dude_where_is_my_car.wav"]
     other_num_samples = 24000 * 3 + 777  # second clip cut to 3 s
 
+    def get_expected_codes(self, overrides):
+        expected_codes = [[codebook.copy() for codebook in clip] for clip in self.expected_codes]
+        for clip, codebook, frame, code in overrides:
+            expected_codes[clip][codebook][frame] = code
+        return expected_codes
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -265,6 +298,9 @@ class LiquidCodecIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         cls.expected_codes = expected["audio_codes"]
         cls.expected_audio_values_indices = expected["audio_values_indices"]
         cls.expected_audio_values = expected["audio_values"]
+        cls.expected_code_overrides = {
+            mode: get_json_expectation(overrides) for mode, overrides in expected["audio_codes_overrides"].items()
+        }
 
     @slow
     @require_torch_accelerator
@@ -282,7 +318,7 @@ class LiquidCodecIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             torch.tensor(load_audio(self.samples + self.clips[1], sampling_rate=24000))[: self.other_num_samples],
         ]
 
-        expected_codes = [torch.tensor(codes) for codes in self.expected_codes]
+        expected_codes = self.get_expected_codes(self.expected_code_overrides["encode"])
 
         for index, clip in enumerate(clips):
             inputs = feature_extractor([clip], sampling_rate=24000, return_tensors="pt", device=model.device)
@@ -291,7 +327,7 @@ class LiquidCodecIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             with torch.no_grad():
                 encoded = model.encode(**inputs)
 
-            self.assertEqual(encoded.audio_codes[0].tolist(), expected_codes[index].tolist())
+            self.assertEqual(encoded.audio_codes[0].tolist(), expected_codes[index])
 
     @slow
     @require_torch_accelerator
@@ -309,7 +345,7 @@ class LiquidCodecIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             torch.tensor(load_audio(self.samples + self.clips[1], sampling_rate=24000))[: self.other_num_samples],
         ]
 
-        expected_codes = [torch.tensor(codes) for codes in self.expected_codes]
+        expected_codes = self.get_expected_codes(self.expected_code_overrides["encode_batch"])
 
         inputs = feature_extractor(clips, sampling_rate=24000, return_tensors="pt", device=model.device)
         inputs = inputs.to(model.device, model.dtype)
@@ -319,7 +355,7 @@ class LiquidCodecIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         for index in range(len(clips)):
             audio_codes = encoded.audio_codes[index][:, encoded.audio_codes_mask[index]]
-            self.assertEqual(audio_codes.tolist(), expected_codes[index].tolist())
+            self.assertEqual(audio_codes.tolist(), expected_codes[index])
 
     @slow
     def test_decode(self):

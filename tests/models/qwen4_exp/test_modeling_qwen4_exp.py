@@ -23,8 +23,8 @@ from huggingface_hub.errors import StrictDataclassClassValidationError
 from transformers import DataCollatorWithFlattening, is_torch_available
 from transformers.testing_utils import require_kernels, require_torch, require_torch_accelerator, torch_device
 
+from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -248,7 +248,8 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
         model = Qwen4ExpForCausalLM(config).to(torch_device).eval()
         model.use_kernels = True
         with torch.no_grad():
-            model.model.layers[0].ple.conv1d.weight.zero_()  # the PLE short conv doesn't support packed sequences yet
+            # Zero at init, which would skip the PLE short conv
+            model.model.layers[0].ple.conv1d.weight.normal_(mean=0.0, std=0.2)
 
         data_collator = DataCollatorWithFlattening(
             return_tensors="pt", return_seq_idx=True, return_flash_attn_kwargs=True

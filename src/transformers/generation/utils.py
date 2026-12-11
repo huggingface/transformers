@@ -19,7 +19,6 @@ import os
 import warnings
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Optional, cast
@@ -32,10 +31,8 @@ from ..cache_utils import (
     Cache,
     DynamicCache,
     EncoderDecoderCache,
-    LinearAttentionCacheLayerMixin,
     QuantizedCache,
     StaticCache,
-    StaticCompressedLayer,
 )
 from ..configuration_utils import get_head_shapes
 from ..distributed.fsdp import is_fsdp_managed_module
@@ -56,7 +53,6 @@ from ..utils import (
     TransformersKwargs,
     has_file,
     is_accelerate_available,
-    is_torch_greater_or_equal,
     logging,
 )
 from ..utils.deprecation import deprecate_kwarg
@@ -127,6 +123,7 @@ if TYPE_CHECKING:
     from .._typing import GenerativePreTrainedModel
     from ..modeling_utils import PreTrainedModel
     from ..tokenization_utils_base import PreTrainedTokenizerBase
+    from .configuration_utils import CompileConfig
     from .streamers import BaseStreamer
 
 logger = logging.get_logger(__name__)
@@ -175,6 +172,7 @@ MULTIMODAL_INPUTS_TO_DROP_OUTSIDE_PREFILL = (
     "pixel_attention_mask",
     "pixel_values_images",
     "pixel_values_local",
+    "image_spatial_crop",
     "patches_grid",
     "image_token_pooling",
     "image_grids",
@@ -451,7 +449,7 @@ class DeferredStopCheck(StopCheck):
         cache: "Cache | None",
         cache_is_returned: bool,
         is_assistant: bool,
-        is_compiled: bool = False,
+        will_compile: bool = False,
     ) -> bool:
         """
         Whether the stop decision can safely be deferred by a step, in this decoding context.
@@ -463,7 +461,7 @@ class DeferredStopCheck(StopCheck):
         # Skip if it's an assistant
         if is_assistant:
             return False
-        if not (device.type == "mps" or (device.type == "cuda" and is_compiled)):
+        if not (device.type == "mps" or (device.type == "cuda" and will_compile)):
             return False
         # Since this is called after prefill, if we still do not have any cache, it means we'll never have one
         if cache is None:
@@ -473,13 +471,8 @@ class DeferredStopCheck(StopCheck):
             return True
         # Otherwise we can only if the cache is croppable, and if it does NOT contain any Linear or Indexer layers (including hybrid
         # layers) because otherwise it will fail on cudagraphs, and cudagraphs is our default compile config
-        # TODO Cyril: fix this or add a proper flag on the caches to check is_compileable/is_cudagraph_compatible
         else:
-            decoder_cache = cache.self_attention_cache if isinstance(cache, EncoderDecoderCache) else cache
-            return cache.is_croppable and not any(
-                isinstance(layer, (LinearAttentionCacheLayerMixin, StaticCompressedLayer))
-                for layer in decoder_cache.layers
-            )
+            return cache.is_croppable
 
     def __call__(self, unfinished_sequences: torch.Tensor, tokens: torch.Tensor, length: int) -> bool:
         should_stop, tokens_cpu, copy_done = self.slots[0]
@@ -2506,49 +2499,38 @@ class GenerationMixin(ContinuousMixin):
                 "will be skipped."
             )
 
+        # Finally: if we can compile, disable tokenizers parallelism
         if can_compile:
-            # Finally: if we can compile, disable tokenizers parallelism
             os.environ["TOKENIZERS_PARALLELISM"] = "0"
-
-            # If we use FA and a static cache, we cannot compile with fullgraph
-            if is_flash_attention_requested(self.config):
-                # only raise warning if the user passed an explicit compile-config
-                if generation_config.compile_config is not None and generation_config.compile_config.fullgraph:
-                    logger.warning_once(
-                        "When using Flash Attention and a static cache, you cannot use the option `CompileConfig(fullgraph=True)` as "
-                        "FA introduces graph breaks. We overrode the option with `fullgraph=False`."
-                    )
-                    generation_config.compile_config.fullgraph = False
 
         return can_compile
 
-    @contextmanager
-    def _optimize_model_for_decode(self: "GenerativePreTrainedModel"):
-        # On non-CPU devices, 'batched_mm' can trade off a bit of memory (by duplicating selected experts weights)
-        # for much better speed during decoding, especially for smaller inputs. On CPU, grouped_mm is usually better,
-        # and so is it on MPS with torch>=2.15 (native grouped_mm kernel).
-        # The MoE may live in a submodel (e.g. a VLM's `text_config`), not the top-level config, so we look at the
-        # implementation of every (sub)config and let `set_experts_implementation` recurse the switch back and forth.
-        original_experts_implementation = self.get_experts_implementation()
-        device_type = self.device.type
-        keep_grouped_mm = device_type == "cpu" or (device_type == "mps" and is_torch_greater_or_equal("2.15"))
-        switch = not keep_grouped_mm and "grouped_mm" in original_experts_implementation.values()
-        if switch:
-            logger.info_once(
-                "We will be switching to 'batched_mm' for the decoding stage as it is much more performant than 'grouped_mm' on smaller inputs. "
-                "If you experience any issues with this, please open an issue on the Hugging Face Transformers GitHub repository.",
-            )
-            # We replace every "grouped_mm" with "batched_mm" in the experts implementation, but leave other values unchanged.
-            # This is meant to be safe if for whatever reason a model has multiple submodules with different experts implementations.
-            self.set_experts_implementation(
-                {k: "batched_mm" if v == "grouped_mm" else v for k, v in original_experts_implementation.items()}
-            )
+    def _get_model_forward(
+        self: "GenerativePreTrainedModel", should_compile: bool, cache: Cache, compile_config: "CompileConfig | None"
+    ) -> Callable:
+        """Return the function to use as the model's `forward`, i.e. either a compiled wrapper or `self.__call__`. This will potentially
+        override the `compile_config` depending on the `cache` if some arguments are incompatible."""
+        # In this case, nothing to do
+        if not should_compile:
+            return self.__call__
 
-        try:
-            yield
-        finally:
-            if switch:
-                self.set_experts_implementation(original_experts_implementation)
+        new_compile_config = (
+            copy.deepcopy(compile_config) if compile_config is not None else self._default_compile_config()
+        )
+        # If we use FA and a static cache, we cannot compile with fullgraph (but only warn if the user passed an explicit compile-config)
+        if is_flash_attention_requested(self.config) and compile_config is not None and new_compile_config.fullgraph:
+            logger.warning_once(
+                "When using Flash Attention and a static cache, you cannot use the option `CompileConfig(fullgraph=True)` as "
+                "FA introduces graph breaks. We overrode the option with `fullgraph=False`."
+            )
+            new_compile_config.fullgraph = False
+
+        # At this point, since we validated compilation, the Cache should always exist - however recurrent gemma does not return it...
+        if new_compile_config._allow_overrides and cache is not None:
+            new_compile_config = cache.restrict_compile_config(new_compile_config, warnings=compile_config is not None)
+
+        # Return the compiled wrapper
+        return self.get_compiled_call(new_compile_config)
 
     def _get_deprecated_gen_repo(
         self,
@@ -3227,9 +3209,6 @@ class GenerationMixin(ContinuousMixin):
         if pad_token_id is not None:
             pad_token_id = pad_token_id.to(input_ids.device)
 
-        is_compiled = self._valid_auto_compile_criteria(model_kwargs, generation_config)
-        model_forward = self.get_compiled_call(generation_config.compile_config) if is_compiled else self.__call__
-
         prefill_consumed = False
         outputs = self._prefill(
             input_ids,
@@ -3245,82 +3224,86 @@ class GenerationMixin(ContinuousMixin):
         cache = outputs.get("cache")
         # The cache outlives `generate` if the user asked to return it, or if it is one they passed in.
         cache_is_returned = generation_config.return_dict_in_generate or getattr(cache, "_is_user_defined", False)
+        # Check if we are about to compile
+        will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
         if DeferredStopCheck.is_supported(
             input_ids.device,
             cache,
             cache_is_returned,
             is_assistant=generation_config.is_assistant,
-            is_compiled=is_compiled,
+            will_compile=will_compile,
         ):
             stop_check = DeferredStopCheck(input_ids, stopping_criteria.max_length, cache, cache_is_returned, streamer)
         else:
             stop_check = StopCheck(streamer)
 
-        with self._optimize_model_for_decode():
-            while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
-                if prefill_consumed:
-                    next_sequence_length = 1 if model_kwargs["use_cache"] else None
-                    model_inputs = self.prepare_inputs_for_generation(
-                        input_ids, next_sequence_length=next_sequence_length, **model_kwargs
-                    )
-                    outputs = model_forward(**model_inputs, return_dict=True)
-                prefill_consumed = True
-                model_kwargs = self._update_model_kwargs_for_generation(
-                    outputs,
-                    model_kwargs,
-                    is_encoder_decoder=self.config.is_encoder_decoder,
+        # If we compile, maybe override a few compilation options if they are incompatible with the cache
+        model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
+
+        while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
+            if prefill_consumed:
+                next_sequence_length = 1 if model_kwargs["use_cache"] else None
+                model_inputs = self.prepare_inputs_for_generation(
+                    input_ids, next_sequence_length=next_sequence_length, **model_kwargs
                 )
-                if synced_gpus and this_peer_finished:
-                    continue
+                outputs = model_forward(**model_inputs, return_dict=True)
+            prefill_consumed = True
+            model_kwargs = self._update_model_kwargs_for_generation(
+                outputs,
+                model_kwargs,
+                is_encoder_decoder=self.config.is_encoder_decoder,
+            )
+            if synced_gpus and this_peer_finished:
+                continue
 
-                # Copy is needed to avoid keeping a hanging ref to outputs.logits which may be very large for first iteration
-                # (the clone itself is always small)
-                next_token_logits = outputs.logits[:, -1].to(copy=True, dtype=torch.float32, device=input_ids.device)
+            # Copy is needed to avoid keeping a hanging ref to outputs.logits which may be very large for first iteration
+            # (the clone itself is always small)
+            next_token_logits = outputs.logits[:, -1].to(copy=True, dtype=torch.float32, device=input_ids.device)
 
-                # pre-process distribution
-                next_token_scores = logits_processor(input_ids, next_token_logits)
+            # pre-process distribution
+            next_token_scores = logits_processor(input_ids, next_token_logits)
 
-                # Store scores, attentions and hidden_states when required
-                if return_dict_in_generate:
-                    if output_scores:
-                        scores += (next_token_scores,)
-                    if output_logits:
-                        raw_logits += (next_token_logits,)
-                    if output_attentions:
-                        decoder_attentions += (
-                            (outputs.decoder_attentions,) if self.config.is_encoder_decoder else (outputs.attentions,)
-                        )
-                        if self.config.is_encoder_decoder:
-                            cross_attentions += (outputs.cross_attentions,)
+            # Store scores, attentions and hidden_states when required
+            if return_dict_in_generate:
+                if output_scores:
+                    scores += (next_token_scores,)
+                if output_logits:
+                    raw_logits += (next_token_logits,)
+                if output_attentions:
+                    decoder_attentions += (
+                        (outputs.decoder_attentions,) if self.config.is_encoder_decoder else (outputs.attentions,)
+                    )
+                    if self.config.is_encoder_decoder:
+                        cross_attentions += (outputs.cross_attentions,)
 
-                    if output_hidden_states:
-                        decoder_hidden_states += (
-                            (outputs.decoder_hidden_states,)
-                            if self.config.is_encoder_decoder
-                            else (outputs.hidden_states,)
-                        )
+                if output_hidden_states:
+                    decoder_hidden_states += (
+                        (outputs.decoder_hidden_states,)
+                        if self.config.is_encoder_decoder
+                        else (outputs.hidden_states,)
+                    )
 
-                # token selection
-                if do_sample:
-                    probs = nn.functional.softmax(next_token_scores, dim=-1)
-                    # TODO (joao): this OP throws "skipping cudagraphs due to ['incompatible ops']", find solution
-                    next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
-                else:
-                    next_tokens = torch.argmax(next_token_scores, dim=-1)
+            # token selection
+            if do_sample:
+                probs = nn.functional.softmax(next_token_scores, dim=-1)
+                # TODO (joao): this OP throws "skipping cudagraphs due to ['incompatible ops']", find solution
+                next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
+            else:
+                next_tokens = torch.argmax(next_token_scores, dim=-1)
 
-                # finished sentences should have their next token be a padding token
-                if has_eos_stopping_criteria:
-                    next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+            # finished sentences should have their next token be a padding token
+            if has_eos_stopping_criteria:
+                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
 
-                # update generated ids, model inputs, and length for next step
-                input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
+            # update generated ids, model inputs, and length for next step
+            input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
 
-                unfinished_sequences = unfinished_sequences & ~stopping_criteria(input_ids, scores)
-                this_peer_finished = stop_check(unfinished_sequences, next_tokens, input_ids.shape[1])
+            unfinished_sequences = unfinished_sequences & ~stopping_criteria(input_ids, scores)
+            this_peer_finished = stop_check(unfinished_sequences, next_tokens, input_ids.shape[1])
 
-                # This is needed to properly delete outputs.logits which may be very large for first iteration
-                # Otherwise a reference to outputs is kept which keeps the logits alive in the next iteration
-                del outputs
+            # This is needed to properly delete outputs.logits which may be very large for first iteration
+            # Otherwise a reference to outputs is kept which keeps the logits alive in the next iteration
+            del outputs
 
         steps_to_undo = stop_check.finish()
         # We may need to remove the last output if we deferred the stop checks
@@ -3707,7 +3690,7 @@ class GenerationMixin(ContinuousMixin):
         # 3. init running tensors and static-shaped placeholders
 
         # per batch, beam-item holding current token in loop and completed sequences
-        output_fill_value = pad_token_id or eos_token_id[0] if eos_token_id is not None else -1
+        output_fill_value = pad_token_id if pad_token_id is not None else -1
         running_sequences = torch.full(
             (batch_size, num_beams, max_length),
             fill_value=output_fill_value,
@@ -4009,6 +3992,9 @@ class GenerationMixin(ContinuousMixin):
         cache = model_kwargs.get("cache")
         if cache is None:
             raise RuntimeError("Assisted decoding requires a cache")
+        # Make sure we can record past on the cache, before deciding below whether the forward can be compiled
+        # Note that the number of recurrent states to keep will be set dynamically below, as it can change each iteration
+        cache.activate_past_recording()
 
         # Same tensor the stopping criteria are built from
         eos_token_id = getattr(generation_config, "_eos_token_tensor", None)
@@ -4024,9 +4010,6 @@ class GenerationMixin(ContinuousMixin):
             assistant_tokenizer=assistant_tokenizer,
             model_kwargs=model_kwargs,
         )
-
-        # Make sure we can record past on the cache
-        cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
         # init values
         do_sample = generation_config.do_sample
@@ -4061,11 +4044,9 @@ class GenerationMixin(ContinuousMixin):
         outputs = None
         n_matches = 0
 
-        model_forward = (
-            self.get_compiled_call(generation_config.compile_config)
-            if self._valid_auto_compile_criteria(model_kwargs, generation_config)
-            else self.__call__
-        )
+        will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+        # If we compile, maybe override a few compilation options if they are incompatible with the cache
+        model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
 
         while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
             cur_len = input_ids.shape[1]
@@ -4081,9 +4062,9 @@ class GenerationMixin(ContinuousMixin):
                 )
             else:
                 candidate_input_ids, candidate_logits = candidate_generator.get_candidates(input_ids)
-            candidate_input_ids = candidate_input_ids.to(self.device)
+            candidate_input_ids = candidate_input_ids.to(input_ids.device)
             if candidate_logits is not None:
-                candidate_logits = candidate_logits.to(self.device)
+                candidate_logits = candidate_logits.to(input_ids.device)
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
 
@@ -4111,19 +4092,21 @@ class GenerationMixin(ContinuousMixin):
 
             if "logits_to_keep" in model_inputs:
                 model_inputs["logits_to_keep"] = candidate_length + 1
+            # Reset the number of states to keep in the cache before the forward as some candidate generator may draft a different
+            # number of tokens each iteration
+            # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
+            cache.activate_past_recording(recurrent_states_to_keep=candidate_length + 1 if candidate_length > 0 else 0)
 
             # We usually need to force returning hidden_states and some others if the candidate_generator requires the model's outputs
             if candidate_generator.requires_model_outputs:
                 model_inputs |= candidate_generator.model_kwargs_overrides
 
             # 2.2. Run a forward pass on the candidate sequence.
-            # Note that the 1st iteration, i.e. prefill, is exempt of both compilation and expert implementation swap, as it
-            # would be counter-productive
+            # Note that the 1st iteration, i.e. prefill, is exempt of compilation, as it would be counter-productive
             if is_first_iteration:
                 outputs = self(**model_inputs)
             else:
-                with self._optimize_model_for_decode():
-                    outputs = model_forward(**model_inputs)
+                outputs = model_forward(**model_inputs)
 
             # Some layers (e.g. linear attention, which cannot roll back a recurrent state), only know whether they can `crop` after they
             # have been properly initialized, so check it only now after prefill and before first `crop`
@@ -4393,11 +4376,9 @@ class GenerationMixin(ContinuousMixin):
                     "`prefill_chunk_size=None` or use a model that pre-encodes them."
                 )
 
-            model_forward = (
-                self.get_compiled_call(generation_config.compile_config)
-                if self._valid_auto_compile_criteria(model_kwargs, generation_config)
-                else self.__call__
-            )
+            will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+            # If we compile, maybe override a few compilation options if they are incompatible with the cache
+            model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
 
             attention_mask = model_kwargs.pop("attention_mask", None)
             position_ids = model_kwargs.pop("position_ids", None)

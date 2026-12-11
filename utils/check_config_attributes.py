@@ -89,7 +89,7 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     "OpenAIPrivacyFilterConfig": ["classifier_dropout", "router_aux_loss_coef"],
     "Qwen4ExpTextConfig": ["split_ngram_parts"],  # Used by Concatenate during checkpoint conversion
-    "Qwen4MoeTextConfig": ["split_ngram_parts"],  # Used by Concatenate during checkpoint conversion
+    "Qwen4MoeTextConfig": ["split_ngram_parts", "mtp_layer_types"],  # Used by Concatenate during checkpoint conversion
     "NougatConfig": ["decoder", "encoder"],
     "PI0Config": ["vlm_projection_dim"],
     "EuroBertConfig": ["is_causal"],  # not used directly, allows causal-bidirectional switch
@@ -367,6 +367,7 @@ SPECIAL_CASES_TO_ALLOW = {
     # Use the GLM-4-MoE implementation, which the auto mappings point to
     "SarvamMoEConfig": True,
     "Param2MoeConfig": True,
+    "BailingMoeConfig": True,
     # Read by `generation_molmo3.py` (grounding head decoding), which this check does not scan
     "Molmo3Config": ["seg_mask_id"],
 }

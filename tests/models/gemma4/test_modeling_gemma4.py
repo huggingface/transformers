@@ -45,10 +45,10 @@ from transformers.testing_utils import (
 )
 from transformers.utils import ModelOutput
 
+from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...distributed_testing_utils import run_distributed
-from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...test_tensor_parallel_mixin import _test_tp_forward_impl
 from ...vlm_tester import VLMModelTest, VLMModelTester
@@ -610,6 +610,22 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
                 video_position_ids=video_position_ids,
                 num_frames_per_video=num_frames_per_video,
             )
+        torch.testing.assert_close(output.logits, expected.logits)
+
+    def test_forward_with_inputs_embeds_nonzero_pad_embedding(self):
+        # Unlike `test_input_ids_matches_inputs_embeds` we don't init pad embedding
+        # all zeros. See https://github.com/huggingface/transformers/pull/51857
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Gemma4ForConditionalGeneration(config).to(torch_device).eval()
+        with torch.no_grad():
+            model.get_input_embeddings().weight[config.text_config.pad_token_id].normal_()
+
+        input_ids = inputs_dict.pop("input_ids")
+        inputs_embeds = model.get_input_embeddings()(input_ids)
+
+        with torch.no_grad():
+            expected = model(input_ids=input_ids, **inputs_dict)
+            output = model(inputs_embeds=inputs_embeds, **inputs_dict)
         torch.testing.assert_close(output.logits, expected.logits)
 
     @is_tensor_parallel_test
