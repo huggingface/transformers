@@ -13,8 +13,6 @@
 # limitations under the License.
 """Qwen3 model configuration"""
 
-# ok
-
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
