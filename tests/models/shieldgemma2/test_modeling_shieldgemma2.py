@@ -187,6 +187,10 @@ class ShieldGemma2ModelTest(VLMModelTest, unittest.TestCase):
     def test_forward_seq_classifier_with_num_labels(self):
         pass
 
+    @unittest.skip(reason="ShieldGemma2ForImageClassification does not have a num_labels-based classifier head")
+    def test_can_load_classifier_ignoring_mismatched_shapes(self):
+        pass
+
     @unittest.skip(reason="DeepSpeed ZeRO-3 does not support this nested AutoModel.from_config test setup")
     def test_resize_tokens_embeddings_with_deepspeed(self):
         pass

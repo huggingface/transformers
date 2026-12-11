@@ -59,7 +59,7 @@ def _config_zero_init(config):
             or "_std" in key
             or "initializer_factor" in key
             or ("layer_scale" in key and key != "use_layer_scale")
-        ):
+        ) and isinstance(getattr(configs_no_init, key), float):
             setattr(configs_no_init, key, 1e-10)
         if isinstance(getattr(configs_no_init, key, None), PreTrainedConfig):
             no_init_subconfig = _config_zero_init(getattr(configs_no_init, key))
