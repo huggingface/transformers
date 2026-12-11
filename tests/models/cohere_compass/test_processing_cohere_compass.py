@@ -64,25 +64,25 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def prepare_images_inputs(
         self,
         batch_size: int | None = None,
-        min_resolution: int = 30,
-        max_resolution: int = 400,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
         num_channels: int = 3,
         size_divisor: int | None = None,
-        equal_resolution: bool = True,
         numpify: bool = False,
         torchify: bool = False,
+        size: list[int] | None = None,
         nested: bool = False,
     ):
         # force small size of (56, 56) for all images
         return super().prepare_images_inputs(
             batch_size=batch_size,
             min_resolution=min_resolution,
-            max_resolution=56,
+            max_resolution=max_resolution,
             num_channels=num_channels,
             size_divisor=size_divisor,
-            equal_resolution=True,
             numpify=numpify,
             torchify=torchify,
+            size=[56, 56],
             nested=nested,
         )
 
@@ -121,7 +121,7 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_multiple_images_preserve_grid_order(self):
         processor = self.get_processor()
         output = processor(
-            images=self.prepare_images_inputs(image_sizes=[[56, 56], [56, 112]]),
+            images=[self.prepare_images_inputs(size=size) for size in [[56, 56], [56, 112]]],
             text=(
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> "
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> describe this image"

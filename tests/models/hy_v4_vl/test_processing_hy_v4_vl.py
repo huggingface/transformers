@@ -115,13 +115,13 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def prepare_images_inputs(
         self,
         batch_size: int | None = None,
-        min_resolution: int = 30,
-        max_resolution: int = 400,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
         num_channels: int = 3,
         size_divisor: int | None = None,
-        equal_resolution: bool = True,
         numpify: bool = False,
         torchify: bool = False,
+        size: list[int] | None = None,
         nested: bool = False,
     ):
         return super().prepare_images_inputs(
@@ -129,10 +129,10 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             min_resolution=min_resolution,
             max_resolution=max_resolution,
             num_channels=num_channels,
-            size_divisor=32,
-            equal_resolution=equal_resolution,
+            size_divisor=size_divisor,
             numpify=numpify,
             torchify=torchify,
+            size=[32, 64],
             nested=nested,
         )
 

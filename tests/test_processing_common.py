@@ -504,13 +504,13 @@ class ProcessorTesterMixin:
     def prepare_images_inputs(
         self,
         batch_size: int | None = None,
-        min_resolution: int = 30,
-        max_resolution: int = 400,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
         num_channels: int = 3,
         size_divisor: int | None = None,
-        equal_resolution: bool = False,
         numpify: bool = False,
         torchify: bool = False,
+        size: list[int] | None = None,
         nested: bool = False,
     ):
         """This function prepares a list of PIL images for testing"""
@@ -520,9 +520,9 @@ class ProcessorTesterMixin:
             max_resolution=max_resolution,
             num_channels=num_channels,
             size_divisor=size_divisor,
-            equal_resolution=equal_resolution,
             numpify=numpify,
             torchify=torchify,
+            size=size or [30, 400],
             nested=nested,
         )
 
@@ -1933,7 +1933,6 @@ class ProcessorTesterMixin:
             batch_size=4,
             min_resolution=30,
             max_resolution=500,
-            equal_resolution=False,
             torchify=True,
         )
         image_sizes = [

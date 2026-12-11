@@ -96,6 +96,7 @@ def prepare_image_inputs(
     equal_resolution=False,
     numpify=False,
     torchify=False,
+    size=None,
     nested=False,
 ):
     """This function prepares a list of PIL images, or a list of numpy arrays if one specifies numpify=True,
@@ -109,7 +110,9 @@ def prepare_image_inputs(
 
     image_inputs = []
     for i in range(batch_size):
-        if equal_resolution:
+        if size is not None:
+            height, width = size
+        elif equal_resolution:
             width = height = max_resolution
         else:
             # To avoid getting image width/height 0
