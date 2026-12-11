@@ -832,7 +832,7 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel):
             audio_mask_from_encoder = audio_output.attention_mask  # True = valid
 
             # Keep only real audio soft tokens, mirroring the vision encoder's padding stripping.
-            audio_features = audio_features[audio_mask_from_encoder.to(audio_features.device)]
+            audio_features = audio_features[audio_mask_from_encoder.to(device=audio_features.device, dtype=torch.bool)]
 
             n_audio_tokens = audio_mask.sum()
             audio_mask = audio_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)

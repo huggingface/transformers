@@ -377,6 +377,57 @@ class EmbeddingGemma2ModelTest(ModelTesterMixin, unittest.TestCase):
         input_features_mask = torch.ones(self.model_tester.batch_size, 16, dtype=torch.bool, device=torch_device)
         return config, {"input_features": input_features, "input_features_mask": input_features_mask}
 
+    def test_audio_int64_mask_merges_valid_features(self):
+        config, inputs_dict = self._audio_features_prepare_config_and_inputs()
+        input_features = inputs_dict["input_features"]
+        batch_size = input_features.shape[0]
+
+        # Use an int64 mask with both 1s (valid) and 0s (padding) to catch integer indexing regressions.
+        input_features_mask = torch.zeros(batch_size, input_features.shape[1], dtype=torch.int64, device=torch_device)
+        input_features_mask[:, :8] = 1
+
+        set_seed(42)
+        model = EmbeddingGemma2Model(config).to(torch_device).eval()
+
+        with torch.no_grad():
+            audio_outputs = model.get_audio_features(input_features, input_features_mask, return_dict=True)
+            valid_mask = audio_outputs.attention_mask.to(dtype=torch.bool)
+            expected_audio_features = audio_outputs.pooler_output[valid_mask]
+
+        # Build input_ids with exact audio_token_id placeholder counts matching the valid audio frames.
+        valid_counts = valid_mask.sum(dim=-1).tolist()
+        seq_length = max(valid_counts) + 4
+        input_ids = torch.full(
+            (batch_size, seq_length), config.text_config.pad_token_id + 1, dtype=torch.long, device=torch_device
+        )
+        for batch_idx, count in enumerate(valid_counts):
+            input_ids[batch_idx, :count] = config.audio_token_id
+        attention_mask = torch.ones_like(input_ids)
+
+        captured = {}
+
+        def _capture_inputs_embeds(_module, _args, kwargs):
+            captured["inputs_embeds"] = kwargs["inputs_embeds"].detach()
+
+        hook_handle = model.language_model.register_forward_pre_hook(_capture_inputs_embeds, with_kwargs=True)
+        try:
+            with torch.no_grad():
+                outputs = model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    input_features=input_features,
+                    input_features_mask=input_features_mask,
+                )
+        finally:
+            hook_handle.remove()
+
+        audio_placeholder_mask = input_ids == config.audio_token_id
+        merged_audio_embeds = captured["inputs_embeds"][audio_placeholder_mask]
+        torch.testing.assert_close(merged_audio_embeds, expected_audio_features.to(merged_audio_embeds.dtype))
+        # Ensure merged embeddings are distinct valid rows rather than repeated copies of a single row.
+        self.assertGreater((merged_audio_embeds - merged_audio_embeds[0:1]).abs().max().item(), 1e-4)
+        self.assertTrue(torch.isfinite(outputs.last_hidden_state).all())
+
     def _video_features_prepare_config_and_inputs(self):
         config, _, _ = self.model_tester.prepare_config_and_inputs()
         # Use a (2, 2) patch grid per frame with pooling_kernel_size=2 so each frame produces 1 pooled patch row,
