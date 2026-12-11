@@ -1330,22 +1330,6 @@ class LinearAttentionCacheLayerMixin(ABC):
     @abstractmethod
     def update_recurrent_state(self, recurrent_states: torch.Tensor, state_idx: int = 0) -> torch.Tensor: ...
 
-    def offload(self):
-        """Offload this layer's data to CPU device."""
-        for i in range(self.number_of_states):
-            if self.is_conv_states_initialized[i]:
-                self.conv_states[i] = self.conv_states[i].to("cpu", non_blocking=True)
-            if self.is_recurrent_states_initialized[i]:
-                self.recurrent_states[i] = self.recurrent_states[i].to("cpu", non_blocking=True)
-
-    def prefetch(self):
-        """In case of layer offloading, this allows to move the data back to the layer's device ahead of time."""
-        for i in range(self.number_of_states):
-            if self.is_conv_states_initialized[i] and self.conv_states[i].device != self.device:
-                self.conv_states[i] = self.conv_states[i].to(self.device, non_blocking=True)
-            if self.is_recurrent_states_initialized[i] and self.recurrent_states[i].device != self.device:
-                self.recurrent_states[i] = self.recurrent_states[i].to(self.device, non_blocking=True)
-
     def reset(self) -> None:
         """Resets the cache values while preserving the objects"""
         self.cumulative_length_linear.zero_()
@@ -1576,14 +1560,6 @@ class LinearAttentionAndFullAttentionLayer(LinearAttentionLayer, DynamicLayer):
         if len(args) == 0 and len(kwargs) in (1, 2, 3):
             LinearAttentionLayer.lazy_initialization(self, **kwargs)
 
-    def offload(self):
-        DynamicLayer.offload(self)
-        LinearAttentionLayer.offload(self)
-
-    def prefetch(self):
-        DynamicLayer.prefetch(self)
-        LinearAttentionLayer.prefetch(self)
-
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
         DynamicLayer.reset(self)
@@ -1648,14 +1624,6 @@ class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLay
         # always called with 1, 2 or 3 kwarg(s) (cause it needs to know if it's for the conv or ssm states)
         if len(args) == 0 and len(kwargs) in (1, 2, 3):
             LinearAttentionLayer.lazy_initialization(self, **kwargs)
-
-    def offload(self):
-        StaticLayer.offload(self)
-        LinearAttentionLayer.offload(self)
-
-    def prefetch(self):
-        StaticLayer.prefetch(self)
-        LinearAttentionLayer.prefetch(self)
 
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
@@ -1858,6 +1826,9 @@ class Cache:
             not (is_dummy or is_linear or (is_sliding and only_non_sliding))
             for is_linear, is_sliding, is_dummy in zip(self.is_linear, self.is_sliding, self.is_dummy)
         ]
+        if not any(is_offloaded):
+            return
+
         try:
             # Try to find the next offloaded layer, starting at `layer_idx`
             layer_idx = layer_idx + is_offloaded[layer_idx:].index(True)
@@ -1875,7 +1846,11 @@ class Cache:
         non-sliding layer. Note that we do it on the default stream, so that we ensure all earlier
         computation in the layer's `update` methods are finished.
         """
-        if not (only_non_sliding and self.is_sliding[layer_idx]):
+        is_offloaded = [
+            not (is_dummy or is_linear or (is_sliding and only_non_sliding))
+            for is_linear, is_sliding, is_dummy in zip(self.is_linear, self.is_sliding, self.is_dummy)
+        ]
+        if is_offloaded[layer_idx]:
             self.layers[layer_idx].offload()
 
     def update(
@@ -2389,7 +2364,8 @@ class DynamicCache(Cache):
                 if config is None:
                     # If there is a sliding window tensor, use it to initialize the layer
                     if sliding_window_tensor is not None:
-                        layers.append(DynamicSlidingWindowLayer(sliding_window=sliding_window_tensor.item()))
+                        # DataParallel gathers one sliding window per replica and cat them - it's the same value so take the 1st one
+                        layers.append(DynamicSlidingWindowLayer(sliding_window=sliding_window_tensor[0].item()))
                     else:
                         layers.append(DynamicLayer())
                 # Update the layer with the data if any. Without a config, layers without data (uninitialized layers
