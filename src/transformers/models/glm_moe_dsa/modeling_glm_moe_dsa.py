@@ -705,7 +705,8 @@ def _proto_scores_bf16(q, keys):
 # computes the masked scores of the packed batch (`integrations/_proto_mqa_kernels.py`) instead of gathering every
 # query's keys into [M, max_k, D] and scoring in fp32
 _PROTO_PREFILL_MQA = _os.environ.get("PROTO_PREFILL_MQA", "1") == "1"
-# [scratch] The most bytes of indexer scores a step holds at once, see `_proto_indexer_per_query`
+# [scratch] The most bytes of indexer scores a step holds at once, see `_proto_indexer_per_query` (vLLM's indexer has the
+# same cap, VLLM_SPARSE_INDEXER_MAX_LOGITS_MB = 512)
 _PROTO_INDEXER_MAX_SCORES_BYTES = 512 * 1024**2
 # PROTO_MQA_IN_PLACE=1: the windowed scores read the keys in the cache through the read index (no packed copy of the
 # context's keys, 126 MB a layer with 64 long requests in the step) and score the only query of a single-token request
