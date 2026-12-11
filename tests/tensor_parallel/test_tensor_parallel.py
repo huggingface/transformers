@@ -66,6 +66,18 @@ def _test_checkpoint_with_both_tied_keys_impl(_rank, model_path, equal):
         torch.testing.assert_close(model_tp(input_ids).logits.cpu(), model(input_ids).logits.cpu())
 
 
+def _test_tied_keys_sharded_differently_impl(_rank, model_path):
+    distributed_config = DistributedConfig(tp_size=dist.get_world_size(), tp_plan={"lm_head": "replicate"})
+    model_tp = LlamaForCausalLM.from_pretrained(model_path, distributed_config=distributed_config)
+    model = LlamaForCausalLM.from_pretrained(model_path).to(model_tp.device)
+    assert "lm_head.weight" in model.all_tied_weights_keys
+    assert "lm_head.weight" not in model_tp.all_tied_weights_keys
+
+    input_ids = torch.arange(10, device=model_tp.device)[None]
+    with torch.no_grad():
+        torch.testing.assert_close(model_tp(input_ids).logits.cpu(), model(input_ids).logits.cpu())
+
+
 def _test_norm_grad_impl(_rank, model_id):
     distributed_config = DistributedConfig(tp_size=dist.get_world_size())
     input_ids = torch.arange(16)[None]
@@ -534,3 +546,12 @@ class TestTensorParallelTiedWeights(TestCasePlus):
             model.save_pretrained(tmp_dir)
             _tiny_llama_config(tie_word_embeddings=True).save_pretrained(tmp_dir)
             run_distributed(world_size=2)(_test_checkpoint_with_both_tied_keys_impl)(tmp_dir, equal)
+
+    def test_checkpoint_with_both_tied_keys_sharded_differently(self):
+        """A plan that shards `embed_tokens` but not `lm_head`: one parameter cannot be both, so they stay untied."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model = LlamaForCausalLM(_tiny_llama_config(tie_word_embeddings=False))
+            model.lm_head.weight.data.copy_(model.model.embed_tokens.weight)
+            model.save_pretrained(tmp_dir)
+            _tiny_llama_config(tie_word_embeddings=True).save_pretrained(tmp_dir)
+            run_distributed(world_size=2)(_test_tied_keys_sharded_differently_impl)(tmp_dir)
