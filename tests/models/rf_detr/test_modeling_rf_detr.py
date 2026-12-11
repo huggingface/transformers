@@ -124,7 +124,6 @@ class RfDetrModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -162,7 +161,7 @@ class RfDetrModelTester:
             activation_dropout=self.activation_dropout,
             attention_dropout=self.attention_dropout,
             attn_implementation=self.attn_implementation,
-            _attn_implementation=self.attn_implementation,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):

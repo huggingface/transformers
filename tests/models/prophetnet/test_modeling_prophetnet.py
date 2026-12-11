@@ -497,7 +497,16 @@ class ProphetNetStandaloneDecoderModelTester(ModelTesterConfigMixin):
         if self.use_labels:
             lm_labels = ids_tensor([self.batch_size, self.encoder_seq_length], self.vocab_size)
 
-        config = ProphetNetConfig(
+        config = self.get_config()
+        return (
+            config,
+            input_ids,
+            attention_mask,
+            lm_labels,
+        )
+
+    def get_config(self):
+        return ProphetNetConfig(
             vocab_size=self.vocab_size,
             hidden_size=self.hidden_size,
             num_encoder_layers=self.num_encoder_layers,
@@ -518,13 +527,6 @@ class ProphetNetStandaloneDecoderModelTester(ModelTesterConfigMixin):
             max_position_embeddings=self.max_position_embeddings,
             add_cross_attention=self.add_cross_attention,
             is_encoder_decoder=self.is_encoder_decoder,
-        )
-
-        return (
-            config,
-            input_ids,
-            attention_mask,
-            lm_labels,
         )
 
     def prepare_config_and_inputs_for_decoder(self):
@@ -702,7 +704,12 @@ class ProphetNetStandaloneEncoderModelTester(ModelTesterConfigMixin):
         if self.use_attention_mask:
             attention_mask = ids_tensor([self.batch_size, self.encoder_seq_length], vocab_size=2)
 
-        config = ProphetNetConfig(
+        config = self.get_config()
+
+        return config, input_ids, attention_mask
+
+    def get_config(self):
+        return ProphetNetConfig(
             vocab_size=self.vocab_size,
             hidden_size=self.hidden_size,
             num_encoder_layers=self.num_encoder_layers,
@@ -722,12 +729,6 @@ class ProphetNetStandaloneEncoderModelTester(ModelTesterConfigMixin):
             max_position_embeddings=self.max_position_embeddings,
             add_cross_attention=self.add_cross_attention,
             is_encoder_decoder=self.is_encoder_decoder,
-        )
-
-        return (
-            config,
-            input_ids,
-            attention_mask,
         )
 
     def prepare_config_and_inputs_for_common(self):

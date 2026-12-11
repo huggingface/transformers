@@ -472,7 +472,7 @@ class WavTokenizerISTFTHead(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # float32: polar/irfft don't support ComplexHalf. Clamp like original:
-        # https://huggingface.co/HKUSTAudio/wavtokenizer/blob/main/vq/codec_decoder_vocos.py#L138
+        # https://huggingface.co/HKUSTAudio/xcodec2/blob/main/vq/codec_decoder_vocos.py#L138
         magnitude, phase = self.linear(hidden_states).float().chunk(2, dim=-1)
         spectrogram = torch.polar(magnitude.exp().clamp(max=1e2), phase)
 

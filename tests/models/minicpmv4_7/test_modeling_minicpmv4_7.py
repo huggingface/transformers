@@ -491,6 +491,30 @@ class MiniCPMV4_7ModelTest(VLMModelTest, unittest.TestCase):
     def test_generate_continue_from_inputs_embeds(self):
         pass
 
+    def test_moe_backbone_adds_aux_loss(self):
+        """The MoE checkpoints use a Qwen3.5-MoE backbone, whose load-balancing loss must reach the output."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        text_config = {
+            **config.text_config.to_dict(),
+            "model_type": "qwen3_5_moe_text",
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 16,
+            "shared_expert_intermediate_size": 16,
+        }
+        config = MiniCPMV4_7Config(**{**config.to_dict(), "text_config": text_config})
+        model = MiniCPMV4_7ForConditionalGeneration(config).to(torch_device).eval()
+        labels = inputs_dict["input_ids"]
+
+        with torch.no_grad():
+            outputs = model(**inputs_dict, labels=labels, output_router_logits=True)
+            loss_without_aux = model(**inputs_dict, labels=labels).loss
+
+        self.assertEqual(len(outputs.router_logits), config.text_config.num_hidden_layers)
+        torch.testing.assert_close(
+            outputs.loss, loss_without_aux + config.text_config.router_aux_loss_coef * outputs.aux_loss
+        )
+
 
 @slow
 @require_torch_accelerator

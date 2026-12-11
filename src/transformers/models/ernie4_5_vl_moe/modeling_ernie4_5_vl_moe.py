@@ -316,10 +316,7 @@ class Ernie4_5_VLMoeMoeStatics(nn.Module):
         num_experts_groups = 1
         num_experts = config.num_experts
 
-        self.e_score_correction_bias = nn.Parameter(
-            torch.zeros(num_experts_groups, num_experts, dtype=torch.float32),
-            requires_grad=False,
-        )
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(num_experts_groups, num_experts, dtype=torch.float32))
 
     def forward(self, hidden_states):
         # NOTE: This is a workaround to enable TP with a module that only has parameters
