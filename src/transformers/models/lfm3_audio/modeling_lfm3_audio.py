@@ -64,12 +64,7 @@ from .generation_lfm3_audio import Lfm3AudioGenerationMixin
 
 
 class Lfm3AudioRotaryEmbedding(nn.Module):
-    def __init__(
-        self,
-        config: Lfm3AudioAudioConfig | Lfm3AudioDepthDecoderConfig,
-        device=None,
-        rotate_in_float32: bool = True,
-    ):
+    def __init__(self, config: Lfm3AudioAudioConfig | Lfm3AudioDepthDecoderConfig, device=None):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -86,7 +81,6 @@ class Lfm3AudioRotaryEmbedding(nn.Module):
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
-        self.rotate_in_float32 = rotate_in_float32
 
     @staticmethod
     def compute_default_rope_parameters(
@@ -114,8 +108,9 @@ class Lfm3AudioRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @dynamic_rope_update
+    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
+        # diff -> returns cos/sin in fp32 without casting to `x.dtype`
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
         attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
 
@@ -124,12 +119,22 @@ class Lfm3AudioRotaryEmbedding(nn.Module):
         cos = emb.cos() * attention_scaling
         sin = emb.sin() * attention_scaling
 
-        # diff -> as the original: cos / sin rounded to the model dtype. The depth decoder then rotates in float32,
-        # the speech encoder (an LFM2 model in the original) in the model dtype
-        cos, sin = cos.to(x.dtype), sin.to(x.dtype)
-        if self.rotate_in_float32:
-            cos, sin = cos.float(), sin.float()
         return cos, sin
+
+
+class Lfm3AudioAudioRotaryEmbedding(Lfm3AudioRotaryEmbedding):
+    # diff -> cos / sin in the model dtype: the rotation runs in it, as in the original (an LFM2 model)
+    def forward(self, x, position_ids, layer_type):
+        cos, sin = super().forward(x, position_ids, layer_type)
+        return cos.to(x.dtype), sin.to(x.dtype)
+
+
+class Lfm3AudioDepthDecoderRotaryEmbedding(Lfm3AudioRotaryEmbedding):
+    # diff -> cos / sin rounded to the model dtype, then back to float32: the rotation runs in float32 on rounded
+    # values, as in the original
+    def forward(self, x, position_ids, layer_type):
+        cos, sin = super().forward(x, position_ids, layer_type)
+        return cos.to(x.dtype).float(), sin.to(x.dtype).float()
 
 
 @use_kernel_forward_from_hub("RMSNorm")
@@ -813,7 +818,7 @@ class Lfm3AudioAudioModel(Lfm3AudioPreTrainedModel):
         self.layers = nn.ModuleList(
             [Lfm3AudioDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        self.rotary_emb = Lfm3AudioRotaryEmbedding(config=config, rotate_in_float32=False)
+        self.rotary_emb = Lfm3AudioAudioRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
         self.embedding_norm = Lfm3AudioRMSNorm(config.hidden_size, eps=config.norm_eps)
         self.subsampling = Lfm3AudioEncoderSubsamplingConv2D(config)
@@ -978,7 +983,7 @@ class Lfm3AudioDepthDecoderModel(Lfm3AudioPreTrainedModel):
         self.layers = nn.ModuleList(
             [Lfm3AudioDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        self.rotary_emb = Lfm3AudioRotaryEmbedding(config=config)
+        self.rotary_emb = Lfm3AudioDepthDecoderRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
         self.embedding_norm = Lfm3AudioRMSNorm(config.hidden_size, eps=config.norm_eps)
         self.num_codebooks = config.num_codebooks

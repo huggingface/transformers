@@ -30,7 +30,6 @@ from ...masking_utils import (
     create_sliding_window_causal_mask,
 )
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, CausalLMOutputWithPast, MaskedLMOutput
-from ...modeling_rope_utils import dynamic_rope_update
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import (
@@ -291,31 +290,23 @@ class Lfm3AudioConfig(PreTrainedConfig):
 
 
 class Lfm3AudioRotaryEmbedding(Lfm3RotaryEmbedding):
-    def __init__(
-        self,
-        config: Lfm3AudioAudioConfig | Lfm3AudioDepthDecoderConfig,
-        device=None,
-        rotate_in_float32: bool = True,
-    ):
+    def __init__(self, config: Lfm3AudioAudioConfig | Lfm3AudioDepthDecoderConfig, device=None):
         super().__init__(config, device)
-        self.rotate_in_float32 = rotate_in_float32
 
-    @dynamic_rope_update
+
+class Lfm3AudioAudioRotaryEmbedding(Lfm3AudioRotaryEmbedding):
+    # diff -> cos / sin in the model dtype: the rotation runs in it, as in the original (an LFM2 model)
     def forward(self, x, position_ids, layer_type):
-        inv_freq = getattr(self, f"{layer_type}_inv_freq")
-        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
+        cos, sin = super().forward(x, position_ids, layer_type)
+        return cos.to(x.dtype), sin.to(x.dtype)
 
-        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * attention_scaling
-        sin = emb.sin() * attention_scaling
 
-        # diff -> as the original: cos / sin rounded to the model dtype. The depth decoder then rotates in float32,
-        # the speech encoder (an LFM2 model in the original) in the model dtype
-        cos, sin = cos.to(x.dtype), sin.to(x.dtype)
-        if self.rotate_in_float32:
-            cos, sin = cos.float(), sin.float()
-        return cos, sin
+class Lfm3AudioDepthDecoderRotaryEmbedding(Lfm3AudioRotaryEmbedding):
+    # diff -> cos / sin rounded to the model dtype, then back to float32: the rotation runs in float32 on rounded
+    # values, as in the original
+    def forward(self, x, position_ids, layer_type):
+        cos, sin = super().forward(x, position_ids, layer_type)
+        return cos.to(x.dtype).float(), sin.to(x.dtype).float()
 
 
 class Lfm3AudioAttention(Lfm3Attention):
@@ -466,7 +457,7 @@ class Lfm3AudioAudioModel(Lfm3Model):
 
     def __init__(self, config: Lfm3AudioAudioConfig):
         super().__init__(config)
-        self.rotary_emb = Lfm3AudioRotaryEmbedding(config=config, rotate_in_float32=False)
+        self.rotary_emb = Lfm3AudioAudioRotaryEmbedding(config=config)
         self.subsampling = Lfm3AudioEncoderSubsamplingConv2D(config)
 
         del self.padding_idx
@@ -603,6 +594,7 @@ class Lfm3AudioDepthDecoderModel(Lfm3Model):
         super().__init__(config)
         self.num_codebooks = config.num_codebooks
         self.embed_tokens = Lfm3AudioDepthDecoderEmbeddings(config)
+        self.rotary_emb = Lfm3AudioDepthDecoderRotaryEmbedding(config=config)
         self.backbone_projector = nn.Linear(config.backbone_hidden_size, config.num_codebooks * config.hidden_size)
 
         del self.padding_idx
