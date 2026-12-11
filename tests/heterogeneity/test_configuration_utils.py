@@ -140,6 +140,12 @@ class TestHeterogeneousConfig(unittest.TestCase):
         self.assertEqual(config.per_layer_config["full_attention"].num_key_value_heads, 4)
         self.assertEqual(config.per_layer_config["sliding_attention"].num_key_value_heads, 2)
 
+    def test_get_layer_indices_by_value(self):
+        config = _tiny_llama_config(sliding_window=8, per_layer_config={1: {"sliding_window": 16}})
+
+        self.assertEqual(config.get_layer_indices_by_value("sliding_window"), {8: [0, 2, 3], 16: [1]})
+        self.assertEqual(config.get_layer_indices_by_value("intermediate_size"), {128: [0, 1, 2, 3]})
+
     def test_indexing_homogeneous_config_by_layer_type_returns_global_config(self):
         config = _tiny_llama_config(layer_types=["full_attention", "sliding_attention"] * 2)
 

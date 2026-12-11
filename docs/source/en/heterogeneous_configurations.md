@@ -114,6 +114,17 @@ Configurations that use `per_layer_config` support the same [`~PreTrainedConfig.
 Each architecture defines in its code which attributes it consumes at the layer level. `per_layer_config` provides the
 mechanism for recording those layer-level differences and resolving them against the global config.
 
+`config.get_layer_indices_by_value` groups the layers by their value of one attribute.
+
+```py
+config.get_layer_indices_by_value("intermediate_size")
+# {14336: [0, 1, 2, 3, 4, 6, ..., 31], 8192: [5]}
+```
+
+When layers of the same type have different `sliding_window` or `attention_chunk_size` values, their attention masks are
+keyed by layer index instead of layer type. Use `create_masks_per_layer` from `masking_utils` in the model's forward
+and read each layer's mask with `causal_mask_mapping[layer_idx]`. `generate` builds the same masks.
+
 ## Global attribute access
 
 An attribute with per-layer overrides does not have a single model-wide value. `num_key_value_heads` may be `8` on

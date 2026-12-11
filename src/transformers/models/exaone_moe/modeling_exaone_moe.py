@@ -30,7 +30,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
-from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
+from ...masking_utils import create_masks_per_layer
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
@@ -224,6 +224,7 @@ class ExaoneMoeMLP(nn.Module):
     def forward(self, x):
         gate = self.gate_proj(x)
         up = self.up_proj(x)
+        # Difference: the clamp is optional
         if self.swiglu_limit is not None:
             gate = gate.clamp(max=self.swiglu_limit)
             up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
@@ -308,6 +309,7 @@ class ExaoneMoeExperts(nn.Module):
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         gate, up = gate_up.chunk(2, dim=-1)
+        # Difference: the clamp is optional
         if self.swiglu_limit is not None:
             gate = gate.clamp(max=self.swiglu_limit)
             up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
@@ -509,33 +511,22 @@ class ExaoneMoeModel(ExaoneMoePreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        if not isinstance(causal_mask_mapping := attention_mask, dict):
-            mask_kwargs = {
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": position_ids,
-            }
-            # The sliding window can differ per layer, layers with the same one share a mask
-            masks = {}
-            causal_mask_mapping = {}
-            for layer_idx, layer_type in enumerate(self.config.layer_types):
-                layer_config = self.config.per_layer_config[layer_idx]
-                window = layer_config.sliding_window if layer_type == "sliding_attention" else None
-                if window not in masks:
-                    mask_function = create_causal_mask if window is None else create_sliding_window_causal_mask
-                    masks[window] = mask_function(config=layer_config, layer_idx=layer_idx, **mask_kwargs)
-                causal_mask_mapping[layer_idx] = masks[window]
+        # The sliding window can differ between layers, so the masks are keyed by layer index
+        causal_mask_mapping = create_masks_per_layer(
+            config=self.config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            cache=cache,
+            position_ids=position_ids,
+        )
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
-            # Continuous batching passes its masks keyed by layer type
-            mask_key = i if i in causal_mask_mapping else self.config.layer_types[i]
             hidden_states = decoder_layer(
                 hidden_states,
-                attention_mask=causal_mask_mapping[mask_key],
+                attention_mask=causal_mask_mapping[i],
                 position_embeddings=position_embeddings,
                 position_ids=position_ids,
                 cache=cache,
@@ -634,25 +625,6 @@ class ExaoneMoeForCausalLM(ExaoneMoePreTrainedModel, GenerationMixin):
             attentions=outputs.attentions,
             router_logits=outputs.router_logits,
         )
-
-    @staticmethod
-    def create_masks_for_generate(config, inputs_embeds, attention_mask, cache, position_ids=None, **kwargs):
-        mask_kwargs = {
-            "inputs_embeds": inputs_embeds,
-            "attention_mask": attention_mask,
-            "cache": cache,
-            "position_ids": position_ids,
-        }
-        masks = {}
-        causal_mask_mapping = {}
-        for layer_idx, layer_type in enumerate(config.layer_types):
-            layer_config = config.per_layer_config[layer_idx]
-            window = layer_config.sliding_window if layer_type == "sliding_attention" else None
-            if window not in masks:
-                mask_function = create_causal_mask if window is None else create_sliding_window_causal_mask
-                masks[window] = mask_function(config=layer_config, layer_idx=layer_idx, **mask_kwargs)
-            causal_mask_mapping[layer_idx] = masks[window]
-        return causal_mask_mapping
 
 
 __all__ = ["ExaoneMoePreTrainedModel", "ExaoneMoeModel", "ExaoneMoeForCausalLM"]

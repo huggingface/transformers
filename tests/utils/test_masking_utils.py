@@ -41,6 +41,7 @@ if is_torch_available():
         create_causal_mask,
         create_chunked_causal_mask,
         create_masks_for_generate,
+        create_masks_per_layer,
         create_recurrent_attention_mask,
         create_sliding_window_causal_mask,
         find_packed_sequence_indices,
@@ -606,6 +607,43 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
 
         # `None` (no padding) is deferred too.
         self.assertIsNone(create_masks_for_generate(config, inputs_embeds=None, attention_mask=None, cache=None))
+
+    def test_create_masks_per_layer_with_per_layer_sliding_windows(self):
+        config = LlamaConfig(
+            num_hidden_layers=4,
+            sliding_window=2,
+            layer_types=["sliding_attention", "sliding_attention", "full_attention", "sliding_attention"],
+            per_layer_config={1: {"sliding_window": 4}},
+            attn_implementation="eager",
+        )
+        mask_kwargs = {
+            "inputs_embeds": torch.zeros(1, 6, 8),
+            "attention_mask": torch.ones(1, 6, dtype=torch.long),
+            "cache": DynamicCache(config=config),
+        }
+
+        masks = create_masks_per_layer(config=config, **mask_kwargs)
+        self.assertEqual(sorted(masks), [0, 1, 2, 3])
+        # Layers needing the same mask share it
+        self.assertIs(masks[0], masks[3])
+        self.assertEqual(len({id(mask) for mask in masks.values()}), 3)
+        for layer_idx, create_mask in enumerate(
+            [create_sliding_window_causal_mask, create_sliding_window_causal_mask, create_causal_mask]
+        ):
+            expected = create_mask(config=config.per_layer_config[layer_idx], layer_idx=layer_idx, **mask_kwargs)
+            torch.testing.assert_close(masks[layer_idx], expected)
+
+        # `generate` uses the same masks, and they can be created under compile
+        compiled_create_masks = torch.compile(create_masks_for_generate, fullgraph=True)
+        for create_masks in (create_masks_for_generate, compiled_create_masks):
+            for layer_idx, mask in create_masks(config=config, **mask_kwargs).items():
+                torch.testing.assert_close(mask, masks[layer_idx])
+
+        # Masks prepared per layer type, e.g. by continuous batching, are mapped to the layers
+        masks_per_type = {"full_attention": masks[2], "sliding_attention": masks[0]}
+        masks = create_masks_per_layer(config=config, **{**mask_kwargs, "attention_mask": masks_per_type})
+        for layer_idx, layer_type in enumerate(config.layer_types):
+            self.assertIs(masks[layer_idx], masks_per_type[layer_type])
 
     def test_causal_mask_default_layer_skips_linear_layers(self):
         """A linear layer is not sliding either, so the default must not pick it over the full-attention layer."""
