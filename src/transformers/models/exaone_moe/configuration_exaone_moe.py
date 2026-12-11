@@ -28,22 +28,17 @@ from ...utils import auto_docstring
 @strict
 class ExaoneMoeConfig(PreTrainedConfig):
     r"""
-    sliding_window (`int`, *optional*, defaults to 4096):
-        Sliding window attention window size. K-EXAONE 2.0 Hub configs give one window per layer in a
-        `sliding_windows` list (`0` for global attention layers) instead: the most common window becomes
-        `sliding_window` and the others are set per layer with `per_layer_config`.
     sliding_window_pattern (`str`, *optional*, defaults to 4):
         The pattern to use for sliding window attention. Can be one of:
             - `None`: No sliding window attention is used
-            - `int`: Every `sliding_window_pattern` layers, use global attention, else use local attention.
+            - `int`: Every `sliding_window` layers, use global attention, else use local attention.
             - `str`: A sequence of "L" (local attention) and "G" (global attention) characters that defines the
-                attention pattern. The pattern starts from layer 0 and repeats every `len(sliding_window_pattern)`
-                layers. The final layer always uses global attention regardless of the pattern.
-        For instance, sliding_window_pattern="LLLG" is the same as sliding_window_pattern=4, which means:
+                attention pattern. The pattern starts from layer 0 and repeats every `sliding_window` layers. The
+                final layer always uses global attention regardless of the pattern.
+        For instance, sliding_window_pattern="LLLG" same as sliding_window=4, which means:
             - Layer 0, 1, 2: local attention,
             - Layer 3: global attention,
             ...(repeated)
-        Ignored when `layer_types` is given.
     mlp_layer_types (`list`, *optional*):
         MLP pattern for each layer. Prioritized over `first_k_dense_replace`.
     first_k_dense_replace (`int`, *optional*, defaults to 1):
@@ -51,11 +46,8 @@ class ExaoneMoeConfig(PreTrainedConfig):
                                                     \--k dense layers--/
     n_group (`int`, *optional*, defaults to 1):
         Number of groups for routed experts.
-    swiglu_limit (`float`, *optional*, defaults to `inf`):
-        Bound that the SwiGLU gate (from above) and up projections (from both sides) are clamped to before the
-        activation, in the dense MLPs, shared experts and routed experts alike. The default `inf` means no clamping.
-        K-EXAONE 2.0 Hub configs give one limit per layer in a `swiglu_limits` list (`0` for no clamping), which is
-        set per layer with `per_layer_config`.
+    swiglu_limit (`float`, *optional*):
+        Clamp applied to the gate (above) and the up projection (both sides) before the SwiGLU. `None` disables it.
 
     Example:
 
@@ -108,7 +100,7 @@ class ExaoneMoeConfig(PreTrainedConfig):
     tie_word_embeddings: bool = False
     rope_parameters: dict | None = None
     attention_dropout: float | int = 0.0
-    sliding_window: int | None = 4096
+    sliding_window: int = 4096
     sliding_window_pattern: str | int | None = 4
     layer_types: list[str] | None = None
     base_model_ep_plan = {
@@ -127,7 +119,7 @@ class ExaoneMoeConfig(PreTrainedConfig):
     routed_scaling_factor: float = 2.5
     n_group: int = 1
     topk_group: int = 1
-    swiglu_limit: float = float("inf")
+    swiglu_limit: float | None = None
 
     def __post_init__(self, **kwargs):
         if self.mlp_layer_types is None:
@@ -135,18 +127,13 @@ class ExaoneMoeConfig(PreTrainedConfig):
                 "dense" if i < self.first_k_dense_replace else "sparse" for i in range(self.num_hidden_layers)
             ]
 
-        # K-EXAONE 2.0 Hub configs store per-layer values as lists (`0` meaning none), which become `per_layer_config`
+        # K-EXAONE 2.0 Hub configs list per-layer values, `0` meaning none
         sliding_windows = kwargs.pop("sliding_windows", None)
         swiglu_limits = kwargs.pop("swiglu_limits", None)
-        for name, values in (("sliding_windows", sliding_windows), ("swiglu_limits", swiglu_limits)):
-            if values is not None and len(values) != self.num_hidden_layers:
-                raise ValueError(
-                    f"`{name}` must have one entry per layer ({self.num_hidden_layers}), but got {len(values)}."
-                )
 
         per_layer_config = {}
         if sliding_windows is not None:
-            # The most common window becomes the global one, the others are per-layer overrides
+            # The most common window is the global one
             windows = [window for window in sliding_windows if window]
             self.sliding_window = max(set(windows), key=windows.count)
 

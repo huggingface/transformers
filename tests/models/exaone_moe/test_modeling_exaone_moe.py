@@ -140,9 +140,8 @@ class ExaoneMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 @slow
 @require_torch
 class ExaoneMoe2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
-    # Random weights in the K-EXAONE 2.0 layout (per-layer sliding windows, clamped SwiGLU), run in float32 because
-    # bfloat16 results are not reproducible with these near-tied random logits
-    TEST_MODEL_ID = "Mookchang/K-EXAONE-2.0-Dummy"
+    # Random weights in the K-EXAONE 2.0 layout, in float32 as bfloat16 results are not reproducible with them
+    TEST_MODEL_ID = "hf-internal-testing/K-EXAONE-2.0-Dummy"
 
     @classmethod
     def setUpClass(cls):
@@ -189,15 +188,17 @@ class ExaoneMoe2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         torch.testing.assert_close(out[0, 0, :10], EXPECTED_SLICE, atol=1e-4, rtol=1e-4)
 
     def test_model_generation_beyond_sliding_windows(self):
-        EXPECTED_OUTPUT_TOKEN_IDS = [101213, 122106, 93758, 117458, 95695, 11221]
+        # fmt: off
+        EXPECTED_OUTPUT_TOKEN_IDS = [101213, 122106, 93758, 117458, 95695, 11221, 106550, 142993, 140164, 136270, 89109, 46276, 80789, 124912, 8038, 105368]
+        # fmt: on
         # Longer than every sliding window
         input_ids = [72861, 2711] + [21605, 2711] * 2048
         model = self.get_model()
         input_ids = torch.tensor([input_ids]).to(model.device)
 
         with torch.no_grad():
-            generated_ids = model.generate(input_ids, max_new_tokens=6, do_sample=False)
-        self.assertEqual(EXPECTED_OUTPUT_TOKEN_IDS, generated_ids[0][-6:].tolist())
+            generated_ids = model.generate(input_ids, max_new_tokens=16, do_sample=False)
+        self.assertEqual(EXPECTED_OUTPUT_TOKEN_IDS, generated_ids[0][-16:].tolist())
 
     def test_static_cache_beyond_sliding_windows(self):
         # Static caches size each sliding layer by its own window
@@ -206,6 +207,6 @@ class ExaoneMoe2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         input_ids = torch.tensor([input_ids]).to(model.device)
 
         with torch.no_grad():
-            dynamic = model.generate(input_ids, max_new_tokens=6, do_sample=False)
-            static = model.generate(input_ids, max_new_tokens=6, do_sample=False, cache_implementation="static")
+            dynamic = model.generate(input_ids, max_new_tokens=16, do_sample=False)
+            static = model.generate(input_ids, max_new_tokens=16, do_sample=False, cache_implementation="static")
         self.assertEqual(dynamic.tolist(), static.tolist())

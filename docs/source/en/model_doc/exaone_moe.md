@@ -61,9 +61,8 @@ All model weights including quantized version are available at [Huggingface Coll
 
 ### Model Configuration of K-EXAONE 2.0
 
-[K-EXAONE 2.0](https://huggingface.co/collections/LGAI-EXAONE/k-exaone-20) uses the same architecture with two per-layer
-settings. The Hub configs store them as the `sliding_windows` and `swiglu_limits` lists, which [`ExaoneMoeConfig`] turns
-into `per_layer_config` overrides when it loads.
+[K-EXAONE 2.0](https://huggingface.co/collections/LGAI-EXAONE/k-exaone-20) uses the same architecture, with the sliding
+window and the SwiGLU clamp set per layer (see [per-layer configurations](../heterogeneous_configurations)).
 
 - Number of Parameters: 750B in total and 37B activated
 - Hidden Dimension: 6,144

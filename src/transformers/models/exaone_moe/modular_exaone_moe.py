@@ -15,6 +15,7 @@
 """LG AI Research EXAONE Lab"""
 
 import torch
+import torch.nn.functional as F
 from huggingface_hub.dataclasses import strict
 
 from ... import initialization as init
@@ -48,22 +49,17 @@ from ..olmoe.modeling_olmoe import (
 @strict
 class ExaoneMoeConfig(Exaone4Config):
     r"""
-    sliding_window (`int`, *optional*, defaults to 4096):
-        Sliding window attention window size. K-EXAONE 2.0 Hub configs give one window per layer in a
-        `sliding_windows` list (`0` for global attention layers) instead: the most common window becomes
-        `sliding_window` and the others are set per layer with `per_layer_config`.
     sliding_window_pattern (`str`, *optional*, defaults to 4):
         The pattern to use for sliding window attention. Can be one of:
             - `None`: No sliding window attention is used
-            - `int`: Every `sliding_window_pattern` layers, use global attention, else use local attention.
+            - `int`: Every `sliding_window` layers, use global attention, else use local attention.
             - `str`: A sequence of "L" (local attention) and "G" (global attention) characters that defines the
-                attention pattern. The pattern starts from layer 0 and repeats every `len(sliding_window_pattern)`
-                layers. The final layer always uses global attention regardless of the pattern.
-        For instance, sliding_window_pattern="LLLG" is the same as sliding_window_pattern=4, which means:
+                attention pattern. The pattern starts from layer 0 and repeats every `sliding_window` layers. The
+                final layer always uses global attention regardless of the pattern.
+        For instance, sliding_window_pattern="LLLG" same as sliding_window=4, which means:
             - Layer 0, 1, 2: local attention,
             - Layer 3: global attention,
             ...(repeated)
-        Ignored when `layer_types` is given.
     mlp_layer_types (`list`, *optional*):
         MLP pattern for each layer. Prioritized over `first_k_dense_replace`.
     first_k_dense_replace (`int`, *optional*, defaults to 1):
@@ -71,11 +67,8 @@ class ExaoneMoeConfig(Exaone4Config):
                                                     \--k dense layers--/
     n_group (`int`, *optional*, defaults to 1):
         Number of groups for routed experts.
-    swiglu_limit (`float`, *optional*, defaults to `inf`):
-        Bound that the SwiGLU gate (from above) and up projections (from both sides) are clamped to before the
-        activation, in the dense MLPs, shared experts and routed experts alike. The default `inf` means no clamping.
-        K-EXAONE 2.0 Hub configs give one limit per layer in a `swiglu_limits` list (`0` for no clamping), which is
-        set per layer with `per_layer_config`.
+    swiglu_limit (`float`, *optional*):
+        Clamp applied to the gate (above) and the up projection (both sides) before the SwiGLU. `None` disables it.
 
     Example:
 
@@ -126,7 +119,7 @@ class ExaoneMoeConfig(Exaone4Config):
     tie_word_embeddings: bool = False
     rope_parameters: dict | None = None
     attention_dropout: float | int = 0.0
-    sliding_window: int | None = 4096
+    sliding_window: int = 4096
     sliding_window_pattern: str | int | None = 4
     layer_types: list[str] | None = None
     mlp_layer_types: list[str] | None = None
@@ -140,7 +133,7 @@ class ExaoneMoeConfig(Exaone4Config):
     routed_scaling_factor: float = 2.5
     n_group: int = 1
     topk_group: int = 1
-    swiglu_limit: float = float("inf")
+    swiglu_limit: float | None = None
 
     def __post_init__(self, **kwargs):
         if self.mlp_layer_types is None:
@@ -148,18 +141,13 @@ class ExaoneMoeConfig(Exaone4Config):
                 "dense" if i < self.first_k_dense_replace else "sparse" for i in range(self.num_hidden_layers)
             ]
 
-        # K-EXAONE 2.0 Hub configs store per-layer values as lists (`0` meaning none), which become `per_layer_config`
+        # K-EXAONE 2.0 Hub configs list per-layer values, `0` meaning none
         sliding_windows = kwargs.pop("sliding_windows", None)
         swiglu_limits = kwargs.pop("swiglu_limits", None)
-        for name, values in (("sliding_windows", sliding_windows), ("swiglu_limits", swiglu_limits)):
-            if values is not None and len(values) != self.num_hidden_layers:
-                raise ValueError(
-                    f"`{name}` must have one entry per layer ({self.num_hidden_layers}), but got {len(values)}."
-                )
 
         per_layer_config = {}
         if sliding_windows is not None:
-            # The most common window becomes the global one, the others are per-layer overrides
+            # The most common window is the global one
             windows = [window for window in sliding_windows if window]
             self.sliding_window = max(set(windows), key=windows.count)
 
@@ -178,38 +166,18 @@ class ExaoneMoeConfig(Exaone4Config):
         super().__post_init__(**kwargs)
 
 
-def get_mask_keys(config: ExaoneMoeConfig) -> list[str]:
-    """Key of each layer's mask. Sliding layers get one key per window size when the window varies across layers."""
-    if "sliding_window" not in (config.per_layer_attributes or ()):
-        return list(config.layer_types)
-    return [
-        f"sliding_attention_{layer_config.sliding_window}" if layer_type == "sliding_attention" else layer_type
-        for layer_type, layer_config in zip(config.layer_types, config.per_layer_config)
-    ]
-
-
-def create_masks(config: ExaoneMoeConfig, **mask_kwargs) -> dict:
-    """Creates one mask per key of `get_mask_keys`, each sliding one with its layers' own `sliding_window`."""
-    causal_mask_mapping = {}
-    for layer_idx, mask_key in enumerate(get_mask_keys(config)):
-        if mask_key in causal_mask_mapping:
-            continue
-        if mask_key == "full_attention":
-            causal_mask_mapping[mask_key] = create_causal_mask(config=config, **mask_kwargs)
-        else:
-            # Caches size each sliding layer by its own window, so the mask is built against the layer's cache
-            causal_mask_mapping[mask_key] = create_sliding_window_causal_mask(
-                config=config.per_layer_config[layer_idx], layer_idx=layer_idx, **mask_kwargs
-            )
-    return causal_mask_mapping
-
-
 class ExaoneMoeAttention(Exaone4Attention):
     pass
 
 
 class ExaoneMoeMLP(Glm5NextTextMLP):
-    pass
+    def forward(self, x):
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if self.swiglu_limit is not None:
+            gate = gate.clamp(max=self.swiglu_limit)
+            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        return self.down_proj(self.act_fn(gate) * up)
 
 
 class ExaoneMoeTopkRouter(DeepseekV3TopkRouter):
@@ -222,6 +190,13 @@ class ExaoneMoeExperts(Glm5NextTextExperts):
     def __init__(self, config):
         super().__init__(config)
         self.num_experts = config.num_experts
+
+    def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
+        gate, up = gate_up.chunk(2, dim=-1)
+        if self.swiglu_limit is not None:
+            gate = gate.clamp(max=self.swiglu_limit)
+            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        return F.silu(gate) * up
 
 
 class ExaoneMoeSparseMoEBlock(DeepseekV3MoE):
@@ -266,10 +241,6 @@ class ExaoneMoePreTrainedModel(Exaone4PreTrainedModel):
 
 
 class ExaoneMoeModel(Dots1Model):
-    def __init__(self, config: ExaoneMoeConfig):
-        super().__init__(config)
-        self.mask_keys = get_mask_keys(config)
-
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
@@ -299,21 +270,32 @@ class ExaoneMoeModel(Dots1Model):
             position_ids = position_ids.unsqueeze(0)
 
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            causal_mask_mapping = create_masks(
-                self.config,
-                inputs_embeds=inputs_embeds,
-                attention_mask=attention_mask,
-                cache=cache,
-                position_ids=position_ids,
-            )
+            mask_kwargs = {
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": position_ids,
+            }
+            # The sliding window can differ per layer, layers with the same one share a mask
+            masks = {}
+            causal_mask_mapping = {}
+            for layer_idx, layer_type in enumerate(self.config.layer_types):
+                layer_config = self.config.per_layer_config[layer_idx]
+                window = layer_config.sliding_window if layer_type == "sliding_attention" else None
+                if window not in masks:
+                    mask_function = create_causal_mask if window is None else create_sliding_window_causal_mask
+                    masks[window] = mask_function(config=layer_config, layer_idx=layer_idx, **mask_kwargs)
+                causal_mask_mapping[layer_idx] = masks[window]
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            # Continuous batching passes its masks keyed by layer type
+            mask_key = i if i in causal_mask_mapping else self.config.layer_types[i]
             hidden_states = decoder_layer(
                 hidden_states,
-                attention_mask=causal_mask_mapping[self.mask_keys[i]],
+                attention_mask=causal_mask_mapping[mask_key],
                 position_embeddings=position_embeddings,
                 position_ids=position_ids,
                 cache=cache,
@@ -330,24 +312,23 @@ class ExaoneMoeModel(Dots1Model):
 
 class ExaoneMoeForCausalLM(DeepseekV3ForCausalLM):
     @staticmethod
-    def create_masks_for_generate(
-        config: ExaoneMoeConfig,
-        inputs_embeds: torch.Tensor,
-        attention_mask: torch.Tensor | None,
-        cache: Cache | None,
-        position_ids: torch.Tensor | None = None,
-        block_sequence_ids: torch.Tensor | None = None,
-        **kwargs,
-    ) -> dict:
-        # Used by `generate` with compilable caches, as the generic version assumes a single `sliding_window`
-        return create_masks(
-            config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-            block_sequence_ids=block_sequence_ids,
-        )
+    def create_masks_for_generate(config, inputs_embeds, attention_mask, cache, position_ids=None, **kwargs):
+        mask_kwargs = {
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "cache": cache,
+            "position_ids": position_ids,
+        }
+        masks = {}
+        causal_mask_mapping = {}
+        for layer_idx, layer_type in enumerate(config.layer_types):
+            layer_config = config.per_layer_config[layer_idx]
+            window = layer_config.sliding_window if layer_type == "sliding_attention" else None
+            if window not in masks:
+                mask_function = create_causal_mask if window is None else create_sliding_window_causal_mask
+                masks[window] = mask_function(config=layer_config, layer_idx=layer_idx, **mask_kwargs)
+            causal_mask_mapping[layer_idx] = masks[window]
+        return causal_mask_mapping
 
     def forward(
         self,
