@@ -1882,17 +1882,14 @@ def convert_and_load_state_dict_in_model(
     for original_key, tensor in state_dict:
         # 1. Model renamings first
         key = apply_renamings(original_key, renamings)
-        was_renamed = key != original_key
         # 2. Split dot-leaf -> canonical key + component (`bias`, `_scale_inv`, ...)
         prefix, dot, leaf = key.rpartition(".")
         canonical = variants.get(leaf) if dot else None
         component = (leaf.removeprefix(canonical) if leaf.startswith(canonical) else leaf) if canonical else ""
         canonical_key = f"{prefix}.{canonical}" if canonical else key
-        # Re-run renamings only if step 1 didn't match and normalizing the leaf revealed a `.weight`-anchored rename
-        pending_renamings = renamings if (not was_renamed and component) else []
         # 3. Match at most one WeightConverter + adjust `base_model_prefix`
         renamed_key, source_pattern = rename_source_key(
-            canonical_key, pending_renamings, converters, base_model_prefix, meta_model_state_dict
+            canonical_key, [], converters, base_model_prefix, meta_model_state_dict
         )
 
         # Resolve concrete serialized param (e.g. `.bias`, `gate_up_proj_scale`, `gate_up_proj_blocks`)

@@ -622,11 +622,6 @@ def _build_checkpoint_conversion_mapping():
                 target_patterns=["mlp.gate_proj.weight", "mlp.up_proj.weight"],
                 operations=[Chunk(dim=0)],
             ),
-            WeightConverter(
-                source_patterns="mlp.weights_in.bias",
-                target_patterns=["mlp.gate_proj.bias", "mlp.up_proj.bias"],
-                operations=[Chunk(dim=0)],
-            ),
             WeightRenaming("mlp.weights_out", "mlp.down_proj"),
         ],
         "Dinov2WithRegistersModel": [
@@ -637,11 +632,6 @@ def _build_checkpoint_conversion_mapping():
             WeightConverter(
                 source_patterns="mlp.weights_in.weight",
                 target_patterns=["mlp.gate_proj.weight", "mlp.up_proj.weight"],
-                operations=[Chunk(dim=0)],
-            ),
-            WeightConverter(
-                source_patterns="mlp.weights_in.bias",
-                target_patterns=["mlp.gate_proj.bias", "mlp.up_proj.bias"],
                 operations=[Chunk(dim=0)],
             ),
             WeightRenaming("mlp.weights_out", "mlp.down_proj"),
@@ -2066,11 +2056,6 @@ def _build_checkpoint_conversion_mapping():
                 target_patterns=["attention.q_proj.weight", "attention.k_proj.weight", "attention.v_proj.weight"],
                 operations=[Chunk(dim=0)],
             ),
-            WeightConverter(
-                source_patterns=["attn.qkv.bias"],
-                target_patterns=["attention.q_proj.bias", "attention.k_proj.bias", "attention.v_proj.bias"],
-                operations=[Chunk(dim=0)],
-            ),
         ],
         "legacy": [
             WeightRenaming(
@@ -2101,11 +2086,6 @@ def _build_checkpoint_conversion_mapping():
             WeightConverter(
                 source_patterns=r"ffn\.w12\.weight",
                 target_patterns=[r"mlp.gate_proj.weight", r"mlp.up_proj.weight"],
-                operations=[Chunk(dim=0)],
-            ),
-            WeightConverter(
-                source_patterns=r"ffn\.w12\.bias",
-                target_patterns=[r"mlp.gate_proj.bias", r"mlp.up_proj.bias"],
                 operations=[Chunk(dim=0)],
             ),
         ],
@@ -2285,15 +2265,6 @@ def _build_checkpoint_conversion_mapping():
                 ],
                 operations=[Chunk(dim=0)],
             ),
-            WeightConverter(
-                source_patterns="qkv_proj.bias",
-                target_patterns=[
-                    "q_proj.bias",
-                    "k_proj.bias",
-                    "v_proj.bias",
-                ],
-                operations=[Chunk(dim=0)],
-            ),
         ],
         "tipsv2": [
             WeightRenaming("text_encoder", "text_model"),
@@ -2341,18 +2312,8 @@ def _build_checkpoint_conversion_mapping():
                 operations=[Chunk(dim=0)],
             ),
             WeightConverter(
-                source_patterns=r"\.mlp\.w12\.bias",  # if config.use_swiglu_ffn=True
-                target_patterns=[".mlp.gate_proj.bias", ".mlp.up_proj.bias"],
-                operations=[Chunk(dim=0)],
-            ),
-            WeightConverter(
                 source_patterns=r"\.attn\.qkv\.weight",
                 target_patterns=[".attention.q_proj.weight", ".attention.k_proj.weight", ".attention.v_proj.weight"],
-                operations=[Chunk(dim=0)],
-            ),
-            WeightConverter(
-                source_patterns=r"\.attn\.qkv\.bias",
-                target_patterns=[".attention.q_proj.bias", ".attention.k_proj.bias", ".attention.v_proj.bias"],
                 operations=[Chunk(dim=0)],
             ),
         ],
@@ -3117,8 +3078,5 @@ def get_model_conversion_mapping(
 
     if add_legacy:
         weight_conversions.extend(get_checkpoint_conversion_mapping("legacy"))
-
-    if hf_quantizer is not None:
-        weight_conversions = hf_quantizer.update_weight_conversions(weight_conversions, model)
 
     return weight_conversions

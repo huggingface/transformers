@@ -240,7 +240,14 @@ class HfQuantizer(ABC):
         from ..distributed.parallel_utils import replace_layer_number_by_wildcard
 
         params = {replace_layer_number_by_wildcard(name) for name, _ in model.named_parameters()}
-        suffixes = {n.removeprefix(p) for p, names in self.serialized_names.items() for n in names}
+        suffixes = set()
+        for k, v in self.serialized_names.items():
+            if isinstance(v, str):
+                # New flat shape: `{leaf: canonical_leaf}`
+                suffixes.add(k.removeprefix(v))
+            else:
+                # Legacy shape: `{canonical_leaf: [leaves...]}`
+                suffixes.update(n.removeprefix(k) for n in v)
         extra = {key + suffix: style for key, style in plan.items() for suffix in suffixes}
         plan.update({key: style for key, style in extra.items() if key in params and key not in plan})
 
