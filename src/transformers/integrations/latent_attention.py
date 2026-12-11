@@ -140,9 +140,11 @@ def conditional_kv_expansion(func):
 
     @wraps(func)
     def wrapper(
-        self: nn.Module, kv_nope: torch.Tensor, k_rot: torch.Tensor, query_length: int = 0, **kwargs
+        self: nn.Module, kv_nope: torch.Tensor, k_rot: torch.Tensor, query_length: int | None = None, **kwargs
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        use_latents = query_length and use_latents_for_attention(self, query_length, kv_nope.shape[-2], **kwargs)
+        use_latents = query_length is not None and use_latents_for_attention(
+            self, query_length, kv_nope.shape[-2], **kwargs
+        )
         return (k_rot, kv_nope) if use_latents else func(self, kv_nope, k_rot)
 
     return wrapper
