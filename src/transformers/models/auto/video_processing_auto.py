@@ -72,7 +72,9 @@ else:
             ("qwen3_5_moe", {"torchvision": "Qwen3VLVideoProcessor"}),
             ("qwen3_omni_moe", {"torchvision": "Qwen2VLVideoProcessor"}),
             ("qwen3_vl_moe", {"torchvision": "Qwen3VLVideoProcessor"}),
+            ("qwen4", {"torchvision": "Qwen3VLVideoProcessor"}),
             ("qwen4_exp", {"torchvision": "Qwen3VLVideoProcessor"}),
+            ("qwen4_moe", {"torchvision": "Qwen3VLVideoProcessor"}),
             ("videoprism", {"torchvision": "LlavaOnevisionVideoProcessor"}),
         ]
     )

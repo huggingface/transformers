@@ -83,6 +83,15 @@ jobs:
           clientId: ${{ vars.WIZ_CLI_CLIENT_ID }}
           clientSecret: ${{ secrets.WIZ_CLI_CLIENT_SECRET }}
 
+      # `continue-on-error`: Docker Hub is still where the CI pulls from.
+      - name: Copy to cr.hf.co
+        if: ${{ !inputs.image_postfix }}
+        continue-on-error: true
+        uses: ./.github/actions/copy-image-to-hf
+        with:
+          name: transformers-all-latest-gpu
+          hf-token: ${{ secrets.HF_CR_WRITE_TOKEN }}
+
       - name: Post to Slack
         if: always()
         uses: huggingface/hf-workflows/.github/actions/post-slack@63657f571a92cc9759159442936061c51d6d9ae4 # main
@@ -178,6 +187,15 @@ jobs:
             PYTHON_VERSION=${{ steps.python.outputs.version }}
           push: true
           tags: huggingface/transformers-pytorch-deepspeed-latest-gpu${{ inputs.image_postfix }}
+
+      # `continue-on-error`: Docker Hub is still where the CI pulls from.
+      - name: Copy to cr.hf.co
+        if: ${{ !inputs.image_postfix }}
+        continue-on-error: true
+        uses: ./.github/actions/copy-image-to-hf
+        with:
+          name: transformers-pytorch-deepspeed-latest-gpu
+          hf-token: ${{ secrets.HF_CR_WRITE_TOKEN }}
 
       - name: Post to Slack
         if: always()
@@ -351,6 +369,51 @@ jobs:
           status: ${{ job.status }}
           slack_token: ${{ secrets.SLACK_CIFEEDBACK_BOT_TOKEN }}
 
+  # gfx1201 (AMD Radeon AI Pro R9700) CI image. Same arch-parameterized Dockerfile as
+  # gfx1151 (GPU_ARCH picks torch's device extra + trims to that GPU); only the arch differs.
+  latest-pytorch-amd-gfx1201:
+    permissions:
+      contents: read
+    name: "Latest PyTorch (AMD) gfx1201 [dev]"
+    runs-on:
+      group: aws-highcpu-32-priv
+    steps:
+      -
+        name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      -
+        name: Check out code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      -
+        name: Login to DockerHub
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+      -
+        name: Build, scan and push
+        uses: huggingface/wiz-image-action/build-push@53a5b4af184193adf1773753f29b3f903445e31b # v1.3.0
+        with:
+          image: huggingface/transformers-pytorch-amd-gpu-gfx1201${{ inputs.image_postfix }}
+          context: ./docker/transformers-pytorch-amd-gpu-gfx1151
+          build-args: |
+            REF=${{ github.sha }}
+            GPU_ARCH=gfx1201
+          clientId: ${{ vars.WIZ_CLI_CLIENT_ID }}
+          clientSecret: ${{ secrets.WIZ_CLI_CLIENT_SECRET }}
+          enforcement: audit
+
+      - name: Post to Slack
+        if: always()
+        uses: huggingface/hf-workflows/.github/actions/post-slack@63657f571a92cc9759159442936061c51d6d9ae4 # main
+        with:
+          slack_channel: ${{ secrets.CI_SLACK_CHANNEL_DOCKER }}
+          title: 🤗 Results of the huggingface/transformers-pytorch-amd-gpu-gfx1201 build
+          status: ${{ job.status }}
+          slack_token: ${{ secrets.SLACK_CIFEEDBACK_BOT_TOKEN }}
+
   latest-pytorch-deepspeed-amd:
     permissions:
       contents: read
@@ -434,6 +497,15 @@ jobs:
           push: true
           tags: huggingface/transformers-quantization-latest-gpu${{ inputs.image_postfix }}
 
+      # `continue-on-error`: Docker Hub is still where the CI pulls from.
+      - name: Copy to cr.hf.co
+        if: ${{ !inputs.image_postfix }}
+        continue-on-error: true
+        uses: ./.github/actions/copy-image-to-hf
+        with:
+          name: transformers-quantization-latest-gpu
+          hf-token: ${{ secrets.HF_CR_WRITE_TOKEN }}
+
       - name: Post to Slack
         if: always()
         uses: huggingface/hf-workflows/.github/actions/post-slack@63657f571a92cc9759159442936061c51d6d9ae4 # main
@@ -514,5 +586,46 @@ jobs:
         with:
           slack_channel: ${{ secrets.CI_SLACK_CHANNEL_DOCKER }}
           title: 🤗 Results of the huggingface/transformers-intel-cpu docker build
+          status: ${{ job.status }}
+          slack_token: ${{ secrets.SLACK_CIFEEDBACK_BOT_TOKEN }}
+
+  latest-pytorch-tpu:
+    permissions:
+      contents: read
+    name: "Latest PyTorch (TPU) [dev]"
+    runs-on:
+      group: aws-general-8-plus
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+
+      - name: Check out code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Login to DockerHub
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      - name: Build, scan and push
+        uses: huggingface/wiz-image-action/build-push@53a5b4af184193adf1773753f29b3f903445e31b # v1.3.0
+        with:
+          image: huggingface/transformers-pytorch-tpu${{ inputs.image_postfix }}
+          context: ./docker/transformers-pytorch-tpu
+          build-args: |
+            REF=${{ github.sha }}
+          clientId: ${{ vars.WIZ_CLI_CLIENT_ID }}
+          clientSecret: ${{ secrets.WIZ_CLI_CLIENT_SECRET }}
+          enforcement: audit
+
+      - name: Post to Slack
+        if: always()
+        uses: huggingface/hf-workflows/.github/actions/post-slack@63657f571a92cc9759159442936061c51d6d9ae4 # main
+        with:
+          slack_channel: ${{ secrets.CI_SLACK_CHANNEL_DOCKER }}
+          title: 🤗 Results of the huggingface/transformers-pytorch-tpu docker build
           status: ${{ job.status }}
           slack_token: ${{ secrets.SLACK_CIFEEDBACK_BOT_TOKEN }}

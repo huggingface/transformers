@@ -19,6 +19,8 @@ Assisted decoding speeds up text generation by allowing a helper propose candida
 
 This guide covers assisted decoding methods in Transformers.
 
+Every method needs to roll the main model's cache back when it rejects candidate tokens. All cache types support this, including the recurrent states of linear-attention models like [Qwen3-Next](./model_doc/qwen3_next), [Qwen3.5](./model_doc/qwen3_5), and [Mamba](./model_doc/mamba), so these models work with every method below. [`~GenerationMixin.generate`] saves just enough past recurrent states to cover the number of tokens drafted per step. See [Crop a cache](./kv_cache#crop-a-cache) for how rollback works.
+
 ## Speculative decoding
 
 [Speculative decoding](https://hf.co/papers/2211.17192) uses a smaller assistant model to draft candidate tokens. The main model checks these tokens in one pass. Validated tokens enter the final output and rejected tokens trigger standard sampling. Generation is faster because the main model runs fewer expensive forward passes.

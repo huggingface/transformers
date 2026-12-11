@@ -77,7 +77,7 @@ FLASH_ATTN_KERNEL_VERSIONS = {
     "kernels-community/flash-attn3": 2,
     "kernels-community/vllm-flash-attn3": 1,
     "kernels-community/aiter-flash-attn": 2,
-    "kernels-community/flash-attn4": 1,
+    "kernels-community/flash-attn4": 2,
     "kernels-community/metal-flash-sdpa": 2,
 }
 
@@ -409,6 +409,7 @@ def _upad_input(
     attention_mask: torch.Tensor,
     query_length: int,
     unpad_input_func,
+    is_causal: bool = True,
 ):
     """
     Unpads query, key, and values tensors, using a single dimension for all tokens even though they belong to different batches.
@@ -428,6 +429,9 @@ def _upad_input(
             Target length.
         unpad_input_func:
             The function to use for unpadding the input tensors.
+        is_causal (`bool`, *optional*, defaults to `True`):
+            Whether the attention is causal. For non-causal attention whose queries are not the last `query_length`
+            positions of the keys (e.g. cross-attention over padded keys), every query is kept.
 
     Return:
         query_layer (`torch.Tensor`):
@@ -466,6 +470,14 @@ def _upad_input(
         )  # There is a memcpy here, that is very bad.
         indices_q = cu_seqlens_q[:-1]
         query_layer = query_layer.squeeze(1)
+    elif not is_causal:  # encoder-decoder case
+        # Mask does not tell how long queries actually are: so we keep them all
+        query_layer = query_layer.reshape(batch_size * query_length, *query_layer.shape[2:])
+        indices_q = torch.arange(batch_size * query_length, device=query_layer.device)
+        cu_seqlens_q = torch.arange(
+            0, (batch_size + 1) * query_length, query_length, dtype=torch.int32, device=query_layer.device
+        )
+        max_seqlen_in_batch_q = query_length
     else:
         # The -q_len: slice assumes left padding.
         attention_mask = attention_mask[:, -query_length:]
@@ -623,7 +635,7 @@ def _process_flash_attention_kwargs(
     is_causal: bool,
     dropout: float = 0.0,
     softmax_scale: float | None = None,
-    sliding_window: int | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
     use_top_left_mask: bool = False,
     softcap: float | None = None,
     deterministic: bool | None = None,
@@ -633,6 +645,7 @@ def _process_flash_attention_kwargs(
     supports_mapping: dict[str, bool] | None = None,
     block_table: torch.Tensor | None = None,
     cache_seqlens: torch.Tensor | None = None,
+    qv: torch.Tensor | None = None,
     **kwargs,
 ):
     """
@@ -652,8 +665,9 @@ def _process_flash_attention_kwargs(
             Attention dropout.
         softmax_scale (`float`, *optional*):
             The scaling of QK^T before applying softmax. Default to `1 / sqrt(head_dim)`.
-        sliding_window (`int`, *optional*):
-            The size of the sliding window, i.e. we look at a max of `sliding_window` tokens back.
+        sliding_window (`int` or `tuple[int, int]`, *optional*):
+            The size of the sliding window, i.e. we look at a max of `sliding_window` tokens back. A tuple sets an
+            asymmetric window as the inclusive `(left, right)` bounds of the flash attention API.
         use_top_left_mask (`bool`):
             Deprecated behavior of older versions of flash attention requiring different masking.
         softcap (`float`, *optional*):
@@ -670,6 +684,9 @@ def _process_flash_attention_kwargs(
             The block table used by paged flash attention to know where to read and write the KV cache.
         cache_seqlens (`torch.Tensor`, *optional*):
             The number of cache tokens per sequence. Used by paged flash to know how much KV cache to read and write.
+        qv (`torch.Tensor`, *optional*):
+            Only used in MLA models when attention is computed on compressed KV latents: `qv` are extra query states
+            with the head dimension of the values, scored against the values and added to the attention scores.
     Return:
         flash_kwargs (`dict`):
             A dict of kwargs that are requested and supported.
@@ -682,12 +699,17 @@ def _process_flash_attention_kwargs(
     if supports_mapping["dropout_p"]:
         flash_kwargs["dropout_p"] = dropout
 
-    if supports_mapping["window_size"] and sliding_window is not None and key_length > sliding_window:
-        # The flash attention API sets inclusive boundaries, i.e. (4, 0) would take 4 tokens to the left
-        # and the current token for a total size of 5. However, we usually define our window sizes by
-        # their total window size (when causal). Encoder models as of now seldom use SWA and when they
-        # do, they must align with this symmetric logic, i.e. for a total of `2*sliding_window + 1`.
-        flash_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
+    if supports_mapping["window_size"]:
+        if isinstance(sliding_window, tuple):
+            # Asymmetric windows are passed as is, i.e. as the inclusive (left, right) bounds of the flash
+            # attention API
+            flash_kwargs["window_size"] = sliding_window
+        elif sliding_window is not None and key_length > sliding_window:
+            # The flash attention API sets inclusive boundaries, i.e. (4, 0) would take 4 tokens to the left
+            # and the current token for a total size of 5. However, we usually define our window sizes by
+            # their total window size (when causal). Encoder models as of now seldom use SWA and when they
+            # do, they must align with this symmetric logic, i.e. for a total of `2*sliding_window + 1`.
+            flash_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
 
     if supports_mapping["deterministic"]:
         flash_kwargs["deterministic"] = (
@@ -716,6 +738,11 @@ def _process_flash_attention_kwargs(
 
     if supports_mapping["cache_seqlens"] and cache_seqlens is not None:
         flash_kwargs["cache_seqlens"] = cache_seqlens
+
+    if qv is not None:
+        if not supports_mapping["qv"]:
+            raise ValueError("This flash attn implementation does not support `qv`. Expand the MLA latents instead.")
+        flash_kwargs["qv"] = qv
 
     # There is a limitation of the flash attention API, as the function `flash_attn_varlen_func`
     # may require `max_length_q`, `max_length_k` to be passed as `int` and not `torch.Tensor`.
@@ -750,7 +777,7 @@ def _flash_attention_forward(
     dropout: float = 0.0,
     position_ids: torch.Tensor | None = None,
     softmax_scale: float | None = None,
-    sliding_window: int | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
     use_top_left_mask: bool = False,
     softcap: float | None = None,
     deterministic: bool | None = None,
@@ -763,6 +790,7 @@ def _flash_attention_forward(
     block_table: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
+    qv: torch.Tensor | None = None,
     **kwargs,
 ):
     """
@@ -783,6 +811,10 @@ def _flash_attention_forward(
             position of padding tokens and 1 for the position of non-padding tokens.
         attn_implementation (`str`, *optional*):
             The attention implementation to use. If None, will default to the one based on the environment.
+        qv (`torch.Tensor`, *optional*):
+            Only used in MLA models when attention is computed on compressed KV latents: `qv` are extra query states
+            with the head dimension of the values, scored against the values and added to the attention scores. Not
+            supported with a block table yet.
     """
     (
         (flash_fn, flash_varlen_fn, flash_kvcache_fn, pad_fn, unpad_fn),
@@ -820,6 +852,8 @@ def _flash_attention_forward(
 
     # There is a block table: we use the paged flash function to compute attention and update the cache
     if is_fa_with_paged_kwargs:
+        if qv is not None:
+            raise ValueError("`qv` is not supported with a block table: MLA layers must expand their latents.")
         # Flash paged happens in [seq_len, 1, num_heads, head_dim] format to match the cache
         q, k, v = (x.reshape(-1, 1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
         # NOTE: here k.size(0) is the number of sequences because this is decode only (for now)
@@ -834,9 +868,10 @@ def _flash_attention_forward(
     # Contains at least one padding token in the sequence: unpad compute cu_seqlen and max_length from attention mask
     if attention_mask is not None:
         q, k, v, indices_q, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _upad_input(
-            query_states, key_states, value_states, attention_mask, query_length, unpad_fn
+            query_states, key_states, value_states, attention_mask, query_length, unpad_fn, is_causal=is_causal
         )
-        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k)
+        qv = _index_first_axis(qv, indices_q) if qv is not None else None
+        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
         out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
         out = out[0] if isinstance(out, tuple) else out
         return pad_fn(out, indices_q, batch_size, query_length)
@@ -844,7 +879,8 @@ def _flash_attention_forward(
     # Padding free (i.e. sequences flattened into one total sequence) and cu_seqlen and max_length are provided
     if is_fa_with_varlen_kwargs:
         q, k, v = (x.reshape(-1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
-        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k)
+        qv = qv.reshape(-1, *qv.shape[-2:]) if qv is not None else None
+        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
         out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
         out = out[0] if isinstance(out, tuple) else out
         return out.view(batch_size, -1, *out.shape[-2:])
@@ -855,11 +891,12 @@ def _flash_attention_forward(
         q, k, v, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _prepare_from_posids(
             query_states, key_states, value_states, position_ids
         )
-        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k)
+        qv = qv.reshape(-1, *qv.shape[-2:]) if qv is not None else None
+        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
         out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
         out = out[0] if isinstance(out, tuple) else out
         return out.view(batch_size, -1, *out.shape[-2:])
 
     # Padding free and same sequence lengths: we can run flash (no varlen)
-    out = flash_fn(query_states, key_states, value_states, **flash_kwargs_fn())
+    out = flash_fn(query_states, key_states, value_states, **flash_kwargs_fn(qv=qv))
     return out[0] if isinstance(out, tuple) else out
