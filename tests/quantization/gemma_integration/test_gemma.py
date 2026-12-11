@@ -43,7 +43,7 @@ MODEL_ID = ""
 
 class GemmaQuantizationConfigTest(unittest.TestCase):
     def test_to_dict_round_trip(self):
-        cfg = GemmaQuantizationConfig(num_bits=8, quantize_embeddings=True)
+        cfg = GemmaQuantizationConfig(num_bits=8, quantize_embeddings=True, quantize_experts=True)
         d = cfg.to_dict()
         for key, value in d.items():
             self.assertEqual(getattr(cfg, key), value)
@@ -69,6 +69,40 @@ class ReplaceWithQuantLayersTest(unittest.TestCase):
         replace_with_quant_layers(model, quantization_config=cfg)
         self.assertIsInstance(model.lin, QuantizedLinear)
         self.assertIsInstance(model.emb, QuantizedEmbedding)
+
+    def test_replaces_gemma4_text_experts(self):
+        from transformers.integrations.gemma_quant import (
+            QuantizedGemma4TextExperts,
+            replace_with_quant_layers,
+        )
+
+        class Gemma4TextExperts(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.num_experts = 4
+                self.hidden_dim = 16
+                self.intermediate_dim = 8
+                self.act_fn = torch.nn.functional.gelu
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.experts = Gemma4TextExperts()
+
+        # Default quantize_experts=False leaves experts untouched.
+        model_default = Model()
+        replace_with_quant_layers(model_default, quantization_config=GemmaQuantizationConfig(num_bits=4))
+        self.assertIsInstance(model_default.experts, Gemma4TextExperts)
+
+        # quantize_experts=True replaces Gemma4TextExperts with QuantizedGemma4TextExperts.
+        model_quant = Model()
+        replace_with_quant_layers(
+            model_quant, quantization_config=GemmaQuantizationConfig(num_bits=4, quantize_experts=True)
+        )
+        self.assertIsInstance(model_quant.experts, QuantizedGemma4TextExperts)
+        self.assertEqual(model_quant.experts.num_bits, 4)
+        self.assertEqual(tuple(model_quant.experts.gate_up_proj.shape), (4, 16, 8))
+        self.assertEqual(tuple(model_quant.experts.down_proj.shape), (4, 16, 4))
 
 
 class GemmaQuantizerLoadingTest(unittest.TestCase):
