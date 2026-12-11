@@ -2423,7 +2423,7 @@ class ProcessorMixin(PushToHubMixin):
         self,
         conversation: list[dict[str, str]] | list[list[dict[str, str]]],
         chat_template: str | None = None,
-        tools: list[dict] | None = None,
+        tools: list[dict | Callable] | list[list[dict | Callable] | None] | None = None,
         documents: list[dict[str, str]] | None = None,
         add_generation_prompt: bool = False,
         continue_final_message: bool | str = False,
@@ -2460,6 +2460,9 @@ class ProcessorMixin(PushToHubMixin):
             chat_template (`Optional[str]`, *optional*):
                 The Jinja template to use for formatting the conversation. If not provided, the tokenizer's
                 chat template is used.
+            tools (`list[Union[Dict, Callable]]`, *optional*):
+                The tools that will be accessible to the model, see the tokenizer's `apply_chat_template`. When
+                `conversation` is a batch, `tools` can also hold one list of tools (or `None`) per conversation.
             sanitize_control_tokens (`bool`, *optional*):
                 Whether to encode the control tokens found in the conversation, tools, documents and the template
                 variables passed as `**kwargs` as plain text, so that user input can't write them, nor mm placeholders.

@@ -761,9 +761,43 @@ def _plain_template_data(value: Any) -> Any:
         return f"<{type(value).__name__}>"
 
 
+def _tools_per_conversation(tools: list | None, num_conversations: int) -> list | None:
+    """
+    The tools of each conversation when `tools` gives one list of tools (or `None`) per conversation, or `None` when
+    `tools` is a single list shared by all the conversations. A tool is never a list or `None`, so the two can't be
+    confused.
+    """
+    if not tools or not all(tool is None or isinstance(tool, (list, tuple)) for tool in tools):
+        return None
+    if len(tools) != num_conversations:
+        raise ValueError(
+            f"`tools` has {len(tools)} lists of tools for {num_conversations} conversations. Pass one list of tools (or "
+            "`None`) per conversation, or a single list of tools shared by all of them."
+        )
+    return tools
+
+
+def _tool_schemas(tools: list[dict | Callable] | None) -> list[dict] | None:
+    # We accept either JSON schemas or functions for tools. If we get functions, we convert them to schemas
+    if tools is None:
+        return None
+    tool_schemas = []
+    for tool in tools:
+        if isinstance(tool, dict):
+            tool_schemas.append(tool)
+        elif isfunction(tool) or inspect.ismethod(tool):
+            tool_schemas.append(get_json_schema(tool))
+        else:
+            raise ValueError(
+                "Tools should either be a JSON schema, or a callable function with type hints "
+                "and a docstring suitable for auto-conversion to a schema."
+            )
+    return _plain_template_data(tool_schemas)
+
+
 def render_jinja_template(
     conversations: list[ChatType],
-    tools: list[dict | Callable] | None = None,
+    tools: list[dict | Callable] | list[list[dict | Callable] | None] | None = None,
     documents: ChatType | None = None,
     chat_template: str | None = None,
     return_assistant_tokens_mask: bool = False,
@@ -779,36 +813,26 @@ def render_jinja_template(
     # Compilation function uses a cache to avoid recompiling the same template
     compiled_template = _compile_jinja_template(chat_template)
 
-    # We accept either JSON schemas or functions for tools. If we get functions, we convert them to schemas
-    if tools is not None:
-        tool_schemas = []
-        for tool in tools:
-            if isinstance(tool, dict):
-                tool_schemas.append(tool)
-            elif isfunction(tool) or inspect.ismethod(tool):
-                tool_schemas.append(get_json_schema(tool))
-            else:
-                raise ValueError(
-                    "Tools should either be a JSON schema, or a callable function with type hints "
-                    "and a docstring suitable for auto-conversion to a schema."
-                )
+    # Tools are shared by all the conversations, or given per conversation
+    if (tools_per_conversation := _tools_per_conversation(tools, len(conversations))) is not None:
+        tool_schemas = [_tool_schemas(conversation_tools) for conversation_tools in tools_per_conversation]
     else:
-        tool_schemas = None
+        tool_schemas = [_tool_schemas(tools)] * len(conversations)
 
     if documents is not None:
         for document in documents:
             if not isinstance(document, dict):
                 raise TypeError("Documents should be a list of dicts with 'title' and 'text' keys!")
 
-    # Everything the template can see goes through `_plain_template_data`. The conversations are converted below.
-    tool_schemas = _plain_template_data(tool_schemas)
+    # Everything the template can see goes through `_plain_template_data`. The tools are converted in `_tool_schemas`
+    # and the conversations below.
     documents = _plain_template_data(documents)
     kwargs = _plain_template_data(kwargs)
 
     rendered = []
     all_generation_indices = []
     continue_final_message_tag = "CONTINUE_FINAL_MESSAGE_TAG "
-    for chat in conversations:
+    for chat, chat_tool_schemas in zip(conversations, tool_schemas):
         if hasattr(chat, "messages"):
             # Indicates it's a Conversation object
             chat = chat.messages
@@ -854,7 +878,7 @@ def render_jinja_template(
             rendered_chat, generation_indices = _render_with_assistant_indices(
                 compiled_template=compiled_template,
                 messages=chat,
-                tools=tool_schemas,
+                tools=chat_tool_schemas,
                 documents=documents,
                 add_generation_prompt=add_generation_prompt,
                 **kwargs,
@@ -863,7 +887,7 @@ def render_jinja_template(
         else:
             rendered_chat = compiled_template.render(
                 messages=chat,
-                tools=tool_schemas,
+                tools=chat_tool_schemas,
                 documents=documents,
                 add_generation_prompt=add_generation_prompt,
                 **kwargs,
