@@ -1085,8 +1085,8 @@ class Glm5NextTextIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_len, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+        # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
         scores = F.relu(scores * self.softmax_scale)
 
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
