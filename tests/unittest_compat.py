@@ -31,6 +31,9 @@ _test_case = unittest.TestCase()
 
 _DELEGATED_PREFIXES = ("assert", "fail", "skipTest", "subTest")
 
+# All the `unittest.TestCase` attribute names, to detect the ones not provided by `UnittestCompatMixin`
+_UNITTEST_TESTCASE_ATTRS = frozenset(dir(unittest.TestCase))
+
 
 class UnittestCompatMixin:
     def __init_subclass__(cls, **kwargs):
@@ -67,7 +70,7 @@ class UnittestCompatMixin:
         # pytest's `subtests` fixture, progressively along with the rest of the shared test code.
         if name.startswith(_DELEGATED_PREFIXES):
             return getattr(_test_case, name)
-        if hasattr(unittest.TestCase, name):
+        if name in _UNITTEST_TESTCASE_ATTRS:
             raise AttributeError(
                 f"{type(self).__name__}.{name}: unittest-only API not provided by `UnittestCompatMixin` (see "
                 "`tests/unittest_compat.py`); migrate the caller to plain pytest or extend the bridge."
