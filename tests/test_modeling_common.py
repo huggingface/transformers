@@ -790,6 +790,27 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             else:
                 torch.testing.assert_close(first, second, msg="Running save/load and forward yields different results")
 
+    def test_gradient_checkpointing_with_cache_warns(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+
+        for model_class in self.all_generative_model_classes:
+            if not model_class.supports_gradient_checkpointing:
+                continue
+
+            model = model_class(copy.deepcopy(config)).to(torch_device)
+            model.activation_checkpointing_enable()
+
+            logger = logging.get_logger("transformers")
+            logger.warning_once.cache_clear()
+            inputs_dict["use_cache"] = True
+
+            with CaptureLogger(logger) as cl:
+                model(**inputs_dict)
+            self.assertIn(
+                "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`", cl.out
+            )
+            logger.warning_once.cache_clear()
+
     def test_enable_input_require_grads_with_gradient_checkpointing(self):
         if not getattr(self.model_tester, "is_training", False):
             self.skipTest(reason="ModelTester is not configured to run training tests")
