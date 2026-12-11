@@ -353,7 +353,12 @@ class ExportedModelTest(unittest.TestCase):
             exported.save_pretrained(directory)
             for name, runtime in (
                 ("fresh", exported.to(device)),
-                ("from_pretrained", ExportedModel.from_pretrained(directory, device=device)),
+                (
+                    "from_pretrained",
+                    ExportedModel.from_pretrained(
+                        directory, device=device, trust_remote_code=exporter.requires_trust_remote_code
+                    ),
+                ),
             ):
                 with self.subTest(name):
                     # Inputs the trace never saw are dropped, as when passing a processor's whole output.
@@ -421,6 +426,25 @@ class ExportedModelTest(unittest.TestCase):
                 ExportedModel.from_pretrained(directory, revison="main")
             with self.assertRaisesRegex(ValueError, "either `device` or `providers`"):
                 ExportedModel.from_pretrained(directory, device="cpu", providers=providers)
+
+    @require_onnxscript
+    @require_onnxruntime
+    @require_torch_gpu
+    @pytest.mark.onnx_export_test
+    def test_onnx_cuda_follows_torch_float32_matmul_precision(self):
+        """ONNX Runtime's CUDA provider uses TF32 for float32 matmuls only when torch does, so its outputs match."""
+        from transformers.exporters import OnnxConfig, OnnxExporter
+
+        model, inputs = self._model_and_inputs()
+        exported = OnnxExporter().export(model, copy.deepcopy(inputs), OnnxConfig(dynamic=True))
+        precision = torch.get_float32_matmul_precision()
+        try:
+            for torch_precision, use_tf32 in (("highest", "0"), ("high", "1")):
+                torch.set_float32_matmul_precision(torch_precision)
+                session = exported.to("cuda").runners["model"].session
+                self.assertEqual(session.get_provider_options()["CUDAExecutionProvider"]["use_tf32"], use_tf32)
+        finally:
+            torch.set_float32_matmul_precision(precision)
 
     @require_onnxscript
     @require_onnxruntime
@@ -507,7 +531,9 @@ class ExportedModelTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             exported.save_pretrained(directory)
             torch.utils._pytree._deregister_pytree_node(DynamicCache)
-            outputs = ExportedModel.from_pretrained(directory, device="cpu")(**inputs)
+            outputs = ExportedModel.from_pretrained(
+                directory, device="cpu", trust_remote_code=exporter.requires_trust_remote_code
+            )(**inputs)
         self.assertIsInstance(outputs.cache, DynamicCache)
 
     @pytest.mark.torch_export_test
@@ -527,9 +553,9 @@ class ExportedModelTest(unittest.TestCase):
     def _check_runs_non_tensor_outputs(self, exporter, config):
         """Outputs that are no graph outputs come back as the model returned them, also once saved and loaded: the
         `None`s of hidden states asked for by layer index (`output_hidden_states=[2]`), MaskFormer-Swin's spatial
-        sizes."""
+        sizes. A field set after the output is built (Chameleon's `pooler_output`) keeps its tensor."""
         from transformers.exporters import ExportedModel
-        from transformers.modeling_outputs import BaseModelOutput
+        from transformers.modeling_outputs import BaseModelOutputWithPooling
 
         class NonTensorOutputs(torch.nn.Module):
             def __init__(self):
@@ -538,9 +564,11 @@ class ExportedModelTest(unittest.TestCase):
 
             def forward(self, hidden_states):
                 hidden_states = hidden_states * self.scale
-                return BaseModelOutput(
+                outputs = BaseModelOutputWithPooling(
                     last_hidden_state=hidden_states, hidden_states=(None, (4, 5), hidden_states + 1)
                 )
+                outputs.pooler_output = hidden_states.mean(-1)
+                return outputs
 
         model, inputs = NonTensorOutputs().eval(), {"hidden_states": torch.randn(4, 5)}
         with torch.no_grad():
@@ -555,6 +583,7 @@ class ExportedModelTest(unittest.TestCase):
                 self.assertEqual(outputs.hidden_states[:2], (None, (4, 5)))
                 torch.testing.assert_close(outputs.hidden_states[2], expected.hidden_states[2])
                 torch.testing.assert_close(outputs.last_hidden_state, expected.last_hidden_state)
+                torch.testing.assert_close(outputs.pooler_output, expected.pooler_output)
 
     @require_onnxscript
     @require_onnxruntime

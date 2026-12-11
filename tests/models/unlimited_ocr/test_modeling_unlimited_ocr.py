@@ -15,6 +15,8 @@
 
 import unittest
 
+import pytest
+
 from transformers import (
     AutoProcessor,
     UnlimitedOcrConfig,
@@ -23,6 +25,7 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    require_flash_attn,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -47,6 +50,7 @@ if is_torch_available():
         UnlimitedOcrTextConfig,
         UnlimitedOcrVisionConfig,
     )
+    from transformers.models.unlimited_ocr.modeling_unlimited_ocr import create_reference_sliding_window_causal_mask
 
 if is_vision_available():
     from transformers.image_utils import load_image
@@ -59,43 +63,41 @@ class UnlimitedOcrVisionText2TextModelTester(VLMModelTester):
     text_config_class = UnlimitedOcrTextConfig
     vision_config_class = UnlimitedOcrVisionConfig
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("num_image_tokens", 7)
-        kwargs.setdefault("image_token_id", 1)
-        kwargs.setdefault("image_size", 16)
-        kwargs.setdefault("hidden_size", 128)
-        kwargs.setdefault("intermediate_size", 256)
-        kwargs.setdefault("num_hidden_layers", 2)
-        kwargs.setdefault("num_attention_heads", 4)
-        kwargs.setdefault("num_key_value_heads", 4)
-        kwargs.setdefault("hidden_act", "silu")
-        kwargs.setdefault("max_position_embeddings", 512)
-        kwargs.setdefault("tie_word_embeddings", False)
-        kwargs.setdefault("bos_token_id", 2)
-        kwargs.setdefault("eos_token_id", 3)
-        kwargs.setdefault("pad_token_id", 4)
-        kwargs.setdefault("n_routed_experts", 8)
-        kwargs.setdefault("n_shared_experts", 1)
-        kwargs.setdefault("mlp_layer_types", ["dense", "sparse"])
-        kwargs.setdefault("moe_intermediate_size", 64)
-        kwargs.setdefault("num_experts_per_tok", 2)
-        kwargs.setdefault("sliding_window", 4)
-
-        kwargs.setdefault("vision_sam_hidden_size", 32)
-        kwargs.setdefault("vision_sam_output_channels", 16)
-        kwargs.setdefault("vision_sam_image_size", 16)
-        kwargs.setdefault("vision_sam_patch_size", 2)
-        kwargs.setdefault("vision_sam_hidden_act", "gelu")
-        kwargs.setdefault("vision_sam_mlp_ratio", 4.0)
-        kwargs.setdefault("vision_sam_mlp_dim", 128)
-        kwargs.setdefault("vision_sam_window_size", 4)
-        kwargs.setdefault("vision_sam_global_attn_indexes", [1])
-        kwargs.setdefault("vision_sam_downsample_channels", [32, 64])
-
-        kwargs.setdefault("vision_encoder_hidden_size", 64)
-        kwargs.setdefault("vision_encoder_intermediate_size", 128)
-        kwargs.setdefault("vision_encoder_rms_norm_eps", 1.0)
-        super().__init__(parent, **kwargs)
+    small_config_overrides = {
+        "num_image_tokens": 7,
+        "image_token_id": 1,
+        "image_size": 16,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "hidden_act": "silu",
+        "max_position_embeddings": 512,
+        "tie_word_embeddings": False,
+        "bos_token_id": 2,
+        "eos_token_id": 3,
+        "pad_token_id": 4,
+        "n_routed_experts": 8,
+        "n_shared_experts": 1,
+        "mlp_layer_types": ["dense", "sparse"],
+        "moe_intermediate_size": 64,
+        "num_experts_per_tok": 2,
+        "sliding_window": 4,
+        "vision_sam_hidden_size": 32,
+        "vision_sam_output_channels": 16,
+        "vision_sam_image_size": 16,
+        "vision_sam_patch_size": 2,
+        "vision_sam_hidden_act": "gelu",
+        "vision_sam_mlp_ratio": 4.0,
+        "vision_sam_mlp_dim": 128,
+        "vision_sam_window_size": 4,
+        "vision_sam_global_attn_indexes": [1],
+        "vision_sam_downsample_channels": [32, 64],
+        "vision_encoder_hidden_size": 64,
+        "vision_encoder_intermediate_size": 128,
+        "vision_encoder_rms_norm_eps": 1.0,
+    }
 
 
 @require_torch
@@ -230,6 +232,27 @@ class UnlimitedOcrModelTest(VLMModelTest, unittest.TestCase):
 
     def test_manual_forward_static_cache(self):
         self._check_manual_forward_cache(cache_implementation="static")
+
+    @require_flash_attn
+    @require_torch_accelerator
+    @pytest.mark.flash_attn_test
+    def test_flash_attention_raises_on_several_tokens_after_prefill(self):
+        # Flash Attention attends to the whole forward, so it cannot apply the window to several tokens after the prefill
+        config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+        model = UnlimitedOcrForConditionalGeneration(config).to(torch_device).eval()
+        cache = DynamicCache(config=config.get_text_config())
+        with torch.no_grad():
+            model(input_ids=inputs_dict["input_ids"], cache=cache, use_cache=True)
+
+        text_config = config.get_text_config()
+        text_config._attn_implementation = "flash_attention_2"
+        inputs_embeds = torch.zeros(inputs_dict["input_ids"].shape[0], 2, text_config.hidden_size, device=torch_device)
+        with self.assertRaisesRegex(ValueError, "Flash Attention cannot handle mask overlays"):
+            create_reference_sliding_window_causal_mask(text_config, inputs_embeds, attention_mask=None, cache=cache)
+        # A single token after the prefill only sees the prefill and the last window kept in the cache
+        create_reference_sliding_window_causal_mask(
+            text_config, inputs_embeds[:, :1], attention_mask=None, cache=cache
+        )
 
     def test_generate_cache_chunked_prefill(self):
         """Test that a chunked prefill keeps all prompt tokens as prefill, not only the first chunk."""

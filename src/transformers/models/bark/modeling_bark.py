@@ -99,7 +99,6 @@ class BarkSelfAttention(nn.Module):
             bias = torch.tril(torch.ones((block_size, block_size), dtype=bool)).view(1, 1, block_size, block_size)
             self.bias = nn.Buffer(bias)
 
-    # Copied from transformers.models.gpt_neo.modeling_gpt_neo.GPTNeoSelfAttention._split_heads
     def _split_heads(self, tensor, num_heads, attn_head_size):
         """
         Splits hidden_size dim into attn_head_size and num_heads
@@ -463,6 +462,7 @@ class BarkCausalModel(BarkPreTrainedModel, GenerationMixin):
             config=self.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
+            cache=cache,
         )
 
         hidden_states = self.drop(inputs_embeds + position_embeds)

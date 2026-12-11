@@ -14,9 +14,14 @@
 
 import unittest
 
+import pytest
+from parameterized import parameterized
+
 from transformers.testing_utils import (
     is_torch_available,
+    require_flash_attn,
     require_torch,
+    require_torch_accelerator,
     require_torch_greater_or_equal,
     torch_device,
 )
@@ -31,11 +36,13 @@ if is_torch_available():
     from transformers import DynamicCache, LlamaConfig, Qwen3NextConfig, StaticCache
     from transformers.cache_utils import DynamicSlidingWindowLayer
     from transformers.masking_utils import (
+        bidirectional_mask_function,
         create_bidirectional_mask,
         create_causal_mask,
         create_chunked_causal_mask,
         create_masks_for_generate,
         create_recurrent_attention_mask,
+        create_sliding_window_causal_mask,
         find_packed_sequence_indices,
     )
 
@@ -400,6 +407,48 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
 
         self.assertTrue((chunked_attention_mask == EXPECTED_CHUNKED_MASK).all())
 
+    def _assert_packed_blockwise_overlay_preserves_isolation(self, mask_fn):
+        config = LlamaConfig()
+        config._attn_implementation = "sdpa"
+        config.sliding_window = 4
+        config.attention_chunk_size = 3
+
+        position_ids = torch.tensor([[0, 1, 2, 0, 1, 2]])
+        # The two samples reuse block id 0 at different offsets: A = [txt, img, img], B = [img, img, txt]
+        block_ids = torch.tensor([[-1, 0, 0, 0, 0, -1]])
+
+        # fmt: off
+        EXPECTED = torch.tensor(
+             [[[[1, 0, 0, 0, 0, 0],
+                [1, 1, 1, 0, 0, 0],
+                [1, 1, 1, 0, 0, 0],
+                [0, 0, 0, 1, 1, 0],
+                [0, 0, 0, 1, 1, 0],
+                [0, 0, 0, 1, 1, 1]]]],
+            dtype=torch.bool,
+        )
+        # fmt: on
+
+        mask = mask_fn(
+            config=config,
+            inputs_embeds=torch.zeros(1, 6, config.hidden_size),
+            attention_mask=None,
+            past_key_values=None,
+            position_ids=position_ids,
+            block_sequence_ids=block_ids,
+            allow_is_causal_skip=False,
+        )
+        self.assertTrue(torch.equal(mask, EXPECTED))
+
+    def test_packed_blockwise_overlay_causal(self):
+        self._assert_packed_blockwise_overlay_preserves_isolation(create_causal_mask)
+
+    def test_packed_blockwise_overlay_sliding_window(self):
+        self._assert_packed_blockwise_overlay_preserves_isolation(create_sliding_window_causal_mask)
+
+    def test_packed_blockwise_overlay_chunked(self):
+        self._assert_packed_blockwise_overlay_preserves_isolation(create_chunked_causal_mask)
+
     @staticmethod
     def _run_bidirectional_mask(mask_fn, attn_implementation):
         def run_mask_creation(mask_fn, config, inputs_embeds, encoder_mask, cross_mask, encoder_hidden_states):
@@ -488,6 +537,19 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
 
         self.assertTrue(padded_mask[0] is not None)
         self.assertTrue(padded_mask[1] is not None)
+
+    @require_flash_attn
+    @require_torch_accelerator
+    @pytest.mark.flash_attn_test
+    @parameterized.expand([(create_causal_mask,), (create_bidirectional_mask,), (create_sliding_window_causal_mask,)])
+    def test_flash_attention_raises_on_mask_overlay(self, mask_fn):
+        # Flash Attention only receives the padding mask, so it would silently drop the overlay
+        config = LlamaConfig(sliding_window=4, attn_implementation="flash_attention_2")
+        inputs_embeds = torch.zeros(1, 8, 16)
+        with self.assertRaisesRegex(ValueError, "Flash Attention cannot handle mask overlays"):
+            mask_fn(
+                config, inputs_embeds, attention_mask=None, cache=None, or_mask_function=bidirectional_mask_function
+            )
 
     def test_recurrent_mask_kept_on_continued_multi_token_forward(self):
         """
@@ -602,3 +664,44 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         # This must be correct
         self.assertEqual(causal_mask.shape, (1, 1, 1, prefill_size + 1))
         self.assertTrue(causal_mask.all())
+
+    def test_build_selection_mask(self):
+        from transformers.masking_utils import build_selection_mask
+
+        # Standard selection with -1 padding, out-of-range indices, duplicates, and boundary indices
+        topk_indices = torch.tensor(
+            [
+                [
+                    [0, 2, 2, -1, 10],  # col 0 valid + duplicate + invalid
+                    [3, -1, -5, 8, 3],  # col 0 absent + out-of-range (kv_length) + duplicates
+                    [-1, -1, 8, 9, -2],  # all invalid
+                ]
+            ],
+            dtype=torch.int32,
+        )
+        mask = build_selection_mask(topk_indices, kv_length=8)
+        expected = torch.tensor(
+            [
+                [
+                    [True, False, True, False, False, False, False, False],
+                    [False, False, False, True, False, False, False, False],
+                    [False, False, False, False, False, False, False, False],
+                ]
+            ],
+            dtype=torch.bool,
+        )
+        self.assertEqual(mask.dtype, torch.bool)
+        self.assertTrue(mask.is_contiguous())
+        self.assertTrue(torch.equal(mask, expected))
+
+        # Edge cases: kv_length == 0, kv_length == 1 (with/without 0), and empty selection dimension
+        empty_kv = build_selection_mask(topk_indices, kv_length=0)
+        self.assertEqual(empty_kv.shape, (1, 3, 0))
+        self.assertEqual(empty_kv.dtype, torch.bool)
+
+        kv1 = build_selection_mask(torch.tensor([[[-1, 0, 2], [-1, -1, 2]]], dtype=torch.int32), kv_length=1)
+        self.assertTrue(torch.equal(kv1, torch.tensor([[[True], [False]]], dtype=torch.bool)))
+
+        empty_k = build_selection_mask(torch.empty((2, 4, 0), dtype=torch.int32), kv_length=5)
+        self.assertEqual(empty_k.shape, (2, 4, 5))
+        self.assertFalse(empty_k.any().item())

@@ -42,9 +42,10 @@ from ...vision_utils import (
     get_vision_interpolation_indices_and_weights,
     get_vision_position_ids,
 )
+from ..aria.modeling_aria import AriaCausalLMOutputWithPast, AriaModelOutputWithPast
 from ..auto import AutoConfig, AutoModel
-from ..glm4v.modeling_glm4v import Glm4vForConditionalGeneration, Glm4vVisionRotaryEmbedding
-from ..llava.modeling_llava import LlavaCausalLMOutputWithPast, LlavaModelOutputWithPast
+from ..glm4v.modeling_glm4v import Glm4vForConditionalGeneration
+from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import (
     Qwen2VLPreTrainedModel,
     Qwen2VLVisionBlock,
@@ -199,11 +200,11 @@ class Kimi_K25Config(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-class Kimi_K25ModelOutputWithPast(LlavaModelOutputWithPast):
+class Kimi_K25ModelOutputWithPast(AriaModelOutputWithPast):
     pass
 
 
-class Kimi_K25CausalLMOutputWithPast(LlavaCausalLMOutputWithPast):
+class Kimi_K25CausalLMOutputWithPast(AriaCausalLMOutputWithPast):
     pass
 
 
@@ -267,7 +268,7 @@ class Kimi_K25VisionPatchEmbed(nn.Module):
         return hidden_states
 
 
-class Kimi_K25VisionRotaryEmbedding(Glm4vVisionRotaryEmbedding):
+class Kimi_K25VisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
     def recomposition_frequencies(self, freq):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
@@ -407,6 +408,8 @@ class Kimi_K25VisionModel(Kimi_K25PreTrainedModel):
         destination_index, frame_weight, num_merged_tokens = get_vision_temporal_merge_index(
             grid_thw, kernel_height, kernel_width, kwargs=kwargs
         )
+        destination_index = destination_index.to(hidden_states.device)
+        frame_weight = frame_weight.to(hidden_states.device)
         kernel_size = kernel_height * kernel_width
         pooled_states = hidden_states.new_zeros(
             num_merged_tokens * kernel_size, hidden_states.shape[-1], dtype=torch.float32
@@ -625,10 +628,7 @@ class Kimi_K25Model(Kimi_K25PreTrainedModel):
             **kwargs,
         )
         return Kimi_K25ModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
+            **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
         )
 
 
@@ -723,6 +723,9 @@ class Kimi_K25ForConditionalGeneration(Glm4vForConditionalGeneration):
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
+            router_logits=outputs.router_logits,
         )
 
     def _prepare_position_ids_for_generation(self, **kwargs):
@@ -807,8 +810,8 @@ class Kimi_K25Processor(Qwen2VLProcessor):
         merged_kwargs = self._merge_kwargs(**kwargs)
         vision_data = {}
         if image_sizes is not None:
-            images_kwargs = merged_kwargs["images_kwargs"]
-            merge_size = images_kwargs.get("merge_size", None) or self.image_processor.merge_size
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(**merged_kwargs["images_kwargs"])
+            merge_size = images_kwargs["merge_size"]
 
             num_image_patches = [
                 self.image_processor.get_number_of_image_patches(*image_size, images_kwargs)
@@ -818,11 +821,9 @@ class Kimi_K25Processor(Qwen2VLProcessor):
             vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
 
         if video_sizes is not None:
-            videos_kwargs = merged_kwargs["videos_kwargs"]
-            merge_size = videos_kwargs.get("merge_size", None) or self.video_processor.merge_size
-            temporal_patch_size = (
-                videos_kwargs.get("temporal_patch_size", None) or self.video_processor.temporal_patch_size
-            )
+            videos_kwargs = self.video_processor._merge_and_standardize_kwargs(**merged_kwargs["videos_kwargs"])
+            merge_size = videos_kwargs["merge_size"]
+            temporal_patch_size = videos_kwargs["temporal_patch_size"]
             num_video_patches = [
                 self.video_processor.get_num_of_video_patches(*video_size, videos_kwargs) for video_size in video_sizes
             ]

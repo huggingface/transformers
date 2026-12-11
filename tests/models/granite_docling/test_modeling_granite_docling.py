@@ -14,6 +14,7 @@
 """Testing suite for the PyTorch GraniteDocling model."""
 
 import unittest
+from unittest import mock
 
 from huggingface_hub import hf_hub_download
 
@@ -23,6 +24,7 @@ from transformers import (
     GraniteDoclingForConditionalGeneration,
     GraniteDoclingModel,
     is_torch_available,
+    is_vision_available,
 )
 from transformers.image_utils import load_image
 from transformers.testing_utils import (
@@ -32,13 +34,16 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor, ids_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
 if is_torch_available():
     import torch
+
+if is_vision_available():
+    from PIL import Image
 
 
 def _concat_features(features):
@@ -52,28 +57,35 @@ class GraniteDoclingModelTester(VLMModelTester):
     config_class = GraniteDoclingConfig
     conditional_generation_class = GraniteDoclingForConditionalGeneration
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("batch_size", 7)  # fixes unwanted conversions during sdpa vs eager tests (forces bsz==7)
-        kwargs.setdefault("hidden_size", 64)
-        kwargs.setdefault("out_hidden_size", kwargs["hidden_size"])
-        kwargs.setdefault("intermediate_size", 37)
-        kwargs.setdefault("shared_intermediate_size", 37)
-        kwargs.setdefault("num_hidden_layers", 2)
-        kwargs.setdefault("num_attention_heads", 4)
-        kwargs.setdefault("num_key_value_heads", 2)
-        # The checkpoint defaults scale attention scores by 1/64; keep the usual 1/sqrt(head_dim) for the tiny model
-        kwargs.setdefault("attention_multiplier", (kwargs["hidden_size"] // kwargs["num_attention_heads"]) ** -0.5)
+    small_config_overrides = {
+        # fixes unwanted conversions during sdpa vs eager tests (forces bsz==7)
+        "batch_size": 7,
+        "hidden_size": 64,
+        "intermediate_size": 37,
+        "shared_intermediate_size": 37,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
         # A 16x16 tile with 4x4 patches gives 16 patch tokens per tile; pixel shuffling by 2 leaves 4 image tokens
         # on the coarse path, which the shared tests take, and 16 on the fine path.
-        kwargs.setdefault("image_size", 16)
-        kwargs.setdefault("patch_size", 4)
-        kwargs.setdefault("scale_factor", 2)
-        kwargs.setdefault("num_image_tokens", 4)
-        kwargs.setdefault("num_tiles", 1)
-        kwargs.setdefault("seq_length", 7 + 4 * kwargs["num_image_tokens"])
-        kwargs.setdefault("deepstack_visual_indexes", [1])
-        kwargs.setdefault("density_router_hidden_size", 8)
-        super().__init__(parent, **kwargs)
+        "image_size": 16,
+        "patch_size": 4,
+        "scale_factor": 2,
+        "num_image_tokens": 4,
+        "num_tiles": 1,
+        "deepstack_visual_indexes": [1],
+        "density_router_hidden_size": 8,
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values.setdefault("out_hidden_size", values["hidden_size"])
+        # The checkpoint defaults scale attention scores by 1/64; keep the usual 1/sqrt(head_dim) for the tiny model
+        values.setdefault("attention_multiplier", (values["hidden_size"] // values["num_attention_heads"]) ** -0.5)
+        if "seq_length" not in kwargs:
+            values["seq_length"] = 7 + 4 * values["num_image_tokens"]
+        return values
 
     def create_pixel_values(self, batch_size: int | None = None):
         batch_size = batch_size if batch_size is not None else self.batch_size
@@ -89,7 +101,7 @@ class GraniteDoclingModelTester(VLMModelTester):
         return input_ids
 
     def get_additional_inputs(self, config, input_ids, pixel_values, batch_size=None):
-        # As from the processor: every tile is real and the batch takes the coarse path (no `tile_fine_mask`)
+        # As from the processor: every tile is real and the batch takes the coarse path
         pixel_attention_mask = torch.ones(pixel_values.shape[:2], dtype=torch.bool, device=pixel_values.device)
         router_labels = torch.zeros(pixel_values.shape[0], dtype=torch.float32)
         router_labels[0] = 1.0
@@ -122,9 +134,7 @@ class GraniteDoclingModelTest(VLMModelTest, unittest.TestCase):
 
         with torch.no_grad():
             coarse = model.get_image_features(pixel_values, pixel_attention_mask)
-            fine = model.get_image_features(
-                pixel_values, pixel_attention_mask, tile_fine_mask=torch.ones(batch_size, dtype=torch.bool)
-            )
+            fine = model.get_image_features(pixel_values, pixel_attention_mask, fine_route=True)
 
         # One tensor per sample, four times as many image tokens per tile on the fine path
         self.assertEqual(len(coarse.pooler_output), batch_size)
@@ -183,6 +193,25 @@ class GraniteDoclingModelTest(VLMModelTest, unittest.TestCase):
         self.assertIsNone(outputs.router_logits)
         self.assertTrue(torch.isfinite(outputs.loss))
 
+    def test_auto_fine_route(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        inputs_dict.pop("router_labels")
+        model = GraniteDoclingForConditionalGeneration(config).to(torch_device).eval()
+        batch_size, seq_length = inputs_dict["input_ids"].shape
+        # The router sends the first sample to the fine path and the others to the coarse path
+        router_logits = torch.full((batch_size,), -8.0, device=torch_device)
+        router_logits[0] = 8.0
+
+        with mock.patch.object(model.model.density_router, "forward", return_value=router_logits), torch.no_grad():
+            outputs = model(**inputs_dict, fine_route="auto")
+            generated = model.generate(**inputs_dict, fine_route="auto", max_new_tokens=2, min_new_tokens=2)
+
+        # The first sample reads four image tokens for each image token of the prompt
+        routed_length = seq_length + 3 * self.model_tester.num_image_tokens
+        self.assertEqual(outputs.image_outputs.fine_route_mask.tolist(), [True] + [False] * (batch_size - 1))
+        self.assertEqual(outputs.logits.shape[:2], (batch_size, routed_length))
+        self.assertEqual(generated.shape, (batch_size, routed_length + 2))
+
     def test_beam_search_expands_per_sample_image_features(self):
         # Generation repeats each sample's image features once per beam, which needs one feature tensor per sample.
         # The two samples have different tile counts, so the second one carries a padding tile.
@@ -240,11 +269,10 @@ class GraniteDoclingModelTest(VLMModelTest, unittest.TestCase):
         torch.testing.assert_close(beams[2:], second_alone)
 
 
-@unittest.skip(reason="waiting for official ckpts to go public")
 @require_torch
 @slow
 class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
-    model_id = "ibm-granite/granite-for-docling-500m"
+    model_id = "ibm-granite/granite-docling-v2-500m"
 
     def setUp(self):
         super().setUp()
@@ -262,7 +290,7 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (
                     "cuda",
                     None,
-                ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="105"/><location value="30"/><location value="359"/>arXiv:2408.09869v5  [cs.CL]  9 Dec 2024</page_header><picture><label value="logo"/><location value="220"/><location value="50"/><location value="290"/><location value="105"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text>'
+                ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location value="106"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>'
             }
         )
         model = GraniteDoclingForConditionalGeneration.from_pretrained(self.model_id, dtype=torch.bfloat16).to(
@@ -283,7 +311,7 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (
                     "cuda",
                     None,
-                ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="105"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="220"/><location value="50"/><location value="290"/><location value="105"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>'
+                ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location value="106"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>'
             }
         )
         model = GraniteDoclingForConditionalGeneration.from_pretrained(self.model_id, dtype=torch.bfloat16).to(
@@ -293,18 +321,49 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             model.device
         )
         self.assertEqual((inputs["input_ids"] == self.processor.image_token_id).sum().item(), expected_num_tiles * 256)
-        self.assertTrue(inputs["tile_fine_mask"].all())
 
-        output = model.generate(**inputs, max_new_tokens=64, do_sample=False)
+        output = model.generate(**inputs, fine_route=True, max_new_tokens=64, do_sample=False)
         generated_text = self.processor.decode(output[0, inputs["input_ids"].shape[1] :], skip_special_tokens=False)
         self.assertEqual(generated_text, expected_output.get_expectation())
+
+    def test_model_integration_auto_fine_route(self):
+        expected_output = Expectations(
+            {
+                ("cuda", None): [
+                    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
+                    '<doclang><page_header><layer value="furniture"/><location value="8"/><location value="70"/><location value="15"/><location value="179"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
+                ]
+            }
+        )
+        model = GraniteDoclingForConditionalGeneration.from_pretrained(self.model_id, dtype=torch.bfloat16).to(
+            torch_device
+        )
+        # The report page shrunk into a 2x2 grid is small print: the router sends it to the fine path, the
+        # report page itself to the coarse path
+        dense_page = Image.new("RGB", self.image.size, "white")
+        small = self.image.resize((self.image.width // 2, self.image.height // 2))
+        for left, top in ((0, 0), (small.width, 0), (0, small.height), (small.width, small.height)):
+            dense_page.paste(small, (left, top))
+        pages = [self.image, dense_page]
+        self.processor.tokenizer.padding_side = "left"
+        inputs = self.processor(
+            text=[self.prompt, self.prompt], images=[[page] for page in pages], padding=True, return_tensors="pt"
+        ).to(model.device)
+        fine_route_mask = model.model.predict_fine_route(inputs["pixel_values"], inputs["pixel_attention_mask"])
+        self.assertEqual(fine_route_mask.tolist(), [False, True])
+
+        max_new_tokens = 32
+        output = model.generate(**inputs, fine_route="auto", max_new_tokens=max_new_tokens, do_sample=False)
+        # The returned prompt is the one the model read, with the image tokens of the fine path for the dense page
+        generated_texts = self.processor.batch_decode(output[:, -max_new_tokens:], skip_special_tokens=False)
+        self.assertEqual(generated_texts, expected_output.get_expectation())
 
     def test_model_integration_batched(self):
         expected_output = Expectations(
             {
                 ("cuda", None): [
-                    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="105"/><location value="30"/><location value="359"/>arXiv:2408.09869v5  [cs.CL]  9 Dec ',
-                    '<doclang><picture><label value="logo"/><location value="220"/><location value="150"/><location value="291"/><location value="318"/></picture><heading level="2"><location value="177"/><location value="432"/><location value="334"/><location value="467"/>Docling Technical Report</heading><page_footer><layer value="furniture"/><location value="13"/><location value="417"/><location value="29"/><location value="496"/>2024</page_footer></doclang>',
+                    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
+                    '<doclang><text><location value="14"/><location value="417"/><location value="29"/><location value="495"/>2024</text><picture><label value="logo"/><location value="221"/><location value="151"/><location value="290"/><location value="317"/></picture><heading level="2"><location value="178"/><location value="435"/><location value="334"/><location value="467"/>Docling Technical Report</heading></doclang><|end_of_text|><|pad|><|pad|><|pad|>',
                 ]
             }
         )
@@ -331,4 +390,4 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             single = self.processor(text=self.prompt, images=page, return_tensors="pt").to(model.device)
             alone = model.generate(**single, max_new_tokens=32, do_sample=False)
             alone_text = self.processor.decode(alone[0, single["input_ids"].shape[1] :], skip_special_tokens=False)
-            self.assertEqual(alone_text, generated_text)
+            self.assertEqual(alone_text, generated_text.replace("<|pad|>", ""))

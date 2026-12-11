@@ -137,6 +137,38 @@ class PPDocLayoutV2PositionRelationEmbedding(nn.Module):
         return out
 
 
+def eager_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float | None = None,
+    dropout: float = 0.0,
+    position_bias: torch.Tensor | None = None,
+    **kwargs: Unpack[TransformersKwargs],
+):
+    if scaling is None:
+        scaling = query.size(-1) ** -0.5
+
+    # Take the dot product between "query" and "key" to get the raw attention scores.
+    attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
+
+    if position_bias is not None:
+        attn_weights = attn_weights + position_bias
+
+    if attention_mask is not None:
+        attn_weights = attn_weights + attention_mask
+
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1)
+    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
+
+    attn_output = torch.matmul(attn_weights, value)
+    attn_output = attn_output.transpose(1, 2).contiguous()
+
+    return attn_output, attn_weights
+
+
 class PPDocLayoutV2ReadingOrderSelfAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -145,83 +177,51 @@ class PPDocLayoutV2ReadingOrderSelfAttention(nn.Module):
                 f"The hidden size ({config.hidden_size}) is not a multiple of the number of attention "
                 f"heads ({config.num_attention_heads})"
             )
+        self.config = config
 
         self.num_attention_heads = config.num_attention_heads
         self.attention_head_size = int(config.hidden_size / config.num_attention_heads)
         self.all_head_size = self.num_attention_heads * self.attention_head_size
+        self.scaling = self.attention_head_size**-0.5
+        self.is_causal = False
 
         self.query = nn.Linear(config.hidden_size, self.all_head_size)
         self.key = nn.Linear(config.hidden_size, self.all_head_size)
         self.value = nn.Linear(config.hidden_size, self.all_head_size)
 
         self.dropout = nn.Dropout(config.attention_probs_dropout_prob)
-        self.has_relative_attention_bias = config.has_relative_attention_bias
-        self.has_spatial_attention_bias = config.has_spatial_attention_bias
-
-    def cogview_attention(self, attention_scores, alpha=32):
-        """
-        https://huggingface.co/papers/2105.13290 Section 2.4 Stabilization of training: Precision Bottleneck Relaxation
-        (PB-Relax). A replacement of the original nn.Softmax(dim=-1)(attention_scores). Seems the new attention_probs
-        will result in a slower speed and a little bias. Can use torch.allclose(standard_attention_probs,
-        cogview_attention_probs, atol=1e-08) for comparison. The smaller atol (e.g., 1e-08), the better.
-        """
-        scaled_attention_scores = attention_scores / alpha
-        max_value = scaled_attention_scores.amax(dim=(-1)).unsqueeze(-1)
-        new_attention_scores = (scaled_attention_scores - max_value) * alpha
-        return nn.Softmax(dim=-1)(new_attention_scores)
 
     def forward(
-        self, hidden_states, attention_mask=None, rel_pos=None, rel_2d_pos=None, **kwargs: Unpack[TransformersKwargs]
-    ):
-        batch_size, seq_length, _ = hidden_states.shape
-        query_layer = (
-            self.query(hidden_states)
-            .view(batch_size, -1, self.num_attention_heads, self.attention_head_size)
-            .transpose(1, 2)
-        )
-        key_layer = (
-            self.key(hidden_states)
-            .view(batch_size, -1, self.num_attention_heads, self.attention_head_size)
-            .transpose(1, 2)
-        )
-        value_layer = (
-            self.value(hidden_states)
-            .view(batch_size, -1, self.num_attention_heads, self.attention_head_size)
-            .transpose(1, 2)
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_bias: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.attention_head_size)
+
+        query_layer = self.query(hidden_states).view(hidden_shape).transpose(1, 2)
+        key_layer = self.key(hidden_states).view(hidden_shape).transpose(1, 2)
+        value_layer = self.value(hidden_states).view(hidden_shape).transpose(1, 2)
+
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
         )
 
-        # Take the dot product between "query" and "key" to get the raw attention scores.
-        # The attention scores QT K/√d could be significantly larger than input elements, and result in overflow.
-        # Changing the computational order into QT(K/√d) alleviates the problem. (https://huggingface.co/papers/2105.13290)
-        attention_scores = torch.matmul(query_layer / math.sqrt(self.attention_head_size), key_layer.transpose(-1, -2))
-
-        # NOTE:
-        # PPDocLayoutV2ReadingOrder applies unscaled rel_2d_pos
-        # unlike LayoutLMv3 which uses (rel_pos + rel_2d_pos) / math.sqrt(self.attention_head_size)
-        if rel_2d_pos is not None:
-            attention_scores += rel_2d_pos
-        elif self.has_relative_attention_bias:
-            attention_scores += rel_pos / math.sqrt(self.attention_head_size)
-
-        if attention_mask is not None:
-            # Apply the attention mask is (precomputed for all layers in RobertaModel forward() function)
-            attention_scores = attention_scores + attention_mask
-
-        # Normalize the attention scores to probabilities.
-        # Use the trick of the CogView paper to stabilize training
-        attention_probs = self.cogview_attention(attention_scores)
-
-        # This is actually dropping out entire tokens to attend to, which might
-        # seem a bit unusual, but is taken from the original Transformer paper.
-        attention_probs = self.dropout(attention_probs)
-
-        context_layer = torch.matmul(attention_probs, value_layer)
-
-        context_layer = context_layer.permute(0, 2, 1, 3).contiguous()
-        new_context_layer_shape = context_layer.size()[:-2] + (self.all_head_size,)
-        context_layer = context_layer.view(*new_context_layer_shape)
-
-        return context_layer, attention_probs
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_layer,
+            key_layer,
+            value_layer,
+            attention_mask,
+            dropout=0.0 if not self.training else self.dropout.p,
+            scaling=self.scaling,
+            position_bias=position_bias,
+            **kwargs,
+        )
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        return attn_output, attn_weights
 
 
 class PPDocLayoutV2ReadingOrderSelfOutput(nn.Module):
@@ -275,18 +275,16 @@ class PPDocLayoutV2ReadingOrderAttention(nn.Module):
 
     def forward(
         self,
-        hidden_states,
-        attention_mask=None,
-        rel_pos=None,
-        rel_2d_pos=None,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_bias: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ):
+    ) -> torch.Tensor:
         residual = hidden_states
         attention_output, _ = self.self(
             hidden_states,
             attention_mask,
-            rel_pos=rel_pos,
-            rel_2d_pos=rel_2d_pos,
+            position_bias=position_bias,
             **kwargs,
         )
         attention_output = self.output(attention_output, residual)
@@ -304,18 +302,16 @@ class PPDocLayoutV2ReadingOrderLayer(GradientCheckpointingLayer):
 
     def forward(
         self,
-        hidden_states,
-        attention_mask=None,
-        output_attentions=False,
-        rel_pos=None,
-        rel_2d_pos=None,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_bias: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ):
+    ) -> torch.Tensor:
         attention_output = self.attention(
             hidden_states,
             attention_mask,
-            rel_pos=rel_pos,
-            rel_2d_pos=rel_2d_pos,
+            position_bias=position_bias,
+            **kwargs,
         )
 
         layer_output = apply_chunking_to_forward(
@@ -375,22 +371,32 @@ class PPDocLayoutV2ReadingOrderEncoder(nn.Module):
         ret += torch.where(is_small, n, val_if_large)
         return ret
 
-    def _cal_1d_pos_emb(self, position_ids):
-        rel_pos_mat = position_ids.unsqueeze(-2) - position_ids.unsqueeze(-1)
+    def _relative_position_lookup(self, positions, bias, num_buckets, max_distance):
+        """
+        Looks up `bias` at the bucketed relative position `positions[key] - positions[query]` of every pair, and returns
+        it with shape `(batch_size, num_heads, seq_len, seq_len)`.
 
-        rel_pos = self.relative_position_bucket(
-            rel_pos_mat,
-            num_buckets=self.rel_pos_bins,
-            max_distance=self.max_rel_pos,
-        )
+        The bucket only depends on the relative position and stays the same beyond `max_distance`, so the buckets are
+        computed once for the `2 * max_distance + 1` distinct (clamped) relative positions instead of for every pair.
+        """
+        relative_positions = torch.arange(-max_distance, max_distance + 1, device=positions.device)
+        buckets = self.relative_position_bucket(relative_positions, num_buckets=num_buckets, max_distance=max_distance)
+
+        positions = positions.int()
+        indices = positions.unsqueeze(-2) - positions.unsqueeze(-1)
+        indices = indices.clamp_(-max_distance, max_distance).add_(max_distance)
         # Since this is a simple indexing operation that is independent of the input,
         # no need to track gradients for this operation
         #
         # Without this no_grad context, training speed slows down significantly
         with torch.no_grad():
-            rel_pos = self.rel_pos_bias.weight.t()[rel_pos].permute(0, 3, 1, 2)
-        rel_pos = rel_pos.contiguous()
-        return rel_pos
+            table = bias.weight[:, buckets]
+            # Gathered as (num_heads, batch_size, seq_len, seq_len), so the transpose below needs no copy
+            values = table.index_select(1, indices.flatten()).view(-1, *indices.shape)
+        return values.transpose(0, 1)
+
+    def _cal_1d_pos_emb(self, position_ids):
+        return self._relative_position_lookup(position_ids, self.rel_pos_bias, self.rel_pos_bins, self.max_rel_pos)
 
     def _cal_2d_pos_emb(self, bbox):
         x_min, y_min, x_max, y_max = (
@@ -412,6 +418,21 @@ class PPDocLayoutV2ReadingOrderEncoder(nn.Module):
 
         return result
 
+    def _compute_position_bias(self, position_ids, bbox):
+        """
+        Computes the relative position bias added to the attention scores, shared by all the layers.
+        """
+        # NOTE:
+        # PPDocLayoutV2ReadingOrder applies unscaled rel_2d_pos, and only uses rel_pos without it,
+        # unlike LayoutLMv3 which uses (rel_pos + rel_2d_pos) / math.sqrt(self.attention_head_size)
+        if self.has_spatial_attention_bias:
+            return self._cal_2d_pos_emb(bbox)
+        if self.has_relative_attention_bias:
+            return self._cal_1d_pos_emb(position_ids) / math.sqrt(
+                int(self.config.hidden_size / self.config.num_attention_heads)
+            )
+        return None
+
     def forward(
         self,
         hidden_states,
@@ -422,17 +443,11 @@ class PPDocLayoutV2ReadingOrderEncoder(nn.Module):
         patch_width=None,
         **kwargs: Unpack[TransformersKwargs],
     ):
-        rel_pos = self._cal_1d_pos_emb(position_ids) if self.has_relative_attention_bias else None
-        rel_2d_pos = self._cal_2d_pos_emb(bbox) if self.has_spatial_attention_bias else None
+        # The relative position biases are the same in every layer, so they are computed once and passed to the attention
+        position_bias = self._compute_position_bias(position_ids, bbox)
 
         for layer_module in self.layer:
-            hidden_states = layer_module(
-                hidden_states,
-                attention_mask,
-                rel_pos=rel_pos,
-                rel_2d_pos=rel_2d_pos,
-                **kwargs,
-            )
+            hidden_states = layer_module(hidden_states, attention_mask, position_bias=position_bias, **kwargs)
 
         return BaseModelOutput(last_hidden_state=hidden_states)
 
@@ -727,7 +742,6 @@ class PPDocLayoutV2PreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
     _supports_flex_attn = True
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -803,11 +817,11 @@ class PPDocLayoutV2PreTrainedModel(PreTrainedModel):
 class PPDocLayoutV2ReadingOrder(PPDocLayoutV2PreTrainedModel):
     config: PPDocLayoutV2ReadingOrderConfig
 
-    # Attention is based on LayoutLMv3 (no interface)
-    _supports_sdpa = False
+    # Attention is based on LayoutLMv3: the position biases are added to the scores, so FlashAttention can't be used
+    _supports_sdpa = True
     _supports_flash_attn = False
     _supports_attention_backend = False
-    _supports_flex_attn = False
+    _supports_flex_attn = True
 
     def __init__(self, config: PPDocLayoutV2ReadingOrderConfig):
         super().__init__(config)
@@ -1120,34 +1134,6 @@ class PPDocLayoutV2FrozenBatchNorm2d(nn.Module):
         return x * scale + bias
 
 
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float | None = None,
-    dropout: float = 0.0,
-    **kwargs: Unpack[TransformersKwargs],
-):
-    if scaling is None:
-        scaling = query.size(-1) ** -0.5
-
-    # Take the dot product between "query" and "key" to get the raw attention scores.
-    attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
-
-    if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask
-
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1)
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-
-    attn_output = torch.matmul(attn_weights, value)
-    attn_output = attn_output.transpose(1, 2).contiguous()
-
-    return attn_output, attn_weights
-
-
 class PPDocLayoutV2SelfAttention(nn.Module):
     """
     Multi-headed self-attention from 'Attention Is All You Need' paper.
@@ -1243,7 +1229,7 @@ class PPDocLayoutV2ConvEncoder(nn.Module):
     Convolutional backbone using the modeling_pp_doclayout_v2_resnet.py.
 
     nn.BatchNorm2d layers are replaced by PPDocLayoutV2FrozenBatchNorm2d as defined above.
-    https://github.com/lyuwenyu/RT-DETR/blob/main/PPDocLayoutV2_pytorch/src/nn/backbone/presnet.py#L142
+    https://github.com/lyuwenyu/RT-DETR/blob/main/rtdetr_pytorch/src/nn/backbone/presnet.py#L142
     """
 
     def __init__(self, config):
@@ -1840,7 +1826,7 @@ class PPDocLayoutV2Decoder(PPDocLayoutV2PreTrainedModel):
 
         reference_points = F.sigmoid(reference_points)
 
-        # https://github.com/lyuwenyu/RT-DETR/blob/94f5e16708329d2f2716426868ec89aa774af016/PPDocLayoutV2_pytorch/src/zoo/PPDocLayoutV2/PPDocLayoutV2_decoder.py#L252
+        # https://github.com/lyuwenyu/RT-DETR/blob/94f5e16708329d2f2716426868ec89aa774af016/rtdetr_pytorch/src/zoo/rtdetr/rtdetr_decoder.py#L252
         for idx, decoder_layer in enumerate(self.layers):
             reference_points_input = reference_points.unsqueeze(2)
             object_queries_position_embeddings = self.query_pos_head(reference_points)
@@ -2023,7 +2009,7 @@ class PPDocLayoutV2Model(PPDocLayoutV2PreTrainedModel):
         intermediate_channel_sizes = self.backbone.intermediate_channel_sizes
 
         # Create encoder input projection layers
-        # https://github.com/lyuwenyu/RT-DETR/blob/94f5e16708329d2f2716426868ec89aa774af016/PPDocLayoutV2_pytorch/src/zoo/PPDocLayoutV2/hybrid_encoder.py#L212
+        # https://github.com/lyuwenyu/RT-DETR/blob/94f5e16708329d2f2716426868ec89aa774af016/rtdetr_pytorch/src/zoo/rtdetr/hybrid_encoder.py#L212
         num_backbone_outs = len(intermediate_channel_sizes)
         encoder_input_proj_list = []
         for i in range(num_backbone_outs):
@@ -2062,7 +2048,7 @@ class PPDocLayoutV2Model(PPDocLayoutV2PreTrainedModel):
             self.anchors, self.valid_mask = self.generate_anchors(dtype=self.dtype)
 
         # Create decoder input projection layers
-        # https://github.com/lyuwenyu/RT-DETR/blob/94f5e16708329d2f2716426868ec89aa774af016/PPDocLayoutV2_pytorch/src/zoo/PPDocLayoutV2/PPDocLayoutV2_decoder.py#L412
+        # https://github.com/lyuwenyu/RT-DETR/blob/94f5e16708329d2f2716426868ec89aa774af016/rtdetr_pytorch/src/zoo/rtdetr/rtdetr_decoder.py#L412
         num_backbone_outs = len(config.decoder_in_channels)
         decoder_input_proj_list = []
         for i in range(num_backbone_outs):
@@ -2208,7 +2194,7 @@ class PPDocLayoutV2Model(PPDocLayoutV2PreTrainedModel):
             )
 
         # Equivalent to def _get_encoder_input
-        # https://github.com/lyuwenyu/RT-DETR/blob/94f5e16708329d2f2716426868ec89aa774af016/PPDocLayoutV2_pytorch/src/zoo/PPDocLayoutV2/PPDocLayoutV2_decoder.py#L412
+        # https://github.com/lyuwenyu/RT-DETR/blob/94f5e16708329d2f2716426868ec89aa774af016/rtdetr_pytorch/src/zoo/rtdetr/rtdetr_decoder.py#L412
         sources = []
         for level, source in enumerate(encoder_outputs.last_hidden_state):
             sources.append(self.decoder_input_proj[level](source))

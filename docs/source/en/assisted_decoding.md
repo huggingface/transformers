@@ -19,6 +19,8 @@ Assisted decoding speeds up text generation by allowing a helper propose candida
 
 This guide covers assisted decoding methods in Transformers.
 
+Every method needs to roll the main model's cache back when it rejects candidate tokens. All cache types support this, including the recurrent states of linear-attention models like [Qwen3-Next](./model_doc/qwen3_next), [Qwen3.5](./model_doc/qwen3_5), and [Mamba](./model_doc/mamba), so these models work with every method below. [`~GenerationMixin.generate`] saves just enough past recurrent states to cover the number of tokens drafted per step. See [Crop a cache](./kv_cache#crop-a-cache) for how rollback works.
+
 ## Speculative decoding
 
 [Speculative decoding](https://hf.co/papers/2211.17192) uses a smaller assistant model to draft candidate tokens. The main model checks these tokens in one pass. Validated tokens enter the final output and rejected tokens trigger standard sampling. Generation is faster because the main model runs fewer expensive forward passes.
@@ -26,6 +28,9 @@ This guide covers assisted decoding methods in Transformers.
 The method works best when the assistant model is significantly smaller than the main model and uses the same tokenizer. Speculative decoding supports greedy search and sampling but not batched inputs.
 
 Pass `assistant_model` to [`~GenerationMixin.generate`]. Set `do_sample=True` to resample if token validation fails.
+
+> [!TIP]
+> Pass `cache_implementation="static"` to run the verification step of the main model through [torch.compile](./perf_torch_compile), see [KV cache](./kv_cache#fixed-size-cache). The assistant keeps running eagerly, since its draft length varies between rounds.
 
 <hfoptions id="spec-decoding">
 <hfoption id="greedy search">
@@ -189,7 +194,7 @@ tokenizer.batch_decode(outputs, skip_special_tokens=True)
 
 ## Multi-token prediction drafter
 
-An MTP drafter is a lightweight assistant model loaded from a separate checkpoint. It proposes candidate tokens for the target model to verify. The drafter uses the target model's input embeddings and attends to its KV cache. It starts from the target model's hidden states, then drafts tokens autoregressively. For each next token, it feeds its projected hidden state back into the drafter. The target model verifies the drafted tokens in one forward pass, as in speculative deocding.
+An MTP drafter is a lightweight assistant model loaded from a separate checkpoint. It proposes candidate tokens for the target model to verify. The drafter uses the target model's input embeddings and attends to its KV cache. It starts from the target model's hidden states, then drafts tokens autoregressively. For each next token, it feeds its projected hidden state back into the drafter. The target model verifies the drafted tokens in one forward pass, as in speculative decoding.
 
 Unlike MTP layers, which are part of the target checkpoint and share its output head, an MTP drafter is a separate assistant model. It uses the target's input embeddings and KV cache to propose tokens.
 

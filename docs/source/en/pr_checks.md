@@ -160,6 +160,21 @@ Run slow tests locally with the command below.
 RUN_SLOW=1 python -m pytest tests/models/my_model/ -v
 ```
 
+### Model integration contracts
+
+Model integration contracts (MICs) run the documented usage code of published models on small fixtures and compare the outputs with reviewed expected values, the baselines. The `fast-integration / transformers` job runs the contracts your changes select (see [Run Model Integration Contracts locally](./testing#run-model-integration-contracts-locally)), and its summary lists every red case.
+
+A red case is **blocked** when it is green on the PR's base and red on the PR, so the PR caused it. Any other red case is a warning that isn't yours to fix: `main` is already red, a setup error (a missing baseline, fixture drift), or a known failure that now passes. The job doesn't fail the PR yet, but a blocked case must be resolved before merge. A bot comment on the PR lists the blocked cases with links to the contracts run, and is marked resolved once nothing is blocked.
+
+For a blocked case, decide whether the new output is a regression or an intended change.
+
+- **Regression**: fix it in your PR. Reproduce it locally with `make run-mic MODEL=<model>`.
+- **Intended change** (a bug fix, a new default, a different but correct kernel): record new baselines for your PR from its own contracts run. See [Record new baselines](./testing#record-new-baselines) for how to request the recording and how the values propagate after merge.
+
+When recording isn't possible, a maintainer who reviewed the change as intended can add the `mic-intended-change` label instead. Blocked cases then only warn, and the baselines have to be updated separately or `main` turns red after the merge.
+
+A PR labeled `New model` never blocks on contracts: its red cases are warnings.
+
 ### Documentation build
 
 A `build_pr_documentation` job builds and generates a preview of the documentation. A bot posts a preview link in your PR, and the check must pass before merging. Most failures are a missing entry in the `toctree`. To build the documentation locally, see the [README.md](https://github.com/huggingface/transformers/tree/main/docs) in the docs folder.
