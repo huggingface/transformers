@@ -705,6 +705,8 @@ def _proto_scores_bf16(q, keys):
 # computes the masked scores of the packed batch (`integrations/_proto_mqa_kernels.py`) instead of gathering every
 # query's keys into [M, max_k, D] and scoring in fp32
 _PROTO_PREFILL_MQA = _os.environ.get("PROTO_PREFILL_MQA", "1") == "1"
+# [scratch] The most bytes of indexer scores a step holds at once, see `_proto_indexer_per_query`
+_PROTO_INDEXER_MAX_SCORES_BYTES = 512 * 1024**2
 # PROTO_MQA_IN_PLACE=1: the windowed scores read the keys in the cache through the read index (no packed copy of the
 # context's keys, 126 MB a layer with 64 long requests in the step) and score the only query of a single-token request
 # (a decode riding in a prefill step) per row instead of one pass of a 64-query tile each
@@ -857,7 +859,9 @@ def _proto_indexer_per_query(
             q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin, unsqueeze_dim=2)
         q = torch.cat([q_rot, q_pass], dim=-1)[0]  # [M, H, D]
     k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)  # [1, M, D]
-    windowed = not skip_scoring and _PROTO_PREFILL_MQA and seq_len > 512
+    # [scratch] Every step that scores takes the kernel: the gathered keys of the torch path cost ~750 B per query and
+    # key, and the cache sizing, which measures steps of 16 and 64 tokens, priced the steps of 8192 tokens at that
+    windowed = not skip_scoring and _PROTO_PREFILL_MQA
     key_index = None
     if windowed and _PROTO_MQA_IN_PLACE:
         # the key cache and the rows of the packed context [N] in it
@@ -910,15 +914,24 @@ def _proto_indexer_per_query(
             single_rows = torch.full((num_req,), -1, dtype=torch.int32, device=device)
             single_rows.scatter_reduce_(0, req, torch.where(single, rows, -1), reduce="amax")
             single = single.to(torch.int32)
-        index_scores = mqa_logits_window(
-            q.contiguous(), keys, weights, lo, hi, max_k, index=key_index,
-            single=single if _PROTO_MQA_IN_PLACE else None, single_rows=single_rows,
-        )  # -inf outside [lo, hi)
-        # the kernel takes an unordered list; PROTO_PREFILL_MQA_SORTED=1 keeps the order of the torch path (checks)
-        if _PROTO_PAGED_TOPK == "vllm" and num_selected == 2048 and not _PROTO_PREFILL_MQA_SORTED:
-            top = _proto_vllm_topk(index_scores, n_visible, num_selected, max_k)  # longctx WP
-        else:
-            top = index_scores.topk(num_selected, dim=-1, sorted=_PROTO_PREFILL_MQA_SORTED).indices
+        # [scratch] The scores take 4 bytes per query and key of the longest window: the queries go by chunks whose
+        # scores fit in _PROTO_INDEXER_MAX_SCORES_BYTES, so the memory of a step does not grow with the cache, which
+        # the cache sizing cannot measure (a step of 8192 tokens over a cache of 470k keys would score 15 GB at once)
+        chunk = max(1, _PROTO_INDEXER_MAX_SCORES_BYTES // (4 * max_k))
+        q, tops = q.contiguous(), []
+        for start in range(0, q.shape[0], chunk):
+            rows = slice(start, start + chunk)
+            whole = chunk >= q.shape[0]  # the per-row kernel of single-query requests takes a whole step's rows
+            index_scores = mqa_logits_window(
+                q[rows], keys, weights[rows], lo[rows], hi[rows], max_k, index=key_index,
+                single=single if _PROTO_MQA_IN_PLACE and whole else None, single_rows=single_rows if whole else None,
+            )  # -inf outside [lo, hi)
+            # the kernel takes an unordered list; PROTO_PREFILL_MQA_SORTED=1 keeps the order of the torch path (checks)
+            if _PROTO_PAGED_TOPK == "vllm" and num_selected == 2048 and not _PROTO_PREFILL_MQA_SORTED:
+                tops.append(_proto_vllm_topk(index_scores, n_visible[rows], num_selected, max_k))  # longctx WP
+            else:
+                tops.append(index_scores.topk(num_selected, dim=-1, sorted=_PROTO_PREFILL_MQA_SORTED).indices)
+        top = tops[0] if len(tops) == 1 else torch.cat(tops)
         if _PROTO_SHARD_Q_CHECK:
             cache._proto_shard_q_scores = (index_scores, top)
         return _proto_selected_offsets(k_start, n_visible, top, num_selected, lengths, num_keys)
