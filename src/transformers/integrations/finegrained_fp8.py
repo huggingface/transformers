@@ -1236,7 +1236,9 @@ class Fp8Dequantize(ConversionOps):
                 continue  # consumed by the dequant; drop from the chain
             scale_key = f"{key}_scale_inv"
             if scale_key not in input_dict:
-                # No scale to apply (e.g. unrelated entry) — pass through untouched.
+                # A weight the checkpoint stores unquantized still takes the model's dtype
+                if output_dtype is not None:
+                    value = [v.to(output_dtype) for v in value] if isinstance(value, list) else value.to(output_dtype)
                 result[key] = value
                 continue
             weights = value if isinstance(value, list) else [value]
