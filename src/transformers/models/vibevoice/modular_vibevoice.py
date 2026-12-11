@@ -21,51 +21,57 @@ import torch.nn.functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling
+from ...modeling_outputs import (
+    BaseModelOutputWithPast,
+    BaseModelOutputWithPooling,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ..auto import AutoModel
 from ..clip.modeling_clip import CLIPMLP
-from ..llama.modeling_llama import LlamaMLP
-from ..qwen2.modeling_qwen2 import Qwen2RMSNorm
+from ..llama.modeling_llama import LlamaMLP, LlamaRMSNorm
 from ..voxtral.modeling_voxtral import (
     VoxtralModel,
     VoxtralMultiModalProjector,
     VoxtralPreTrainedModel,
 )
+from .configuration_vibevoice import VibeVoiceConfig
 from .generation_vibevoice import VibeVoiceGenerationMixin
 
 
-@auto_docstring(custom_intro="""Base class for VibeVoice outputs, with hidden states and attentions.""")
+logger = logging.get_logger(__name__)
+
+
+@auto_docstring
 @dataclass
-class VibeVoiceBaseModelOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    audio_features (`torch.FloatTensor` of shape `(batch_size, sequence_length, feature_size)`, *optional*):
-        Extracted audio features that can be used for conditioning the language model.
-    """
+class VibeVoiceBaseModelOutputWithPast(MultimodalBaseModelOutputWithPast):
+    @property
+    def audio_features(self):
+        logger.warning_once(
+            "`audio_features` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.audio_outputs.last_hidden_state` to obtain pooled features."
+        )
+        return self.audio_outputs.last_hidden_state
 
-    audio_features: torch.FloatTensor | None = None
 
-
-@auto_docstring(custom_intro="""VibeVoice causal language model outputs.""")
+@auto_docstring
 @dataclass
-class VibeVoiceCausalLMOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
-        Language modeling loss (for next-token prediction).
-    logits (`torch.FloatTensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-        Prediction scores of the language modeling head (scores for each vocabulary token before SoftMax).
-    audio_features (`torch.FloatTensor` of shape `(batch_size, sequence_length, feature_size)`, *optional*):
-        Extracted audio features that can be used for conditioning the language model.
-    """
+class VibeVoiceCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    last_hidden_state: torch.Tensor | None = None
 
-    loss: torch.FloatTensor | None = None
-    logits: torch.FloatTensor | None = None
-    audio_features: torch.FloatTensor | None = None
+    @property
+    def audio_features(self):
+        logger.warning_once(
+            "`audio_features` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.audio_outputs.last_hidden_state` to obtain pooled features."
+        )
+        return self.audio_outputs.last_hidden_state
 
 
-class VibeVoiceRMSNorm(Qwen2RMSNorm):
+class VibeVoiceRMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -186,7 +192,7 @@ class VibeVoicePreTrainedModel(VoxtralPreTrainedModel):
     """
 )
 class VibeVoiceModel(VoxtralModel):
-    def __init__(self, config):
+    def __init__(self, config: VibeVoiceConfig):
         super().__init__(config)
         self.multi_modal_projector = VibeVoiceMultiModalProjector(
             config.audio_config.hidden_size, config.text_config.hidden_size
@@ -207,53 +213,65 @@ class VibeVoiceModel(VoxtralModel):
     )
     def get_audio_features(
         self,
-        input_values: torch.FloatTensor,
+        input_values: torch.Tensor,
         padding_mask: torch.Tensor,
+        sample: bool = True,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
-        input_values (`torch.FloatTensor`):
+        input_values (`torch.Tensor`):
             Float values of (normalized) audio waveform.
         padding_mask (`torch.Tensor` of shape `(batch_size, padded_audio_length)`):
             Padding mask to remove padded parts of audio.
+        sample (`bool`, *optional*, defaults to `True`):
+            Whether to add Gaussian noise to the acoustic latents, as in the original model (σ-VAE: the noise
+            scale is drawn per batch item from N(0, `vae_std`)). If False, the encoder output is used as is, so the
+            output is deterministic.
         """
 
         # Acoustic tokenizer is not meant to be trainable (see p. 3 of https://huggingface.co/papers/2508.19205)
         with torch.no_grad():
-            acoustic_features = self.audio_tower.encode(input_values, sample=True).latents
-        acoustic_features += self.latent_bias_factor.to(acoustic_features.device)
-        acoustic_features *= self.latent_scaling_factor.to(acoustic_features.device)
+            acoustic_features = self.audio_tower.encode(input_values, sample=sample).latents
+        acoustic_features = (acoustic_features + self.latent_bias_factor.to(acoustic_features.device)) * (
+            self.latent_scaling_factor.to(acoustic_features.device)
+        )
 
         # adjust padding mask according to tokenizer compression
         num_audio_tokens = torch.ceil(padding_mask.sum(dim=-1) / self.config.audio_config.hop_length).to(torch.int64)
-        padding_mask = torch.arange(num_audio_tokens.max(), device=num_audio_tokens.device) < num_audio_tokens[:, None]
+        positions = torch.arange(acoustic_features.shape[1], device=num_audio_tokens.device)
+        # Keeps a mask already on the CPU from syncing with the accelerator
+        padding_mask = (positions < num_audio_tokens[:, None]).cpu()
 
         pooler_output = self.multi_modal_projector(acoustic_features)
         return BaseModelOutputWithPooling(
-            last_hidden_state=acoustic_features[padding_mask.to(acoustic_features.device)],
-            pooler_output=pooler_output[padding_mask.to(pooler_output.device)],
+            last_hidden_state=acoustic_features[padding_mask],
+            pooler_output=pooler_output[padding_mask],
         )
 
     def forward(
         self,
         input_ids: torch.LongTensor = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        input_values: torch.FloatTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        input_values: torch.Tensor | None = None,
         padding_mask: torch.BoolTensor | None = None,
+        sample: bool = True,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPast:
         r"""
         padding_mask (`torch.Tensor` of shape `(batch_size, padded_audio_length)`):
             Padding mask to remove padded parts of audio.
+        sample (`bool`, *optional*, defaults to `True`):
+            Whether to add Gaussian noise to the acoustic latents, as in the original model (σ-VAE: the noise
+            scale is drawn per batch item from N(0, `vae_std`)). If False, the encoder output is used as is, so the
+            output is deterministic.
         """
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        audio_features = None
+        audio_outputs = None
         if input_values is not None:
-            audio_outputs = self.get_audio_features(input_values, padding_mask)
+            audio_outputs = self.get_audio_features(input_values, padding_mask, sample=sample)
             audio_embeds = audio_outputs.pooler_output
-            audio_features = audio_outputs.last_hidden_state
 
             # Replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
@@ -262,7 +280,7 @@ class VibeVoiceModel(VoxtralModel):
             inputs_embeds = inputs_embeds.masked_scatter(special_audio_mask, audio_embeds.to(inputs_embeds.device))
 
         outputs = self.language_model(inputs_embeds=inputs_embeds, **kwargs)
-        return VibeVoiceBaseModelOutputWithPast(audio_features=audio_features, **outputs)
+        return VibeVoiceBaseModelOutputWithPast(audio_outputs=audio_outputs, **outputs)
 
 
 @auto_docstring(
@@ -274,7 +292,7 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 
-    def __init__(self, config):
+    def __init__(self, config: VibeVoiceConfig):
         super().__init__(config)
         self.model = VibeVoiceModel(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
@@ -283,12 +301,12 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
     @staticmethod
     def compute_diffusion_loss(
         diffusion_head: nn.Module,
-        audio_features: torch.FloatTensor,
-        condition_features: torch.FloatTensor,
+        audio_features: torch.Tensor,
+        condition_features: torch.Tensor,
         noise_scheduler: object,
         ddpm_batch_multiplier: int,
         num_diffusion_steps: int,
-    ) -> torch.FloatTensor:
+    ) -> torch.Tensor:
         audio_len, latent_size = audio_features.shape
         audio_features_repeated = audio_features.repeat_interleave(ddpm_batch_multiplier, dim=0)
         condition_features_repeated = condition_features.repeat_interleave(ddpm_batch_multiplier, dim=0)
@@ -330,19 +348,20 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
     def forward(
         self,
         input_ids: torch.LongTensor = None,
-        inputs_embeds: torch.FloatTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         logits_to_keep: int | slice = 0,
-        input_values: torch.FloatTensor | None = None,
+        input_values: torch.Tensor | None = None,
         padding_mask: torch.BoolTensor | None = None,
         acoustic_loss_mask: torch.BoolTensor | None = None,
         noise_scheduler: object | None = None,
         ddpm_batch_multiplier: int = 4,
         num_diffusion_steps: int = 10,
+        sample: bool = True,
         **kwargs,
     ) -> tuple | VibeVoiceCausalLMOutputWithPast:
         r"""
-        input_values (`torch.FloatTensor`, *optional*):
+        input_values (`torch.Tensor`, *optional*):
             Preprocessed audio waveform for voice cloning.
         padding_mask (`torch.BoolTensor`, *optional*):
             Masks indicating valid input frames.
@@ -356,6 +375,10 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
             help stabilize training.
         num_diffusion_steps (`int`, *optional*, defaults to 10):
             For training, the number of diffusion steps to use. Defaults to 10 if not provided.
+        sample (`bool`, *optional*, defaults to `True`):
+            Whether to add Gaussian noise to the acoustic latents, as in the original model (σ-VAE: the noise
+            scale is drawn per batch item from N(0, `vae_std`)). If False, the encoder output is used as is, so the
+            output is deterministic.
         """
 
         outputs = self.model(
@@ -363,6 +386,7 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
             inputs_embeds=inputs_embeds,
             input_values=input_values,
             padding_mask=padding_mask,
+            sample=sample,
             **kwargs,
         )
 
@@ -378,14 +402,14 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
         # trf-ignore: TRF041 config.diffusion_loss_weight
         if (
             acoustic_loss_mask is not None
-            and outputs.audio_features is not None
+            and outputs.audio_outputs is not None
             and self.config.diffusion_loss_weight > 0.0
         ):
             if noise_scheduler is None:
                 # use helper from VibeVoiceGenerationMixin
                 noise_scheduler = self._build_default_noise_scheduler(self.generation_config)
 
-            audio_features = outputs.audio_features
+            audio_features = outputs.audio_outputs.last_hidden_state
             condition_features = hidden_states[acoustic_loss_mask.to(hidden_states.device)].to(audio_features.device)
             diffusion_loss = self.compute_diffusion_loss(
                 self.model.diffusion_head,
@@ -399,7 +423,15 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
                 1 - self.config.diffusion_loss_weight
             ) * loss + self.config.diffusion_loss_weight * diffusion_loss.to(loss.device)
 
-        return VibeVoiceCausalLMOutputWithPast(loss=loss, logits=logits, **outputs)
+        return VibeVoiceCausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            last_hidden_state=outputs.last_hidden_state,
+            audio_outputs=outputs.audio_outputs,
+        )
 
 
 __all__ = [

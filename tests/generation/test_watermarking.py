@@ -15,6 +15,7 @@
 import math
 import unittest
 
+import numpy as np
 from parameterized import parameterized
 
 from transformers import GPT2Config, WatermarkingConfig, is_torch_available
@@ -99,6 +100,35 @@ class WatermarkDetectorTest(unittest.TestCase):
     )
     def test_num_tokens_scored_selfhash(self, name, context_width, tokens, ignore_repeated_ngrams, table_count):
         self._check_num_tokens_scored("selfhash", context_width, tokens, ignore_repeated_ngrams, table_count)
+
+    def test_compute_pval(self):
+        model_config = GPT2Config(vocab_size=128, bos_token_id=127, eos_token_id=127)
+        detector = WatermarkDetector(model_config, torch_device, WatermarkingConfig())
+        z_scores = np.array([-2.0, 0.0, 1.0, 2.0, 4.0, 6.0, 10.0])
+        expected = [0.5 * math.erfc(z / math.sqrt(2)) for z in z_scores]
+        np.testing.assert_allclose(detector._compute_pval(z_scores), expected, rtol=1e-12)
+
+    def test_bos_token_id_none(self):
+        model_config = GPT2Config(vocab_size=128, bos_token_id=None, eos_token_id=127)
+        detector = WatermarkDetector(model_config, torch_device, WatermarkingConfig())
+        input_ids = torch.tensor([list(range(1, 11))], dtype=torch.long, device=torch_device)
+        result = detector(input_ids, return_dict=True)
+        self.assertEqual(result.num_tokens_scored[0], 9)
+
+    def test_leading_bos_is_stripped(self):
+        model_config = GPT2Config(vocab_size=128, bos_token_id=127, eos_token_id=127)
+        detector = WatermarkDetector(model_config, torch_device, WatermarkingConfig())
+        input_ids = torch.tensor([[127] + list(range(1, 11))], dtype=torch.long, device=torch_device)
+        result = detector(input_ids, return_dict=True)
+        self.assertEqual(result.num_tokens_scored[0], 9)
+
+    def test_mixed_leading_bos_raises(self):
+        model_config = GPT2Config(vocab_size=128, bos_token_id=127, eos_token_id=127)
+        detector = WatermarkDetector(model_config, torch_device, WatermarkingConfig())
+        rows = [[127] + list(range(1, 10)), list(range(1, 11))]
+        input_ids = torch.tensor(rows, dtype=torch.long, device=torch_device)
+        with self.assertRaises(ValueError):
+            detector(input_ids, return_dict=True)
 
     def _check_identical_tokens(self, seeding_scheme, context_width, ignore_repeated_ngrams, expected_count):
         result = self._check_num_tokens_scored(

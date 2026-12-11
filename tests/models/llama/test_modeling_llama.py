@@ -30,6 +30,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -50,7 +51,7 @@ class LlamaModelTester(CausalLMModelTester):
 
 
 @require_torch
-class LlamaModelTest(CausalLMModelTest, unittest.TestCase):
+class LlamaModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = LlamaModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`
@@ -75,7 +76,7 @@ class LlamaIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("rocm", (9, 5)): 'Tell me about the french revolution. The french revolution was a period of radical social and political upheaval in France that lasted from 1789 until 1799. It was a time of great change and upheaval, marked by the overthrow of the monarchy, the rise of the middle class, and the eventual establishment of the First French Republic.\nThe revolution began in 1789 with the Estates-General, a representative assembly that had not met since 1614. The Third Estate, which represented the common people, demanded greater representation and eventually broke away to form the National Assembly. This marked the beginning of the end of the absolute monarchy and the rise of the middle class.\n',
                 ("cuda", 8): 'Tell me about the french revolution. The french revolution was a period of radical social and political upheaval in France that lasted from 1789 to 1799. It was a time of great change and upheaval, marked by the overthrow of the monarchy, the establishment of the First French Republic, and the Reign of Terror.\nThe French Revolution began in 1789 with the Estates-General, a representative assembly that had not met since 1614. The Third Estate, which represented the common people, demanded greater representation and eventually broke away to form the National Assembly. The National Assembly adopted the Declaration of the Rights of Man and of the Citizen, which enshrined the',
                 ("cuda", None): 'Tell me about the french revolution. The french revolution was a period of radical political and social upheaval in France that lasted from 1789 until 1799. It was a time of great change and upheaval, marked by the overthrow of the monarchy, the rise of the middle class, and the eventual establishment of the First French Republic.\nThe revolution began in 1789 with the Estates-General, a representative assembly that had not met since 1614. The Third Estate, which represented the common people, demanded greater representation and eventually broke away to form the National Assembly. The National Assembly adopted the Declaration of the Rights of Man and of the Citizen, which enshr',
-                ("tpu", None): 'Tell me about the french revolution. The french revolution was a period of radical social and political upheaval in France that lasted from 1789 until 1799. It was a time of great change and upheaval, marked by the overthrow of the monarchy, the rise of the middle class, and the eventual establishment of the First French Republic.\nThe revolution began in 1789 with the Estates-General, a representative assembly that had not met since 1614. The Third Estate, which represented the common people, demanded greater representation and eventually broke away to form the National Assembly. The National Assembly adopted the Declaration of the Rights of Man and of the Citizen, which enshr',
+                ("tpu", None): 'Tell me about the french revolution. The french revolution was a period of radical political and social upheaval in France that lasted from 1789 until 1799. It was a time of great change and upheaval, marked by the overthrow of the monarchy, the rise of the middle class, and the eventual establishment of the First French Republic.\nThe revolution began in 1789 with the Estates-General, a representative assembly that had not met since 1614. The Third Estate, which represented the common people, demanded greater representation and eventually broke away to form the National Assembly. This marked the beginning of the end of the absolute monarchy and the rise of the middle class.\n',
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()
@@ -289,23 +290,32 @@ class LlamaIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         tokenizer = AutoTokenizer.from_pretrained(model_name)
 
         input_text = {"role": "user", "content": "What's the meaning of life?"}
+        # The template writes today's date into the system prompt unless `date_string` is set; pin the
+        # date the expectation was recorded with so the prompt is the same every day.
         inputs = tokenizer.apply_chat_template(
-            [input_text], tokenize=True, return_tensors="pt", add_generation_prompt=True
+            [input_text], tokenize=True, return_tensors="pt", add_generation_prompt=True, date_string="26 Jun 2026"
         ).to(model.device)
 
-        out_sdpa = model.generate(**inputs, max_new_tokens=100, cache_implementation="static", do_sample=False)
+        out_sdpa = model.generate(
+            **inputs, max_new_tokens=100, cache_implementation="static", disable_compile=True, do_sample=False
+        )
         output_text_sdpa = tokenizer.batch_decode(out_sdpa[0, inputs.input_ids.shape[1] :])[0]
 
         # Now toggle FA and test again
         model.set_attn_implementation("flash_attention_2")
 
         out_fa = model.generate(
-            **inputs, max_new_tokens=100, cache_implementation="static", do_sample=False, return_dict_in_generate=True
+            **inputs,
+            max_new_tokens=100,
+            cache_implementation="static",
+            disable_compile=True,
+            do_sample=False,
+            return_dict_in_generate=True,
         )
         output_text_fa = tokenizer.batch_decode(out_fa.sequences[0, inputs.input_ids.shape[1] :])[0]
 
         # Just to make sure
-        self.assertTrue(all(isinstance(layer, StaticLayer) for layer in out_fa.past_key_values.layers))
+        self.assertTrue(all(isinstance(layer, StaticLayer) for layer in out_fa.cache.layers))
 
         expected_text = Expectations(
             {
@@ -320,6 +330,50 @@ class LlamaIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         # Both output text should be the same, and equal to the reference
         self.assertEqual(output_text_sdpa, output_text_fa)
         self.assertEqual(output_text_fa, EXPECTED_TEXT)
+
+    @require_torch_accelerator
+    @require_flash_attn
+    @pytest.mark.flash_attn_test
+    @pytest.mark.torch_compile_test
+    def test_kernels_do_not_recompile_per_wrapper(self):
+        """Kernels test to check whether unnecessary recompiles are triggered on each kernel private wrapper id."""
+        from torch._logging import _internal as torch_logging
+
+        model = AutoModelForCausalLM.from_pretrained(
+            "meta-llama/Llama-3.2-3B-Instruct",
+            device_map=torch_device,
+            dtype=torch.bfloat16,
+            use_kernels=False,
+        )
+        tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.2-3B-Instruct")
+
+        inputs = tokenizer.apply_chat_template(
+            [{"role": "user", "content": "What's the meaning of life?"}],
+            tokenize=True,
+            return_tensors="pt",
+            add_generation_prompt=True,
+            date_string="26 Jun 2026",
+        ).to(model.device)
+
+        with torch.no_grad():
+            model.generate(**inputs, max_new_tokens=100, cache_implementation="static", do_sample=False)
+
+        # FA2 introduces a graph break => dynamo recompilations are triggered => specializaton on each func kernel triggered
+        model.set_attn_implementation("flash_attention_2")
+        torch._dynamo.reset()
+
+        previous_log_state = torch_logging._get_log_state()
+        try:
+            torch._logging.set_logs(recompiles_verbose=True)
+
+            with self.assertLogs("torch._dynamo.convert_frame", level="WARNING") as logs:
+                with torch.no_grad():
+                    model.generate(**inputs, max_new_tokens=100, cache_implementation="static", do_sample=False)
+        finally:
+            torch_logging._set_log_state(previous_log_state)
+            torch_logging._init_logs()
+
+        self.assertNotIn("_ACTIVE_KERNEL_FUNCS.global_var[", "\n".join(logs.output))
 
 
 @slow
@@ -425,7 +479,7 @@ class Mask4DTestHard(MemoryCleanupMixin, unittest.TestCase):
         mask_1a = mask_shared_prefix[:, :, :part_a, :part_a]
 
         outs_1a = self.model.forward(input_1a, attention_mask=mask_1a, position_ids=position_ids_1a)
-        past_key_values_a = outs_1a["past_key_values"]
+        cache_a = outs_1a["cache"]
 
         # Case 1: we pass a 4D attention mask regarding the current sequence length (i.e. [..., seq_len, full_len])
         input_1b = input_ids_shared_prefix[:, part_a:]
@@ -435,7 +489,7 @@ class Mask4DTestHard(MemoryCleanupMixin, unittest.TestCase):
             input_1b,
             attention_mask=mask_1b,
             position_ids=position_ids_1b,
-            past_key_values=past_key_values_a,
+            cache=cache_a,
         )
         decoded_1b = [
             self.tokenizer.decode(t)
@@ -462,7 +516,7 @@ class Mask4DTestHard(MemoryCleanupMixin, unittest.TestCase):
 
         # upgrade the model with StaticCache
         max_cache_len = 16  # note that max_cache_len is greater than the attention_mask.shape[-1]
-        past_key_values = StaticCache(config=self.model.config, max_cache_len=max_cache_len)
+        cache = StaticCache(config=self.model.config, max_cache_len=max_cache_len)
 
         padded_attention_mask = torch.nn.functional.pad(
             input=mask_shared_prefix,
@@ -476,7 +530,7 @@ class Mask4DTestHard(MemoryCleanupMixin, unittest.TestCase):
             input_ids_shared_prefix,
             attention_mask=padded_attention_mask,
             position_ids=position_ids_shared_prefix,
-            past_key_values=past_key_values,
+            cache=cache,
         ).logits
         logits_shared_prefix_last = logits_shared_prefix[
             0, torch.where(position_ids_shared_prefix == position_ids_shared_prefix.max())[1], :
@@ -503,7 +557,7 @@ class Mask4DTestHard(MemoryCleanupMixin, unittest.TestCase):
 
         # upgrade the model with StaticCache
         max_cache_len = 16  # note that max_cache_len is greater than the attention_mask.shape[-1]
-        past_key_values = StaticCache(config=self.model.config, max_cache_len=max_cache_len)
+        cache = StaticCache(config=self.model.config, max_cache_len=max_cache_len)
 
         # forward run for the first part of input
         part_a = 3  # split point
@@ -523,7 +577,7 @@ class Mask4DTestHard(MemoryCleanupMixin, unittest.TestCase):
             input_1a,
             attention_mask=padded_mask_1a,
             position_ids=position_ids_1a,
-            past_key_values=past_key_values,
+            cache=cache,
         )
 
         # forward run for the second part of input
@@ -539,7 +593,7 @@ class Mask4DTestHard(MemoryCleanupMixin, unittest.TestCase):
             input_1b,
             attention_mask=padded_mask_1b,
             position_ids=position_ids_1b,
-            past_key_values=past_key_values,
+            cache=cache,
         )
         decoded_1b = [
             self.tokenizer.decode(t)

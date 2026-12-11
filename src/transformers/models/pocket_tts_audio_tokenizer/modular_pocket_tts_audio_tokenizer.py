@@ -47,20 +47,15 @@ mono = interval(min=1, max=1)
 @strict
 class PocketTTSAudioTokenizerConfig(MimiConfig):
     r"""
-    encoder_config (`None`, *optional*):
-        Set to `None` to drop the encoder, e.g. to only decode latents. Otherwise it is derived from the other fields,
-        which the encoder and the decoder share.
-    decoder_config (`None`, *optional*):
-        Set to `None` to drop the decoder, e.g. to only encode audio. Otherwise it is derived from the other fields.
     audio_channels (`int`, *optional*, defaults to 1):
         Number of channels in the audio data; the released checkpoints, and this implementation, are mono.
-    upsampling_ratios (`list[int]`, *optional*):
-        Kernel size and stride ratios of the decoder's transposed convolutions; the encoder uses them in reverse order.
-        If not specified, defaults to `[6, 5, 4]`.
     num_filters (`int`, *optional*, defaults to 64):
         Number of convolution kernels of the first `PocketTTSAudioTokenizerConv1d` layer of the encoder.
     num_residual_layers (`int`, *optional*, defaults to 1):
         Number of residual layers.
+    upsampling_ratios (`list[int]`, *optional*):
+        Kernel size and stride ratios of the decoder's transposed convolutions; the encoder uses them in reverse order.
+        If not specified, defaults to `[6, 5, 4]`.
     last_kernel_size (`int`, *optional*, defaults to 3):
         Kernel size for the last convolution layer.
     residual_kernel_size (`int`, *optional*, defaults to 3):
@@ -81,6 +76,9 @@ class PocketTTSAudioTokenizerConfig(MimiConfig):
         not.
     upsample_groups (`int`, *optional*, defaults to 512):
         Number of groups of the transposed convolution that upsamples the latents to the SEANet rate.
+    use_streaming (`bool`, *optional*, defaults to `False`):
+        Whether the encoder streams by default: it then returns the padding cache and key-value cache to pass to the
+        next call.
     latent_stride (`int`, *optional*, defaults to 16):
         Number of SEANet frames per latent frame: the stride of the encoder's convolution that downsamples the SEANet
         output to the latents, and of the decoder's transposed one that upsamples them back. A latent frame covers
@@ -89,9 +87,6 @@ class PocketTTSAudioTokenizerConfig(MimiConfig):
         Dimension of the continuous latents. Mimi's residual vector quantizer is replaced by this bottleneck: the
         encoder's downsampling convolution outputs `latent_dim` channels, and the decoder projects them back to
         `hidden_size` before upsampling.
-    use_streaming (`bool`, *optional*, defaults to `False`):
-        Whether the encoder streams by default: it then returns the padding cache and key-value cache to pass to the
-        next call.
 
     Example:
 
@@ -163,26 +158,26 @@ class PocketTTSAudioTokenizerConv1dPaddingCache(MimiConv1dPaddingCache):
 @dataclass
 class PocketTTSAudioTokenizerEncoderOutput(ModelOutput):
     r"""
-    latents (`torch.FloatTensor` of shape `(batch_size, num_frames, latent_dim)`):
+    latents (`torch.Tensor` of shape `(batch_size, num_frames, latent_dim)`):
         Continuous latents of the audio, one frame per `config.frame_size` audio samples.
     latents_mask (`torch.LongTensor` of shape `(batch_size, num_frames)`, *optional*):
         Mask of the latent frames computed from audio samples (`1`) rather than padding (`0`).
-    encoder_past_key_values (`Cache`, *optional*):
+    encoder_cache (`Cache`, *optional*):
         Key-value cache of the encoder transformer, returned when streaming.
     padding_cache (`PocketTTSAudioTokenizerConv1dPaddingCache`, *optional*):
         Padding cache of the encoder's causal convolutions, returned when streaming.
-    hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True`):
+    hidden_states (`tuple(torch.Tensor)`, *optional*, returned when `output_hidden_states=True`):
         Hidden states of the encoder transformer at the output of each layer plus its input, at the SEANet frame rate.
-    attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True`):
+    attentions (`tuple(torch.Tensor)`, *optional*, returned when `output_attentions=True`):
         Attention weights of each encoder transformer layer.
     """
 
-    latents: torch.FloatTensor | None = None
+    latents: torch.Tensor | None = None
     latents_mask: torch.LongTensor | None = None
-    encoder_past_key_values: Cache | None = None
+    encoder_cache: Cache | None = None
     padding_cache: PocketTTSAudioTokenizerConv1dPaddingCache | None = None
-    hidden_states: tuple[torch.FloatTensor, ...] | None = None
-    attentions: tuple[torch.FloatTensor, ...] | None = None
+    hidden_states: tuple[torch.Tensor, ...] | None = None
+    attentions: tuple[torch.Tensor, ...] | None = None
 
 
 class PocketTTSAudioTokenizerDecoderOutput(MimiDecoderOutput):
@@ -193,23 +188,23 @@ class PocketTTSAudioTokenizerDecoderOutput(MimiDecoderOutput):
 @dataclass
 class PocketTTSAudioTokenizerOutput(ModelOutput):
     r"""
-    latents (`torch.FloatTensor` of shape `(batch_size, num_frames, latent_dim)`):
+    latents (`torch.Tensor` of shape `(batch_size, num_frames, latent_dim)`):
         Continuous latents of the audio.
     latents_mask (`torch.LongTensor` of shape `(batch_size, num_frames)`, *optional*):
         Mask of the latent frames computed from audio samples (`1`) rather than padding (`0`).
-    audio_values (`torch.FloatTensor` of shape `(batch_size, audio_channels, num_samples)`):
+    audio_values (`torch.Tensor` of shape `(batch_size, audio_channels, num_samples)`):
         Audio waveform reconstructed from the latents.
-    hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True`):
+    hidden_states (`tuple(torch.Tensor)`, *optional*, returned when `output_hidden_states=True`):
         Hidden states of the encoder transformer at the output of each layer plus its input.
-    attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True`):
+    attentions (`tuple(torch.Tensor)`, *optional*, returned when `output_attentions=True`):
         Attention weights of each encoder transformer layer.
     """
 
-    latents: torch.FloatTensor | None = None
+    latents: torch.Tensor | None = None
     latents_mask: torch.LongTensor | None = None
-    audio_values: torch.FloatTensor | None = None
-    hidden_states: tuple[torch.FloatTensor, ...] | None = None
-    attentions: tuple[torch.FloatTensor, ...] | None = None
+    audio_values: torch.Tensor | None = None
+    hidden_states: tuple[torch.Tensor, ...] | None = None
+    attentions: tuple[torch.Tensor, ...] | None = None
 
 
 class PocketTTSAudioTokenizerConv1d(MimiConv1d):
@@ -222,7 +217,6 @@ class PocketTTSAudioTokenizerLayerScale(MimiLayerScale):
 
 @auto_docstring
 class PocketTTSAudioTokenizerPreTrainedModel(MimiPreTrainedModel):
-    @torch.no_grad()
     def _init_weights(self, module):
         # Mimi's, without its residual vector quantizer's codebooks
         PreTrainedModel._init_weights(self, module)
@@ -270,9 +264,9 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
     @can_return_tuple
     def encode(
         self,
-        input_values: torch.FloatTensor,
+        input_values: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
-        encoder_past_key_values: Cache | None = None,
+        encoder_cache: Cache | None = None,
         padding_cache: PocketTTSAudioTokenizerConv1dPaddingCache | None = None,
         use_streaming: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -282,12 +276,12 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
         [`PocketTTSAudioTokenizerEncoderModel.forward`], frames first.
 
         Args:
-            input_values (`torch.FloatTensor` of shape `(batch_size, audio_channels, num_samples)`):
+            input_values (`torch.Tensor` of shape `(batch_size, audio_channels, num_samples)`):
                 Audio waveform, as returned by [`EncodecFeatureExtractor`], which zero-pads it to a multiple of
                 `config.frame_size` samples as the original does.
             padding_mask (`torch.Tensor` of shape `(batch_size, num_samples)`, *optional*):
                 Mask of the audio samples (`1`) as opposed to padding (`0`), from which `latents_mask` is computed.
-            encoder_past_key_values (`Cache`, *optional*):
+            encoder_cache (`Cache`, *optional*):
                 Key-value cache of the encoder transformer, returned by the previous call when streaming.
             padding_cache (`PocketTTSAudioTokenizerConv1dPaddingCache`, *optional*):
                 Padding cache of the encoder's causal convolutions, returned by the previous call when streaming.
@@ -300,7 +294,7 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
             )
         encoder_outputs = self.encoder(
             input_values,
-            past_key_values=encoder_past_key_values,
+            cache=encoder_cache,
             padding_cache=padding_cache,
             use_streaming=use_streaming,
             return_dict=True,
@@ -316,7 +310,7 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
         return PocketTTSAudioTokenizerEncoderOutput(
             latents=latents,
             latents_mask=latents_mask,
-            encoder_past_key_values=encoder_outputs.past_key_values,
+            encoder_cache=encoder_outputs.cache,
             padding_cache=encoder_outputs.padding_cache,
             hidden_states=encoder_outputs.hidden_states,
             attentions=encoder_outputs.attentions,
@@ -325,8 +319,8 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
     @can_return_tuple
     def decode(
         self,
-        latents: torch.FloatTensor,
-        decoder_past_key_values: Cache | None = None,
+        latents: torch.Tensor,
+        decoder_cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> PocketTTSAudioTokenizerDecoderOutput:
         """
@@ -334,9 +328,9 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
         [`PocketTTSAudioTokenizerDecoderModel.forward`].
 
         Args:
-            latents (`torch.FloatTensor` of shape `(batch_size, num_frames, latent_dim)`):
+            latents (`torch.Tensor` of shape `(batch_size, num_frames, latent_dim)`):
                 Continuous latents to decode, one frame per `config.frame_size` audio samples.
-            decoder_past_key_values (`Cache`, *optional*):
+            decoder_cache (`Cache`, *optional*):
                 Key-value cache of the decoder transformer, returned by the previous call when decoding in chunks.
         """
         if self.decoder is None:
@@ -345,7 +339,7 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
             )
         return self.decoder(
             self.latent_proj(latents.transpose(1, 2)),
-            past_key_values=decoder_past_key_values,
+            cache=decoder_cache,
             return_dict=True,
             **kwargs,
         )
@@ -354,12 +348,12 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
     @auto_docstring
     def forward(
         self,
-        input_values: torch.FloatTensor,
+        input_values: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> PocketTTSAudioTokenizerOutput:
         r"""
-        input_values (`torch.FloatTensor` of shape `(batch_size, audio_channels, num_samples)`):
+        input_values (`torch.Tensor` of shape `(batch_size, audio_channels, num_samples)`):
             Audio waveform, as returned by [`EncodecFeatureExtractor`].
         padding_mask (`torch.Tensor` of shape `(batch_size, num_samples)`, *optional*):
             Mask of the audio samples (`1`) as opposed to padding (`0`).

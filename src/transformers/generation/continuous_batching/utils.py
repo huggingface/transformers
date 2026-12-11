@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import queue
+import re
 import threading
 import warnings
 from contextlib import AbstractContextManager, nullcontext
@@ -23,7 +24,7 @@ import torch
 
 from ...configuration_utils import PreTrainedConfig
 from ...utils import is_psutil_available, is_torch_xpu_available
-from ...utils.logging import logging
+from ...utils.logging import get_logger, logging
 
 
 if is_psutil_available():
@@ -35,9 +36,14 @@ DEVICE_TYPE_TO_GRAPH_NAME = {"cuda": "CUDAGraph", "xpu": "XPUGraph"}
 
 T = TypeVar("T")
 
+# NUMA policy as shown in /proc/<pid>/numa_maps: "<mode>[=<flags>]:<nodes>", e.g. "bind:0-1,3" or "bind=static:0"
+_NUMA_BIND_POLICY_PATTERN = re.compile(r"bind(=[a-z|]+)?:(?P<nodes>\d+(-\d+)?(,\d+(-\d+)?)*)")
+# First line of /sys/devices/system/node/node<N>/meminfo
+_NUMA_NODE_MEMTOTAL_PATTERN = re.compile(r"Node \d+ MemTotal:\s+(?P<size_kb>\d+) kB")
+
 
 # We centralize the logger here to coordinate between logging and progress bar
-logger = logging.getLogger("ContinuousBatchingLogger")
+logger = get_logger("ContinuousBatchingLogger")
 # Add a handler to the logger to print the logs to the console. Only happens once thanks to setting propagate to False.
 if logger.propagate:
     handler = logging.StreamHandler()
@@ -83,19 +89,18 @@ def attn_mask_is_needed(config: PreTrainedConfig) -> bool:
     return config._attn_implementation in ["paged|eager", "sdpa"]
 
 
-def pad_to_interval(size: int, interval_size: int, max_value: int) -> int:
-    """Return the smallest multiple of (interval_size) >= (size), capped at (max_value)."""
-    if interval_size <= 0:
-        return max_value
-    padded = ceil(size / interval_size) * interval_size if size > 0 else interval_size
-    return min(padded, max_value)
-
-
 def pad_to_pow2(value: int, max_value: int, min_value: int = 0) -> int:
     """Return the smallest power of 2 >= (value), capped at (max_value). If a minimum value is provided, the value is at
     least padded to that value."""
     value = max(value, max(1, min_value))
     padded = 2 ** int(ceil(log2(value)))
+    return min(padded, max_value)
+
+
+def pad_to_pow4(value: int, max_value: int, min_value: int) -> int:
+    """Return the smallest power of 4 >= (value) and >= (min_value), capped at (max_value)."""
+    value = max(value, min_value, 1)
+    padded = 4 ** int(ceil(log2(value) / 2))
     return min(padded, max_value)
 
 
@@ -247,7 +252,10 @@ def get_available_accelerator_module() -> Any | None:
 def create_device_stream(device: torch.device) -> torch.cuda.Stream | None:
     """If the given device is available and supports streams, returns a new stream. Otherwise, returns None."""
     device_module = torch.get_device_module()
-    if torch.accelerator.is_available() and hasattr(device_module, "Stream"):
+    # MPS streams are broken in torch 2.15: `torch.mps.Stream` rejects `device`, and even without it the compute stream
+    # reads stale inputs because writes on the default stream aren't committed when switching streams. See #50395.
+    # TODO: gate this on the torch version once 2.16 is out and the fix is in place in torch
+    if device.type != "mps" and torch.accelerator.is_available() and hasattr(device_module, "Stream"):
         return device_module.Stream(device=device)
     return None
 
@@ -316,7 +324,108 @@ def memory_pool_context(mem_pool: Any) -> AbstractContextManager:
     return torch.get_device_module().use_mem_pool(mem_pool)
 
 
+def synchronize_device(device: torch.device) -> None:
+    """Blocks until all the work queued on the device, on any of its streams, is done. Does nothing on CPU."""
+    if device.type != "cpu":
+        torch.accelerator.synchronize(device)
+
+
+def pop_peak_memory(device: torch.device) -> tuple[int, int] | None:
+    """Returns the memory allocated on the device and its peak since the previous call, then restarts the peak tracking.
+    Returns None if the peak is not tracked, eg. on CPU or on MPS before torch 2.13."""
+    if device.type == "cpu":
+        return None
+    required = ("memory_allocated", "max_memory_allocated", "reset_peak_memory_stats")
+    module = torch.get_device_module(device)
+    accelerator = getattr(torch, "accelerator", None)
+
+    # Try the accelerator API first
+    if accelerator is not None and all(hasattr(accelerator, name) for name in (*required, "memory_stats")):
+        # The accelerator API exists for all devices, but raises if the device allocator does not track memory stats
+        try:
+            accelerator.memory_stats(device)
+            module = accelerator
+        except RuntimeError:
+            pass
+
+    # Module is now the device module or the accelerator module, exit if it does not track the peak
+    if not all(hasattr(module, name) for name in required):
+        return None
+
+    # Counters are updated on the host at each allocation and free, so there is no need to synchronize
+    allocated, peak = module.memory_allocated(device), module.max_memory_allocated(device)
+    module.reset_peak_memory_stats(device)
+    return allocated, peak
+
+
 # --------------------------------------------------- MEMORY UTILS --------------------------------------------------- #
+
+
+def _parse_numa_node_list(node_list: str) -> set[int]:
+    """Parses a node list in the kernel format, e.g. "0-1,3" -> {0, 1, 3}."""
+    nodes = set()
+    for node_range in node_list.split(","):
+        first_node, _, last_node = node_range.partition("-")
+        nodes.update(range(int(first_node), int(last_node or first_node) + 1))
+    return nodes
+
+
+def _get_allowed_numa_nodes() -> set[int]:
+    """Returns the NUMA nodes the process can allocate memory from, i.e. the nodes allowed both by its cpuset (cgroups,
+    `docker --cpuset-mems`, ...) and by its memory policy (`numactl --membind`, ...). Returns an empty set if they
+    cannot be read, e.g. if we are not on Linux or there is no NUMA support."""
+    allowed_sets: list[set[int]] = []
+
+    # Retrieve the allowed nodes from the cpuset
+    mems_allowed = None
+    try:
+        # The cpuset restricts memory to the nodes in "Mems_allowed_list: <nodes>"
+        with open("/proc/self/status", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("Mems_allowed_list:"):
+                    mems_allowed = line.split(":")[1].strip()
+                    break
+    except OSError:
+        pass
+
+    if mems_allowed is not None:
+        allowed_sets.append(_parse_numa_node_list(mems_allowed))
+
+    # Retrieve the allowed nodes from the numa_maps
+    first_mapping = None
+    try:
+        # Each line of numa_maps is "<address> <policy> ...". Usually, the <policy> is the same for all address ranges,
+        # because it's the policy of the process: thus we only need to read the first line to learn the process' policy
+        with open("/proc/self/numa_maps", encoding="utf-8", errors="replace") as f:
+            first_mapping = f.readline()
+    except OSError:
+        pass
+
+    if first_mapping is not None:
+        # Only the "bind" mode is a hard limit: other modes (preferred, interleave, ...) fall back to any allowed node
+        fields = first_mapping.split()
+        policy_match = _NUMA_BIND_POLICY_PATTERN.fullmatch(fields[1]) if len(fields) > 1 else None
+        if policy_match is not None:
+            allowed_sets.append(_parse_numa_node_list(policy_match["nodes"]))
+
+    # The process can only use nodes allowed by both the cpuset and the numa policy
+    return set.intersection(*allowed_sets) if allowed_sets else set()
+
+
+def _get_numa_nodes_memory(nodes: set[int]) -> int | None:
+    """Returns the total memory of the given NUMA nodes in bytes, or None if the size of one of them cannot be read."""
+    total_memory = 0
+    for node in sorted(nodes):
+        try:
+            with open(f"/sys/devices/system/node/node{node}/meminfo", encoding="utf-8") as f:
+                memtotal_match = _NUMA_NODE_MEMTOTAL_PATTERN.match(f.readline())
+        except OSError:
+            memtotal_match = None
+        if memtotal_match is None:
+            logger.warning(f"Cannot read the size of NUMA node {node}, ignoring the NUMA restrictions.")
+            return None
+        total_memory += int(memtotal_match["size_kb"]) * 1024  # the kernel's kB are KiB
+    return total_memory
 
 
 def get_device_and_memory_breakdown() -> tuple[torch.device, int, int, int]:
@@ -346,16 +455,14 @@ def get_device_and_memory_breakdown() -> tuple[torch.device, int, int, int]:
         device = torch.device("cpu")
         if is_psutil_available():
             total_memory = psutil.virtual_memory().total
-            allocated_memory = psutil.Process().memory_info().rss
-            reserved_memory = allocated_memory
+            allocated_memory = reserved_memory = psutil.Process().memory_info().rss
         else:
-            logger.error(
-                "Cannot get memory breakdown on CPU without psutil: returning 0 for all memory values. Please install "
-                "psutil to get an actual memory breakdown."
-            )
-            total_memory = 0
-            reserved_memory = 0
-            allocated_memory = 0
+            total_memory = allocated_memory = reserved_memory = 0
+            logger.error("Cannot get memory breakdown on CPU without psutil: please install psutil.")
+        # If the process is restricted to some NUMA nodes (numactl, cgroups), it can only use their memory
+        numa_memory = _get_numa_nodes_memory(_get_allowed_numa_nodes())
+        if numa_memory is not None and numa_memory > 0:
+            total_memory = min(total_memory, numa_memory) if total_memory else numa_memory
 
     return device, total_memory, reserved_memory, allocated_memory
 

@@ -18,6 +18,7 @@ from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
 from ...utils import auto_docstring
+from ...utils.generic import no_inherit_decorator
 from ..auto.configuration_auto import CONFIG_MAPPING
 from ..llama.configuration_llama import LlamaConfig
 from ..llama.modeling_llama import LlamaAttention
@@ -62,6 +63,7 @@ class MiniCPM4Config(LlamaConfig):
     num_key_value_heads: int | None = 2
     max_position_embeddings: int = 32768
     initializer_range: float = 0.1
+    # config-defaults-check: skip(backward-compat) The 0.5B checkpoint relies on the tied embeddings default.
     tie_word_embeddings: bool = True
     scale_emb: int | float = 12
     scale_depth: int | float | None = 1.4
@@ -113,6 +115,12 @@ def _resolve_minicpm_config_class(config_dict: dict) -> type[PreTrainedConfig]:
 # https://huggingface.co/openbmb/MiniCPM4.1-8B/discussions/5
 @auto_docstring(
     checkpoint="openbmb/MiniCPM4-8B",
+    custom_intro=r"""
+    Compatibility dispatcher for MiniCPM4 checkpoints saved with `model_type="minicpm"`.
+
+    Loading a supported legacy configuration returns a [`MiniCPM4Config`]. Use [`MiniCPM4Config`] directly for
+    new configurations. Other MiniCPM architectures are not supported by this dispatcher.
+    """,
     custom_args=r"""
     transformers_version (`str`, *optional*):
         Transformers version recorded in the legacy configuration.
@@ -122,13 +130,6 @@ def _resolve_minicpm_config_class(config_dict: dict) -> type[PreTrainedConfig]:
 )
 @strict
 class MiniCPMConfig(PreTrainedConfig):
-    r"""
-    Compatibility dispatcher for MiniCPM4 checkpoints saved with `model_type="minicpm"`.
-
-    Loading a supported legacy configuration returns a [`MiniCPM4Config`]. Use [`MiniCPM4Config`] directly for
-    new configurations. Other MiniCPM architectures are not supported by this dispatcher.
-    """
-
     model_type = "minicpm"
 
     def __new__(cls, *args, **kwargs):
@@ -150,6 +151,7 @@ class MiniCPM4RotaryEmbedding(OlmoRotaryEmbedding):
     pass
 
 
+@no_inherit_decorator
 class MiniCPM4Attention(LlamaAttention):
     pass
 

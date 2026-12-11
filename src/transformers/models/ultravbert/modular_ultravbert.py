@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import math
-from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -41,7 +40,6 @@ from ..idefics3.image_processing_idefics3 import (
 )
 from ..modernvbert.configuration_modernvbert import ModernVBertConfig
 from ..modernvbert.modeling_modernvbert import (
-    ModernVBertBaseModelOutput,
     ModernVBertConnector,
     ModernVBertForMaskedLM,
     ModernVBertForSequenceClassification,
@@ -263,12 +261,12 @@ class UltraVBertImageProcessor(Idefics3ImageProcessor):
         Returns:
             `tuple[int, int, int]`: Number of patches per image, and the number of rows and columns they form.
         """
-        images_kwargs = images_kwargs or {}
-        if not images_kwargs.get("do_image_splitting", self.do_image_splitting):
+        images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
+        if not images_kwargs["do_image_splitting"]:
             return 0, 0, 0
-        size = images_kwargs.get("size", self.size)
-        tile_size = images_kwargs.get("max_image_size", self.max_image_size)["longest_edge"]
-        max_image_tiles = images_kwargs.get("max_image_tiles", self.max_image_tiles)
+        size = images_kwargs["size"]
+        tile_size = images_kwargs["max_image_size"]["longest_edge"]
+        max_image_tiles = images_kwargs["max_image_tiles"]
         longest_edge = get_capped_longest_edge(height, width, size["longest_edge"], tile_size, max_image_tiles)
         num_rows, num_cols = get_tile_grid(height, width, longest_edge, tile_size)
         if num_rows * num_cols == 1:
@@ -276,14 +274,6 @@ class UltraVBertImageProcessor(Idefics3ImageProcessor):
         return num_rows * num_cols + 1, num_rows, num_cols
 
 
-@auto_docstring
-@dataclass
-class UltraVBertBaseModelOutput(ModernVBertBaseModelOutput):
-    pass
-
-
-@auto_docstring
-@dataclass
 class UltraVBertMaskedLMOutput(ModernVBertMaskedLMOutput):
     pass
 
@@ -316,7 +306,7 @@ class UltraVBertModel(ModernVBertModel):
         r"""
         pixel_attention_mask (`torch.BoolTensor` of shape `(batch_size, num_images, image_size, image_size)`, *optional*):
             Mask over the real pixels of each image tile.
-        image_hidden_states (`torch.FloatTensor` of shape `(batch_size, num_channels, image_size, image_size)`):
+        image_hidden_states (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
             The hidden states of the image encoder after modality projection.
         """
         return super().forward(**super_kwargs)
@@ -337,6 +327,7 @@ class UltraVBertPredictionHead(nn.Module):
 @auto_docstring
 class UltraVBertForMaskedLM(ModernVBertForMaskedLM):
     _tied_weights_keys = {"lm_head.weight": "model.text_model.embed_tokens.weight"}
+    _tp_plan = {"lm_head": "colwise_gather_output"}
 
     def __init__(self, config: UltraVBertConfig):
         super().__init__(config)
@@ -348,7 +339,7 @@ class UltraVBertForMaskedLM(ModernVBertForMaskedLM):
         r"""
         pixel_attention_mask (`torch.BoolTensor` of shape `(batch_size, num_images, image_size, image_size)`, *optional*):
             Mask over the real pixels of each image tile.
-        image_hidden_states (`torch.FloatTensor` of shape `(batch_size, num_channels, image_size, image_size)`):
+        image_hidden_states (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
             The hidden states of the image encoder after modality projection.
         """
         return super().forward(**super_kwargs)
@@ -365,7 +356,7 @@ class UltraVBertForSequenceClassification(ModernVBertForSequenceClassification):
         r"""
         pixel_attention_mask (`torch.BoolTensor` of shape `(batch_size, num_images, image_size, image_size)`, *optional*):
             Mask over the real pixels of each image tile.
-        image_hidden_states (`torch.FloatTensor` of shape `(batch_size, num_channels, image_size, image_size)`):
+        image_hidden_states (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
             The hidden states of the image encoder after modality projection.
         """
         return super().forward(**super_kwargs)
@@ -382,7 +373,7 @@ class UltraVBertForTokenClassification(ModernVBertForTokenClassification):
         r"""
         pixel_attention_mask (`torch.BoolTensor` of shape `(batch_size, num_images, image_size, image_size)`, *optional*):
             Mask over the real pixels of each image tile.
-        image_hidden_states (`torch.FloatTensor` of shape `(batch_size, num_channels, image_size, image_size)`):
+        image_hidden_states (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
             The hidden states of the image encoder after modality projection.
         """
         return super().forward(**super_kwargs)

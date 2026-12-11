@@ -53,7 +53,6 @@ class MiniCPM4Config(PreTrainedConfig):
     """
 
     model_type = "minicpm4"
-    keys_to_ignore_at_inference = ["past_key_values"]
     # Default tensor parallel plan for base model `MiniCPM4Model`
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
@@ -85,6 +84,7 @@ class MiniCPM4Config(PreTrainedConfig):
     bos_token_id: int | None = 1
     eos_token_id: int | list[int] | None = 2
     pretraining_tp: int | None = 1
+    # config-defaults-check: skip(backward-compat) The 0.5B checkpoint relies on the tied embeddings default.
     tie_word_embeddings: bool = True
     rope_parameters: RopeParameters | dict | None = None
     attention_bias: bool = False
@@ -154,6 +154,12 @@ def _resolve_minicpm_config_class(config_dict: dict) -> type[PreTrainedConfig]:
 # https://huggingface.co/openbmb/MiniCPM4.1-8B/discussions/5
 @auto_docstring(
     checkpoint="openbmb/MiniCPM4-8B",
+    custom_intro=r"""
+    Compatibility dispatcher for MiniCPM4 checkpoints saved with `model_type="minicpm"`.
+
+    Loading a supported legacy configuration returns a [`MiniCPM4Config`]. Use [`MiniCPM4Config`] directly for
+    new configurations. Other MiniCPM architectures are not supported by this dispatcher.
+    """,
     custom_args=r"""
     transformers_version (`str`, *optional*):
         Transformers version recorded in the legacy configuration.
@@ -163,13 +169,6 @@ def _resolve_minicpm_config_class(config_dict: dict) -> type[PreTrainedConfig]:
 )
 @strict
 class MiniCPMConfig(PreTrainedConfig):
-    r"""
-    Compatibility dispatcher for MiniCPM4 checkpoints saved with `model_type="minicpm"`.
-
-    Loading a supported legacy configuration returns a [`MiniCPM4Config`]. Use [`MiniCPM4Config`] directly for
-    new configurations. Other MiniCPM architectures are not supported by this dispatcher.
-    """
-
     model_type = "minicpm"
 
     def __new__(cls, *args, **kwargs):

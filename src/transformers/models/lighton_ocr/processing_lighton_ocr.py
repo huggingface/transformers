@@ -24,21 +24,7 @@ import numpy as np
 
 from ...image_utils import ChannelDimension, ImageInput, get_image_size
 from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin
-
-
-class LightOnOcrProcessorKwargs(ProcessingKwargs, total=False):
-    _defaults = {
-        "text_kwargs": {
-            "padding": False,
-            "return_mm_token_type_ids": False,
-        },
-        "images_kwargs": {
-            "do_pad": True,
-        },
-        "common_kwargs": {
-            "return_tensors": "pt",
-        },
-    }
+from ...utils.deprecation import deprecate_attr
 
 
 def _num_image_tokens(image_size: tuple[int, int], patch_size: tuple[int, int]) -> int:
@@ -102,7 +88,13 @@ def get_resize_output_image_size(
 
 
 class LightOnOcrProcessor(ProcessorMixin):
-    valid_processor_kwargs = LightOnOcrProcessorKwargs
+    text_kwargs = {
+        "return_tensors": "pt",
+    }
+    images_kwargs = {
+        "do_pad": True,
+        "return_tensors": "pt",
+    }
 
     def __init__(
         self,
@@ -152,11 +144,12 @@ class LightOnOcrProcessor(ProcessorMixin):
         """
         vision_data = {}
         if image_sizes is not None:
-            images_kwargs = LightOnOcrProcessorKwargs._defaults.get("images_kwargs", {})
-            images_kwargs.update(kwargs)
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["images_kwargs"]
+            )
 
-            size = images_kwargs.get("size", None) or self.image_processor.size
-            patch_size = images_kwargs.get("patch_size", None) or self.image_processor.patch_size
+            size = images_kwargs["size"]
+            patch_size = images_kwargs["patch_size"]
             if isinstance(patch_size, dict) and "height" in patch_size and "width" in patch_size:
                 patch_size = (patch_size["height"], patch_size["width"])
 
@@ -176,5 +169,7 @@ class LightOnOcrProcessor(ProcessorMixin):
 
         return MultiModalData(**vision_data)
 
+
+__getattr__ = deprecate_attr(__name__, rename={"LightOnOcrProcessorKwargs": (ProcessingKwargs, "5.29.0")})
 
 __all__ = ["LightOnOcrProcessor"]
