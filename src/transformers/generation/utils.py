@@ -1853,7 +1853,7 @@ class GenerationMixin(ContinuousMixin):
         # Stack the scores
         stacked_scores = torch.stack(scores, dim=-1)
 
-        # 2. Optionally normalize each generation step over the vocabulary it actually scored
+        # 2. Optionally normalize the logits (across the vocab dimension)
         if normalize_logits:
             stacked_scores = torch.nn.functional.log_softmax(stacked_scores, dim=1)
 
