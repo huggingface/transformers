@@ -58,6 +58,8 @@ if is_torch_available():
         BarkModel,
         BarkProcessor,
         BarkSemanticModel,
+        DynamicCache,
+        StaticCache,
     )
 
 
@@ -554,6 +556,26 @@ class BarkSemanticModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Te
     @unittest.skip("Bark has no base model due to special archiecture")
     def test_model_base_model_prefix(self):
         pass
+
+    def test_cached_forward_matches_uncached(self):
+        # GH#51993: a StaticCache hands back its full preallocated key/value
+        # tensors, so the mask has to cover only the tokens seen so far for the
+        # logits to match the uncached forward
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs()
+        model = BarkCausalModel(config).to(torch_device).eval()
+        input_ids = inputs_dict["input_ids"].to(torch_device)
+
+        with torch.no_grad():
+            expected = model(input_ids=input_ids, use_cache=False).logits
+
+            dynamic_cache = DynamicCache(config=config)
+            dynamic_logits = model(input_ids=input_ids, cache=dynamic_cache, use_cache=True).logits
+
+            static_cache = StaticCache(config=config, max_cache_len=input_ids.shape[1] + 4)
+            static_logits = model(input_ids=input_ids, cache=static_cache, use_cache=True).logits
+
+        torch.testing.assert_close(dynamic_logits, expected)
+        torch.testing.assert_close(static_logits, expected)
 
 
 @require_torch
