@@ -40,6 +40,7 @@ if is_torch_available():
         Qwen3NextModel,
     )
     from transformers.models.qwen3_next.modeling_qwen3_next import (
+        l2norm,
         torch_chunk_gated_delta_rule,
         torch_recurrent_gated_delta_rule,
     )
@@ -301,6 +302,13 @@ class Qwen3NextModelTest(CausalLMModelTest, unittest.TestCase):
 
                 # This should not crash
                 _ = model.generate(**inputs_dict, max_new_tokens=5, min_new_tokens=5)
+
+    def test_l2norm_bfloat16_rounds_only_after_normalization(self):
+        # BF16 Q/K in GatedDeltaNet has a 128-element head dimension.
+        x = (torch.arange(1, 129, dtype=torch.float64) / 128).reshape(1, 1, 1, 128).to(torch.bfloat16)
+        reference = x.double()
+        reference = (reference * torch.rsqrt(reference.square().sum(dim=-1, keepdim=True) + 1e-6)).to(x.dtype)
+        torch.testing.assert_close(l2norm(x), reference, rtol=0, atol=0)
 
     # seq_length 3 fits in one padded chunk, 12 spans exactly 3 chunks, 13 spans 4 chunks with padding
     @parameterized.expand(itertools.product([3, 12, 13], [False, True]))
