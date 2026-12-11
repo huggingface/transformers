@@ -325,6 +325,24 @@ class Qwen2VLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
                 torch.stack(with_cache.logits), torch.stack(from_scratch.logits), rtol=1e-4, atol=1e-4
             )
 
+    def test_packed_sequences_with_2d_position_ids(self):
+        """
+        Tests that text-only sequences packed into one row, with 2D `position_ids` that restart at 0 for each sequence
+        and no attention mask (as padding-free collators build them), don't attend to each other.
+        """
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        num_special_tokens = 6  # ids 0 to 5 are bos, eos, pad, vision start, image and video
+        for model_class in self.all_generative_model_classes:
+            model = model_class(config).to(torch_device).eval()
+            first = ids_tensor([1, 5], config.text_config.vocab_size - num_special_tokens) + num_special_tokens
+            second = ids_tensor([1, 7], config.text_config.vocab_size - num_special_tokens) + num_special_tokens
+            position_ids = torch.cat([torch.arange(5), torch.arange(7)]).unsqueeze(0).to(torch_device)
+
+            with torch.no_grad():
+                packed = model(input_ids=torch.cat([first, second], dim=1), position_ids=position_ids, use_cache=False)
+                alone = model(input_ids=second, use_cache=False)
+            torch.testing.assert_close(packed.logits[:, 5:], alone.logits, rtol=1e-4, atol=1e-4)
+
     def test_vision_position_ids(self):
         """
         Tests that vision position ids are built correctly for images and for videos.
