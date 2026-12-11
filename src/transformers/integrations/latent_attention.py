@@ -116,7 +116,6 @@ def use_latents_for_attention(
     NOTE: This function is not cached because its args have a high variance, so the cache would have a low hit rate. The
     expensive checks are performed in `_attention_supports_latents`, which is cached.
     """
-    # Special case: if the implementation is vLLM's MLA, we never expand the latent and leave the choice to vLLM
     if not getattr(module, "is_mla", False):
         return False
 
