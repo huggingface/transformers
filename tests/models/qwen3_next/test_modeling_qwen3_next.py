@@ -91,6 +91,28 @@ class Qwen3NextModelTester(CausalLMModelTester):
 class Qwen3NextModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = Qwen3NextModelTester
 
+    def test_torch_gated_delta_fallback_preserves_fp32_under_autocast(self):
+        from transformers.models.qwen3_next.modeling_qwen3_next import torch_chunk_gated_delta_rule
+
+        generator = torch.Generator().manual_seed(17)
+        shape = (1, 24, 2, 32)
+        query, key, value = [torch.randn(shape, generator=generator).to(torch.bfloat16) for _ in range(3)]
+        decay = -torch.rand(shape[:-1], generator=generator)
+        beta = torch.rand(shape[:-1], generator=generator).to(torch.bfloat16)
+
+        def evaluate():
+            operands = [x.clone().requires_grad_() for x in (query, key, value, decay, beta)]
+            hidden, _ = torch_chunk_gated_delta_rule(*operands, use_qk_l2norm_in_kernel=True)
+            return hidden.detach(), torch.autograd.grad(hidden.float().sum(), operands)
+
+        reference, reference_grads = evaluate()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            result, grads = evaluate()
+
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+        for result_grad, reference_grad in zip(grads, reference_grads):
+            torch.testing.assert_close(result_grad, reference_grad, rtol=0, atol=0)
+
     def _get_conv_state_shape(self, batch_size: int, config):
         num_v_heads = config.linear_num_value_heads
         num_k_heads = config.linear_num_key_heads
