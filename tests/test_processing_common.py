@@ -1948,7 +1948,9 @@ class ProcessorTesterMixin:
         if "video_sizes" not in inspect.signature(processor._get_num_multimodal_tokens).parameters:
             self.skipTest("Processor doesn't count video tokens yet")
 
-        video_inputs = self.prepare_videos_inputs(batch_size=2)
+        # Testers' fixtures may nest each video in a batch or as a list of frames
+        video_inputs = [np.asarray(video) for video in self.prepare_videos_inputs(batch_size=2)]
+        video_inputs = [video.reshape(-1, *video.shape[-3:]) for video in video_inputs]
         # An odd frame count, so that the temporal padding of the counters is covered
         video_inputs = [video_inputs[0][:7], video_inputs[1][:7, :, :, :200]]
         video_sizes = [(len(video), *get_video_size(video)) for video in video_inputs]

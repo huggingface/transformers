@@ -35,8 +35,9 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -837,7 +838,7 @@ class PerceiverModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCas
 
     @require_torch_accelerator
     @require_kernels
-    def test_kernels_can_run_without_crashing(self):
+    def test_kernels_can_run_without_crashing_inference(self):
         """Overriden to accomodate unique input preparation"""
 
         def move_to_device(value, device):

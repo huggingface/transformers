@@ -121,10 +121,16 @@ class AssistedCandidateGenerator(CandidateGenerator):
         # Set eos in assistant same as in target model
         self.assistant_generation_config.eos_token_id = generation_config.eos_token_id
 
+        self.generation_config = copy.deepcopy(generation_config)
+
         # Prepare the kwargs for the assistant model
         assistant_kwargs = {}
-        for key, value in model_kwargs.items():  # deepcopy crashes if we attempt to copy encoder outputs with grads
-            if key not in ("encoder_outputs", "cache"):
+        for key, value in model_kwargs.items():
+            # Set `use_cache` and `output_*` on the generation_config instead of assistant_kwargs to avoid generate warnings
+            if key == "use_cache" or key.startswith("output_"):
+                setattr(self.generation_config, key, value)
+            elif key not in ("encoder_outputs", "cache"):
+                # deepcopy crashes if we attempt to copy encoder outputs with grads
                 assistant_kwargs[key] = (
                     value.detach().to(device) if isinstance(value, torch.Tensor) else copy.deepcopy(value)
                 )
@@ -164,7 +170,6 @@ class AssistedCandidateGenerator(CandidateGenerator):
 
         # Prepare generation-related options.
         self.logits_processor = logits_processor if logits_processor is not None else LogitsProcessorList()
-        self.generation_config = copy.deepcopy(generation_config)
 
         self.generation_config.return_dict_in_generate = True
         self.generation_config.output_scores = True
@@ -315,11 +320,13 @@ class AssistedCandidateGenerator(CandidateGenerator):
 
     def _prepare_generation_args(self, input_ids: torch.LongTensor, min_new_tokens: int, max_new_tokens: int) -> dict:
         """Prepare arguments for the generation call."""
+        generation_config = copy.deepcopy(self.generation_config)
+        # Set those on the generation config directly as doing a mix generation_config + loose kwargs triggers warnings
+        generation_config.min_new_tokens = min_new_tokens
+        generation_config.max_new_tokens = max_new_tokens
         return {
             self.input_ids_key: input_ids,
-            "min_new_tokens": min_new_tokens,
-            "max_new_tokens": max_new_tokens,
-            "generation_config": self.generation_config,
+            "generation_config": generation_config,
             "logits_processor": self.logits_processor,
         }
 
@@ -1124,7 +1131,7 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
                     #    logits as input.
                     # 3. compare the output logits with the next candidate token. If they are -inf, then the next
                     #    candidate token is forbidden and we don't want to generate it.
-                    if self.logits_processor is not None:
+                    if self.logits_processor:
                         sequence_with_candidate = input_ids
                         fake_input_logits = torch.ones(
                             (bsz, self.vocab_size), device=input_ids.device, dtype=torch.float32
@@ -1402,7 +1409,7 @@ class MTPCandidateGenerator(CandidateGenerator):
         logits_processor: Optional["LogitsProcessorList"] = None,
     ):
         from ..cache_utils import MtpCache
-        from ..modeling_layers import MtpModel
+        from ..modeling_layers import MtpLayerHC, MtpModel
 
         self.num_mtp_layers = getattr(main_model.config.get_text_config(), "num_mtp_layers", None)
         if self.num_mtp_layers is None:
@@ -1417,7 +1424,14 @@ class MTPCandidateGenerator(CandidateGenerator):
         # Heuristic: use the device of the last layer of the main model for the MTP layers
         base_model = main_model.get_decoder()
         self.device = next(x.device for x in base_model.layers[-1].parameters())  # type: ignore
+        # Offloaded layers have parameters on the meta device go the other way around as fallback
+        if self.device.type == "meta":
+            self.device = main_model.device
         self.mtp_model = MtpModel.from_pretrained(main_model, device_map={"": self.device})
+
+        # HC-based mtp layers require the hidden states before the final hyper-connection
+        if isinstance(self.mtp_model.layers[0], MtpLayerHC):
+            self.model_kwargs_overrides["tie_last_hidden_states"] = False
 
         # Create the mtp cache and allow it to keep its past before we crop it
         self.mtp_cache = MtpCache(config=main_model.config.get_mtp_config())
@@ -1485,7 +1499,7 @@ class MTPCandidateGenerator(CandidateGenerator):
 
             # We need the last invalidated tokens, as well as the new one in a single passcfor efficiency
             mtp_input_ids = input_ids[:, -num_last_main_model_tokens - self.num_mtp_layers :]
-            mtp_position_ids = model_kwargs["position_ids"][:, -num_last_main_model_tokens - self.num_mtp_layers :]
+            mtp_position_ids = model_kwargs["position_ids"][..., -num_last_main_model_tokens - self.num_mtp_layers :]
             if model_kwargs.get("attention_mask") is not None:
                 mtp_attention_mask = model_kwargs["attention_mask"][
                     :, -num_last_main_model_tokens - self.num_mtp_layers :
@@ -1496,7 +1510,7 @@ class MTPCandidateGenerator(CandidateGenerator):
         # If we have a single layer, or validated enough, we can simply pass the new tokens
         else:
             mtp_input_ids = input_ids[:, -num_last_main_model_tokens:]
-            mtp_position_ids = model_kwargs["position_ids"][:, -num_last_main_model_tokens:]
+            mtp_position_ids = model_kwargs["position_ids"][..., -num_last_main_model_tokens:]
             if model_kwargs.get("attention_mask") is not None:
                 mtp_attention_mask = model_kwargs["attention_mask"][:, -num_last_main_model_tokens:]
 
@@ -1683,7 +1697,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         ).to(input_ids.device)
 
         # Potentially allow some logits manipulation and sampling - in this case we need to loop over new tokens to correctly apply processors
-        if self.logits_processor is not None:
+        if self.logits_processor:
             candidate_ids = input_ids
             # Upcast for logit manipulations
             candidate_logits = candidate_logits.to(dtype=torch.float32)
@@ -1765,7 +1779,7 @@ def _prepare_position_ids(model_kwargs: dict[str, Any], new_length: int, is_enco
     position_length_diff = new_length - positions.shape[-1]
 
     if position_length_diff < 0:
-        model_kwargs[position_key] = positions[:, :position_length_diff]
+        model_kwargs[position_key] = positions[..., :position_length_diff]
     elif position_length_diff > 0:
         # Works for 2D and 3D position tensors
         required_dim = [1] * (positions.dim() - 1) + [-1]
