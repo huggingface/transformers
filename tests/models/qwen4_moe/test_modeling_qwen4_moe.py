@@ -22,8 +22,8 @@ from transformers import Cache, DataCollatorWithFlattening, is_torch_available
 from transformers.cache_utils import LinearAttentionLayer
 from transformers.testing_utils import require_kernels, require_torch, require_torch_accelerator, torch_device
 
+from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -451,7 +451,7 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
         reference_cache.crop(0)
 
         # Process all speculative tokens, then reject the unwanted ones
-        speculative_cache.activate_past_recording(recurrent_states_to_keep=num_drafts)
+        speculative_cache.activate_past_recording(recurrent_states_to_keep=num_drafts + 1)
         layer(verification, cache=speculative_cache)
         speculative_cache.crop(-num_rejected)
 

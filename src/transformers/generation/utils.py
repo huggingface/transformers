@@ -172,6 +172,7 @@ MULTIMODAL_INPUTS_TO_DROP_OUTSIDE_PREFILL = (
     "pixel_attention_mask",
     "pixel_values_images",
     "pixel_values_local",
+    "image_spatial_crop",
     "patches_grid",
     "image_token_pooling",
     "image_grids",
@@ -1842,23 +1843,22 @@ class GenerationMixin(ContinuousMixin):
         >>> print(np.allclose(outputs.sequences_scores, reconstructed_scores))
         True
         ```"""
+        vocab_size = scores[0].shape[-1]
         # 1. In absence of `beam_indices`, we can assume that we come from e.g. greedy search, which is equivalent
         # to a beam search approach were the first (and only) beam is always selected
         if beam_indices is None:
             beam_indices = torch.arange(scores[0].shape[0]).view(-1, 1).to(sequences.device)
             beam_indices = beam_indices.expand(-1, len(scores))
 
-        # 2. reshape scores as [batch_size*vocab_size, # generation steps] with # generation steps being
-        # seq_len - input_length
-        stacked_scores: torch.Tensor = torch.stack(scores).reshape(len(scores), -1).transpose(0, 1)
+        # Stack the scores
+        stacked_scores = torch.stack(scores, dim=-1)
 
-        # 3. Optionally normalize the logits (across the vocab dimension)
+        # 2. Optionally normalize the logits (across the vocab dimension)
         if normalize_logits:
-            stacked_scores = stacked_scores.reshape(
-                -1, self.config.get_text_config().vocab_size, stacked_scores.shape[-1]
-            )
             stacked_scores = torch.nn.functional.log_softmax(stacked_scores, dim=1)
-            stacked_scores = stacked_scores.reshape(-1, stacked_scores.shape[-1])
+
+        # 3. reshape scores as [batch_size * vocab_size, len(scores)] with len(scores) being seq_len - input_length
+        stacked_scores = stacked_scores.reshape(-1, len(scores))
 
         # 4. cut beam_indices to longest beam length
         beam_indices_mask = beam_indices < 0
@@ -1870,7 +1870,7 @@ class GenerationMixin(ContinuousMixin):
         beam_indices[beam_indices_mask] = 0
 
         # 6. multiply beam_indices with vocab size to gather correctly from scores
-        beam_sequence_indices = beam_indices * self.config.get_text_config().vocab_size
+        beam_sequence_indices = beam_indices * vocab_size
 
         # 7. Define which indices contributed to scores
         cut_idx = sequences.shape[-1] - max_beam_length
@@ -3690,7 +3690,7 @@ class GenerationMixin(ContinuousMixin):
         # 3. init running tensors and static-shaped placeholders
 
         # per batch, beam-item holding current token in loop and completed sequences
-        output_fill_value = pad_token_id or eos_token_id[0] if eos_token_id is not None else -1
+        output_fill_value = pad_token_id if pad_token_id is not None else -1
         running_sequences = torch.full(
             (batch_size, num_beams, max_length),
             fill_value=output_fill_value,
@@ -3992,6 +3992,9 @@ class GenerationMixin(ContinuousMixin):
         cache = model_kwargs.get("cache")
         if cache is None:
             raise RuntimeError("Assisted decoding requires a cache")
+        # Make sure we can record past on the cache, before deciding below whether the forward can be compiled
+        # Note that the number of recurrent states to keep will be set dynamically below, as it can change each iteration
+        cache.activate_past_recording()
 
         # Same tensor the stopping criteria are built from
         eos_token_id = getattr(generation_config, "_eos_token_tensor", None)
@@ -4007,9 +4010,6 @@ class GenerationMixin(ContinuousMixin):
             assistant_tokenizer=assistant_tokenizer,
             model_kwargs=model_kwargs,
         )
-
-        # Make sure we can record past on the cache
-        cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
         # init values
         do_sample = generation_config.do_sample
@@ -4062,15 +4062,11 @@ class GenerationMixin(ContinuousMixin):
                 )
             else:
                 candidate_input_ids, candidate_logits = candidate_generator.get_candidates(input_ids)
-            candidate_input_ids = candidate_input_ids.to(self.device)
+            candidate_input_ids = candidate_input_ids.to(input_ids.device)
             if candidate_logits is not None:
-                candidate_logits = candidate_logits.to(self.device)
+                candidate_logits = candidate_logits.to(input_ids.device)
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
-
-            # No intermediate recurrent states are needed if we have no drafts during prefill
-            if is_first_iteration and candidate_length == 0:
-                cache.activate_past_recording(recurrent_states_to_keep=0)
 
             # 2. Use the original model to obtain the next token logits given the candidate sequence. We obtain
             # `candidate_length + 1` relevant logits from this process: in the event that all candidates are correct,
@@ -4096,6 +4092,10 @@ class GenerationMixin(ContinuousMixin):
 
             if "logits_to_keep" in model_inputs:
                 model_inputs["logits_to_keep"] = candidate_length + 1
+            # Reset the number of states to keep in the cache before the forward as some candidate generator may draft a different
+            # number of tokens each iteration
+            # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
+            cache.activate_past_recording(recurrent_states_to_keep=candidate_length + 1 if candidate_length > 0 else 0)
 
             # We usually need to force returning hidden_states and some others if the candidate_generator requires the model's outputs
             if candidate_generator.requires_model_outputs:
@@ -4195,10 +4195,6 @@ class GenerationMixin(ContinuousMixin):
             # to call it still
             number_of_tokens_to_crop = candidate_length - n_matches
             outputs.cache.crop(-number_of_tokens_to_crop)
-
-            # Restore intermediate recurrent state recording for subsequent draft verification
-            if is_first_iteration and candidate_length == 0:
-                outputs.cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
             # 5. Update the candidate generation strategy if needed
             candidate_generator.update_candidate_strategy(input_ids, new_logits, n_matches)

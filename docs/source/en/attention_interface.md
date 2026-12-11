@@ -127,6 +127,49 @@ model = AutoModelForImageTextToText.from_pretrained(
 )
 ```
 
+## Multi-head latent attention
+
+Models with multi-head latent attention (MLA), like [DeepSeek-V3](./model_doc/deepseek_v3), cache one compressed latent per token instead of full keys and values. By default, each layer expands the cached latents back into keys and values with its `kv_b_proj` projection at every step. With FlashAttention-3 or FlashAttention-4, Transformers can instead attend to the latents directly and skip the expansion. This saves the most when each step reads a lot of cached tokens, like decoding a large batch of long sequences. Small batches see little difference.
+
+To get the full speedup, load the model in half precision with the FlashAttention version that matches your GPU, and run inference.
+
+```py
+import torch
+from transformers import AutoModelForCausalLM
+
+model = AutoModelForCausalLM.from_pretrained(
+    "deepseek-ai/DeepSeek-V2-Lite",
+    dtype=torch.bfloat16,
+    attn_implementation="flash_attention_4",  # flash_attention_3 on Hopper GPUs
+    device_map="cuda",
+)
+```
+
+Transformers chooses between the latents and the expansion for each layer and each forward pass. Both paths compute the same attention, so this is purely about performance. This performance-optimized path is only used under these conditions:
+
+- gradients are disabled (the default in [`~GenerationMixin.generate`], otherwise use `torch.no_grad()` or `torch.inference_mode()`)
+- the `kv_b_proj` layer is a plain linear layer with fp16 or bf16 weights (quantized layers are not supported for now)
+- using the latents directly saves compute for this forward pass (see [`_latents_can_save_flops`](https://github.com/huggingface/transformers/blob/main/src/transformers/integrations/latent_attention.py))
+- the attention backend is a FlashAttention build that accepts the `qv` argument
+- the attention backend, the GPU and the model's dimensions match a row of the table below:
+
+| Backend | GPU | `qk_rope_head_dim` | `kv_lora_rank` | `num_attention_heads` |
+|:--|:--|:--|:--|:--|
+| `flash_attention_3` | Hopper (compute capability 9.x), e.g. H100 | up to 64 | 256 to 512 | any |
+| `flash_attention_4` | Blackwell (compute capability 10.x or 11.x), e.g. B200 | 64 | 512 | divides 128 |
+
+Layers with DeepSeek Sparse Attention, like in [DeepSeek-V3.2](./model_doc/deepseek_v32), always expand the latents for now.
+
+### Value head padding
+
+MLA models use a smaller head dimension for the values than for the queries and keys, for example 128 and 192 in DeepSeek-V3. Some FlashAttention versions require them to match, so Transformers pads the values with zeros and crops the output, which wastes compute and memory. The table below shows which head dimensions run without padding. On other GPUs, the values are always padded. When a layer attends to the latents ([see above](#multi-head-latent-attention)), no padding is needed.
+
+| Backend | GPU | Head dimensions without padding |
+|:--|:--|:--|
+| `flash_attention_2` | all | none, the values are always padded to the query head dimension |
+| `flash_attention_3` | Hopper (compute capability 9.x) | any query head dimension up to 64, or 128 < query head dimension ≤ 192 and 96 < value head dimension ≤ 128 |
+| `flash_attention_4` | Blackwell (compute capability 10.x or 11.x) | all, except a query head dimension of 256 or 512 |
+
 ## Create a new attention function
 
 Customize or create new attention functions by adding them to the attention registry with [`AttentionInterface.register`]. Models use these functions through the `attn_implementation` argument.

@@ -25,9 +25,9 @@ from transformers.testing_utils import (
     require_torch,
 )
 
+from ..._helpers import floats_tensor
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import floats_tensor
 
 
 class PPLCNetV3ModelTester:
