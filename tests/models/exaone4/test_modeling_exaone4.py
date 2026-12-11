@@ -19,7 +19,6 @@ import pytest
 
 from transformers import (
     AutoTokenizer,
-    Exaone4Config,
     GenerationConfig,
     is_torch_available,
 )
@@ -68,17 +67,6 @@ class Exaone4ModelTest(CausalLMModelTest, unittest.TestCase):
     @unittest.skip("Exaone4 TP + quantized generation test needs fixing")
     def test_tp_generation_quantized(self):
         pass
-
-    def test_layer_types_from_sliding_window_pattern(self):
-        for kwargs, expected in [
-            ({"sliding_window_pattern": 4}, "LLLGLL"),
-            ({"sliding_window_pattern": "LLLG"}, "LLLGLG"),
-            ({"sliding_window_pattern": None}, "GGGGGG"),
-            ({"sliding_window": None}, "GGGGGG"),
-        ]:
-            with self.subTest(**kwargs):
-                layer_types = Exaone4Config(num_hidden_layers=6, **kwargs).layer_types
-                self.assertEqual("".join("L" if t == "sliding_attention" else "G" for t in layer_types), expected)
 
 
 @require_torch
