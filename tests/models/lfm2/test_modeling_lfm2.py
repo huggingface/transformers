@@ -29,7 +29,7 @@ from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 if is_torch_available():
     import torch
 
-    from transformers import Lfm2ForCausalLM, Lfm2Model
+    from transformers import Lfm2Config, Lfm2ForCausalLM, Lfm2Model
 
 
 class Lfm2ModelTester(CausalLMModelTester):
@@ -49,6 +49,30 @@ class Lfm2ModelTest(CausalLMModelTest, unittest.TestCase):
 
     def _get_conv_state_shape(self, batch_size: int, config):
         return (batch_size, config.hidden_size, config.conv_L_cache)
+
+    def test_eager_attention_fp32_retains_output_dtype_and_improves_reference_error(self):
+        from types import SimpleNamespace
+
+        from transformers.models.lfm2.modeling_lfm2 import eager_attention_forward, lfm2_eager_attention_fp32
+
+        generator = torch.Generator().manual_seed(17)
+        q, k, v = [torch.randn(1, 2, 48, 64, generator=generator).bfloat16() for _ in range(3)]
+        mask = torch.zeros(1, 1, 48, 48).masked_fill_(torch.ones(48, 48).triu(1).bool(), -torch.inf)
+        module = SimpleNamespace(num_key_value_groups=1, training=False)
+        scaling = 64**-0.5
+        expected = ((q.double() @ k.double().transpose(-1, -2) * scaling + mask).softmax(-1) @ v.double())
+        expected = expected.transpose(1, 2)
+
+        native, _ = eager_attention_forward(module, q, k, v, mask.bfloat16(), scaling)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            actual, weights = lfm2_eager_attention_fp32(module, q, k, v, mask.bfloat16(), scaling)
+
+        self.assertEqual(actual.dtype, q.dtype)
+        self.assertEqual(weights.dtype, q.dtype)
+        self.assertLess((actual.double() - expected).norm(), (native.double() - expected).norm())
+        self.assertIsNone(Lfm2Config().eager_attention_fp32_layers)
+        config = Lfm2Config.from_dict(Lfm2Config(eager_attention_fp32_layers=[0]).to_dict())
+        self.assertEqual(config.eager_attention_fp32_layers, [0])
 
     def test_attention_outputs(self):
         """Lfm2Moe alternates between attention and short-conv layers."""

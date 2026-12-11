@@ -34,6 +34,9 @@ class Lfm2Config(PreTrainedConfig):
         Multiplier for the `intermediate_size`.
     block_auto_adjust_ff_dim (`bool`, *optional*, defaults to `True`):
         Whether to adjust the dim of the `intermediate_size`.
+    eager_attention_fp32_layers (`list[int]`, *optional*):
+        Zero-based eager attention layers that use float32 intermediates for float16 or bfloat16 inputs.
+        Stored parameters and returned tensors retain their original dtype.
     full_attn_idxs (`Optional`, *optional*):
         Index of the layers which use attention.
 
@@ -86,6 +89,7 @@ class Lfm2Config(PreTrainedConfig):
     block_ffn_dim_multiplier: float | int = 1.0
     block_auto_adjust_ff_dim: bool = True
     full_attn_idxs: list[int] | None = None
+    eager_attention_fp32_layers: list[int] | None = None
     layer_types: list[str] | None = None
 
     def __post_init__(self, **kwargs):

@@ -75,6 +75,31 @@ class Lfm2MLP(nn.Module):
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 
+def lfm2_eager_attention_fp32(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    **kwargs: Unpack[TransformersKwargs],
+):
+    # Keep both matmuls and the softmax in float32 until the returned tensors.
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        output, weights = eager_attention_forward(
+            module,
+            query.float(),
+            key.float(),
+            value.float(),
+            attention_mask.float() if attention_mask is not None else None,
+            scaling,
+            dropout=dropout,
+            **kwargs,
+        )
+    return output.to(query.dtype), weights.to(query.dtype)
+
+
 class Lfm2Attention(LlamaAttention):
     def __init__(self, config: Lfm2Config, layer_idx: int):
         super().__init__(config, layer_idx)
@@ -109,8 +134,15 @@ class Lfm2Attention(LlamaAttention):
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
+        eager_forward = eager_attention_forward
+        # CODEPATH: Selected eager layers can preserve float32 intermediates under low precision.
+        if (
+            self.layer_idx in (self.config.eager_attention_fp32_layers or ())
+            and query_states.dtype in (torch.bfloat16, torch.float16)
+        ):
+            eager_forward = lfm2_eager_attention_fp32
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
+            self.config._attn_implementation, eager_forward
         )
 
         attn_output, attn_weights = attention_interface(
