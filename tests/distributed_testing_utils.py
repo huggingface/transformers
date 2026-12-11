@@ -19,12 +19,14 @@ them once per (world_size, backend) and pytest(-xdist worker) process, and sends
 
 import os
 import sys
+import tempfile
 import time
 import traceback
+from contextlib import contextmanager
 from datetime import timedelta
 from multiprocessing.connection import wait
 
-from transformers import set_seed
+from transformers import AutoModelForCausalLM, set_seed
 from transformers.distributed.utils import get_distributed_backend
 from transformers.testing_utils import cleanup, is_torch_available
 
@@ -130,7 +132,11 @@ class WorkerGroup:
     _running: dict[tuple[int, str], "WorkerGroup"] = {}
 
     def __init__(self, world_size: int, backend: str):
-        ctx = mp.get_context("spawn")
+        if sys.platform == "linux" and backend == "gloo" and _get_distributed_device_type() == "cpu":
+            ctx = mp.get_context("forkserver")
+            ctx.set_forkserver_preload(["torch", "transformers"])
+        else:
+            ctx = mp.get_context("spawn")
         # held for as long as the workers live, so another xdist worker cannot claim its port
         self.store = dist.TCPStore("localhost", 0, world_size=None, is_master=True, wait_for_workers=False)
         self.pipes, self.processes = [], []
@@ -165,16 +171,34 @@ class WorkerGroup:
                 if error is not None:
                     raise RuntimeError(error)
 
+    def close(self):
+        """Ask every worker to exit and wait for it to finish, releasing its memory."""
+        for pipe in self.pipes:
+            pipe.close()
+        for process in self.processes:
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join()
+
     def kill(self):
         """Kill the workers, e.g. when some may be stuck in a collective."""
         for process in self.processes:
             process.kill()
+        for process in self.processes:
+            process.join()
 
     @classmethod
     def get_or_start(cls, world_size: int, backend: str) -> "WorkerGroup":
-        if (world_size, backend) not in cls._running:
-            cls._running[world_size, backend] = cls(world_size, backend)
-        return cls._running[world_size, backend]
+        key = (world_size, backend)
+        if key not in cls._running:
+            # Keep at most one active group per pytest process so switching between 2/4/8-rank tests
+            # does not accumulate idle worker pools in memory.
+            for old_key, old_group in list(cls._running.items()):
+                del cls._running[old_key]
+                old_group.close()
+            cls._running[key] = cls(world_size, backend)
+        return cls._running[key]
 
 
 def run_distributed(world_size: int, backend: str | None = None):
@@ -194,3 +218,37 @@ def run_distributed(world_size: int, backend: str | None = None):
         return wrapper
 
     return decorator
+
+
+SEED = 42
+
+
+@contextmanager
+def _distributed_tmpdir(rank):
+    """A temporary directory of rank 0, whose path every rank gets."""
+    if rank == 0:
+        tmpdir_obj = tempfile.TemporaryDirectory()
+        tmpdir_list = [tmpdir_obj.name]
+    else:
+        tmpdir_obj = None
+        tmpdir_list = [None]
+    dist.broadcast_object_list(tmpdir_list, src=0)
+    try:
+        yield tmpdir_list[0]
+    finally:
+        if rank == 0 and tmpdir_obj is not None:
+            tmpdir_obj.cleanup()
+
+
+@contextmanager
+def _deterministic_init_model_dir(rank, config, dtype, model_class=None):
+    """A checkpoint of `config` with seeded weights, saved by rank 0, that every rank loads the same model from."""
+    with _distributed_tmpdir(rank) as model_dir:
+        if rank == 0:
+            set_seed(SEED)
+            model = AutoModelForCausalLM.from_config(config) if model_class is None else model_class(config)
+            model = model.to(dtype)
+            model.save_pretrained(model_dir)
+            del model
+        dist.barrier()
+        yield model_dir
