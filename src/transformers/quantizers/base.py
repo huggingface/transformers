@@ -505,7 +505,7 @@ class HfQuantizer(ABC):
 
             model_leaves = {name.rpartition(".")[2] for name, _ in model.named_parameters()}
             renames = [
-                WeightRenaming(rf"\.{re.escape(src)}$", f".{dst}")
+                WeightRenaming(rf"(?:(?<=^)|(?<=\.)){re.escape(src)}$", dst)
                 for src, dst in self.checkpoint_renames.items()
                 if src not in model_leaves
             ]

@@ -42,9 +42,14 @@ NVFP4 quantizer looks like this:
 
 ```py
 class NVFP4HfQuantizer(HfQuantizer):
-    # what each param is stored as: a linear's `weight`, plus its scales
-    serialized_names = {"weight": ["weight", "weight_scale", "weight_scale_2", "input_scale"]}
-    checkpoint_renames = {"experts.*.input_scale": "weight_input_scale"}
+    # flat map `{serialized_leaf: canonical_leaf}` merged into the loader's `variants`
+    serialized_names = {
+        "weight": "weight",
+        "weight_scale": "weight",
+        "weight_scale_2": "weight",
+        "input_scale": "weight",
+    }
+    checkpoint_renames = {"scale": "weight_scale"}
 
     def get_load_operations(self):
         return {"deserialize": NVFP4Deserialize, "dequantize": NVFP4Dequantize}
@@ -54,10 +59,12 @@ class NVFP4HfQuantizer(HfQuantizer):
             return NVFP4Linear(module.in_features, module.out_features)
 ```
 
-- `serialized_names` lists the tensors a param is stored as. They load together, with the same ops.
-- `checkpoint_renames` maps globs on the last names of a checkpoint key to ours, first match wins. It is applied per layer
-  (`rename_layer`), before anything else, so the rest of loading only sees our names. A glob can look further up the
-  key, e.g. `{"*.input_scale": "weight_input_scale"}` renames only the `input_scale` tensors.
+- `serialized_names` is a flat `{serialized_leaf: canonical_leaf}` map merged into the loader's `variants` dict
+  (alongside `{"weight": "weight", "bias": "weight"}`). All leaves sharing a canonical weight load together through
+  the same converter.
+- `checkpoint_renames` maps foreign checkpoint leaf names to your format's leaf names (applied in
+  `prepare_for_conversion` via `WeightRenaming` when loading pre-quantized checkpoints, skipping any leaf that already
+  exists as a parameter on the model).
 - `get_load_operations` returns the op classes for `"deserialize"` and `"dequantize"`. `get_load_operation()` picks the
   one for the config (`dequantize=True` or not). Here `NVFP4Deserialize` turns the checkpoint's packed weights and
   scales into the swizzled layout that `NVFP4Linear` runs.
@@ -97,18 +104,23 @@ class NVFP4Linear(nn.Module):
 
 ## 3. The load ops
 
-The load ops subclass `QuantizationOp` and act on component-index dicts `{0: weight, 1: scale, ...}` for one
-`(pattern, index)` at a time, always returning `{component_idx: tensor}`:
-- `dequantize` runs **before** structural merges and collapses `{0: weight, 1: scale, ...} -> {0: dense}`, so
+The load ops subclass `QuantizationOp` and act on component dicts `{"": weight, "_scale": scale, ...}` for one
+`(pattern, index)` at a time (passing `"bias"` through untouched via `skip_components`), always returning
+`{component: tensor}`:
+- `dequantize` runs **before** structural merges and collapses `{"": weight, "_scale": scale, ...} -> {"": dense}`, so
   `dequantize=True` gets plain weights and needs no kernel (or GPU).
-- `deserialize` runs **after** structural merges to cast/view/swizzle components (e.g. NVFP4 adds swizzled component `4`).
-- `get_quantize_ops` (optional) runs **after** structural merges on a full-precision checkpoint to expand `{0: dense}`
-  into `{0: weight, 1: scale, ...}`.
+- `deserialize` runs **after** structural merges to cast/view/swizzle components (e.g. NVFP4 adds swizzled `"_sf"`).
+- `get_quantize_ops` (optional) runs **after** structural merges on a full-precision checkpoint to expand `{"": dense}`
+  into `{"": weight, "_scale": scale, ...}`.
 
 ```py
 class NVFP4HfQuantizer(HfQuantizer):
     serialized_names = {
-        "weight": ["weight", "weight_scale", "weight_scale_2", "input_scale", "weight_sf"],
+        "weight": "weight",
+        "weight_scale": "weight",
+        "weight_scale_2": "weight",
+        "input_scale": "weight",
+        "weight_sf": "weight",
     }
 
     def get_load_operations(self):
@@ -118,9 +130,9 @@ class NVFP4HfQuantizer(HfQuantizer):
         return NVFP4Quantize(self.quantization_device)
 ```
 
-`rename_layer` peels each serialized key into `(canonical_key, component_idx)` so model converters collect every
-component under `collected_tensors[component_idx][pattern]`, `weight_converter` attaches the format's `QuantizationOp`,
-and `resolve_key` maps each non-zero component back to its serialized name on emit (for both loading and saving).
+`split_variant` splits each key's dot-leaf into `(canonical_key, component)` using `variants` (`serialized_names`),
+model converters collect every component under `collected_tensors[component][pattern]`, `weight_converter` attaches
+the format's `QuantizationOp`, and `resolve_leaf` re-attaches each component on emit (for both loading and saving).
 
 Under tensor parallelism, a param named after a planned one shards like it. A format whose scales can't be sharded
 that way overrides `update_parallel_plan`, e.g. NVFP4 replicates its modules.

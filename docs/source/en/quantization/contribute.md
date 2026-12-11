@@ -137,15 +137,19 @@ Result: Reconstructed quantized tensor → layer.weight
 
 - `"deserialize"` runs after the model's converters (e.g. the experts merge), on the pre-quantized tensors of one param. Leave it out if your module stores the tensors exactly as the checkpoint does.
 - `"dequantize"` runs before the model's converters, on the weight and its serialized names, and returns the full-precision weight.
-- `get_load_operation()` picks the one for the config: `"dequantize"` when it sets `dequantize=True`, else `"deserialize"`. `update_weight_transform` attaches it to each param once the param's first key matches a converter.
-- `checkpoint_renames` maps globs on a checkpoint key's last names to yours, first match wins. Keys are renamed per layer (`rename_layer`) before anything else, so `serialized_names` only uses your names.
+- `get_load_operation()` picks the one for the config: `"dequantize"` when it sets `dequantize=True`, else `"deserialize"`. `weight_converter` attaches it to each param's converter.
+- `checkpoint_renames` maps foreign checkpoint leaf names to yours; `prepare_for_conversion` prepends them as `WeightRenaming`s on pre-quantized checkpoints before variant splitting, so `serialized_names` only uses your names.
 
 ```py
 class YourHfQuantizer(HfQuantizer):
     serialized_names = {
-        "weight": ["weight_qdata", "weight_scale", "weight_zero_point"],
+        "weight_qdata": "weight",
+        "weight_scale": "weight",
+        "weight_zero_point": "weight",
         # fused experts: the model's converters merge each expert's tensors into these
-        "gate_up_proj": ["gate_up_proj_qdata", "gate_up_proj_scale", "gate_up_proj_zero_point"],
+        "gate_up_proj_qdata": "gate_up_proj",
+        "gate_up_proj_scale": "gate_up_proj",
+        "gate_up_proj_zero_point": "gate_up_proj",
     }
     checkpoint_renames = {"scale": "weight_scale", "zp": "weight_zero_point"}  # the checkpoint's `.scale` / `.zp`
 
@@ -153,7 +157,7 @@ class YourHfQuantizer(HfQuantizer):
         return {"deserialize": YourDeserialize, "dequantize": YourDequantize}
 
 
-class YourDeserialize(ConversionOps):
+class YourDeserialize(QuantizationOp):
     def convert(self, input_dict, model, full_layer_name, **kwargs):
         # input_dict contains all collected tensors
         # Reconstruct the quantized tensor from components

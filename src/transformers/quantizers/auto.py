@@ -465,9 +465,33 @@ class MixQuantizationQuantizer(HfQuantizer):
         self.matched.add(pattern)  # a pattern no name ever resolves to names no module, see `postprocess_model`
         return quantizer
 
-    def resolve_key(self, target_key: str, component: str) -> str:
-        quantizer = self.get_quantizer(target_key)
-        return target_key if quantizer is None else quantizer.resolve_key(target_key, component)
+    @property
+    def serialized_names(self) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        for quantizer in self.all_quantizers:
+            merged.update(quantizer.serialized_names)
+        return merged
+
+    def prepare_for_conversion(self, weight_mapping, model):
+        from ..core_model_loading import WeightRenaming
+
+        self.map_module_to_quantizer(model, weight_mapping)
+        if not self.pre_quantized:
+            return weight_mapping
+        model_leaves = {name.rpartition(".")[2] for name, _ in model.named_parameters()}
+        all_serialized = set(self.serialized_names)
+        renames = []
+        for pattern, quantizer in self.patterns:
+            if quantizer is None or not quantizer.checkpoint_renames:
+                continue
+            for src, dst in quantizer.checkpoint_renames.items():
+                if src in model_leaves or (src in all_serialized and src not in quantizer.serialized_names):
+                    continue
+                renaming = WeightRenaming(rf"(?:(?<=^)|(?<=\.)){re.escape(src)}$", dst)
+                if pattern != "*" and "*" not in pattern:
+                    renaming.scope_prefix = pattern
+                renames.append(renaming)
+        return renames + list(weight_mapping) if renames else weight_mapping
 
     def weight_converter(self, transform, model, param_name, reverse: bool = False):
         """Routes `param_name` to its pattern's quantizer, then delegates to it."""
@@ -475,13 +499,6 @@ class MixQuantizationQuantizer(HfQuantizer):
         if quantizer is None:
             return transform
         return quantizer.weight_converter(transform, model, param_name, reverse=reverse)
-
-    def rename_layer(self, key: str, reverse: bool = False) -> tuple[str, str]:
-        """Map a serialized key to `(canonical_key, component_key)` using its layer's quantizer in the plan."""
-        quantizer = self.get_quantizer(key)
-        if not quantizer:
-            return key, ""
-        return quantizer.rename_layer(key, reverse=reverse)
 
     def param_needs_quantization(self, model, param_name, **kwargs):
         quantizer = self.get_quantizer(param_name)
