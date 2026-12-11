@@ -1095,16 +1095,6 @@ class Lfm3AudioDepthDecoderForMaskedLM(Lfm3AudioPreTrainedModel):
 
         loss = None
         if labels is not None:
-            # mean over learned codes, zero without any. A caller count (gradient accumulation) replaces the
-            # local one when it is a non-zero scalar
-            count = kwargs.get("num_items_in_batch")
-            local_count = labels.ne(kwargs.get("ignore_index", -100)).sum().clamp_min(1)
-            if count is not None:
-                count = torch.as_tensor(count, device=labels.device)
-                if count.numel() == 1:
-                    count = count.reshape(())
-                    local_count = torch.where(count != 0, count, local_count.float())
-            kwargs["num_items_in_batch"] = local_count
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.codebook_size, **kwargs)
 
         return MaskedLMOutput(
@@ -1461,9 +1451,8 @@ class Lfm3AudioForConditionalGeneration(Lfm3AudioPreTrainedModel, Lfm3AudioGener
 
         loss = text_loss = audio_loss = None
         if labels is not None:
-            # mean over learned tokens, zero without any
+            # learned text tokens, which weight the text loss below (the loss shifts labels: the first is never predicted)
             text_count = (labels[..., 1:] != -100).sum()
-            kwargs.setdefault("num_items_in_batch", text_count.clamp(min=1))
             text_loss = self.loss_function(
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
