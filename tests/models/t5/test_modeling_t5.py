@@ -1287,8 +1287,8 @@ class T5ModelIntegrationTests(unittest.TestCase):
 
         expected_summaries = [
             "<pad> "
-            'prosecutor: "so far no videos were used in the crash investigation" two magazines claim to have found a '
-            "cell phone video of the final seconds . \"one can hear cries of 'My God' in several languages,\" one"
+            'prosecutor: "so far no videos were used in the crash investigation" two magazines claim to have found a'
+            " cell phone video of the final seconds . \"one can hear cries of 'My God' in several languages,\" one"
             " magazine says ."
             "</s><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad>",
             "<pad> "
