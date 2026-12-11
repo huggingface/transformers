@@ -126,6 +126,9 @@ class DbrxConfig(PreTrainedConfig):
         # `attn_config`; hand it to the standard rope conversion in the base class via `kwargs`.
         self._flatten_subconfig(kwargs.pop("attn_config", None), _ATTN_FIELDS)
         self._flatten_subconfig(kwargs.pop("ffn_config", None), _FFN_FIELDS)
+
+        # Attribute map can't be because some repo have mismatching `num_key_value_heads` saved
+        self.num_key_value_heads = self.kv_n_heads
         super().__post_init__(**kwargs)
 
     def _flatten_subconfig(self, value, fields):
