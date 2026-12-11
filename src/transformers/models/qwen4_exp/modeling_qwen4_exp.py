@@ -977,8 +977,8 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens: [B, S, H, D] x [B, G, D] → [B, S, H, G]
-        scores = torch.einsum("bshd,bgd->bshg", q.float(), k.float())
+        # Score groups of tokens: [B, S, Hq, D] @ [B, 1, D, Hk] → [B, S, Hq, Hk]
+        scores = torch.einsum("bshd,bkd->bshk", q.float(), k.float())
         scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
 
         return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size, **kwargs)

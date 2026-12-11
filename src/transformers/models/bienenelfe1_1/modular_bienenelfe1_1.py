@@ -317,8 +317,8 @@ class Bienenelfe1_1Indexer(nn.Module):
             groups = nn.functional.pad(k.float(), (0, 0, 0, (-kv_length) % group_size))
             summaries = nvfp4_fake_quantize(groups.unflatten(1, (-1, group_size)).mean(dim=2))
 
-            # Score groups of tokens: [B, S, H, D] x [B, G, D] → [B, S, H, G]
-            scores = torch.einsum("bshd,bgd->bshg", q, summaries)
+            # Score groups of tokens: [B, S, Hq, D] @ [B, 1, D, Hk] → [B, S, Hq, Hk]
+            scores = torch.einsum("bshd,bkd->bshk", q, summaries)
             scores = scores.relu().sum(dim=-2) * self.head_weight
 
             # Incomplete groups compete with a zero score
@@ -335,9 +335,9 @@ class Bienenelfe1_1Indexer(nn.Module):
             )
             index_pool = build_selection_mask(pool_indices, summaries.shape[1])
 
-        # Score individual keys: [B, S, H, D] x [B, T, D] → [B, S, H, T]
+        # Score individual keys: [B, S, Hq, D] @ [B, 1, D, Hk] → [B, S, Hq, Hk]
         k = nvfp4_fake_quantize(k).float()
-        scores = torch.einsum("bshd,bgd->bshg", q, k)
+        scores = torch.einsum("bshd,bkd->bshk", q, k)
         scores = scores.relu().sum(dim=-2) * self.head_weight
 
         # Restrict selection to the pool, except for short contexts
