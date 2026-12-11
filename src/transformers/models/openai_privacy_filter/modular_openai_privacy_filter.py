@@ -24,7 +24,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_experts_implementation
 from ...masking_utils import create_bidirectional_sliding_window_mask
 from ...modeling_layers import GenericForTokenClassification
-from ...modeling_outputs import BaseModelOutput
+from ...modeling_outputs import MoEModelOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
@@ -368,7 +368,7 @@ class OpenAIPrivacyFilterModel(GptOssModel):
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutput:
+    ) -> MoEModelOutput:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -398,7 +398,7 @@ class OpenAIPrivacyFilterModel(GptOssModel):
 
         hidden_states = self.norm(hidden_states)
 
-        return BaseModelOutput(last_hidden_state=hidden_states)
+        return MoEModelOutput(last_hidden_state=hidden_states)
 
 
 class OpenAIPrivacyFilterForTokenClassification(GenericForTokenClassification, OpenAIPrivacyFilterPreTrainedModel): ...

@@ -60,6 +60,7 @@ from transformers.models.auto.modeling_auto import (
     MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES,
     MODEL_FOR_MASKED_IMAGE_MODELING_MAPPING_NAMES,
     MODEL_FOR_MASKED_LM_MAPPING_NAMES,
+    MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES,
     MODEL_FOR_MULTIPLE_CHOICE_MAPPING_NAMES,
     MODEL_FOR_NEXT_SENTENCE_PREDICTION_MAPPING_NAMES,
     MODEL_FOR_PRETRAINING_MAPPING_NAMES,
@@ -4325,8 +4326,16 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                 output_fields = set().union(
                     *(getattr(t, "__dataclass_fields__", {}).keys() for t in (get_args(return_type) or (return_type,)))
                 )
-                if "router_logits" not in output_fields:
+                # Only base models and causal/multimodal LMs expose `router_logits`
+                if model_class.__name__ not in [
+                    *get_values(MODEL_MAPPING_NAMES),
+                    *get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES),
+                    *get_values(MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES),
+                ]:
                     continue
+                self.assertIn(
+                    "router_logits", output_fields, f"{model_class.__name__} output has no `router_logits` field"
+                )
 
                 model = model_class(copy.deepcopy(config)).to(device=torch_device)
                 model.eval()
