@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import TYPE_CHECKING
 
-from .import_utils import is_torchdynamo_compiling, requires
+from .import_utils import _make_compile_constant, is_torchdynamo_compiling, requires
 
 
 if TYPE_CHECKING:
@@ -235,10 +235,16 @@ def maybe_install_capturing_hooks(model: PreTrainedModel) -> None:
     case.
     Note that this is thread-safe, in case 2 (or more) threads want to install them concurrently.
     """
-    # First check to avoid getting the lock at all if not needed
-    if getattr(model, "_output_capturing_hooks_installed", False):
+    # First check to avoid getting the lock at all if not needed (skipped under compile to avoid guarding on the flag)
+    if not is_torchdynamo_compiling() and getattr(model, "_output_capturing_hooks_installed", False):
         return
 
+    _install_capturing_hooks_with_lock(model)
+
+
+# Dynamo can't trace the lock or hook registration, so run this eagerly at trace time under compile
+@_make_compile_constant
+def _install_capturing_hooks_with_lock(model: PreTrainedModel) -> None:
     with _hook_installation_lock:
         # Second check, in case several threads entered this function concurrently and did not return on the
         # previous check
