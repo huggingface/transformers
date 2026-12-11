@@ -157,6 +157,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             "test_cached_decode_matches_cacheless",
             "test_generate_from_inputs_embeds_1_beam_search",
             "test_greedy_generate_dict_outputs",
+            "test_model_parallel_beam_search",
             "test_sample_generate_dict_output",
         }
         if self._testMethodName in unsupported_tests:

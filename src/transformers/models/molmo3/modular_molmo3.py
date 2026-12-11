@@ -424,7 +424,7 @@ class Molmo3DecoderLayer(LlamaDecoderLayer):
 
 
 class Molmo3PreTrainedModel(Molmo2PreTrainedModel):
-    _no_split_modules = ["Molmo3DecoderLayer", "Molmo3VisionEncoderLayer"]
+    _no_split_modules = ["Molmo3DecoderLayer", "Molmo3VisionEncoderLayer", "Molmo3Adapter"]
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -1174,7 +1174,7 @@ class Molmo3Model(Molmo2Model):
         image_outputs: BaseModelOutputWithPooling = self.vision_tower(pixel_values, **kwargs)
         patch_features = torch.cat(
             [
-                image_outputs.hidden_states[layer + 1 if layer >= 0 else layer]
+                image_outputs.hidden_states[layer + 1 if layer >= 0 else layer].to(pixel_values.device)
                 for layer in self.config.adapter_config.vision_feature_layer
             ],
             dim=-1,
@@ -1182,7 +1182,7 @@ class Molmo3Model(Molmo2Model):
 
         # Difference from Molmo2: position embeddings are added before pooling
         position_embeddings = self.patch_position_embedding(patch_features, image_position_ids.clamp(min=0))
-        patch_features = patch_features + position_embeddings.to(patch_features.dtype)
+        patch_features = patch_features + position_embeddings.to(patch_features)
         split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
         # As in Molmo2, the pooling indices of each image index its own patches
         if image_grids.shape[0] > 1:
@@ -1248,14 +1248,16 @@ class Molmo3Model(Molmo2Model):
             special_image_mask = inputs_embeds[..., None, :] == self.get_input_embeddings()(image_token_ids)
             special_image_mask = special_image_mask.all(-1).any(-1)
         else:
-            special_image_mask = (input_ids[..., None] == image_token_ids).any(-1)
+            special_image_mask = (input_ids[..., None] == image_token_ids.to(input_ids.device)).any(-1)
 
         n_image_tokens = special_image_mask.sum()
         n_image_features = image_features.shape[0]
-        special_image_mask = special_image_mask.unsqueeze(-1)
+        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
         torch_compilable_check(
             n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
-            lambda: f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}",
+            lambda: (
+                f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}"
+            ),
         )
         return special_image_mask
 
