@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from huggingface_hub.utils import HfHubHTTPError, httpx
 from parameterized import parameterized
 
 from tests.test_memory_cleanup_mixin import MemoryCleanupTestCase
@@ -60,6 +61,18 @@ if is_kernels_available():
     from kernels._internals.validate import DigestValidator
 
     import transformers.integrations.hub_kernels as hub_kernels_pkg
+
+
+def _hub_http_error(status_code):
+    response = httpx.Response(status_code, request=httpx.Request("GET", "https://huggingface.co/api"))
+    return HfHubHTTPError(f"{status_code} error", response=response)
+
+
+def _publisher_check_error(cause):
+    # kernels raises this ValueError from the Hub error when it cannot check the publisher of a kernel repository
+    error = ValueError("Kernel repository could not verify publisher trust status.")
+    error.__cause__ = cause
+    return error
 
 
 @slow
@@ -1014,6 +1027,44 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             self.model.set_use_kernels(True, local_files_only=True)
 
             self.assertFalse(self.model.use_kernels)
+
+    @parameterized.expand(
+        [
+            ("connection_error", _publisher_check_error(httpx.ConnectError("Connection refused"))),
+            ("rate_limit", _publisher_check_error(_hub_http_error(429))),
+            ("server_error", _publisher_check_error(_hub_http_error(504))),
+            ("server_error_on_refs", _hub_http_error(503)),
+        ]
+    )
+    def test_unreachable_hub_kernelize_falls_back_to_torch(self, _, error):
+        with (
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[error, None]),
+        ):
+            self.model.use_kernels = True
+
+            self.assertFalse(self.model.use_kernels)
+
+    @parameterized.expand(
+        [
+            ("not_a_hub_error", ValueError("Not a Hub error")),
+            ("unauthorized", _hub_http_error(401)),
+            ("forbidden", _publisher_check_error(_hub_http_error(403))),
+            ("not_found", _publisher_check_error(_hub_http_error(404))),
+        ]
+    )
+    def test_online_kernelize_error_is_raised(self, _, error):
+        with (
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=error),
+        ):
+            with self.assertRaises(type(error)):
+                self.model.use_kernels = True
+
+    def test_local_files_only_hub_error_is_raised(self):
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=_hub_http_error(401)):
+            with self.assertRaises(HfHubHTTPError):
+                self.model.set_use_kernels(True, local_files_only=True)
 
 
 @require_kernels
