@@ -410,6 +410,20 @@ class HfQuantizer(ABC):
             return []
         return [WeightConverter(names, param, [operation(self)]) for param, names in self.serialized_names.items()]
 
+    def prepare_for_conversion(self, weight_mapping, model):
+        """
+        Single entry point called by `convert_and_load_state_dict_in_model` before iterating the checkpoint.
+
+        Unifies two quantizer hooks so the core loader does not branch on them:
+        - Legacy quantizers rewrite `weight_mapping` via `update_weight_conversions` (cloning converters per companion).
+        - New quantizers (using `QuantizationOp` + `weight_converter`) register per-module quantizers via
+          `map_module_to_quantizer` without mutating model converters.
+        """
+        if hasattr(self, "map_module_to_quantizer"):
+            self.map_module_to_quantizer(model, weight_mapping)
+            return weight_mapping
+        return self.update_weight_conversions(weight_mapping, model) or weight_mapping
+
     def update_weight_conversions(self, weight_conversions, model):
         """
         Makes the model's converters (from the conversion mapping) load the serialized names. The model's params

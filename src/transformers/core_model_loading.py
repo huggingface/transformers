@@ -1846,10 +1846,8 @@ def convert_and_load_state_dict_in_model(
         skipped_pp_keys=set(),
     )
 
-    if hasattr(hf_quantizer, "update_weight_conversions"):
-        weight_mapping = hf_quantizer.update_weight_conversions(weight_mapping, model) or weight_mapping
-    elif hasattr(hf_quantizer, "map_module_to_quantizer"):
-        hf_quantizer.map_module_to_quantizer(model, weight_mapping)
+    if hasattr(hf_quantizer, "prepare_for_conversion"):
+        weight_mapping = hf_quantizer.prepare_for_conversion(weight_mapping, model) or weight_mapping
 
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
     # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.
@@ -1900,17 +1898,6 @@ def convert_and_load_state_dict_in_model(
         # Resolve concrete serialized param (e.g. `.bias`, `gate_up_proj_scale`, `gate_up_proj_blocks`)
         resolved = resolve_leaf(renamed_key, component)
         meta_key = resolved if resolved in meta_model_state_dict else renamed_key
-
-        if (
-            renamed_key not in meta_model_state_dict
-            and meta_key not in meta_model_state_dict
-            and original_key in meta_model_state_dict
-        ):
-            renamed_key, source_pattern = rename_source_key(
-                original_key, [], [], base_model_prefix=base_model_prefix, meta_state_dict=meta_model_state_dict
-            )
-            component = ""
-            meta_key = renamed_key
 
         # 4. Collect into 3-level converter (`component -> pattern -> list`)
         if meta_key in meta_model_state_dict:
