@@ -802,17 +802,25 @@ class GenerationMixin(ContinuousMixin):
             elif key not in model_inputs:
                 model_inputs[key] = value
 
-        # BC for remote code models only: create `cache_position` on the fly here, as we don't want to maintain them in kwargs
-        # between `forward`s
-        if self.is_remote_code() and "cache_position" in set(inspect.signature(self.forward).parameters):
-            logger.warning_once(
-                "The remote code model you are currently using seems to expect `cache_position`. This arg has been "
-                "removed from the Transformers library, and will stop being created in `generate` even for remote code models "
-                "in a future release. Please open a PR on the remote code hub repo to remove any usage of `cache_position`."
-            )
-            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
-            cache_position = torch.arange(sequence_length, device=input_ids.device) + past_seen_tokens
-            model_inputs["cache_position"] = cache_position
+        # BC for remote code models only
+        if self.is_remote_code():
+            forward_param_names = set(inspect.signature(self.forward).parameters)
+            # create `cache_position` on the fly here, as we don't want to maintain them in kwargs between `forward`s
+            if "cache_position" in forward_param_names:
+                logger.warning_once(
+                    "The remote code model you are currently using seems to expect `cache_position`. This arg has been "
+                    "removed from the Transformers library, and will stop being created in `generate` even for remote code models "
+                    "in a future release. Please open a PR on the remote code hub repo to remove any usage of `cache_position`."
+                )
+                past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+                cache_position = torch.arange(sequence_length, device=input_ids.device) + past_seen_tokens
+                model_inputs["cache_position"] = cache_position
+            if "past_key_values" in forward_param_names and "cache" in model_inputs:
+                logger.warning_once(
+                    "The remote code model you are currently using seems to expect `past_key_values`. This arg has been renamed to "
+                    "`cache` inside the Transformers library. Please open a PR on the remote code hub repo to rename it."
+                )
+                model_inputs["past_key_values"] = model_inputs.pop("cache")
 
         # 6. Move the tensors the forward consumes onto the model device, right before the call.
         # It lets the caller intentionally keep inputs on a different device (e.g. Neuron/TPU) so
