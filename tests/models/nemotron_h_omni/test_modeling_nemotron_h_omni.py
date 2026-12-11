@@ -352,13 +352,6 @@ class NemotronHOmniModelTestMixin:
     def test_model_base_model_prefix(self):
         pass
 
-    @unittest.skip(
-        reason="`_config_zero_init` sets every `*_std` config field to a scalar, which RADIO's strict `norm_std` "
-        "(a per-channel list) rejects"
-    )
-    def test_can_load_ignoring_mismatched_shapes(self):
-        pass
-
 
 @require_torch
 class NemotronHOmniVision2TextModelTest(NemotronHOmniModelTestMixin, VLMModelTest, unittest.TestCase):

@@ -167,7 +167,7 @@ class PatchTSTModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase
 
     test_resize_embeddings = True
     test_resize_position_embeddings = False
-    test_mismatched_shapes = True
+
     has_attentions = True
 
     def setUp(self):
