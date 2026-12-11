@@ -299,6 +299,7 @@ class Idefics3ForConditionalGenerationIntegrationTest(unittest.TestCase):
         expected_generated_text = Expectations(
             {
                 ("cuda", None): " the Statue of Liberty, which is a colossal ne",
+                ("xpu", 5): " the Statue of Liberty, which is a colossal ne",
                 ("rocm", (9, 4)): " the Statue of Liberty, which is a symbol of",
             }
         ).get_expectation()
