@@ -45,8 +45,8 @@ from .utils import (
     get_memory_pools,
     logger,
     memory_pool_context,
-    pad_to_interval,
     pad_to_pow2,
+    pad_to_pow4,
     pad_to_token_bucket,
     pop_peak_memory,
     stream_context,
@@ -162,10 +162,9 @@ class ModelRunner:
                 self._fused_check = torch.zeros(2, dtype=torch.float64, device=cache.device)  # max |dlogprob|, tokens
                 self._fused_check_calls = 0
 
-        # Padding only happen when CUDA graphs or compile is used
-        cuda_graph = self.use_cuda_graph_varlen or self.use_cuda_graph_decode
-        compile = self.cb_config.varlen_compile_config is not None or self.cb_config.decode_compile_config is not None
-        self.pad_inputs = cuda_graph or compile
+        # A batch is only padded if its kind (varlen or decode) uses CUDA graphs or compile
+        self._pad_varlen_batches = self.use_cuda_graph_varlen or self.cb_config.varlen_compile_config is not None
+        self._pad_decode_batches = self.use_cuda_graph_decode or self.cb_config.decode_compile_config is not None
 
         # Set up the graph pool. This allows all graphs to share the same memory pool, greatly saving memory.
         if self.use_cuda_graph_varlen or self.use_cuda_graph_decode:
@@ -189,15 +188,19 @@ class ModelRunner:
 
     def maybe_pad_inputs(
         self, num_q_tokens: int, max_kv_read: int, num_requests: int, use_block_table: bool
-    ) -> tuple[int, int]:
-        """Pads the input sizes for the next batch if it is needed. Often it is, for max performance."""
-        if not self.pad_inputs:
-            return num_q_tokens, max_kv_read
+    ) -> tuple[int, int, bool]:
+        """Pads the input sizes for the next batch to powers of 2, if its kind (varlen or decode) uses CUDA graphs or
+        compile. Returns the number of query tokens, the number of KV tokens read, and whether the batch is padded."""
         max_batch_tokens = self.cache.max_batch_tokens
         is_varlen_batch = num_q_tokens != num_requests
+        # Batches that go through the block table take the decode batches' compile config and CUDA graphs, see
+        # `_get_forward_fn`
+        use_padding = self._pad_varlen_batches if is_varlen_batch and not use_block_table else self._pad_decode_batches
+        if not use_padding:
+            return num_q_tokens, max_kv_read, False
         # gap4 zsbench prototype (CB_PROTO_VARLEN_BUCKETS=1): a few fixed keys for the varlen graphs, see the flag
         if is_varlen_batch and not use_block_table and _PROTO_VARLEN_BUCKETS and self.use_cuda_graph_varlen:
-            return pad_to_pow2(num_q_tokens, max_batch_tokens, _PROTO_VARLEN_Q_MIN), self.cache.max_tokens_read
+            return pad_to_pow2(num_q_tokens, max_batch_tokens, _PROTO_VARLEN_Q_MIN), self.cache.max_tokens_read, True
         # gap3-mtp prototype: every request of a block table batch brings `_CB_MTP_QUERY` tokens, the requests are
         # padded
         if use_block_table and _CB_MTP_BT:
@@ -205,25 +208,24 @@ class ModelRunner:
             num_q_tokens = _CB_MTP_QUERY * num_requests
             if num_q_tokens > max_batch_tokens:  # host-side bound check: the static inputs hold max_batch_tokens
                 raise RuntimeError(f"CB_MTP block table path: {num_q_tokens} query tokens > {max_batch_tokens}")
-            return num_q_tokens, 0
-        # Pad the number of query tokens: for varlen batches, we pad using an interval size, or to the token bucket
-        # when they go through varlen block tables; for decode batches, we pad using a power of 2 up to
-        # max_requests_per_batch
+            return num_q_tokens, 0, True
+        # Pad the number of query tokens: for varlen batches, between the lower bound and max_batch_tokens, or to the
+        # token bucket when they go through varlen block tables; for decode batches, up to max_requests_per_batch
         if is_varlen_batch and use_block_table and self.cache.use_varlen_block_table:
             num_q_tokens = pad_to_token_bucket(num_q_tokens, max_batch_tokens)
         elif is_varlen_batch:
-            num_q_tokens = pad_to_interval(num_q_tokens, self.cb_config.q_padding_interval_size, max_batch_tokens)
+            num_q_tokens = pad_to_pow2(num_q_tokens, max_batch_tokens, self.cb_config.q_padding_lower_bound)
         else:
             num_q_tokens = pad_to_pow2(num_q_tokens, self.cb_config.max_requests_per_batch)
-        # Pad the amount of KV read from cache: if the block table is used, we read no KV; otherwise, we pad using an
-        # interval size, up to the cache size
+        # Pad the amount of KV read from cache: if the block table is used, we read no KV; otherwise, we pad between the
+        # lower bound and the cache size
         if use_block_table:
             max_kv_read = 0
         else:
-            max_kv_read = pad_to_interval(
-                max_kv_read, self.cb_config.kv_padding_interval_size, self.cache.max_tokens_read
-            )
-        return num_q_tokens, max_kv_read
+            # TODO: keep max_kv_read at 0 when it is 0, so that pure-prefill batches use the write-only fast path of
+            # cache.update instead of gathering kv_padding_lower_bound tokens in every layer
+            max_kv_read = pad_to_pow2(max_kv_read, self.cache.max_tokens_read, self.cb_config.kv_padding_lower_bound)
+        return num_q_tokens, max_kv_read, True
 
     def supports_logits_to_keep(self, model: nn.Module) -> bool:
         """Returns True if the model accepts the logits_to_keep kwarg in its forward."""
@@ -258,7 +260,7 @@ class ModelRunner:
             from ...integrations import _proto_bf16_experts
 
             cu_seq_lens_q = batch_data["cu_seq_lens_q"]
-            _proto_bf16_experts.VALID_TOKENS = cu_seq_lens_q[-1:] if self.pad_inputs else None
+            _proto_bf16_experts.VALID_TOKENS = cu_seq_lens_q[-1:] if self.inputs_and_outputs.use_padding else None
 
         # [scratch] sectors that changed allocator since their last use hold another layout's bytes: zeroed first
         if self.cache.pool.foreign_sectors:
@@ -270,6 +272,10 @@ class ModelRunner:
         forward_fn, use_cuda_graph = self._get_forward_fn(
             is_varlen_batch=batch_data["max_length_q"] > 1, use_block_table=self.inputs_and_outputs.use_block_table
         )
+        # A request with no query token, eg. one waiting to be forked, can make a batch run as a different kind than it
+        # was padded for. An unpadded batch always runs eagerly, since its shapes would trigger captures or recompiles
+        if not self.inputs_and_outputs.use_padding:
+            forward_fn, use_cuda_graph = self._forward_process_and_sample, False
         if _CB_MTP:
             forward_fn = self._forward_verify_k if _CB_MTP_MULTI else self._forward_verify_sample_and_draft
 
@@ -826,10 +832,10 @@ class ModelRunner:
 
     @torch.no_grad()
     def warmup(self, model: nn.Module) -> None:
-        """Pre-capture CUDA graphs and/or trigger compile warmup for varlen and decode batches. Unless the force_warmup
-        flag is set, the warmup is only performed if the CUDA graphs or compile are enabled."""
+        """Pre-capture CUDA graphs and/or trigger compile warmup for varlen and decode batches. Each batch kind is only
+        warmed up if it uses CUDA graphs or compile, but varlen batches are also warmed up to size the graph pool."""
         # Early return if the warmup is not needed
-        if not self.pad_inputs:
+        if not (self._pad_varlen_batches or self._pad_decode_batches):
             return None
 
         # [scratch] Dynamo compiles some frames once per layer (guards on the layer index or the module): with the default
@@ -860,50 +866,56 @@ class ModelRunner:
         iterations = 2 if isinstance(self.inputs_and_outputs, ContinuousBatchingAsyncIOs) else 1
         for _ in range(iterations):
             # Warm up varlen batches, w/ the largest possible sizes to get the biggest pool and avoid fragmentation.
-            # With varlen block tables, varlen batches go through the block table and read no KV: the other token
-            # buckets, few and fixed, are captured on first use
+            # Eager varlen batches also run in the graph pool, so they are warmed up whenever there is one. With varlen
+            # block tables, varlen batches go through the block table, read no KV and are padded like decode batches:
+            # the other token buckets, few and fixed, are captured on first use
             num_q_tokens = self.cache.max_batch_tokens
             if self.cache.use_varlen_block_table:
-                total_duration += self.run_one_warmup(model=model, num_q_tokens=num_q_tokens, max_kv_read=0)
-                # [scratch] dynamo specializes the full step (its sizes equal the static buffers'): a smaller one compiles
-                # the general variant here rather than in the timed part (a cold cache stalled the first prompts of
-                # Qwen3-30B-A3B-FP8 256 x 512 for 7 s), and on the loop's side, past its recompile limit, it ran eager
-                if _PROTO_WARMUP_HALF_STEP:
-                    total_duration += self.run_one_warmup(model=model, num_q_tokens=num_q_tokens // 2, max_kv_read=0)
-            else:
+                if self._pad_decode_batches or self.mem_pool is not None:
+                    total_duration += self.run_one_warmup(model=model, num_q_tokens=num_q_tokens, max_kv_read=0)
+                    # [scratch] dynamo specializes the full step (its sizes equal the static buffers'): a smaller one
+                    # compiles the general variant here rather than in the timed part (a cold cache stalled the first
+                    # prompts of Qwen3-30B-A3B-FP8 256 x 512 for 7 s), and on the loop's side, past its recompile limit,
+                    # it ran eager
+                    if _PROTO_WARMUP_HALF_STEP:
+                        total_duration += self.run_one_warmup(
+                            model=model, num_q_tokens=num_q_tokens // 2, max_kv_read=0
+                        )
+            elif self._pad_varlen_batches or self.mem_pool is not None:
                 max_kv_read = max(0, self.cache.max_single_request_tokens - num_q_tokens)
                 total_duration += self.run_one_warmup(model=model, num_q_tokens=num_q_tokens, max_kv_read=max_kv_read)
 
             # Warm up decode batches for every padded number of requests, with or without the block table
-            num_requests = 1
-            self._warmup_failed = False
-            while True:
-                total_duration += self.run_one_warmup(model=model, num_q_tokens=num_requests, max_kv_read=None)
-                # [scratch] Some models' layers do not compile or capture through the block table: their batches go
-                # without it
-                if self._warmup_failed and self.cache.max_block_table_length > 0:
-                    logger.warning("The block table failed to warm up, batches go without it.")
-                    self.cache.max_block_table_length = 0
-                    self.cache.use_varlen_block_table = False
-                    break
-                if num_requests >= self.cb_config.max_requests_per_batch:
-                    break
-                num_requests = min(2 * num_requests, self.cb_config.max_requests_per_batch)
-            # [scratch] and the buckets of longer contexts (see `_PROTO_WARMUP_LEN_K`)
-            len_k = 1024
-            while (
-                _PROTO_WARMUP_LEN_K
-                and self.cache.proto_mla_block_table
-                and not self._warmup_failed
-                and len_k < self.cache.max_block_table_length
-            ):
-                len_k = min(2 * len_k, self.cache.max_block_table_length)
+            if self._pad_decode_batches:
                 num_requests = 1
-                while not self._warmup_failed:
-                    total_duration += self.run_one_warmup(model, num_requests, None, len_k=len_k)
+                self._warmup_failed = False
+                while True:
+                    total_duration += self.run_one_warmup(model=model, num_q_tokens=num_requests, max_kv_read=None)
+                    # [scratch] Some models' layers do not compile or capture through the block table: their batches go
+                    # without it
+                    if self._warmup_failed and self.cache.max_block_table_length > 0:
+                        logger.warning("The block table failed to warm up, batches go without it.")
+                        self.cache.max_block_table_length = 0
+                        self.cache.use_varlen_block_table = False
+                        break
                     if num_requests >= self.cb_config.max_requests_per_batch:
                         break
                     num_requests = min(2 * num_requests, self.cb_config.max_requests_per_batch)
+                # [scratch] and the buckets of longer contexts (see `_PROTO_WARMUP_LEN_K`)
+                len_k = 1024
+                while (
+                    _PROTO_WARMUP_LEN_K
+                    and self.cache.proto_mla_block_table
+                    and not self._warmup_failed
+                    and len_k < self.cache.max_block_table_length
+                ):
+                    len_k = min(2 * len_k, self.cache.max_block_table_length)
+                    num_requests = 1
+                    while not self._warmup_failed:
+                        total_duration += self.run_one_warmup(model, num_requests, None, len_k=len_k)
+                        if num_requests >= self.cb_config.max_requests_per_batch:
+                            break
+                        num_requests = min(2 * num_requests, self.cb_config.max_requests_per_batch)
 
             # Switch to the other IO pair if this is async
             if isinstance(self.inputs_and_outputs, ContinuousBatchingAsyncIOs):
@@ -956,11 +968,11 @@ class ModelRunner:
                     logger.warning(f"VARLEN_BUCKETS warm-up: no blocks for q={num_q_tokens}")
                     continue
                 try:
-                    padded_q, padded_kv = self.maybe_pad_inputs(num_q_tokens, past_length, 1, use_block_table=False)
+                    padded_q, padded_kv, _ = self.maybe_pad_inputs(num_q_tokens, past_length, 1, use_block_table=False)
                     io.prepare_batch_tensors(
                         future_states, self.logit_processor, False, padded_q, padded_kv, use_padding=True
                     )
-                    batch_data = io.get_model_kwargs(use_padding=True)
+                    batch_data = io.get_model_kwargs()
                     device_io = io.io_pairs[io.current_pair].device_io if isinstance(io, ContinuousBatchingAsyncIOs) else io
                     for allocator in self.cache.cache_allocators.values():
                         batch_data["max_length_k"][allocator.layer_type] = max_length_k
@@ -1021,14 +1033,16 @@ class ModelRunner:
                     fs.state.mtp_has_draft = True  # gap3-mtp prototype: the decode graphs verify a draft
 
             # Pad the inputs to the appropriate size
-            padded_q, padded_kv = self.maybe_pad_inputs(
+            padded_q, padded_kv, _ = self.maybe_pad_inputs(
                 num_q_tokens=num_q_tokens * num_requests,
                 max_kv_read=max_kv_read,
                 num_requests=num_requests,
                 use_block_table=use_block_table,
             )
 
-            # Actual warmup, in a try-except block since a failed warmup only degrades performance
+            # Actual warmup, in a try-except block since a failed warmup only degrades performance. The batch is always
+            # padded, so that a varlen warmup that only sizes the graph pool reads max_kv_read tokens, not only the page
+            # its fake request holds
             start = time.perf_counter()
             io = self.inputs_and_outputs
             host_io = io.io_pairs[io.current_pair].host_io if isinstance(io, ContinuousBatchingAsyncIOs) else io
@@ -1037,7 +1051,7 @@ class ModelRunner:
                 self.inputs_and_outputs.prepare_batch_tensors(
                     future_states, self.logit_processor, use_block_table, padded_q, padded_kv, use_padding=True
                 )
-                batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=True)
+                batch_data = self.inputs_and_outputs.get_model_kwargs()
                 # Fake requests can be longer than the model's context, which would make the forward crash
                 text_config: PreTrainedConfig = model.config.get_text_config()  # ty:ignore[unresolved-attribute]
                 max_positions = getattr(text_config, "max_position_embeddings", None)
@@ -1052,7 +1066,7 @@ class ModelRunner:
                     io = io.io_pairs[io.current_pair].device_io if isinstance(io, ContinuousBatchingAsyncIOs) else io
                     for allocator in self.cache.cache_allocators.values():
                         max_length_k = allocator.get_seqlen_k(max_kv_read, num_q_tokens)
-                        max_length_k = pad_to_pow2(max_length_k, self.cache.max_tokens_read, 1024)
+                        max_length_k = pad_to_pow4(max_length_k, self.cache.max_tokens_read, 1024)
                         batch_data["max_length_k"][allocator.layer_type] = max_length_k
                         io.max_length_k[allocator.layer_type] = max_length_k
                 self.compute_batch(model, batch_data)
@@ -1118,7 +1132,7 @@ class ModelRunner:
                     max_kv_read=num_requests * past_length,
                     use_padding=use_padding,
                 )
-                batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=use_padding)
+                batch_data = self.inputs_and_outputs.get_model_kwargs()
                 # Fake requests can be longer than the model's context, which would make the forward crash
                 text_config: PreTrainedConfig = model.config.get_text_config()  # ty:ignore[unresolved-attribute]
                 max_positions = getattr(text_config, "max_position_embeddings", None)

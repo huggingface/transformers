@@ -38,6 +38,7 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
+from ...integrations.latent_attention import conditional_kv_expansion
 from ...integrations.packed_linear_attention import packed_causal_conv1d_forward, supports_packed_eval
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
@@ -1171,6 +1172,7 @@ class Glm5NextTextAttention(nn.Module):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = False  # DSA attention always expands the latents for now
         self.q_a_proj = nn.Linear(self.hidden_size, self.q_lora_rank, bias=config.attention_bias)
         self.q_a_layernorm = Glm5NextTextRMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
         self.q_b_proj = nn.Linear(self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False)
@@ -1200,7 +1202,8 @@ class Glm5NextTextAttention(nn.Module):
             not self.skip_topk and config.indexer_types[min(layer_idx + 1, len(config.indexer_types) - 1)] == "shared"
         )
 
-    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    @conditional_kv_expansion
+    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         """Expands the compressed latents into key and value states. Args:
             - kv_nope: key + value without positional encoding, shape [batch_size, 1, seqlen, self.kv_lora_rank]
             - k_rot: shared key with positional encoding, shape [batch_size, 1, seqlen, self.qk_rope_head_dim]
@@ -1244,7 +1247,7 @@ class Glm5NextTextAttention(nn.Module):
         if cache is not None:
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         if self.indexer is not None:
             topk_indices = self.indexer(

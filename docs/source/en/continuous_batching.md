@@ -306,17 +306,9 @@ The manager runs two kinds of batches, and each kind has its own graphs.
 
 `use_cuda_graph` also accepts a `(varlen, decode)` tuple, to use graphs for one kind only.
 
-When active, the manager pads query and KV lengths to fixed intervals so shapes repeat and graphs reuse. Smaller values of `q_padding_interval_size` and `kv_padding_interval_size` reduce wasted compute on padding, but this means there are more unique shapes the graph has to record and store which costs more memory. Decode batches pad their number of requests to a power of 2 instead, up to `max_requests_per_batch`.
+When active, the manager pads query and KV lengths to powers of 2 so shapes repeat and graphs reuse. The padded lengths have a lower bound of `q_padding_lower_bound` query tokens (64 by default) and `kv_padding_lower_bound` KV tokens (1024 by default). Smaller lower bounds reduce wasted compute on padding, but mean more unique shapes, so more graphs to record and store. Decode batches pad their number of requests to a power of 2, up to `max_requests_per_batch`. A batch is only padded if its kind uses CUDA graphs or compile.
 
 The padded sizes form the graph key, and a new key triggers a new graph capture. The key also holds the longest query of a request, which is the padded number of query tokens for varlen batches and 1 for decode batches, so a varlen batch and a decode batch never share a graph. A decode batch that uses the [block table](#block-table) reads no KV through indices, so its key only has the number of query tokens and the longest query.
-
-```py
-cb_config = ContinuousBatchingConfig(
-    use_cuda_graph=True,
-    q_padding_interval_size=64,
-    kv_padding_interval_size=16384,
-)
-```
 
 ### Async batching
 

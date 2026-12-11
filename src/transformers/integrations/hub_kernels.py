@@ -215,6 +215,26 @@ if is_kernels_available():
             **for_devices_and_modes(("xpu",), (Mode.INFERENCE,), kda),
         }
 
+        # Inkling 2: dynamic short conv, the update layer is decode-only
+        add_kernels_community_layers(
+            "dynamic-conv1d",
+            version=2,
+            entries=[
+                (
+                    "dynamic_causal_conv1d_fn",
+                    "dynamic_causal_conv1d_fn",
+                    ("cuda", "rocm", "xpu"),
+                    (Mode.TRAINING, Mode.INFERENCE),
+                ),
+                (
+                    "dynamic_causal_conv1d_update",
+                    "dynamic_causal_conv1d_update",
+                    ("cuda", "rocm", "xpu"),
+                    (Mode.INFERENCE,),
+                ),
+            ],
+        )
+
         # Mamba: linear attn mamba modules
         add_kernels_community_layers(
             "mamba-ssm",
@@ -521,6 +541,9 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
         "causal_conv1d_forward",
         "mamba_scan_forward",
         "mamba2_scan_forward",
+        "dynamic_causal_conv1d_forward",
+        "inkling2_relative_distance",
+        "inkling2_loop_relative_distance",
     }
 )
 def kernelize(

@@ -612,6 +612,22 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
             )
         torch.testing.assert_close(output.logits, expected.logits)
 
+    def test_forward_with_inputs_embeds_nonzero_pad_embedding(self):
+        # Unlike `test_input_ids_matches_inputs_embeds` we don't init pad embedding
+        # all zeros. See https://github.com/huggingface/transformers/pull/51857
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Gemma4ForConditionalGeneration(config).to(torch_device).eval()
+        with torch.no_grad():
+            model.get_input_embeddings().weight[config.text_config.pad_token_id].normal_()
+
+        input_ids = inputs_dict.pop("input_ids")
+        inputs_embeds = model.get_input_embeddings()(input_ids)
+
+        with torch.no_grad():
+            expected = model(input_ids=input_ids, **inputs_dict)
+            output = model(inputs_embeds=inputs_embeds, **inputs_dict)
+        torch.testing.assert_close(output.logits, expected.logits)
+
     @is_tensor_parallel_test
     def test_tp_forward_with_per_layer_inputs(self):
         # Per-layer inputs built from input ids must not read `embed_tokens.weight`, which tensor parallelism shards

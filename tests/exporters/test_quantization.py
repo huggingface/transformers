@@ -380,6 +380,7 @@ class DynamoQuantizationTest(QuantizationTesterMixin, unittest.TestCase):
     @require_nncf
     @pytest.mark.torch_export_test
     @disable_hub_kernels
+    @require_torchao
     def test_nncf_torch_fx_dynamo(self, family, weights_only):
         """NNCF quantizes the FX graph through its TorchFX backend (`NNCFTorchFXQuantizer`), fully (quantize ops,
         calibrated on the model's inputs) or weights only (int8 weights): every family's program still runs."""
@@ -596,6 +597,7 @@ class OnnxQuantizationTest(QuantizationTesterMixin, unittest.TestCase):
     @require_nncf
     @pytest.mark.onnx_export_test
     @disable_hub_kernels
+    @require_torchao
     def test_nncf_torch_fx_onnx(self, family, weights_only):
         """`NNCFTorchFXQuantizer` quantizes the FX graph for ONNX too: full quantization becomes QDQ nodes, weight
         compression int8 initializers; both run in ONNX Runtime."""
@@ -714,6 +716,7 @@ class OpenVINOQuantizationTest(QuantizationTesterMixin, unittest.TestCase):
     @require_nncf
     @pytest.mark.openvino_export_test
     @disable_hub_kernels
+    @require_torchao
     def test_nncf_torch_fx_openvino(self, family, weights_only):
         """`NNCFTorchFXQuantizer` quantizes the FX graph for OpenVINO too: full quantization becomes `FakeQuantize`
         nodes, weight compression int8 constants."""
@@ -779,6 +782,7 @@ class ExecutorchQuantizationTest(QuantizationTesterMixin, unittest.TestCase):
     @require_nncf
     @pytest.mark.executorch_export_test
     @disable_hub_kernels
+    @require_torchao
     def test_nncf_torch_fx_executorch(self, family):
         """`NNCFTorchFXQuantizer`'s weight compression lowers to an ExecuTorch `.pte` (its full quantization doesn't:
         XNNPACK doesn't delegate those quantize ops)."""

@@ -48,6 +48,7 @@ from .utils import (
     logger,
     pad_to_interval,
     pad_to_pow2,
+    pad_to_pow4,
     stream_context,
     synchronize_device,
 )
@@ -220,6 +221,7 @@ class ContinuousBatchingIOs:
         self.true_read_sizes = [0 for _ in cache.cache_allocators]
         self.true_write_sizes = [0 for _ in cache.cache_allocators]
         self.use_block_table = False  # True if the batch reads and writes the cache through the block table
+        self.use_padding = False  # True if the batch is padded, ie. if its kind uses CUDA graphs or compile
         # Setup other accumulators
         self.requests_in_batch: list[FutureRequestState] = []
         self.req_id_to_new_token_position: dict[str, int] = {}  # only used for async API
@@ -368,6 +370,7 @@ class ContinuousBatchingIOs:
         other.true_read_sizes = self.true_read_sizes[:]
         other.true_write_sizes = self.true_write_sizes[:]
         other.use_block_table = self.use_block_table
+        other.use_padding = self.use_padding
         # Transfer scalar attributes
         other.total_seqlen_q = self.total_seqlen_q
         other.total_seqlen_k = dict(self.total_seqlen_k)
@@ -572,6 +575,7 @@ class ContinuousBatchingIOs:
         self.num_q_tokens = num_q_tokens
         self.max_kv_read = 0 if self.use_block_table else max_kv_read  # The block table reads no KV
         self.num_request_in_batch = len(requests_in_batch)
+        self.use_padding = use_padding
         # Reset the static storage that is going to be used for the next batch
         self._reset_static_tensors()
 
@@ -1022,9 +1026,10 @@ class ContinuousBatchingIOs:
             return min(self.num_q_tokens, self.max_requests_per_batch)
         return self.num_request_in_batch
 
-    def get_model_kwargs(self, use_padding: bool = False) -> PagedAttentionArgs:
+    def get_model_kwargs(self) -> PagedAttentionArgs:
         """Get model keyword arguments for the current batch, eventually padding the query dimension and KV dimensions
-        if use_padding is True. The padding is only useful if we want static shapes, like when using cuda graphs."""
+        if the batch is padded. The padding is only useful if we want static shapes, like when using cuda graphs."""
+        use_padding = self.use_padding
         q_size = self.num_q_tokens
         kv_size = self.max_kv_read + self.num_q_tokens
         num_sequences = self._get_num_sequences(use_padding=use_padding)
@@ -1063,13 +1068,14 @@ class ContinuousBatchingIOs:
             # For varlen batches, we pad max_length_q to q_size = sum(query_lengths) >= max_length_q
             if self.max_length_q > 1:
                 self.max_length_q = q_size
-            # If the block table is not used, max_length_k is padded to a power of 2, to lower the number of graphs
+            # If the block table is not used, max_length_k is padded to a power of 4, to lower the number of graphs. It
+            # sizes the kernel's work split, not the KV gathered from the cache, so it is padded more coarsely
             if not self.use_block_table:
                 # WP prefill (bench only), off by default: batches that hold a prefill (some request brings more than
                 # one token) get a finer key-length bucket, so short prompts do not attend through 1024-wide lists
                 min_length_k = _PROTO_PREFILL_MIN_LEN_K if is_prefill_batch and _PROTO_PREFILL_MIN_LEN_K else 1024
                 self.max_length_k = {
-                    layer_type: pad_to_pow2(self.max_length_k[layer_type], self.cache.max_tokens_read, min_length_k)
+                    layer_type: pad_to_pow4(self.max_length_k[layer_type], self.cache.max_tokens_read, min_length_k)
                     for layer_type in self.max_length_k.keys()
                 }
 
@@ -1357,12 +1363,12 @@ class ContinuousBatchingAsyncIOs:
         return torch.tensor(carry_over_ids, dtype=torch.int32)
 
     # The get_model_kwargs method is where the H2D transfer happens
-    def get_model_kwargs(self, use_padding: bool = False) -> PagedAttentionArgs:
+    def get_model_kwargs(self) -> PagedAttentionArgs:
         io_pair = self.io_pairs[self.current_pair]
         io_pair.transfer_inputs_h2d(self.h2d_stream)
         self.h2d_stream.record_event(io_pair.h2d_over)
         self.compute_stream.wait_event(io_pair.h2d_over)
-        return io_pair.device_io.get_model_kwargs(use_padding=use_padding)
+        return io_pair.device_io.get_model_kwargs()
 
     def get_cb_kwargs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns the tensors used inside the generation step that are not inputs to the model forward pass. Those
@@ -1404,6 +1410,11 @@ class ContinuousBatchingAsyncIOs:
     def output_ids(self) -> torch.Tensor:
         # The output ids are used to copy_ the inferred tokens: they need to be on the device
         return self.io_pairs[self.current_pair].device_io.output_ids
+
+    # Same as above, this is called during compute, so the batch being computed is the one in the device IO
+    @property
+    def use_padding(self) -> bool:
+        return self.io_pairs[self.current_pair].device_io.use_padding
 
     def get_graph(self) -> torch.cuda.CUDAGraph | None:
         prefix = f"(IO {self.current_pair})"

@@ -139,6 +139,8 @@ if is_torch_available():
         T5ForConditionalGeneration,
     )
     from transformers.conversion_mapping import MergeModulelist, WeightConverter, get_model_conversion_mapping
+    from transformers.integrations.flex_attention import make_flex_block_causal_mask
+    from transformers.masking_utils import flex_attention_mask
     from transformers.modeling_utils import (
         FLASH_ATTN_KERNEL_FALLBACK,
         _find_disjoint,
@@ -191,6 +193,20 @@ if is_torch_available():
 
         def forward(self, x):
             return self.linear_2(self.linear(x))
+
+    class BaseModelWithFrozenModule(PreTrainedModel):
+        base_model_prefix = "base"
+        config_class = PreTrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.linear = nn.Linear(5, 5)
+            self.frozen = nn.Linear(5, 5)
+            self.frozen.requires_grad_(False)
+            self.post_init()
+
+        def forward(self, x):
+            return self.linear(x) + self.frozen(x)
 
     class BaseModelWithTiedWeights(PreTrainedModel):
         config_class = PreTrainedConfig
@@ -2445,6 +2461,20 @@ class ModelUtilsTest(TestCasePlus):
         for k, v in model.state_dict().items():
             self.assertTrue(v.device.type == "cpu", f"{k} is not on cpu!")
 
+    def test_frozen_module_stays_frozen_after_loading(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            BaseModelWithFrozenModule(PreTrainedConfig()).save_pretrained(tmp_dir)
+            model = BaseModelWithFrozenModule.from_pretrained(tmp_dir)
+        self.assertFalse(model.frozen.weight.requires_grad)
+        self.assertTrue(model.linear.weight.requires_grad)
+
+    def test_missing_frozen_module_stays_frozen_after_loading(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            BaseModel(PreTrainedConfig()).save_pretrained(tmp_dir)
+            model = BaseModelWithFrozenModule.from_pretrained(tmp_dir)
+        self.assertFalse(model.frozen.weight.requires_grad)
+        self.assertTrue(model.linear.weight.requires_grad)
+
     def test_device_map_works_with_unexpected_keys(self):
         """Test that if a parameter is specified in `_keys_to_ignore_on_load_unexpected` and is actually
         present in the checkpoint, it will correctly be removed from the weights we load, especially those
@@ -2692,6 +2722,44 @@ class ModelUtilsTest(TestCasePlus):
         with torch.no_grad():
             unset = model(input_ids, output_hidden_states=True)
         torch.testing.assert_close(unset.hidden_states[-1], unset.last_hidden_state)
+
+    def test_composite_model_does_not_duplicate_submodel_output_capturing_hooks(self):
+        """Test that `install_all_output_capturing_hooks` skips child `PreTrainedModel`s that already have
+        `_output_capturing_hooks_installed = True`, so calling a parent composite model with `output_hidden_states=True`
+        does not register duplicate forward hooks on an already-hooked submodel."""
+        from transformers import GitConfig, GitModel
+
+        config = GitConfig(
+            vision_config={
+                "num_channels": 3,
+                "image_size": 16,
+                "patch_size": 8,
+                "hidden_size": 32,
+                "intermediate_size": 37,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+            },
+            vocab_size=99,
+            hidden_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            intermediate_size=37,
+            max_position_embeddings=64,
+        )
+        model = GitModel(config).to(torch_device).eval()
+        pixel_values = torch.randn(2, 3, 16, 16, device=torch_device)
+        input_ids = torch.randint(0, 99, (2, 7), device=torch_device)
+
+        with torch.no_grad():
+            before = model.image_encoder(pixel_values, output_hidden_states=True)
+            parent_outputs = model(input_ids=input_ids, pixel_values=pixel_values, output_hidden_states=True)
+            after = model.image_encoder(pixel_values, output_hidden_states=True)
+
+        self.assertEqual(len(before.hidden_states), config.vision_config.num_hidden_layers + 1)
+        self.assertEqual(len(after.hidden_states), len(before.hidden_states))
+        self.assertEqual(len(parent_outputs.hidden_states), config.num_hidden_layers + 1)
+        for before_hidden_state, after_hidden_state in zip(before.hidden_states, after.hidden_states):
+            self.assertTrue((before_hidden_state == after_hidden_state).all())
 
     def test_linear_attention_models_can_use_accelerate_hooks(self):
         """
@@ -3709,6 +3777,20 @@ class TestAttentionImplementation(unittest.TestCase):
         # Causal (decoding with a cache) is unchanged: the queries are the last positions of the keys
         _, _, _, _, (cu_seqlens_q, _), _ = _upad_input(query, key, value, mask, 3, _unpad_input, is_causal=True)
         self.assertEqual(cu_seqlens_q.tolist(), [0, 3, 4])
+
+    def test_flex_attention_mask_no_warn_break(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f():
+            return flex_attention_mask(2, 128, 128)
+
+        f()
+
+    def test_make_flex_block_causal_mask_no_warn_break(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(attention_mask):
+            return make_flex_block_causal_mask(attention_mask)
+
+        f(torch.ones(2, 128, dtype=torch.long))
 
 
 @require_torch

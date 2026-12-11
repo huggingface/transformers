@@ -1742,12 +1742,12 @@ class ContinuousBatchingConfig:
             Whether to enable CUDA graphs. This can be a tuple of booleans (one for varlen batches and one for decode
             batches), a boolean which will apply to both, or None (automatically inferred). After calling
             `decide_use_cuda_graphs`, the attribute will be a tuple of booleans. Default is None (automatically inferred).
-        q_padding_interval_size (`int`, *optional*, defaults to 0):
-            Query padding granularity in tokens for CUDA graphs. Uses a preset from `continuous_api.py` when
-            set to 0.
-        kv_padding_interval_size (`int`, *optional*, defaults to 0):
-            KV padding granularity in tokens for CUDA graphs. Uses a preset from `continuous_api.py` when
-            set to 0.
+        q_padding_lower_bound (`int`, *optional*, defaults to 64):
+            Lower bound of the padded number of query tokens in varlen batches, which are padded to a power of 2 when
+            they use CUDA graphs or compile. A higher value means fewer graphs, but more padding for small batches.
+        kv_padding_lower_bound (`int`, *optional*, defaults to 1024):
+            Lower bound of the padded number of KV tokens read from the cache, which are padded to a power of 2 too.
+            A padded KV token is gathered from the cache in every layer, so a high value slows down small batches.
         varlen_compile_config (`CompileConfig`, *optional*):
             CompileConfig for varlen batches. Default is None (uses generation_config fallback)
             Varlen batches have varying query and KV lengths, often benefiting from dynamic=True.
@@ -1793,6 +1793,10 @@ class ContinuousBatchingConfig:
             Deprecated in 5.13: maximum number of graph is no longer an issue.
         block_size (`int | None`, *optional*):
             Deprecated in 5.17: now page_size is used instead.
+        q_padding_interval_size (`int | None`, *optional*):
+            Deprecated in 5.27 and ignored: now q_padding_lower_bound is used instead.
+        kv_padding_interval_size (`int | None`, *optional*):
+            Deprecated in 5.27 and ignored: now kv_padding_lower_bound is used instead.
     """
 
     # The number of tokens stored inside a (full attention) page. A block storing the cache of N layers has N pages, one
@@ -1835,11 +1839,10 @@ class ContinuousBatchingConfig:
     # the attribute will ALWAYS be a tuple of booleans.
     use_cuda_graph: bool | tuple[bool, bool] | None = None
 
-    # If any of these parameters are set to a non-default, CUDA graphs will be used. Otherwise we automatically infer
-    # if they should be turned on. Padding interval sizes are in tokens and further explained in the docstring at the
-    # top of the continuous_batching/continuous_api.py file.
-    q_padding_interval_size: int = 0
-    kv_padding_interval_size: int = 0
+    # Lower bounds of the padded number of query tokens (varlen batches only) and of KV tokens read from the cache. A
+    # padded KV token is gathered from the cache in every layer, so a high KV lower bound slows down small batches
+    q_padding_lower_bound: int = 64
+    kv_padding_lower_bound: int = 1024
 
     # Compile configs for varlen and decode batches. If None, uses the compile_config from generation_config as fallback.
     varlen_compile_config: CompileConfig | None = None
@@ -1900,6 +1903,8 @@ class ContinuousBatchingConfig:
     use_default_compile_configs: bool | None = None
     max_cached_graphs: int | None = None
     block_size: int | None = None
+    q_padding_interval_size: int | None = None
+    kv_padding_interval_size: int | None = None
 
     def __post_init__(self):
         # Convert dicts to CompileConfig objects
@@ -1939,6 +1944,16 @@ class ContinuousBatchingConfig:
                 "be used as the full attention page size."
             )
             self.page_size = self.block_size
+        if self.q_padding_interval_size is not None:  # Deprecated in 5.27
+            logger.warning(
+                "q_padding_interval_size is deprecated and ignored: query tokens are now padded to a power of 2 of at "
+                "least q_padding_lower_bound. It no longer turns on CUDA graphs either: use use_cuda_graph."
+            )
+        if self.kv_padding_interval_size is not None:  # Deprecated in 5.27
+            logger.warning(
+                "kv_padding_interval_size is deprecated and ignored: KV tokens are now padded to a power of 2 of at "
+                "least kv_padding_lower_bound. It no longer turns on CUDA graphs either: use use_cuda_graph."
+            )
 
     @property
     def cuda_graph_booleans(self) -> tuple[bool, bool]:

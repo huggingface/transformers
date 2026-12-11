@@ -128,6 +128,13 @@ def pad_to_pow2(value: int, max_value: int, min_value: int = 0) -> int:
     return min(padded, max_value)
 
 
+def pad_to_pow4(value: int, max_value: int, min_value: int) -> int:
+    """Return the smallest power of 4 >= (value) and >= (min_value), capped at (max_value)."""
+    value = max(value, min_value, 1)
+    padded = 4 ** int(ceil(log2(value) / 2))
+    return min(padded, max_value)
+
+
 def pad_to_token_bucket(value: int, max_value: int) -> int:
     """Return the token bucket of (value), capped at (max_value): the next power of 2 up to 512, then the next multiple
     of 512, so large steps waste at most 511 padded tokens."""
