@@ -298,7 +298,10 @@ def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list
         @wraps(func)
         def wrapper(self, *args, **kwargs):
             requested = kwargs.get("output_hidden_states", getattr(self.config, "output_hidden_states", None))
-            if requested is not True:
+            if requested is True:
+                # Set it explicitly, as submodels would otherwise fall back to their own config
+                kwargs["output_hidden_states"] = True
+            else:
                 if isinstance(selection, str):
                     arguments = signature.bind(self, *args, **kwargs)
                     arguments.apply_defaults()
