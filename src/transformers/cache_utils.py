@@ -2164,7 +2164,7 @@ class Cache:
                 return 0
             return getattr(self.layers[layer_idx], "recurrent_states_to_keep", 0)
 
-        # If the layer_idx is None, return the max accross all layers
+        # If the layer_idx is None, return the max across all layers
         return max(
             getattr(self.layers[i], "recurrent_states_to_keep", 0) if self.is_recording_past(i) else 0
             for i in range(len(self.layers))
