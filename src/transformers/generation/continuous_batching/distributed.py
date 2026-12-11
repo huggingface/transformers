@@ -137,10 +137,13 @@ class DistributedHelper:
     def tp_all_reduce_state(
         self, payload_size: int, stop_status: int, pause_requested: int = 0, reset_prefix_cache: int = 0
     ) -> tuple[int, int, int, int]:
-        """Broadcasts four information: 1. the size of the payload held by the TP driver (all other rank broadcast 0),
-        2. the requested stop status (all to all), 3. whether a thread outside the generation loop is asking the
-        loop to pause (all to all) and 4. whether a thread asked to reset the prefix cache (all to all). These
-        information are broadcasted through a MAX-reduce operation."""
+        """Broadcasts four information, through a MAX-reduce operation:
+
+        1. the size of the payload held by the TP driver (all other ranks broadcast 0)
+        2. the requested stop status (all to all)
+        3. whether a thread outside the generation loop is asking the generation loop to pause (all to all, optional)
+        4. whether a thread asked to reset the prefix cache (all to all, optional)
+        """
         if self.tp_size > 1:
             self._cpu_int_acc[0] = payload_size
             self._cpu_int_acc[1] = stop_status

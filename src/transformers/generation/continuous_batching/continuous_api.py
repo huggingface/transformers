@@ -173,11 +173,14 @@ class BackgroundThreadStatus:
     def __init__(self) -> None:
         self.fatal_error = None
         self._condition = threading.Condition()
+        # These variables reflect the local stop_status and the stop_status agreed upon by the TP group
         self._local_status = self.DONT_STOP
         self._tp_status = self.DONT_STOP
+        # Same for the pause mechanism, with also a counter to track the number of threads that have requested a pause
         self._pauses_requested = 0
         self._local_pauses_requested = ThreadLocalCounter()
         self._paused = False
+        # Whether a prefix cache reset was requested since the last TP sync
         self._prefix_cache_reset_requested = False
 
     def clear(self) -> None:
@@ -322,7 +325,7 @@ class BackgroundThreadStatus:
         with self._condition:
             self._prefix_cache_reset_requested = True
 
-    def take_prefix_cache_reset_request(self) -> bool:
+    def is_prefix_cache_reset_requested(self) -> bool:
         """Called by the generation loop: returns whether a prefix cache reset was requested since the last call, and
         clears the request."""
         with self._condition:
@@ -465,7 +468,7 @@ class ContinuousBatchProcessor:
             payload_size=len(payload[0]) + len(payload[1]),  # always 0 for non-TP drivers
             stop_status=self.background_thread_status.local_status,
             pause_requested=self.background_thread_status.is_pause_requested(),
-            reset_prefix_cache=self.background_thread_status.take_prefix_cache_reset_request(),
+            reset_prefix_cache=self.background_thread_status.is_prefix_cache_reset_requested(),
         )
 
         # Update the local stop status with the new one
