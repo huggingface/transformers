@@ -434,6 +434,21 @@ class TestGenerativeModelList(unittest.TestCase):
             self.assertIn("Qwen/Qwen2.5-0.5B-Instruct", model_ids)
             self.assertNotIn("google-bert/bert-base-cased", model_ids)
 
+    def test_reads_configs_as_utf8(self):
+        """A cached config with non-ASCII text (here `”`) must be read as UTF-8, whatever the locale's encoding."""
+        from huggingface_hub import hf_hub_download
+
+        with tempfile.TemporaryDirectory() as cache_dir:
+            config = Path(hf_hub_download("Qwen/Qwen2.5-0.5B-Instruct", "config.json", cache_dir=cache_dir)).resolve()
+            config_dict = {**json.loads(config.read_text(encoding="utf-8")), "description": "“Qwen”"}
+            config.write_text(json.dumps(config_dict, ensure_ascii=False), encoding="utf-8")
+
+            # `read_text()` without an encoding uses the locale's encoding, which is cp1252 on English Windows
+            with patch("io.text_encoding", lambda encoding, stacklevel=2: encoding or "cp1252"):
+                model_ids = {r["id"] for r in get_gen_models(cache_dir)}
+
+            self.assertIn("Qwen/Qwen2.5-0.5B-Instruct", model_ids)
+
     def test_list_models_without_hub_cache(self):
         # A fresh machine has no Hub cache yet: nothing to list, and no error.
         with tempfile.TemporaryDirectory() as tmp_dir:

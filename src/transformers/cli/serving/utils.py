@@ -144,7 +144,7 @@ def get_gen_models(cache_dir: str | None = None) -> list[dict]:
 
             # The repo itself is listed when its config names a generative architecture.
             config_path = next((f.file_path for f in revision_info.files if f.file_name == "config.json"), None)
-            config = json.loads(config_path.read_text()) if config_path is not None else None
+            config = json.loads(config_path.read_text(encoding="utf-8")) if config_path is not None else None
             architectures = (config.get("architectures") or []) if isinstance(config, dict) else []
             if any(architecture in generative_architectures for architecture in architectures):
                 model_ids.append(repo.repo_id if ref == "main" else f"{repo.repo_id}@{ref}")
