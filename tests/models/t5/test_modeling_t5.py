@@ -1302,9 +1302,9 @@ class T5ModelIntegrationTests(unittest.TestCase):
             " heat than light . the deal would reduce Iran's low-enriched uranium stockpile, cut centrifuges and"
             " implement a rigorous inspection regime ."
             "</s>",
-            '<pad> "'
+            "<pad> "
             "prosecutors say the marriages were part of an immigration scam . if convicted, barrientos faces two"
-            'criminal counts of "offering a false instrument for filing in the first degree" she has been married 10'
+            ' criminal counts of "offering a false instrument for filing in the first degree" she has been married 10'
             " times, with nine of her marriages occurring between 1999 and 2002 ."
             "</s><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad><pad>",
         ]
