@@ -35,9 +35,12 @@ if is_torch_available():
     import torch
 
     from transformers import (
+        Qwen3MoeConfig,
         Qwen3MoeForCausalLM,
         Qwen3MoeModel,
     )
+    from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeTopKRouter
+
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 
 
@@ -62,6 +65,23 @@ class Qwen3MoeModelTest(CausalLMModelTest, unittest.TestCase):
         processor_name,
     ):
         return True
+
+    def test_fp32_router_projection_resolves_bf16_tie(self):
+        config = Qwen3MoeConfig(hidden_size=2, num_experts=2, num_experts_per_tok=1)
+        default_router = Qwen3MoeTopKRouter(config).to(dtype=torch.bfloat16)
+        config.router_logits_fp32 = True
+        fp32_router = Qwen3MoeTopKRouter(config).to(dtype=torch.bfloat16)
+        hidden_states = torch.ones(1, 2, dtype=torch.bfloat16)
+        weights = torch.tensor([[1, 0], [1, 2**-10]], dtype=torch.bfloat16)
+        with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+            default_router.weight.copy_(weights)
+            fp32_router.weight.copy_(weights)
+            default_logits, _, _ = default_router(hidden_states)
+            logits, _, expert_ids = fp32_router(hidden_states)
+
+        torch.testing.assert_close(default_logits, torch.ones_like(default_logits))
+        torch.testing.assert_close(logits, torch.tensor([[1, 1 + 2**-10]]), rtol=0, atol=0)
+        self.assertEqual(expert_ids.item(), 1)
 
     @is_flaky(max_attempts=2)
     def test_load_balancing_loss(self):

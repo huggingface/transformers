@@ -24,6 +24,8 @@ from ...utils import auto_docstring
 @strict
 class Qwen3MoeConfig(PreTrainedConfig):
     r"""
+    router_logits_fp32 (`bool`, *optional*, defaults to `False`):
+        Compute the router projection in float32 before softmax and expert selection.
     decoder_sparse_step (`int`, *optional*, defaults to 1):
         The frequency of the MoE layer.
     mlp_only_layers (`list[int]`, *optional*, defaults to `[]`):
@@ -96,6 +98,7 @@ class Qwen3MoeConfig(PreTrainedConfig):
     num_experts_per_tok: int = 8
     num_experts: int = 128
     norm_topk_prob: bool = False
+    router_logits_fp32: bool = False
     output_router_logits: bool = False
     router_aux_loss_coef: float = 0.001
     mlp_only_layers: list[int] | None = None

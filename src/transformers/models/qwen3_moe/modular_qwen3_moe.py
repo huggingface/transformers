@@ -15,6 +15,7 @@
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from ...cache_utils import Cache
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
@@ -59,7 +60,24 @@ class Qwen3MoeExperts(Qwen2MoeExperts):
 
 
 class Qwen3MoeTopKRouter(Qwen2MoeTopKRouter):
-    pass
+    def __init__(self, config: Qwen3MoeConfig):
+        super().__init__(config)
+        self.router_logits_fp32 = config.router_logits_fp32
+
+    def forward(self, hidden_states):
+        hidden_states = hidden_states.reshape(-1, self.hidden_dim)
+        if self.router_logits_fp32:
+            with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+                router_logits = F.linear(hidden_states.float(), self.weight.float())
+        else:
+            router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
+        router_probs = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
+        router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)  # (seq_len, top_k)
+        if self.norm_topk_prob:
+            router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
+        router_top_value = router_top_value.to(router_logits.dtype)
+        router_scores = router_top_value
+        return router_logits, router_scores, router_indices
 
 
 class Qwen3MoeSparseMoeBlock(nn.Module):
