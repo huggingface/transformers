@@ -67,7 +67,11 @@ embeddings.
 The simplest way to transcribe audio is with [`~CohereAsrV2Processor.apply_transcription_request`], which builds the
 decoder prompt with the checkpoint's chat template (it is a convenience wrapper for `apply_chat_template`). The audio
 can be a URL, a local path or an array sampled at 16 kHz. Decoding is greedy unless you pass `num_beams` to
-`generate`. The `automatic-speech-recognition` pipeline isn't supported: it doesn't build this prompt.
+`generate`.
+
+The `automatic-speech-recognition` pipeline builds this prompt automatically. Pass `language` to select a language
+or omit it for automatic detection. Set `transcript_mode="clean"` to remove fillers and repetitions. The default
+is `transcript_mode="verbatim"`.
 
 ```python
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor

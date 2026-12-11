@@ -289,12 +289,6 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                         words as with word-level timestamps.
                 For Cohere ASR v2, `"word"` or `True` returns word-level timestamps.
 
-            language (`str`, *optional*):
-                For Cohere ASR v2, set the transcription language or leave it unset for automatic detection.
-
-            transcript_mode (`str`, *optional*, defaults to `"verbatim"`):
-                For Cohere ASR v2, choose `"verbatim"` or `"clean"` transcription.
-
             generate_kwargs (`dict`, *optional*):
                 The dictionary of ad-hoc parametrization of `generate_config` to be used for the generation call. For a
                 complete overview of generate, check the [following
