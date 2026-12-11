@@ -454,6 +454,14 @@ class PagedAttentionCache:
                 evicted_any = True
         return evicted_any
 
+    def reset_prefix_cache(self) -> None:
+        """Resets the prefix cache by evicting cached blocks (those with no requests in flight) and changing the hash
+        root, so existing blocks can never match the prefixes of new requests. This method is typically called because
+        the weights of the model changed."""
+        self.evict_cached_blocks()
+        for allocator in self.cache_allocators.values():
+            allocator.ledger.hash_root += 1
+
     def extend_read_and_write_indices(
         self,
         request_id: str,
