@@ -17,6 +17,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from parameterized import parameterized
+
 from transformers import is_torch_available
 from transformers.testing_utils import is_fsdp_test, require_torch, require_torch_greater_or_equal, torch_device
 
@@ -107,9 +109,12 @@ class ErgoModelTest(CausalLMModelTest, unittest.TestCase):
         self.assertEqual({hidden_states.dtype for hidden_states in outputs.hidden_states}, {torch.float32})
         self.assertEqual(outputs.logits.dtype, torch.float32)
 
+    @parameterized.expand([("default", False), ("short", True)])
     @require_torch_greater_or_equal("2.14")
-    def test_chunked_loss_and_gradients(self):
+    def test_chunked_loss_and_gradients(self, _, short):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        if short:
+            inputs_dict = {name: value[:1, :2] for name, value in inputs_dict.items()}
         with tempfile.TemporaryDirectory() as checkpoint_dir:
             model = ErgoForCausalLM(config)
             # Exercise gradients through the decoder, rather than zero-initialized residual gates.

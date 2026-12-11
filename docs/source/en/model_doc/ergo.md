@@ -83,10 +83,11 @@ generator = pipeline("text-generation", model=model, tokenizer=tokenizer)
 message = generator(messages, max_new_tokens=512)[0]["generated_text"][-1]
 ```
 
-## Training without materializing logits
+## Training without returning logits
 
 With PyTorch 2.14 or later, pass `skip_logits=True` when only the causal language modeling loss is needed.
-The output head computes cross-entropy in chunks while preserving Ergo's FP32 projection and gradient computation.
+The output head uses chunked cross-entropy while preserving Ergo's FP32 projection and gradient computation.
+For very short batches with a trainable head, it automatically uses the ordinary loss to avoid extra gradient buffers.
 Labels are shifted as usual, and `-100` labels are ignored. Use an unquantized model such as
 `Amazon-FMR/Ergo-bf16`, loaded for training.
 
@@ -99,8 +100,8 @@ loss_value = outputs.loss.detach()  # Keep only a detached value for logging.
 del outputs
 ```
 
-Repeated backward calls are supported, so precomputed head-gradient buffers remain allocated while the loss is
-referenced, even after backward. In custom training loops, release `outputs` and any other references to its
+Repeated backward calls are supported. On the chunked path, precomputed head-gradient buffers remain allocated while
+the loss is referenced, even after backward. In custom training loops, release `outputs` and any other references to its
 loss before the next forward; keep only detached values or scalars for logging.
 
 This option supports the default loss with `logits_to_keep=0`. Tensor parallelism, quantized or adapter-wrapped

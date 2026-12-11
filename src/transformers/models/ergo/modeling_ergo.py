@@ -365,6 +365,22 @@ class ErgoLinearWithFP32Output(nn.Linear):
         weight = self.weight.to(hidden_states.dtype)
         with maybe_autocast(hidden_states.device.type, enabled=False):
             if labels is not None:
+                num_tokens = hidden_states.numel() // self.in_features
+                batch_chunk_size = None
+                if hidden_states.device.type == "cuda" and self.out_features > self.in_features:
+                    aspect_ratio = (self.out_features + self.in_features - 1) // self.in_features
+                    target = (num_tokens + aspect_ratio - 1) // aspect_ratio
+                    # Avoid many tiny CUDA launches; retain larger aspect-ratio chunks.
+                    batch_chunk_size = max(256, 1 << (max(target, 1) - 1).bit_length())
+                loss_options = nn.LinearCrossEntropyOptions(
+                    acc_policy="compact",
+                    acc_dtype=torch.float32,
+                    allow_retain_graph=True,
+                    batch_chunk_size=batch_chunk_size,
+                )
+                # Retained weight gradients can cost more than the logits workspace for very short batches.
+                if torch.is_grad_enabled() and self.weight.requires_grad and 4 * num_tokens < self.in_features:
+                    loss_options = None
                 # Keep both logits and their gradients in FP32, after the usual branch-dtype rounding.
                 return F.linear_cross_entropy(
                     hidden_states.reshape(-1, hidden_states.shape[-1]).float(),
@@ -372,9 +388,7 @@ class ErgoLinearWithFP32Output(nn.Linear):
                     labels.reshape(-1),
                     ignore_index=ignore_index,
                     reduction="sum",
-                    options=nn.LinearCrossEntropyOptions(
-                        acc_policy="accurate", acc_dtype=torch.float32, allow_retain_graph=True
-                    ),
+                    options=loss_options,
                 )
             if (
                 hidden_states.is_cuda
@@ -654,8 +668,8 @@ class ErgoForCausalLM(ErgoPreTrainedModel, GenerationMixin):
     ) -> MoeCausalLMOutputWithPast:
         r"""
         skip_logits (`bool`, *optional*, defaults to `False`):
-            Compute the causal language modeling loss in chunks without returning logits. Requires labels, PyTorch
-            2.14 or later, the default loss and an unwrapped output head. Tensor parallelism is not supported.
+            Compute the causal language modeling loss without returning logits, using chunks when beneficial. Requires
+            labels, PyTorch 2.14 or later, the default loss and an unwrapped output head. Tensor parallelism is not supported.
         """
         if skip_logits:
             if not is_torch_greater_or_equal("2.14"):
