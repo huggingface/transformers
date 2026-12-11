@@ -751,7 +751,10 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
                 )
 
     def test_can_load_classifier_ignoring_mismatched_shapes(self):
-        """Tests that models with a classifier head can be loaded without error if ignoring_mismatched_shapes=True is set"""
+        """
+        Tests that models with a classifier head can be loaded
+        without error if ignoring_mismatched_shapes=True is set.
+        """
         # Set seed for deterministic weight initialization
         set_seed(42)
 
