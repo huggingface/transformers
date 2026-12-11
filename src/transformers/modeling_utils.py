@@ -2126,12 +2126,13 @@ class PreTrainedModel(
 
         # Apply it to all submodels as well
         for submodule in self.modules():
-            # We found a submodel (which is not self) with a different config (otherwise, it may be the same "actual model",
-            # e.g. ForCausalLM has a Model inside, but no need to check it again)
+            # We found a submodel (which is not self) with its own config (otherwise, it may be the same "actual model",
+            # e.g. ForCausalLM has a Model inside, but no need to check it again). The config may be of the same class,
+            # e.g. encoder-decoder models building their stacks from copies of the top-level config
             if (
                 submodule is not self
                 and isinstance(submodule, PreTrainedModel)
-                and submodule.config.__class__ != self.config.__class__
+                and submodule.config is not self.config
                 and submodule._can_set_experts_implementation()  # avoids bugs when text_model has MoEs but encoder no
             ):
                 # Set the experts on the submodule

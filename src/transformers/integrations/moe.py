@@ -650,6 +650,8 @@ def _rocm_strategy(device: torch.device) -> tuple[float, bool]:
 
 
 @lru_cache
+# Dynamo can't trace XPU device properties (unlike CUDA's): inline the result as a constant
+@torch._dynamo.assume_constant_result
 def _xpu_strategy(device: torch.device) -> tuple[float, bool]:
     """
     Intel GPUs: memory bandwidth (bytes/s) from the memory clock (MHz), 0 on torch < 2.11 which doesn't report it.
