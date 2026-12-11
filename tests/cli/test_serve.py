@@ -44,7 +44,9 @@ from transformers.cli.serving.server import build_server
 from transformers.cli.serving.systemone import SystemOneHandler
 from transformers.cli.serving.transcription import TranscriptionHandler
 from transformers.cli.serving.utils import (
+    _PREFILL_BUCKETS,
     _RESPONSE_TEMPLATE_FALLBACKS,
+    _STATIC_CACHE_BUCKETS,
     BaseHandler,
     CBGenerateRunner,
     EngineDeadError,
@@ -53,6 +55,8 @@ from transformers.cli.serving.utils import (
     Modality,
     ModelNotServedError,
     ToolCall,
+    _bucket_length,
+    _prepare_bucketed_generate_args,
     answer_questions,
     build_response_parser,
     canonical_model_id,
@@ -1239,6 +1243,188 @@ class TestDistributedTensorParallelServing(unittest.TestCase):
                 self.assertNotIn("seed", broadcasted[3])
                 mock_runner_seed.assert_not_called()
                 mock_startup_seed.assert_called_once_with(default_seed)
+
+
+@require_torch
+class TestGenerateRunnerShapeBucketing(unittest.TestCase):
+    """Unit tests for prefill and StaticCache shape bucketing in `GenerateRunner`."""
+
+    @staticmethod
+    def _make_model(device_type: str = "cpu", max_pos: int | None = 262144, pad_token_id: int | None = 0):
+        text_cfg = SimpleNamespace(max_position_embeddings=max_pos, pad_token_id=pad_token_id)
+        config = SimpleNamespace(
+            max_position_embeddings=max_pos,
+            pad_token_id=pad_token_id,
+            get_text_config=lambda decoder=False: text_cfg,
+        )
+        gen_cfg = SimpleNamespace(pad_token_id=pad_token_id)
+        return SimpleNamespace(device=SimpleNamespace(type=device_type), config=config, generation_config=gen_cfg)
+
+    def test_bucket_length_rounding_and_capping(self):
+        self.assertEqual(_bucket_length(1, _PREFILL_BUCKETS, None), 128)
+        self.assertEqual(_bucket_length(128, _PREFILL_BUCKETS, None), 128)
+        self.assertEqual(_bucket_length(129, _PREFILL_BUCKETS, None), 256)
+        self.assertEqual(_bucket_length(40000, _PREFILL_BUCKETS, None), 40000)
+
+        # Capped at max_position_embeddings
+        self.assertEqual(_bucket_length(300, _PREFILL_BUCKETS, 320), 320)
+        self.assertEqual(_bucket_length(1000, _STATIC_CACHE_BUCKETS, 1500), 1500)
+        self.assertEqual(_bucket_length(200000, _STATIC_CACHE_BUCKETS, 262144), 262144)
+        self.assertEqual(_bucket_length(262144, _STATIC_CACHE_BUCKETS, 262144), 262144)
+
+    def test_left_padding_and_static_cache_bucketing_direct_kwarg(self):
+        import torch
+
+        model = self._make_model(max_pos=262144, pad_token_id=99)
+        inputs = {
+            "input_ids": torch.tensor([[10, 20, 30, 40, 50]]),
+            "token_type_ids": torch.tensor([[1, 1, 1, 1, 1]]),
+        }
+        gen_kwargs = {"max_new_tokens": 64, "cache_implementation": "static"}
+
+        prepared, patched = _prepare_bucketed_generate_args(model, inputs, gen_kwargs)
+
+        # Prompt padded from 5 -> 128 on the left with pad_token_id=99
+        self.assertEqual(prepared["input_ids"].shape, (1, 128))
+        self.assertTrue(torch.all(prepared["input_ids"][:, :-5] == 99))
+        self.assertEqual(prepared["input_ids"][0, -5:].tolist(), [10, 20, 30, 40, 50])
+
+        # attention_mask auto-created with 0s on left, 1s on right
+        self.assertEqual(prepared["attention_mask"].shape, (1, 128))
+        self.assertTrue(torch.all(prepared["attention_mask"][:, :-5] == 0))
+        self.assertTrue(torch.all(prepared["attention_mask"][:, -5:] == 1))
+
+        # token_type_ids zero-padded on left
+        self.assertEqual(prepared["token_type_ids"].shape, (1, 128))
+        self.assertTrue(torch.all(prepared["token_type_ids"][:, :-5] == 0))
+        self.assertEqual(prepared["token_type_ids"][0, -5:].tolist(), [1, 1, 1, 1, 1])
+
+        # StaticCache max_cache_len rounded up to 2048 (128 + 64 = 192 -> 2048)
+        self.assertEqual(patched["max_cache_len"], 2048)
+        # Original dicts untouched
+        self.assertNotIn("max_cache_len", gen_kwargs)
+        self.assertNotIn("attention_mask", inputs)
+
+    def test_static_cache_bucketing_via_generation_config_shallow_copy(self):
+        import torch
+
+        model = self._make_model(max_pos=65536, pad_token_id=0)
+        orig_gen_cfg = SimpleNamespace(
+            cache_implementation="static",
+            max_cache_len=None,
+            max_new_tokens=3000,
+            pad_token_id=0,
+        )
+        inputs = {"input_ids": torch.ones((1, 200), dtype=torch.long)}
+        gen_kwargs = {"generation_config": orig_gen_cfg}
+
+        prepared, patched = _prepare_bucketed_generate_args(model, inputs, gen_kwargs)
+        self.assertEqual(prepared["input_ids"].shape, (1, 256))
+        # 256 + 3000 = 3256 -> 4096
+        self.assertIsNot(patched["generation_config"], orig_gen_cfg)
+        self.assertEqual(patched["generation_config"].max_cache_len, 4096)
+        self.assertIsNone(orig_gen_cfg.max_cache_len)
+
+        # Explicit max_cache_len is preserved and not overwritten
+        explicit_gen_cfg = SimpleNamespace(
+            cache_implementation="static",
+            max_cache_len=1234,
+            max_new_tokens=64,
+            pad_token_id=0,
+        )
+        _, patched_explicit = _prepare_bucketed_generate_args(model, inputs, {"generation_config": explicit_gen_cfg})
+        self.assertEqual(patched_explicit["generation_config"].max_cache_len, 1234)
+
+    def test_noop_when_inputs_embeds_position_ids_or_missing_pad_token_id(self):
+        import torch
+
+        model = self._make_model(max_pos=4096, pad_token_id=0)
+        base_ids = torch.tensor([[1, 2, 3]])
+
+        # inputs_embeds present -> no left-padding
+        prepared, _ = _prepare_bucketed_generate_args(
+            model, {"input_ids": base_ids, "inputs_embeds": torch.zeros((1, 3, 4))}, {"max_new_tokens": 16}
+        )
+        self.assertEqual(prepared["input_ids"].shape, (1, 3))
+
+        # position_ids present -> no left-padding
+        prepared, _ = _prepare_bucketed_generate_args(
+            model, {"input_ids": base_ids, "position_ids": torch.tensor([[0, 1, 2]])}, {"max_new_tokens": 16}
+        )
+        self.assertEqual(prepared["input_ids"].shape, (1, 3))
+
+        # No pad_token_id available -> no left-padding
+        no_pad_model = self._make_model(max_pos=4096, pad_token_id=None)
+        prepared, _ = _prepare_bucketed_generate_args(no_pad_model, {"input_ids": base_ids}, {"max_new_tokens": 16})
+        self.assertEqual(prepared["input_ids"].shape, (1, 3))
+
+        # Non-tensor input_ids -> no-op
+        prepared, _ = _prepare_bucketed_generate_args(model, {"input_ids": [1, 2, 3]}, {"max_new_tokens": 16})
+        self.assertEqual(prepared["input_ids"], [1, 2, 3])
+
+    def test_bucket_shapes_mode_resolution_and_validation(self):
+        for device_type, expected_auto in (("tpu", True), ("xla", True), ("cpu", False), ("cuda", False)):
+            with self.subTest(device_type=device_type):
+                model = self._make_model(device_type=device_type)
+                self.assertEqual(
+                    GenerateRunner(model, MagicMock(), MagicMock(), bucket_shapes="auto")._should_bucket_shapes(),
+                    expected_auto,
+                )
+                self.assertTrue(
+                    GenerateRunner(model, MagicMock(), MagicMock(), bucket_shapes="ON")._should_bucket_shapes()
+                )
+                self.assertFalse(
+                    GenerateRunner(model, MagicMock(), MagicMock(), bucket_shapes="Off")._should_bucket_shapes()
+                )
+
+        with self.assertRaises(ValueError):
+            GenerateRunner(self._make_model(), MagicMock(), MagicMock(), bucket_shapes="invalid")
+        with self.assertRaises(ValueError):
+            GenerationState(bucket_shapes="sometimes")
+
+    def test_generate_runner_preserves_unpadded_prompt_tokens_and_slices_padded_output(self):
+        import torch
+
+        results_q: queue.Queue = queue.Queue()
+        model = MagicMock()
+        model.device = torch.device("cpu")
+        text_cfg = SimpleNamespace(max_position_embeddings=4096, pad_token_id=0)
+        model.config = SimpleNamespace(
+            max_position_embeddings=4096,
+            pad_token_id=0,
+            get_text_config=lambda decoder=False: text_cfg,
+        )
+        model.generation_config = SimpleNamespace(pad_token_id=0)
+        del model.has_talker
+
+        def fake_generate(**kwargs):
+            # Model receives 128-token left-padded prompt and returns prompt + 3 new tokens
+            self.assertEqual(kwargs["input_ids"].shape, (1, 128))
+            self.assertEqual(kwargs["attention_mask"].shape, (1, 128))
+            self.assertEqual(kwargs["max_cache_len"], 2048)
+            new_tokens = torch.tensor([[101, 102, 103]], dtype=kwargs["input_ids"].dtype)
+            return torch.cat((kwargs["input_ids"], new_tokens), dim=-1)
+
+        model.generate.side_effect = fake_generate
+        runner = GenerateRunner(
+            model,
+            MagicMock(),
+            lambda ids, tokens, finished: results_q.put((ids, tokens, finished)),
+            bucket_shapes="on",
+        )
+
+        # Unpadded prompt has length 5
+        runner.generate(
+            request_id=42,
+            inputs={"input_ids": torch.tensor([[11, 12, 13, 14, 15]])},
+            generation_kwargs={"max_new_tokens": 3, "cache_implementation": "static"},
+            stream=False,
+        )
+        _, _, finished = results_q.get(timeout=5)
+        self.assertEqual(finished, [(42, [101, 102, 103])])
+        # prompt_tokens reflects unpadded length (5), not padded bucket length (128)
+        self.assertEqual(runner.prompt_tokens, 5)
+        self.assertEqual(runner.generated_tokens, 3)
 
 
 @slow

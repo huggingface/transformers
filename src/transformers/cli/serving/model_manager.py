@@ -596,7 +596,13 @@ class EngineClient:
             if generation_state.use_continuous_batching(model.config, processor):
                 runner = CBGenerateRunner(model, processor, send_results, generation_state.cb_config, context_length)
             else:
-                runner = GenerateRunner(model, processor, send_results, is_distributed=world_size > 1)
+                runner = GenerateRunner(
+                    model,
+                    processor,
+                    send_results,
+                    is_distributed=world_size > 1,
+                    bucket_shapes=generation_state.bucket_shapes,
+                )
         except Exception as error:
             logger.exception("Loading the model failed")
             writer.send(RuntimeError(f"{type(error).__name__}: {error}"))

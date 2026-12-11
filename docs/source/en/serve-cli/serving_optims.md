@@ -85,6 +85,14 @@ transformers serve \
   --compile
 ```
 
+When using `--compile` on static-shape or XLA backends (such as TPU/XLA), `--bucket-shapes` (default: `"auto"`) left-pads prefill prompts and rounds `StaticCache` `max_cache_len` up to fixed bucket ladders to avoid graph recompilations on every new sequence length. Pass `--bucket-shapes on` to enable bucketing on any backend, or `--bucket-shapes off` to disable it.
+
+```sh
+transformers serve \
+  --compile \
+  --bucket-shapes on
+```
+
 ## Data type
 
 The `"bfloat16"` or `"float16"` [data types](../models#model-data-type) save memory and increase throughput.

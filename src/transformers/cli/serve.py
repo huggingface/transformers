@@ -57,6 +57,15 @@ class Serve:
             str | None, typer.Option(help="Attention implementation (e.g. flash_attention_2).")
         ] = None,
         compile: Annotated[bool, typer.Option(help="Enable torch.compile for faster inference.")] = False,
+        bucket_shapes: Annotated[
+            str,
+            typer.Option(
+                help=(
+                    "Bucket prefill prompt lengths and StaticCache capacities to reduce graph recompilations: "
+                    "'auto' (enable on static-shape backends like TPU/XLA), 'on', or 'off'."
+                )
+            ),
+        ] = "auto",
         quantization: Annotated[
             str | None, typer.Option(help="Quantization method: 'bnb-4bit' or 'bnb-8bit'.")
         ] = None,
@@ -179,6 +188,7 @@ class Serve:
             cb_config=ContinuousBatchingConfig(**cb_options) if cb_set else None,
             seed=default_seed,
             max_model_len=max_model_len,
+            bucket_shapes=bucket_shapes,
         )
 
         self.loader = ModelLoader(
