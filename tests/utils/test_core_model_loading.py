@@ -602,18 +602,11 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             def convert(self, input_dict, **kwargs):
                 w = next(iter(input_dict.values()))
                 scale = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
-                return {"weight": w / scale, "scale": scale}
+                return {"": w / scale, "_scale": scale}
 
         class MockQuantizer:
             pre_quantized = False
-            serialized_names = {"weight": {"weight": "weight", "scale": "weight_scale"}}
-
-            def resolve_key(self, target_key, component):
-                prefix, dot, leaf = target_key.rpartition(".")
-                return f"{prefix}{dot}{self.serialized_names[leaf][component]}" if component else target_key
-
-            def rename_layer(self, key, reverse=False):
-                return key, ""
+            serialized_names = {"weight_scale": "weight"}
 
             def weight_converter(self, transform, model, param_name, reverse=False):
                 transform.operations = [*transform.operations, MockQuantizeOp()]
@@ -1317,12 +1310,6 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         class OnTheFlyQuantizer:
             pre_quantized = False
 
-            def resolve_key(self, target_key, component):
-                return target_key
-
-            def rename_layer(self, key, reverse=False):
-                return key, ""
-
             def weight_converter(self, transform, model, param_name, reverse=False):
                 if param_name.endswith("down_proj.weight"):
                     transform.operations = [*transform.operations, QuantizeOp()]
@@ -1365,21 +1352,9 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         class MockComponentQuantizer:
             pre_quantized = True
             serialized_names = {
-                "weight": {"weight": "weight", "scale": "weight_scale"},
-                "gate_up_proj": {"weight": "gate_up_proj", "scale": "gate_up_proj_scale"},
+                "weight_scale": "weight",
+                "gate_up_proj_scale": "gate_up_proj",
             }
-
-            def resolve_key(self, target_key, component):
-                prefix, dot, leaf = target_key.rpartition(".")
-                return f"{prefix}{dot}{self.serialized_names[leaf][component]}" if component else target_key
-
-            def rename_layer(self, key, reverse=False):
-                prefix, dot, leaf = key.rpartition(".")
-                for base, comps in self.serialized_names.items():
-                    for comp, name in comps.items():
-                        if leaf == name:
-                            return f"{prefix}{dot}{base}", comp
-                return key, ""
 
             def weight_converter(self, transform, model, param_name, reverse=False):
                 return transform
@@ -1420,6 +1395,79 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         self.assertEqual(reverted.keys(), disk_sd.keys())
         for key in disk_sd:
             torch.testing.assert_close(reverted[key], disk_sd[key])
+
+    def test_single_weight_converter_handles_weight_bias_and_scale(self):
+        """One `.weight` converter handles `weight`, `bias`, and quant scales; `QuantizationOp` skips `bias`."""
+
+        class MockProj(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.zeros(2, 3))
+                self.weight_scale = nn.Parameter(torch.zeros(2, 1))
+                self.bias = nn.Parameter(torch.zeros(2))
+
+        class MockAttn(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q_proj = MockProj()
+                self.k_proj = MockProj()
+                self.v_proj = MockProj()
+
+        class MockModel(PreTrainedModel):
+            base_model_prefix = "model"
+
+            def __init__(self, config):
+                super().__init__(config)
+                self.self_attn = MockAttn()
+                self.post_init()
+
+        class MockQuantizeOp(QuantizationOp):
+            def convert(self, input_dict, **kwargs):
+                w = input_dict[""]
+                scale = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+                return {"": w / scale, "_scale": scale}
+
+        class MockQuantizer:
+            pre_quantized = False
+            serialized_names = {"weight_scale": "weight"}
+
+            def weight_converter(self, transform, model, param_name, reverse=False):
+                if not reverse:
+                    transform.operations = [*transform.operations, MockQuantizeOp()]
+                return transform
+
+        q_w, k_w, v_w = torch.randn(2, 3), torch.randn(2, 3), torch.randn(2, 3)
+        q_b, k_b, v_b = torch.randn(2), torch.randn(2), torch.randn(2)
+        state_dict = {
+            "model.self_attn.qkv_proj.weight": torch.cat([q_w, k_w, v_w], dim=0),
+            "model.self_attn.qkv_proj.bias": torch.cat([q_b, k_b, v_b], dim=0),
+        }
+        mapping = [
+            WeightConverter(
+                "self_attn.qkv_proj.weight",
+                ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                operations=[Chunk(dim=0)],
+            )
+        ]
+
+        model = MockModel(PreTrainedConfig())
+        info, _ = convert_and_load_state_dict_in_model(
+            model, state_dict, LoadStateDictConfig(weight_mapping=mapping, hf_quantizer=MockQuantizer())
+        )
+        self.assertEqual(info.missing_keys, set())
+        self.assertEqual(info.unexpected_keys, set())
+        self.assertEqual(info.conversion_errors, {})
+
+        for name, raw_w, raw_b in (("q_proj", q_w, q_b), ("k_proj", k_w, k_b), ("v_proj", v_w, v_b)):
+            proj = getattr(model.self_attn, name)
+            torch.testing.assert_close(proj.weight * proj.weight_scale, raw_w, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(proj.bias, raw_b)
+
+        model.hf_quantizer = MockQuantizer()
+        reverted = revert_weight_conversion(model, model.state_dict())
+        torch.testing.assert_close(reverted["self_attn.qkv_proj.bias"], state_dict["model.self_attn.qkv_proj.bias"])
+        self.assertEqual(reverted["self_attn.qkv_proj.weight"].shape, (6, 3))
+        self.assertEqual(reverted["self_attn.qkv_proj.weight_scale"].shape, (6, 1))
 
     def test_split_modulelist_squeezes_only_the_split_dim(self):
         # One column of block scales per expert keeps its size-1 dim

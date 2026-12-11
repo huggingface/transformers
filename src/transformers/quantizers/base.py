@@ -42,10 +42,13 @@ else:
 class QuantizationOp(ConversionOps):
     """Base class for quantization ops acting across components (`{component: {pattern: tensors}}`).
 
-    `apply(...)` zips matching components per `(pattern, index)` and calls `convert(...)` on
-    `{component: tensor}`, always writing back to `{component: {pattern: [tensor]}}`.
-    Final parameter names are produced at emit time by re-applying `hf_quantizer.resolve_key`.
+    `__call__` zips matching components per `(pattern, index)` and calls `convert(...)` on
+    `{component: tensor}`, writing back to `{component: {pattern: [tensor]}}`.
+    Components in `skip_components` (e.g. `"bias"`) pass through untouched.
     """
+
+    is_quantization_op = True
+    skip_components: tuple[str, ...] = ("bias",)
 
     def __init__(self, hf_quantizer: Any = None):
         self.hf_quantizer: Any = hf_quantizer
@@ -53,36 +56,46 @@ class QuantizationOp(ConversionOps):
     def convert(self, input_dict: dict[Any, Any], full_layer_name: str = "", **kwargs) -> dict[Any, "torch.Tensor"]:
         return {component: (value[0] if isinstance(value, list) else value) for component, value in input_dict.items()}
 
-    def apply(
+    def __call__(
         self,
         collected: dict[Any, dict[str, Any]],
-        prefix: str,
-        suffix: str,
-        layer_name: str,
-        **common_kwargs,
+        source_patterns: list[str],
+        target_patterns: list[str],
+        prefix: str = "",
+        suffix: str = "",
+        full_layer_name: str = "",
+        **kwargs,
     ) -> dict[Any, dict[str, list["torch.Tensor"]]]:
         """Run `self.convert` across components for each `(pattern, index)` in `collected`."""
-        patterns = list(dict.fromkeys(pattern for mapping in collected.values() for pattern in mapping))
         output: dict[Any, dict[str, list[torch.Tensor]]] = defaultdict(lambda: defaultdict(list))
+        active: dict[Any, dict[str, Any]] = {}
+        for component, mapping in collected.items():
+            if component in self.skip_components:
+                output[component] = mapping
+            else:
+                active[component] = mapping
 
+        patterns = list(dict.fromkeys(pattern for mapping in active.values() for pattern in mapping))
         for pattern in patterns:
-            per_component = {}
-            for component, mapping in collected.items():
-                if pattern in mapping:
-                    value = mapping[pattern]
-                    per_component[component] = value if isinstance(value, list) else [value]
+            per_component = {
+                component: (mapping[pattern] if isinstance(mapping[pattern], list) else [mapping[pattern]])
+                for component, mapping in active.items()
+                if pattern in mapping
+            }
             num_items = max((len(tensors) for tensors in per_component.values()), default=0)
 
             for index in range(num_items):
                 component_slice = {
                     component: tensors[index] for component, tensors in per_component.items() if index < len(tensors)
                 }
-                full_layer_name = f"{prefix}{pattern.replace('*', str(index))}{suffix}"
+                layer_name = f"{prefix}{pattern.replace('*', str(index))}{suffix}"
                 converted = self.convert(
                     input_dict=component_slice,
-                    full_layer_name=full_layer_name,
-                    target_layer_name=layer_name,
-                    **common_kwargs,
+                    source_patterns=source_patterns,
+                    target_patterns=target_patterns,
+                    full_layer_name=layer_name,
+                    target_layer_name=full_layer_name,
+                    **kwargs,
                 )
                 for output_component, value in converted.items():
                     tensor = value[0] if isinstance(value, list) else value
