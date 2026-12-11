@@ -1173,6 +1173,9 @@ def merge_with_config_defaults(func):
                 arg_value = kwargs[arg_name]
             else:
                 arg_value = getattr(self.config, arg_name, None)
+                # A training forward never reads the cache back, so the config default doesn't create one there
+                if arg_name == "use_cache" and arg_value and self.training:
+                    arg_value = False
 
             if arg_value is not None:
                 # Arg-specific handling
