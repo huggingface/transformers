@@ -784,7 +784,7 @@ class _TokenStreamer:
         self.prompt = True
 
     def put(self, value) -> None:
-        if self.request_id in self.runner.cancelled_request_ids:
+        if self.runner.is_request_cancelled(self.request_id):
             raise _GenerationCancelled()
         if self.prompt:
             self.prompt = False
@@ -806,8 +806,15 @@ class GenerateRunner:
     returned (its generated tokens, or what the function returned; ``None`` if it streamed) or the error that failed
     it. A result with no request id (``None``) goes to every API server."""
 
-    def __init__(self, model: "PreTrainedModel", processor: Any, send_results: Callable):
+    def __init__(
+        self,
+        model: "PreTrainedModel",
+        processor: Any,
+        send_results: Callable,
+        is_distributed: bool = False,
+    ):
         self.model, self.processor, self.send_results = model, processor, send_results
+        self.is_distributed = is_distributed
         self.queue: queue.Queue = queue.Queue()
         self.unfinished_request_ids: set[int] = set()  # queued or running: those a cancel applies to
         self.cancelled_request_ids: set[int] = set()
@@ -825,7 +832,7 @@ class GenerateRunner:
             `_TokenStreamer.put`, but `generate` takes no streamer with beam search)."""
             import torch
 
-            cancelled = request_id in self.cancelled_request_ids
+            cancelled = self.is_request_cancelled(request_id)
             return torch.full((input_ids.shape[0],), cancelled, device=input_ids.device)
 
         def generate_tokens(model: "PreTrainedModel", processor: Any, streamer: Any = None) -> list[int]:
@@ -861,6 +868,22 @@ class GenerateRunner:
         with self.lock:
             if request_id in self.unfinished_request_ids:  # a cancel can arrive after its request ended
                 self.cancelled_request_ids.add(request_id)
+
+    def is_request_cancelled(self, request_id: int) -> bool:
+        """Return whether `request_id` was cancelled, synchronizing across ranks when distributed."""
+        cancelled = request_id in self.cancelled_request_ids
+        if not self.is_distributed:
+            return cancelled
+        import torch
+
+        if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+            return cancelled
+        device = getattr(self.model, "device", None)
+        if not isinstance(device, (torch.device, str)) or str(device) == "meta":
+            device = torch.device("cpu")
+        flag = torch.tensor([1 if cancelled else 0], dtype=torch.int32, device=device)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.SUM)
+        return bool(flag.item() > 0)
 
     def count_tokens(self, prompt: int = 0, generated: int = 0) -> None:
         """Counts prompt tokens received and tokens generated, for the stats line (see `log_stats`)."""
@@ -898,7 +921,7 @@ class GenerateRunner:
     def _process_requests(self) -> None:
         while True:
             request_id, function, args, stream = self.queue.get()
-            if request_id in self.cancelled_request_ids:
+            if self.is_request_cancelled(request_id):
                 with self.lock:
                     self.unfinished_request_ids.discard(request_id)
                     self.cancelled_request_ids.discard(request_id)
