@@ -16,7 +16,6 @@ import hashlib
 from abc import ABC, abstractmethod
 from array import array
 
-import numpy as np
 import torch
 
 from ..utils import exact_div
@@ -48,6 +47,8 @@ class BlockLedger:
         self.block_to_hash: dict[int, int] = {}
         # Blocks referenced by no request but kept for their reusable content (dict used as an ordered set)
         self.cached_blocks: dict[int, None] = {}
+        # Root of every hash chain. Bumping it makes the blocks hashed before unreachable to new prefix matches
+        self.epoch = 0
 
     def reset(self) -> None:
         """Forgets all reference counts, hashes and cached blocks."""
@@ -192,8 +193,8 @@ class CacheAllocator(ABC):
         """Initializes the cache allocator after the cache tensor is registered. It consitutes the second part of the
         initialization. Afterwards, the cache allocator is ready to be used."""
         # Cache dimensions attributes
-        self.num_pages = exact_div(non_trash_bytes, self.bytes_per_page)
-        self.num_blocks = exact_div(self.num_pages, self.pages_per_block)
+        self.num_blocks = exact_div(non_trash_bytes, self.bytes_per_block)
+        self.num_pages = self.num_blocks * self.pages_per_block
         self.blocks_per_sector = exact_div(bytes_per_sector, self.bytes_per_block)
         # Cache is a static tensor with shape [num_pages * tokens_per_page, ...]
         self.cache_tensor = cache_tensor
@@ -270,7 +271,7 @@ class CacheAllocator(ABC):
         """Matches the longest prefix of the prompt against the ledger's hashed blocks, block by block. Returns the list
         of matched blocks."""
         matched_blocks = []
-        current_hash = None
+        current_hash = self.ledger.epoch or None
         for b in range((len(prompt_ids) - 1) // self.tokens_per_page):
             tokens = prompt_ids[b * self.tokens_per_page : (b + 1) * self.tokens_per_page]
             current_hash = compute_block_hash(current_hash, tokens)
@@ -293,7 +294,7 @@ class CacheAllocator(ABC):
         table from the start so each hash chains to its parent's. A block whose content duplicates an already-hashed
         block is de-duplicated on the spot: the request adopts the existing block and releases its duplicate."""
         block_table = self.block_table[request_id]
-        parent_hash = None
+        parent_hash = self.ledger.epoch or None
         for i, block_id in enumerate(block_table):
             block_hash = self.ledger.block_to_hash.get(block_id)
             if block_hash is None:
@@ -346,7 +347,9 @@ class CacheAllocator(ABC):
         """Returns the physical indices for writing to the cache."""
 
     @abstractmethod
-    def fill_block_table(self, request_id: str, past_length: int, query_length: int, block_table: np.ndarray) -> None:
+    def fill_block_table(
+        self, request_id: str, past_length: int, query_length: int, block_table: torch.Tensor
+    ) -> None:
         """Fills the block table for a given request_id, past_length and query_length."""
 
     # ________________________________________________ RUNTIME UPDATE ________________________________________________ #

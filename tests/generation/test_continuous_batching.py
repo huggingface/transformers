@@ -38,6 +38,8 @@ from transformers import (
     CompileConfig,
     ContinuousBatchingConfig,
     DeepseekV3ForCausalLM,
+    DeepseekV32ForCausalLM,
+    Gemma4TextConfig,
     GenerationConfig,
     GenerationMixin,
     StaticCache,
@@ -50,6 +52,7 @@ from transformers.generation.continuous_batching.cache_allocators import (
     CacheAllocator,
     CachePool,
     FullAttentionCacheAllocator,
+    LinearAttentionCacheAllocator,
     MLACacheAllocator,
     SlidingAttentionCacheAllocator,
 )
@@ -73,11 +76,13 @@ from transformers.generation.continuous_batching.utils import (
     get_accelerator_graph_name,
     get_device_and_memory_breakdown,
 )
+from transformers.integrations.packed_linear_attention.conv1d import conv1d_and_update_varlen
 from transformers.testing_utils import (
     Expectations,
     require_deterministic_for_xpu,
     require_flash_attn,
     require_flash_attn_3,
+    require_flash_linear_attention,
     require_torch_accelerator,
     require_torch_gpu,
     require_torch_multi_accelerator,
@@ -96,6 +101,7 @@ from transformers.utils.generic import is_flash_attention_requested
 
 from ..distributed_testing_utils import run_distributed
 from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
+from ..models.deepseek_v32.test_modeling_deepseek_v32 import DeepseekV32ModelTester
 
 
 # Constants for tests
@@ -298,6 +304,29 @@ def _make_allocator(
     )
 
 
+def _make_linear_allocator(
+    layer_indices: list[int],
+    conv_dim: int = 6,
+    conv_kernel_size: int = 3,
+    recurrent_shape: tuple[int, ...] = (2, 4, 4),
+    conv_dtype: torch.dtype = torch.float16,
+    recurrent_dtype: torch.dtype = torch.float32,
+) -> LinearAttentionCacheAllocator:
+    """Builds a linear attention allocator from the metadata of the states its layers cache, for a batch of one: the
+    conv state as the regular cache stores it, [1, conv_dim, conv_kernel_size], then the recurrent state."""
+    conv_meta = (torch.Size([1, conv_dim, conv_kernel_size]), conv_dtype, torch.device("cpu"))
+    recurrent_meta = (torch.Size([1, *recurrent_shape]), recurrent_dtype, torch.device("cpu"))
+    return LinearAttentionCacheAllocator(
+        index=0,
+        config=None,  # type: ignore
+        cached_tensor_meta=dict.fromkeys(layer_indices, [conv_meta, recurrent_meta]),
+        cache_dtype=conv_dtype,
+        page_size=256,
+        layer_indices=layer_indices,
+        allow_block_sharing=False,
+    )
+
+
 # Class for all continuous batching tests that do not require any accelerator. Usually those tests are faster to run.
 class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
     def test_generation_outputs_are_snapshots(self):
@@ -384,6 +413,7 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             ("ssfssf", 4096, {"f": [2, 5], "s": [0, 1, 3, 4]}),
             ("ssssf", 4096, {"f": [4], "s": [0, 1, 2, 3]}),
             ("fffsffs", 4096, {"f": [0, 1, 2, 4, 5], "s": [3, 6]}),
+            ("lllflllf", None, {"l": [0, 1, 2, 4, 5, 6], "f": [3, 7]}),
             # No layer_types attribute: falls back on the presence of a sliding window
             (None, None, {"f": [0, 1, 2, 3]}),
             (None, 4096, {"s": [0, 1, 2, 3]}),
@@ -396,7 +426,7 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         expected_groups: dict[str, list[int]],
     ) -> None:
         """Test the layer grouping: one group per attention type, holding the indices of its layers in order."""
-        letter_to_type = {"f": "full_attention", "s": "sliding_attention"}
+        letter_to_type = {"f": "full_attention", "s": "sliding_attention", "l": "linear_attention"}
 
         # Take a config and change the layer_types attribute to the mix we want
         config = AutoConfig.from_pretrained("HuggingFaceTB/SmolLM-1.7B")
@@ -856,6 +886,143 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                     slot_to_token[idx] = past_length + offset
             past_length += query_length
 
+    def test_linear_attention_blocks_and_indices(self) -> None:
+        """A request owns one block of states for its whole life. It reads from the zeroed read trash while it has no
+        past, then from its block, and it always writes to its block."""
+        allocator = _make_linear_allocator(layer_indices=[0, 2])
+        pool = _setup_cache_pool([allocator], num_sectors=2)
+        pool.allocate_sector(allocator.index)
+
+        self.assertEqual(allocator.needs_new_blocks("req", 0, 5), 1)
+        allocator.allocate_cache_to_request("req", 0, 5)
+        block = allocator.block_table["req"]
+        self.assertEqual(len(block), 1)
+        self.assertEqual(allocator.needs_new_blocks("req", 5, 100), 0)
+
+        self.assertEqual(allocator.get_read_indices("req", 0, 5), [allocator.read_trash_index])
+        self.assertEqual(allocator.get_read_indices("req", 5, 1), block)
+        self.assertEqual(allocator.get_write_indices("req", 0, 5), block)
+        self.assertEqual(allocator.get_write_indices("req", 5, 1), block)
+        self.assertNotIn(block[0], (allocator.read_trash_index, allocator.write_trash_index))
+
+        # The block goes back to the pool when the request is freed
+        free_blocks = pool.count_free_blocks(allocator.index)
+        allocator.free_blocks("req")
+        self.assertEqual(pool.count_free_blocks(allocator.index), free_blocks + 1)
+
+    def test_linear_attention_block_padding(self) -> None:
+        """The linear attention block is padded so the sector, the LCM of all block sizes, stays small. With the
+        geometry of Qwen3.5-0.8B, the sector goes from 2,385 MiB to 57 MiB for 1.97% of padding."""
+        allocator = _make_linear_allocator(
+            layer_indices=list(range(18)),
+            conv_dim=6144,
+            conv_kernel_size=4,
+            recurrent_shape=(16, 128, 128),
+            conv_dtype=torch.bfloat16,
+        )
+        full_attention_block = 3 * 2**20  # 6 layers of 256 tokens with 2 KV heads of dimension 256, in bfloat16
+        unpadded_block = allocator.bytes_per_block
+        self.assertEqual(math.lcm(full_attention_block, unpadded_block, 128), 2385 * 2**20)
+        allocator.pad_block(full_attention_block)
+        self.assertEqual(allocator.bytes_per_block, 19 * 2**20)
+        self.assertEqual(math.lcm(full_attention_block, allocator.bytes_per_block, 128), 57 * 2**20)
+        self.assertLessEqual(allocator.bytes_per_block, 1.02 * unpadded_block)
+
+        # A tiny block is still padded to a multiple of 128 bytes, even past the padding budget
+        allocator = _make_linear_allocator(layer_indices=[0])
+        allocator.pad_block(1000)
+        self.assertEqual(allocator.bytes_per_block, 256)
+
+    def test_linear_attention_states_round_trip(self) -> None:
+        """The states of each layer are views into the padded blocks. A request with no past reads zeros through the
+        read trash, the states written to its block are read back, and neither layers nor blocks overlap."""
+        allocator = _make_linear_allocator(layer_indices=[0, 2])
+        allocator.pad_block(1000)  # pads the 304-byte block to 384 bytes, so the views have to skip the padding
+        pool = _setup_cache_pool([allocator], num_sectors=2)
+        for _ in range(2):
+            pool.allocate_sector(allocator.index)
+        cache = PagedAttentionCache.__new__(PagedAttentionCache)
+        cache.layer_to_allocator = {0: allocator, 2: allocator}
+        for request_id in ("a", "b"):
+            allocator.allocate_cache_to_request(request_id, 0, 1)
+        blocks = torch.tensor([allocator.block_table["a"][0], allocator.block_table["b"][0]])
+
+        # New requests read the read trash: they have no previous state, and their initial recurrent states are zeros
+        kwargs = {"read_index": [torch.full((2,), allocator.read_trash_index)], "write_index": [blocks]}
+        read_index, write_index = cache.get_linear_state_indices(0, 0, **kwargs)
+        self.assertTrue((read_index == allocator.read_trash_index).all())
+        self.assertEqual(write_index.tolist(), blocks.tolist())
+        initial_state = cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[read_index]
+        self.assertEqual(tuple(initial_state.shape), (2, 2, 4, 4))
+        self.assertTrue((initial_state == 0).all())
+        # get_conv_state returns the states of all blocks and selects this allocator's indices in the kwargs it gets
+        self.assertTrue((cache.get_conv_state(0, 0, kwargs=dict(kwargs))[read_index] == 0).all())
+
+        # Write the states of layer 0 to the blocks, then read them back as the next initial states
+        torch.manual_seed(0)
+        recurrent_states = torch.randn(2, 2, 4, 4)
+        conv_states = torch.randn(2, 6, 2)  # [batch_size, conv_dim, conv_kernel_size - 1], as the conv sees them
+        cache.update_recurrent_state(recurrent_states, 0, **kwargs)
+        conv_state = cache.get_conv_state(0, 0, kwargs=dict(kwargs))
+        conv_state.index_copy_(0, blocks, conv_states.to(conv_state.dtype))
+        kwargs["read_index"] = [blocks]
+        torch.testing.assert_close(cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[blocks], recurrent_states)
+        torch.testing.assert_close(
+            cache.get_conv_state(0, 0, kwargs=dict(kwargs))[blocks], conv_states.to(torch.float16)
+        )
+
+        # Layer 2 uses the same blocks but other bytes, and the read trash still holds zeros
+        self.assertTrue((cache.get_recurrent_state(2, 0, kwargs=dict(kwargs))[blocks] == 0).all())
+        self.assertTrue((cache.get_conv_state(2, 0, kwargs=dict(kwargs))[blocks] == 0).all())
+        self.assertTrue((cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[allocator.read_trash_index] == 0).all())
+        self.assertTrue((cache.get_conv_state(0, 0, kwargs=dict(kwargs))[allocator.read_trash_index] == 0).all())
+
+    def test_linear_attention_misaligned_states_raise(self) -> None:
+        """Each state is viewed in its own dtype from its byte offset. A float16 conv state of 3 elements would leave
+        the float32 recurrent state on a misaligned offset, so it is refused."""
+        with self.assertRaisesRegex(ValueError, "Misaligned linear attention states"):
+            _make_linear_allocator(layer_indices=[0], conv_dim=3, conv_kernel_size=2)
+
+    @parameterized.expand(
+        [
+            # (sequence lengths, whether each sequence has a cached state, conv kernel size)
+            ([3, 1, 5], [True, False, True], 2),
+            ([3, 1, 5], [True, True, False], 4),
+            ([1, 1, 1], [True, True, True], 4),  # decode tokens only
+            ([2, 6], [False, True], 7),  # sequences shorter than the kernel
+        ]
+    )
+    def test_conv1d_and_update_varlen(
+        self, lengths: list[int], has_previous: list[bool], conv_kernel_size: int
+    ) -> None:
+        """Each packed sequence is convolved after the state at its read index (the zero-filled read trash if it has
+        none), as if it was convolved alone. The last inputs it sees become its new cached state, at its write index,
+        and the other cached states, including the read trash, are kept."""
+        torch.manual_seed(0)
+        conv_dim, state_len, cache_size = 5, conv_kernel_size - 1, 6
+        weight, bias = torch.randn(conv_dim, conv_kernel_size), torch.randn(conv_dim)
+        # The cache is channels-last, and handed out as [cache_size, conv_dim, state_len] like the paged cache does
+        conv_state = torch.randn(cache_size, state_len, conv_dim).transpose(1, 2)
+        conv_state[0] = 0  # the read trash
+        old_conv_state = conv_state.clone()
+        write_index = torch.tensor([4, 1, 3][: len(lengths)])
+        read_index = torch.where(torch.tensor(has_previous), write_index, 0)
+        hidden_states = torch.randn(conv_dim, sum(lengths))
+        cu_seq_lens_q = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
+
+        out = conv1d_and_update_varlen(
+            hidden_states, weight, bias, conv_state, cu_seq_lens_q, read_index, write_index, "silu"
+        )
+
+        bounds = cu_seq_lens_q.tolist()
+        for i, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
+            window = torch.cat([old_conv_state[read_index[i]], hidden_states[:, start:end]], dim=-1)
+            expected = torch.nn.functional.conv1d(window[None], weight[:, None], bias, groups=conv_dim)[0]
+            torch.testing.assert_close(out[:, start:end], torch.nn.functional.silu(expected))
+            torch.testing.assert_close(conv_state[write_index[i]], window[:, -state_len:])
+        untouched = [j for j in range(cache_size) if j not in write_index.tolist()]
+        torch.testing.assert_close(conv_state[untouched], old_conv_state[untouched])
+
     def test_generate_batch_under_inference_mode(self) -> None:
         """The background generation thread runs in the caller's `torch.inference_mode()`."""
         tokenizer, model = get_tokenizer_and_model(
@@ -989,14 +1156,26 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             for check in cached_availability_checks:
                 check.cache_clear()
 
-    @parameterized.expand(["eager", "sdpa"])
-    def test_continuous_batching_mla(self, attn_implementation: str) -> None:
-        """Test continuous batching on a model with MLA layers: they cache two latents of different shapes rather than
-        keys and values of shape [num_key_value_heads, head_dim]."""
+    @parameterized.expand(
+        [
+            (f"{name}_{attn_implementation}", tester_class, tester_kwargs, model_class, attn_implementation)
+            for name, tester_class, tester_kwargs, model_class in [
+                # The default tester config has latents of the same shape, so we make them ragged like real checkpoints
+                ("mla", DeepseekV3ModelTester, {"qk_rope_head_dim": 8}, DeepseekV3ForCausalLM),
+                # MLA layers with a sparse attention indexer, which also cache the indexer keys
+                ("indexed_mla", DeepseekV32ModelTester, {}, DeepseekV32ForCausalLM),
+            ]
+            for attn_implementation in ("eager", "sdpa")
+        ]
+    )
+    def test_continuous_batching_mla(
+        self, _, tester_class, tester_kwargs: dict, model_class, attn_implementation: str
+    ) -> None:
+        """Test continuous batching on models with MLA layers: they cache two latents of different shapes rather than
+        keys and values of shape [num_key_value_heads, head_dim], plus the indexer keys for indexed layers."""
         torch.manual_seed(0)
-        # The default tester config has latents of the same shape, so we make them ragged like real checkpoints
-        config = DeepseekV3ModelTester(self, qk_rope_head_dim=8).get_config()
-        model = DeepseekV3ForCausalLM(config).to(torch_device).eval()
+        config = tester_class(self, **tester_kwargs).get_config()
+        model = model_class(config).to(torch_device).eval()
         model.set_attn_implementation(attn_implementation)
         generation_config = GenerationConfig(max_new_tokens=10, do_sample=False, pad_token_id=config.pad_token_id)
         # Prompts both shorter and longer than max_batch_tokens, so the prefill of the long one reads from the cache
@@ -1381,6 +1560,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         max_new_tokens: int = 20,
         num_repeat_prompts: int = 1,
         upcast_lm_head: bool = False,
+        dtype: torch.dtype | str | None = None,
     ) -> None:
         """Tests the parity between continuous batching and non-continuous batching generation."""
 
@@ -1402,7 +1582,8 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         # Eager and SDPA implementations get a precision boost to account for the fact that an attention mask is used in
         # continuous batching but not in generate
         is_fa = is_flash_attention_requested(requested_attention_implementation=attn_implementation)
-        dtype = "auto" if is_fa else torch.float32
+        if dtype is None:
+            dtype = "auto" if is_fa else torch.float32
         # Disable auto-switch to flash: if requested by the test, we keep SDPA or eager
         continuous_batching_config.auto_switch_to_flash = False
 
@@ -1532,6 +1713,61 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             upcast_lm_head=is_flash_attention_requested(requested_attention_implementation=attn_implementation),
         )
 
+    @parameterized.expand([("sdpa", False), ("flash_attention_2", False), ("flash_attention_2", True)])
+    @require_flash_linear_attention
+    @slow
+    def test_continuous_batching_linear_attention_parity_per_attention(
+        self, attn_implementation: str, use_cuda_graph: bool
+    ) -> None:
+        """A hybrid model with linear attention layers carries their conv and recurrent states in the paged cache."""
+        continuous_batching_config = ContinuousBatchingConfig(use_cuda_graph=use_cuda_graph, default_compile_level=0)
+        # The tiny model is stored in float32, which flash attention does not take
+        is_fa = is_flash_attention_requested(requested_attention_implementation=attn_implementation)
+        self._test_continuous_batching_parity(
+            model_id="hf-tiny-v2/tiny-random-Qwen3_5ForCausalLM",
+            continuous_batching_config=continuous_batching_config,
+            attn_implementation=attn_implementation,
+            dtype=torch.bfloat16 if is_fa else None,
+        )
+
+    @require_flash_linear_attention
+    @slow
+    def test_continuous_batching_linear_attention_layers_get_the_engine_mask(self) -> None:
+        """Under sdpa, the attention layers of a hybrid model get the engine's mask, over all the keys each batch
+        reads from the cache, and not a mask the model would build from the new tokens alone."""
+        tokenizer, model = get_tokenizer_and_model(
+            "hf-tiny-v2/tiny-random-Qwen3_5ForCausalLM", "sdpa", torch_device, torch.float32
+        )
+        seen = []
+
+        def record_mask(module, args, kwargs):
+            # The pass that sizes the cache runs a plain forward, outside the engine
+            if "cu_seq_lens_k" not in kwargs:
+                return
+            num_keys = int(kwargs["cu_seq_lens_k"]["full_attention"][-1])
+            seen.append((kwargs["attention_mask"], kwargs["hidden_states"].shape[1], num_keys))
+
+        hooks = [
+            layer.self_attn.register_forward_pre_hook(record_mask, with_kwargs=True)
+            for layer, layer_type in zip(model.model.layers, model.config.layer_types)
+            if layer_type == "full_attention"
+        ]
+        model.generation_config.max_new_tokens = 3
+        model.generation_config.do_sample = False
+        input_ids = get_generation_inputs(_DEFAULT_USER_MESSAGES[:2], tokenizer, for_continuous_batching=True)
+        model.generate_batch(
+            inputs=input_ids,
+            generation_config=model.generation_config,
+            continuous_batching_config=ContinuousBatchingConfig(auto_switch_to_flash=False),
+        )
+        for hook in hooks:
+            hook.remove()
+
+        self.assertGreater(len(seen), 0)
+        for attention_mask, num_queries, num_keys in seen:
+            self.assertIsInstance(attention_mask, torch.Tensor)
+            self.assertEqual(tuple(attention_mask.shape[-2:]), (num_queries, num_keys))
+
     @parameterized.expand(
         [
             (False, False),  # _supports_flash_attn=False: stays on sdpa
@@ -1574,6 +1810,46 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         manager.start()
         manager.stop(block=True)
         self.assertEqual(model.config._attn_implementation, original_attn_impl)
+
+    @slow
+    def test_no_switch_to_flash_above_256_head_dim(self) -> None:
+        """A model with heads larger than flash attention kernels take stays on sdpa, and generates."""
+        flash_available = is_flash_attn_2_available(kernels_fallback_ok=True)
+        flash_available |= is_flash_attn_3_available(kernels_fallback_ok=True)
+        if not flash_available:
+            self.skipTest("Flash attention is unavailable, cannot test the auto-switch to flash.")
+
+        # Like released Gemma 4 checkpoints, whose full-attention layers have a head dim of 512 (the config default)
+        config = Gemma4TextConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=32,
+            layer_types=["sliding_attention", "full_attention"],
+            vocab_size_per_layer_input=128,
+            hidden_size_per_layer_input=16,
+        )
+        model = AutoModelForCausalLM.from_config(config, attn_implementation="sdpa", dtype=torch.bfloat16)
+        model = model.to(torch_device).eval()
+
+        cb_config = ContinuousBatchingConfig(num_blocks=8, block_size=32, use_cuda_graph=False)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        self.assertEqual(model.config._attn_implementation, "sdpa")
+        manager.start()
+        manager.stop(block=True)
+
+        # Generation runs on sdpa: flash attention would fail on the 512 head dim
+        gen_config = GenerationConfig(max_new_tokens=4, do_sample=False, eos_token_id=None)
+        results = model.generate_batch(
+            inputs=[[1, 2, 3, 4]],
+            generation_config=gen_config,
+            continuous_batching_config=cb_config,
+            progress_bar=False,
+        )
+        self.assertEqual(len(next(iter(results.values())).generated_tokens), 4)
 
     # FIXME: Qwen2.5-0.5B-Instruct is not here because it's  broken (it uses a repetition penalty logits processor)
     # TODO: replace gemma2 with a tiny version of GPT-OSS? That way we can test sliding window AND attention sink
@@ -1650,6 +1926,21 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
                 reference,
                 f"CB output diverges from generate() for prompt {i} (length {len(prompts[i])}, {sliding_window = })",
             )
+
+    @parameterized.expand([(False, False), (False, True), (True, True)])
+    @require_flash_linear_attention
+    @slow
+    def test_continuous_batching_linear_attention_parity(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
+        """A hybrid model with linear attention layers keeps its conv and recurrent states in the paged cache. With
+        CUDA graphs requested, the varlen graphs are turned off for its linear attention layers."""
+        continuous_batching_config = ContinuousBatchingConfig(
+            use_cuda_graph=use_cuda_graph, use_async_batching=use_async_batching
+        )
+        self._test_continuous_batching_parity(
+            model_id="hf-tiny-v2/tiny-random-Qwen3_5ForCausalLM",
+            continuous_batching_config=continuous_batching_config,
+            attn_implementation="sdpa",
+        )
 
     @parameterized.expand([(True, False), (False, True)])
     @require_flash_attn_3
@@ -2216,6 +2507,55 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         model_id = "Qwen/Qwen2.5-0.5B-Instruct"
         input_msg = "What is the Transformers library known for?"
         return self._test_block_sharing(model_id, {"full_attention"}, input_msg)
+
+    def test_reset_prefix_cache_after_weight_update(self) -> None:
+        """A prompt generated before a weight update reuses its cached blocks unless `reset_prefix_cache` is called in
+        the pause: after the reset it matches no prefix and generates what a fresh manager generates with the new
+        weights."""
+        tokenizer, model = get_tokenizer_and_model(
+            "Qwen/Qwen2.5-0.5B-Instruct", "sdpa", torch_device, dtype=torch.float32
+        )
+        model.generation_config.max_new_tokens = 8
+        model.generation_config.do_sample = False
+        model.generation_config.repetition_penalty = None
+        inputs = get_generation_inputs(
+            ["What is the Transformers library known for?"], tokenizer, for_continuous_batching=True
+        )[0]
+        self.assertGreaterEqual(len(inputs), 33, "the prompt must hold a complete block of 32 tokens")
+
+        # Spy on prefix matching to observe how many prompt tokens get matched
+        matched_tokens: list[int] = []
+        original_search = PagedAttentionCache.search_prefix_match
+
+        def spy_search(cache_self, request_id, prompt_ids):
+            matched = original_search(cache_self, request_id, prompt_ids)
+            matched_tokens.append(matched)
+            return matched
+
+        def generate(manager) -> list[int]:
+            request_id = manager.add_request(inputs, max_new_tokens=8)
+            return next(manager.request_id_iter(request_id)).generated_tokens
+
+        cb_config = ContinuousBatchingConfig(page_size=32)
+        with patch.object(PagedAttentionCache, "search_prefix_match", autospec=True, side_effect=spy_search):
+            with model.continuous_batching_context_manager(
+                generation_config=model.generation_config, continuous_batching_config=cb_config
+            ) as manager:
+                generate(manager)  # leaves the prompt's first block hashed
+                with self.assertRaises(RuntimeError):
+                    manager.reset_prefix_cache()  # outside the pause
+                with manager.pause():
+                    with torch.no_grad():
+                        model.model.layers[0].self_attn.k_proj.weight.mul_(2.0)
+                    manager.reset_prefix_cache()
+                tokens_after_update = generate(manager)
+            self.assertEqual(matched_tokens, [0, 0], "the prompt reused blocks computed before the weight update")
+
+            with model.continuous_batching_context_manager(
+                generation_config=model.generation_config, continuous_batching_config=cb_config
+            ) as manager:
+                expected_tokens = generate(manager)
+        self.assertEqual(tokens_after_update, expected_tokens)
 
     def test_block_sharing_with_hybrid_model(self) -> None:
         model_id = "google/gemma-3-1b-it"

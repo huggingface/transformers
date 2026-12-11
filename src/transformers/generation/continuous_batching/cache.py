@@ -12,25 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import inspect
+import os
 import threading
 import warnings
 from math import ceil, lcm
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
 
 from ...configuration_utils import PreTrainedConfig
 from ...generation.configuration_utils import ContinuousBatchingConfig
+from ...utils.generic import is_flash_attention_requested
 from .cache_allocators import (
     FULL_ATTENTION,
+    INDEXED_ATTENTION,
+    LINEAR_ATTENTION,
     SLIDING_ATTENTION,
     CacheAllocator,
     CachePool,
     FullAttentionCacheAllocator,
+    IndexedMLACacheAllocator,
+    LinearAttentionCacheAllocator,
     MLACacheAllocator,
     SlidingAttentionCacheAllocator,
 )
+from .cache_allocators.cache_allocator import compute_block_hash
+from .cache_allocators.compressed_latents import mla_block_table_enabled
 from .requests import RequestState, RequestStatus
 from .utils import logger, synchronize_device
 
@@ -43,6 +50,8 @@ if TYPE_CHECKING:
 ATTN_TYPE_TO_ALLOCATOR = {
     FULL_ATTENTION: FullAttentionCacheAllocator,
     SLIDING_ATTENTION: SlidingAttentionCacheAllocator,
+    INDEXED_ATTENTION: IndexedMLACacheAllocator,
+    LINEAR_ATTENTION: LinearAttentionCacheAllocator,
 }
 
 
@@ -69,6 +78,10 @@ def group_layers_by_attn_type(config: PreTrainedConfig) -> dict[str, list[int]]:
         if layer_type not in ATTN_TYPE_TO_ALLOCATOR:
             raise ValueError(f"Invalid layer type: {layer_type}")
         layer_counts[layer_type] = layer_counts.get(layer_type, []) + [i]
+    # gap2-mtp prototype: the MTP module caches its latents and indexer keys like one more indexed layer, in slot
+    # `num_hidden_layers`, at the same rows of a block as the main layers
+    if os.environ.get("GLM_MTP", "0") == "1" and getattr(config, "num_nextn_predict_layers", 0) > 0:
+        layer_counts[INDEXED_ATTENTION] = layer_counts[INDEXED_ATTENTION] + [config.num_hidden_layers]
     return layer_counts
 
 
@@ -127,6 +140,7 @@ class PagedAttentionCache:
         device: torch.device,
         cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         dtype: torch.dtype = torch.float16,
+        max_cached_requests: int | None = None,
     ) -> None:
         """Initialize a paged attention cache for efficient memory usage. Also turns on prefix sharing if the model has
         only full attention layers.
@@ -140,6 +154,8 @@ class PagedAttentionCache:
             cached_tensor_meta: Shape, dtype and device of the tensors each layer passes to `update`, as recorded by
                 `hook_cached_tensor_meta`. Formatted as layer_idx -> [(shape, dtype, device), ...]
             dtype: Data type of the cache
+            max_cached_requests: The most requests the cache holds at once, if known. A cache sized from `num_blocks`
+                then gives linear attention allocators, which hold one block per request, no more blocks than that
         """
         self.max_batch_tokens = continuous_batching_config.max_batch_tokens
         self.config = config
@@ -153,6 +169,7 @@ class PagedAttentionCache:
         # Construct the necessary cache allocator for each attention type
         self.cache_allocators: dict[str, CacheAllocator] = {}
         self.layer_to_allocator: dict[int, CacheAllocator] = {}
+        self._has_linear_layers = False
         for index, (attn_type, layer_indices) in enumerate(group_layers_by_attn_type(config).items()):
             # Create the allocator and register it by name and layer indices
             allocator = self._create_allocator(
@@ -160,6 +177,19 @@ class PagedAttentionCache:
             )
             self.cache_allocators[attn_type] = allocator
             self.layer_to_allocator = self.layer_to_allocator | dict.fromkeys(layer_indices, allocator)
+            self._has_linear_layers |= isinstance(allocator, LinearAttentionCacheAllocator)
+
+        # Because they are usually much bigger than other block and may have "weird" sizes (i.e. non even), linear attn
+        # block can end with padding, to minimize the overall LCM and thus the sector size.
+        if self._has_linear_layers:
+            other_blocks = [
+                ca.bytes_per_block
+                for ca in self.cache_allocators.values()
+                if not isinstance(ca, LinearAttentionCacheAllocator)
+            ]
+            for ca in self.cache_allocators.values():
+                if isinstance(ca, LinearAttentionCacheAllocator):
+                    ca.pad_block(lcm(*other_blocks))
 
         # To have the maximal granularity while ensuring alignment for all cache allocators, we compute the LCM of all
         # cache allocator block sizes AND a default alignment of 128 bytes
@@ -181,8 +211,11 @@ class PagedAttentionCache:
                 )
             num_sectors = 0
             for ca in self.cache_allocators.values():
+                ca_blocks = num_blocks
+                if max_cached_requests is not None and isinstance(ca, LinearAttentionCacheAllocator):
+                    ca_blocks = min(num_blocks, max_cached_requests)
                 sectors_per_block = ca.bytes_per_block / self.bytes_per_sector
-                num_sectors += ceil(num_blocks * sectors_per_block)
+                num_sectors += ceil(ca_blocks * sectors_per_block)
         # Check that the number of sectors is positive
         if num_sectors <= 0:
             raise ValueError(f"The cache needs a positive number of sectors, got {num_sectors = }.")
@@ -215,6 +248,40 @@ class PagedAttentionCache:
         # Helper attributes for the scheduler
         self.read_cache_limit = self._infer_read_cache_limit()
         self.max_block_table_length = self._infer_max_block_table_length()
+        self.use_varlen_block_table = self._infer_use_varlen_block_table()
+        # [scratch] Every layer attends on compressed latents (MLA): the decode-only steps of the varlen path keep
+        # max_length_q = 1, so the absorbed attention can split their keys over the SMs
+        self.latent_attention = all(type(a) is MLACacheAllocator for a in self.cache_allocators.values())
+        # [scratch] MLA decode batches take the prototype block table upload (see `mla_block_table_enabled`)
+        self.proto_mla_block_table = mla_block_table_enabled(self.config) and all(
+            isinstance(a, MLACacheAllocator) for a in self.cache_allocators.values()
+        )
+        # The most new tokens a request brings to a step: a longer prompt is split over several steps
+        self.max_request_step_tokens = self.max_batch_tokens
+        # The new tokens of a step are all written to the pages before attention: a sliding window ring then also holds
+        # the new tokens of a request, so none of them overwrites a key that an earlier token of the step attends to.
+        # Requests bring at most 1024 tokens to a step, so the ring holds the window plus 1024 tokens
+        if self.use_varlen_block_table and SLIDING_ATTENTION in self.cache_allocators:
+            self.max_request_step_tokens = min(self.max_batch_tokens, 1024)
+            sliding = self.cache_allocators[SLIDING_ATTENTION]
+            ring_tokens = sliding.sliding_window + self.max_request_step_tokens
+            sliding.ring_size = ceil(ring_tokens / sliding.tokens_per_page) * sliding.tokens_per_page
+        # [scratch] Otherwise a step stores only the last window of a longer prompt (`get_write_indices`): a request that
+        # shares the prompt's blocks would resume before the end of the window and read keys that were never written
+        elif SLIDING_ATTENTION in self.cache_allocators:
+            self.cache_allocators[SLIDING_ATTENTION].use_block_sharing = False
+            self.use_prefix_sharing = False
+        # FA3 checks the new tokens of a whole step against the width of the block table, so it spans max_batch_tokens
+        if self.use_varlen_block_table:
+            # [scratch] not the linear attention allocators: one block (its states) per request whatever the length. With
+            # their 1-token "pages", Granite-4.0-H's table was 8,192 wide: a 64 MiB upload and host reset every step
+            min_blocks = max(
+                ceil(self.max_batch_tokens / ca.tokens_per_page)
+                for ca in self.cache_allocators.values()
+                if not isinstance(ca, LinearAttentionCacheAllocator)
+            )
+            self.max_blocks_per_request = max(self.max_blocks_per_request, min_blocks)
+            self.max_block_table_length = self._infer_max_block_table_length()
         # Helper attribute for the input/output classes
         self.max_tokens_read = max(ca.tokens_per_page * ca.num_blocks for ca in self.cache_allocators.values())
         # Helper attribute for the model runner and for admitting requests (computed while the cache is empty)
@@ -251,17 +318,24 @@ class PagedAttentionCache:
         available_bytes: int,
         probe_static_bytes: int | None,
         bytes_per_cache_token: int,
+        max_rows: int,
         pre_lm_head_peak: float,
+        pre_row_cost: float,
         read_cost: float,
         lm_head_peak: float,
-    ) -> int:
+        lm_head_row_cost: float,
+    ) -> tuple[int, int]:
         """Returns the largest number of sectors a cache with the same allocators can have, for continuous batching to
-        fit in `available_bytes`. This cache is the probe that measured the memory of a batch:
+        fit in `available_bytes`, and the most requests a batch on that cache can have. This cache is the probe that
+        measured the memory of a batch:
             - probe_static_bytes: the bytes allocated to build the probe (this cache and the IO tensors), None if unknown
             - bytes_per_cache_token: the bytes of the IO tensors that have one column per cache token
-            - pre_lm_head_peak: the peak before the LM head of a batch reading no cache
+            - max_rows: the most requests a batch can have, `max_requests_per_batch`
+            - pre_lm_head_peak: the peak before the LM head of a one-request batch reading no cache
+            - pre_row_cost: the growth of that peak per request in the batch
             - read_cost: the growth of that peak per cache token read
-            - lm_head_peak: the peak of the LM head onwards (LM head, logits processing and sampling)
+            - lm_head_peak: the peak of the LM head onwards (LM head, logits processing and sampling) for one request
+            - lm_head_row_cost: the growth of that peak per request in the batch
         """
         # Each sector costs its own bytes, plus the columns of the IO tensors sized after the cache
         sector_cost = self.bytes_per_sector + self.tokens_per_sector * bytes_per_cache_token
@@ -270,19 +344,38 @@ class PagedAttentionCache:
         static_bytes = (probe_static_bytes - self.num_sectors * sector_cost) if probe_static_bytes is not None else 0
         # At least allocate two sectors worth of static bytes for the trash sectors
         static_bytes = max(2 * self.bytes_per_sector, static_bytes)
-
         budget = available_bytes - static_bytes
+
+        # A batch has one row per request, and a request holds at least one block of each allocator: a cache of n
+        # sectors holds at most n * requests_per_sector requests, which caps the rows of its batches. That matters when
+        # the blocks are large, like the states of linear attention layers
+        requests_per_sector = self.bytes_per_sector / sum(ca.bytes_per_block for ca in self.cache_allocators.values())
+
+        def fitting_sectors(peak: float, row_cost: float, cost_per_sector: float) -> float:
+            """The largest n such that n * cost_per_sector + peak + row_cost * (rows - 1) <= budget, where rows is
+            min(max_rows, n * requests_per_sector)."""
+            num_sectors = (budget - peak - row_cost * (max_rows - 1)) / cost_per_sector
+            # If that cache cannot hold a full batch, its batches have as many rows as it holds requests
+            if num_sectors * requests_per_sector < max_rows:
+                num_sectors = (budget - peak + row_cost) / (cost_per_sector + row_cost * requests_per_sector)
+            return num_sectors
+
         # In the worst case, a step reads the whole cache, which adds to the peak before the LM head but not to the LM
         # head peak, which does not depend on the cache.
-        sectors_for_pre_lm_head = (budget - pre_lm_head_peak) / (sector_cost + self.tokens_per_sector * read_cost)
-        sectors_for_lm_head = (budget - lm_head_peak) / sector_cost
+        sectors_for_pre_lm_head = fitting_sectors(
+            pre_lm_head_peak, pre_row_cost, sector_cost + self.tokens_per_sector * read_cost
+        )
+        sectors_for_lm_head = fitting_sectors(lm_head_peak, lm_head_row_cost, sector_cost)
         num_sectors = int(min(sectors_for_pre_lm_head, sectors_for_lm_head))
+        num_rows = max(1, min(max_rows, int(num_sectors * requests_per_sector)))
 
         mb = 1024**2
         logger.info(
             f"Cache sizing: {available_bytes // mb} MB available, {static_bytes // mb} MB of static tensors, peak "
-            f"before the LM head of {int(pre_lm_head_peak) // mb} MB + {read_cost:.0f} B per cache token read, LM head "
-            f"peak of {int(lm_head_peak) // mb} MB. Cache of {num_sectors} sectors of {self.bytes_per_sector // mb} MB."
+            f"before the LM head of {int(pre_lm_head_peak + pre_row_cost * (num_rows - 1)) // mb} MB + "
+            f"{read_cost:.0f} B per cache token read, LM head peak of "
+            f"{int(lm_head_peak + lm_head_row_cost * (num_rows - 1)) // mb} MB for batches of up to {num_rows} "
+            f"requests. Cache of {num_sectors} sectors of {self.bytes_per_sector // mb} MB."
         )
         if num_sectors <= 0:
             batch_bytes = int(static_bytes + max(pre_lm_head_peak, lm_head_peak))
@@ -291,7 +384,7 @@ class PagedAttentionCache:
                 f"{self.max_batch_tokens} tokens already needs {batch_bytes // mb} MB. Lower `max_batch_tokens` or "
                 "`max_requests_per_batch`, or raise `max_memory_percent`."
             )
-        return num_sectors
+        return num_sectors, num_rows
 
     def _infer_read_cache_limit(self) -> int | None:
         """The maximum number of tokens that can be read from the cache for a single request."""
@@ -310,6 +403,12 @@ class PagedAttentionCache:
         for allocator in self.cache_allocators.values():
             acc = min(acc, allocator.tokens_per_page * self.max_blocks_per_request)
         return int(acc)
+
+    def _infer_use_varlen_block_table(self) -> bool:
+        """Every step (prefill, mixed, decode) goes through the block table when the paged kernels take varlen queries:
+        FA3's `flash_attn_with_kvcache` does (`cu_seqlens_q`), and FA2's and FA4's `flash_attn_varlen_func` do with a
+        block table, once the new K/V are in the pages."""
+        return self.max_block_table_length > 0 and is_flash_attention_requested(self.config, version=[2, 3, 4])
 
     def _infer_max_single_request_tokens(self) -> int:
         """Returns the largest total length a single request can have on an empty cache, i.e. the largest length for
@@ -378,11 +477,76 @@ class PagedAttentionCache:
                 free_blocks[name] -= blocks_needed[name]
         return len(list_blocks_needed)
 
+    def zero_foreign_sectors(self) -> None:
+        """[scratch] Zeroes the sectors the pool handed to an allocator other than their last owner, on the current
+        stream (the step's compute stream, before its forward). A kernel that loads whole pages and masks the slots past
+        a sequence's end (flashinfer's TRT-LLM context kernel) multiplies their values by zero: stale Qwen3-Next linear
+        attention states read as bf16 keys are NaN there, and 0 * NaN is NaN. Old keys of the same allocator are finite."""
+        if not self.pool.foreign_sectors:
+            return
+        sectors = self.cache_tensor.view(-1, self.bytes_per_sector)
+        for sector_id in self.pool.foreign_sectors:
+            sectors[sector_id].zero_()
+        self.pool.foreign_sectors.clear()
+
     def free_blocks(self, request_id: str, no_cache: bool = False) -> None:
         """Signals all cache allocators that a request's cache can be freed. If the `no_cache` flag is passed, the freed
         blocks go straight to the free pool, and cannot be reused later."""
+        self.clear_pending_prefix(request_id)
         for allocator in self.cache_allocators.values():
             allocator.free_blocks(request_id, no_cache)
+
+    # [scratch, bench only] CB_PROTO_PREFIX_WAIT: prompt pages being computed by a forward in flight, so a request whose
+    # next uncached page is one of them waits for the hash to be registered instead of computing the same page again
+    def _prefix_page_hashes(self, token_ids: list[int], num_pages: int) -> list[int]:
+        allocator = next(iter(self.cache_allocators.values()))
+        tokens_per_page = allocator.tokens_per_page
+        current_hash, hashes = allocator.ledger.epoch or None, []
+        for b in range(num_pages):
+            current_hash = compute_block_hash(current_hash, token_ids[b * tokens_per_page : (b + 1) * tokens_per_page])
+            hashes.append(current_hash)
+        return hashes
+
+    def prefix_wait_key(self, prompt_ids: list[int]) -> int | None:
+        """The hash of the first page of the prompt that is not in the cache yet (only full pages that leave at least
+        one token to prefill, as `match_prefix_blocks`), or None if there is none."""
+        allocator = next(iter(self.cache_allocators.values()))
+        num_pages = (len(prompt_ids) - 1) // allocator.tokens_per_page
+        for page_hash in self._prefix_page_hashes(prompt_ids, num_pages):
+            if allocator.ledger.hash_to_block.get(page_hash) is None:
+                return page_hash
+        return None
+
+    def note_pending_prefix(self, state: RequestState, request_len: int) -> None:
+        """Records the prompt pages the coming forward completes for a prefilling request, until they are registered."""
+        allocator = next(iter(self.cache_allocators.values()))
+        tokens_per_page = allocator.tokens_per_page
+        start = state.current_len()
+        end = min(start + request_len, len(state.initial_tokens))
+        first_page, end_page = start // tokens_per_page, end // tokens_per_page
+        if end_page <= first_page:
+            return
+        hashes = self._prefix_page_hashes(state.initial_tokens, end_page)[first_page:]
+        pending = self.__dict__.setdefault("_prefix_pending", {})
+        by_request = self.__dict__.setdefault("_prefix_pending_by_request", {})
+        for page_hash in hashes:
+            if allocator.ledger.hash_to_block.get(page_hash) is None:
+                pending[page_hash] = pending.get(page_hash, 0) + 1
+                by_request.setdefault(state.request_id, []).append(page_hash)
+
+    def clear_pending_prefix(self, request_id: str) -> None:
+        pending = self.__dict__.get("_prefix_pending")
+        if not pending:
+            return
+        for page_hash in self.__dict__["_prefix_pending_by_request"].pop(request_id, []):
+            count = pending.get(page_hash, 0) - 1
+            if count > 0:
+                pending[page_hash] = count
+            else:
+                pending.pop(page_hash, None)
+
+    def is_prefix_pending(self, page_hash: int) -> bool:
+        return page_hash in self.__dict__.get("_prefix_pending", {})
 
     def free_all_requests(self, clear_ledgers: bool = False) -> None:
         """Signals all cache allocators that all requests' caches can be freed. Also clears the ledgers if requested."""
@@ -441,6 +605,7 @@ class PagedAttentionCache:
         token_ids = state.initial_tokens + state.generated_tokens
         for name, new_complete_blocks in complete_blocks.items():
             self.cache_allocators[name].mark_complete_blocks(state.request_id, token_ids, new_complete_blocks)
+        self.clear_pending_prefix(state.request_id)  # its pages are registered now
 
     def evict_cached_blocks(self) -> bool:
         """Evicts all the blocks kept cached for de-duplication, returning them to the pool. Returns True if any block
@@ -453,6 +618,14 @@ class PagedAttentionCache:
                 self.pool.free_blocks(allocator.index, evicted_blocks)
                 evicted_any = True
         return evicted_any
+
+    def reset_prefix_cache(self) -> None:
+        """Makes the keys and values computed so far unreachable to prefix matching, typically because the weights
+        changed. Blocks kept only for prefix sharing go back to the pool. Blocks of requests in flight stay with their
+        requests, but new requests never match them, since their hash chains start from a new root."""
+        self.evict_cached_blocks()
+        for allocator in self.cache_allocators.values():
+            allocator.ledger.epoch += 1
 
     def extend_read_and_write_indices(
         self,
@@ -513,6 +686,19 @@ class PagedAttentionCache:
 
         return key_states, value_states
 
+    def update_compressed_states(
+        self,
+        states: torch.Tensor,  # shape [1, seqlen_q, index_head_dim]
+        layer_idx: int,
+        attention_mask: torch.Tensor,
+        query_length: int,
+    ) -> torch.Tensor:  # shape [1, seqlen_q + past_length, index_head_dim]
+        """Updates the indexer key cache of an indexed attention layer, at the indices of its last `update`, and returns
+        the complete indexer keys. The keys are not compressed (a group size of 1), so the attention mask and the query
+        length are not needed."""
+        indexer_key_states = self.layer_to_allocator[layer_idx].update_indexer(states[0], layer_idx)
+        return indexer_key_states.unsqueeze(0)
+
     def release_memory(self) -> int:
         """Copies the cache tensor to host memory and frees its GPU memory, returning how much was released. The tensor
         and every view of it stay valid objects and the requests keep their blocks, but nothing may read or write the
@@ -554,6 +740,52 @@ class PagedAttentionCache:
         same_address = self.cache_tensor.data_ptr() == self._released_address
         self._released_address = None
         return same_address
+
+    def get_linear_state_indices(
+        self, layer_idx: int, state_idx: int = 0, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns the read and write indices of the states of the given layer, one of each per sequence."""
+        allocator = self.layer_to_allocator[layer_idx]
+        if not isinstance(allocator, LinearAttentionCacheAllocator):
+            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
+        return kwargs["read_index"][allocator.index], kwargs["write_index"][allocator.index]
+
+    def get_conv_state(self, layer_idx: int, state_idx: int, kwargs: dict[str, Any]) -> torch.Tensor:
+        """Returns the conv state for the given layer and state index and updates the kwargs with the right read and
+        write indices."""
+        # Retrieve the conv state from the allocator
+        allocator = self.layer_to_allocator[layer_idx]
+        if not isinstance(allocator, LinearAttentionCacheAllocator):
+            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
+        conv_state = allocator.get_conv_state(layer_idx, state_idx)
+        # Select the right read and write indices for this allocator
+        kwargs["read_index"] = kwargs["read_index"][allocator.index]
+        kwargs["write_index"] = kwargs["write_index"][allocator.index]
+        # Return the conv state in the shape expected by the conv1d kernel
+        return conv_state.transpose(1, 2)
+
+    def get_recurrent_state(self, layer_idx: int, state_idx: int, kwargs: dict[str, Any]) -> torch.Tensor:
+        """Returns the recurrent state for the given layer and state index."""
+        # Retrieve the recurrent state from the allocator
+        allocator = self.layer_to_allocator[layer_idx]
+        if not isinstance(allocator, LinearAttentionCacheAllocator):
+            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
+        recurrent_state = allocator.get_recurrent_state(layer_idx, state_idx)
+        # Select the right read and write indices for this allocator
+        kwargs["read_index"] = kwargs["read_index"][allocator.index]
+        kwargs["write_index"] = kwargs["write_index"][allocator.index]
+        return recurrent_state
+
+    def update_recurrent_state(
+        self, recurrent_states: torch.Tensor, layer_idx: int, state_idx: int = 0, **kwargs
+    ) -> None:
+        """Updates the recurrent state for the given layer."""
+        allocator = self.layer_to_allocator[layer_idx]
+        if not isinstance(allocator, LinearAttentionCacheAllocator):
+            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
+        old_recurrent_state = allocator.get_recurrent_state(layer_idx, state_idx)
+        write_index = kwargs["write_index"][allocator.index]
+        old_recurrent_state.index_copy_(0, write_index.long(), recurrent_states.to(old_recurrent_state.dtype))
 
     def reset(self) -> None:
         """Frees the cache of all requests and returns all sectors to the global pool."""
@@ -613,7 +845,9 @@ class PagedAttentionCache:
             free_bytes += allocator.pool.count_free_blocks(allocator.index) * allocator.bytes_per_block
         return free_bytes / (self.num_sectors * self.bytes_per_sector if relative else 1)
 
-    def fill_block_table(self, request_id: str, past_length: int, query_length: int, block_table: np.ndarray) -> None:
+    def fill_block_table(
+        self, request_id: str, past_length: int, query_length: int, block_table: torch.Tensor
+    ) -> None:
         """Fills each allocator's row of the kernel block table for the given request."""
         for allocator in self.cache_allocators.values():
             allocator.fill_block_table(request_id, past_length, query_length, block_table[allocator.index])
@@ -657,7 +891,10 @@ class PagedAttentionCache:
 class HookedDummyCache:
     def __init__(self) -> None:
         self.hooked = {}
+        # No per-layer cache objects: the masks of indexed attention layers look them up
+        self.layers = []
 
+    # __________________________________ Update for full, sliding, MLA, ... layers ___________________________________ #
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, kwargs: dict[str, Any]
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -666,6 +903,42 @@ class HookedDummyCache:
             (value_states.shape, value_states.dtype, value_states.device),
         ]
         return key_states, value_states
+
+    def update_compressed_states(
+        self, states: torch.Tensor, layer_idx: int, attention_mask: torch.Tensor | None, query_length: int
+    ) -> torch.Tensor:
+        """The indexer keys of indexed attention layers: the cache allocator sizes them from the config."""
+        return states
+
+    # ___________________________________________ Update for linear layers ___________________________________________ #
+    def get_conv_state(self, layer_idx: int, state_idx: int = 0) -> None:
+        """Returns None to exercise the prefill path, which updates the conv states."""
+        return None
+
+    def get_recurrent_state(self, layer_idx: int, state_idx: int = 0) -> None:
+        """Returns None to exercise the prefill path, which updates the recurrent states."""
+        return None
+
+    def update_conv_state(
+        self, conv_states: torch.Tensor, layer_idx: int, state_idx: int = 0, *, conv_kernel_size: int
+    ) -> torch.Tensor:
+        # Replace the last dim of the state (the sequence length, that does not matter) with the conv_kernel_size
+        conv_state_shape = torch.Size([*conv_states.shape[:-1], conv_kernel_size])
+        current_states = self.hooked.get(layer_idx, [None, None])
+        current_states[0] = (conv_state_shape, conv_states.dtype, conv_states.device)
+        self.hooked[layer_idx] = current_states
+        return conv_states
+
+    def update_recurrent_state(
+        self, recurrent_states: torch.Tensor, layer_idx: int, state_idx: int = 0
+    ) -> torch.Tensor:
+        recurrent_state_meta = (recurrent_states.shape, recurrent_states.dtype, recurrent_states.device)
+        self.hooked.setdefault(layer_idx, [None, None])[1] = recurrent_state_meta
+        return recurrent_states
+
+    # ____________________________________ Misc. methods used by the Cache object ____________________________________ #
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        return 0
 
     def get_query_offset(self, layer_idx: int = 0) -> int:
         return 0
@@ -686,4 +959,11 @@ def hook_cached_tensor_meta(
             attention_mask=None,
             cache=cache,
         )
+    # [scratch] Mamba layers keep their SSM state in the model's dtype, as vLLM does: in float32, the 4 MiB state per layer
+    # and request of Granite-4.0-H-Small lets about 50 requests fit next to its weights on an H100
+    for module in model.modules():
+        layer_idx = getattr(module, "layer_idx", None)
+        if hasattr(module, "ssm_state_size") and layer_idx in cache.hooked:
+            shape, _, device = cache.hooked[layer_idx][1]
+            cache.hooked[layer_idx][1] = (shape, model.dtype, device)
     return cache.hooked

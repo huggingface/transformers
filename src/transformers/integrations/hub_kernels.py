@@ -314,6 +314,10 @@ if is_kernels_available():
                 ):  # some don't have any explicit kernels flags (e.g. `MultiScaleDeformableAttention`)
                     devices[device] = {mode | Mode.TORCH_COMPILE: repo for mode, repo in kernels.items()}
 
+        # [scratch] PROTO_NO_HUB=rotary_pos_emb,...: leave these to the eager/compiled code
+        for name in filter(None, os.environ.get("PROTO_NO_HUB", "").split(",")):
+            _KERNEL_MAPPING.pop(name, None)
+
         return _KERNEL_MAPPING
 
     def get_kernel_mapping_transformers() -> dict:
@@ -379,6 +383,7 @@ _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
     "deep-gemm": {"repo_id": "kernels-community/deep-gemm", "version": 2},
     "sonic-moe": {"repo_id": "kernels-community/sonic-moe", "version": 4},
     "nvfp4": {"repo_id": "kernels-community/nvfp4-gemm", "version": 1},
+    "mamba-ssm": {"repo_id": "kernels-community/mamba-ssm", "version": 5},
     "megablocks": {"repo_id": "kernels-community/megablocks", "version": 1},
 }
 

@@ -192,7 +192,11 @@ def prepare_indexer_keys(
         - Unused slots are retained to keep uniform shapes across the batch.
           They will be filtered out later on in `select_indexer_tokens`.
         - Packed sequences may introduce additional slots at sequence boundaries.
+        - With a 4D attention mask instead of the counts, the keys are kept as they are, see `select_indexer_tokens`.
     """
+    if attention_mask.ndim == 4:
+        return keys
+
     batch_size, seq_length, dim = keys.shape
 
     # Packed masks reserve additional capacity in their negative prefix
@@ -245,7 +249,16 @@ def select_indexer_tokens(
         Physical indices:           [4, 5]
 
     Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+
+    A 4D attention mask over the keys can be given instead of the counts: it marks the visible tokens of each query,
+    and the selected indices are key positions. Continuous batching gives one, as it packs requests that each read
+    their past tokens from the cache, which the counts cannot describe.
     """
+    if attention_mask.ndim == 4:
+        visible = attention_mask[:, 0] if attention_mask.dtype == torch.bool else attention_mask[:, 0] == 0
+        indices = select_topk_indices(scores.masked_fill(~visible, float("-inf")), budget)
+        return F.pad(indices, (0, budget - indices.shape[-1]), value=-1).int()
+
     attention_mask = torch.atleast_2d(attention_mask)
     counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
     increments = counts.diff(dim=1)

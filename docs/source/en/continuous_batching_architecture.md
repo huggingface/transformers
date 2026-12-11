@@ -102,11 +102,13 @@ Shared pool (first two chunks reserved for padding / never allocated)
   chunk = pool unit sized so full and sliding blocks tile the same bytes
 ```
 
-Continuous batching supports two attention types: `full_attention` (`FullAttentionCacheAllocator`) and `sliding_attention` (`SlidingAttentionCacheAllocator`). Hybrid models get one allocator of each kind. Attention type comes from the model (`layer_types` / `sliding_window`), not from [`ContinuousBatchingConfig`].
+Continuous batching supports three attention types: `full_attention` (`FullAttentionCacheAllocator`), `sliding_attention` (`SlidingAttentionCacheAllocator`) and `linear_attention` (`LinearAttentionCacheAllocator`). Hybrid models get one allocator of each kind. Attention type comes from the model (`layer_types` / `sliding_window`), not from [`ContinuousBatchingConfig`].
 
 Sliding layers keep only a fixed window of recent tokens by recycling a small set of pages. They do not support kernel block tables or block sharing.
 
 Multi-head latent attention layers (DeepSeek V2 and V3 and the models built on them) are full attention layers that cache a compressed latent and a shared rotary key per token instead of keys and values. The cache detects them from the model config and gives them an `MLACacheAllocator`, which stores both in one row per token. The layers expand the latents of all the tokens the batch attends to into keys and values after the cache read, so the cache needs no change in the model, but these layers do not support kernel block tables yet.
+
+Linear attention layers, like the gated delta net layers of Qwen3.5 and Qwen3.5-MoE, cache two fixed-size states per request instead of keys and values: the last inputs of their short convolution and their recurrent state. A `LinearAttentionCacheAllocator` gives each request a single block, with one page per layer holding both states, and overwrites it in place at every step. Because these states are large and oddly sized, the block is padded by up to 2% so the pool unit, which every block size must divide, stays small. A request reads its states from its block, or from the padding chunk, which is never written and stays all zeros, when it has no past yet. It always writes them to its block. The `supports_packed_eval` decorator reroutes the convolution and the gated delta rule of these layers to the functions of `integrations/packed_linear_attention`, which read and write the states of each sequence by index. In decode batches, the gated delta rule updates the recurrent states in place instead. The gated delta rule needs the [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) package. The states can't be shared between requests, so linear attention layers support neither block sharing nor kernel block tables, and forked requests copy their block.
 
 The cache reserves two chunks ahead of the data chunks for padding reads and writes that requests never use. Those chunks are never allocated to requests.
 
@@ -162,6 +164,8 @@ Because the batch shapes change every step, the continuous batching system handl
 When a batch's padded sizes match a cached graph, the graph replays without any CPU dispatch. New sizes trigger a new graph capture. Since the longest query is part of the key, a varlen batch and a decode batch never share a graph.
 
 CUDA graphs require static control flow and are incompatible with attention masks. They're auto-detected by default and disabled when conditions aren't met.
+
+Models with linear attention layers only use decode graphs. The chunked kernel of varlen batches reads the sequence lengths on the host, which a graph can't capture, so varlen graphs are turned off.
 
 ## Async batching
 
