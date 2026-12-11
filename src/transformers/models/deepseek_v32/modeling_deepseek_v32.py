@@ -329,8 +329,8 @@ class DeepseekV32Indexer(nn.Module):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token: [B, S, Hq, D] @ [B, 1, D, Hk] → [B, S, Hq, Hk]
-        scores = torch.einsum("bshd,bkd->bshk", q.float(), k.float())
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
         scores = F.relu(scores * self.softmax_scale)
 
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
