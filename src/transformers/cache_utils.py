@@ -14,7 +14,6 @@ from .utils import (
     is_quanto_greater,
     is_torch_greater_or_equal,
     is_torchdynamo_compiling,
-    is_tracing,
     logging,
 )
 from .utils.deprecation import deprecate_kwarg
@@ -27,8 +26,6 @@ if TYPE_CHECKING:
     from .generation import CompileConfig
 
 _is_torch_greater_or_equal_than_2_7 = is_torch_greater_or_equal("2.7", accept_dev=True)
-# The optimized update needs the shift/copy fusion fix in Torch 2.10 (pytorch/pytorch#162316).
-_is_torch_greater_or_equal_than_2_10 = is_torch_greater_or_equal("2.10", accept_dev=True)
 logger = logging.get_logger(__name__)
 
 
@@ -209,7 +206,6 @@ class DynamicSlidingWindowLayer(DynamicLayer):
     """
     A cache layer that grows dynamically as more tokens are generated, up until the sliding window size.
     It stores the key and value states as tensors of shape `[batch_size, num_heads, min(seq_len, sliding_window), head_dim]`.
-    A tensor counter gives the mask its offset, so an exported decode keeps its graph before and after the window fills.
     """
 
     is_sliding = True
@@ -217,9 +213,7 @@ class DynamicSlidingWindowLayer(DynamicLayer):
     def __init__(self, sliding_window: int, **kwargs):
         super().__init__()
         self.sliding_window = sliding_window
-        self.cumulative_length = torch.tensor(0, dtype=torch.long)
-        # Its host-side copy: the mask reads it in eager, where the tensor would sync
-        self.cumulative_length_int = 0
+        self.cumulative_length = 0
         self._sliding_window_tensor = torch.tensor(self.sliding_window, dtype=torch.long)
         self.record_past = False
 
@@ -232,10 +226,7 @@ class DynamicSlidingWindowLayer(DynamicLayer):
 
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
         super().lazy_initialization(key_states, value_states)
-        # Filled on the device rather than copied from the host: a copy would sync once per layer
-        self._sliding_window_tensor = torch.full((), self.sliding_window, dtype=torch.long, device=self.device)
-        self.cumulative_length = torch.zeros((), dtype=torch.long, device=self.device)
-        self.cumulative_length_int = 0
+        self._sliding_window_tensor = self._sliding_window_tensor.to(self.device)
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
@@ -254,9 +245,7 @@ class DynamicSlidingWindowLayer(DynamicLayer):
         if not self.is_initialized:
             self.lazy_initialization(key_states, value_states)
 
-        self.cumulative_length = self.cumulative_length + key_states.shape[-2]
-        if not is_tracing(key_states):
-            self.cumulative_length_int += key_states.shape[-2]
+        self.cumulative_length += key_states.shape[-2]
 
         # Compute the full states
         full_key_states = torch.cat([self.keys, key_states], dim=-2)
@@ -278,21 +267,17 @@ class DynamicSlidingWindowLayer(DynamicLayer):
             num_visible = self.sliding_window - 1 + key_states.shape[-2]
             return full_key_states[:, :, -num_visible:, :], full_value_states[:, :, -num_visible:, :]
 
-    def get_mask_sizes(self, query_length: int) -> tuple[int, int | torch.Tensor]:
+    def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
         """Return the length and offset of the cache, used to generate the attention mask"""
-        if not self.is_initialized:
-            return query_length, 0
-        if self.record_past:  # the cache may hold more than the window until the next `crop`
-            kv_offset = max(self.cumulative_length_int - self.sliding_window + 1, 0)
-            return min(self.cumulative_length_int, self.sliding_window - 1) + query_length, kv_offset
-        # The cached states are the last `min(seen, sliding_window - 1)` tokens: sizing the mask from their count and
-        # the tensor counter needs no branch on whether the window is full. Before their first update they're the 1-D
-        # empty tensor `lazy_initialization` leaves (a layer that keeps its prefill apart, Unlimited OCR's, decodes so).
-        cached_length = self.keys.shape[-2] if self.keys.dim() == 4 else 0
-        # Nothing in a dynamic window is unwritten, so in eager an int offset lets SDPA skip the mask
-        if not is_tracing(self.cumulative_length):
-            return cached_length + query_length, self.cumulative_length_int - cached_length
-        return cached_length + query_length, self.cumulative_length - cached_length
+        is_full = self.cumulative_length >= self.sliding_window
+
+        kv_offset = max(self.cumulative_length - self.sliding_window + 1, 0)
+        if is_full:
+            kv_length = self.sliding_window - 1 + query_length
+        else:
+            kv_length = self.cumulative_length + query_length
+
+        return kv_length, kv_offset
 
     def get_seq_length(self) -> int:
         """Returns the sequence length of the cached states."""
@@ -330,13 +315,11 @@ class DynamicSlidingWindowLayer(DynamicLayer):
                 self.keys = self.keys[:, :, -self.sliding_window + 1 - tokens_to_remove : -tokens_to_remove, :]
                 self.values = self.values[:, :, -self.sliding_window + 1 - tokens_to_remove : -tokens_to_remove, :]
                 self.cumulative_length = self.cumulative_length - tokens_to_remove
-                self.cumulative_length_int -= tokens_to_remove
 
         # If we did not reach the sliding window, we can do the same as for a full attention layer
         else:
             super().crop(tokens_to_remove)
-            self.cumulative_length = torch.tensor(self.keys.shape[-2], dtype=torch.long, device=self.keys.device)
-            self.cumulative_length_int = self.keys.shape[-2]
+            self.cumulative_length = self.keys.shape[-2]
 
 
 class DynamicCompressedLayer(DynamicLayer):
@@ -617,98 +600,102 @@ class StaticLayer(CacheLayerMixin):
 
 
 class StaticSlidingWindowLayer(StaticLayer):
-    """A fixed-size, chronological sliding window for compilation and export.
+    """
+    A static cache layer that stores the key and value states as static tensors of shape
+    `[batch_size, num_heads, min(max_cache_len, sliding_window), head_dim]`. It lazily allocates its full backing
+    tensors, and then mutates them in-place. Built for `torch.compile` support.
 
-    States are right-aligned: an update shifts retained states left and appends new
-    states at the right. Empty slots precede the first token and are masked out.
-    A tensor counter keeps single-token decoding on the same graph before and after
-    the window fills. A fresh cache returns the incoming prefill states directly.
-    Later multi-token calls return the previous window followed by the incoming
-    states, so earlier queries retain context that later queries evict.
+    The tensors are a ring buffer: the states of position `p` are written in slot `p % sliding_window`, and nothing
+    else moves. When decoding, the attention mask maps every slot back to its position (see `get_mask_sizes`), so the
+    keys are read in slot order: attention does not depend on the order of the keys.
 
     Args:
         max_cache_len (`int`):
-            Maximum number of tokens to preallocate.
+            Maximum number of tokens that can be stored, used for tensor preallocation.
         sliding_window (`int`):
-            Maximum number of tokens retained by the layer.
+            The size of the sliding window.
     """
 
     is_sliding = True
 
     def __init__(self, max_cache_len: int, sliding_window: int, **kwargs):
         super().__init__(max_cache_len=min(sliding_window, max_cache_len))
-        # Cropping can only restore states that were never evicted
+        # This needs to be checked dynamically, as it's only True if we never go beyond the window
         self._is_croppable = max_cache_len <= sliding_window
-        # Set by `reset` until the next update, so that a reset layer takes the fresh prefill path again
-        self._is_reset = False
+        # Until the first update (and after `reset`), a prefill attends to its own states only
+        self._is_empty = True
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        is_first_update = not self.is_initialized or self._is_reset
+        """
+        Update the key and value caches in-place, and return the necessary keys and value states.
+
+        Args:
+            key_states (`torch.Tensor`): The new key states to cache.
+            value_states (`torch.Tensor`): The new value states to cache.
+
+        Returns:
+            tuple[`torch.Tensor`, `torch.Tensor`]: The key and value states.
+        """
+        # Lazy initialization
         if not self.is_initialized:
             self.lazy_initialization(key_states, value_states)
 
-        length = key_states.shape[-2]
-        if length == 0:
-            return self.keys, self.values
-        self._is_reset = False
-        if is_first_update and length > 1:
-            cached_length = min(length, self.max_cache_len)
-            self.keys[..., -cached_length:, :].copy_(key_states[..., -cached_length:, :])
-            self.values[..., -cached_length:, :].copy_(value_states[..., -cached_length:, :])
-            self.cumulative_length.add_(length)
-            return key_states, value_states
-        if length > 1:
-            full_keys = torch.cat((self.keys, key_states), dim=-2)
-            full_values = torch.cat((self.values, value_states), dim=-2)
+        kv_length = key_states.shape[-2]
+        # Several tokens attend to the window before they overwrite it, so they get the window followed by their states,
+        # in order so that attention kernels can apply their own causal and sliding window
+        if kv_length > 1:
+            if self._is_empty:
+                full_key_states, full_value_states = key_states, value_states
+            else:
+                full_key_states = torch.cat((self.in_order(self.keys), key_states), dim=-2)
+                full_value_states = torch.cat((self.in_order(self.values), value_states), dim=-2)
+        self._is_empty = False
 
-        if length >= self.max_cache_len:
-            updated = [key_states[..., -self.max_cache_len :, :], value_states[..., -self.max_cache_len :, :]]
-        elif length == 1 and _is_torch_greater_or_equal_than_2_10 and self.k_head_dim == self.v_head_dim:
-            # Stack temporary K/V tensors to process them together; keep separate backing buffers.
-            retained = torch.stack((self.keys[..., 1:, :], self.values[..., 1:, :]))
-            updated = torch.cat((retained, torch.stack((key_states, value_states))), dim=-2).unbind(0)
-        elif length == 1:
-            updated = [self.keys.roll(-1, dims=-2), self.values.roll(-1, dims=-2)]
-            # Keep tensor indexing: Inductor can otherwise fuse the shift and
-            # copy-back unsafely (pytorch/pytorch#159855), including with foreach.
-            index = torch.tensor([-1], dtype=torch.long, device=self.device)
-            updated[0][..., index, :] = key_states
-            updated[1][..., index, :] = value_states
-        else:
-            updated = [
-                torch.cat((cache[..., length:, :], states), dim=-2)
-                for cache, states in ((self.keys, key_states), (self.values, value_states))
-            ]
+        # Only the last `max_cache_len` states are kept, each in the slot of its position
+        kept_length = min(kv_length, self.max_cache_len)
+        cache_position = torch.arange(kv_length - kept_length, kv_length, device=self.device) + self.cumulative_length
+        cache_position = cache_position % self.max_cache_len
+        key_states, value_states = key_states[..., -kept_length:, :], value_states[..., -kept_length:, :]
+        try:
+            self.keys.index_copy_(2, cache_position, key_states)
+            self.values.index_copy_(2, cache_position, value_states)
+        except NotImplementedError:
+            # Fallback for devices like MPS where index_copy_ might not be supported.
+            self.keys[:, :, cache_position] = key_states
+            self.values[:, :, cache_position] = value_states
+        self.cumulative_length.add_(kv_length)
 
-        self.keys.copy_(updated[0])
-        self.values.copy_(updated[1])
-        self.cumulative_length.add_(length)
-        return (full_keys, full_values) if length > 1 else (self.keys, self.values)
+        # Very important to return the `self` tensors when we can, as they have the static dynamo address
+        return (full_key_states, full_value_states) if kv_length > 1 else (self.keys, self.values)
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int | torch.Tensor]:
-        if query_length > 1 and (not self.is_initialized or self._is_reset):
+        """
+        Return the length and offset of the cache, used to generate the attention mask. The offset is a tensor with
+        one value per key (`kv_idx + kv_offset[kv_idx]` is the key position), negative for the slots not written yet.
+        """
+        if self._is_empty and query_length > 1:
             return query_length, 0
-        # Leading empty slots represent negative positions until the window fills.
-        if query_length == 1:
-            return self.max_cache_len, self.cumulative_length - (self.max_cache_len - 1)
-        return self.max_cache_len + query_length, self.cumulative_length - self.max_cache_len
+        # Several tokens get the window in order (see `update`), from position `cumulative_length - max_cache_len` on
+        if query_length > 1:
+            kv_length = self.max_cache_len + query_length
+            return kv_length, (self.cumulative_length - self.max_cache_len).expand(kv_length)
+        # A single token is written before it attends: slot `s` holds the last position `p <= cumulative_length` with
+        # `p % max_cache_len == s`
+        slots = torch.arange(self.max_cache_len, device=self.cumulative_length.device)
+        return self.max_cache_len, self.cumulative_length - slots - (
+            self.cumulative_length - slots
+        ) % self.max_cache_len
 
-    def crop(self, tokens_to_remove: int) -> None:
-        """
-        Remove the last `abs(tokens_to_remove)` tokens. This is only exact if no state was evicted yet, which
-        `is_croppable` guarantees.
-        """
-        super().crop(tokens_to_remove)
-        if tokens_to_remove < 0 and self.is_initialized:
-            # Shift right so that the retained states end at the last slot again
-            self.keys.copy_(self.keys.roll(-tokens_to_remove, dims=-2))
-            self.values.copy_(self.values.roll(-tokens_to_remove, dims=-2))
+    def in_order(self, states: torch.Tensor) -> torch.Tensor:
+        """The cached `states` (keys or values) from the oldest to the newest, i.e. the ring buffer rolled."""
+        slots = (torch.arange(self.max_cache_len, device=states.device) + self.cumulative_length) % self.max_cache_len
+        return states.index_select(-2, slots)
 
     def reset(self) -> None:
         super().reset()
-        self._is_reset = True
+        self._is_empty = True
 
     @property
     def is_croppable(self) -> bool:
@@ -888,9 +875,9 @@ class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWin
         if self.record_past:
             # Keep the initial window and all subsequent states until crop
             if not self.keys_history and self.is_initialized:
-                length = min(int(self.get_seq_length()), self.max_cache_len)
-                self.keys_history.append(self.keys[..., self.max_cache_len - length :, :].clone())
-                self.values_history.append(self.values[..., self.max_cache_len - length :, :].clone())
+                length = min(int(self.cumulative_length), self.max_cache_len)
+                self.keys_history.append(self.in_order(self.keys)[..., self.max_cache_len - length :, :])
+                self.values_history.append(self.in_order(self.values)[..., self.max_cache_len - length :, :])
 
             self.keys_history.append(key_states.clone())
             self.values_history.append(value_states.clone())
@@ -899,7 +886,7 @@ class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWin
 
     def crop(self, tokens_to_remove: int) -> None:
         """Roll back speculative tokens and restore the sliding window."""
-        length = int(self.get_seq_length())
+        length = int(self.cumulative_length)
         kv_length = min(length + tokens_to_remove, self.max_cache_len)
         restore = tokens_to_remove < 0 and length > self.max_cache_len and kv_length > 0
         if restore:
@@ -909,12 +896,11 @@ class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWin
 
         super().crop(tokens_to_remove)
 
-        # The window evicted states, so the shift in `crop` cannot recover them: write them back from the history
+        # The rejected states overwrote slots that are in the window again: write them back from the history
         if restore:
-            keys = torch.cat(self.keys_history, dim=-2)
-            values = torch.cat(self.values_history, dim=-2)
-            self.keys[..., -kv_length:, :].copy_(keys[..., start:tokens_to_remove, :])
-            self.values[..., -kv_length:, :].copy_(values[..., start:tokens_to_remove, :])
+            slots = (torch.arange(-kv_length, 0, device=self.device) + self.cumulative_length) % self.max_cache_len
+            self.keys.index_copy_(-2, slots, torch.cat(self.keys_history, dim=-2)[..., start:tokens_to_remove, :])
+            self.values.index_copy_(-2, slots, torch.cat(self.values_history, dim=-2)[..., start:tokens_to_remove, :])
 
         self.keys_history.clear()
         self.values_history.clear()

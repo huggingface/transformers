@@ -196,9 +196,9 @@ def packed_sequence_mask_function(packed_sequence_mask: torch.Tensor) -> Callabl
 
 def written_keys_only(mask_function: Callable) -> Callable:
     """
-    A cache may give its mask offset as a tensor (`StaticSlidingWindowLayer`), negative while its window is not
-    full: its first keys are then unwritten slots, at negative positions. This masks them, and shows `mask_function`
-    position 0 instead, so that it can index a padding mask or block ids there.
+    A cache may give its mask offset as a tensor with one value per key (`StaticSlidingWindowLayer`, a ring buffer):
+    key `kv_idx` is then at position `kv_idx + kv_offset[kv_idx]`, negative for the slots not written yet. This masks
+    them, and shows `mask_function` position 0 instead, so that it can index a padding mask or block ids there.
     """
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
@@ -229,6 +229,11 @@ def add_offsets_to_mask_function(mask_function: Callable, q_offset: int, kv_offs
     """
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
+        # A tensor offset has one value per key (see `written_keys_only`), flex may pad `kv_idx` beyond them
+        if isinstance(kv_offset, torch.Tensor):
+            return mask_function(
+                batch_idx, head_idx, q_idx + q_offset, kv_idx + kv_offset[kv_idx.clamp(max=len(kv_offset) - 1)]
+            )
         return mask_function(batch_idx, head_idx, q_idx + q_offset, kv_idx + kv_offset)
 
     return inner_mask
@@ -739,7 +744,9 @@ def flex_attention_mask(
     if isinstance(kv_offset, torch.Tensor):
         mask_function = written_keys_only(mask_function)
 
-    # Add the offsets on top (because flex interface only allows length, not start and end indices)
+    # Add the offsets on top (because flex interface only allows length, not start and end indices). The mask is only
+    # evaluated in attention, after the cache update, so its offsets must not be the cache's own counter
+    q_offset = q_offset.clone() if isinstance(q_offset, torch.Tensor) else q_offset
     mask_function = add_offsets_to_mask_function(mask_function, q_offset, kv_offset)
 
     # Finally create the block mask

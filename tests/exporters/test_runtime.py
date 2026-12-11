@@ -29,7 +29,7 @@ Current coverage — the generation `decode` component:
   device, so the ONNX check runs in host memory everywhere and upgrades itself to device-resident
   buffers on CUDA (the max-performance path: in-place input updates, no per-step allocations or host
   round-trips) — a provider that copies instead of aliasing device memory only shows up there;
-- **sliding windows past their size** — a sliding-window model exported against a `StaticCache` of right-aligned
+- **sliding windows past their size** — a sliding-window model exported against a `StaticCache` of ring-buffer
   sliding layers keeps generating like eager once its window is full.
 
 Saving and loading exports is tested in `test_save_load.py`.
@@ -156,7 +156,7 @@ class ExportedDecodeRuntimeTest(unittest.TestCase):
 
     @pytest.mark.torch_export_test
     def test_static_sliding_cache_generates_past_the_window_dynamo(self):
-        """A sliding-window model exported against a `StaticCache` of right-aligned sliding layers keeps generating like
+        """A sliding-window model exported against a `StaticCache` of ring-buffer sliding layers keeps generating like
         eager past its window: the decode graph writes the window the same way at every step."""
         from transformers.exporters import DynamoConfig, DynamoExporter
 

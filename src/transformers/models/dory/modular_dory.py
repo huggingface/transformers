@@ -82,10 +82,6 @@ class DoryPastReader(DummyLayer):
         self.layer = layer
 
     def update(self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs):
-        # A fresh static window returns a prefill as is, which its mask is then sized for
-        num_new = key_states.shape[-2]
-        if isinstance(self.layer, StaticSlidingWindowLayer) and self.layer.get_mask_sizes(num_new)[0] == num_new:
-            return key_states, value_states
         if not self.layer.is_initialized:
             # Allocates the (static) buffers only, so the states keep the shapes the attention mask was built for
             self.layer.lazy_initialization(key_states, value_states)
@@ -97,11 +93,11 @@ class DoryPastReader(DummyLayer):
             states = torch.cat([past, states], dim=-2)
             # The cache may hold more than the window if past recording is on
             return states[..., -(layer.sliding_window - 1 + num_new) :, :] if layer.is_sliding else states
-        if layer.is_sliding:
-            # As in `StaticSlidingWindowLayer.update`: one token slides the right-aligned window, more follow all of it
-            return torch.cat([past[..., 1:, :] if num_new == 1 else past, states], dim=-2)
-        # Out-of-place write into the static buffer, keeping its shape
-        cache_position = torch.arange(num_new, device=past.device) + layer.cumulative_length
+        if layer.is_sliding and num_new > 1:
+            # As in `StaticSlidingWindowLayer.update`: several tokens follow the window, unless it is empty
+            return states if layer._is_empty else torch.cat([layer.in_order(past), states], dim=-2)
+        # Out-of-place write into the static buffer, keeping its shape (a ring buffer for a sliding window)
+        cache_position = (torch.arange(num_new, device=past.device) + layer.cumulative_length) % layer.max_cache_len
         return past.index_copy(2, cache_position, states)
 
     def get_seq_length(self) -> int:

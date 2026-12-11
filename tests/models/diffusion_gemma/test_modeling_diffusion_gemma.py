@@ -691,7 +691,7 @@ class DiffusionGemmaVisionText2TextModelTest(
         )
         self.assertEqual(mask_mapping["full_attention"].shape, expected_attention_mask_shape)
         self.assertEqual(mask_mapping["full_attention"].sum(), expected_non_zero)
-        self.assertEqual(mask_mapping["sliding_attention"].shape, (batch_size, 1, canvas_length, concat_kv_length - 1))
+        self.assertEqual(mask_mapping["sliding_attention"].shape, expected_attention_mask_shape)
         self.assertEqual(mask_mapping["sliding_attention"].sum(), expected_non_zero)
 
     def test_diffusion_decoder_mask_static_cache_beyond_sliding_window(self):
@@ -725,7 +725,7 @@ class DiffusionGemmaVisionText2TextModelTest(
             batch_size,
             1,
             canvas_length,
-            concat_kv_length_sliding,
+            concat_kv_length_sliding + 1,
         )
         # Double-check test assumption that left-padding should be past the sliding window
         self.assertTrue(prefill_length - left_padding_length > sliding_window_length)
@@ -753,9 +753,11 @@ class DiffusionGemmaVisionText2TextModelTest(
         self.assertEqual(mask_mapping["full_attention"][0, 0, :, :left_padding_length].sum(), 0)
         self.assertEqual(mask_mapping["sliding_attention"].shape, expected_attention_mask_shape_sliding)
         self.assertEqual(mask_mapping["sliding_attention"].sum(), expected_non_zero_sliding)
-        # sliding window got beyond padding, so the first tokens in the sliding window will not be masked
+        # sliding window got beyond padding, so only its oldest state is masked, as in a dynamic window
+        self.assertEqual(mask_mapping["sliding_attention"][0, 0, :, 0].sum(), 0)
         self.assertEqual(
-            mask_mapping["sliding_attention"][0, 0, :, :left_padding_length].sum(), left_padding_length * canvas_length
+            mask_mapping["sliding_attention"][0, 0, :, 1 : 1 + left_padding_length].sum(),
+            left_padding_length * canvas_length,
         )
 
     # Generation tests

@@ -30,6 +30,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, DynamicLayer, DynamicSlidingWindowLayer, StaticLayer
 from ...configuration_utils import PreTrainedConfig
+from ...generation import CompileConfig
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import (
     BlockMask,
@@ -1367,7 +1368,7 @@ class UnlimitedOcrDynamicReferenceSlidingWindowLayer(DynamicSlidingWindowLayer):
     def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
         """Reorders this layer's cache for beam search."""
         # Sliding window
-        if self.cumulative_length_int > 0:
+        if self.cumulative_length > 0:
             super().reorder_cache(beam_idx)
 
         # Prefill
@@ -1388,17 +1389,16 @@ class UnlimitedOcrDynamicReferenceSlidingWindowLayer(DynamicSlidingWindowLayer):
             )
 
         tokens_to_remove = abs(tokens_to_remove)
-        sliding_tokens_to_remove = min(tokens_to_remove, self.cumulative_length_int)
+        sliding_tokens_to_remove = min(tokens_to_remove, self.cumulative_length)
         prefill_tokens_to_remove = tokens_to_remove - sliding_tokens_to_remove
 
         # Only call `super().crop` if we already exceeded the sliding window length
         # as super checks `self.get_seq_length()` which includes the prefill tokens.
-        if self.cumulative_length_int >= self.sliding_window:
+        if self.cumulative_length >= self.sliding_window:
             super().crop(-sliding_tokens_to_remove)
         elif sliding_tokens_to_remove > 0:
             DynamicLayer.crop(self, -sliding_tokens_to_remove)
-            self.cumulative_length = self.cumulative_length - sliding_tokens_to_remove
-            self.cumulative_length_int -= sliding_tokens_to_remove
+            self.cumulative_length -= sliding_tokens_to_remove
 
         if prefill_tokens_to_remove > 0:
             new_prefill_length = max(self.prefill_cumulative_length - prefill_tokens_to_remove, 0)
@@ -1585,6 +1585,17 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticLayer):
         """Declare how many leading tokens are prefill states, before they are cached."""
         if self.prefill_length is None:
             self.prefill_length = min(prefill_length, self.prefill_max_cache_len)
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        # The window is tracked with a python int, so a static graph would be re-compiled every forward
+        if compile_config.dynamic is False:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} will re-compile every forward with `dynamic=False`. We overrode the compile_config with "
+                    "`dynamic=True`"
+                )
+            compile_config.dynamic = True
+        return compile_config
 
     def reset(self) -> None:
         super().reset()
