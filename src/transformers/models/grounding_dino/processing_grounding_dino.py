@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 from ...image_transforms import center_to_corners_format
 from ...processing_utils import ProcessingKwargs, ProcessorMixin
 from ...utils import TensorType, auto_docstring, is_torch_available
-from ...utils.deprecation import deprecate_attr
+from ...utils.deprecation import deprecate_attr, deprecate_kwarg
 
 
 if is_torch_available():
@@ -81,8 +81,8 @@ def _merge_candidate_labels_text(text: list[str]) -> str:
 
 class DictWithDeprecationWarning(dict):
     message = (
-        "The key `labels` is will return integer ids in `GroundingDinoProcessor.post_process_grounded_object_detection` "
-        "output since v4.51.0. Use `text_labels` instead to retrieve string object names."
+        "The `labels` key in the `GroundingDinoProcessor.post_process_grounded_object_detection` output still holds "
+        "text labels, but this will change in a future version. Use `text_labels` to get the text labels."
     )
 
     def __getitem__(self, key):
@@ -127,6 +127,7 @@ class GroundingDinoProcessor(ProcessorMixin):
 
         return text
 
+    @deprecate_kwarg("box_threshold", version="4.55.0", new_name="threshold", raise_if_greater_or_equal_version=True)
     def post_process_grounded_object_detection(
         self,
         outputs: "GroundingDinoObjectDetectionOutput",
@@ -161,7 +162,7 @@ class GroundingDinoProcessor(ProcessorMixin):
             `list[Dict]`: A list of dictionaries, each dictionary containing the
                 - **scores**: tensor of confidence scores for detected objects
                 - **boxes**: tensor of bounding boxes in [x0, y0, x1, y1] format
-                - **labels**: list of text labels for each detected object (will be replaced with integer ids in v4.51.0)
+                - **labels**: list of text labels for each detected object (deprecated, use `text_labels`)
                 - **text_labels**: list of text labels for detected objects
         """
         batch_logits, batch_boxes = outputs.logits, outputs.pred_boxes
