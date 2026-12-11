@@ -952,6 +952,21 @@ def _flash_attention_forward(
     is_fa_with_varlen_kwargs = all(x is not None for x in (cu_seq_lens_q, cu_seq_lens_k, max_length_q, max_length_k))
     # We can also use `flash_kvcache_fn` to update the paged cache during the call if the kwargs are provided
     is_fa_with_paged_kwargs = all(x is not None for x in (block_table, cu_seq_lens_k, k_cache, v_cache))
+    # [scratch] Attention sinks join FA2, and FA3 off Hopper, through the log-sum-exp of the varlen call: rows of equal
+    # length without a mask (e.g. the forward that sizes the continuous batching cache) take it, one sequence per row
+    if (
+        kwargs.get("s_aux") is not None
+        and attention_mask is None
+        and not is_fa_with_varlen_kwargs
+        and not is_fa_with_paged_kwargs
+        and not _is_packed_sequence(position_ids, batch_size)
+    ):
+        max_length_q, max_length_k = query_states.size(1), key_states.size(1)
+        cu_seq_lens_q, cu_seq_lens_k = (
+            torch.arange(0, (batch_size + 1) * n, n, dtype=torch.int32, device=query_states.device)
+            for n in (max_length_q, max_length_k)
+        )
+        is_fa_with_varlen_kwargs = True
 
     # Extract the flash attention kwargs that have been requested (and are supported by the implementation)
     flash_kwargs_fn = partial(
