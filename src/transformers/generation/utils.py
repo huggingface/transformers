@@ -3993,6 +3993,9 @@ class GenerationMixin(ContinuousMixin):
         cache = model_kwargs.get("cache")
         if cache is None:
             raise RuntimeError("Assisted decoding requires a cache")
+        # Make sure we can record past on the cache, before deciding below whether the forward can be compiled
+        # Note that the number of recurrent states to keep will be set dynamically below, as it can change each iteration
+        cache.activate_past_recording()
 
         # Same tensor the stopping criteria are built from
         eos_token_id = getattr(generation_config, "_eos_token_tensor", None)
@@ -4008,9 +4011,6 @@ class GenerationMixin(ContinuousMixin):
             assistant_tokenizer=assistant_tokenizer,
             model_kwargs=model_kwargs,
         )
-
-        # Make sure we can record past on the cache
-        cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
         # init values
         do_sample = generation_config.do_sample
@@ -4069,10 +4069,6 @@ class GenerationMixin(ContinuousMixin):
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
 
-            # No intermediate recurrent states are needed if we have no drafts during prefill
-            if is_first_iteration and candidate_length == 0:
-                cache.activate_past_recording(recurrent_states_to_keep=0)
-
             # 2. Use the original model to obtain the next token logits given the candidate sequence. We obtain
             # `candidate_length + 1` relevant logits from this process: in the event that all candidates are correct,
             # we use this forward pass to also pick the subsequent logits in the original model.
@@ -4097,6 +4093,10 @@ class GenerationMixin(ContinuousMixin):
 
             if "logits_to_keep" in model_inputs:
                 model_inputs["logits_to_keep"] = candidate_length + 1
+            # Reset the number of states to keep in the cache before the forward as some candidate generator may draft a different
+            # number of tokens each iteration
+            # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
+            cache.activate_past_recording(recurrent_states_to_keep=candidate_length + 1 if candidate_length > 0 else 0)
 
             # We usually need to force returning hidden_states and some others if the candidate_generator requires the model's outputs
             if candidate_generator.requires_model_outputs:
@@ -4196,10 +4196,6 @@ class GenerationMixin(ContinuousMixin):
             # to call it still
             number_of_tokens_to_crop = candidate_length - n_matches
             outputs.cache.crop(-number_of_tokens_to_crop)
-
-            # Restore intermediate recurrent state recording for subsequent draft verification
-            if is_first_iteration and candidate_length == 0:
-                outputs.cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
             # 5. Update the candidate generation strategy if needed
             candidate_generator.update_candidate_strategy(input_ids, new_logits, n_matches)

@@ -299,7 +299,8 @@ class DeepseekV4IndexerScorer(nn.Module):
         self.weights_proj = nn.Linear(config.hidden_size, config.index_n_heads, bias=False)
 
     def forward(self, q: torch.Tensor, compressed_kv: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        scores = torch.matmul(q.float(), compressed_kv.transpose(-1, -2).float().unsqueeze(1))  # [B, S, H, T]
+        # q: [B, S, H, D], compressed_kv: [B, T, D]
+        scores = torch.einsum("bshd,btd->bsht", q.float(), compressed_kv.float())  # [B, S, H, T]
         scores = F.relu(scores) * self.softmax_scale
         weights = self.weights_proj(hidden_states).float() * self.weights_scaling  # [B, S, H]
         return (scores * weights.unsqueeze(-1)).sum(dim=2)  # [B, S, T]

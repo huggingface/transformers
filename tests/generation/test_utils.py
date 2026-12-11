@@ -4553,8 +4553,10 @@ class GenerationIntegrationTests(unittest.TestCase):
             handle.remove()
 
         self.assertGreaterEqual(len(recurrent_states_to_keep), 2)
-        self.assertEqual(recurrent_states_to_keep[0], int(draft_on_prefill))
-        self.assertTrue(all(n == 1 for n in recurrent_states_to_keep[1:]))
+        # Note: when drafting 1 new token we record 2 tokens, so that we can correctly crop back to the last bonus token if
+        # the drafted token is rejected
+        self.assertEqual(recurrent_states_to_keep[0], 2 if draft_on_prefill else 0)
+        self.assertTrue(all(n == 2 for n in recurrent_states_to_keep[1:]))
 
     def test_mtp_mask_creation_uses_per_layer_config(self):
         config = AutoConfig.for_model(
@@ -6197,6 +6199,34 @@ class GenerationIntegrationTests(unittest.TestCase):
             input_ids, max_new_tokens=12, do_sample=False, assistant_model=assistant_model
         )
         self.assertTrue(torch.equal(greedy, assisted))
+
+    @parameterized.expand([0, 1])
+    def test_assisted_decoding_rejection_after_heuristic_growth(self, num_accepted: int):
+        torch.manual_seed(0)
+        config = Mamba2Config(
+            vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
+        )
+        model = Mamba2ForCausalLM(config).to(torch_device).eval()
+        assistant_config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2)
+        assistant_model = LlamaForCausalLM(assistant_config).to(torch_device).eval()
+        assistant_model.generation_config.num_assistant_tokens = 2
+        assistant_model.generation_config.num_assistant_tokens_schedule = "heuristic"
+        assistant_model.generation_config.assistant_confidence_threshold = 0.0
+
+        input_ids = torch.tensor([[4, 5, 6, 7, 8, 9, 10]], device=torch_device)
+        kwargs = {
+            "max_new_tokens": 8,
+            "do_sample": False,
+            # The bias makes both models continue the prompt with 11, 12, 13 (and 14 if one candidate is accepted), so the
+            # first round accepts its 2 candidates and the schedule drafts 4 in the next one, where the models disagree after
+            # the biased tokens
+            "sequence_bias": {(token, token + 1): 100.0 for token in range(10, 13 + num_accepted)},
+            "output_logits": True,
+            "return_dict_in_generate": True,
+        }
+        greedy = model.generate(input_ids, **kwargs)
+        assisted = model.generate(input_ids, assistant_model=assistant_model, **kwargs)
+        torch.testing.assert_close(torch.stack(assisted.logits), torch.stack(greedy.logits))
 
 
 @require_torch
