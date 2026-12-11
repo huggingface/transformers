@@ -1843,23 +1843,22 @@ class GenerationMixin(ContinuousMixin):
         >>> print(np.allclose(outputs.sequences_scores, reconstructed_scores))
         True
         ```"""
+        vocab_size = scores[0].shape[-1]
         # 1. In absence of `beam_indices`, we can assume that we come from e.g. greedy search, which is equivalent
         # to a beam search approach were the first (and only) beam is always selected
         if beam_indices is None:
             beam_indices = torch.arange(scores[0].shape[0]).view(-1, 1).to(sequences.device)
             beam_indices = beam_indices.expand(-1, len(scores))
 
-        # 2. reshape scores as [batch_size*vocab_size, # generation steps] with # generation steps being
-        # seq_len - input_length
-        stacked_scores: torch.Tensor = torch.stack(scores).reshape(len(scores), -1).transpose(0, 1)
+        # Stack the scores
+        stacked_scores = torch.stack(scores, dim=-1)
 
-        # 3. Optionally normalize the logits (across the vocab dimension)
+        # 2. Optionally normalize the logits (across the vocab dimension)
         if normalize_logits:
-            stacked_scores = stacked_scores.reshape(
-                -1, self.config.get_text_config().vocab_size, stacked_scores.shape[-1]
-            )
             stacked_scores = torch.nn.functional.log_softmax(stacked_scores, dim=1)
-            stacked_scores = stacked_scores.reshape(-1, stacked_scores.shape[-1])
+
+        # 3. reshape scores as [batch_size * vocab_size, len(scores)] with len(scores) being seq_len - input_length
+        stacked_scores = stacked_scores.reshape(-1, len(scores))
 
         # 4. cut beam_indices to longest beam length
         beam_indices_mask = beam_indices < 0
@@ -1871,7 +1870,7 @@ class GenerationMixin(ContinuousMixin):
         beam_indices[beam_indices_mask] = 0
 
         # 6. multiply beam_indices with vocab size to gather correctly from scores
-        beam_sequence_indices = beam_indices * self.config.get_text_config().vocab_size
+        beam_sequence_indices = beam_indices * vocab_size
 
         # 7. Define which indices contributed to scores
         cut_idx = sequences.shape[-1] - max_beam_length
