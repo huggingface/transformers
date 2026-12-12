@@ -413,6 +413,39 @@ class ExportedModelTest(unittest.TestCase):
 
     @require_openvino
     @pytest.mark.openvino_export_test
+    def test_openvino_antialiased_resize(self):
+        from transformers.exporters import OpenVINOConfig, OpenVINOExporter
+
+        class Resize(torch.nn.Module):
+            def forward(self, pixel_values, output_size):
+                height, width = output_size.tolist()
+                torch._check(height > 0)
+                torch._check(width > 0)
+                size = (height, width)
+                return {
+                    "unaligned": torch.nn.functional.interpolate(
+                        pixel_values, (5, 7), mode="bilinear", antialias=True
+                    ),
+                    "bilinear": torch.nn.functional.interpolate(
+                        pixel_values, size, mode="bilinear", antialias=True, align_corners=True
+                    ),
+                    "bicubic": torch.nn.functional.interpolate(
+                        pixel_values, size, mode="bicubic", antialias=True, align_corners=True
+                    ),
+                }
+
+        model = Resize().eval()
+        pixels = torch.arange(512, dtype=torch.float32).reshape(1, 2, 16, 16).remainder(13)
+        sample = {"pixel_values": pixels, "output_size": torch.tensor([5, 7])}
+        exported = OpenVINOExporter().export(model, sample, OpenVINOConfig(dynamic=False))
+        exported.to("cpu", config={"INFERENCE_PRECISION_HINT": "f32"})
+        for size in ([5, 7], [1, 7]):
+            with self.subTest(size=size):
+                inputs = {"pixel_values": pixels, "output_size": torch.tensor(size)}
+                torch.testing.assert_close(exported(**inputs), model(**inputs), atol=1e-4, rtol=1e-4)
+
+    @require_openvino
+    @pytest.mark.openvino_export_test
     def test_openvino_bfloat16_view_buffers(self):
         """A bf16 model whose buffers are views exports and runs: a loaded checkpoint holds such views (EmbeddingGemma2's
         0-d clipping bounds, each viewing a 1-element tensor), which the trace's f32 upcast must not replay."""
