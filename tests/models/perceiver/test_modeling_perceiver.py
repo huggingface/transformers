@@ -826,8 +826,8 @@ class PerceiverModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCas
     def test_inputs_embeds(self):
         pass
 
-    @unittest.skip(reason="Perceiver doesn't support the AutoModel API")
-    def test_load_with_mismatched_shapes(self):
+    @unittest.skip(reason="Tested in `test_for_sequence_classification`, requires special inputs")
+    def test_forward_seq_classifier_with_num_labels(self):
         pass
 
     @slow

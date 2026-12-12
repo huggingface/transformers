@@ -219,7 +219,6 @@ class CanineModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         else {}
     )
 
-    test_mismatched_shapes = False
     test_resize_embeddings = False
 
     def setUp(self):

@@ -29,12 +29,9 @@ from parameterized import parameterized
 from pytest import mark
 
 from transformers import (
-    AutoModel,
-    AutoModelForSequenceClassification,
     BitsAndBytesConfig,
     PreTrainedModel,
     is_torch_available,
-    logging,
     set_seed,
 )
 from transformers.integrations.deepgemm import is_deepgemm_loadable
@@ -74,7 +71,6 @@ from transformers.models.auto.modeling_auto import (
     MODEL_MAPPING_NAMES,
 )
 from transformers.testing_utils import (
-    CaptureLogger,
     force_serialization_as_bin_files,
     get_device_properties,
     hub_retry,
@@ -657,7 +653,6 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
     all_model_classes = ()
     test_resize_embeddings = True
     test_resize_position_embeddings = False
-    test_mismatched_shapes = True
     test_missing_keys = True
     test_torch_exportable = True
     # Used in `check_training_gradient_checkpointing` to NOT check all params having gradient (e.g. for some MOE models)
@@ -2587,49 +2582,29 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
 
                     loss.backward()
 
-    def test_load_with_mismatched_shapes(self):
-        if not self.test_mismatched_shapes:
-            self.skipTest(reason="test_mismatched_shapes is set to False")
+    def test_forward_seq_classifier_with_num_labels(self):
+        """Test simple forward on models with a classifier head."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
         for model_class in self.all_model_classes:
-            if model_class.__name__ not in get_values(MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES):
+            mappings = [
+                MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES,
+                MODEL_FOR_IMAGE_CLASSIFICATION_MAPPING_NAMES,
+                MODEL_FOR_AUDIO_CLASSIFICATION_MAPPING_NAMES,
+                MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING_NAMES,
+            ]
+            is_classication_model = any(model_class.__name__ in get_values(mapping) for mapping in mappings)
+
+            if not is_classication_model:
                 continue
 
-            with self.subTest(msg=f"Testing {model_class}"):
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    model = model_class(config)
-                    model.save_pretrained(tmp_dir)
-                    config.get_text_config().vocab_size = 10
-                    # Fails when we don't set ignore_mismatched_sizes=True
-                    with self.assertRaises(RuntimeError):
-                        new_model = AutoModelForSequenceClassification.from_pretrained(tmp_dir, num_labels=42)
-                    with self.assertRaises(RuntimeError):
-                        new_model_without_prefix = AutoModel.from_pretrained(tmp_dir, config=config)
-
-                    logger = logging.get_logger("transformers.modeling_utils")
-
-                    with CaptureLogger(logger) as cl:
-                        new_model = AutoModelForSequenceClassification.from_pretrained(
-                            tmp_dir, num_labels=42, ignore_mismatched_sizes=True
-                        )
-                    self.assertIn("Reinit due to size mismatch", cl.out)
-                    new_model.to(torch_device)
-                    inputs = self._prepare_for_class(inputs_dict, model_class)
-                    logits = new_model(**inputs).logits
-                    self.assertEqual(logits.shape[1], 42)
-
-                    with CaptureLogger(logger) as cl:
-                        new_model_without_prefix = AutoModel.from_pretrained(
-                            tmp_dir, config=config, ignore_mismatched_sizes=True
-                        )
-                    self.assertIn("Reinit due to size mismatch", cl.out)
-                    input_ids = ids_tensor((2, 8), 10)
-                    new_model_without_prefix.to(torch_device)
-                    if self.is_encoder_decoder:
-                        new_model_without_prefix(input_ids, decoder_input_ids=input_ids)
-                    else:
-                        new_model_without_prefix(input_ids)
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                model_class(copy.deepcopy(config)).save_pretrained(tmp_dir)
+                new_model = model_class.from_pretrained(tmp_dir, num_labels=42, ignore_mismatched_sizes=True)
+                new_model.to(torch_device).eval()
+                with torch.no_grad():
+                    logits = new_model(**self._prepare_for_class(inputs_dict, model_class))[0]
+                self.assertEqual(logits.shape[-1], 42)
 
     def flash_attn_inference_equivalence(
         self, attn_implementation: str, padding_side: str, atol: float = 4e-2, rtol: float = 4e-2

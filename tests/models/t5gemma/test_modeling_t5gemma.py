@@ -995,10 +995,6 @@ class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
                     [self.model_tester.num_attention_heads, encoder_seq_length, encoder_key_length],
                 )
 
-    @unittest.skip("Mismatch issue doesn't exist in T5Gemma.")
-    def test_load_with_mismatched_shapes(self):
-        pass
-
     # Based on tests.generation.test_utils.GenerationTesterMixin.test_generate_continue_from_cache
     # Updated decoder_attention_mask to consider the appended bos token
     @pytest.mark.generate
