@@ -74,7 +74,7 @@ class JevForDecisionTest(DecisionHeadTesterMixin, unittest.TestCase):
         model = JevForDecision(copy.deepcopy(self.config)).train()
         config = copy.deepcopy(self.decision_config)
         config.chat_template = "{% for question in questions %}{{ question.name }}<|mark|>{% endfor %}{{ state }}"
-        processor = DecisionProcessor(self.tokenizer, config, model.prepare_inputs_for_decision)
+        processor = DecisionProcessor(self.tokenizer, config)
         request = {
             "state": "My card was charged twice.",
             "questions": {

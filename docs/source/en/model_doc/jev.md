@@ -59,7 +59,7 @@ tokenizer, config = AutoTokenizer.from_pretrained(repo), model.decision_config  
 if config.adapter:  # JEV keeps its LoRA in a subfolder: `from_pretrained` doesn't load it, the pipeline does
     model.load_adapter(repo, adapter_kwargs={"subfolder": config.adapter})
 
-decision_processor = DecisionProcessor(tokenizer, config, model.prepare_inputs_for_decision)
+decision_processor = DecisionProcessor(tokenizer, config)
 request = {
     "state": "I was charged twice for my order and I want my money back today.",
     "questions": {
@@ -94,7 +94,7 @@ refund_request = {"state": request["state"], "questions": {"refund": request["qu
 
 model.train()
 batch = decision_processor(refund_request, targets=[[0.0, 0.1, 0.9]])
-outputs = model(**{name: tensor.to(model.device) for name, tensor in batch.items()})
+outputs = model(**batch.to(model.device))
 outputs.loss.backward()
 ```
 
@@ -120,4 +120,3 @@ different numbers of questions correctly. The standard `Trainer` averages the mi
 
 [[autodoc]] JevForDecision
     - forward
-    - prepare_inputs_for_decision
