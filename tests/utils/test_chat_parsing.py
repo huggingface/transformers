@@ -1727,6 +1727,26 @@ class PrefixAndTruncationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             tokenizer.parse_response([gen_a, gen_b], prefix=[prefix])
 
+    def test_batched_parse_response_ignores_trailing_padding(self):
+        """Batched generation right-pads the rows that finished early. The pad tokens after the end of the
+        message must not be parsed as a new message that replaces the real one."""
+        tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+        tokenizer.add_special_tokens({"pad_token": "<pad>"})
+        tokenizer.response_template = gemma4_template
+        prefix = "<|turn>user\nCapital of France?<turn|>\n<|turn>model\n"
+        gen_a, gen_b = "Paris<turn|>", "The capital of France is Paris.<turn|>"
+        expected = [tokenizer.parse_response(gen_a, prefix=prefix), tokenizer.parse_response(gen_b, prefix=prefix)]
+        self.assertEqual(expected[0]["content"], "Paris")
+
+        ids_a = tokenizer(gen_a).input_ids
+        ids_b = tokenizer(gen_b).input_ids
+        padded_a = ids_a + [tokenizer.pad_token_id] * (len(ids_b) - len(ids_a))
+        prefix_ids = tokenizer(prefix).input_ids
+        self.assertEqual(tokenizer.parse_response([padded_a, ids_b], prefix=prefix_ids), expected)
+        self.assertEqual(tokenizer.parse_response(padded_a, prefix=prefix_ids), expected[0])
+        # Same for already-decoded text
+        self.assertEqual(tokenizer.parse_response(tokenizer.decode(padded_a), prefix=prefix), expected[0])
+
     def test_tokenizer_get_response_parser_with_prefix(self):
         """`tokenizer.get_response_parser(prefix=...)` returns a stream that
         is already in the right initial state."""
