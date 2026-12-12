@@ -577,8 +577,11 @@ class RecurrentGemmaPreTrainedModel(PreTrainedModel):
             init.zeros_(module.input_gate_bias)
             init.zeros_(module.recurrent_gate_bias)
 
-            recurrent_param = torch.empty_like(module.recurrent_param).uniform_(0.9**2 + 1e-8, 0.999**2 + 1e-8)
-            recurrent_param.log_().mul_(0.5).neg_().exp_().sub_(1.0).log_()
+            # In low precision, exp(x) can round to 1 and make the inverse softplus take log(0).
+            init_dtype = torch.promote_types(module.recurrent_param.dtype, torch.float32)
+            recurrent_param = torch.empty_like(module.recurrent_param, dtype=init_dtype)
+            recurrent_param.uniform_(0.9**2 + 1e-8, 0.999**2 + 1e-8)
+            recurrent_param.log_().mul_(-0.5).expm1_().log_()
             init.copy_(module.recurrent_param, recurrent_param)
         elif isinstance(module, nn.Linear):
             init.normal_(module.weight, mean=0.0, std=std)
