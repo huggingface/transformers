@@ -217,9 +217,9 @@ class MinistralIntegrationTest(unittest.TestCase):
             device_map="auto",
             quantization_config=BitsAndBytesConfig(load_in_4bit=True),
         )
-        tokenizer = AutoTokenizer.from_pretrained("mistralai/Ministral-8B-Instruct-2410", legacy=False)
+        tokenizer = AutoTokenizer.from_pretrained("mistralai/Ministral-8B-Instruct-2410")
 
-        wiki = load_dataset("wikitext", "wikitext-103-raw-v1", split="validation")
+        wiki = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="validation")
         chunks = [x["text"] for x in wiki.select(range(550)) if x["text"].strip()]
         real_corpus = "\n".join(chunks)
         prompt = f"<s>[INST]{real_corpus} Question: Based on the text, at which depth of the continental shelf does H. Gammarus live?[/INST]"

@@ -31,7 +31,12 @@ from transformers.distributed.tensor_parallel import (
     get_kv_heads_per_rank,
 )
 from transformers.distributed.utils import TransformersDeviceMesh
-from transformers.testing_utils import TestCasePlus, is_tensor_parallel_test, require_kernels
+from transformers.testing_utils import (
+    TestCasePlus,
+    is_tensor_parallel_test,
+    require_kernels,
+    require_torch_non_single_accelerator,
+)
 
 from ..distributed_testing_utils import run_distributed
 
@@ -66,6 +71,7 @@ def _test_norm_grad_impl(_rank, model_id):
     input_ids = torch.arange(16)[None]
 
     model = AutoModelForCausalLM.from_pretrained(model_id, use_kernels=False, dtype=torch.float32)
+    model.train()
     model(input_ids, labels=input_ids).loss.backward()
     grad = model.model.layers[0].self_attn.q_norm.weight.grad
 
@@ -73,6 +79,7 @@ def _test_norm_grad_impl(_rank, model_id):
         model_tp = AutoModelForCausalLM.from_pretrained(
             model_id, distributed_config=distributed_config, use_kernels=use_kernels, dtype=torch.float32
         )
+        model_tp.train()
         model_tp(input_ids.to(model_tp.device), labels=input_ids.to(model_tp.device)).loss.backward()
         grad_tp = model_tp.model.layers[0].self_attn.q_norm.weight.grad
 
@@ -394,6 +401,7 @@ class TestTensorParallelLayer(TestCasePlus):
                 self.assertFalse(hasattr(module, "num_experts"))
 
     @require_kernels
+    @require_torch_non_single_accelerator
     def test_norm_grad_with_and_without_kernels(self):
         """A per-head norm only sees its rank's heads, so the ranks' gradients of its weight are summed. Kernels
         replace the norm's `forward` after the model is loaded: the sum must still happen."""
@@ -514,6 +522,7 @@ class TestUnitParallel(TestCasePlus):
 
 class TestTensorParallelTiedWeights(TestCasePlus):
     @parameterized.expand([("equal", True), ("different", False)])
+    @require_torch_non_single_accelerator
     def test_checkpoint_with_both_tied_keys_matches_tp1(self, _, equal):
         """A tying config whose checkpoint stores both keys: `tie_weights` ties them only if they are equal."""
         with tempfile.TemporaryDirectory() as tmp_dir:

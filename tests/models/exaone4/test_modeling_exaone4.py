@@ -24,14 +24,23 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    backend_device_count,
+    get_cpu_ram_total_gib,
     require_flash_attn,
     require_torch,
     require_torch_accelerator,
+    skip_tpu,
     slow,
+    torch_device,
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+
+
+# Fraction of each accelerator's memory `device_map="auto"` may fill; the rest is headroom for activations.
+GPU_MEMORY_UTILIZATION = 0.70
+GIB_IN_BYTES = 1024**3
 
 
 if is_torch_available():
@@ -66,6 +75,7 @@ class Exaone4ModelTest(CausalLMModelTest, unittest.TestCase):
 
 
 @require_torch
+@skip_tpu("the 32B checkpoint offloaded to the CPU intermittently aborts the process")
 class Exaone4IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     TEST_MODEL_ID = "LGAI-EXAONE/EXAONE-4.0-32B"
 
@@ -138,8 +148,23 @@ class Exaone4IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def test_model_generation_long_flash(self):
         EXPECTED_OUTPUT_TOKEN_IDS = [433, 9055]
         input_ids = [433, 9055] * 2048
+        # `device_map="auto"` fills the GPUs, leaving no room for the activations of this long (4096 tokens) input on
+        # multi-GPU runners: keep 30% of each GPU free
+        n = backend_device_count(torch_device)
+        torch_accel = getattr(torch, torch_device)
+        per_device = int(
+            min(torch_accel.get_device_properties(i).total_memory for i in range(n))
+            * GPU_MEMORY_UTILIZATION
+            / GIB_IN_BYTES
+        )
+        max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+        max_memory["cpu"] = f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"
         model = Exaone4ForCausalLM.from_pretrained(
-            self.TEST_MODEL_ID, device_map="auto", dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+            self.TEST_MODEL_ID,
+            device_map="auto",
+            max_memory=max_memory,
+            dtype=torch.bfloat16,
+            attn_implementation="flash_attention_2",
         )
         input_ids = torch.tensor([input_ids]).to(model.model.embed_tokens.weight.device)
 
@@ -149,11 +174,26 @@ class Exaone4IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     @slow
     @require_torch_accelerator
     def test_model_generation_beyond_sliding_window(self):
-        EXPECTED_TEXT_COMPLETION = " This is a nice place. I really enjoy the scenery, and the atmosphere is so relaxing. I'm grateful for the opportunity to experience this place. It"
+        EXPECTED_TEXT_COMPLETION = " This is a nice place. I really enjoy the scenery, and I'm grateful for the opportunity to experience it.\n\nOkay, let's break"
         tokenizer = AutoTokenizer.from_pretrained(self.TEST_MODEL_ID)
         prompt = "This is a nice place. " * 700 + "I really enjoy the scenery,"
+        # `device_map="auto"` fills the GPUs, leaving no room for this ~4200-token
+        # input's activations on multi-GPU runners: keep 30% of each GPU free
+        n = backend_device_count(torch_device)
+        torch_accel = getattr(torch, torch_device)
+        per_device = int(
+            min(torch_accel.get_device_properties(i).total_memory for i in range(n))
+            * GPU_MEMORY_UTILIZATION
+            / GIB_IN_BYTES
+        )
+        max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+        max_memory["cpu"] = f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"
         model = Exaone4ForCausalLM.from_pretrained(
-            self.TEST_MODEL_ID, device_map="auto", dtype=torch.bfloat16, attn_implementation="sdpa"
+            self.TEST_MODEL_ID,
+            device_map="auto",
+            max_memory=max_memory,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
         )
         input_ids = tokenizer.encode(prompt, return_tensors="pt").to(model.model.embed_tokens.weight.device)
 

@@ -19,9 +19,9 @@ import unittest
 from transformers import is_torch_available
 from transformers.testing_utils import require_torch, require_torch_accelerator, slow, torch_device
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...generation.test_utils import assert_similar_generate_outputs
-from ...test_modeling_common import ids_tensor
 
 
 if is_torch_available():
@@ -191,6 +191,10 @@ class BloomModelTest(CausalLMModelTest, unittest.TestCase):
 
     @unittest.skip("Bloom needs a 2D attention for alibi")
     def test_custom_4d_attention_mask(self):
+        pass
+
+    @unittest.skip(reason="To support alibi, we are forced to create a mask in all cases")
+    def test_sdpa_can_dispatch_on_flash(self):
         pass
 
     def test_generate_static_cache_without_attention_mask(self):

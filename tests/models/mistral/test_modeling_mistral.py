@@ -273,7 +273,7 @@ class MistralIntegrationTest(unittest.TestCase):
         if attn_implementation == "eager":
             input_text = input_text[:1]
 
-        tokenizer = AutoTokenizer.from_pretrained(model_id, padding="left")
+        tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left")
         tokenizer.pad_token_id = tokenizer.eos_token_id
         inputs = tokenizer(input_text, padding=True, return_tensors="pt").to(torch_device)
 

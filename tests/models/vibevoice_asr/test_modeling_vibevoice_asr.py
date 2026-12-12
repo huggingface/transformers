@@ -33,11 +33,12 @@ from transformers.testing_utils import (
 )
 from transformers.trainer_utils import set_seed
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_datasets_available():
