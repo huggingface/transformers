@@ -1524,12 +1524,22 @@ class Wav2Vec2BaseModelOutput(ModelOutput):
 
             Attentions weights after the attention softmax, used to compute the weighted average in the self-attention
             heads.
+        attention_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            Mask of valid frames in `last_hidden_state`, returned when a right-padded input mask is provided and
+            `output_attention_mask=True`.
     """
 
     last_hidden_state: torch.Tensor | None = None
     extract_features: torch.Tensor | None = None
     hidden_states: tuple[torch.Tensor, ...] | None = None
     attentions: tuple[torch.Tensor, ...] | None = None
+    attention_mask: torch.Tensor | None = None
+
+    def to_tuple(self) -> tuple:
+        if self.attention_mask is None:
+            return super().to_tuple()
+        # Hidden states and attentions can be captured after the forward pass.
+        return tuple(self[key] for key in self if key != "attention_mask") + (self.attention_mask,)
 
 
 @dataclass
