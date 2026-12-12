@@ -1006,6 +1006,18 @@ def _build_checkpoint_conversion_mapping():
                 target_patterns="block_sparse_moe.router.weight",
             ),
         ],
+        "switch_transformers": [
+            WeightConverter(
+                source_patterns=["mlp.experts.expert_*.wi.weight"],
+                target_patterns="mlp.experts.up_proj",
+                operations=[MergeModulelist(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns=["mlp.experts.expert_*.wo.weight"],
+                target_patterns="mlp.experts.down_proj",
+                operations=[MergeModulelist(dim=0)],
+            ),
+        ],
         "GraniteSpeechModel": [
             WeightRenaming(source_patterns=r"^language_model.model", target_patterns="language_model"),
         ],

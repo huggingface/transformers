@@ -20,8 +20,10 @@ import torch.nn as nn
 from torch.nn import CrossEntropyLoss
 
 from ... import initialization as init
+from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
+from ...integrations import use_experts_implementation
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
@@ -162,8 +164,8 @@ class SwitchTransformersTop1Router(nn.Module):
         if self.training and self.jitter_noise > 0:
             # Multiply the token inputs by the uniform distribution - adding some noise
             hidden_states *= torch.empty_like(hidden_states).uniform_(1.0 - self.jitter_noise, 1.0 + self.jitter_noise)
-        self.classifier = self.classifier.to(self.dtype)
-        router_logits = self.classifier(hidden_states)
+        bias = self.classifier.bias.to(self.dtype) if self.classifier.bias is not None else None
+        router_logits = nn.functional.linear(hidden_states, self.classifier.weight.to(self.dtype), bias)
 
         # Apply Softmax and cast back to the original `dtype`
         router_probs = nn.functional.softmax(router_logits, dim=-1, dtype=self.dtype).to(self.input_dtype)
@@ -185,25 +187,38 @@ class SwitchTransformersDenseActDense(T5DenseActDense):
     pass
 
 
-class SwitchTransformersExperts(nn.ModuleDict):
+@use_experts_implementation(has_gate=False)
+class SwitchTransformersExperts(nn.Module):
+    """Collection of expert weights stored as 3D tensors."""
+
     def __init__(self, config: SwitchTransformersConfig):
         super().__init__()
         self.num_experts = config.num_experts
-        for idx in range(config.num_experts):
-            self[f"expert_{idx}"] = SwitchTransformersDenseActDense(config)
+        self.hidden_dim = config.d_model
+        self.intermediate_dim = config.d_ff
+        self.up_proj = nn.Parameter(torch.empty(self.num_experts, self.intermediate_dim, self.hidden_dim))
+        self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+        # The experts apply dropout after the activation, as part of `act_fn` so that every experts implementation runs it
+        self.act_fn = nn.Sequential(ACT2FN[config.dense_act_fn], nn.Dropout(config.dropout_rate))
 
-    def forward(
-        self, hidden_states: torch.Tensor, selected_experts: torch.Tensor, routing_weights: torch.Tensor
-    ) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor):
         final_hidden_states = torch.zeros_like(hidden_states)
-        expert_mask = selected_experts.permute(2, 1, 0)
+        with torch.no_grad():
+            expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1)
+            expert_mask = expert_mask.permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
 
-        expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
         for expert_idx in expert_hit:
-            idx, top_x = torch.where(expert_mask[expert_idx].squeeze(0))
-            current_state = hidden_states[None, top_x].reshape(-1, hidden_states.shape[-1])
-            current_hidden_states = self[f"expert_{expert_idx[0]}"](current_state) * routing_weights[top_x, idx, None]
-            final_hidden_states.index_add_(0, top_x, current_hidden_states.to(hidden_states.dtype))
+            expert_idx = expert_idx[0]
+            if expert_idx == self.num_experts:
+                continue
+            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            current_state = hidden_states[token_idx]
+            current_hidden_states = self.act_fn(nn.functional.linear(current_state, self.up_proj[expert_idx]))
+            current_hidden_states = nn.functional.linear(current_hidden_states, self.down_proj[expert_idx])
+            current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+            final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
+
         return final_hidden_states
 
 
@@ -216,11 +231,11 @@ class SwitchTransformersSparseMLP(nn.Module):  # inherit from mixtral
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, sequence_length, hidden_dim = hidden_states.shape
         # Route on the unflattened hidden states so that expert capacity is accounted per sequence
-        selected_experts, routing_weights, _ = self.router(hidden_states)
-        hidden_states = hidden_states.view(-1, hidden_dim)
-        selected_experts = selected_experts.view(-1, 1, self.router.num_experts)
-        routing_weights = routing_weights.view(-1, 1)
-        hidden_states = self.experts(hidden_states, selected_experts, routing_weights)
+        dispatch_mask, router_probs, _ = self.router(hidden_states)
+        # Tokens dropped by the expert capacity have an all-zero dispatch mask, so their routing weight is zero
+        top_k_index = dispatch_mask.argmax(dim=-1).view(-1, 1)
+        top_k_weights = (router_probs * dispatch_mask.sum(dim=-1, keepdim=True)).view(-1, 1)
+        hidden_states = self.experts(hidden_states.view(-1, hidden_dim), top_k_index, top_k_weights)
         hidden_states = hidden_states.reshape(batch_size, sequence_length, hidden_dim)
         return hidden_states
 
@@ -354,7 +369,7 @@ class SwitchTransformersPreTrainedModel(PreTrainedModel):
     config: SwitchTransformersConfig
     base_model_prefix = "switch_transformers"
     supports_gradient_checkpointing = True
-    _can_compile_fullgraph = False
+    _can_compile_fullgraph = True
     _no_split_modules = ["SwitchTransformersBlock"]
 
     def _init_weights(self, module):
@@ -388,13 +403,11 @@ class SwitchTransformersPreTrainedModel(PreTrainedModel):
             if module.has_relative_attention_bias:
                 init.normal_(module.relative_attention_bias.weight, mean=0.0, std=factor * ((d_model) ** -0.5))
         elif isinstance(module, SwitchTransformersSparseMLP):
-            d_model = self.config.d_model
-            key_value_proj_dim = self.config.d_kv
-            n_heads = self.config.num_heads
             init.normal_(module.router.classifier.weight, mean=0.0, std=factor * 1)
-            for idx in range(self.config.num_experts):
-                init.normal_(module.experts[f"expert_{idx}"].wi.weight, mean=0.0, std=factor * (d_model**-0.5))
-                init.normal_(module.experts[f"expert_{idx}"].wo.weight, mean=0.0, std=factor * (d_model**-0.5))
+        elif isinstance(module, SwitchTransformersExperts):
+            d_model = self.config.d_model
+            init.normal_(module.up_proj, mean=0.0, std=factor * (d_model**-0.5))
+            init.normal_(module.down_proj, mean=0.0, std=factor * (d_model**-0.5))
 
     def _shift_right(self, input_ids):
         decoder_start_token_id = self.config.decoder_start_token_id
@@ -588,6 +601,7 @@ class SwitchTransformersModel(SwitchTransformersPreTrainedModel):
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         decoder_inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor] | Seq2SeqMoEModelOutput:
         if encoder_outputs is None:
@@ -603,6 +617,7 @@ class SwitchTransformersModel(SwitchTransformersPreTrainedModel):
             cache=cache,
             encoder_hidden_states=hidden_states,
             encoder_attention_mask=attention_mask,
+            use_cache=use_cache,
             **kwargs,
         )
 
@@ -676,6 +691,7 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
         inputs_embeds: torch.Tensor | None = None,
         decoder_inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor] | Seq2SeqMoEOutput:
         if encoder_outputs is None:
@@ -700,6 +716,7 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
             cache=cache,
             encoder_hidden_states=hidden_states,
             encoder_attention_mask=attention_mask,
+            use_cache=use_cache,
             **kwargs,
         )
 
