@@ -512,6 +512,24 @@ class LogitsProcessorTest(unittest.TestCase):
         # first batch should keep two tokens, second batch would keep only 1, but due to `min_tokens_to_keep=2` keeps 2.
         self.assertListEqual((filtered_dist != 0.0).to(torch.long).sum(dim=-1).tolist(), [2, 2])
 
+    def test_min_p_keeps_top_token(self):
+        scores = torch.tensor(
+            [[1.0, 4.0, 2.0, 0.0], [4.0, 1.0, 4.0, 0.0]],
+            device=torch_device,
+        )
+
+        min_p_warp = MinPLogitsWarper(min_p=1.0, min_tokens_to_keep=1)
+
+        expected = torch.tensor(
+            [
+                [-float("inf"), 4.0, -float("inf"), -float("inf")],
+                [4.0, -float("inf"), 4.0, -float("inf")],
+            ],
+            device=torch_device,
+        )
+
+        torch.testing.assert_close(min_p_warp(None, scores), expected, rtol=0, atol=0)
+
     def test_typical_dist_warper(self):
         input_ids = None
         vocab_size = 10
