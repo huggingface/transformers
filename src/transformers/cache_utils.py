@@ -1995,7 +1995,9 @@ class Cache:
     ):
         """
         Initialize all the layers in advance (it's otherwise lazily initialized on the first `update` call).
-        This is useful for our `export` recipes, as `export` needs everything in advance.
+        This is required for `torch.export()` and whenever prefill itself runs inside a compiled region (for example
+        `torch.compile(..., backend="tpu")`), so that cache tensors and `cumulative_length` are already allocated on
+        the target `device` and `dtype` before tracing.
         """
         # To allow different num_heads and head_dim depending on layers, we accept lists
         if isinstance(num_heads, int):
@@ -2005,11 +2007,11 @@ class Cache:
 
         if len(num_heads) != len(self.layers):
             raise ValueError(
-                f"`num_head` was provided as a list of length {len(num_heads)}, but the Cache currently has {len(self.layers)} layers"
+                f"`num_heads` was provided as a list of length {len(num_heads)}, but the Cache currently has {len(self.layers)} layers"
             )
         if len(head_dim) != len(self.layers):
             raise ValueError(
-                f"`head_dim` was provided as a list of length {len(num_heads)}, but the Cache currently has {len(self.layers)} layers"
+                f"`head_dim` was provided as a list of length {len(head_dim)}, but the Cache currently has {len(self.layers)} layers"
             )
 
         for layer, layer_num_heads, layer_head_dim in zip(self.layers, num_heads, head_dim):
@@ -2396,6 +2398,12 @@ class StaticCache(Cache):
     """
     Static Cache class to be used with `torch.compile(model)` and `torch.export()`. It will check the `config`
     for potential hybrid cache structure, and initialize each layer accordingly.
+
+    By default, each layer lazily allocates its key/value buffers and moves its scalar `cumulative_length` tensor to
+    the model's device on the first `update()` call. If you pass a newly constructed `StaticCache` directly into
+    `torch.export()` or into a compiled prefill region (for example `torch.compile(model, backend="tpu")`), call
+    `cache.early_initialization(batch_size, num_heads, head_dim, dtype, device)` beforehand so all cache tensors and
+    `cumulative_length` are already on the target device.
 
     See `Cache` for details on common methods that are implemented by all cache classes.
 
