@@ -4102,6 +4102,45 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(torch.all(is_close))
 
+    @parameterized.expand(
+        [
+            ("single_beam_two_eos", 1, [4, 1], [4]),
+            ("two_beams_one_eos", 2, [4], [1, 4]),
+            ("two_beams_two_eos", 2, [4, 1], [1, 3, 4]),
+        ]
+    )
+    def test_top_h_min_tokens_in_generate(self, _, num_beams, eos_ids, expected_ids):
+        config = AutoConfig.for_model(
+            "gpt2",
+            vocab_size=6,
+            n_positions=8,
+            n_embd=8,
+            n_layer=1,
+            n_head=1,
+            bos_token_id=2,
+            eos_token_id=eos_ids,
+            pad_token_id=5,
+        )
+        model = GPT2LMHeadModel(config).to(torch_device).eval()
+
+        # Use a steep distribution with a different token-ID order from its probability ranking.
+        def fixed_scores(input_ids, scores):
+            return scores.new_tensor([0.004, 0.016, 0.003, 0.010, 0.960, 0.007]).log().expand_as(scores)
+
+        output = model.generate(
+            torch.tensor([[2]], device=torch_device),
+            do_sample=True,
+            num_beams=num_beams,
+            top_h=0.3,
+            top_k=0,
+            max_new_tokens=1,
+            logits_processor=LogitsProcessorList([fixed_scores]),
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+        kept_ids = [row.nonzero(as_tuple=True)[0].tolist() for row in output.scores[0].isfinite()]
+        self.assertEqual(kept_ids, [expected_ids] * num_beams)
+
     @slow
     def test_TopH_example_integration(self):
         tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-3B")
