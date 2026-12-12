@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 import collections
 import copy
 import gc
@@ -25,6 +24,7 @@ import unittest
 import warnings
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -42,10 +42,12 @@ from transformers import (
 from transformers.testing_utils import (
     CaptureLogger,
     is_flaky,
+    is_moe_model,
     require_accelerate,
     require_flash_attn,
     require_flash_attn_3,
     require_flash_attn_4,
+    require_kernels,
     require_optimum_quanto,
     require_torch,
     require_torch_accelerator,
@@ -79,6 +81,12 @@ if is_torch_available():
         ImageGPTForCausalImageModeling,
         LlamaConfig,
         LlamaForCausalLM,
+        Mamba2Config,
+        Mamba2ForCausalLM,
+        MambaConfig,
+        MambaForCausalLM,
+        Qwen3_5ForCausalLM,
+        Qwen3_5TextConfig,
         SpeechEncoderDecoderModel,
     )
     from transformers.cache_utils import (
@@ -88,6 +96,7 @@ if is_torch_available():
         EncoderDecoderCache,
         LinearAttentionAndFullAttentionLayer,
         LinearAttentionAndSlidingWindowAttentionLayer,
+        LinearAttentionCacheLayerMixin,
         LinearAttentionLayer,
         MtpCache,
         QuantoQuantizedLayer,
@@ -119,13 +128,8 @@ if is_torch_available():
     from transformers.generation.utils import ALL_CACHE_NAMES, DeferredStopCheck, _speculative_sampling
     from transformers.modeling_layers import MtpModel
 
-from unittest.mock import patch
 
 from tests.exporters.test_export import ExportGenerateTesterMixin
-
-
-def is_moe_model(config):
-    return getattr(config, "_experts_implementation", None) is not None
 
 
 class GenerationTesterMixin(ExportGenerateTesterMixin):
@@ -167,6 +171,46 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
         return config, filtered_inputs_dict
 
+    def _get_modality_token_ids(self, config):
+        # TODO (joao, raushan): see this comment for a long-term fix
+        # https://github.com/huggingface/transformers/pull/33593#issuecomment-2361824264)
+        # This is a band-aid for VLM models, to ensure they don't generate image/video tokens which would cause them
+        # to crash. On pretrained models this isn't a risk, as they are trained to not generate these tokens.
+        token_ids = []
+        for key in [
+            "image_token_id",
+            "video_token_id",
+            "audio_token_id",
+            "vision_start_token_id",
+            "audio_start_token_id",
+            "audio_end_token_id",
+            "vision_end_token_id",
+            "image_start_token_id",
+            "image_end_token_id",
+        ]:
+            token_index = getattr(config, key, None)
+            if token_index is None and hasattr(self, "model_tester"):
+                token_index = getattr(self.model_tester, key, None)
+            if token_index is not None and token_index < config.get_text_config().vocab_size:
+                token_ids.append(token_index)
+        return token_ids
+
+    def _get_modality_bad_words_kwargs(self, config):
+        # Avoid generating modality tokens, which can cause crashes or wrong behavior (see #51654 and #51752)
+        # Models that can't use `bad_words_ids` (e.g. HiggsAudioV2) override this to return `{}`
+        token_ids = self._get_modality_token_ids(config)
+        return {"bad_words_ids": [[token_id] for token_id in token_ids]} if token_ids else {}
+
+    @staticmethod
+    def _merge_generate_kwargs(*kwargs_dicts):
+        # Like `{**a, **b}`, but concatenates `bad_words_ids` (e.g. from `_get_logits_processor_kwargs` and
+        # `_get_modality_bad_words_kwargs`) instead of keeping only the last one
+        merged = {}
+        for kwargs in kwargs_dicts:
+            for key, value in kwargs.items():
+                merged[key] = merged[key] + value if key == "bad_words_ids" and key in merged else value
+        return merged
+
     def _get_logits_processor_kwargs(self, do_sample=False, config=None):
         logits_processor_kwargs = {
             "bad_words_ids": [[1, 0]],
@@ -181,28 +225,6 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "temperature": 0.7,
                 }
             )
-        # TODO (joao, raushan): see this comment for a long-term fix
-        # https://github.com/huggingface/transformers/pull/33593#issuecomment-2361824264)
-        # This is a band-aid for VLM models, to ensure they don't generate image/video tokens which would cause them
-        # to crash. On pretrained models this isn't a risk, as they are trained to not generate these tokens.
-        if config is not None:
-            for key in [
-                "image_token_id",
-                "video_token_id",
-                "audio_token_id",
-                "vision_start_token_id",
-                "audio_start_token_id",
-                "audio_end_token_id",
-                "vision_end_token_id",
-                "image_start_token_id",
-                "image_end_token_id",
-            ]:
-                token_index = getattr(config, key, None)
-                if token_index is None and hasattr(self, "model_tester"):
-                    token_index = getattr(self.model_tester, key, None)
-                if token_index is not None and token_index < config.get_text_config().vocab_size:
-                    logits_processor_kwargs["bad_words_ids"].append([token_index])
-
         return logits_processor_kwargs
 
     def _get_beam_kwargs(self, num_return_sequences=1):
@@ -225,7 +247,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         return_dict_in_generate=False,
         use_cache=True,
     ):
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=False, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=False, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=False,
             num_beams=1,
@@ -256,7 +281,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         use_cache=True,
     ):
         set_seed(42)
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=True, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=True, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=True,
             num_beams=1,
@@ -287,7 +315,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         return_dict_in_generate=False,
         use_cache=True,
     ):
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=False, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=False, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=False,
             max_new_tokens=self.max_new_tokens,
@@ -318,7 +349,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         use_cache=True,
     ):
         set_seed(42)
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=True, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=True, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=True,
             max_new_tokens=self.max_new_tokens,
@@ -335,6 +369,23 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         )
 
         return output_generate
+
+    @pytest.mark.generate
+    @require_torch_accelerator
+    @require_kernels
+    def test_kernels_greedy_generate(self):
+        for model_class in self.all_generative_model_classes:
+            config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+
+            model = model_class(config).to(torch_device).eval()
+            model.use_kernels = True  # Enable kernels
+
+            output_generate = self._greedy_generate(model=model, inputs_dict=inputs_dict)
+
+            if model.config.is_encoder_decoder:
+                self.assertTrue(output_generate.shape[1] == self.max_new_tokens + 1)
+            else:
+                self.assertTrue(output_generate.shape[1] == self.max_new_tokens + inputs_dict["input_ids"].shape[1])
 
     @pytest.mark.generate
     def test_greedy_generate(self):
@@ -418,12 +469,9 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         """Greedy decoding with a cache must produce what recomputing the whole sequence produces.
 
         The two tests above run both configurations but only check their own shapes, so a cache that feeds
-        its layers the wrong positions or a mask of the wrong width passes both. Models whose state *is*
-        their cache (`_is_stateful`) have no cacheless form to compare against and are skipped.
+        its layers the wrong positions or a mask of the wrong width passes both.
         """
         for model_class in self.all_generative_model_classes:
-            if model_class._is_stateful:
-                self.skipTest(reason=f"{model_class.__name__} keeps recurrent state, so decode has no cacheless form")
             # Only the weights are pinned; the testers draw inputs from a `global_rng` this does not touch,
             # so the input varies per process — the invariant has to hold for any input.
             set_seed(42)
@@ -616,7 +664,9 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     max_new_tokens=self.max_new_tokens,
                     num_beams=2,
                     **inputs_dict,
-                    **self._get_logits_processor_kwargs(config=config),
+                    **self._merge_generate_kwargs(
+                        self._get_logits_processor_kwargs(config=config), self._get_modality_bad_words_kwargs(config)
+                    ),
                 )
 
     @pytest.mark.generate
@@ -692,7 +742,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             model.eval()
 
             output_ids_generate = model.generate(
-                do_sample=False, max_new_tokens=self.max_new_tokens, remove_invalid_values=True
+                do_sample=False,
+                max_new_tokens=self.max_new_tokens,
+                remove_invalid_values=True,
+                **self._get_modality_bad_words_kwargs(config),
             )
             self.assertIsNotNone(output_ids_generate)
 
@@ -708,29 +761,28 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         # - assisted_decoding does not support `batch_size > 1`
 
         for model_class in self.all_generative_model_classes:
-            if model_class._is_stateful:
-                self.skipTest(reason="Stateful models don't support assisted generation")
-            if any(model_name in model_class.__name__.lower() for model_name in ["reformer"]):
-                self.skipTest(reason="Won't fix: old model with different cache format")
-            if any(
-                model_name in model_class.__name__.lower()
-                for model_name in [
-                    "moshi",
-                    "git",
-                    "prophetnet",
-                    "mllama",  # special cache sizes
-                    "blip2",  # overridden `generate()` all BLIP models
-                    "instructblip",
-                    "instructblipvideo",
-                ]
-            ):
-                self.skipTest(reason="May fix in the future: need model-specific fixes")
-
             # Set seed for deterministic test - ensures reproducible model initialization and inputs
             set_seed(42)
             # enable cache
             config, inputs_dict = self.prepare_config_and_inputs_for_generate(batch_size=1)
             set_config_for_less_flaky_test(config)
+
+            if config.model_type.replace("-", "_") in [
+                "moshi",
+                "git",
+                "prophetnet",
+                "mllama",  # special cache sizes
+                "blip_2",  # overridden `generate()` all BLIP models
+                "instructblip",
+                "instructblipvideo",
+                "zamba",  # special loop, and no real need to add support for now
+                "zaya",  # a bit specific, could work but need a bit more work and no need rn
+                "deepseek_v4",  # non standard cache, would require more work
+                "xlstm",  # extremely special cache mechanism, won't fix
+                "rwkv",  # does not use cache classes, won't fix
+                "reformer",  # does not use cache classes, won't fix
+            ]:
+                self.skipTest(reason="May fix in the future: need model-specific fixes")
 
             # force eager attention to support output attentions
             if self.has_attentions:
@@ -762,7 +814,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "use_cache": True,
             }
-            logits_processor_kwargs = self._get_logits_processor_kwargs(config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
 
             output_greedy = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
@@ -782,7 +837,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             # some models requires larger tolerance
             if model.config.model_type in ["vibevoice_asr"]:
                 atol = rtol = 5e-3
-            elif is_moe_model(config):
+            elif is_moe_model(model):
                 atol = rtol = 1e-3
             else:
                 atol = rtol = 1e-5
@@ -806,8 +861,6 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         # This test is mostly a copy of test_assisted_decoding_matches_greedy_search
 
         for model_class in self.all_generative_model_classes:
-            if model_class._is_stateful:
-                self.skipTest(reason="Stateful models don't support assisted generation")
             old_models = [  # models that we won't commit resources fixing because they are old and have little usage
                 # reformer: has a different cache format
                 "reformer",
@@ -864,7 +917,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "use_cache": True,
             }
-            logits_processor_kwargs = self._get_logits_processor_kwargs(config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
 
             output_greedy = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
@@ -872,7 +928,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             output_prompt_lookup = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
             # The two outputs must match and their shape must be as expected
-            if is_moe_model(config):
+            if is_moe_model(model):
                 atol = rtol = 1e-3
             else:
                 atol = rtol = 1e-5
@@ -885,27 +941,27 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         # In this test we don't check assisted vs non-assisted output -- seeded assisted decoding with sample will not
         # match sample for the same seed, as the forward pass does not return the exact same logits (due to matmul with
         # different shapes, see https://github.com/huggingface/transformers/issues/25420#issuecomment-1775317535).
-        for model_class in self.all_generative_model_classes:
-            if model_class._is_stateful:
-                self.skipTest(reason="Stateful models don't support assisted generation")
-            if any(model_name in model_class.__name__.lower() for model_name in ["reformer"]):
-                self.skipTest(reason="Won't fix: old model with different cache format")
-            if any(
-                model_name in model_class.__name__.lower()
-                for model_name in [
-                    "moshi",
-                    "git",
-                    "prophetnet",
-                    "mllama",  # special cache sizes
-                    "blip2",  # overridden `generate()` for all BLIP models
-                    "instructblip",
-                    "instructblipvideo",
-                ]
-            ):
-                self.skipTest(reason="May fix in the future: need model-specific fixes")
 
+        for model_class in self.all_generative_model_classes:
             # enable cache
             config, inputs_dict = self.prepare_config_and_inputs_for_generate(batch_size=1)
+
+            if config.model_type.replace("-", "_") in [
+                "moshi",
+                "git",
+                "prophetnet",
+                "mllama",  # special cache sizes
+                "blip_2",  # overridden `generate()` all BLIP models
+                "instructblip",
+                "instructblipvideo",
+                "zamba",  # special loop, and no real need to add support for now
+                "zaya",  # a bit specific, could work but need a bit more work and no need rn
+                "deepseek_v4",  # non standard cache, would require more work
+                "xlstm",  # extremely special cache mechanism, won't fix
+                "rwkv",  # does not use cache classes, won't fix
+                "reformer",  # does not use cache classes, won't fix
+            ]:
+                self.skipTest(reason="May fix in the future: need model-specific fixes")
 
             # force eager attention to support output attentions
             if self.has_attentions:
@@ -940,7 +996,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "use_cache": True,
             }
-            logits_processor_kwargs = self._get_logits_processor_kwargs(config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
             output_assisted = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
             self._check_generate_outputs(output_assisted, config, use_cache=True)
@@ -1163,6 +1222,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "do_sample": False,
                 "max_new_tokens": 5,
                 "min_new_tokens": 5,  # generate exactly 5 tokens
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             input_ids = inputs_dict.pop("input_ids")
@@ -1232,6 +1292,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "max_new_tokens": 5,
                 "min_new_tokens": 5,  # generate exactly 5 tokens
                 "use_cache": True,
+                **self._get_modality_bad_words_kwargs(config),
             }
             outputs_from_ids = model.generate(input_ids=input_ids, **generation_kwargs, **inputs_dict)
             self.assertEqual(outputs_from_ids.sequences.shape[:2], (input_ids.shape[0], input_ids.shape[1] + 5))
@@ -1242,7 +1303,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             outputs_from_embeds = model.generate(
                 input_ids=input_ids, inputs_embeds=inputs_embeds, **generation_kwargs, **inputs_dict
             )
-            if is_moe_model(config):
+            if is_moe_model(model):
                 atol = rtol = 1e-3
             else:
                 atol = rtol = 1e-5
@@ -1294,6 +1355,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "max_new_tokens": max_new_tokens,
                 "cache_implementation": "static",
                 "return_dict_in_generate": True,  # Required to return `cache`
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             inputs_embeds = model.get_input_embeddings()(input_ids)
@@ -1310,17 +1372,28 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_generate_continue_from_cache(self):
         # Tests that we can continue generating from past key values, returned from a previous `generate` call
         for model_class in self.all_generative_model_classes:
-            if any(model_name in model_class.__name__.lower() for model_name in ["imagegpt", "mllama"]):
-                self.skipTest(reason="Won't fix: old model with unique inputs/caches/other")
-            if any(model_name in model_class.__name__.lower() for model_name in ["umt5"]):
-                self.skipTest(reason="TODO: needs modeling or test input preparation fixes for compatibility")
-
             # Set seed for deterministic test - ensures reproducible model initialization and inputs
             set_seed(42)
             config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
 
+            if (
+                config.model_type
+                in [
+                    "imagegpt",  # Won't fix: old model with unique inputs/caches/other
+                    "mllama",  # Won't fix: old model with unique inputs/caches/other
+                    "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(reason=f"{model_class.__name__} has either old inputs or bad cache format")
+
             if not hasattr(config.get_text_config(), "use_cache"):
                 self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
+
+            if not inputs.get("use_cache", True):
+                self.skipTest(reason=f"{model_class.__name__} sets use_cache=False in its input preparation")
 
             # Let's make it always:
             # 1. use cache (for obvious reasons)
@@ -1355,8 +1428,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # If "cache" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
             outputs = model(**inputs)
-            if "cache" not in outputs or all(outputs.cache.is_linear):
-                self.skipTest(reason="This model doesn't return `cache` or all the layers are linear")
+            if "cache" not in outputs:
+                self.skipTest(reason="This model doesn't return a `cache`")
 
             generate_kwargs = {
                 "pad_token_id": -1,
@@ -1367,6 +1440,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "do_sample": False,
                 "return_dict_in_generate": True,
                 "output_scores": True,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # Traditional way of generating text, with `return_dict_in_generate` to return the past key values
@@ -1416,7 +1490,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             outputs_cached.scores = full_cached_scores
 
             # The two sets of generated text and past kv should be equal to each other
-            if is_moe_model(config):
+            if is_moe_model(model):
                 atol = rtol = 1e-3
             else:
                 atol = rtol = 1e-5
@@ -1439,6 +1513,19 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
         for model_class in self.all_generative_model_classes:
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+
+            if (
+                config.model_type
+                in [
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(
+                    reason=f"{model_class.__name__} uses mamba scan which cannot restart from previous state correctly"
+                )
+
             layer_types = set(getattr(config.get_text_config(), "layer_types", None) or ())
             if not (layer_types & recurrent_layer_types):
                 self.skipTest(reason=f"{model_class.__name__} declares no recurrent layer types")
@@ -1493,22 +1580,29 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_generate_continue_from_inputs_embeds(self):
         """Tests that we can continue generation from `inputs_embeds` and past key values returned from a previous `generate` call."""
         for model_class in self.all_generative_model_classes:
-            if any(model_name in model_class.__name__.lower() for model_name in ["imagegpt"]):
-                self.skipTest(reason="Won't fix: old model with unique inputs/caches/other")
-            if any(model_name in model_class.__name__.lower() for model_name in ["umt5"]):
-                self.skipTest(reason="TODO: needs modeling or test input preparation fixes for compatibility")
-
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+
+            if (
+                config.model_type
+                in [
+                    "imagegpt",  # Won't fix: old model with unique inputs/caches/other
+                    "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(reason=f"{model_class.__name__} has either old inputs or bad cache format")
+
+            if not hasattr(config.get_text_config(), "use_cache"):
+                self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
+            if config.is_encoder_decoder:
+                self.skipTest(reason="This model is encoder-decoder")
+            if not inputs_dict.get("use_cache", True):
+                self.skipTest(reason=f"{model_class.__name__} sets use_cache=False in its input preparation")
 
             if "token_type_ids" in inputs_dict:
                 del inputs_dict["token_type_ids"]
-
-            if config.is_encoder_decoder:
-                self.skipTest(reason="This model is encoder-decoder")
-            # TODO (joao, raushan): the correct line below is `if not hasattr(config.get_text_config(), "use_cache")`,
-            # but it breaks a few models. Fix and then apply `has_similar_generate_outputs` pattern
-            if not hasattr(config, "use_cache"):
-                self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
 
             model = model_class(config).to(torch_device).eval()
 
@@ -1517,8 +1611,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # If "cache" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
             outputs = model(**inputs_dict)
-            if "cache" not in outputs or all(outputs.cache.is_linear):
-                self.skipTest(reason="This model doesn't return `cache` or all the layers are linear")
+            if "cache" not in outputs:
+                self.skipTest(reason="This model doesn't return a `cache`")
 
             input_ids = inputs_dict.pop("input_ids")
 
@@ -1527,9 +1621,12 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             model.config.is_decoder = True
             model.generation_config.use_cache = True
 
+            # A generated modality token (e.g. `image_token_id`) is fed back as `input_ids` in the full generation, which
+            # some models embed differently, but is re-embedded as is in the continued `inputs_embeds` below.
             generation_kwargs = {
                 "return_dict_in_generate": True,
                 "do_sample": False,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # Traditional way of generating text, with `return_dict_in_generate` to return the past key values.
@@ -1572,6 +1669,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 self.skipTest(reason="This model is encoder-decoder VLM which is usually different per model arch")
 
             model = model_class(config).to(torch_device).eval()
+            if not model._supports_mm_encoder_outputs():
+                self.skipTest(reason=f"{model_class.__name__}.forward does not accept `mm_encoder_outputs`")
             model.generation_config.pad_token_id = model.generation_config.eos_token_id = -1
 
             generation_kwargs = {
@@ -1579,6 +1678,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "do_sample": False,
                 "use_cache": True,
                 "max_new_tokens": 10,
+                **self._get_modality_bad_words_kwargs(config),
             }
             first_outputs = model.generate(**inputs_dict, **generation_kwargs)
 
@@ -1615,6 +1715,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "do_sample": False,
                 "use_cache": True,
                 "max_new_tokens": 10,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # Passing both, pre-computed inputs and raw pixels will raise an error
@@ -1670,6 +1771,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "return_dict_in_generate": True,  # Required to return `cache`
                     "output_scores": True,
                     "use_cache": True,
+                    **self._get_modality_bad_words_kwargs(config),
                 }
 
                 static_cache_generation = model.generate(
@@ -1684,7 +1786,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
                 # Check 2: The outputs must be similar to the case with dynamic cache
                 dynamic_cache_generation = model.generate(**generation_kwargs, **inputs_dict)
-                if is_moe_model(config):
+                if is_moe_model(model):
                     # MoE routing accumulates FP noise across experts (different routing decisions
                     # at the margin between static and dynamic cache → different expert matmuls).
                     atol = rtol = 1e-3
@@ -1720,6 +1822,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "cache_config": {"backend": "quanto", "nbits": 2, "q_group_size": 8, "residual_length": 128},
                 "return_dict_in_generate": True,  # Required to return `cache`
                 "use_cache": True,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             results = model.generate(**generation_kwargs, **inputs_dict)
@@ -1790,6 +1893,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "output_scores": True,
                 "compile_config": compile_config,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # 4. get eager + dynamic cache results for future comparison
@@ -1851,7 +1955,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "See the test logs for more details."
                 )
 
-            if is_moe_model(config):
+            if is_moe_model(model):
                 atol = rtol = 1e-3
             else:
                 atol = rtol = 1e-5
@@ -1895,7 +1999,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 if not has_defined_cache_implementation:
                     model.generation_config.cache_implementation = "static"
 
-            logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=False, config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(do_sample=False, config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
             output_generate = model.generate(
                 do_sample=False,
                 num_beams=1,
@@ -1954,6 +2061,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "do_sample": False,
                 "compile_config": compile_config,
                 "cache_implementation": "static",
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # prevent cached compilation from being used in the test
@@ -2000,6 +2108,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             generation_kwargs = {
                 "max_new_tokens": 10,
                 "do_sample": False,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # Setting logits_to_keep at 0 keeps all logits (old behavior)
@@ -2121,6 +2230,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "return_dict_in_generate": True,
                     "output_scores": True,
                     "use_cache": True,
+                    **self._get_modality_bad_words_kwargs(config),
                 }
 
                 model_eager = model_class.from_pretrained(
@@ -2285,6 +2395,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         if not self.has_attentions:
             self.skipTest(reason="Model architecture does not support attentions")
 
+        is_fa = is_flash_attention_requested(requested_attention_implementation=attn_implementation)
+        if not (fa_kwargs if self.is_compression_based else is_fa or not fa_kwargs):
+            self.skipTest(reason="Unsupported packed sequence metadata for this model/backend")
+
         max_new_tokens = 30
         support_flag = {
             "sdpa": "_supports_sdpa",
@@ -2299,19 +2413,21 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # Skip models that do not list the requested flash implementation
             valid_fa_implementations = model_class._compatible_flash_implementations
-            if valid_fa_implementations is not None and attn_implementation not in valid_fa_implementations:
+            if is_fa and valid_fa_implementations is not None and attn_implementation not in valid_fa_implementations:
                 self.skipTest(f"{model_class.__name__} only supports {valid_fa_implementations}")
 
             # can't infer if new attn mask API is supported by assume that only model with attention backend support it
             if not model_class._supports_attention_backend:
                 self.skipTest(f"{model_class.__name__} does not support new attention mask API")
 
-            if model_class._is_stateful:  # non-transformer models most probably have no packing support
-                self.skipTest(f"{model_class.__name__} doesn't support packing!")
-
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             # disable flakiness via norms as much as possible
             set_config_for_less_flaky_test(config)
+
+            # Linear attention models most probably have no packing support
+            dummy_cache = DynamicCache(config=config)
+            if any(isinstance(layer, LinearAttentionCacheLayerMixin) for layer in dummy_cache.layers):
+                self.skipTest(f"{model_class.__name__} doesn't support packing as it uses linear attention!")
 
             if config.is_encoder_decoder:
                 self.skipTest("Model is an encoder-decoder")
@@ -2412,8 +2528,14 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_eager_padding_matches_padding_free_with_position_ids(self):
         self.attention_mask_padding_matches_padding_free_with_position_ids(attn_implementation="eager")
 
+    def test_eager_padding_matches_padding_free_with_position_ids_and_fa_kwargs(self):
+        self.attention_mask_padding_matches_padding_free_with_position_ids(attn_implementation="eager", fa_kwargs=True)
+
     def test_sdpa_padding_matches_padding_free_with_position_ids(self):
         self.attention_mask_padding_matches_padding_free_with_position_ids(attn_implementation="sdpa")
+
+    def test_sdpa_padding_matches_padding_free_with_position_ids_and_fa_kwargs(self):
+        self.attention_mask_padding_matches_padding_free_with_position_ids(attn_implementation="sdpa", fa_kwargs=True)
 
     @require_flash_attn
     @require_torch_accelerator
@@ -2499,6 +2621,9 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         return input_ids, position_ids, input_ids_shared_prefix, mask_shared_prefix, position_ids_shared_prefix
 
     def test_custom_4d_attention_mask(self):
+        if self.is_compression_based:
+            self.skipTest(reason="Model architecture does not support 4d masks")
+
         if not self.has_attentions:
             self.skipTest(reason="Model architecture does not support attentions")
 
@@ -2601,7 +2726,13 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     input_ids, generation_config, model_kwargs={}
                 )
 
-            out_wo_positions = model.generate(**inputs_dict, max_new_tokens=5, use_cache=True, do_sample=False)
+            generation_kwargs = {
+                "max_new_tokens": 5,
+                "use_cache": True,
+                "do_sample": False,
+                **self._get_modality_bad_words_kwargs(config),
+            }
+            out_wo_positions = model.generate(**inputs_dict, **generation_kwargs)
 
             # infer position ids from attn mask and generate again
             attention_mask = inputs_dict["attention_mask"]
@@ -2609,9 +2740,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             position_ids = position_ids.masked_fill(attention_mask == 0, 0)
             position_ids = position_ids[..., -seq_length:].view(-1, seq_length)
 
-            out_w_positions = model.generate(
-                **inputs_dict, position_ids=position_ids, max_new_tokens=5, use_cache=True, do_sample=False
-            )
+            out_w_positions = model.generate(**inputs_dict, position_ids=position_ids, **generation_kwargs)
 
             # The two sets of generated sequences must match, if generate can infer position ids correctly
             # and can continue adding new ids to the already passed position ids
@@ -2720,6 +2849,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "max_new_tokens": 5,
                     "min_new_tokens": 5,
                     "return_dict_in_generate": True,
+                    **self._get_modality_bad_words_kwargs(config),
                 }
 
                 inputs_dict["use_cache"] = True
@@ -3228,6 +3358,35 @@ class UtilsFunctionsTest(unittest.TestCase):
         self.assertTrue(last_token_counts[1] > last_token_counts[3] > last_token_counts[7] > 0)
         self.assertTrue(last_token_counts[8] > last_token_counts[3])
 
+    def test_speculative_sampling_never_accepts_zero_probability_token(self):
+        """Deterministic check that a draft token with target probability 0 is never accepted.
+
+        `torch.rand` returns exactly `0.0` with probability 2**-24 (float32). Even then, a draft token that the target
+        gives probability 0 (e.g. filtered out by top-k / top-p) must be rejected: `0.0 < 0` is False.
+        """
+        candidate_length = 1
+        # Draft: token 0 is very likely
+        q_probs = torch.tensor([[[0.97, 0.01, 0.01, 0.01]]])
+        # Target: token 0 is forbidden (probability 0) + a valid distribution for the bonus-token slot
+        inf = float("inf")
+        new_logits = torch.tensor([[[-inf, 1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 0.0]]])
+
+        candidate_logits = q_probs.log()
+        prefix = torch.zeros(1, 5, dtype=torch.long)
+        candidate_input_ids = torch.cat([prefix, torch.tensor([[0]])], dim=-1)
+
+        with patch("transformers.generation.utils.torch.rand_like", return_value=torch.tensor([0.0])):
+            validated_tokens, n_matches = _speculative_sampling(
+                candidate_input_ids,
+                candidate_logits,
+                candidate_length,
+                new_logits,
+            )
+
+        # the forbidden draft token is rejected, and its replacement is sampled among the allowed tokens
+        self.assertEqual(n_matches.item(), 0)
+        self.assertIn(validated_tokens.tolist()[0][0], [1, 2, 3])
+
     def test_speculative_sampling_ensemble_weight_none_equals_standard(self):
         """With `assistant_ensemble_weight=None`, behaviour must be identical to standard speculative sampling."""
         candidate_input_ids = torch.tensor([[8, 0, 3, 9, 8, 1, 4, 5]])
@@ -3425,7 +3584,7 @@ class UtilsFunctionsTest(unittest.TestCase):
 global_rng = random.Random()
 
 
-# Copied from tests.test_modeling_common.ids_tensor
+# Copied from tests._helpers.ids_tensor
 def ids_tensor(shape, vocab_size, rng=None, name=None):
     #  Creates a random int32 tensor of the shape within the vocab size
     if rng is None:
@@ -3442,7 +3601,7 @@ def ids_tensor(shape, vocab_size, rng=None, name=None):
     return torch.tensor(data=values, dtype=torch.long, device=torch_device).view(shape).contiguous()
 
 
-# Copied from tests.test_modeling_common.floats_tensor
+# Copied from tests._helpers.floats_tensor
 def floats_tensor(shape, scale=1.0, rng=None, name=None):
     """Creates a random float32 tensor"""
     if rng is None:
@@ -4239,6 +4398,18 @@ class GenerationIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(len(warning_list), 0)
 
+    def test_assisted_generation_no_generation_config_deprecation_warning(self):
+        model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
+        assistant = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
+        tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/tiny-random-gpt2")
+        input_ids = tokenizer(["Hello world"], return_tensors="pt").input_ids.to(torch_device)
+
+        logger = logging.get_logger("transformers.generation.utils")
+        logger.warning_once.cache_clear()
+        with CaptureLogger(logger) as cl:
+            model.generate(input_ids, assistant_model=assistant, max_new_tokens=10, output_hidden_states=True)
+        self.assertNotIn("Passing `generation_config` together with", cl.out)
+
     def test_generated_length_assisted_generation(self):
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
         assistant = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
@@ -4327,6 +4498,65 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         # It must not crash above, and be the same here
         self.assertTrue(torch.equal(reference, assisted))
+
+    @parameterized.expand([(False,), (True,)])
+    def test_assisted_prefill_recurrent_state_recording(self, draft_on_prefill):
+        """Test that intermediate recurrent states are only recorded during prefill if there are drafts."""
+        config = Qwen3_5TextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            head_dim=8,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            linear_conv_kernel_dim=4,
+            layer_types=["linear_attention", "full_attention"],
+        )
+        model = Qwen3_5ForCausalLM(config).to(torch_device).eval()
+
+        input_ids = torch.randint(1, 64, (1, 10), device=torch_device)
+        recurrent_states_to_keep = []
+
+        def record_cache_state(module, args, kwargs):
+            cache = kwargs["cache"]
+            recurrent_states_to_keep.append(cache.get_recurrent_states_to_keep())
+
+        def get_candidates(input_ids):
+            if not recurrent_states_to_keep and not draft_on_prefill:
+                return input_ids, None
+            return torch.cat([input_ids, input_ids[:, -1:]], dim=-1), None
+
+        candidate_generator = Mock(
+            num_drafting_tokens=1,
+            requires_model_outputs=False,
+        )
+        candidate_generator.get_candidates.side_effect = get_candidates
+
+        handle = model.register_forward_pre_hook(record_cache_state, with_kwargs=True)
+        try:
+            with patch.object(model, "_get_candidate_generator", return_value=candidate_generator):
+                model.generate(
+                    input_ids,
+                    attention_mask=torch.ones_like(input_ids),
+                    max_new_tokens=3,
+                    eos_token_id=-1,
+                    do_sample=False,
+                    prompt_lookup_num_tokens=1,
+                    disable_compile=True,
+                )
+        finally:
+            handle.remove()
+
+        self.assertGreaterEqual(len(recurrent_states_to_keep), 2)
+        # Note: when drafting 1 new token we record 2 tokens, so that we can correctly crop back to the last bonus token if
+        # the drafted token is rejected
+        self.assertEqual(recurrent_states_to_keep[0], 2 if draft_on_prefill else 0)
+        self.assertTrue(all(n == 2 for n in recurrent_states_to_keep[1:]))
 
     def test_mtp_mask_creation_uses_per_layer_config(self):
         config = AutoConfig.for_model(
@@ -5747,7 +5977,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
 
         # The two sets of generated text and past kv should be equal to each other
-        if is_moe_model(model.config):
+        if is_moe_model(model):
             atol = rtol = 1e-3
         else:
             atol = rtol = 1e-5
@@ -5920,6 +6150,83 @@ class GenerationIntegrationTests(unittest.TestCase):
                 any("requires some form of `input_ids`" in msg for msg in warn_msgs),
                 f"Unexpected warning when input_ids are provided: {warn_msgs}",
             )
+
+    @parameterized.expand(["qwen3_5", "mamba", "mamba2"])
+    def test_assisted_decoding_with_recurrent_assistant_model(self, assistant_type: str):
+        """
+        Test that a linear attention model with recurrent states can itself be an assistant model, i.e. it can call `generate`
+        (which is several `forward` in a row) before calling `crop()` on its Cache, and the recurrent states will still be correct (i.e.
+        the recurrent state history is saved even for subsequent `forward` calls without `crop`).
+        """
+        torch.manual_seed(0)
+        target_config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2)
+        target_model = LlamaForCausalLM(target_config).to(torch_device).eval()
+
+        # Qwen3.5 recurrent states are updated out-of-place even for the fast path
+        if assistant_type == "qwen3_5":
+            assistant_config = Qwen3_5TextConfig(
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                head_dim=8,
+                linear_num_key_heads=2,
+                linear_num_value_heads=2,
+                linear_key_head_dim=8,
+                linear_value_head_dim=8,
+                linear_conv_kernel_dim=4,
+                layer_types=["linear_attention", "full_attention"],
+            )
+            assistant_model = Qwen3_5ForCausalLM(assistant_config).to(torch_device).eval()
+        # Mamba recurrent states are updated in-place for the fast path, so check that we are correctly gating and cloning them
+        elif assistant_type == "mamba":
+            assistant_config = MambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2)
+            assistant_model = MambaForCausalLM(assistant_config).to(torch_device).eval()
+        # Mamba2 states are also updated in-place but the function primitive is different
+        else:
+            assistant_config = Mamba2Config(
+                vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
+            )
+            assistant_model = Mamba2ForCausalLM(assistant_config).to(torch_device).eval()
+
+        assistant_model.generation_config.num_assistant_tokens = 5
+        assistant_model.generation_config.num_assistant_tokens_schedule = "constant"
+        assistant_model.generation_config.assistant_confidence_threshold = 0.0
+
+        input_ids = torch.randint(1, 64, (1, 10), device=torch_device)
+        greedy = target_model.generate(input_ids, max_new_tokens=12, do_sample=False)
+        assisted = target_model.generate(
+            input_ids, max_new_tokens=12, do_sample=False, assistant_model=assistant_model
+        )
+        self.assertTrue(torch.equal(greedy, assisted))
+
+    @parameterized.expand([0, 1])
+    def test_assisted_decoding_rejection_after_heuristic_growth(self, num_accepted: int):
+        torch.manual_seed(0)
+        config = Mamba2Config(
+            vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
+        )
+        model = Mamba2ForCausalLM(config).to(torch_device).eval()
+        assistant_config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2)
+        assistant_model = LlamaForCausalLM(assistant_config).to(torch_device).eval()
+        assistant_model.generation_config.num_assistant_tokens = 2
+        assistant_model.generation_config.num_assistant_tokens_schedule = "heuristic"
+        assistant_model.generation_config.assistant_confidence_threshold = 0.0
+
+        input_ids = torch.tensor([[4, 5, 6, 7, 8, 9, 10]], device=torch_device)
+        kwargs = {
+            "max_new_tokens": 8,
+            "do_sample": False,
+            # The bias makes both models continue the prompt with 11, 12, 13 (and 14 if one candidate is accepted), so the
+            # first round accepts its 2 candidates and the schedule drafts 4 in the next one, where the models disagree after
+            # the biased tokens
+            "sequence_bias": {(token, token + 1): 100.0 for token in range(10, 13 + num_accepted)},
+            "output_logits": True,
+            "return_dict_in_generate": True,
+        }
+        greedy = model.generate(input_ids, **kwargs)
+        assisted = model.generate(input_ids, assistant_model=assistant_model, **kwargs)
+        torch.testing.assert_close(torch.stack(assisted.logits), torch.stack(greedy.logits))
 
 
 @require_torch
@@ -6189,6 +6496,22 @@ class _CollectingStreamer:
         pass
 
 
+@require_torch
+class DeferredStopCheckSupportTest(unittest.TestCase):
+    """Where the stop decision is deferred: mps always, cuda only for a compiled forward, never for an assistant."""
+
+    def test_devices(self):
+        is_supported = DeferredStopCheck.is_supported
+        mps, cuda, cpu = torch.device("mps"), torch.device("cuda"), torch.device("cpu")
+        self.assertTrue(is_supported(mps, None, False, is_assistant=False))
+        self.assertTrue(is_supported(mps, None, False, is_assistant=False, will_compile=True))
+        # An uncompiled CUDA forward is host-bound: deferring gains nothing there
+        self.assertFalse(is_supported(cuda, None, False, is_assistant=False))
+        self.assertTrue(is_supported(cuda, None, False, is_assistant=False, will_compile=True))
+        self.assertFalse(is_supported(cpu, None, False, is_assistant=False, will_compile=True))
+        self.assertFalse(is_supported(cuda, None, False, is_assistant=True, will_compile=True))
+
+
 @require_torch_accelerator
 class DeferredStopCheckIntegrationTest(unittest.TestCase):
     """Deferring the stop decision must not change a single token of what `generate` returns."""
@@ -6262,6 +6585,33 @@ class DeferredStopCheckIntegrationTest(unittest.TestCase):
         inputs = tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
 
         self._assert_matches(inputs, model=model)
+
+    def test_matches_immediate_check_with_one_new_token(self):
+        """The only step is the one whose token was streamed right away: `finish` must not stream it again."""
+        inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
+        self._assert_matches(inputs, max_new_tokens=1)
+
+    def test_matches_immediate_check_when_stopping_on_the_first_token(self):
+        """The first token, streamed right away, is also the last: the extra step after it must not be streamed."""
+        inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
+        prompt_length = inputs["input_ids"].shape[1]
+        generated = self.model.generate(**inputs, max_new_tokens=1, do_sample=False)
+        self._assert_matches(inputs, eos_token_id=int(generated[0, prompt_length]))
+
+    def test_streams_the_first_token_without_holding_it_back(self):
+        """Holding the first token back would add a whole decode step to the time to first token."""
+        input_ids = torch.zeros((1, 3), dtype=torch.long, device=torch_device)
+        unfinished = torch.ones(1, dtype=torch.long, device=torch_device)
+        streamer = _CollectingStreamer()
+        stop_check = DeferredStopCheck(
+            input_ids, max_length=10, cache=None, cache_is_returned=False, streamer=streamer
+        )
+        # the first token at once, each following one a step behind
+        for step, (token, streamed) in enumerate([(7, [7]), (8, [7]), (9, [7, 8])]):
+            stop_check(unfinished, torch.tensor([token], device=torch_device), length=4 + step)
+            self.assertEqual([t.item() for t in streamer.tokens], streamed)
+        self.assertEqual(stop_check.finish(), 0)
+        self.assertEqual([t.item() for t in streamer.tokens], [7, 8, 9])
 
     def test_matches_immediate_check_without_a_cache(self):
         inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)

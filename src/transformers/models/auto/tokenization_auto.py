@@ -33,6 +33,7 @@ from ...utils import (
     logging,
 )
 from ...utils.hub import cached_file, resolve_revision
+from ...utils.import_utils import SENTENCEPIECE_IMPORT_ERROR
 from ..encoder_decoder import EncoderDecoderConfig
 from .auto_factory import _LazyAutoMapping
 from .configuration_auto import (
@@ -118,6 +119,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("dpr", "DPRQuestionEncoderTokenizer" if is_tokenizers_available() else None),
         ("electra", "BertTokenizer" if is_tokenizers_available() else None),
         ("emu3", "GPT2Tokenizer" if is_tokenizers_available() else None),
+        ("ergo", "ErgoTokenizer" if is_tokenizers_available() else None),
         ("ernie", "BertTokenizer" if is_tokenizers_available() else None),
         ("esm", "EsmTokenizer"),
         ("esmc", "EsmcTokenizer" if is_tokenizers_available() else None),
@@ -188,6 +190,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("led", "LEDTokenizer" if is_tokenizers_available() else None),
         ("lighton_ocr", "Qwen2TokenizerFast" if is_tokenizers_available() else None),
         ("lilt", "RobertaTokenizer" if is_tokenizers_available() else None),
+        ("llava_onevision1_5", "Qwen2Tokenizer" if is_tokenizers_available() else None),
         ("longformer", "RobertaTokenizer" if is_tokenizers_available() else None),
         ("luke", "LukeTokenizer"),
         ("lxmert", "LxmertTokenizer" if is_tokenizers_available() else None),
@@ -317,7 +320,11 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("qwen3_omni_moe", "Qwen2Tokenizer" if is_tokenizers_available() else None),
         ("qwen3_vl", "Qwen2Tokenizer" if is_tokenizers_available() else None),
         ("qwen3_vl_moe", "Qwen2Tokenizer" if is_tokenizers_available() else None),
+        ("qwen4", "Qwen3_5Tokenizer" if is_tokenizers_available() else None),
         ("qwen4_exp", "Qwen3_5Tokenizer" if is_tokenizers_available() else None),
+        ("qwen4_moe", "Qwen3_5Tokenizer" if is_tokenizers_available() else None),
+        ("qwen4_moe_text", "Qwen3_5Tokenizer" if is_tokenizers_available() else None),
+        ("qwen4_text", "Qwen3_5Tokenizer" if is_tokenizers_available() else None),
         ("rag", "RagTokenizer"),
         ("realm", "BertTokenizer" if is_tokenizers_available() else None),
         ("recurrent_gemma", "GemmaTokenizer" if is_tokenizers_available() else None),
@@ -429,7 +436,6 @@ MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS: set[str] = {
     "step3_vl",
     "vipllava",
     "cohere_asr",
-    "camembertv2-base",
     "siglip2",
     "smolvlm",
 }
@@ -1028,6 +1034,10 @@ class AutoTokenizer:
             if tokenizer_class is None:
                 tokenizer_class = TokenizersBackend
             return tokenizer_class.from_pretrained(pretrained_model_name_or_path, *inputs, **kwargs)
+
+        # The mapping holds None for tokenizers that need sentencepiece when it isn't installed
+        if TOKENIZER_MAPPING_NAMES.get(model_type, "") is None and not is_sentencepiece_available():
+            raise ImportError(SENTENCEPIECE_IMPORT_ERROR.format(f"The tokenizer for `{model_type}` models"))
 
         raise ValueError(
             f"Unrecognized configuration class {config.__class__} to build an AutoTokenizer.\n"

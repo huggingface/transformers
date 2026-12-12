@@ -411,8 +411,7 @@ def module_dtype(model: PreTrainedModel | torch.nn.Module) -> torch.dtype | None
 def patch_model_outputs(model):
     """Wrap `model.forward` to return a flat `dict[str, Tensor]` with duplicated outputs,
     and capture the input/output tensor names from the traced forward in the yielded
-    `(inputs_names, outputs_names, traced_outputs)` lists, with what the model returned. Traced ints in it (a sliding
-    cache's length) are no graph outputs, so they are made concrete.
+    `(inputs_names, outputs_names, traced_outputs)` lists, with what the model returned.
     """
 
     inputs_names: list[str] = []
@@ -425,9 +424,7 @@ def patch_model_outputs(model):
         # Before the forward: a lazily initialized cache grows its tensors during it, which aren't graph inputs.
         inputs_names.extend(get_leaf_tensors(kwargs).keys())
         original_outputs = original_forward(*args, **kwargs)
-        traced_outputs.append(
-            torch.utils._pytree.tree_map_only(torch.SymInt, lambda value: value.node.hint, original_outputs)
-        )
+        traced_outputs.append(original_outputs)
         outputs = get_leaf_tensors(duplicate_leaf_tensors(original_outputs))
         outputs_names.extend(outputs.keys())
         return outputs
@@ -631,6 +628,9 @@ def _prepare_grid_thw_vision_inputs(model: torch.nn.Module, inputs: dict[str, An
     # Encoders opt into 3-axis (t, h, w) positions with an explicit attribute; default to 2-axis (h, w).
     include_temporal = getattr(model, "include_temporal", False)
     inputs["position_ids"] = get_vision_position_ids(grid_thw, spatial_merge_size, include_temporal=include_temporal)
+
+    if hasattr(module, "get_vision_frame_lengths"):
+        inputs["frame_lengths"] = module.get_vision_frame_lengths(grid_thw)
 
     window_size = _find_submodule_attr(model, "window_size")
     patch_size = _find_submodule_attr(model, "patch_size")

@@ -488,7 +488,7 @@ class VitPoseImageProcessorPil(PilBackend):
         flattened_boxes = list(itertools.chain(*boxes))
         for i in range(batch_size):
             if target_sizes is not None:
-                image_width, image_height = target_sizes[i][0], target_sizes[i][1]
+                image_height, image_width = target_sizes[i][0], target_sizes[i][1]
                 scale_factor = np.array([image_width, image_height, image_width, image_height])
                 flattened_boxes[i] = flattened_boxes[i] * scale_factor
             width, height = self.size["width"], self.size["height"]

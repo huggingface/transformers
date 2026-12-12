@@ -478,16 +478,16 @@ class Gemma3nCausalLMOutputWithPast(PaliGemmaCausalLMOutputWithPast):
 
 
 class Gemma3nRMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6, with_scale: bool = True):
+    def __init__(self, hidden_size: int, eps: float = 1e-6, with_scale: bool = True):
         super().__init__()
-        self.eps = eps
+        self.variance_epsilon = eps
         self.with_scale = with_scale
 
         if self.with_scale:
-            self.weight = nn.Parameter(torch.ones(dim), requires_grad=True)
+            self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=True)
 
     def _norm(self, hidden_states: torch.Tensor):
-        mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps
+        mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.variance_epsilon
         # Use torch.pow() (over torch.sqrt() or torch.rsqrt()) to address compiler differences between Torch and JAX
         return hidden_states * torch.pow(mean_squared, -0.5)
 
@@ -1295,6 +1295,7 @@ class Gemma3nTextMLP(Gemma2MLP):
         super().__init__(config)
         self.intermediate_size = config.intermediate_size[layer_idx]
         self.activation_sparsity = config.activation_sparsity_pattern[layer_idx]
+        self.std_multiplier = nn.Buffer(self._compute_std_multiplier(), persistent=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate_proj = self.gate_proj(hidden_states)
@@ -1305,17 +1306,18 @@ class Gemma3nTextMLP(Gemma2MLP):
         down_proj = self.down_proj(activations * up_proj)
         return down_proj
 
-    def _gaussian_topk(self, inputs: torch.Tensor) -> torch.Tensor:
-        target_sparsity_tensor = torch.tensor(self.activation_sparsity, dtype=torch.float32, device=inputs.device)
+    def _compute_std_multiplier(self) -> torch.Tensor:
         # normal_dist and std_multiplier are adapted from jax.scipy.stats.norm.ppf().
         #
         # References:
         #   *   https://docs.jax.dev/en/latest/_autosummary/jax.scipy.stats.norm.ppf.html
         #   *   https://pytorch.org/docs/stable/distributions.html#torch.distributions.normal.Normal
         #   *   https://pytorch.org/docs/stable/distributions.html#torch.distributions.transformed_distribution.TransformedDistribution.icdf
-        normal_dist = torch.distributions.normal.Normal(0, 1)
-        std_multiplier: torch.Tensor = normal_dist.icdf(target_sparsity_tensor)
-        std_multiplier = std_multiplier.type(inputs.dtype)
+        target_sparsity_tensor = torch.tensor(self.activation_sparsity, dtype=torch.float32)
+        return torch.distributions.normal.Normal(0, 1, validate_args=False).icdf(target_sparsity_tensor)
+
+    def _gaussian_topk(self, inputs: torch.Tensor) -> torch.Tensor:
+        std_multiplier = self.std_multiplier.to(dtype=inputs.dtype)
         inputs_mean = torch.mean(inputs, dim=-1, keepdim=True)
         inputs_std = torch.std(inputs, dim=-1, keepdim=True, unbiased=False)
         cutoff_x = inputs_mean + inputs_std * std_multiplier
@@ -1464,7 +1466,7 @@ class Gemma3nTextAttention(nn.Module):
         self.q_proj = nn.Linear(
             config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
         )
-        self.q_norm = Gemma3nRMSNorm(dim=config.head_dim, eps=config.rms_norm_eps)
+        self.q_norm = Gemma3nRMSNorm(config.head_dim, eps=config.rms_norm_eps)
 
         # Layers sharing kv states don't need any weight matrices
         if not self.is_kv_shared_layer:
@@ -1474,8 +1476,8 @@ class Gemma3nTextAttention(nn.Module):
             self.v_proj = nn.Linear(
                 config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
             )
-            self.k_norm = Gemma3nRMSNorm(dim=config.head_dim, eps=config.rms_norm_eps)
-            self.v_norm = Gemma3nRMSNorm(dim=config.head_dim, eps=config.rms_norm_eps, with_scale=False)
+            self.k_norm = Gemma3nRMSNorm(config.head_dim, eps=config.rms_norm_eps)
+            self.v_norm = Gemma3nRMSNorm(config.head_dim, eps=config.rms_norm_eps, with_scale=False)
 
         self.o_proj = nn.Linear(
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
@@ -1634,6 +1636,8 @@ class Gemma3nPreTrainedModel(Gemma2PreTrainedModel):
             init.copy_(module.local_causal_valid_mask, module.create_local_causal_valid_mask())
         elif isinstance(module, Gemma3nTextScaledWordEmbedding):
             init.constant_(module.embed_scale, module.scalar_embed_scale)
+        elif isinstance(module, Gemma3nTextMLP):
+            init.copy_(module.std_multiplier, module._compute_std_multiplier())
         elif isinstance(module, Gemma3nTextAltUp):
             init.zeros_(module.correct_output_scale)
             init.constant_(module.router_input_scale, self.config.hidden_size**-1.0)

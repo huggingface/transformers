@@ -19,6 +19,7 @@ import threading
 from abc import abstractmethod
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import timedelta
 from time import perf_counter
 from typing import Any
@@ -35,17 +36,25 @@ from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
 from ..logits_process import LogitsProcessorList
-from .cache import PagedAttentionCache
+from .cache import PagedAttentionCache, hook_cached_tensor_meta
 from .cache_allocators import SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .distributed import DistributedHelper
-from .initialization import resolve_continuous_batching_config, update_cb_config_after_cache_creation
+from .initialization import resolve_continuous_batching_config
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
 from .model_runner import ModelRunner
 from .offloading_manager import OffloadingManager
 from .requests import GenerationOutput, RequestState, RequestStatus
 from .scheduler import SCHEDULER_MAPPING, FIFOScheduler, Scheduler
-from .utils import ThreadLocalCounter, WorkloadHints, drain_queue, logger, stream_context
+from .utils import (
+    ThreadLocalCounter,
+    WorkloadHints,
+    drain_queue,
+    get_device_and_memory_breakdown,
+    logger,
+    pop_peak_memory,
+    stream_context,
+)
 
 
 """
@@ -54,18 +63,28 @@ generation goes on, there are two dimensions that change:
 - the number of queries tokens (Q), which can vary from batch to batch
 - the number of keys/values tokens (KV), which grows as the cache does
 
-To solve this, we slice along those dimensions to fixed lengths. The size of the slices is controlled by interval sizes:
-- q_padding_interval_size: the padding granularity for queries (in tokens)
-- kv_padding_interval_size: the padding granularity for KV cache (in tokens)
+To solve this, we pad those dimensions to powers of 2, with a lower bound of q_padding_lower_bound query tokens (64 by
+default) and kv_padding_lower_bound KV tokens read from cache (1024 by default). For example, with the defaults, a
+query length of 20 is padded to 64 tokens and one of 100 to 128 tokens. Raising a lower bound means fewer unique graph
+signatures, but more padding for small batches. Graphs take memory and time to create, and are kept until
+`clear_graphs` is called.
 
-For example, with q_padding_interval_size=64 and an actual query length of 100, we pad to 128 tokens.
+The padding defaults are the fields of ContinuousBatchingConfig, other defaults are in initialization.FALLBACK_DEFAULTS.
 
-Smaller intervals mean finer granularity and thus less padding, but more unique graph signatures. Since graphs take
-memory and time to create, we use an LRU cache with a fixed size to limit memory usage. Good defaults:
-- Q: 64 tokens gives ~4 graphs for max_batch_tokens=256, which is a good balance
-- KV: 8192 tokens (256 blocks at block_size=32) gives reasonable granularity for large caches
+There are two kinds of batches:
+- varlen batches, where requests can have any number of query tokens
+- decode batches, where each request has a single query token
+Each kind has its own CUDA graph and compile settings: `use_cuda_graph=(varlen, decode)`, `varlen_compile_config` and
+`decode_compile_config`. A batch is only padded if its kind uses CUDA graphs or compile. The query tokens of varlen
+batches are padded as above, while decode batches pad their number of requests to a power of 2, capped at
+max_requests_per_batch.
 
-All defaults are stored in ContinuousBatchingConfig.resolve_sentinel_values().
+The padded sizes form the graph key. It also holds max_length_q, the longest query of a request: num_q_tokens for padded
+varlen batches and 1 for decode batches, so the key keeps the two kinds apart. Batches that use the block table read
+the cache through it and gather no KV, so they are keyed by (num_q_tokens, max_length_q) only. Other batches are keyed
+by (num_q_tokens, max_length_q, max_kv_read, *max_length_k), where max_length_k, the longest key of a request (one per
+attention type), is padded to a power of 4. For now, only decode batches use the block table, when the model and the
+attention kernel support it.
 """
 
 
@@ -287,7 +306,8 @@ class BackgroundThreadStatus:
             return self._pauses_requested > 0
 
     def pause_and_wait(self) -> None:
-        """Called by the generation loop to open the pause window and park until the last thread out closes it."""
+        """Called by the generation loop to open the pause window. The loop waits here until all threads close the
+        pause window."""
         with self._condition:
             self._paused = True
             self._condition.notify_all()
@@ -402,7 +422,6 @@ class ContinuousBatchProcessor:
 
     def __del__(self) -> None:
         self.inputs_and_outputs = None  # clean up CUDA graphs in priority
-        gc.collect()
         if hasattr(device_module := torch.get_device_module(), "empty_cache"):
             device_module.empty_cache()
 
@@ -414,9 +433,9 @@ class ContinuousBatchProcessor:
         self.cache.free_all_requests()
 
     def _update_tp_group_state(self) -> bool:
-        """Communicates with the TP group to get A. the new requests and cancellations from the TP driver, and B. an
-        eventual stop signal from any process in the TP group. Returns True if the TP group is hard-stopping, False
-        otherwise"""
+        """Communicates with the TP group to get A. the new requests and cancellations from the TP driver, and B. a
+        possible stop signal from any process in the TP group. Returns True if the TP group is hard-stopping, False
+        otherwise."""
         # First the TP driver retrieves new requests and cancellations from the queues
         if self.input_queue is not None and self.cancel_queue is not None:
             payload = (drain_queue(self.input_queue), drain_queue(self.cancel_queue))
@@ -443,6 +462,18 @@ class ContinuousBatchProcessor:
             if self.inputs_and_outputs.compute_stream is not None:
                 self.inputs_and_outputs.compute_stream.synchronize()
             self.background_thread_status.pause_and_wait()
+            # A thread may have released the cache during the pause, so make sure it is restored before resuming
+            restored_at_same_address = self.cache.restore_memory()  # no-op if there was no release
+            # Under TP, the graphs run collectives, so all ranks drop them together if any rank's cache moved
+            same_address = torch.tensor(restored_at_same_address, dtype=torch.int32)
+            same_address_on_all_ranks = self.distributed_helper.tp_all_reduce_min(same_address, on_cpu=True).item()
+            if not same_address_on_all_ranks and any(self.cb_config.cuda_graph_booleans):
+                self.inputs_and_outputs.clear_graphs()
+                logger.warning_once(
+                    "The KV cache came back at a different address after `pause(release_memory=True)`, so the captured "
+                    "CUDA graphs were dropped and will be captured again. Free the tensors allocated during the pause "
+                    "before it ends, so the cache can take its memory back."
+                )
             if self.distributed_helper.cpu_comm_group is not None:
                 timeout = self.cb_config.cpu_group_timeout
                 dist.monitored_barrier(  # ty: ignore[possibly-missing-attribute]
@@ -461,6 +492,13 @@ class ContinuousBatchProcessor:
         for state in new_states:
             try:
                 self.logit_processor.check_kwargs(state.logit_processor_kwargs)
+                # A request too big for the cache could never be scheduled, so it is denied before it reaches the queue
+                if not self.cache.can_hold_request(len(state.initial_tokens) + 1):
+                    raise ValueError(
+                        f"Request {state.request_id} needs {len(state.initial_tokens) + 1} tokens (prompt and a new "
+                        f"token), but the KV cache holds at most {self.cache.max_single_request_tokens} tokens for a "
+                        "single request."
+                    )
                 self.scheduler.add_waiting_request(state)
             except Exception as e:
                 logger.error(f"Error processing new request: {e}", exc_info=True)
@@ -478,6 +516,9 @@ class ContinuousBatchProcessor:
             state.generated_tokens = []
         # Actual failing of the request
         self.output_router.fail_and_deliver(state, error)
+        # Children not forked yet fail too, otherwise callers waiting for every return sequence would hang
+        for i in range(state.num_children):
+            self.output_router.fail_and_deliver(state.fork(f"{state.request_id}__child#{i}"), error)
 
     def prepare_next_batch(self) -> bool:
         """Prepare tensors and metadata for the next model forward pass. Returns True if there are requests to process,
@@ -496,7 +537,7 @@ class ContinuousBatchProcessor:
             return False
 
         # Schedule the next batch of requests
-        requests_in_batch, use_decode_fast_path, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
+        requests_in_batch, use_block_table, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
             self.max_batch_tokens, self.cache.max_tokens_read
         )
 
@@ -508,7 +549,7 @@ class ContinuousBatchProcessor:
             if not self.offloading_manager.offload_requests():
                 raise RuntimeError("No requests can be scheduled and no requests can be offloaded.")
             # Otherwise, the loop has offloaded at least one request, and we try scheduling again.
-            requests_in_batch, use_decode_fast_path, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
+            requests_in_batch, use_block_table, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
                 self.max_batch_tokens, self.cache.max_tokens_read
             )
 
@@ -523,15 +564,17 @@ class ContinuousBatchProcessor:
         self.offloading_manager.restore_scheduled_requests(requests_in_batch)
 
         # If inputs are static sized, eg. for compile, we find the padded sizes of the queries and keys/values
-        num_q_tokens, max_kv_read = self.model_runner.maybe_pad_inputs(num_q_tokens, max_kv_read, use_decode_fast_path)
+        num_q_tokens, max_kv_read, use_padding = self.model_runner.maybe_pad_inputs(
+            num_q_tokens, max_kv_read, len(requests_in_batch), use_block_table
+        )
 
         self.inputs_and_outputs.prepare_batch_tensors(
             requests_in_batch=requests_in_batch,
             logits_processors=self.logit_processor,
-            use_decode_fast_path=use_decode_fast_path,
+            use_block_table=use_block_table,
             num_q_tokens=num_q_tokens,
             max_kv_read=max_kv_read,
-            use_padding=self.model_runner.pad_inputs,
+            use_padding=use_padding,
         )
         return True
 
@@ -542,8 +585,8 @@ class ContinuousBatchProcessor:
         pending_outputs = []
         for future_state in requests_in_batch:
             state = future_state.state
-            # Early return if the request was finished or offloaded between scheduling and update (async mode)
-            if state.status in (RequestStatus.FINISHED, RequestStatus.PENDING):
+            # Early return if the request was finished, failed or offloaded between scheduling and update (async mode)
+            if state.status in (RequestStatus.FINISHED, RequestStatus.FAILED, RequestStatus.PENDING):
                 if self.use_async_batching:
                     # Skip this request, but still consume its token from new_tokens if it had one
                     if future_state.has_new_token:
@@ -564,9 +607,26 @@ class ContinuousBatchProcessor:
                 is_finished = state.update_and_check_completion(token, logprob)
                 # Register the hashes of the blocks completed in this forward pass (before the request may finish)
                 self.cache.mark_complete_blocks(state, future_state.complete_blocks)
+
+                # If the request is finished, we can schedule new requests again
                 if is_finished:
                     self.scheduler.finish_request(state.request_id)
                     self.scheduler.block_new_requests = False
+                # If the next token can't fit in the cache even if the request is alone, fail it. The current length
+                # counts the tokens in flight, so this check holds in async mode too.
+                elif not self.cache.can_hold_request(state.current_len() + 1):
+                    # TODO: in async mode, the token in flight may be an EOS or the last one allowed by max_new_tokens,
+                    # which would end the request instead
+                    error = RuntimeError(
+                        f"Request {state.request_id} filled the KV cache before its end or max_new_tokens: it needs "
+                        f"{state.current_len() + 1} tokens, but the KV cache holds at most "
+                        f"{self.cache.max_single_request_tokens} tokens for a single request."
+                    )
+                    self._handle_request_error(error, state)
+                    self.scheduler.finish_request(state.request_id)
+                    self.scheduler.block_new_requests = False
+                    continue  # no need to add to pending outputs because _handle_request_error takes care of it
+
                 if state.streaming or state.status == RequestStatus.FINISHED:
                     pending_outputs.append(state.to_generation_output())
             #  Otherwise, the request is still prefilling, but the prefill has been split
@@ -636,11 +696,13 @@ class ContinuousBatchProcessor:
         """Perform a single generation step."""
         # Retrieve the model kwargs with or without padding. After this function returns, everything happens on the
         # device. Hence, to make the limit clear, this is left out of the model runner scope.
-        batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=self.model_runner.pad_inputs)
+        batch_data = self.inputs_and_outputs.get_model_kwargs()
 
         # This takes care of the forward pass, logits processing, and sampling. After this returns, the compute is
-        # scheduled on the device's compute stream, but may not have finished yet.
-        self.model_runner.compute_batch(model, batch_data)
+        # scheduled on the device's compute stream, but may not have finished yet. A batch with no query token, eg. a
+        # request waiting to be forked, has nothing to compute: it only goes through the step to get updated.
+        if batch_data["max_length_q"] > 0:
+            self.model_runner.compute_batch(model, batch_data)
 
         # This initiates the transfer of the outputs to the host. It is blocking in sync mode and non-blocking in async
         # mode.
@@ -648,8 +710,8 @@ class ContinuousBatchProcessor:
 
     @torch.no_grad()
     def warmup(self, model: nn.Module) -> None:
-        """Pre-capture CUDA graphs (or trigger compile warmup) for varlen and decode paths. In async mode, both IO
-        pairs are warmed up since each has its own graph buffer and static tensors. The varlen path is warmed up at
+        """Pre-capture CUDA graphs (or trigger compile warmup) for varlen and decode batches. In async mode, both IO
+        pairs are warmed up since each has its own graph buffer and static tensors. Varlen batches are warmed up at
         the largest possible `(q, kv)` sizes so subsequent captures fit inside it without growing the pool."""
         self.model_runner.warmup(model)
 
@@ -728,11 +790,12 @@ class ContinuousBatchingManager:
             config=self.model.config.get_text_config(),
             cb_config=continuous_batching_config,
             workload_hints=workload_hints,
-            has_logit_processors=self.logit_processor.do_processing,
             device=model.device,
         )
         # This is an approximation until the cache is created: it will infer the correct value in cache.__init__
         self._use_prefix_sharing = self.continuous_batching_config.allow_block_sharing
+        # The activations of a batch measured by the sizing probe, kept for the caches re-created with the same size
+        self._activation_sizes: tuple[float, ...] | None = None
 
         # For MPS, warn if the torch version is old enough to cause performance issues
         if self.model.device.type == "mps" and not is_torch_greater_or_equal("2.14", accept_dev=True):
@@ -752,7 +815,9 @@ class ContinuousBatchingManager:
         # Check if flash attention is supported and available
         is_flash = is_flash_attention_requested(requested_attention_implementation=target_implem)
         is_paged = target_implem == "paged|eager"
-        if not is_flash and not is_paged and model._supports_flash_attn and auto_switch_to_flash:
+        # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
+        is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
+        if not is_flash and not is_paged and is_half_precision and model._supports_flash_attn and auto_switch_to_flash:
             # Try to use FA3, then FA2, then give up. Both regular package or kernels is fine.
             if is_flash_attn_3_available(kernels_fallback_ok=True):
                 version = 3
@@ -789,10 +854,10 @@ class ContinuousBatchingManager:
             self._original_attn_impl = original_attn_impl
 
     def warmup(self) -> None:
-        """Pre-capture CUDA graphs for varlen and decode paths by running dummy batches. Initializes the batch
+        """Pre-capture CUDA graphs for varlen and decode batches by running dummy batches. Initializes the batch
         processor if not already done."""
         if self.batch_processor is None:
-            self.batch_processor = self._create_batch_processor()
+            self.batch_processor = self._get_batch_processor()
         self.batch_processor.warmup(self.model)
         self.warmed_up = True
 
@@ -896,12 +961,17 @@ class ContinuousBatchingManager:
         self.distributed_helper.destroy_cpu_comm_group()
 
     @contextmanager
-    def pause(self):
+    def pause(self, release_memory: bool = False) -> Generator[int | None]:
         """A context manager that pauses the generation loop, so the calling thread can use the model, typically to
         update it in place. The thread only enters this context once the loop is paused, and the loop resumes on exit,
         keeping its cache and its in-flight requests: nothing is drained and no request is lost.
         Several threads may hold the pause at the same time, and the loop resumes once the last one leaves.
         If TP is on, all ranks must enter this context, otherwise other ranks will hang forever.
+        If `release_memory` is True, the KV cache is offloaded to host and the device memory is freed. When the
+        generation loop resumes, it copies it back to the device (captured graphs are dropped and captured again if the
+        cache comes back at a different address). The host-side buffer is kept alive for future releases.
+        If `release_memory` is True, this yields the number of bytes released by this thread, or 0 if the cache was
+        already released. If `release_memory` is False, this yields None.
         """
         # Error out if the caller asks for a pause while no generation loop is running
         if not self.is_running():
@@ -909,7 +979,13 @@ class ContinuousBatchingManager:
 
         self.background_thread_status.acquire_pause(self._wake_up_loop)
         try:
-            yield
+            released_bytes = None
+            if release_memory:
+                # Make sure the batch processor is still there
+                if self.batch_processor is None:
+                    raise RuntimeError("Cannot release the KV cache: the manager was stopped during the pause.")
+                released_bytes = self.batch_processor.cache.release_memory()
+            yield released_bytes
         finally:
             self.background_thread_status.release_pause()
 
@@ -1110,8 +1186,9 @@ class ContinuousBatchingManager:
     def _run_generation_loop(self, use_inference_mode: bool) -> None:
         """Main processing loop running in the background thread, in the caller's inference mode."""
         batch_processor = None
+        torch_cm = torch.inference_mode if use_inference_mode else torch.no_grad
 
-        with torch.inference_mode(use_inference_mode):
+        with torch_cm():
             # Everything is inside this try / except / finally block so we can handle critical errors gracefully
             try:
                 # Scope the device for the generation loop (thread-scoped)
@@ -1119,7 +1196,7 @@ class ContinuousBatchingManager:
                     torch.cuda.set_device(self.model.device)
 
                 # Start the generation loop
-                batch_processor = self._create_batch_processor()
+                batch_processor = self._get_batch_processor()
                 self.batch_processor = batch_processor  # register the batch processor for main thread access
                 self.current_batch = 0
 
@@ -1159,7 +1236,7 @@ class ContinuousBatchingManager:
             raise RuntimeError("Tried to perform a generation step before the batch processor was initialized.")
         self.batch_processor._generation_step(self.model)
 
-    def _create_batch_processor(self) -> ContinuousBatchProcessor:
+    def _get_batch_processor(self) -> ContinuousBatchProcessor:
         """Create a new batch processor. If an already initialized batch processor exists, it is reset and returned."""
         # Early return if a batch processor exists already
         batch_processor = getattr(self, "batch_processor", None)
@@ -1167,48 +1244,68 @@ class ContinuousBatchingManager:
             batch_processor.reset()
             return batch_processor
 
-        # Create the PagedAttentionCache
-        supports_logits_to_keep = getattr(self.model, "_supports_logits_to_keep", None)
+        # Run a forward pass to get the shapes of the tensors each layer caches
+        cached_tensor_meta = hook_cached_tensor_meta(self.model, num_tokens=16)
+
+        # Unless the size of the cache is set, measure the memory a batch needs and fill the rest with cache
+        if self.continuous_batching_config.num_sectors is None and self.continuous_batching_config.num_blocks is None:
+            # TODO: each non-persistent manager runs the probe again. The measured sizes depend on the model + config,
+            # not on free memory, so we could keep them on the model and only recompute the number of sectors.
+            num_sectors = self._run_probe_and_infer_num_sectors(cached_tensor_meta)
+
+            # TP ranks must align to the minimal number of sectors across the group to stay in sync
+            if self.distributed_helper.tp_size > 1:
+                sync = torch.tensor([num_sectors], device=self.model.device, dtype=torch.int64)
+                self.distributed_helper.tp_all_reduce_min(sync)
+                num_sectors = int(sync.item())
+            self.continuous_batching_config.num_sectors = num_sectors
+
+        batch_processor = self._build_cache_and_batch_processor(cached_tensor_meta, self.continuous_batching_config)
+        # Before any graph is captured, reserve the memory the sizing planned for their activations
+        if self._activation_sizes is not None:
+            batch_processor.model_runner.reserve_graph_pool(*self._activation_sizes)
+        # Memoize the size of the cache in the config, so a re-created cache gets the same size
+        self.continuous_batching_config.num_sectors = batch_processor.cache.num_sectors
+        # Update the approximation now that we know if there is prefix sharing
+        self._use_prefix_sharing = batch_processor.cache.use_prefix_sharing
+        return batch_processor
+
+    def _build_cache_and_batch_processor(
+        self,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
+        continuous_batching_config: ContinuousBatchingConfig,
+    ) -> ContinuousBatchProcessor:
+        """Builds a batch processor with its cache and scheduler."""
         paged_attention_cache = PagedAttentionCache(
             config=self.model.config.get_text_config(),
-            continuous_batching_config=self.continuous_batching_config,
+            continuous_batching_config=continuous_batching_config,
             device=self.model.device,
-            distributed_helper=self.distributed_helper,
+            cached_tensor_meta=cached_tensor_meta,
             dtype=self.model.dtype,
-            model_supports_logits_to_keep=callable(supports_logits_to_keep) and supports_logits_to_keep(),
-        )
-        # Update the approximation now that we know if there is prefix sharing
-        self._use_prefix_sharing = paged_attention_cache.use_prefix_sharing
-        # And update continuous batching config now that we have concrete values
-        update_cb_config_after_cache_creation(
-            cb_config=self.continuous_batching_config,
-            num_blocks=paged_attention_cache.num_blocks,
-            max_batch_tokens=paged_attention_cache.max_batch_tokens,
         )
 
-        # Disable the decode path if the model has sliding window attention (TODO)
+        # Disable the block table if the model has sliding window attention (TODO)
         if SLIDING_ATTENTION in paged_attention_cache.cache_allocators:
-            self.continuous_batching_config.max_blocks_per_request = 0
+            continuous_batching_config.max_blocks_per_request = 0
 
         # Retrieve the scheduler class
-        scheduler_type = self.continuous_batching_config.scheduler_type
-        scheduler_cls = SCHEDULER_MAPPING.get(scheduler_type, None)
+        scheduler_cls = SCHEDULER_MAPPING.get(continuous_batching_config.scheduler_type, None)
         if scheduler_cls is None:
-            logger.warning(f"Scheduler '{scheduler_type}' not found. Defaulting to FIFO.")
+            logger.warning(f"Scheduler '{continuous_batching_config.scheduler_type}' not found. Defaulting to FIFO.")
             scheduler_cls = FIFOScheduler
         # Instantiate the actual scheduler
         scheduler = scheduler_cls(
             cache=paged_attention_cache,
-            safety_margin=self.continuous_batching_config.safety_margin,
-            max_requests_per_batch=self.continuous_batching_config.max_requests_per_batch,
+            safety_margin=continuous_batching_config.safety_margin,
+            max_requests_per_batch=continuous_batching_config.max_requests_per_batch,
         )
 
         # Create the batch processor
-        batch_processor = ContinuousBatchProcessor(
+        return ContinuousBatchProcessor(
             cache=paged_attention_cache,
             config=self.model.config.get_text_config(),
             generation_config=self.generation_config,
-            continuous_batching_config=self.continuous_batching_config,
+            continuous_batching_config=continuous_batching_config,
             logit_processor=self.logit_processor,
             input_queue=self.input_queue if self.is_tp_driver else None,
             cancel_queue=self.cancel_queue if self.is_tp_driver else None,
@@ -1219,7 +1316,68 @@ class ContinuousBatchingManager:
             scheduler=scheduler,
             distributed_helper=self.distributed_helper,
         )
-        return batch_processor
+
+    def _run_probe_and_infer_num_sectors(
+        self, cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]]
+    ) -> int:
+        """Infers how many cache sectors fit in memory. To do that with real values, this function creates a temporary
+        batch processor with a small cache and measures the memory cost of a batch. On devices that do not track peak
+        memory (MPS, CPU) activations are not measured so CB relies on the margin left by `max_memory_percent` instead.
+        Returns the number of sectors and saves the activation sizes for later use.
+        """
+        # Get the total memory available for CB on this device
+        _, total, reserved, allocated = get_device_and_memory_breakdown()
+        available = int((total - max(allocated, reserved)) * self.continuous_batching_config.max_memory_percent)
+        # Activations are only measured on devices that track the peak of allocated memory
+        memory_before_probe = pop_peak_memory(self.model.device)
+
+        # Prepare the probe's config and build it
+        probe_config = deepcopy(self.continuous_batching_config)
+        probe_config.cpu_offload_space = 0.0  # a CPU swap pool would fault the measurements
+        probe_config.num_blocks = ModelRunner._infer_probe_num_blocks(probe_config)
+        try:
+            probe = self._build_cache_and_batch_processor(cached_tensor_meta, probe_config)
+
+            # The probe gives details about cache geometry
+            bytes_per_cache_token = probe.inputs_and_outputs._bytes_per_cache_token()
+
+            # And if memory tracking is available, we can measure static and transient memory usage
+            probe_static_bytes, pre_lm_head_peak, read_cost, lm_head_peak = None, 0.0, 0.0, 0.0
+
+            if memory_before_probe is not None:
+                # Static cost
+                memory_after_probe = pop_peak_memory(self.model.device)
+                if memory_after_probe is None:
+                    raise RuntimeError(f"The peak of allocated memory stopped being tracked on {self.model.device}.")
+                probe_static_bytes = memory_after_probe[0] - memory_before_probe[0]
+                # Transient cost, measured by running a few forwards
+                pre_lm_head_peak, read_cost, lm_head_peak = probe.model_runner._measure_batch_activations(self.model)
+        # The probe is not bounded by `max_memory_percent`, so the device itself can run out of memory
+        except torch.OutOfMemoryError as error:
+            raise MemoryError(
+                f"Not enough memory for the sizing probe, which runs batches of {probe_config.max_batch_tokens} tokens "
+                f"on a cache of {probe_config.num_blocks * probe_config.page_size} tokens. Lower `max_batch_tokens` or "
+                "`max_requests_per_batch`, or set `num_blocks` to size the cache yourself and skip the probe."
+            ) from error
+
+        # If any batch kind uses CUDA graphs, all batches run in the graph pool, where we reserve the memory needed for
+        # activations in one go, with some slack, to avoid fragmentation
+        scale = 1 + ModelRunner._graph_pool_slack if any(self.continuous_batching_config.cuda_graph_booleans) else 1
+        # Compute the number of sectors that fit in memory
+        sizes = (pre_lm_head_peak * scale, read_cost * scale, lm_head_peak * scale)
+        num_sectors = probe.cache._max_num_sectors(available, probe_static_bytes, bytes_per_cache_token, *sizes)
+
+        # Free the probe before the real cache is built, and run garbage collection if the allocated memory isnt freed
+        del probe
+        memory_after_free = pop_peak_memory(self.model.device)
+        if memory_before_probe is None or memory_after_free is None or memory_after_free[0] > memory_before_probe[0]:
+            gc.collect()
+        if hasattr(device_module := torch.get_device_module(), "empty_cache"):
+            device_module.empty_cache()
+
+        # Save the measured activation sizes
+        self._activation_sizes = (pre_lm_head_peak, read_cost, lm_head_peak)
+        return num_sectors
 
     def _handle_critical_error(self, error: Exception, batch_processor: ContinuousBatchProcessor | None) -> None:
         """Handle critical errors that terminate the generation loop."""
