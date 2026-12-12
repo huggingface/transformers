@@ -781,6 +781,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("tapas", "TapasConfig"),
         ("textnet", "TextNetConfig"),
         ("time_series_transformer", "TimeSeriesTransformerConfig"),
+        ("timeh2o", "TimeH2OConfig"),
         ("timesfm", "TimesFmConfig"),
         ("timesfm2_5", "TimesFm2_5Config"),
         ("timesformer", "TimesformerConfig"),
