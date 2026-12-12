@@ -49,6 +49,123 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
     model_mapping = MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING
 
     @require_torch
+    @require_torchvision
+    def test_mixed_text_image_batch_real_photo(self):
+        import torch
+
+        pipe = pipeline("image-text-to-text", model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration")
+        photo = Image.open("./tests/fixtures/tests_samples/COCO/000000039769.png").convert("RGB")
+        visual = [
+            {
+                "role": "user",
+                "content": [{"type": "image", "image": photo}, {"type": "text", "text": "Describe the photograph."}],
+            }
+        ]
+        textual = [{"role": "user", "content": [{"type": "text", "text": "Say hello."}]}]
+        options = {"max_new_tokens": 1, "return_tensors": True, "generate_kwargs": {"do_sample": False}}
+        for chats in ((visual, textual), (textual, visual)):
+            individual = [
+                torch.as_tensor(pipe(text=chat, **options)[0]["generated_token_ids"])[-1].item() for chat in chats
+            ]
+            batched = pipe(text=list(chats), batch_size=2, **options)
+            self.assertEqual(
+                [torch.as_tensor(result[0]["generated_token_ids"])[-1].item() for result in batched], individual
+            )
+
+    @require_torch
+    @require_torchvision
+    def test_native_chat_batching_variable_image_counts(self):
+        import torch
+
+        pipe = pipeline(
+            "image-text-to-text",
+            model="trl-internal-testing/tiny-Gemma4ForConditionalGeneration",
+        )
+        image = Image.new("RGB", (64, 64), color="red")
+
+        def make_chat(count):
+            return [
+                {
+                    "role": "user",
+                    "content": (
+                        [{"type": "image", "image": image} for _ in range(count)]
+                        + [{"type": "text", "text": "Describe."}]
+                    ),
+                }
+            ]
+
+        chats = [make_chat(1), make_chat(2)]
+
+        options = {
+            "max_new_tokens": 1,
+            "return_tensors": True,
+            "generate_kwargs": {"do_sample": False},
+        }
+
+        individual = [
+            torch.as_tensor(pipe(text=chat, **options)[0]["generated_token_ids"])[-1].item() for chat in chats
+        ]
+
+        for order in ((0, 1), (1, 0)):
+            ordered = [chats[i] for i in order]
+
+            outputs = pipe(text=ordered, batch_size=2, **options)
+            self.assertEqual(len(outputs), 2)
+            self.assertEqual(
+                [result[0]["input_text"] for result in outputs],
+                ordered,
+            )
+            self.assertEqual(
+                [torch.as_tensor(result[0]["generated_token_ids"])[-1].item() for result in outputs],
+                [individual[i] for i in order],
+            )
+
+    @require_torch
+    @require_torchvision
+    def test_native_chat_batching_prefill_and_last_batch(self):
+        pipe = pipeline(
+            "image-text-to-text",
+            model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration",
+        )
+
+        image = Image.new("RGB", (64, 64), color="red")
+        visual = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image},
+                    {"type": "text", "text": "Describe."},
+                ],
+            }
+        ]
+        textual = [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Hello."}],
+            }
+        ]
+        prefilled = textual + [{"role": "assistant", "content": "My answer is"}]
+
+        options = {
+            "max_new_tokens": 1,
+            "return_full_text": True,
+            "generate_kwargs": {"do_sample": False},
+        }
+
+        chats = [visual, textual, prefilled, textual, visual]
+        individual = [pipe(text=chat, **options) for chat in chats]
+
+        outputs = pipe(text=chats, batch_size=3, **options)
+
+        self.assertEqual(outputs, individual)
+
+        # Verify the original batch_size=1 behavior remains unchanged.
+        self.assertEqual(
+            pipe(text=chats, batch_size=1, **options),
+            individual,
+        )
+
+    @require_torch
     def test_string_assistant_prefill_full_text(self):
         import copy
 
