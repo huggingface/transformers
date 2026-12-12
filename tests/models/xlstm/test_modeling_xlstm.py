@@ -249,6 +249,35 @@ class xLSTMModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixi
             dict_inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
             check_equivalence(model, tuple_inputs, dict_inputs, {"output_hidden_states": True})
 
+    def test_logits_to_keep_chunked_inference(self):
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        config.max_inference_chunksize = 3
+        model = xLSTMForCausalLM(config).to(torch_device).eval()
+        mask = torch.zeros_like(input_ids, dtype=torch.bool)
+        mask[0, ::2] = True
+        mask[1, -1] = True
+
+        with torch.no_grad():
+            full = model(input_ids)
+            selected = model(input_ids, logits_to_keep=mask)
+
+        torch.testing.assert_close(selected.logits, full.logits[mask])
+        torch.testing.assert_close(selected.cache.rnn_state, full.cache.rnn_state)
+
+    def test_logits_to_keep_with_labels(self):
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        model = xLSTMForCausalLM(config).to(torch_device).train()
+        positions = torch.tensor([2, 0, -1], device=torch_device)
+        full = model(input_ids, labels=input_ids, use_cache=False)
+        selected = model(input_ids, labels=input_ids, use_cache=False, logits_to_keep=positions)
+
+        torch.testing.assert_close(selected.logits, full.logits[:, positions])
+        torch.testing.assert_close(selected.loss, full.loss)
+        torch.testing.assert_close(
+            torch.autograd.grad(selected.loss, model.lm_head.weight),
+            torch.autograd.grad(full.loss, model.lm_head.weight),
+        )
+
     def test_chunkwise_shape_calculation(self):
         config = self.model_tester.get_config()
 

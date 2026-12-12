@@ -22,7 +22,7 @@ from torch import nn
 from ... import initialization as init
 from ...generation import GenerationMixin
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_utils import PreTrainedModel
+from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, is_xlstm_available
 from ...utils.deprecation import deprecate_kwarg
@@ -1544,11 +1544,16 @@ class xLSTMForCausalLM(xLSTMPreTrainedModel, GenerationMixin):
         cache: xLSTMCache | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | xLSTMCausalLMOutput:
         r"""
         cache (`xLSTMCache`, *optional*):
             The xLSTMCache that carries the RNN states.
+        logits_to_keep (`int` or `torch.Tensor`, *optional*, defaults to 0):
+            Return logits for the last `logits_to_keep` tokens (`0` keeps all), or pass a 1D tensor of shared indices
+            or a 2D tensor of per-example indices. A 2D boolean mask flattens the selected positions across the batch.
+            With `labels`, the loss uses the full sequence and only the returned logits are sliced.
         """
         xlstm_outputs = self.backbone(
             input_ids,
@@ -1557,25 +1562,23 @@ class xLSTMForCausalLM(xLSTMPreTrainedModel, GenerationMixin):
             use_cache=use_cache,
             **kwargs,
         )
-        hidden_states = xlstm_outputs[0]
+        hidden_states = xlstm_outputs.last_hidden_state
+        if labels is None:
+            hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
 
         logits = self.lm_head(hidden_states.to(self.lm_head.weight.dtype)).float()
 
-        if not self.training and self.config.max_inference_chunksize < logits.shape[1]:
-            offset = 0
-            with torch.no_grad():
-                while offset < logits.shape[1]:
-                    logits[:, offset : min(offset + self.config.max_inference_chunksize, logits.shape[1])] = soft_cap(
-                        logits[:, offset : min(offset + self.config.max_inference_chunksize, logits.shape[1])],
-                        self.config.output_logit_soft_cap,
-                    )
-                    offset += self.config.max_inference_chunksize
+        if not self.training and not logits.requires_grad and self.config.max_inference_chunksize < logits.shape[-2]:
+            for chunk in logits.split(self.config.max_inference_chunksize, dim=-2):
+                chunk.copy_(soft_cap(chunk, self.config.output_logit_soft_cap))
         else:
             logits = soft_cap(logits, self.config.output_logit_soft_cap)
 
         loss = None
         if labels is not None:
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.vocab_size, **kwargs)
+            if isinstance(logits_to_keep, torch.Tensor) or logits_to_keep != 0:
+                logits = slice_logits_to_keep(logits, logits_to_keep)
 
         return xLSTMCausalLMOutput(
             loss=loss,
