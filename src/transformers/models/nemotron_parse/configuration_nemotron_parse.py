@@ -118,7 +118,7 @@ class NemotronParseTextConfig(PreTrainedConfig):
     num_hidden_layers: int = 10
     num_attention_heads: int = 16
     hidden_act: str = "gelu"
-    dropout: float | int = 0.1
+    hidden_dropout: float | int = 0.1
     attention_dropout: float | int = 0.0
     activation_dropout: float | int = 0.0
     initializer_range: float = 0.02
@@ -127,7 +127,6 @@ class NemotronParseTextConfig(PreTrainedConfig):
     bos_token_id: int | None = 0
     eos_token_id: int | list[int] | None = 2
     is_encoder_decoder: bool = True
-    tie_word_embeddings: bool = True
 
 
 @auto_docstring(checkpoint="nvidia/NVIDIA-Nemotron-Parse-2.0")
@@ -158,11 +157,12 @@ class NemotronParseConfig(PreTrainedConfig):
                 "decoder_ffn_dim": "intermediate_size",
                 "activation_function": "hidden_act",
                 "init_std": "initializer_range",
+                "dropout": "hidden_dropout",
             }
             dropped = {*renamed.values(), "is_encoder_decoder"}
             self.text_config = {renamed.get(k, k): v for k, v in decoder.items() if k not in dropped}
         if (encoder := kwargs.pop("encoder", None)) is not None:
-            encoder = {k: v for k, v in encoder.items() if k not in ("model_type", "attn_implementation", "auto_map")}
+            encoder = {k: v for k, v in encoder.items() if k not in ("model_type", "attn_implementation")}
             self.vision_config = {**encoder, "decoder_hidden_size": self.text_config["hidden_size"]}
         super().__post_init__(**kwargs)
 

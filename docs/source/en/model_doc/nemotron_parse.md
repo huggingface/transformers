@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-12-10.*
+*This model was contributed to Hugging Face Transformers on 2026-12-12.*
 
 <div style="float: right;">
     <div class="flex flex-wrap space-x-1">
@@ -23,7 +23,7 @@ rendered properly in your Markdown viewer.
 
 # Nemotron-Parse
 
-[Nemotron-Parse](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0) is NVIDIA's document parsing model, released as [v1.2](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.2) and [2.0](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0). It reads a page image and writes its text in reading order, with the bounding box and semantic class (title, table, caption, ...) of every element. It is an encoder-decoder model: a [C-RADIOv2-H](https://huggingface.co/nvidia/C-RADIOv2-H) vision encoder and a small convolutional projector encode the page, and an mBART-style decoder without position embeddings cross-attends to the encoded page.
+[Nemotron-Parse](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0) is NVIDIA's document parsing model, released as [v1.2](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.2) and [2.0](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0). It reads a page image and writes its text in reading order, with the bounding box and semantic class (title, table, caption, ...) of every element. It is an encoder-decoder model: a vision encoder based on [C-RADIOv2-H](https://huggingface.co/nvidia/C-RADIOv2-H) and a small convolutional projector encode the page, and an mBART-style decoder without position embeddings cross-attends to the encoded page.
 
 > [!NOTE]
 > The prompt is a sequence of control tokens, not a chat message. It selects what the model writes. The model cards document three prompts:

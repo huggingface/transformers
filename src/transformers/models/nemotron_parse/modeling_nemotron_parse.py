@@ -132,10 +132,8 @@ class NemotronParseVisionPatchEmbeddings(nn.Module):
         return pos.flatten(2).permute(0, 2, 1)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        return self._embed_dense_patches(pixel_values, self.patch_projection)
-
-    def _embed_dense_patches(self, pixel_values: torch.Tensor, projection: nn.Linear) -> torch.Tensor:
-        patches = projection(self._image_to_patches(pixel_values))
+        # RADIO's dense image path
+        patches = self.patch_projection(self._image_to_patches(pixel_values))
         input_dims = (pixel_values.shape[-2] // self.patch_size, pixel_values.shape[-1] // self.patch_size)
         patches = patches + self._interpolate_position_embedding(input_dims, patches.dtype)
         prefix = self.cls_register_token.unsqueeze(0).expand(patches.shape[0], -1, -1)
@@ -531,7 +529,7 @@ class NemotronParseDecoderLayer(GradientCheckpointingLayer):
             config=config,
             layer_idx=layer_idx,
         )
-        self.dropout = config.dropout
+        self.dropout = config.hidden_dropout
         self.activation_fn = ACT2FN[config.hidden_act]
         self.activation_dropout = config.activation_dropout
 
@@ -637,9 +635,9 @@ class NemotronParseTextModel(NemotronParsePreTrainedModel):
 
     def __init__(self, config: NemotronParseTextConfig):
         super().__init__(config)
-        self.dropout = config.dropout
-        self.padding_idx = config.pad_token_id
 
+        self.dropout = config.hidden_dropout
+        self.padding_idx = config.pad_token_id
         embed_scale = math.sqrt(config.hidden_size)
         self.embed_tokens = NemotronParseScaledWordEmbedding(
             config.vocab_size, config.hidden_size, self.padding_idx, embed_scale=embed_scale

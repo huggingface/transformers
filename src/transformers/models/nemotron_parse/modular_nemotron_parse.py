@@ -130,7 +130,7 @@ class NemotronParseTextConfig(PreTrainedConfig):
     num_hidden_layers: int = 10
     num_attention_heads: int = 16
     hidden_act: str = "gelu"
-    dropout: float | int = 0.1
+    hidden_dropout: float | int = 0.1
     attention_dropout: float | int = 0.0
     activation_dropout: float | int = 0.0
     initializer_range: float = 0.02
@@ -139,7 +139,6 @@ class NemotronParseTextConfig(PreTrainedConfig):
     bos_token_id: int | None = 0
     eos_token_id: int | list[int] | None = 2
     is_encoder_decoder: bool = True
-    tie_word_embeddings: bool = True
 
 
 @auto_docstring(checkpoint="nvidia/NVIDIA-Nemotron-Parse-2.0")
@@ -170,11 +169,12 @@ class NemotronParseConfig(PreTrainedConfig):
                 "decoder_ffn_dim": "intermediate_size",
                 "activation_function": "hidden_act",
                 "init_std": "initializer_range",
+                "dropout": "hidden_dropout",
             }
             dropped = {*renamed.values(), "is_encoder_decoder"}
             self.text_config = {renamed.get(k, k): v for k, v in decoder.items() if k not in dropped}
         if (encoder := kwargs.pop("encoder", None)) is not None:
-            encoder = {k: v for k, v in encoder.items() if k not in ("model_type", "attn_implementation", "auto_map")}
+            encoder = {k: v for k, v in encoder.items() if k not in ("model_type", "attn_implementation")}
             self.vision_config = {**encoder, "decoder_hidden_size": self.text_config["hidden_size"]}
         super().__post_init__(**kwargs)
 
@@ -309,12 +309,20 @@ class NemotronParseVisionPatchEmbeddings(RadioPatchEmbeddings):
         del self.video_patch_projection
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        return self._embed_dense_patches(pixel_values, self.patch_projection)
+        # RADIO's dense image path
+        patches = self.patch_projection(self._image_to_patches(pixel_values))
+        input_dims = (pixel_values.shape[-2] // self.patch_size, pixel_values.shape[-1] // self.patch_size)
+        patches = patches + self._interpolate_position_embedding(input_dims, patches.dtype)
+        prefix = self.cls_register_token.unsqueeze(0).expand(patches.shape[0], -1, -1)
+        return torch.cat([prefix, patches], dim=1)
 
     def embed_image(self):
         raise AttributeError("Not needed for NemotronParse")
 
     def embed_video(self):
+        raise AttributeError("Not needed for NemotronParse")
+
+    def _embed_dense_patches(self):
         raise AttributeError("Not needed for NemotronParse")
 
     def _embed_packed_patches(self):
@@ -388,6 +396,7 @@ class NemotronParseDecoderLayer(PPFormulaNetDecoderLayer):
     def __init__(self, config: NemotronParseTextConfig, layer_idx: int | None = None):
         super().__init__(config, layer_idx)
         self.embed_dim = config.hidden_size
+        self.dropout = config.hidden_dropout
 
         self.self_attn = NemotronParseAttention(
             embed_dim=self.embed_dim,
@@ -427,6 +436,7 @@ class NemotronParseTextModel(PPFormulaNetTextModel):
         del self.max_target_positions
         del self.embed_positions
 
+        self.dropout = config.hidden_dropout
         embed_scale = math.sqrt(config.hidden_size)
         self.embed_tokens = NemotronParseScaledWordEmbedding(
             config.vocab_size, config.hidden_size, self.padding_idx, embed_scale=embed_scale
