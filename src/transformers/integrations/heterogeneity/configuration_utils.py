@@ -333,6 +333,13 @@ class HeterogeneousConfigMixin:
             return None
         return self._heterogeneity_spec.per_layer_attributes
 
+    def get_layer_indices_by_value(self, attribute: str) -> dict[Any, list[int]]:
+        """Groups the layer indices by their value of `attribute`, e.g. `{128: [0, 2, 3], 4096: [1]}`."""
+        layer_indices_by_value = {}
+        for layer_idx, layer_config in enumerate(self.per_layer_config):
+            layer_indices_by_value.setdefault(getattr(layer_config, attribute, None), []).append(layer_idx)
+        return layer_indices_by_value
+
     @property
     def allow_global_per_layer_attribute_access(self) -> bool:
         return self.__dict__.get("allow_global_per_layer_attribute_access", False)

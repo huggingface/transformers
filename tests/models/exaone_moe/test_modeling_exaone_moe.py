@@ -135,3 +135,78 @@ class ExaoneMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         with torch.no_grad():
             generated_ids = model.generate(input_ids, max_new_tokens=6, do_sample=False)
         self.assertEqual(EXPECTED_OUTPUT_TOKEN_IDS, generated_ids[0][-6:].tolist())
+
+
+@slow
+@require_torch
+class ExaoneMoe2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
+    # Random weights in the K-EXAONE 2.0 layout, in float32 as bfloat16 results are not reproducible with them
+    TEST_MODEL_ID = "hf-internal-testing/K-EXAONE-2.0-Dummy"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Dropped again by the mixin's `tearDownClass`.
+        cls.model = None
+
+    @classmethod
+    def get_model(cls):
+        if cls.model is None:
+            cls.model = ExaoneMoeForCausalLM.from_pretrained(
+                cls.TEST_MODEL_ID,
+                dtype=torch.float32,
+                device_map="auto",
+                experts_implementation="eager",
+            )
+
+        return cls.model
+
+    def test_model_logits(self):
+        input_ids = [405, 7584, 36608, 892, 95714, 2907, 1492, 758, 373, 582]
+        model = self.get_model()
+        input_ids = torch.tensor([input_ids]).to(model.device)
+        with torch.no_grad():
+            out = model(input_ids).logits.float().cpu()
+
+        # fmt: off
+        EXPECTED_MEAN = Expectations(
+            {
+                ("cuda", None): torch.tensor(
+                    [[-1.5456e-03, -5.6039e-04, -9.3315e-04, -6.5834e-04, 2.9704e-04, 7.5888e-05, -6.3255e-04, -1.0241e-03, 2.4511e-04, -5.8978e-04]]
+                ),
+            }
+        ).get_expectation()
+        EXPECTED_SLICE = Expectations(
+            {
+                ("cuda", None): torch.tensor(
+                    [-0.5177, -0.1324, 0.0595, 0.5477, -0.3705, 0.6100, 0.4611, 0.7178, -0.9022, 1.2788]
+                ),
+            }
+        ).get_expectation()
+        # fmt: on
+        torch.testing.assert_close(out.mean(-1), EXPECTED_MEAN, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(out[0, 0, :10], EXPECTED_SLICE, atol=1e-4, rtol=1e-4)
+
+    def test_model_generation_beyond_sliding_windows(self):
+        # fmt: off
+        EXPECTED_OUTPUT_TOKEN_IDS = [101213, 122106, 93758, 117458, 95695, 11221, 106550, 142993, 140164, 136270, 89109, 46276, 80789, 124912, 8038, 105368]
+        # fmt: on
+        # Longer than every sliding window
+        input_ids = [72861, 2711] + [21605, 2711] * 2048
+        model = self.get_model()
+        input_ids = torch.tensor([input_ids]).to(model.device)
+
+        with torch.no_grad():
+            generated_ids = model.generate(input_ids, max_new_tokens=16, do_sample=False)
+        self.assertEqual(EXPECTED_OUTPUT_TOKEN_IDS, generated_ids[0][-16:].tolist())
+
+    def test_static_cache_beyond_sliding_windows(self):
+        # Static caches size each sliding layer by its own window
+        input_ids = [72861, 2711] + [21605, 2711] * 2048
+        model = self.get_model()
+        input_ids = torch.tensor([input_ids]).to(model.device)
+
+        with torch.no_grad():
+            dynamic = model.generate(input_ids, max_new_tokens=16, do_sample=False)
+            static = model.generate(input_ids, max_new_tokens=16, do_sample=False, cache_implementation="static")
+        self.assertEqual(dynamic.tolist(), static.tolist())

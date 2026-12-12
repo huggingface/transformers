@@ -14,16 +14,21 @@
 # limitations under the License.
 """LG AI Research EXAONE Lab"""
 
+import torch
+import torch.nn.functional as F
 from huggingface_hub.dataclasses import strict
 
 from ... import initialization as init
-from ...modeling_outputs import MoeCausalLMOutputWithPast
+from ...cache_utils import Cache, DynamicCache
+from ...masking_utils import create_masks_per_layer
+from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
-from ...utils.output_capturing import OutputRecorder
+from ...utils.deprecation import deprecate_kwarg
+from ...utils.generic import merge_with_config_defaults
+from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..deepseek_v3.modeling_deepseek_v3 import (
-    DeepseekV3Experts,
     DeepseekV3ForCausalLM,
     DeepseekV3MoE,
     DeepseekV3TopkRouter,
@@ -34,10 +39,10 @@ from ..exaone4.modeling_exaone4 import (
     Exaone4Attention,
     Exaone4PreTrainedModel,
 )
+from ..glm5_next.modeling_glm5_next import Glm5NextTextExperts, Glm5NextTextMLP
 from ..olmoe.modeling_olmoe import (
     OlmoeDecoderLayer,
 )
-from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
 
 
 @auto_docstring(checkpoint="LGAI-EXAONE/K-EXAONE-236B-A23B")
@@ -62,6 +67,8 @@ class ExaoneMoeConfig(Exaone4Config):
                                                     \--k dense layers--/
     n_group (`int`, *optional*, defaults to 1):
         Number of groups for routed experts.
+    swiglu_limit (`float`, *optional*):
+        Clamp applied to the gate (above) and the up projection (both sides) before the SwiGLU. `None` disables it.
 
     Example:
 
@@ -126,12 +133,35 @@ class ExaoneMoeConfig(Exaone4Config):
     routed_scaling_factor: float = 2.5
     n_group: int = 1
     topk_group: int = 1
+    swiglu_limit: float | None = None
 
     def __post_init__(self, **kwargs):
         if self.mlp_layer_types is None:
             self.mlp_layer_types = [
                 "dense" if i < self.first_k_dense_replace else "sparse" for i in range(self.num_hidden_layers)
             ]
+
+        # K-EXAONE 2.0 Hub configs list per-layer values, `0` meaning none
+        sliding_windows = kwargs.pop("sliding_windows", None)
+        swiglu_limits = kwargs.pop("swiglu_limits", None)
+
+        per_layer_config = {}
+        if sliding_windows is not None:
+            # The most common window is the global one
+            windows = [window for window in sliding_windows if window]
+            self.sliding_window = max(set(windows), key=windows.count)
+
+            for layer_idx, window in enumerate(sliding_windows):
+                if window and window != self.sliding_window:
+                    per_layer_config.setdefault(layer_idx, {})["sliding_window"] = window
+
+        if swiglu_limits is not None:
+            for layer_idx, limit in enumerate(swiglu_limits):
+                if limit:
+                    per_layer_config.setdefault(layer_idx, {})["swiglu_limit"] = limit
+
+        if per_layer_config:
+            kwargs.setdefault("per_layer_config", per_layer_config)
 
         super().__post_init__(**kwargs)
 
@@ -140,8 +170,15 @@ class ExaoneMoeAttention(Exaone4Attention):
     pass
 
 
-class ExaoneMoeMLP(Qwen2MoeMLP):
-    pass
+class ExaoneMoeMLP(Glm5NextTextMLP):
+    def forward(self, x):
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        # Difference: the clamp is optional
+        if self.swiglu_limit is not None:
+            gate = gate.clamp(max=self.swiglu_limit)
+            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        return self.down_proj(self.act_fn(gate) * up)
 
 
 class ExaoneMoeTopkRouter(DeepseekV3TopkRouter):
@@ -150,10 +187,18 @@ class ExaoneMoeTopkRouter(DeepseekV3TopkRouter):
         self.num_experts = config.num_experts
 
 
-class ExaoneMoeExperts(DeepseekV3Experts):
+class ExaoneMoeExperts(Glm5NextTextExperts):
     def __init__(self, config):
-        super().__init__(self, config)
+        super().__init__(config)
         self.num_experts = config.num_experts
+
+    def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
+        gate, up = gate_up.chunk(2, dim=-1)
+        # Difference: the clamp is optional
+        if self.swiglu_limit is not None:
+            gate = gate.clamp(max=self.swiglu_limit)
+            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        return F.silu(gate) * up
 
 
 class ExaoneMoeSparseMoEBlock(DeepseekV3MoE):
@@ -167,6 +212,8 @@ class ExaoneMoeSparseMoEBlock(DeepseekV3MoE):
 
 class ExaoneMoeDecoderLayer(OlmoeDecoderLayer):
     def __init__(self, config: ExaoneMoeConfig, layer_idx: int):
+        # K-EXAONE 2.0 sets `sliding_window` and `swiglu_limit` per layer
+        config = config.per_layer_config[layer_idx]
         super().__init__(config, layer_idx)
         self.mlp = (
             ExaoneMoeSparseMoEBlock(config) if config.mlp_layer_types[layer_idx] == "sparse" else ExaoneMoeMLP(config)
@@ -196,7 +243,62 @@ class ExaoneMoePreTrainedModel(Exaone4PreTrainedModel):
 
 
 class ExaoneMoeModel(Dots1Model):
-    pass
+    @merge_with_config_defaults
+    @capture_outputs
+    @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache: Cache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> MoeModelOutputWithPast:
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
+
+        if position_ids is None:
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+            position_ids = position_ids.unsqueeze(0)
+
+        # The sliding window can differ between layers, so the masks are keyed by layer index
+        causal_mask_mapping = create_masks_per_layer(
+            config=self.config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            cache=cache,
+            position_ids=position_ids,
+        )
+
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            hidden_states = decoder_layer(
+                hidden_states,
+                attention_mask=causal_mask_mapping[i],
+                position_embeddings=position_embeddings,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        hidden_states = self.norm(hidden_states)
+        return MoeModelOutputWithPast(
+            last_hidden_state=hidden_states,
+            cache=cache,
+        )
 
 
 class ExaoneMoeForCausalLM(DeepseekV3ForCausalLM):

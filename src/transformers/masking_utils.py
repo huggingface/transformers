@@ -1735,6 +1735,55 @@ LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING = {
     },
 }
 
+# The config attribute that can make the masks of two layers of the same pattern differ
+LAYER_PATTERN_TO_MASK_ATTRIBUTE = {
+    "sliding_attention": "sliding_window",
+    "chunked_attention": "attention_chunk_size",
+}
+
+
+def create_masks_per_layer(
+    config: PreTrainedConfig,
+    inputs_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | dict | None,
+    cache: Cache | None,
+    position_ids: torch.Tensor | None = None,
+    **kwargs,
+) -> dict[int, torch.Tensor | BlockMask | None]:
+    """
+    Creates the masks keyed by layer index, for configs where `sliding_window` or `attention_chunk_size` differ
+    between layers. Layers with the same mask share it. See `create_causal_mask` for the arguments.
+    """
+    config = config.get_text_config()
+    layer_types = config.layer_types
+
+    if isinstance(attention_mask, dict):
+        # Already prepared, keyed by layer type when the layers of a type share their mask
+        if layer_types[0] in attention_mask:
+            return {layer_idx: attention_mask[layer_type] for layer_idx, layer_type in enumerate(layer_types)}
+        return attention_mask
+
+    mask_kwargs = {
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": attention_mask,
+        "cache": cache,
+        "position_ids": position_ids,
+        **kwargs,
+    }
+    causal_masks = {}
+    for layer_type in set(layer_types):
+        mask_function = LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING[layer_type]
+        attribute = LAYER_PATTERN_TO_MASK_ATTRIBUTE.get(layer_type)
+        groups = config.get_layer_indices_by_value(attribute).values() if attribute else [range(len(layer_types))]
+        for layer_indices in groups:
+            layer_indices = [layer_idx for layer_idx in layer_indices if layer_types[layer_idx] == layer_type]
+            if layer_indices:
+                layer_idx = layer_indices[0]
+                mask = mask_function(config=config.per_layer_config[layer_idx], layer_idx=layer_idx, **mask_kwargs)
+                causal_masks.update(dict.fromkeys(layer_indices, mask))
+
+    return causal_masks
+
 
 @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache", expose_in_signature=True)
 def create_masks_for_generate(
@@ -1796,6 +1845,9 @@ def create_masks_for_generate(
         # Without a registered attention-mask function, defer to the model by returning the raw attention mask
         if any(layer_type not in LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING for layer_type in layer_patterns):
             return attention_mask
+        # Layers of the same type with different windows or chunk sizes need masks keyed by layer index
+        if set(effective_config.per_layer_attributes or ()) & set(LAYER_PATTERN_TO_MASK_ATTRIBUTE.values()):
+            return create_masks_per_layer(**mask_kwargs)
         causal_masks = {}
         for layer_pattern in layer_patterns:
             mask_function = LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING[layer_pattern]
