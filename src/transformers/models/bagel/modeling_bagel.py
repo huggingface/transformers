@@ -22,10 +22,12 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
+from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
@@ -44,30 +46,39 @@ from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import get_max_seqlen, is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
-from ...vision_utils import get_vision_attention_seqlens
+from ...vision_utils import get_vision_attention_seqlens, get_vision_position_ids
+from ..auto import AutoModel
 from .configuration_bagel import BagelConfig, BagelTextConfig, BagelVisionConfig
-
-
-def get_vision_position_ids(image_grid_thw: torch.LongTensor, num_patches_per_side: int) -> torch.LongTensor:
-    """Flattened `row * num_patches_per_side + column` index of every packed patch, image after image."""
-    position_ids = []
-    for _, height, width in image_grid_thw.tolist():
-        rows = torch.arange(height, device=image_grid_thw.device)[:, None]
-        columns = torch.arange(width, device=image_grid_thw.device)[None, :]
-        position_ids.append((rows * num_patches_per_side + columns).flatten())
-    return torch.cat(position_ids)
 
 
 class BagelVisionEmbeddings(nn.Module):
     def __init__(self, config: BagelVisionConfig):
         super().__init__()
-        self.num_patches_per_side = config.num_patches_per_side
-        self.patch_embedding = nn.Linear(config.num_channels * config.patch_size**2, config.hidden_size)
-        self.position_embedding = nn.Embedding(self.num_patches_per_side**2, config.hidden_size)
+        self.config = config
+        self.embed_dim = config.hidden_size
+        self.patch_size = config.patch_size
 
-    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.LongTensor) -> torch.Tensor:
+        self.patch_embedding = nn.Linear(
+            in_features=config.num_channels * self.patch_size * self.patch_size,
+            out_features=self.embed_dim,
+        )
+
+        self.num_patches = config.num_patches
+        self.position_embedding_size = int(self.num_patches**0.5)
+        self.position_embedding = nn.Embedding(self.num_patches, self.embed_dim)
+
+    def forward(self, pixel_values: torch.Tensor, position_ids: torch.LongTensor) -> torch.Tensor:
+        """
+        Args:
+            pixel_values (`torch.Tensor`):
+                Pixel values of shape (batch_size, max_num_patches, num_channels * patch_size * patch_size)
+            spatial_shapes (`list[tuple[int, int]]`):
+                Spatial shapes of shape (batch_size, 2) to resize the positional embeddings to
+        """
         patch_embeds = self.patch_embedding(pixel_values.to(dtype=self.patch_embedding.weight.dtype))
-        return patch_embeds + self.position_embedding(get_vision_position_ids(grid_thw, self.num_patches_per_side))
+        # Each patch reads the table at its own (row, column), without interpolation
+        flat_position_ids = position_ids[:, 0] * self.position_embedding_size + position_ids[:, 1]
+        return patch_embeds + self.position_embedding(flat_position_ids)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -239,70 +250,50 @@ class BagelVisionEncoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class BagelVisionEncoder(nn.Module):
-    """
-    Transformer encoder consisting of `config.num_hidden_layers` self attention layers. Each layer is a
-    [`BagelVisionEncoderLayer`].
-
-    Args:
-        config: BagelVisionConfig
-    """
-
-    def __init__(self, config: BagelVisionConfig):
-        super().__init__()
-        self.config = config
-        self.layers = nn.ModuleList([BagelVisionEncoderLayer(config) for _ in range(config.num_used_layers)])
-        self.gradient_checkpointing = False
-
-    # Ignore copy
-    @auto_docstring
-    def forward(self, inputs_embeds: torch.Tensor, grid_thw: torch.LongTensor, **kwargs) -> torch.Tensor:
-        r"""
-        grid_thw (`torch.LongTensor` of shape `(num_images_or_videos, 3)`):
-            The temporal, height, and width patch-grid dimensions for every packed image or video.
-        """
-        cu_seqlens, max_seqlen = get_vision_attention_seqlens(grid_thw, self.config, kwargs=kwargs)
-        hidden_states = inputs_embeds
-        for encoder_layer in self.layers:
-            hidden_states = encoder_layer(
-                hidden_states,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-                **kwargs,
-            )
-
-        return hidden_states
-
-
-def get_2d_sincos_position_embedding(hidden_size: int, grid_size: int) -> torch.Tensor:
-    """Fixed 2D sin-cos table of shape `(grid_size**2, hidden_size)`: `[sin, cos]` of the column, then of the row."""
-    frequencies = 1.0 / 10000 ** (torch.arange(hidden_size // 4, dtype=torch.float64) / (hidden_size / 4))
-    coordinates = torch.arange(grid_size, dtype=torch.float64)
-    rows = coordinates[:, None].expand(grid_size, grid_size).flatten()
-    columns = coordinates[None, :].expand(grid_size, grid_size).flatten()
-
-    def encode(positions):
-        angles = positions[:, None] * frequencies[None, :]
-        return torch.cat([angles.sin(), angles.cos()], dim=-1)
-
-    return torch.cat([encode(columns), encode(rows)], dim=-1).float()
-
-
 class BagelMultiModalProjector(nn.Module):
     def __init__(self, config: BagelConfig):
         super().__init__()
-        self.num_patches_per_side = config.vision_config.num_patches_per_side
-        self.fc1 = nn.Linear(config.vision_config.hidden_size, config.text_config.hidden_size)
+        # We have hidden_size * the number of vision feature layers
+        num_feature_layers = 1 if isinstance(config.vision_feature_layer, int) else len(config.vision_feature_layer)
+        self.linear_1 = nn.Linear(
+            config.vision_config.hidden_size * num_feature_layers,
+            config.text_config.hidden_size,
+            bias=config.multimodal_projector_bias,
+        )
         self.act = ACT2FN[config.projector_hidden_act]
-        self.fc2 = nn.Linear(config.text_config.hidden_size, config.text_config.hidden_size)
-        self.register_buffer(
-            "position_embedding",
-            get_2d_sincos_position_embedding(config.text_config.hidden_size, self.num_patches_per_side),
+        self.linear_2 = nn.Linear(
+            config.text_config.hidden_size, config.text_config.hidden_size, bias=config.multimodal_projector_bias
         )
 
-    def forward(self, image_features: torch.Tensor, position_ids: torch.LongTensor) -> torch.Tensor:
-        hidden_states = self.fc2(self.act(self.fc1(image_features)))
-        return hidden_states + self.position_embedding[position_ids].to(hidden_states.dtype)
+    def forward(self, image_features):
+        hidden_states = self.linear_1(image_features)
+        hidden_states = self.act(hidden_states)
+        hidden_states = self.linear_2(hidden_states)
+        return hidden_states
+
+
+class BagelVisionPositionEmbedding(nn.Module):
+    """
+    Fixed 2D sin-cos embedding of the `(row, column)` patch positions, added to the projected image features. Same as
+    `MiniCPMV2_5PositionEmbedding` (#50929): the axial rope frequencies, laid out as [sin_col | cos_col | sin_row | cos_row].
+    """
+
+    def __init__(self, config: BagelConfig):
+        super().__init__()
+        self.embed_dim = config.text_config.hidden_size
+        self.theta = 10000.0
+        self.inv_freq = nn.Buffer(self.compute_inv_freq(self.embed_dim, self.theta), persistent=False)
+
+    @staticmethod
+    def compute_inv_freq(embed_dim: int, theta: float) -> torch.Tensor:
+        spatial_dim = embed_dim // 2
+        return 1.0 / (theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
+
+    def forward(self, patch_position_ids: torch.Tensor) -> torch.Tensor:
+        # (..., 2, embed_dim // 4): the same frequencies for rows (index 0) and columns (index 1)
+        freqs = patch_position_ids[..., None].float() * self.inv_freq
+        cos, sin = freqs.cos(), freqs.sin()
+        return torch.cat([sin[..., 1, :], cos[..., 1, :], sin[..., 0, :], cos[..., 0, :]], dim=-1)
 
 
 @use_kernel_forward_from_hub("RMSNorm")
@@ -486,14 +477,6 @@ class BagelTextDecoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-# Image-generation weights (MoT `*_moe_gen` copies, timestep/latent projections, FLUX VAE) are not loaded.
-_BAGEL_GENERATION_KEYS = [
-    r"(?:^|\.)[a-z_]+_moe_gen\.",
-    r"^(?:time_embedder|vae2llm|llm2vae|latent_pos_embed)\.",
-    r"^(?:encoder|decoder)\.",
-]
-
-
 @auto_docstring
 class BagelPreTrainedModel(PreTrainedModel):
     config: BagelConfig
@@ -511,15 +494,18 @@ class BagelPreTrainedModel(PreTrainedModel):
         "hidden_states": BagelTextDecoderLayer,
         "attentions": BagelTextAttention,
     }
-    _keys_to_ignore_on_load_unexpected = _BAGEL_GENERATION_KEYS
+    # Image-generation weights (MoT `*_moe_gen` copies, timestep/latent projections, FLUX VAE) are not loaded, and
+    # the sin-cos table of the image positions is computed instead
+    _keys_to_ignore_on_load_unexpected = [
+        r"(?:^|\.)[a-z_]+_moe_gen\.",
+        r"^(?:time_embedder|vae2llm|llm2vae|latent_pos_embed|vit_pos_embed)\.",
+        r"^(?:encoder|decoder)\.",
+    ]
 
     def _init_weights(self, module):
         super()._init_weights(module)
-        if isinstance(module, BagelMultiModalProjector):
-            init.copy_(
-                module.position_embedding,
-                get_2d_sincos_position_embedding(module.position_embedding.shape[-1], module.num_patches_per_side),
-            )
+        if isinstance(module, BagelVisionPositionEmbedding):
+            init.copy_(module.inv_freq, module.compute_inv_freq(module.embed_dim, module.theta))
 
 
 class BagelTextRotaryEmbedding(nn.Module):
@@ -667,43 +653,37 @@ class BagelVisionModel(BagelPreTrainedModel):
     def __init__(self, config: BagelVisionConfig):
         super().__init__(config)
         self.embeddings = BagelVisionEmbeddings(config)
-        self.encoder = BagelVisionEncoder(config)
+        self.layers = nn.ModuleList([BagelVisionEncoderLayer(config) for _ in range(config.num_hidden_layers)])
         self.post_layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.post_init()
 
     @merge_with_config_defaults
     @capture_outputs(tie_last_hidden_states=False)
     @auto_docstring
-    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.LongTensor, **kwargs) -> BaseModelOutputWithPooling:
+    def forward(
+        self, pixel_values: torch.Tensor, grid_thw: torch.LongTensor, **kwargs: Unpack[TransformersKwargs]
+    ) -> BaseModelOutputWithPooling:
         r"""
-        grid_thw (`torch.LongTensor` of shape `(num_images_or_videos, 3)`):
-            The temporal, height, and width patch-grid dimensions for each packed image or video.
+        grid_thw (`torch.LongTensor` of shape `(num_images, 3)`):
+            The temporal, height, and width patch-grid dimensions of every packed image.
         """
-        hidden_states = self.embeddings(pixel_values, grid_thw)
-        hidden_states = self.encoder(hidden_states, grid_thw=grid_thw, **kwargs)
-        last_hidden_state = self.post_layernorm(hidden_states)
-        return BaseModelOutputWithPooling(last_hidden_state=last_hidden_state, pooler_output=last_hidden_state)
+        position_ids = get_vision_position_ids(grid_thw, spatial_merge_size=1, kwargs=kwargs)
+        hidden_states = self.embeddings(pixel_values, position_ids)
+        cu_seqlens, max_seqlen = get_vision_attention_seqlens(grid_thw, self.config, kwargs=kwargs)
+        for encoder_layer in self.layers:
+            hidden_states = encoder_layer(hidden_states, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, **kwargs)
+        hidden_states = self.post_layernorm(hidden_states)
+        return BaseModelOutputWithPooling(last_hidden_state=hidden_states, pooler_output=hidden_states)
 
 
-def get_block_sequence_ids(input_ids: torch.LongTensor, vision_start_token_id: int, vision_end_token_id: int):
-    """Number every image block (`<|vision_start|>` up to and including `<|vision_end|>`) from 0, and mark text with
-    -1. Tokens of one block attend to each other in both directions."""
-    is_start = input_ids == vision_start_token_id
-    is_end = input_ids == vision_end_token_id
-    opened = is_start.cumsum(-1)
-    closed_before = (is_end.cumsum(-1) - is_end.long()).long()
-    in_block = opened > closed_before
-    return torch.where(in_block, opened - 1, -1)
-
-
-def get_text_position_ids(
-    input_ids: torch.LongTensor, attention_mask: torch.Tensor | None, image_token_id: int, vision_end_token_id: int
-) -> torch.LongTensor:
-    """Every token of an image block shares the position of its `<|vision_start|>`; left padding gets position 0."""
-    steps = ((input_ids != image_token_id) & (input_ids != vision_end_token_id)).long()
-    if attention_mask is not None:
-        steps = steps * attention_mask.long()
-    return (steps.cumsum(-1) - 1).clamp(min=0)
+def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Number every image block (the image tokens with the `<|vision_start|>` before and the `<|vision_end|>` after
+    them) from 0, and mark text with -1. Tokens of one block attend to each other in both directions."""
+    is_image = mm_token_type_ids.to(device) == 1
+    is_vision_start = F.pad(is_image[:, 1:] & ~is_image[:, :-1], (0, 1))
+    is_vision_end = F.pad(is_image[:, :-1] & ~is_image[:, 1:], (1, 0))
+    in_block = is_vision_start | is_image | is_vision_end
+    return torch.where(in_block, is_vision_start.cumsum(-1) - 1, -1)
 
 
 @auto_docstring(
@@ -712,9 +692,12 @@ def get_text_position_ids(
 class BagelModel(BagelPreTrainedModel):
     def __init__(self, config: BagelConfig):
         super().__init__(config)
-        self.vision_tower = BagelVisionModel._from_config(config.vision_config)
+        self.vision_tower = AutoModel.from_config(config.vision_config)
+
         self.multi_modal_projector = BagelMultiModalProjector(config)
-        self.language_model = BagelTextModel._from_config(config.text_config)
+        self.language_model = AutoModel.from_config(config.text_config)
+        self.vision_position_embedding = BagelVisionPositionEmbedding(config)
+        self.rope_deltas = None  # offset from the cache length to the next position, set from the prompt
         self.post_init()
 
     @can_return_tuple
@@ -725,9 +708,13 @@ class BagelModel(BagelPreTrainedModel):
         image_grid_thw: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
-        image_outputs = self.vision_tower(pixel_values, grid_thw=image_grid_thw, return_dict=True, **kwargs)
-        position_ids = get_vision_position_ids(image_grid_thw, self.multi_modal_projector.num_patches_per_side)
-        image_features = self.multi_modal_projector(image_outputs.last_hidden_state, position_ids)
+        # The (row, column) of every patch, read by both the vision embeddings and the position embedding below
+        position_ids = get_vision_position_ids(image_grid_thw, spatial_merge_size=1)
+        image_outputs = self.vision_tower(
+            pixel_values, grid_thw=image_grid_thw, position_ids=position_ids, return_dict=True, **kwargs
+        )
+        image_features = self.multi_modal_projector(image_outputs.last_hidden_state)
+        image_features = image_features + self.vision_position_embedding(position_ids).to(image_features.dtype)
         image_outputs.pooler_output = torch.split(image_features, image_grid_thw.prod(-1).tolist())
         return image_outputs
 
@@ -767,6 +754,7 @@ class BagelModel(BagelPreTrainedModel):
         position_ids: torch.LongTensor | None = None,
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        mm_token_type_ids: torch.IntTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MultimodalBaseModelOutputWithPast:
@@ -778,7 +766,6 @@ class BagelModel(BagelPreTrainedModel):
 
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
-        layout_ids = input_ids if input_ids is not None else self.get_layout_ids(inputs_embeds)
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
@@ -787,6 +774,11 @@ class BagelModel(BagelPreTrainedModel):
             )
 
         if mm_encoder_outputs.get("image") is not None:
+            if mm_token_type_ids is None:
+                raise ValueError(
+                    "`mm_token_type_ids` is required with images, to find the image blocks. It is returned by the "
+                    "processor alongside `input_ids`."
+                )
             image_features = torch.cat(mm_encoder_outputs["image"].pooler_output, dim=0)
             image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(
@@ -795,19 +787,20 @@ class BagelModel(BagelPreTrainedModel):
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
 
         if position_ids is None:
-            torch_compilable_check(
-                cache is None or cache.get_seq_length() == 0,
-                "Pass `position_ids` when continuing from a cache: BAGEL positions depend on the whole sequence.",
-            )
-            position_ids = self.get_position_ids(layout_ids, attention_mask)
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+            if past_seen_tokens == 0 and mm_token_type_ids is not None:
+                position_ids, self.rope_deltas = self.get_position_ids(mm_token_type_ids, attention_mask)
+            elif past_seen_tokens > 0 and self.rope_deltas is not None:
+                position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+                position_ids = position_ids + self.rope_deltas
+
         block_sequence_ids = None
-        if (layout_ids == self.config.vision_start_token_id).any():
-            block_sequence_ids = get_block_sequence_ids(
-                layout_ids, self.config.vision_start_token_id, self.config.vision_end_token_id
-            )
+        if mm_token_type_ids is not None:
+            block_sequence_ids = get_block_sequence_ids_for_mask(mm_token_type_ids, inputs_embeds.device)
 
         if not isinstance(attention_mask, dict):
-            # No `position_ids`: shared image positions would be detected as packed sequences
+            # Wrapped in a dict so the language model uses it as is: it would rebuild a tensor mask from
+            # `position_ids`, where the image tokens sharing one position look like packed sequences
             attention_mask = {
                 "full_attention": create_causal_mask(
                     config=self.config.text_config,
@@ -828,45 +821,51 @@ class BagelModel(BagelPreTrainedModel):
 
         return MultimodalBaseModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
-    def get_position_ids(self, input_ids: torch.LongTensor, attention_mask: torch.Tensor | None = None):
-        return get_text_position_ids(
-            input_ids, attention_mask, self.config.image_token_id, self.config.vision_end_token_id
-        )
-
-    def get_layout_ids(self, inputs_embeds: torch.Tensor) -> torch.LongTensor:
-        """Recovers the image special tokens from `inputs_embeds` (-1 elsewhere)."""
-        layout_ids = torch.full(inputs_embeds.shape[:-1], -1, dtype=torch.long, device=inputs_embeds.device)
-        for token_id in (
-            self.config.vision_start_token_id,
-            self.config.image_token_id,
-            self.config.vision_end_token_id,
-        ):
-            token_embedding = self.get_input_embeddings()(
-                torch.tensor(token_id, dtype=torch.long, device=inputs_embeds.device)
-            )
-            layout_ids[(inputs_embeds == token_embedding).all(-1)] = token_id
-        return layout_ids
+    def get_position_ids(
+        self, mm_token_type_ids: torch.Tensor, attention_mask: torch.Tensor | None = None
+    ) -> tuple[torch.LongTensor, torch.LongTensor]:
+        """
+        Every token of an image block shares the position of its `<|vision_start|>`, and left padding gets position 0.
+        Also returns `rope_deltas`, the offset from the cache length to the position of the next token, as in Qwen2-VL.
+        """
+        is_image = mm_token_type_ids == 1
+        is_vision_end = F.pad(is_image[:, :-1] & ~is_image[:, 1:], (1, 0))
+        steps = (~is_image & ~is_vision_end).long()
+        num_tokens = mm_token_type_ids.shape[-1]
+        if attention_mask is not None:
+            steps = steps * attention_mask.long()
+            num_tokens = attention_mask.sum(-1, keepdim=True)
+        position_ids = (steps.cumsum(-1) - 1).clamp(min=0)
+        rope_deltas = position_ids.max(-1, keepdim=True).values + 1 - num_tokens
+        return position_ids, rope_deltas
 
 
 @auto_docstring(custom_intro="The BAGEL model with a language-modeling head, for answering questions about images.")
 class BagelForConditionalGeneration(BagelPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {}
     _tp_plan = {"lm_head": "colwise_gather_output"}
+    _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
+    config: BagelConfig
 
     def __init__(self, config: BagelConfig):
         super().__init__(config)
         self.model = BagelModel(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+        self.vocab_size = config.text_config.vocab_size
         self.post_init()
-
-    def get_output_embeddings(self) -> nn.Module:
-        return self.lm_head
 
     @auto_docstring
     def get_image_features(
-        self, pixel_values: torch.Tensor, image_grid_thw: torch.LongTensor, **kwargs: Unpack[TransformersKwargs]
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.LongTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
-        return self.model.get_image_features(pixel_values=pixel_values, image_grid_thw=image_grid_thw, **kwargs)
+        r"""
+        pixel_values (`torch.Tensor`):
+            Flat per-patch pixel features produced by the image processor.
+        """
+        return self.model.get_image_features(pixel_values, image_grid_thw, **kwargs)
 
     @can_return_tuple
     @auto_docstring
@@ -874,14 +873,15 @@ class BagelForConditionalGeneration(BagelPreTrainedModel, GenerationMixin):
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
-        pixel_values: torch.Tensor | None = None,
-        image_grid_thw: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        mm_token_type_ids: torch.IntTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MultimodalCausalLMOutputWithPast:
@@ -912,12 +912,13 @@ class BagelForConditionalGeneration(BagelPreTrainedModel, GenerationMixin):
         """
         outputs = self.model(
             input_ids=input_ids,
-            pixel_values=pixel_values,
-            image_grid_thw=image_grid_thw,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            mm_token_type_ids=mm_token_type_ids,
             mm_encoder_outputs=mm_encoder_outputs,
             **kwargs,
         )
@@ -927,9 +928,7 @@ class BagelForConditionalGeneration(BagelPreTrainedModel, GenerationMixin):
 
         loss = None
         if labels is not None:
-            loss = self.loss_function(
-                logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
-            )
+            loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.vocab_size, **kwargs)
 
         return MultimodalCausalLMOutputWithPast(
             loss=loss,
@@ -941,17 +940,56 @@ class BagelForConditionalGeneration(BagelPreTrainedModel, GenerationMixin):
         )
 
     def _prepare_position_ids_for_generation(self, inputs_tensor, model_kwargs):
-        # Image blocks share one position, so prompt positions cannot be derived from the attention mask alone
-        if "input_ids" in model_kwargs and model_kwargs["input_ids"].shape[1] > 0:
-            inputs_tensor = model_kwargs["input_ids"]
-        attention_mask = model_kwargs.get("attention_mask")
-        if (
-            attention_mask is not None and attention_mask.shape[-1] != inputs_tensor.shape[1]
-        ):  # continuing from a cache
-            return super()._prepare_position_ids_for_generation(inputs_tensor, model_kwargs)
-        if inputs_tensor.is_floating_point():
-            inputs_tensor = self.model.get_layout_ids(inputs_tensor)
-        return self.model.get_position_ids(inputs_tensor, attention_mask)
+        # Image blocks share one position, so the prompt positions come from `mm_token_type_ids`. Continuing from a
+        # cache, they are the attention-mask positions shifted by `rope_deltas`, as in Qwen2-VL
+        text_positions = super()._prepare_position_ids_for_generation(inputs_tensor, model_kwargs)
+        past_length = cache.get_seq_length() if (cache := model_kwargs.get("cache")) is not None else 0
+        if past_length != 0 and self.model.rope_deltas is not None:
+            return text_positions + self.model.rope_deltas
+
+        if (mm_token_type_ids := model_kwargs.get("mm_token_type_ids")) is not None:
+            position_ids, self.model.rope_deltas = self.model.get_position_ids(
+                mm_token_type_ids, model_kwargs.get("attention_mask")
+            )
+            return position_ids
+
+        self.model.rope_deltas = None
+        return text_positions
+
+    @staticmethod
+    def create_masks_for_generate(
+        config: PreTrainedConfig,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        cache: Cache | None,
+        position_ids: torch.Tensor | None = None,
+        mm_token_type_ids: torch.Tensor | None = None,
+        **kwargs,
+    ) -> dict:
+        # Built without `position_ids`, where the image tokens sharing one position look like packed sequences
+        block_sequence_ids = None
+        if mm_token_type_ids is not None:
+            block_sequence_ids = get_block_sequence_ids_for_mask(mm_token_type_ids, inputs_embeds.device)
+        causal_mask = create_causal_mask(
+            config=config.get_text_config(),
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            cache=cache,
+            block_sequence_ids=block_sequence_ids,
+        )
+        return {"full_attention": causal_mask}
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def prepare_inputs_for_generation(self, input_ids, use_cache=True, is_first_iteration=False, **kwargs):
+        model_inputs = super().prepare_inputs_for_generation(
+            input_ids, use_cache=use_cache, is_first_iteration=is_first_iteration, **kwargs
+        )
+        # The image blocks need `mm_token_type_ids` from the start of the sequence; decoding steps are only causal
+        if is_first_iteration or not use_cache:
+            model_inputs["mm_token_type_ids"] = kwargs.get("mm_token_type_ids")
+        else:
+            model_inputs["mm_token_type_ids"] = None
+        return model_inputs
 
 
 __all__ = ["BagelForConditionalGeneration", "BagelModel", "BagelPreTrainedModel", "BagelTextModel", "BagelVisionModel"]

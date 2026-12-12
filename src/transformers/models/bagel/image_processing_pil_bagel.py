@@ -41,24 +41,30 @@ class BagelImageProcessorKwargs(ImagesKwargs, total=False):
     merge_size: int
 
 
-def get_resize_output_size(
-    height: int, width: int, min_size: int, max_size: int, stride: int, max_pixels: int = 14 * 14 * 9 * 1024
+def scale_and_round(height: int, width: int, scale: float, factor: int) -> tuple[int, int]:
+    """Scales both sides and rounds each to a multiple of `factor`, at least `factor`."""
+    height = max(factor, int(round(round(height * scale) / factor) * factor))
+    width = max(factor, int(round(round(width * scale) / factor) * factor))
+    return height, width
+
+
+def smart_resize(
+    height: int,
+    width: int,
+    factor: int = 14,
+    min_size: int = 224,
+    max_size: int = 980,
+    max_pixels: int = 14 * 14 * 9 * 1024,
 ) -> tuple[int, int]:
     """Port of BAGEL's `MaxLongEdgeMinShortEdgeResize`; returns `(height, width)`."""
-
-    def apply_scale(width, height, scale):
-        new_width = max(stride, int(round(round(width * scale) / stride) * stride))
-        new_height = max(stride, int(round(round(height * scale) / stride) * stride))
-        return new_width, new_height
-
-    scale = min(max_size / max(width, height), 1.0)
-    scale = max(scale, min_size / min(width, height))
-    new_width, new_height = apply_scale(width, height, scale)
-    if new_width * new_height > max_pixels:
-        new_width, new_height = apply_scale(new_width, new_height, max_pixels / (new_width * new_height))
-    if max(new_width, new_height) > max_size:
-        new_width, new_height = apply_scale(new_width, new_height, max_size / max(new_width, new_height))
-    return new_height, new_width
+    scale = min(max_size / max(height, width), 1.0)
+    scale = max(scale, min_size / min(height, width))
+    height, width = scale_and_round(height, width, scale, factor)
+    if height * width > max_pixels:
+        height, width = scale_and_round(height, width, max_pixels / (height * width), factor)
+    if max(height, width) > max_size:
+        height, width = scale_and_round(height, width, max_size / max(height, width), factor)
+    return height, width
 
 
 @auto_docstring
@@ -85,7 +91,7 @@ class BagelImageProcessorPil(PilBackend):
 
     def resize(self, image, size, resample, factor, **kwargs) -> np.ndarray:
         """Resize dynamically based on input image aspect ratio."""
-        height, width = get_resize_output_size(*image.shape[-2:], size.shortest_edge, size.longest_edge, factor)
+        height, width = smart_resize(*image.shape[-2:], factor, size.shortest_edge, size.longest_edge)
         return super().resize(image, SizeDict(height=height, width=width), resample)
 
     def patchify(
@@ -201,7 +207,7 @@ class BagelImageProcessorPil(PilBackend):
         """
         images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
         size, patch_size = images_kwargs["size"], images_kwargs["patch_size"]
-        height, width = get_resize_output_size(height, width, size.shortest_edge, size.longest_edge, patch_size)
+        height, width = smart_resize(height, width, patch_size, size.shortest_edge, size.longest_edge)
         return (height // patch_size) * (width // patch_size)
 
 

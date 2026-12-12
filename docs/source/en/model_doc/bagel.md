@@ -33,7 +33,7 @@ This port builds on the earlier work of [yaswanth19](https://github.com/yaswanth
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
 model_id = "ByteDance-Seed/BAGEL-7B-MoT"
-model = AutoModelForImageTextToText.from_pretrained(model_id, dtype="bfloat16", device_map="auto")
+model = AutoModelForImageTextToText.from_pretrained(model_id, device_map="auto")
 processor = AutoProcessor.from_pretrained(model_id)
 
 messages = [

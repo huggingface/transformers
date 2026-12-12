@@ -23,7 +23,9 @@ from ...test_image_processing_common import ImageProcessingTester, ImageProcessi
 
 
 if is_vision_available():
-    from transformers.models.bagel.image_processing_bagel import get_resize_output_size
+    from PIL import Image
+
+    from transformers.models.bagel.image_processing_bagel import smart_resize
 
 
 class BagelImageProcessingTester(ImageProcessingTester):
@@ -34,19 +36,29 @@ class BagelImageProcessingTester(ImageProcessingTester):
         kwargs.setdefault("size", {"shortest_edge": 28, "longest_edge": 56})
         super().__init__(**kwargs)
 
+    def expected_output_image_shape(self, images):
+        # Packed patches of all images: (total patches, channels * patch_size**2)
+        num_patches = 0
+        for image in images:
+            if isinstance(image, Image.Image):
+                width, height = image.size
+            else:  # channels-last arrays, channels-first tensors
+                height, width = image.shape[:2] if isinstance(image, np.ndarray) else image.shape[-2:]
+            height, width = smart_resize(
+                height, width, self.patch_size, self.size["shortest_edge"], self.size["longest_edge"]
+            )
+            num_patches += (height // self.patch_size) * (width // self.patch_size)
+        return num_patches, self.num_channels * self.patch_size**2
+
 
 @require_torch
 @require_torchvision
 @require_vision
 class BagelImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
     image_processor_tester_class = BagelImageProcessingTester
-    backend_equivalence_atol = 0.5  # PIL and torchvision bicubic resizes differ slightly
+    backend_equivalence_atol = 0.5  # Pillow 13.x changed bicubic resize pass order (see #50105)
 
-    def _check_output(self, output, num_images):
-        patch_dim = self.image_processor_tester.num_channels * self.image_processor_tester.patch_size**2
-        self.assertEqual(output.image_grid_thw.shape, (num_images, 3))
-        self.assertEqual(output.pixel_values.shape, (int(output.image_grid_thw.prod(-1).sum()), patch_dim))
-
+    # The common `test_call_*` add a batch dimension, which packed patches don't have
     def test_call_pil(self):
         self._check_call()
 
@@ -56,18 +68,28 @@ class BagelImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
     def test_call_pytorch(self):
         self._check_call(torchify=True)
 
-    def _check_call(self, **kwargs):
+    def test_call_numpy_4_channels(self):
+        self.image_processor_tester.num_channels = 4
+        self._check_call(
+            numpify=True,
+            do_convert_rgb=False,
+            input_data_format="channels_last",
+            image_mean=[0.0] * 4,
+            image_std=[1.0] * 4,
+        )
+
+    def _check_call(self, numpify=False, torchify=False, **kwargs):
+        images = self.image_processor_tester.prepare_image_inputs(
+            equal_resolution=False, numpify=numpify, torchify=torchify
+        )
         for image_processing_class in self.image_processing_classes.values():
             image_processor = image_processing_class(**self.image_processor_dict)
-            images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, **kwargs)
-            self._check_output(image_processor(images[0], return_tensors="pt"), 1)
-            self._check_output(image_processor(images, return_tensors="pt"), len(images))
+            for batch in (images[:1], images):
+                pixel_values = image_processor(batch, return_tensors="pt", **kwargs).pixel_values
+                expected_shape = self.image_processor_tester.expected_output_image_shape(batch)
+                self.assertEqual(tuple(pixel_values.shape), expected_shape)
 
-    @unittest.skip(reason="BAGEL converts inputs to RGB")
-    def test_call_numpy_4_channels(self):
-        pass
-
-    def test_resize_output_size(self):
+    def test_smart_resize(self):
         # Values from the original `MaxLongEdgeMinShortEdgeResize(980, 224, 14, 14 * 14 * 9 * 1024)`.
         for (height, width), expected in [
             ((50, 70), (224, 308)),
@@ -75,7 +97,7 @@ class BagelImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             ((300, 2000), (140, 980)),
             ((3000, 4000), (728, 980)),
         ]:
-            self.assertEqual(get_resize_output_size(height, width, 224, 980, 14, 14 * 14 * 9 * 1024), expected)
+            self.assertEqual(smart_resize(height, width, factor=14, min_size=224, max_size=980), expected)
 
     def test_patch_order(self):
         # Patches go row by row, each flattened in (row, column, channel) order.

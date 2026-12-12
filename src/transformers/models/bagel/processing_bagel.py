@@ -21,34 +21,14 @@ from ...processing_utils import MultiModalData, ProcessorMixin
 from ...utils import auto_docstring
 
 
-# Every image becomes `<|vision_start|><|image_pad|><|vision_end|>` and every text part `<|im_start|>text<|im_end|>`,
-# whatever the role; the generation prompt is a bare `<|im_start|>`. The original checkpoint ships no chat template.
-# fmt: off
-DEFAULT_CHAT_TEMPLATE = (
-    "{%- for message in messages -%}"
-        "{%- if message['content'] is string -%}"
-            "<|im_start|>{{ message['content'] }}<|im_end|>"
-        "{%- else -%}"
-            "{%- for content in message['content'] -%}"
-                "{%- if content['type'] == 'image' or 'image' in content or 'image_url' in content -%}"
-                    "<|vision_start|><|image_pad|><|vision_end|>"
-                "{%- elif content['type'] == 'text' -%}"
-                    "<|im_start|>{{ content['text'] }}<|im_end|>"
-                "{%- endif -%}"
-            "{%- endfor -%}"
-        "{%- endif -%}"
-    "{%- endfor -%}"
-    "{%- if add_generation_prompt -%}<|im_start|>{%- endif -%}"
-)
-# fmt: on
-
-
 @auto_docstring
 class BagelProcessor(ProcessorMixin):
+    return_mm_token_type_ids = True
+
     def __init__(self, image_processor=None, tokenizer=None, chat_template=None, **kwargs):
         self.image_token = "<|image_pad|>"
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
-        super().__init__(image_processor, tokenizer, chat_template=chat_template or DEFAULT_CHAT_TEMPLATE)
+        super().__init__(image_processor, tokenizer, chat_template=chat_template)
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
         return self.image_token * int(image_inputs["image_grid_thw"][image_idx].prod())
@@ -58,8 +38,13 @@ class BagelProcessor(ProcessorMixin):
         if image_sizes is None:
             return MultiModalData()
         images_kwargs = self._merge_kwargs(**kwargs)["images_kwargs"]
+        # One token per patch: BAGEL does not merge patches
         num_tokens = [self.image_processor.get_number_of_image_patches(*size, images_kwargs) for size in image_sizes]
         return MultiModalData(num_image_tokens=num_tokens, num_image_patches=num_tokens)
+
+    @property
+    def model_input_names(self):
+        return super().model_input_names + ["mm_token_type_ids"]
 
 
 __all__ = ["BagelProcessor"]

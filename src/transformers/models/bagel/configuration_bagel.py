@@ -28,9 +28,6 @@ from ...utils import auto_docstring
 @strict
 class BagelVisionConfig(PreTrainedConfig):
     r"""
-    vision_feature_layer (`int`, *optional*, defaults to -2):
-        Negative index of the last encoder layer that is built; its output, after `post_layernorm`, feeds the projector.
-
     Example:
 
     ```python
@@ -54,15 +51,10 @@ class BagelVisionConfig(PreTrainedConfig):
     hidden_act: str = "gelu_pytorch_tanh"
     layer_norm_eps: float = 1e-6
     attention_dropout: float | int = 0.0
-    vision_feature_layer: int = -2
 
     @property
-    def num_patches_per_side(self) -> int:
-        return self.image_size // self.patch_size
-
-    @property
-    def num_used_layers(self) -> int:
-        return self.num_hidden_layers + self.vision_feature_layer + 1
+    def num_patches(self) -> int:
+        return (self.image_size // self.patch_size) ** 2
 
 
 @auto_docstring(checkpoint="ByteDance-Seed/BAGEL-7B-MoT")
@@ -141,14 +133,8 @@ class BagelTextConfig(PreTrainedConfig):
 @strict
 class BagelConfig(PreTrainedConfig):
     r"""
-    projector_hidden_act (`str`, *optional*, defaults to `"gelu_pytorch_tanh"`):
-        The activation function of the MLP that maps image features into the language model.
-    image_token_id (`int`, *optional*, defaults to 151655):
-        The placeholder token that is replaced by one image feature.
-    vision_start_token_id (`int`, *optional*, defaults to 151652):
-        The token that opens an image block.
-    vision_end_token_id (`int`, *optional*, defaults to 151653):
-        The token that closes an image block.
+    vision_feature_layer (`int`, *optional*, defaults to -2):
+        The vision layer whose output, after `post_layernorm`, feeds the projector. The layers after it are not built.
 
     Example:
 
@@ -168,7 +154,9 @@ class BagelConfig(PreTrainedConfig):
 
     text_config: BagelTextConfig | dict | None = None
     vision_config: BagelVisionConfig | dict | None = None
+    vision_feature_layer: int = -2
     projector_hidden_act: str = "gelu_pytorch_tanh"
+    multimodal_projector_bias: bool = True
     image_token_id: int = 151655
     vision_start_token_id: int = 151652
     vision_end_token_id: int = 151653
@@ -180,6 +168,10 @@ class BagelConfig(PreTrainedConfig):
         self.vision_config = kwargs.pop("vit_config", self.vision_config)
         self.projector_hidden_act = kwargs.pop("connector_act", self.projector_hidden_act)
         super().__post_init__(**kwargs)
+
+        # The checkpoint has no weights after `vision_feature_layer`, so those layers are not built (as in Molmo2)
+        self.vision_feature_layer %= self.vision_config.num_hidden_layers
+        self.vision_config.num_hidden_layers = self.vision_feature_layer + 1
 
 
 __all__ = ["BagelConfig", "BagelTextConfig", "BagelVisionConfig"]
