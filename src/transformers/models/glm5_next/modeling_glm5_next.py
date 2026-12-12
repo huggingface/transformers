@@ -38,6 +38,7 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
+from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
@@ -818,9 +819,6 @@ class Glm5NextTextLinearAttention(nn.Module):
             all_outputs.append(chunked_attn_out)
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_attn_out, last_recurrent_state = recurrent_kimi_delta_attention(
@@ -1087,8 +1085,8 @@ class Glm5NextTextIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_len, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+        # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
         scores = F.relu(scores * self.softmax_scale)
 
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
@@ -1169,6 +1167,7 @@ class Glm5NextTextAttention(nn.Module):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = False  # DSA attention always expands the latents for now
         self.q_a_proj = nn.Linear(self.hidden_size, self.q_lora_rank, bias=config.attention_bias)
         self.q_a_layernorm = Glm5NextTextRMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
         self.q_b_proj = nn.Linear(self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False)
@@ -1198,7 +1197,8 @@ class Glm5NextTextAttention(nn.Module):
             not self.skip_topk and config.indexer_types[min(layer_idx + 1, len(config.indexer_types) - 1)] == "shared"
         )
 
-    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    @conditional_kv_expansion
+    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         """Expands the compressed latents into key and value states. Args:
             - kv_nope: key + value without positional encoding, shape [batch_size, 1, seqlen, self.kv_lora_rank]
             - k_rot: shared key with positional encoding, shape [batch_size, 1, seqlen, self.qk_rope_head_dim]
@@ -1242,7 +1242,7 @@ class Glm5NextTextAttention(nn.Module):
         if cache is not None:
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         if self.indexer is not None:
             topk_indices = self.indexer(
