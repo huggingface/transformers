@@ -1371,9 +1371,13 @@ class ProcessorMixin(PushToHubMixin):
         Returns:
             `tuple[Dict, Dict]`: The dictionary(ies) that will be used to instantiate the processor object.
         """
-        # The audio tokenizer (if any) lives in another repository: it gets the Hub access and placement kwargs only, not
-        # the ones that locate files in this repository (`revision`, `subfolder`) or override sub-processors.
+        # The audio tokenizer (if any) lives in another repository: it gets the Hub access and placement kwargs plus
+        # explicit `audio_tokenizer_kwargs`, not the ones that locate files in this repository (`revision`, `subfolder`)
+        # or override sub-processors.
+        extra_audio_tokenizer_kwargs = kwargs.pop("audio_tokenizer_kwargs", None)
         audio_tokenizer_kwargs = {key: kwargs[key] for key in AUDIO_TOKENIZER_KWARGS if key in kwargs}
+        if extra_audio_tokenizer_kwargs is not None:
+            audio_tokenizer_kwargs.update(extra_audio_tokenizer_kwargs)
 
         cache_dir = kwargs.pop("cache_dir", None)
         force_download = kwargs.pop("force_download", False)
@@ -1947,6 +1951,9 @@ class ProcessorMixin(PushToHubMixin):
                   [`~SequenceFeatureExtractor.save_pretrained`] method, e.g., `./my_model_directory/`.
                 - a path to a saved feature extractor JSON *file*, e.g.,
                   `./my_model_directory/preprocessor_config.json`.
+            audio_tokenizer_kwargs (`dict`, *optional*):
+                Additional keyword arguments passed only to the audio tokenizer's `from_pretrained` (overriding the
+                forwarded Hub access and placement kwargs).
             **kwargs
                 Additional keyword arguments passed along to both
                 [`~feature_extraction_utils.FeatureExtractionMixin.from_pretrained`] and
@@ -1967,10 +1974,13 @@ class ProcessorMixin(PushToHubMixin):
         if token is not None:
             kwargs["token"] = token
 
+        audio_tokenizer_kwargs = kwargs.pop("audio_tokenizer_kwargs", None)
         original_kwargs = kwargs.copy()
 
         # Get processor_dict first so we can use it to instantiate non-tokenizer sub-processors
-        processor_dict, kwargs = cls.get_processor_dict(pretrained_model_name_or_path, **kwargs)
+        processor_dict, kwargs = cls.get_processor_dict(
+            pretrained_model_name_or_path, audio_tokenizer_kwargs=audio_tokenizer_kwargs, **kwargs
+        )
         processor_dict, kwargs = cls._resolve_subprocessors(
             pretrained_model_name_or_path, processor_dict, **original_kwargs
         )
