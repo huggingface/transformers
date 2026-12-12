@@ -39,8 +39,6 @@ if is_tokenizers_available():
     from transformers import TokenizersBackend
 
 if is_vision_available():
-    from PIL import Image
-
     if is_torchvision_available():
         from transformers import (
             HunYuanVLImageProcessor,
@@ -97,13 +95,14 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             )
         }
 
-    def prepare_text_inputs(self, batch_size=None, modalities=None):
+    def prepare_text_inputs(self, batch_size=None, modalities=None, num_mm_per_sample=1):
         modalities = [modalities] if isinstance(modalities, str) else modalities or []
         placeholders = "".join(
             f"<{modality}_start><{modality}><{modality}_end>"
             for modality in [name.rstrip("s") for name in modalities]
             if modality in ("image", "video")
         )
+        placeholders *= num_mm_per_sample
         if batch_size is None:
             return f"lower newer {placeholders}"
         if batch_size < 1:
@@ -113,15 +112,29 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             for i in range(batch_size)
         ]
 
-    def prepare_images_inputs(self, batch_size=None, nested=False):
-        images = [Image.new("RGB", (64, 32), color=(10 + i, 20, 30)) for i in range(batch_size or 1)]
-        if batch_size is None:
-            return images[0]
-        return [[image] for image in images] if nested else images
-
-    def prepare_videos_inputs(self, batch_size=None):
-        videos = [np.full((3, 32, 64, 3), 10 + i, dtype=np.uint8) for i in range(batch_size or 1)]
-        return videos[0] if batch_size is None else videos
+    def prepare_images_inputs(
+        self,
+        batch_size: int | None = None,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
+        num_channels: int = 3,
+        size_divisor: int | None = None,
+        numpify: bool = False,
+        torchify: bool = False,
+        size: list[int] | None = None,
+        nested: bool = False,
+    ):
+        return super().prepare_images_inputs(
+            batch_size=batch_size,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=size_divisor,
+            numpify=numpify,
+            torchify=torchify,
+            size=[32, 64],
+            nested=nested,
+        )
 
     @parameterized.expand([("image",), ("video",), ("mixed",)])
     def test_visual_token_counts_and_batch(self, modality):

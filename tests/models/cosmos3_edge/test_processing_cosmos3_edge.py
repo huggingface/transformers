@@ -38,7 +38,7 @@ from ...test_processing_common import ProcessorTesterMixin
 
 
 if is_vision_available():
-    from PIL import Image
+    pass
 
 
 @require_torch
@@ -58,29 +58,30 @@ class Cosmos3EdgeProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"expected_dim": 0, "output_length": 176},
         ]
 
-    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = False):
-        """Create small 64x96 inputs aligned to patch_size * merge_size (32).
-
-        The fixed size keeps the processor tests lightweight and valid for patch
-        merging; it is unrelated to testing per-image keyword arguments.
-        """
-        image = Image.fromarray(np.random.randint(255, size=(64, 96, 3), dtype=np.uint8))
-        if batch_size is None:
-            return image
-        if nested:
-            return [[image] for _ in range(batch_size)]
-        return [image] * batch_size
-
-    def prepare_videos_inputs(self, batch_size: int | None = None):
-        """Create four 64x96 frames aligned to patch_size * merge_size (32).
-
-        The fixed shape keeps frame-wise packing tests lightweight and valid; it
-        is unrelated to testing per-video keyword arguments.
-        """
-        video = np.random.randint(255, size=(4, 64, 96, 3), dtype=np.uint8)
-        if batch_size is None:
-            return video
-        return [video] * batch_size
+    def prepare_images_inputs(
+        self,
+        batch_size: int | None = None,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
+        num_channels: int = 3,
+        size_divisor: int | None = None,
+        numpify: bool = False,
+        torchify: bool = False,
+        size: list[int] | None = None,
+        nested: bool = False,
+    ):
+        """Create small inputs aligned to patch_size * merge_size (32)."""
+        return super().prepare_images_inputs(
+            batch_size=batch_size,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=size_divisor,
+            numpify=numpify,
+            torchify=torchify,
+            size=[32, 64],
+            nested=nested,
+        )
 
     def test_image_processor_uses_projector_block_major_patch_order(self):
         """Protect the checkpoint's block-major patches and HWC values within each patch."""

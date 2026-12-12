@@ -14,9 +14,7 @@
 
 import unittest
 
-import numpy as np
 from parameterized import parameterized
-from PIL import Image
 
 from transformers.testing_utils import require_torch, require_vision
 from transformers.utils import is_vision_available
@@ -35,25 +33,31 @@ class GlmImageProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     # Tiny processor created with make_tiny_processor.py from "zai-org/GLM-Image"
     tiny_model_id = "hf-internal-testing/tiny-processor-glm_image"
 
-    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = False):
+    def prepare_images_inputs(
+        self,
+        batch_size: int | None = None,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
+        num_channels: int = 3,
+        size_divisor: int | None = None,
+        numpify: bool = False,
+        torchify: bool = False,
+        size: list[int] | None = None,
+        nested: bool = False,
+    ):
         """Override to create images with valid aspect ratio (< 4) for GLM-Image."""
-        # GLM-Image requires aspect ratio < 4, so use near-square images
-        image_inputs = [Image.fromarray(np.random.randint(0, 255, (256, 256, 3), dtype=np.uint8))]
-        if batch_size is None:
-            return image_inputs
-        if nested:
-            return [image_inputs] * batch_size
-        return image_inputs * batch_size
-
-    def test_model_input_names(self):
-        processor = self.get_processor()
-
-        text = self.prepare_text_inputs(modalities=["image"])
-        image_input = self.prepare_images_inputs()
-        inputs_dict = {"text": text, "images": image_input}
-        inputs = processor(**inputs_dict, return_tensors="pt")
-
-        self.assertSetEqual(set(inputs.keys()), set(processor.model_input_names))
+        # GLM-Image requires aspect ratio < 4, so use square images
+        return super().prepare_images_inputs(
+            batch_size=batch_size,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=size_divisor,
+            numpify=numpify,
+            torchify=torchify,
+            size=[256, 256],
+            nested=nested,
+        )
 
     def test_processor_text_has_no_visual(self):
         # GLM-Image generates images and requires homogeneous source-image counts within a batch.

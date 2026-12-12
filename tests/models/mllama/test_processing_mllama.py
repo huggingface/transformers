@@ -60,12 +60,30 @@ class MllamaProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         pass
 
     # Override as Mllama needs images to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
+    def prepare_images_inputs(
+        self,
+        batch_size: int | None = None,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
+        num_channels: int = 3,
+        size_divisor: int | None = None,
+        numpify: bool = False,
+        torchify: bool = False,
+        size: list[int] | None = None,
+        nested: bool = True,
+    ):
+        """Create small inputs aligned to patch_size * merge_size (32)."""
+        return super().prepare_images_inputs(
+            batch_size=batch_size,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=size_divisor,
+            numpify=numpify,
+            torchify=torchify,
+            size=size,
+            nested=True,
+        )
 
     def test_chat_template_is_saved(self):
         processor_loaded = self.processor_class.from_pretrained(self.tmpdirname)

@@ -14,9 +14,6 @@
 
 import unittest
 
-import numpy as np
-from PIL import Image
-
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 from transformers.utils import is_vision_available
 
@@ -25,13 +22,6 @@ from ...test_processing_common import ProcessorTesterMixin
 
 if is_vision_available():
     from transformers import VideoLlama3Processor
-
-
-def prepare_images_inputs():
-    """This function prepares a list of PIL images"""
-    image_inputs = [np.random.randint(255, size=(3, 15, 50), dtype=np.uint8)]
-    image_inputs = [Image.fromarray(np.moveaxis(x, 0, -1)) for x in image_inputs]
-    return image_inputs
 
 
 @require_vision
@@ -45,14 +35,6 @@ class VideoLlama3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     @classmethod
     def _setup_from_pretrained(cls, model_id, **kwargs):
         return super()._setup_from_pretrained(model_id, patch_size=4, max_pixels=56 * 56, min_pixels=28 * 28, **kwargs)
-
-    def prepare_images_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of PIL images for testing"""
-        if batch_size is None:
-            return prepare_images_inputs()[0]
-        if batch_size < 1:
-            raise ValueError("batch_size must be greater than 0")
-        return prepare_images_inputs() * batch_size
 
     @property
     def video_sampling_expectations(self):

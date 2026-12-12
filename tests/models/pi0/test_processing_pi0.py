@@ -57,10 +57,6 @@ class PI0ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def prepare_processor_dict():
         return {"state_mean": [1.0] * 8, "state_std": [2.0] * 8, "chunk_size": 10}
 
-    @require_vision
-    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = True):
-        return super().prepare_images_inputs(batch_size, nested=nested)
-
     def test_subprocessor_defaults_1_images(self):
         image_processor = self.get_component("image_processor")
         processor = self.get_processor()
@@ -123,10 +119,6 @@ class PI0ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor = self.processor_class(**self.prepare_components())
         with self.assertRaisesRegex(ValueError, "state_mean"):
             processor(images=self.prepare_images_inputs(), text="pick", state=[0.0] * 8)
-
-    @unittest.skip("PI0 doesn't need vLLM integration")
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
-        pass
 
     @unittest.skip("PI0Processor requires images and can't be called with text only")
     def test_processor_single_text_same_as_batched(self):

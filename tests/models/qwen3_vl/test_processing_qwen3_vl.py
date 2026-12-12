@@ -99,17 +99,6 @@ class Qwen3VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         decoded = processor.decode(input_ids)
         self.assertRegex(decoded, r"^<\|im_start\|>user\n<\d+\.\d seconds><\|vision_start\|>")
 
-    def test_model_input_names(self):
-        processor = self.get_processor()
-
-        text = self.prepare_text_inputs(modalities=["image", "video"])
-        image_input = self.prepare_images_inputs()
-        video_inputs = self.prepare_videos_inputs()
-        inputs_dict = {"text": text, "images": image_input, "videos": video_inputs}
-        inputs = processor(**inputs_dict, return_tensors="pt", do_sample_frames=False)
-
-        self.assertSetEqual(set(inputs.keys()), set(processor.model_input_names))
-
     def test_kwargs_overrides_custom_image_processor_kwargs(self):
         processor = self.get_processor()
 

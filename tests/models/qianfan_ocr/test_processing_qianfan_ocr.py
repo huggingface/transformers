@@ -47,15 +47,6 @@ class QianfanOCRProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_process_interleaved_images_videos(self):
         pass
 
-    def test_model_input_names(self):
-        processor = self.get_processor()
-
-        text = self.prepare_text_inputs(modalities=["image"])
-        image_input = self.prepare_images_inputs()
-        inputs = processor(text=text, images=image_input, return_tensors="pt")
-
-        self.assertSetEqual(set(inputs.keys()), set(processor.model_input_names))
-
     @staticmethod
     def prepare_processor_dict():
         return {"image_seq_length": 2}

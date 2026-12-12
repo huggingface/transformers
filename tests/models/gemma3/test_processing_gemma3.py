@@ -14,8 +14,6 @@
 
 import unittest
 
-import numpy as np
-
 from transformers import Gemma3Processor
 from transformers.testing_utils import get_tests_dir, require_vision
 
@@ -60,12 +58,29 @@ class Gemma3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         }  # fmt: skip
 
     # Override as Gemma3 needs images to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
+    def prepare_images_inputs(
+        self,
+        batch_size: int | None = None,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
+        num_channels: int = 3,
+        size_divisor: int | None = None,
+        numpify: bool = False,
+        torchify: bool = False,
+        size: list[int] | None = None,
+        nested: bool = True,
+    ):
+        return super().prepare_images_inputs(
+            batch_size=batch_size,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=size_divisor,
+            numpify=numpify,
+            torchify=torchify,
+            size=size,
+            nested=True,
+        )
 
     def test_text_with_image_tokens(self):
         image_processor = self.get_component("image_processor")
@@ -147,29 +162,3 @@ class Gemma3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 padding=True,
                 max_length=5,
             )
-
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
-        "Tests that the helper used internally in vLLM works correctly"
-
-        processor = self.get_processor()
-        if processor.tokenizer.pad_token_id is None:
-            processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
-
-        if not hasattr(processor, "_get_num_multimodal_tokens"):
-            self.skipTest("Processor doesn't support `_get_num_multimodal_tokens` yet")
-
-        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
-
-        # Overwritten because Gemma3 needs nested image inputs
-        image_inputs = []
-        for h, w in image_sizes:
-            image_inputs.append([np.random.randint(255, size=(h, w, 3), dtype=np.uint8)])
-
-        text = [f"This is an image {getattr(self, 'image_token', '')}"] * len(image_inputs)
-        inputs = processor(
-            text=text, images=image_inputs, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
-        )
-
-        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
-        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
-        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])

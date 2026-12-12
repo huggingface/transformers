@@ -13,8 +13,6 @@
 
 import unittest
 
-import numpy as np
-
 from transformers import (
     AutoTokenizer,
     CohereCompassImageProcessor,
@@ -63,25 +61,56 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"expected_dim": 0, "output_length": 640},
         ]
 
-    def _image(self, height=56, width=56):
-        from PIL import Image
+    def prepare_images_inputs(
+        self,
+        batch_size: int | None = None,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
+        num_channels: int = 3,
+        size_divisor: int | None = None,
+        numpify: bool = False,
+        torchify: bool = False,
+        size: list[int] | None = None,
+        nested: bool = False,
+    ):
+        # force small size of (56, 56) for all images
+        return super().prepare_images_inputs(
+            batch_size=batch_size,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=size_divisor,
+            numpify=numpify,
+            torchify=torchify,
+            size=[56, 56],
+            nested=nested,
+        )
 
-        return Image.fromarray(np.full((height, width, 3), 127, dtype=np.uint8))
-
-    def prepare_images_inputs(self, batch_size=None, nested=False):
-        if batch_size is None:
-            return self._image(64, 64)
-        images = [self._image(64, 64) for _ in range(batch_size)]
-        return [[image] for image in images] if nested else images
-
-    def prepare_videos_inputs(self, batch_size=None):
-        video = np.random.randint(255, size=(8, 3, 64, 64), dtype=np.uint8)
-        return video if batch_size is None else [video] * batch_size
+    def prepare_videos_inputs(
+        self,
+        batch_size: int | None = None,
+        num_frames: int = 8,
+        min_resolution: int | None = None,
+        max_resolution: int | None = None,
+        num_channels: int = 3,
+        return_tensors: str = "pil",
+        size: list[int] | None = None,
+    ):
+        # force small size of (56, 56) for all videos
+        return super().prepare_videos_inputs(
+            batch_size=batch_size,
+            num_frames=num_frames,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            return_tensors=return_tensors,
+            size=[56, 56],
+        )
 
     def test_image_placeholder_expansion(self):
         processor = self.get_processor()
         output = processor(
-            images=self._image(),
+            images=self.prepare_images_inputs(),
             text="<|VISION_START|><|IMAGE_PAD|><|VISION_END|> describe this image",
             return_tensors="pt",
         )
@@ -92,7 +121,7 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_multiple_images_preserve_grid_order(self):
         processor = self.get_processor()
         output = processor(
-            images=[self._image(56, 56), self._image(56, 112)],
+            images=[self.prepare_images_inputs(size=size) for size in [[56, 56], [56, 112]]],
             text=(
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> "
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> describe this image"

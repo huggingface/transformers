@@ -27,7 +27,7 @@ from ...test_processing_common import ProcessorTesterMixin
 
 
 if is_torch_available():
-    import torch
+    pass
 
 if is_vision_available():
     from PIL import Image
@@ -52,7 +52,9 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         cls.image_start_token = processor.image_start_token
         cls.image_end_token = processor.image_end_token
 
-    def prepare_text_inputs(self, batch_size: int | None = None, modalities: str | list | None = None):
+    def prepare_text_inputs(
+        self, batch_size: int | None = None, modalities: str | list | None = None, num_mm_per_sample: int = 1
+    ):
         if isinstance(modalities, str):
             modalities = [modalities]
 
@@ -62,6 +64,7 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 # we hae non-uniform naming conventions for image/videos
                 if modality in ["images", "image"]:
                     special_token_to_add += f"{self.image_start_token}{self.image_token}{self.image_end_token}"
+            special_token_to_add *= num_mm_per_sample
 
         if batch_size is None:
             return f"lower newer {special_token_to_add}"
@@ -166,7 +169,7 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(input_ids.count(processor.image_token_id), expected_image_tokens)
         self.assertEqual(input_ids.count(processor.image_end_token_id), 1)
 
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
+    def _test_get_num_multimodal_tokens_matches_processor_call(self):
         "Tests that the helper used internally in vLLM works correctly"
 
         processor = self.get_processor()
@@ -205,87 +208,3 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
         num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes * 2)
         self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
-
-    def _test_apply_chat_template(
-        self,
-        modality: str,
-        batch_size: int,
-        return_tensors: str,
-        input_name: str,
-        processor_name: str,
-        input_data: list[str],
-    ):
-        processor = self.get_processor()
-        if processor_name not in self.processor_class.get_attributes():
-            self.skipTest(f"{processor_name} attribute not present in {self.processor_class}")
-
-        batch_messages = [
-            [
-                {
-                    "role": "user",
-                    "content": [{"type": "text", "text": "Describe this."}],
-                },
-            ]
-        ] * batch_size
-
-        # Test that jinja can be applied
-        formatted_prompt = processor.apply_chat_template(batch_messages, add_generation_prompt=True, tokenize=False)
-        self.assertEqual(len(formatted_prompt), batch_size)
-
-        # Test that tokenizing with template and directly with `self.tokenizer` gives same output
-        formatted_prompt_tokenized = processor.apply_chat_template(
-            batch_messages, add_generation_prompt=True, tokenize=True, return_tensors=return_tensors
-        )
-        add_special_tokens = True
-        if processor.tokenizer.bos_token is not None and formatted_prompt[0].startswith(processor.tokenizer.bos_token):
-            add_special_tokens = False
-        tok_output = processor.tokenizer(
-            formatted_prompt, return_tensors=return_tensors, add_special_tokens=add_special_tokens
-        )
-        expected_output = tok_output.input_ids
-        self.assertListEqual(expected_output.tolist(), formatted_prompt_tokenized.tolist())
-
-        # Test that kwargs passed to processor's `__call__` are actually used
-        tokenized_prompt_100 = processor.apply_chat_template(
-            batch_messages,
-            add_generation_prompt=True,
-            tokenize=True,
-            padding="max_length",
-            truncation=True,
-            return_tensors=return_tensors,
-            max_length=100,
-        )
-        self.assertEqual(len(tokenized_prompt_100[0]), 100)
-
-        # Test that `return_dict=True` returns text related inputs in the dict
-        out_dict_text = processor.apply_chat_template(
-            batch_messages,
-            add_generation_prompt=True,
-            tokenize=True,
-            return_dict=True,
-            return_tensors=return_tensors,
-        )
-        self.assertTrue(all(key in out_dict_text for key in ["input_ids", "attention_mask"]))
-        self.assertEqual(len(out_dict_text["input_ids"]), batch_size)
-        self.assertEqual(len(out_dict_text["attention_mask"]), batch_size)
-
-        # Test that with modality URLs and `return_dict=True`, we get modality inputs in the dict
-        for idx, url in enumerate(input_data[:batch_size]):
-            batch_messages[idx][0]["content"] = [batch_messages[idx][0]["content"][0], {"type": modality, "url": url}]
-
-        out_dict = processor.apply_chat_template(
-            batch_messages,
-            add_generation_prompt=True,
-            tokenize=True,
-            return_dict=True,
-            return_tensors=return_tensors,
-        )
-        input_name = getattr(self, input_name)
-        self.assertTrue(input_name in out_dict)
-        self.assertEqual(len(out_dict["input_ids"]), batch_size)
-        self.assertEqual(len(out_dict["attention_mask"]), batch_size)
-        self.assertEqual(len(out_dict[input_name]), batch_size * 2)
-
-        return_tensor_to_type = {"pt": torch.Tensor, "np": np.ndarray, None: list}
-        for k in out_dict:
-            self.assertIsInstance(out_dict[k], return_tensor_to_type[return_tensors])
