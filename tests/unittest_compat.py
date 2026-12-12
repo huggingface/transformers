@@ -45,11 +45,13 @@ class UnittestCompatMixin:
             cls.__test__ = True
 
     def setup_method(self, method):
-        # Like `unittest.TestCase`, skip before running the test if it is marked by `@unittest.skip*` (e.g.
-        # `@require_torch_accelerator`). pytest only does it for `unittest.TestCase` classes. Otherwise, a decorator
-        # wrapping a skipped test (e.g. `@run_test_using_subprocess`) would still run it and report it as passed.
-        if getattr(method, "__unittest_skip__", False):
-            pytest.skip(getattr(method, "__unittest_skip_why__", ""))
+        # Like `unittest.TestCase`, skip before running the test if its class or itself is marked by `@unittest.skip*`
+        # (e.g. `@require_torch_accelerator`). pytest only does it for `unittest.TestCase` classes. Otherwise, the test
+        # would run: a class-level mark would be ignored, and a decorator wrapping a skipped test (e.g.
+        # `@run_test_using_subprocess`) would report it as passed. Same check and reason as `unittest.TestCase.run`.
+        cls = type(self)
+        if getattr(cls, "__unittest_skip__", False) or getattr(method, "__unittest_skip__", False):
+            pytest.skip(getattr(cls, "__unittest_skip_why__", "") or getattr(method, "__unittest_skip_why__", ""))
         # `unittest.TestCase` attributes/hooks still used by the shared test code
         self._testMethodName = method.__name__
         if hasattr(self, "setUp"):
