@@ -119,6 +119,19 @@ There are two callable functions available to you. To call them, use `{{- functi
 - `raise_exception(msg)` raises a `TemplateException`. This is useful for debugging or warning users about incorrect template usage.
 - `strftime_now(format_str)` retrieves the current date and time in a specific format, which is often required in system messages. It is equivalent to [datetime.now().strftime(format_str)](https://docs.python.org/3/library/datetime.html#datetime.datetime.now) in Python.
 
+When a template calls `strftime_now()`, rendering the same messages on different days can produce different model inputs.
+This can affect benchmark results and make evaluations harder to reproduce.
+For measured changes in benchmark answers across dates, see [Table 2 of *The Date You Didn’t Set*](https://arxiv.org/pdf/2611.31254v1#page=5).
+
+To pin the date, replace the call in a copy of the template with a variable such as `evaluation_date`.
+Pass the edited template and a fixed date in the format the model expects.
+
+```py
+tokenizer.apply_chat_template(messages, chat_template=template, evaluation_date="10 February 2025")
+```
+
+If the template already supports a `date_string` override, pass that argument directly to `apply_chat_template()`.
+
 ### Compatibility with non-Python Jinja
 
 Jinja is implemented in multiple languages and they generally have the same syntax. Writing a template in Python allows you to use Python methods such as [lower](https://docs.python.org/3/library/stdtypes.html#str.lower) on strings or [items](https://docs.python.org/3/library/stdtypes.html#dict.items) on dicts. But this won't work if the template is used in a non-Python implementation, for example, when deploying with Javascript or Rust.
