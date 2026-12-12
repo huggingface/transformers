@@ -57,6 +57,15 @@ class Serve:
             str | None, typer.Option(help="Attention implementation (e.g. flash_attention_2).")
         ] = None,
         compile: Annotated[bool, typer.Option(help="Enable torch.compile for faster inference.")] = False,
+        bucket_shapes: Annotated[
+            str,
+            typer.Option(
+                help=(
+                    "Bucket prefill prompt lengths and StaticCache capacities to reduce graph recompilations: "
+                    "'auto' (enable on static-shape backends like TPU/XLA), 'on', or 'off'."
+                )
+            ),
+        ] = "auto",
         quantization: Annotated[
             str | None, typer.Option(help="Quantization method: 'bnb-4bit' or 'bnb-8bit'.")
         ] = None,
@@ -85,6 +94,24 @@ class Serve:
         ] = None,
         device: Annotated[str, typer.Option(help="Device for inference (e.g. 'auto', 'cuda:0', 'cpu').")] = "auto",
         dtype: Annotated[str | None, typer.Option(help="Override model dtype. 'auto' derives from weights.")] = "auto",
+        tp_size: Annotated[
+            str | None,
+            typer.Option(
+                help=(
+                    "Number of accelerators for tensor parallelism, or 'auto' to use all available accelerators. "
+                    "When > 1, launches an SPMD worker group using torch.distributed and DTensor."
+                )
+            ),
+        ] = None,
+        tp_plan: Annotated[
+            str | None,
+            typer.Option(
+                help=(
+                    "Tensor parallel sharding plan: 'auto' to use the model's default plan, or a JSON object "
+                    "mapping module patterns to sharding styles."
+                )
+            ),
+        ] = None,
         trust_remote_code: Annotated[bool, typer.Option(help="Trust remote code when loading.")] = False,
         model_timeout: Annotated[
             int, typer.Option(help="Seconds before idle model is unloaded. Ignored when force_model is set.")
@@ -161,6 +188,7 @@ class Serve:
             cb_config=ContinuousBatchingConfig(**cb_options) if cb_set else None,
             seed=default_seed,
             max_model_len=max_model_len,
+            bucket_shapes=bucket_shapes,
         )
 
         self.loader = ModelLoader(
@@ -170,6 +198,8 @@ class Serve:
             attn_implementation=attn_implementation,
             quantization=quantization,
             continuous_batching=continuous_batching,
+            tp_size=tp_size,
+            tp_plan=tp_plan,
         )
 
         self.chat_template_kwargs = self.parse_chat_template_kwargs(chat_template_kwargs, reasoning)
@@ -292,9 +322,15 @@ class Serve:
             signal.signal(stop_signal, lambda *_: sys.exit(0))
 
         socket = uvicorn.Config(app=None, host=self.host, port=self.port).bind_socket()
-        model_process, requests, results = EngineClient.start_process(
-            self.force_model, self.loader, self.generation_state, api_servers=count
-        )
+        if self.loader.is_distributed:
+            model_processes, requests, results = EngineClient.start_processes(
+                self.force_model, self.loader, self.generation_state, api_servers=count
+            )
+        else:
+            model_process, requests, results = EngineClient.start_process(
+                self.force_model, self.loader, self.generation_state, api_servers=count
+            )
+            model_processes = [model_process]
         spawn = multiprocessing.get_context("spawn")
         servers = [
             spawn.Process(
@@ -304,7 +340,7 @@ class Serve:
             )
             for index in range(count)
         ]
-        processes = [model_process, *servers]
+        processes = [*model_processes, *servers]
         for server in servers:
             server.start()
         try:

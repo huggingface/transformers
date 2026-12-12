@@ -44,7 +44,9 @@ from transformers.cli.serving.server import build_server
 from transformers.cli.serving.systemone import SystemOneHandler
 from transformers.cli.serving.transcription import TranscriptionHandler
 from transformers.cli.serving.utils import (
+    _PREFILL_BUCKETS,
     _RESPONSE_TEMPLATE_FALLBACKS,
+    _STATIC_CACHE_BUCKETS,
     BaseHandler,
     CBGenerateRunner,
     EngineDeadError,
@@ -53,6 +55,8 @@ from transformers.cli.serving.utils import (
     Modality,
     ModelNotServedError,
     ToolCall,
+    _bucket_length,
+    _prepare_bucketed_generate_args,
     answer_questions,
     build_response_parser,
     canonical_model_id,
@@ -736,6 +740,691 @@ class TestModelLoader(unittest.TestCase):
             self.assertEqual(resolve(None, "mps", continuous_batching=True), METAL_FLASH_ATTN)
             self.assertIsNone(resolve(None, "mps", continuous_batching=False))
             self.assertEqual(resolve("sdpa", "mps", continuous_batching=True), "sdpa")
+
+
+@require_torch
+class TestDistributedTensorParallelServing(unittest.TestCase):
+    def test_tp_size_and_plan_parsing(self):
+        loader_default = ModelLoader()
+        self.assertIsNone(loader_default.tp_size)
+        self.assertIsNone(loader_default.tp_plan)
+        self.assertEqual(loader_default.world_size, 1)
+        self.assertFalse(loader_default.is_distributed)
+
+        loader_single = ModelLoader(tp_size="1")
+        self.assertIsNone(loader_single.tp_size)
+        self.assertEqual(loader_single.world_size, 1)
+        self.assertFalse(loader_single.is_distributed)
+
+        loader_tp2 = ModelLoader(tp_size="2", tp_plan="auto")
+        self.assertEqual(loader_tp2.tp_size, 2)
+        self.assertEqual(loader_tp2.tp_plan, "auto")
+        self.assertEqual(loader_tp2.world_size, 2)
+        self.assertTrue(loader_tp2.is_distributed)
+
+        plan_json = json.dumps({"layers.*.self_attn.q_proj": "colwise"})
+        loader_custom = ModelLoader(tp_size=4, tp_plan=plan_json)
+        self.assertEqual(loader_custom.world_size, 4)
+        self.assertTrue(loader_custom.is_distributed)
+        self.assertEqual(loader_custom.tp_plan, {"layers.*.self_attn.q_proj": "colwise"})
+
+    def test_tp_size_auto_resolution(self):
+        with (
+            patch("torch.accelerator.is_available", return_value=True),
+            patch("torch.accelerator.device_count", return_value=4),
+        ):
+            loader = ModelLoader(tp_size="auto")
+            self.assertEqual(loader.tp_size, 4)
+            self.assertEqual(loader.world_size, 4)
+            self.assertTrue(loader.is_distributed)
+
+        with (
+            patch("torch.accelerator.is_available", return_value=True),
+            patch("torch.accelerator.device_count", return_value=1),
+        ):
+            loader = ModelLoader(tp_size="auto")
+            self.assertIsNone(loader.tp_size)
+            self.assertEqual(loader.world_size, 1)
+            self.assertFalse(loader.is_distributed)
+
+        with patch("torch.accelerator.is_available", return_value=False):
+            loader = ModelLoader(tp_size="auto")
+            self.assertIsNone(loader.tp_size)
+            self.assertFalse(loader.is_distributed)
+
+    def test_invalid_tp_args_and_device_mutual_exclusion(self):
+        for bad_tp_size in ("0", "-2", "abc", 0, -1, True):
+            with self.subTest(tp_size=bad_tp_size):
+                with self.assertRaises(ValueError):
+                    ModelLoader(tp_size=bad_tp_size)
+
+        for bad_tp_plan in ("not-json", "[]", '{"a": 123}', 42):
+            with self.subTest(tp_plan=bad_tp_plan):
+                with self.assertRaises(ValueError):
+                    ModelLoader(tp_plan=bad_tp_plan)
+
+        for explicit_device in ("cuda:0", "cpu", "0"):
+            with self.subTest(device=explicit_device):
+                with self.assertRaises(ValueError):
+                    ModelLoader(device=explicit_device, tp_size="2")
+                with self.assertRaises(ValueError):
+                    ModelLoader(device=explicit_device, tp_plan="auto")
+
+        # tp_size=1 is non-distributed and remains compatible with an explicit device.
+        loader = ModelLoader(device="cpu", tp_size="1")
+        self.assertFalse(loader.is_distributed)
+
+    def test_model_loader_passes_distributed_config_and_omits_device_map(self):
+        from transformers import DistributedConfig
+
+        fake_config = SimpleNamespace(model_type="llama", architectures=["FakeCausalLM"])
+        fake_model_cls = MagicMock()
+        fake_model_cls.from_pretrained.return_value = MagicMock()
+
+        loader = ModelLoader(tp_size="2", tp_plan='{"layers.*.mlp.gate_proj": "colwise"}')
+        with (
+            patch("transformers.AutoConfig.from_pretrained", return_value=fake_config),
+            patch("transformers.cli.serving.model_manager.decision_model_class", return_value=None),
+            patch(
+                "transformers.cli.serving.model_manager.transformers",
+                SimpleNamespace(FakeCausalLM=fake_model_cls),
+            ),
+        ):
+            loader._load_model("org/model@main")
+
+        _, kwargs = fake_model_cls.from_pretrained.call_args
+        self.assertNotIn("device_map", kwargs)
+        self.assertIn("distributed_config", kwargs)
+        self.assertIsInstance(kwargs["distributed_config"], DistributedConfig)
+        self.assertEqual(kwargs["distributed_config"].tp_size, 2)
+        self.assertEqual(kwargs["distributed_config"].tp_plan, {"layers.*.mlp.gate_proj": "colwise"})
+
+    def test_start_processes_spawns_world_size_workers_with_consistent_rendezvous(self):
+        loader = ModelLoader(tp_size="3")
+        generation_state = GenerationState()
+        spawned_specs = []
+
+        class FakeReader:
+            def __init__(self, messages):
+                self._messages = list(messages)
+                self.closed = False
+
+            def recv(self):
+                if not self._messages:
+                    raise EOFError()
+                return self._messages.pop(0)
+
+            def close(self):
+                self.closed = True
+
+        class FakeWriter:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self, target, args, name, daemon):
+                self.target = target
+                self.args = args
+                self.name = name
+                self.daemon = daemon
+                self.started = False
+                self.terminated = False
+                self.killed = False
+                self.exitcode = None
+                spawned_specs.append(self)
+
+            def start(self):
+                self.started = True
+
+            def is_alive(self):
+                return self.started and not self.terminated and not self.killed
+
+            def terminate(self):
+                self.terminated = True
+
+            def join(self, timeout=None):
+                pass
+
+            def kill(self):
+                self.killed = True
+
+        pipe_messages = [[{"status": "loading", "stage": "weights"}, None], [None], [None]]
+        pipe_iter = iter((FakeReader(msgs), FakeWriter()) for msgs in pipe_messages)
+
+        fake_context = MagicMock()
+        fake_context.Queue.side_effect = lambda: MagicMock()
+        fake_context.Pipe.side_effect = lambda duplex=False: next(pipe_iter)
+        fake_context.Process.side_effect = lambda target, args, name, daemon: FakeProcess(target, args, name, daemon)
+
+        progress_events = []
+        with (
+            patch.object(EngineClient, "_find_local_rendezvous", return_value=("127.0.0.1", 29511)),
+            patch("multiprocessing.get_context", return_value=fake_context),
+            patch(
+                "transformers.cli.serving.model_manager.wait_connections", side_effect=lambda readers: list(readers)
+            ),
+        ):
+            processes, requests_q, results_qs = EngineClient.start_processes(
+                "org/model", loader, generation_state, api_servers=2, on_progress=progress_events.append
+            )
+
+        self.assertEqual(len(processes), 3)
+        self.assertEqual(len(results_qs), 2)
+        self.assertEqual(progress_events, [{"status": "loading", "stage": "weights"}])
+        for rank, proc in enumerate(processes):
+            self.assertTrue(proc.started)
+            self.assertEqual(proc.name, f"model-rank-{rank}")
+            # args: (run_engine, load, generation_state, requests, results, writer, report_progress,
+            #        log_level, rank, world_size, master_addr, master_port, broadcast_queues, peer_queue)
+            self.assertEqual(proc.args[8], rank)
+            self.assertEqual(proc.args[9], 3)
+            self.assertEqual(proc.args[10], "127.0.0.1")
+            self.assertEqual(proc.args[11], 29511)
+            if rank == 0:
+                self.assertIs(proc.args[3], requests_q)
+                self.assertEqual(proc.args[4], results_qs)
+                self.assertEqual(len(proc.args[12]), 2)
+                self.assertIsNone(proc.args[13])
+            else:
+                self.assertIs(proc.args[3], processes[0].args[12][rank - 1])
+                self.assertEqual(proc.args[4], [])
+                self.assertIsNone(proc.args[12])
+                self.assertIs(proc.args[13], processes[0].args[12][rank - 1])
+
+    def test_start_processes_cleans_up_all_ranks_when_one_rank_dies(self):
+        loader = ModelLoader(tp_size="2")
+        generation_state = GenerationState()
+
+        class FakeReader:
+            def __init__(self, fail=False):
+                self._fail = fail
+                self.closed = False
+
+            def recv(self):
+                if self._fail:
+                    raise EOFError()
+                return None
+
+            def close(self):
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self, target, args, name, daemon):
+                self.name = name
+                self.started = False
+                self.terminated = False
+
+            def start(self):
+                self.started = True
+
+            def is_alive(self):
+                return self.started and not self.terminated
+
+            def terminate(self):
+                self.terminated = True
+
+            def join(self, timeout=None):
+                pass
+
+            def kill(self):
+                pass
+
+        created_processes = []
+
+        def make_process(target, args, name, daemon):
+            proc = FakeProcess(target, args, name, daemon)
+            created_processes.append(proc)
+            return proc
+
+        pipe_iter = iter([(FakeReader(fail=False), MagicMock()), (FakeReader(fail=True), MagicMock())])
+        fake_context = MagicMock()
+        fake_context.Queue.side_effect = lambda: MagicMock()
+        fake_context.Pipe.side_effect = lambda duplex=False: next(pipe_iter)
+        fake_context.Process.side_effect = make_process
+
+        with (
+            patch.object(EngineClient, "_find_local_rendezvous", return_value=("127.0.0.1", 29512)),
+            patch("multiprocessing.get_context", return_value=fake_context),
+            patch(
+                "transformers.cli.serving.model_manager.wait_connections", side_effect=lambda readers: list(readers)
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "model-rank-1"):
+                EngineClient.start_processes("org/model", loader, generation_state)
+
+        self.assertEqual(len(created_processes), 2)
+        self.assertTrue(all(proc.terminated for proc in created_processes))
+
+    def test_engine_client_managed_process_property_and_multi_rank_shutdown(self):
+        loader = MagicMock()
+        loader.load_config.return_value = (MagicMock(), MagicMock())
+        loader.load_processor.return_value = MagicMock()
+        client = EngineClient("org/model", loader)
+
+        rank0, rank1 = MagicMock(), MagicMock()
+        rank0.is_alive.return_value = True
+        rank1.is_alive.return_value = True
+        client.managed_processes = [rank0, rank1]
+        client.requests_queue = MagicMock()
+
+        self.assertIs(client.managed_process, rank0)
+        self.assertTrue(client.process_running)
+
+        client.shutdown("test shutdown")
+        self.assertIsNone(client.managed_process)
+        self.assertEqual(client.managed_processes, [])
+        rank0.terminate.assert_called_once()
+        rank1.terminate.assert_called_once()
+
+    def test_generate_runner_is_request_cancelled_all_reduce(self):
+        import torch
+
+        model = SimpleNamespace(device=torch.device("cpu"))
+        runner = GenerateRunner(model=model, processor=MagicMock(), send_results=MagicMock(), is_distributed=True)
+        runner.unfinished_request_ids.add(7)
+
+        # Single-process (distributed not initialized): uses local set only.
+        with patch("torch.distributed.is_initialized", return_value=False):
+            self.assertFalse(runner.is_request_cancelled(7))
+            runner.cancel(7)
+            self.assertTrue(runner.is_request_cancelled(7))
+
+        # Distributed: uses all_reduce(SUM) so a peer rank sees cancellation even if local flag is 0.
+        runner.cancelled_request_ids.clear()
+
+        def fake_all_reduce_peer_cancelled(tensor, op=None):
+            self.assertEqual(op, torch.distributed.ReduceOp.SUM)
+            tensor.add_(1)
+
+        with (
+            patch("torch.distributed.is_available", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.all_reduce", side_effect=fake_all_reduce_peer_cancelled) as mock_all_reduce,
+        ):
+            self.assertTrue(runner.is_request_cancelled(7))
+            mock_all_reduce.assert_called_once()
+
+        def fake_all_reduce_none_cancelled(tensor, op=None):
+            self.assertEqual(op, torch.distributed.ReduceOp.SUM)
+
+        with (
+            patch("torch.distributed.is_available", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.all_reduce", side_effect=fake_all_reduce_none_cancelled) as mock_all_reduce,
+        ):
+            self.assertFalse(runner.is_request_cancelled(7))
+            mock_all_reduce.assert_called_once()
+
+    def test_find_local_rendezvous_ipv4_to_ipv6_fallback(self):
+        # Default path binds on IPv4 loopback.
+        host, port = EngineClient._find_local_rendezvous()
+        self.assertIn(host, ("127.0.0.1", "::1"))
+        self.assertGreater(port, 0)
+
+        # Simulate IPv4 unavailable -> falls back to IPv6 "::1".
+        ipv6_sock = MagicMock()
+        ipv6_sock.__enter__.return_value = ipv6_sock
+        ipv6_sock.getsockname.return_value = ("::1", 43210, 0, 0)
+
+        def fake_socket(family, sock_type):
+            if family == socket.AF_INET:
+                raise OSError("IPv4 disabled")
+            self.assertEqual(family, socket.AF_INET6)
+            return ipv6_sock
+
+        with patch("transformers.cli.serving.model_manager.socket.socket", side_effect=fake_socket):
+            host, port = EngineClient._find_local_rendezvous()
+        self.assertEqual((host, port), ("::1", 43210))
+        ipv6_sock.bind.assert_called_once_with(("::1", 0))
+
+    def test_engine_client_start_uses_start_processes_when_distributed(self):
+        loader = ModelLoader(tp_size=2)
+        p0, p1 = MagicMock(), MagicMock()
+        p0.is_alive.return_value = True
+        p1.is_alive.return_value = True
+
+        with (
+            patch.object(loader, "load_config", return_value=(MagicMock(), MagicMock())),
+            patch.object(loader, "load_processor", return_value=MagicMock()),
+        ):
+            client = EngineClient("dummy/model", loader)
+
+        with patch.object(
+            EngineClient,
+            "start_processes",
+            return_value=([p0, p1], MagicMock(), [queue.Queue()]),
+        ) as mock_start_procs:
+            client.start()
+            try:
+                mock_start_procs.assert_called_once()
+                self.assertEqual(client.managed_processes, [p0, p1])
+                self.assertIs(client.managed_process, p0)
+            finally:
+                client.shutdown()
+
+        p0.terminate.assert_called()
+        p1.terminate.assert_called()
+
+    def test_run_engine_rank0_broadcasts_payload_to_peers(self):
+        import os
+
+        import torch
+
+        requests_q: queue.Queue = queue.Queue()
+        peer_q: queue.Queue = queue.Queue()
+        results_q: queue.Queue = queue.Queue()
+        ready_reader, ready_writer = multiprocessing.Pipe(duplex=False)
+
+        fake_model = MagicMock()
+        fake_model.device = torch.device("cpu")
+        text_cfg = SimpleNamespace(max_position_embeddings=128)
+        fake_model.config = SimpleNamespace(max_position_embeddings=128, get_text_config=lambda: text_cfg)
+        fake_model.generate.return_value = torch.tensor([[1, 2, 3, 4]])
+        fake_processor = MagicMock()
+
+        def fake_load(on_progress=None):
+            return fake_model, fake_processor
+
+        with patch.dict(os.environ, {}, clear=False):
+            worker = threading.Thread(
+                target=EngineClient.run_engine,
+                args=(
+                    fake_load,
+                    GenerationState(),
+                    requests_q,
+                    [results_q],
+                    ready_writer,
+                    False,
+                    logging.WARNING,
+                    0,
+                    2,
+                    "127.0.0.1",
+                    29500,
+                    [peer_q],
+                ),
+                daemon=True,
+            )
+            worker.start()
+            self.assertIsNone(ready_reader.recv())
+
+            payload = ("generate", 7, {"input_ids": torch.tensor([[1, 2]])}, {"max_new_tokens": 2}, False)
+            requests_q.put(payload)
+
+            broadcasted = peer_q.get(timeout=5)
+            self.assertEqual(broadcasted[0], "generate")
+            self.assertEqual(broadcasted[1], 7)
+
+            ids, tokens, finished = results_q.get(timeout=5)
+            self.assertEqual(ids, [])
+            self.assertEqual(tokens, [])
+            self.assertEqual(finished, [(7, [3, 4])])
+
+    @parameterized.expand(
+        [
+            ("unseeded_generates_shared_seed", {"max_new_tokens": 2}, None),
+            ("explicit_request_seed_preserved", {"max_new_tokens": 2, "seed": 123}, None),
+            ("default_seed_skips_injection", {"max_new_tokens": 2}, 99),
+        ]
+    )
+    def test_run_engine_distributed_seed_synchronization(self, _name, request_kwargs, default_seed):
+        import os
+
+        import torch
+
+        requests_q: queue.Queue = queue.Queue()
+        peer_q: queue.Queue = queue.Queue()
+        results_q: queue.Queue = queue.Queue()
+        ready_reader, ready_writer = multiprocessing.Pipe(duplex=False)
+
+        fake_model = MagicMock()
+        fake_model.device = torch.device("cpu")
+        text_cfg = SimpleNamespace(max_position_embeddings=128)
+        fake_model.config = SimpleNamespace(max_position_embeddings=128, get_text_config=lambda: text_cfg)
+        fake_model.generate.return_value = torch.tensor([[1, 2, 3, 4]])
+        fake_processor = MagicMock()
+
+        def fake_load(on_progress=None):
+            return fake_model, fake_processor
+
+        caller_kwargs = dict(request_kwargs)
+        original_snapshot = dict(caller_kwargs)
+
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("transformers.cli.serving.utils.set_torch_seed") as mock_runner_seed,
+            patch("transformers.cli.serving.model_manager.set_torch_seed") as mock_startup_seed,
+        ):
+            worker = threading.Thread(
+                target=EngineClient.run_engine,
+                args=(
+                    fake_load,
+                    GenerationState(seed=default_seed),
+                    requests_q,
+                    [results_q],
+                    ready_writer,
+                    False,
+                    logging.WARNING,
+                    0,
+                    2,
+                    "127.0.0.1",
+                    29501,
+                    [peer_q],
+                ),
+                daemon=True,
+            )
+            worker.start()
+            self.assertIsNone(ready_reader.recv())
+
+            payload = ("generate", 9, {"input_ids": torch.tensor([[1, 2]])}, caller_kwargs, False)
+            requests_q.put(payload)
+
+            broadcasted = peer_q.get(timeout=5)
+            _, _, finished = results_q.get(timeout=5)
+            self.assertEqual(finished, [(9, [3, 4])])
+
+            # Caller's dict is never mutated.
+            self.assertEqual(caller_kwargs, original_snapshot)
+
+            if default_seed is None and "seed" not in original_snapshot:
+                shared_seed = broadcasted[3]["seed"]
+                self.assertIsInstance(shared_seed, int)
+                self.assertGreaterEqual(shared_seed, 0)
+                self.assertLess(shared_seed, 2**31)
+                mock_runner_seed.assert_called_once_with(shared_seed)
+                mock_startup_seed.assert_not_called()
+            elif "seed" in original_snapshot:
+                self.assertEqual(broadcasted[3]["seed"], original_snapshot["seed"])
+                mock_runner_seed.assert_called_once_with(original_snapshot["seed"])
+                mock_startup_seed.assert_not_called()
+            else:
+                self.assertNotIn("seed", broadcasted[3])
+                mock_runner_seed.assert_not_called()
+                mock_startup_seed.assert_called_once_with(default_seed)
+
+
+@require_torch
+class TestGenerateRunnerShapeBucketing(unittest.TestCase):
+    """Unit tests for prefill and StaticCache shape bucketing in `GenerateRunner`."""
+
+    @staticmethod
+    def _make_model(device_type: str = "cpu", max_pos: int | None = 262144, pad_token_id: int | None = 0):
+        text_cfg = SimpleNamespace(max_position_embeddings=max_pos, pad_token_id=pad_token_id)
+        config = SimpleNamespace(
+            max_position_embeddings=max_pos,
+            pad_token_id=pad_token_id,
+            get_text_config=lambda decoder=False: text_cfg,
+        )
+        gen_cfg = SimpleNamespace(pad_token_id=pad_token_id)
+        return SimpleNamespace(device=SimpleNamespace(type=device_type), config=config, generation_config=gen_cfg)
+
+    def test_bucket_length_rounding_and_capping(self):
+        self.assertEqual(_bucket_length(1, _PREFILL_BUCKETS, None), 128)
+        self.assertEqual(_bucket_length(128, _PREFILL_BUCKETS, None), 128)
+        self.assertEqual(_bucket_length(129, _PREFILL_BUCKETS, None), 256)
+        self.assertEqual(_bucket_length(40000, _PREFILL_BUCKETS, None), 40000)
+
+        # Capped at max_position_embeddings
+        self.assertEqual(_bucket_length(300, _PREFILL_BUCKETS, 320), 320)
+        self.assertEqual(_bucket_length(1000, _STATIC_CACHE_BUCKETS, 1500), 1500)
+        self.assertEqual(_bucket_length(200000, _STATIC_CACHE_BUCKETS, 262144), 262144)
+        self.assertEqual(_bucket_length(262144, _STATIC_CACHE_BUCKETS, 262144), 262144)
+
+    def test_left_padding_and_static_cache_bucketing_direct_kwarg(self):
+        import torch
+
+        model = self._make_model(max_pos=262144, pad_token_id=99)
+        inputs = {
+            "input_ids": torch.tensor([[10, 20, 30, 40, 50]]),
+            "token_type_ids": torch.tensor([[1, 1, 1, 1, 1]]),
+        }
+        gen_kwargs = {"max_new_tokens": 64, "cache_implementation": "static"}
+
+        prepared, patched = _prepare_bucketed_generate_args(model, inputs, gen_kwargs)
+
+        # Prompt padded from 5 -> 128 on the left with pad_token_id=99
+        self.assertEqual(prepared["input_ids"].shape, (1, 128))
+        self.assertTrue(torch.all(prepared["input_ids"][:, :-5] == 99))
+        self.assertEqual(prepared["input_ids"][0, -5:].tolist(), [10, 20, 30, 40, 50])
+
+        # attention_mask auto-created with 0s on left, 1s on right
+        self.assertEqual(prepared["attention_mask"].shape, (1, 128))
+        self.assertTrue(torch.all(prepared["attention_mask"][:, :-5] == 0))
+        self.assertTrue(torch.all(prepared["attention_mask"][:, -5:] == 1))
+
+        # token_type_ids zero-padded on left
+        self.assertEqual(prepared["token_type_ids"].shape, (1, 128))
+        self.assertTrue(torch.all(prepared["token_type_ids"][:, :-5] == 0))
+        self.assertEqual(prepared["token_type_ids"][0, -5:].tolist(), [1, 1, 1, 1, 1])
+
+        # StaticCache max_cache_len rounded up to 2048 (128 + 64 = 192 -> 2048)
+        self.assertEqual(patched["max_cache_len"], 2048)
+        # Original dicts untouched
+        self.assertNotIn("max_cache_len", gen_kwargs)
+        self.assertNotIn("attention_mask", inputs)
+
+    def test_static_cache_bucketing_via_generation_config_shallow_copy(self):
+        import torch
+
+        model = self._make_model(max_pos=65536, pad_token_id=0)
+        orig_gen_cfg = SimpleNamespace(
+            cache_implementation="static",
+            max_cache_len=None,
+            max_new_tokens=3000,
+            pad_token_id=0,
+        )
+        inputs = {"input_ids": torch.ones((1, 200), dtype=torch.long)}
+        gen_kwargs = {"generation_config": orig_gen_cfg}
+
+        prepared, patched = _prepare_bucketed_generate_args(model, inputs, gen_kwargs)
+        self.assertEqual(prepared["input_ids"].shape, (1, 256))
+        # 256 + 3000 = 3256 -> 4096
+        self.assertIsNot(patched["generation_config"], orig_gen_cfg)
+        self.assertEqual(patched["generation_config"].max_cache_len, 4096)
+        self.assertIsNone(orig_gen_cfg.max_cache_len)
+
+        # Explicit max_cache_len is preserved and not overwritten
+        explicit_gen_cfg = SimpleNamespace(
+            cache_implementation="static",
+            max_cache_len=1234,
+            max_new_tokens=64,
+            pad_token_id=0,
+        )
+        _, patched_explicit = _prepare_bucketed_generate_args(model, inputs, {"generation_config": explicit_gen_cfg})
+        self.assertEqual(patched_explicit["generation_config"].max_cache_len, 1234)
+
+    def test_noop_when_inputs_embeds_position_ids_or_missing_pad_token_id(self):
+        import torch
+
+        model = self._make_model(max_pos=4096, pad_token_id=0)
+        base_ids = torch.tensor([[1, 2, 3]])
+
+        # inputs_embeds present -> no left-padding
+        prepared, _ = _prepare_bucketed_generate_args(
+            model, {"input_ids": base_ids, "inputs_embeds": torch.zeros((1, 3, 4))}, {"max_new_tokens": 16}
+        )
+        self.assertEqual(prepared["input_ids"].shape, (1, 3))
+
+        # position_ids present -> no left-padding
+        prepared, _ = _prepare_bucketed_generate_args(
+            model, {"input_ids": base_ids, "position_ids": torch.tensor([[0, 1, 2]])}, {"max_new_tokens": 16}
+        )
+        self.assertEqual(prepared["input_ids"].shape, (1, 3))
+
+        # No pad_token_id available -> no left-padding
+        no_pad_model = self._make_model(max_pos=4096, pad_token_id=None)
+        prepared, _ = _prepare_bucketed_generate_args(no_pad_model, {"input_ids": base_ids}, {"max_new_tokens": 16})
+        self.assertEqual(prepared["input_ids"].shape, (1, 3))
+
+        # Non-tensor input_ids -> no-op
+        prepared, _ = _prepare_bucketed_generate_args(model, {"input_ids": [1, 2, 3]}, {"max_new_tokens": 16})
+        self.assertEqual(prepared["input_ids"], [1, 2, 3])
+
+    def test_bucket_shapes_mode_resolution_and_validation(self):
+        for device_type, expected_auto in (("tpu", True), ("xla", True), ("cpu", False), ("cuda", False)):
+            with self.subTest(device_type=device_type):
+                model = self._make_model(device_type=device_type)
+                self.assertEqual(
+                    GenerateRunner(model, MagicMock(), MagicMock(), bucket_shapes="auto")._should_bucket_shapes(),
+                    expected_auto,
+                )
+                self.assertTrue(
+                    GenerateRunner(model, MagicMock(), MagicMock(), bucket_shapes="ON")._should_bucket_shapes()
+                )
+                self.assertFalse(
+                    GenerateRunner(model, MagicMock(), MagicMock(), bucket_shapes="Off")._should_bucket_shapes()
+                )
+
+        with self.assertRaises(ValueError):
+            GenerateRunner(self._make_model(), MagicMock(), MagicMock(), bucket_shapes="invalid")
+        with self.assertRaises(ValueError):
+            GenerationState(bucket_shapes="sometimes")
+
+    def test_generate_runner_preserves_unpadded_prompt_tokens_and_slices_padded_output(self):
+        import torch
+
+        results_q: queue.Queue = queue.Queue()
+        model = MagicMock()
+        model.device = torch.device("cpu")
+        text_cfg = SimpleNamespace(max_position_embeddings=4096, pad_token_id=0)
+        model.config = SimpleNamespace(
+            max_position_embeddings=4096,
+            pad_token_id=0,
+            get_text_config=lambda decoder=False: text_cfg,
+        )
+        model.generation_config = SimpleNamespace(pad_token_id=0)
+        del model.has_talker
+
+        def fake_generate(**kwargs):
+            # Model receives 128-token left-padded prompt and returns prompt + 3 new tokens
+            self.assertEqual(kwargs["input_ids"].shape, (1, 128))
+            self.assertEqual(kwargs["attention_mask"].shape, (1, 128))
+            self.assertEqual(kwargs["max_cache_len"], 2048)
+            new_tokens = torch.tensor([[101, 102, 103]], dtype=kwargs["input_ids"].dtype)
+            return torch.cat((kwargs["input_ids"], new_tokens), dim=-1)
+
+        model.generate.side_effect = fake_generate
+        runner = GenerateRunner(
+            model,
+            MagicMock(),
+            lambda ids, tokens, finished: results_q.put((ids, tokens, finished)),
+            bucket_shapes="on",
+        )
+
+        # Unpadded prompt has length 5
+        runner.generate(
+            request_id=42,
+            inputs={"input_ids": torch.tensor([[11, 12, 13, 14, 15]])},
+            generation_kwargs={"max_new_tokens": 3, "cache_implementation": "static"},
+            stream=False,
+        )
+        _, _, finished = results_q.get(timeout=5)
+        self.assertEqual(finished, [(42, [101, 102, 103])])
+        # prompt_tokens reflects unpadded length (5), not padded bucket length (128)
+        self.assertEqual(runner.prompt_tokens, 5)
+        self.assertEqual(runner.generated_tokens, 3)
 
 
 @slow

@@ -28,7 +28,7 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache, partial
@@ -784,7 +784,7 @@ class _TokenStreamer:
         self.prompt = True
 
     def put(self, value) -> None:
-        if self.request_id in self.runner.cancelled_request_ids:
+        if self.runner.is_request_cancelled(self.request_id):
             raise _GenerationCancelled()
         if self.prompt:
             self.prompt = False
@@ -797,6 +797,165 @@ class _TokenStreamer:
         pass
 
 
+# Coarse shape ladders to cap static-graph / XLA recompilations across prefill
+# and StaticCache allocations (<=50% prefill padding overhead up to 32K).
+_PREFILL_BUCKETS = (
+    128,
+    256,
+    384,
+    512,
+    768,
+    1024,
+    1536,
+    2048,
+    3072,
+    4096,
+    6144,
+    8192,
+    12288,
+    16384,
+    24576,
+    32768,
+)
+_STATIC_CACHE_BUCKETS = (
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    40960,
+    65536,
+    98304,
+    131072,
+    262144,
+)
+_LEFT_PAD_ZERO_KEYS = (
+    "attention_mask",
+    "token_type_ids",
+    "mm_token_type_ids",
+)
+_STATIC_SHAPE_DEVICE_TYPES = frozenset({"tpu", "xla"})
+_VALID_BUCKET_SHAPES = frozenset({"auto", "on", "off"})
+
+
+def _normalize_bucket_shapes(bucket_shapes: str) -> str:
+    """Validate and normalize `--bucket-shapes` to one of `'auto'`, `'on'`, or `'off'`."""
+    if not isinstance(bucket_shapes, str):
+        raise ValueError(
+            f"Unsupported bucket_shapes: {bucket_shapes!r}. Must be one of {sorted(_VALID_BUCKET_SHAPES)}."
+        )
+    normalized = bucket_shapes.strip().lower()
+    if normalized not in _VALID_BUCKET_SHAPES:
+        raise ValueError(
+            f"Unsupported bucket_shapes: {bucket_shapes!r}. Must be one of {sorted(_VALID_BUCKET_SHAPES)}."
+        )
+    return normalized
+
+
+def _bucket_length(
+    needed_length: int,
+    buckets: tuple[int, ...],
+    max_position_embeddings: int | None,
+) -> int:
+    """Round `needed_length` up to `buckets`, capped at `max_position_embeddings`."""
+    bucketed = next((b for b in buckets if b >= needed_length), needed_length)
+    if isinstance(max_position_embeddings, int) and max_position_embeddings > 0:
+        return min(bucketed, max_position_embeddings)
+    return bucketed
+
+
+def _get_text_config(model: Any) -> Any:
+    config = getattr(model, "config", None)
+    if config is None:
+        return None
+    get_text_cfg = getattr(config, "get_text_config", None)
+    return get_text_cfg(decoder=True) if callable(get_text_cfg) else config
+
+
+def _resolve_pad_token_id(model: Any, generation_kwargs: Mapping[str, Any]) -> int | None:
+    """Return an integer pad token ID from kwargs, generation_config, or model config."""
+    gen_config = generation_kwargs.get("generation_config")
+    candidates = [
+        generation_kwargs.get("pad_token_id"),
+        getattr(gen_config, "pad_token_id", None),
+        getattr(getattr(model, "generation_config", None), "pad_token_id", None),
+    ]
+    text_cfg = _get_text_config(model)
+    if text_cfg is not None:
+        candidates.append(getattr(text_cfg, "pad_token_id", None))
+    config = getattr(model, "config", None)
+    if config is not None:
+        candidates.append(getattr(config, "pad_token_id", None))
+    for candidate in candidates:
+        if not isinstance(candidate, bool) and isinstance(candidate, int):
+            return candidate
+    return None
+
+
+def _left_pad_sequence_tensor(tensor: Any, pad_len: int, pad_value: int) -> Any:
+    """Prepend `pad_len` constant values along the trailing sequence axis."""
+    import torch
+
+    pad = torch.full(
+        (*tensor.shape[:-1], pad_len),
+        pad_value,
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )
+    return torch.cat((pad, tensor), dim=-1)
+
+
+def _prepare_bucketed_generate_args(
+    model: Any,
+    inputs: Mapping[str, Any],
+    generation_kwargs: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Left-pad prefill inputs and bucket StaticCache `max_cache_len` to cap recompiles."""
+    import torch
+
+    prepared = dict(inputs)
+    patched_kwargs = dict(generation_kwargs)
+    input_ids = prepared.get("input_ids")
+    if not isinstance(input_ids, torch.Tensor):
+        return prepared, patched_kwargs
+
+    orig_input_len = int(input_ids.shape[-1])
+    text_cfg = _get_text_config(model)
+    max_pos = getattr(text_cfg, "max_position_embeddings", None) if text_cfg is not None else None
+    gen_config = patched_kwargs.get("generation_config")
+    max_new = int(patched_kwargs.get("max_new_tokens") or getattr(gen_config, "max_new_tokens", None) or 1024)
+    prefill_cap = max(orig_input_len, max_pos - max_new) if isinstance(max_pos, int) and max_pos > 0 else None
+
+    if input_ids.ndim == 2 and "inputs_embeds" not in prepared and "position_ids" not in prepared:
+        target_len = _bucket_length(orig_input_len, _PREFILL_BUCKETS, prefill_cap)
+        pad_len = target_len - orig_input_len
+        pad_token_id = _resolve_pad_token_id(model, patched_kwargs)
+        if pad_len > 0 and pad_token_id is not None:
+            if prepared.get("attention_mask") is None:
+                prepared["attention_mask"] = torch.ones_like(input_ids)
+            prepared["input_ids"] = _left_pad_sequence_tensor(input_ids, pad_len, pad_token_id)
+            for key in _LEFT_PAD_ZERO_KEYS:
+                value = prepared.get(key)
+                if isinstance(value, torch.Tensor) and value.ndim >= 2 and value.shape[-1] == orig_input_len:
+                    prepared[key] = _left_pad_sequence_tensor(value, pad_len, 0)
+
+    effective_input_len = int(prepared["input_ids"].shape[-1])
+    cache_impl = patched_kwargs.get("cache_implementation") or getattr(gen_config, "cache_implementation", None)
+    has_max_cache_len = (
+        patched_kwargs.get("max_cache_len") is not None or getattr(gen_config, "max_cache_len", None) is not None
+    )
+    if cache_impl == "static" and not has_max_cache_len:
+        bucketed_cache = _bucket_length(effective_input_len + max_new, _STATIC_CACHE_BUCKETS, max_pos)
+        if gen_config is not None:
+            gen_config_copy = copy.copy(gen_config)
+            gen_config_copy.max_cache_len = bucketed_cache
+            patched_kwargs["generation_config"] = gen_config_copy
+        else:
+            patched_kwargs["max_cache_len"] = bucketed_cache
+
+    return prepared, patched_kwargs
+
+
 class GenerateRunner:
     """Runs one request at a time, on a thread of its own (``torch.compile``'s CUDA graphs keep their state per
     thread): text generation with `model.generate()`, or a submitted function.
@@ -806,8 +965,17 @@ class GenerateRunner:
     returned (its generated tokens, or what the function returned; ``None`` if it streamed) or the error that failed
     it. A result with no request id (``None``) goes to every API server."""
 
-    def __init__(self, model: "PreTrainedModel", processor: Any, send_results: Callable):
+    def __init__(
+        self,
+        model: "PreTrainedModel",
+        processor: Any,
+        send_results: Callable,
+        is_distributed: bool = False,
+        bucket_shapes: str = "auto",
+    ):
         self.model, self.processor, self.send_results = model, processor, send_results
+        self.is_distributed = is_distributed
+        self.bucket_shapes = _normalize_bucket_shapes(bucket_shapes)
         self.queue: queue.Queue = queue.Queue()
         self.unfinished_request_ids: set[int] = set()  # queued or running: those a cancel applies to
         self.cancelled_request_ids: set[int] = set()
@@ -816,16 +984,31 @@ class GenerateRunner:
         self.prompt_tokens = self.generated_tokens = 0  # since the last stats line
         threading.Thread(target=self._process_requests, name="generate", daemon=True).start()
 
+    def _should_bucket_shapes(self) -> bool:
+        if self.bucket_shapes == "on":
+            return True
+        if self.bucket_shapes == "off":
+            return False
+        device = getattr(self.model, "device", None)
+        device_type = getattr(device, "type", None)
+        if device_type is None and isinstance(device, str):
+            device_type = device.split(":", 1)[0]
+        return device_type in _STATIC_SHAPE_DEVICE_TYPES
+
     def generate(self, request_id: int, inputs: dict, generation_kwargs: dict, stream: bool) -> None:
         """Generates with the model's generation config and the request's `generation_kwargs` on top (see
         `BaseHandler._build_generation_kwargs`)."""
+        # Count unpadded prompt tokens before any prefill left-padding.
+        self.count_tokens(prompt=prompt_length(inputs))
+        if self._should_bucket_shapes():
+            inputs, generation_kwargs = _prepare_bucketed_generate_args(self.model, inputs, generation_kwargs)
 
         def stop_if_cancelled(input_ids: "torch.LongTensor", scores: "torch.FloatTensor", **kwargs) -> "torch.Tensor":
             """Stops the generation of a request that doesn't stream once it's cancelled (one that streams stops in
             `_TokenStreamer.put`, but `generate` takes no streamer with beam search)."""
             import torch
 
-            cancelled = request_id in self.cancelled_request_ids
+            cancelled = self.is_request_cancelled(request_id)
             return torch.full((input_ids.shape[0],), cancelled, device=input_ids.device)
 
         def generate_tokens(model: "PreTrainedModel", processor: Any, streamer: Any = None) -> list[int]:
@@ -849,7 +1032,6 @@ class GenerateRunner:
             sequences = model.generate(**kwargs)
             return sequences[0, model_inputs["input_ids"].shape[-1] :].tolist()
 
-        self.count_tokens(prompt=prompt_length(inputs))
         self.unfinished_request_ids.add(request_id)
         self.queue.put((request_id, generate_tokens, (), stream))
 
@@ -861,6 +1043,22 @@ class GenerateRunner:
         with self.lock:
             if request_id in self.unfinished_request_ids:  # a cancel can arrive after its request ended
                 self.cancelled_request_ids.add(request_id)
+
+    def is_request_cancelled(self, request_id: int) -> bool:
+        """Return whether `request_id` was cancelled, synchronizing across ranks when distributed."""
+        cancelled = request_id in self.cancelled_request_ids
+        if not self.is_distributed:
+            return cancelled
+        import torch
+
+        if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+            return cancelled
+        device = getattr(self.model, "device", None)
+        if not isinstance(device, (torch.device, str)) or str(device) == "meta":
+            device = torch.device("cpu")
+        flag = torch.tensor([1 if cancelled else 0], dtype=torch.int32, device=device)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.SUM)
+        return bool(flag.item() > 0)
 
     def count_tokens(self, prompt: int = 0, generated: int = 0) -> None:
         """Counts prompt tokens received and tokens generated, for the stats line (see `log_stats`)."""
@@ -898,7 +1096,7 @@ class GenerateRunner:
     def _process_requests(self) -> None:
         while True:
             request_id, function, args, stream = self.queue.get()
-            if request_id in self.cancelled_request_ids:
+            if self.is_request_cancelled(request_id):
                 with self.lock:
                     self.unfinished_request_ids.discard(request_id)
                     self.cancelled_request_ids.discard(request_id)
@@ -1150,6 +1348,8 @@ class GenerationState:
             The torch seed each model's process sets as it starts.
         max_model_len (`int`, *optional*):
             The longest a request can be, prompt and answer, in tokens. Defaults to the model's context length.
+        bucket_shapes (`str`, *optional*, defaults to `"auto"`):
+            Whether to bucket prefill lengths and `StaticCache` capacities (`"auto"`, `"on"`, or `"off"`).
     """
 
     def __init__(
@@ -1159,12 +1359,14 @@ class GenerationState:
         cb_config: "ContinuousBatchingConfig | None" = None,
         seed: int | None = None,
         max_model_len: int | None = None,
+        bucket_shapes: str = "auto",
     ):
         self._continuous_batching = continuous_batching
         self._compile = compile
         self.cb_config = cb_config
         self.seed = seed
         self.max_model_len = max_model_len
+        self.bucket_shapes = _normalize_bucket_shapes(bucket_shapes)
 
     def context_length(self, config: "PretrainedConfig") -> int | None:
         """The longest a request to the model of `config` can be: `max_model_len` if set, else the model's context
