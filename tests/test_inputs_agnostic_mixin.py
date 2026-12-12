@@ -2247,6 +2247,8 @@ class SetupSanityTesterMixin(ModelTesterHost):
             "LiquidCodecModelTest": 3,  # Lfm3 halves: one layer per operator type
             "Inkling2LoopTextModelTest": 4,  # need to test all layer types (before loop, loop, after loop). 2 layers for loop because of sliding and full attention layers.
             "LaraMiniModelTest": 3,  # One layer per token mixer: ["linear_attention", "sliding_attention", "full_attention"]
+            # Two indexed layers (the second carrying a PLE/Engram memory) and one sliding layer
+            "HYV4FlashModelTest": 3,
             "BambaModelTest": 4,  # Fix for SDPA tests, force at least 4 layers
             "GraniteMoeHybridModelTest": 4,  # Fix for SDPA tests, force at least 4 layers
         }
