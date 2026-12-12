@@ -38,6 +38,7 @@ from transformers import (
     CompileConfig,
     ContinuousBatchingConfig,
     DeepseekV3ForCausalLM,
+    Gemma4TextConfig,
     GenerationConfig,
     GenerationMixin,
     StaticCache,
@@ -1574,6 +1575,46 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         manager.start()
         manager.stop(block=True)
         self.assertEqual(model.config._attn_implementation, original_attn_impl)
+
+    @slow
+    def test_no_switch_to_flash_above_256_head_dim(self) -> None:
+        """A model with heads larger than flash attention kernels take stays on sdpa, and generates."""
+        flash_available = is_flash_attn_2_available(kernels_fallback_ok=True)
+        flash_available |= is_flash_attn_3_available(kernels_fallback_ok=True)
+        if not flash_available:
+            self.skipTest("Flash attention is unavailable, cannot test the auto-switch to flash.")
+
+        # Like released Gemma 4 checkpoints, whose full-attention layers have a head dim of 512 (the config default)
+        config = Gemma4TextConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=32,
+            layer_types=["sliding_attention", "full_attention"],
+            vocab_size_per_layer_input=128,
+            hidden_size_per_layer_input=16,
+        )
+        model = AutoModelForCausalLM.from_config(config, attn_implementation="sdpa", dtype=torch.bfloat16)
+        model = model.to(torch_device).eval()
+
+        cb_config = ContinuousBatchingConfig(num_blocks=8, block_size=32, use_cuda_graph=False)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        self.assertEqual(model.config._attn_implementation, "sdpa")
+        manager.start()
+        manager.stop(block=True)
+
+        # Generation runs on sdpa: flash attention would fail on the 512 head dim
+        gen_config = GenerationConfig(max_new_tokens=4, do_sample=False, eos_token_id=None)
+        results = model.generate_batch(
+            inputs=[[1, 2, 3, 4]],
+            generation_config=gen_config,
+            continuous_batching_config=cb_config,
+            progress_bar=False,
+        )
+        self.assertEqual(len(next(iter(results.values())).generated_tokens), 4)
 
     # FIXME: Qwen2.5-0.5B-Instruct is not here because it's  broken (it uses a repetition penalty logits processor)
     # TODO: replace gemma2 with a tiny version of GPT-OSS? That way we can test sliding window AND attention sink
