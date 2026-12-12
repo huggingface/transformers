@@ -23,13 +23,39 @@ import torch.nn as nn
 from ..pytorch_utils import prune_linear_layer
 from ..utils import ModelOutput, is_sklearn_available
 from .configuration_utils import GenerationConfig
-from .logits_process import LogitsProcessorList, MinLengthLogitsProcessor, SuppressTokensLogitsProcessor
+from .logits_process import (
+    EpsilonLogitsWarper,
+    EtaLogitsWarper,
+    LogitNormalization,
+    LogitsProcessorList,
+    MinLengthLogitsProcessor,
+    MinPLogitsWarper,
+    SuppressTokensLogitsProcessor,
+    SynthIDTextWatermarkLogitsProcessor,
+    TemperatureLogitsWarper,
+    TopHLogitsWarper,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
+    TypicalLogitsWarper,
+    WatermarkLogitsProcessor,
+)
 
 
 if TYPE_CHECKING:
     from ..modeling_utils import PreTrainedModel
     from ..tokenization_utils_base import PreTrainedTokenizerBase
-    from .configuration_utils import GenerationConfig
+
+
+_ASSISTANT_SAMPLING_WARPER_CHECKS = (
+    (TemperatureLogitsWarper, lambda cfg: cfg.temperature is not None and cfg.temperature != 1.0),
+    (TopHLogitsWarper, lambda cfg: cfg.top_h is not None),
+    (TopKLogitsWarper, lambda cfg: cfg.top_k is not None and cfg.top_k != 0),
+    (TopPLogitsWarper, lambda cfg: cfg.top_p is not None and cfg.top_p < 1.0),
+    (MinPLogitsWarper, lambda cfg: cfg.min_p is not None),
+    (TypicalLogitsWarper, lambda cfg: cfg.typical_p is not None and cfg.typical_p < 1.0),
+    (EpsilonLogitsWarper, lambda cfg: cfg.epsilon_cutoff is not None and 0.0 < cfg.epsilon_cutoff < 1.0),
+    (EtaLogitsWarper, lambda cfg: cfg.eta_cutoff is not None and 0.0 < cfg.eta_cutoff < 1.0),
+)
 
 
 class CandidateGenerator:
@@ -188,9 +214,21 @@ class AssistedCandidateGenerator(CandidateGenerator):
         # Compiling the assistant is not worth it either: it is small and its draft length varies between rounds.
         self.generation_config.cache_implementation = None
         self.generation_config.compile_config = None
-        self.logits_processor = [
-            processor for processor in self.logits_processor if not isinstance(processor, MinLengthLogitsProcessor)
-        ]
+        # `_get_logits_processor` appends sampling warpers, watermarking, and `LogitNormalization` after
+        # `_merge_criteria_processor_list`, so drop any that `assistant_model.generate` will rebuild
+        # from `self.generation_config` to avoid applying them twice.
+        excluded_processors: list[type] = [MinLengthLogitsProcessor]
+        if self.generation_config.do_sample:
+            excluded_processors.extend(
+                cls for cls, is_rebuilt in _ASSISTANT_SAMPLING_WARPER_CHECKS if is_rebuilt(self.generation_config)
+            )
+        if self.generation_config.watermarking_config is not None:
+            excluded_processors.extend((WatermarkLogitsProcessor, SynthIDTextWatermarkLogitsProcessor))
+        if self.generation_config.renormalize_logits is True:
+            excluded_processors.append(LogitNormalization)
+        self.logits_processor = LogitsProcessorList(
+            processor for processor in self.logits_processor if not isinstance(processor, tuple(excluded_processors))
+        )
 
         if (
             is_sklearn_available()
