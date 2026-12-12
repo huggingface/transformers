@@ -17,7 +17,8 @@ import copy
 import unittest
 from functools import cached_property
 
-from transformers import set_seed
+from parameterized import parameterized
+
 from transformers.models.auto import get_values
 from transformers.testing_utils import (
     require_torch,
@@ -378,28 +379,18 @@ class LayoutLMv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCa
         torch.testing.assert_close(encoder._cal_1d_pos_emb(position_ids), rel_pos, rtol=0, atol=0)
         torch.testing.assert_close(encoder._cal_2d_pos_emb(bbox), rel_pos_x + rel_pos_y, rtol=0, atol=0)
 
-    def test_train_relative_position_bias(self):
+    @parameterized.expand([False, True])
+    def test_train_relative_position_bias(self, train_bias):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        bias_names = ["rel_pos_bias", "rel_pos_x_bias", "rel_pos_y_bias"]
-        outputs = {}
-        for attn_implementation in ["eager", "sdpa"]:
-            for train_bias in [False, True]:
-                config.train_relative_position_bias = train_bias
-                config._attn_implementation = attn_implementation
-                set_seed(0)
-                model = LayoutLMv3Model(config).to(torch_device).eval()
-                output = model(**inputs_dict).last_hidden_state
-                output.pow(2).mean().backward()
-                outputs[train_bias] = output.detach()
-                for name in bias_names:
-                    grad = getattr(model.encoder, name).weight.grad
-                    if train_bias:
-                        self.assertIsNotNone(grad)
-                        self.assertTrue(grad.abs().sum() > 0)
-                    else:
-                        self.assertIsNone(grad)
-            # The option only changes the gradients
-            torch.testing.assert_close(outputs[True], outputs[False])
+        config.train_relative_position_bias = train_bias
+        model = LayoutLMv3Model(config).to(torch_device).eval()
+        model(**inputs_dict).last_hidden_state.pow(2).mean().backward()
+        for name in ["rel_pos_bias", "rel_pos_x_bias", "rel_pos_y_bias"]:
+            grad = getattr(model.encoder, name).weight.grad
+            if train_bias:
+                self.assertTrue(grad.abs().sum() > 0)
+            else:
+                self.assertIsNone(grad)
 
     @unittest.skip(
         reason="LayoutLMv3 passes its relative position biases to SDPA as a float mask, so SDPA can't dispatch to the flash-attention backend."

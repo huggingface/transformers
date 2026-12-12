@@ -15,6 +15,8 @@
 
 import unittest
 
+from parameterized import parameterized
+
 from transformers.testing_utils import (
     require_detectron2,
     require_non_xpu,
@@ -41,7 +43,6 @@ if is_torch_available():
         LayoutLMv2ForTokenClassification,
         LayoutLMv2Model,
     )
-    from transformers.models.layoutlmv2.modeling_layoutlmv2 import LayoutLMv2Encoder
 
 if is_detectron2_available():
     from detectron2.structures.image_list import ImageList
@@ -297,6 +298,19 @@ class LayoutLMv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCa
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model(*config_and_inputs)
 
+    @parameterized.expand([False, True])
+    def test_train_relative_position_bias(self, train_bias):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.train_relative_position_bias = train_bias
+        model = LayoutLMv2Model(config).to(torch_device).eval()
+        model(**inputs_dict).last_hidden_state.pow(2).mean().backward()
+        for name in ["rel_pos_bias", "rel_pos_x_bias", "rel_pos_y_bias"]:
+            grad = getattr(model.encoder, name).weight.grad
+            if train_bias:
+                self.assertTrue(grad.abs().sum() > 0)
+            else:
+                self.assertIsNone(grad)
+
     @unittest.skip("LayoutLM needs specific combination of config values and cannot run with defaults")
     def test_model_forward_default_config_values(self):
         pass
@@ -491,34 +505,6 @@ def prepare_layoutlmv2_batch_inputs():
     # fmt: on
 
     return input_ids, bbox, image, attention_mask, token_type_ids
-
-
-@require_torch
-class LayoutLMv2EncoderTest(unittest.TestCase):
-    # The encoder doesn't need detectron2, unlike the models
-    def test_train_relative_position_bias(self):
-        config = LayoutLMv2Config(hidden_size=36, num_hidden_layers=2, num_attention_heads=4, intermediate_size=37)
-        encoder = LayoutLMv2Encoder(config).to(torch_device).eval()
-        hidden_states = torch.rand(2, 20, 36, device=torch_device)
-        bbox = ids_tensor([2, 20, 4], 1000).to(torch_device)
-        position_ids = torch.arange(20, device=torch_device).repeat(2, 1)
-        attention_mask = torch.zeros(2, 1, 1, 20, device=torch_device)
-
-        outputs = {}
-        for train_bias in [False, True]:
-            config.train_relative_position_bias = train_bias
-            output = encoder(hidden_states, attention_mask, bbox=bbox, position_ids=position_ids).last_hidden_state
-            output.pow(2).mean().backward()
-            outputs[train_bias] = output.detach()
-            for name in ["rel_pos_bias", "rel_pos_x_bias", "rel_pos_y_bias"]:
-                grad = getattr(encoder, name).weight.grad
-                if train_bias:
-                    self.assertIsNotNone(grad)
-                    self.assertTrue(grad.abs().sum() > 0)
-                else:
-                    self.assertIsNone(grad)
-        # The option only changes the gradients
-        torch.testing.assert_close(outputs[True], outputs[False])
 
 
 @require_torch

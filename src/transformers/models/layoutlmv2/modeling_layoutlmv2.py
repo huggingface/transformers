@@ -353,7 +353,7 @@ class LayoutLMv2Encoder(nn.Module):
         self.gradient_checkpointing = False
 
     def _lookup_bias(self, bias, buckets):
-        if self.config.train_relative_position_bias and torch.is_grad_enabled():
+        if self.config.train_relative_position_bias:
             # The backward pass of an embedding lookup is much faster than the one of advanced indexing
             return nn.functional.embedding(buckets, bias.weight.t()).permute(0, 3, 1, 2)
         # Without this no_grad context, training speed slows down significantly

@@ -419,7 +419,7 @@ class LayoutLMv3Encoder(nn.Module):
         positions = positions.int()
         indices = positions.unsqueeze(-2) - positions.unsqueeze(-1)
         indices = indices.clamp_(-max_distance, max_distance).add_(max_distance)
-        if self.config.train_relative_position_bias and torch.is_grad_enabled():
+        if self.config.train_relative_position_bias:
             # The backward pass of an embedding lookup is much faster than the one of `index_select`
             return F.embedding(indices, bias.weight[:, buckets].t()).permute(0, 3, 1, 2)
         # Without this no_grad context, training speed slows down significantly
