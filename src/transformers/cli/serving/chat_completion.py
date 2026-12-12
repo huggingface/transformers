@@ -47,6 +47,7 @@ from .utils import (
     BaseHandler,
     EventStream,
     ReasoningText,
+    StopSequenceFilter,
     ToolCall,
     _StreamError,
     build_response_parser,
@@ -143,6 +144,7 @@ class ChatCompletionHandler(BaseHandler):
         queue, streamer = engine.generate_streaming(inputs, generation_kwargs, response_parser=response_parser)
         input_len = prompt_length(inputs)
         created = int(time.time())
+        stop_filter = StopSequenceFilter(generation_kwargs.get("stop_strings"))
         content_template = self.sse_template(
             self._build_chunk_sse(request_id, model=model_id, created=created, content="<text>"), content="<text>"
         )
@@ -163,6 +165,9 @@ class ChatCompletionHandler(BaseHandler):
                     sse_parts: list[str] = []
                     for item in new_outputs:
                         if item is None:
+                            if content := stop_filter.flush():
+                                text = json.dumps(content, ensure_ascii=False)
+                                sse_parts.append(content_template.format(content=text))
                             done = True
                             break
                         if isinstance(item, _StreamError):
@@ -190,8 +195,8 @@ class ChatCompletionHandler(BaseHandler):
                         elif isinstance(item, ReasoningText):
                             text = json.dumps(item, ensure_ascii=False)
                             sse_parts.append(reasoning_template.format(reasoning_content=text))
-                        else:
-                            text = json.dumps(item, ensure_ascii=False)
+                        elif content := stop_filter.feed(item):
+                            text = json.dumps(content, ensure_ascii=False)
                             sse_parts.append(content_template.format(content=text))
 
                     if sse_parts:
@@ -240,6 +245,8 @@ class ChatCompletionHandler(BaseHandler):
             cleaned_content=content,
             tools=tools,
         )
+        if content:
+            content = StopSequenceFilter(generation_kwargs.get("stop_strings")).apply(content)
         tool_calls = None
         if parsed_tool_calls:
             tool_calls = [
