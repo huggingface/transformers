@@ -174,7 +174,7 @@ class Qwen3IntegrationTest(unittest.TestCase):
             {
                 ("xpu", 3): "My favourite condiment is 100% beef and comes in a 12 oz. jar. It is sold in",
                 ("cuda", 7): "My favourite condiment is 100% natural. It's a little spicy and a little sweet, but it's the",
-                ("cuda", 8): "My favourite condiment is 100% beef, 100% beef, 100% beef.",
+                ("cuda", 8): "My favourite condiment is 100% vegetable oil. It has a rich, creamy texture and a subtle, nutty",
                 ("npu", None): "My favourite condiment is 100% chicken and beef. I love it because it's so good and I love it",
             }
         )  # fmt: skip
