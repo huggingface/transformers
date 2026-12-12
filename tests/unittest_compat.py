@@ -51,8 +51,9 @@ class UnittestCompatMixin:
 
     @classmethod
     def setup_class(cls):
-        # Like `unittest`, a class marked by `@unittest.skip*` (e.g. `@require_torch_accelerator` on the class) is
-        # skipped as a whole: all its tests are reported as skipped and `setUpClass` doesn't run.
+        # Like `unittest`, a class marked by `@unittest.skip*` (e.g. `@require_torch_accelerator` on the class, or on
+        # one of its base classes: the mark is inherited) is skipped as a whole: all its tests are reported as skipped
+        # and `setUpClass` doesn't run.
         if getattr(cls, "__unittest_skip__", False):
             pytest.skip(getattr(cls, "__unittest_skip_why__", ""))
         cls.setUpClass()

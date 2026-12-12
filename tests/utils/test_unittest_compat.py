@@ -65,7 +65,12 @@ class MethodLevelSkipTest(UnittestCompatMixin):
 
 
 class _BaseWithHooks(UnittestCompatMixin):
-    # Not a test class itself: only checks that `super()` chains go through it and end at the bridge's no-op hooks
+    # Intermediate base class: the `super().setUpClass()` / `super().setUp()` / `super().tearDown()` /
+    # `super().tearDownClass()` calls of `HooksTest` go through its hooks, which call `super()` again and end at the
+    # bridge's no-op hooks.
+
+    # Only a base class: `UnittestCompatMixin` makes its subclasses collected by pytest, so opt out here. Otherwise,
+    # a test added to this class would also run for this class alone (not only through `HooksTest`).
     __test__ = False
 
     @classmethod
@@ -107,10 +112,10 @@ class HooksTest(_BaseWithHooks):
         super().tearDown()
 
     def _check_hooks(self):
-        self.assertEqual(self.class_hooks_balance, 1)
-        self.assertEqual(self.base_class_hooks_balance, 1)
-        self.assertEqual(self.hooks_balance, 1)
-        self.assertEqual(self.base_hooks_balance, 1)
+        self.assertEqual(getattr(self, "class_hooks_balance", 0), 1, "`setUpClass` was not called")
+        self.assertEqual(getattr(self, "base_class_hooks_balance", 0), 1, "`setUpClass` of the base was not called")
+        self.assertEqual(getattr(self, "hooks_balance", 0), 1, "`setUp` was not called")
+        self.assertEqual(getattr(self, "base_hooks_balance", 0), 1, "`setUp` of the base was not called")
 
     def test_hooks_1(self):
         self._check_hooks()
