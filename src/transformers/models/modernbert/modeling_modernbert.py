@@ -447,6 +447,25 @@ class ModernBertModel(ModernBertPreTrainedModel):
                 "full_attention": create_bidirectional_mask(**mask_kwargs),
                 "sliding_attention": create_bidirectional_sliding_window_mask(**mask_kwargs),
             }
+            # sdpa_mask()/eager_mask() build a dense 4D *bool* mask (True=attend) fed
+            # directly into scaled_dot_product_attention/eager_attention_forward. Some
+            # inference backends can't materialize a bool tensor at all (e.g. ExecuTorch's
+            # Vulkan delegate forces any persisted bool tensor to buffer storage, which
+            # requires the `storageBuffer8BitAccess` Vulkan feature -- absent on GPUs like
+            # Qualcomm Adreno 619, making `torch.export` of this model fail outright on
+            # that hardware). `scaled_dot_product_attention` accepts a float additive mask
+            # just as well (added directly to attention scores), so convert here instead
+            # of carrying a bool tensor through the graph needlessly. Guarded to 4D
+            # tensors only: `flash_attention_mask()` deliberately returns a 2D bool mask
+            # used for seqlen extraction (not an additive bias) when
+            # `_attn_implementation == "flash_attention_2"` -- that one must stay
+            # bool/2D as-is, or FlashAttention-2 breaks.
+            attention_mask_mapping = {
+                key: torch.where(mask, 0.0, torch.finfo(hidden_states.dtype).min).to(dtype=hidden_states.dtype)
+                if isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4
+                else mask
+                for key, mask in attention_mask_mapping.items()
+            }
 
         position_embeddings = {}
         for layer_type in set(self.config.layer_types):

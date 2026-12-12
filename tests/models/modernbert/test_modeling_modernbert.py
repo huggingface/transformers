@@ -283,6 +283,63 @@ class ModernBertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCa
         model = ModernBertModel.from_pretrained(model_name)
         self.assertIsNotNone(model)
 
+    def test_sdpa_attention_mask_is_float_not_bool(self):
+        # `sdpa_mask()`/`eager_mask()` build a 4D *bool* mask internally. Some export/
+        # compile backends (e.g. ExecuTorch's Vulkan delegate) cannot materialize a bool
+        # tensor at all on hardware lacking `storageBuffer8BitAccess` (e.g. Qualcomm
+        # Adreno 619), so `ModernBertModel.forward` converts it to an equivalent additive
+        # float mask before it reaches `scaled_dot_product_attention`. This must hold for
+        # both "full_attention" and "sliding_attention" layers, and must NOT apply to
+        # `flash_attention_mask()`'s unrelated 2D bool mask (tested separately below).
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        config, input_ids, input_mask, _, _, _ = config_and_inputs
+        config._attn_implementation = "sdpa"
+        model = ModernBertModel(config=config)
+        model.to(torch_device)
+        model.eval()
+
+        seen_mask_dtypes = []
+        # `ALL_ATTENTION_FUNCTIONS` is a `MutableMapping`-backed registry whose entries
+        # are bound at class-definition time; patching the module attribute directly
+        # (e.g. via `unittest.mock.patch.object`) would not affect the already-bound
+        # dict entry, so register a local override instead (`__setitem__` only updates
+        # this instance's local mapping, not the library-wide default).
+        original_forward = ALL_ATTENTION_FUNCTIONS["sdpa"]
+
+        def spy_forward(module, query, key, value, attention_mask, *args, **kwargs):
+            if attention_mask is not None:
+                seen_mask_dtypes.append(attention_mask.dtype)
+            return original_forward(module, query, key, value, attention_mask, *args, **kwargs)
+
+        ALL_ATTENTION_FUNCTIONS["sdpa"] = spy_forward
+        try:
+            model(input_ids, attention_mask=input_mask)
+        finally:
+            del ALL_ATTENTION_FUNCTIONS["sdpa"]
+
+        self.assertTrue(len(seen_mask_dtypes) > 0, "sdpa_attention_forward was never called with a mask")
+        for dtype in seen_mask_dtypes:
+            self.assertTrue(dtype.is_floating_point, f"expected a float additive mask, got {dtype}")
+
+    @require_flash_attn
+    @require_torch_accelerator
+    def test_flash_attention_2_mask_stays_bool(self):
+        # The fix above is guarded to 4D tensors only so it never touches
+        # `flash_attention_mask()`'s 2D bool mask (used for seqlen extraction, not an
+        # additive bias) -- this must keep working unchanged.
+        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        config, input_ids, input_mask, _, _, _ = config_and_inputs
+        config._attn_implementation = "flash_attention_2"
+        model = ModernBertModel(config=config)
+        model.to(torch_device)
+        model.to(torch.float16)
+        model.eval()
+        # Just needs to run without error; a regressed overly-broad dtype check would
+        # instead raise when flash_attention_mask's 2D bool/None mask hits torch.where.
+        model(input_ids.to(torch_device), attention_mask=input_mask.to(torch_device))
+
 
 @require_torch
 class ModernBertModelIntegrationTest(unittest.TestCase):
