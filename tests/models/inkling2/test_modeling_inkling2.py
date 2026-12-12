@@ -31,8 +31,8 @@ from transformers import (
 from transformers.testing_utils import (
     Expectations,
     require_bitsandbytes,
-    require_causal_conv1d,
     require_deterministic_for_xpu,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
     require_torch_accelerator_memory,
@@ -107,12 +107,13 @@ class Inkling2TextModelTest(CausalLMModelTest, unittest.TestCase):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
         _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
 
-    @require_causal_conv1d
+    @require_kernels
     @require_torch_accelerator
     def test_padding_free_matches_separate_sequences(self):
-        """Tests that packed sequences do not leak through the causal_conv1 layers."""
+        """Tests that packed sequences do not leak through the conv layers."""
         config = self.model_tester.get_config()
         model = Inkling2ForCausalLM(config).to(torch_device).eval()
+        model.use_kernels = True
         features = [{"input_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9]}, {"input_ids": [10, 11, 12, 13, 14, 15, 16]}]
         batch = DataCollatorWithFlattening(return_tensors="pt", return_seq_idx=True)(features)
         batch.pop("labels")

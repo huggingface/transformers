@@ -20,6 +20,7 @@ from datasets import load_dataset
 from transformers import PI05Config, PI05Processor, is_torch_available
 from transformers.testing_utils import (
     Expectations,
+    require_deterministic_for_xpu,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -130,6 +131,7 @@ class PI05ModelIntegrationTest(unittest.TestCase):
         self.assertEqual(sampled.shape, (1, 50, 32))
         return loss.float().mean().item(), sampled[0, :2, :7].float().cpu()
 
+    @require_deterministic_for_xpu
     def test_pi05_libero_finetuned_float32(self):
         loss, sampled = self.run_model("lerobot/pi05_libero_finetuned_v044", LIBERO_MEAN_STD, torch.float32)
         expected_slices = Expectations(
@@ -138,11 +140,16 @@ class PI05ModelIntegrationTest(unittest.TestCase):
                     [-0.1558, -0.4436, 0.1888, -0.2337, -0.0350, 0.0978, -0.9552],
                     [-0.1584, -0.4318, 0.1927, -0.0817, -0.0537, 0.0782, -0.9482],
                 ],
+                ("xpu", 5): [
+                    [-0.1558, -0.4436, 0.1888, -0.2336, -0.0350, 0.0978, -0.9552],
+                    [-0.1584, -0.4318, 0.1926, -0.0816, -0.0537, 0.0782, -0.9482],
+                ],
             }
         )  # fmt: skip
         self.assertAlmostEqual(loss, 0.086348, places=3)
         torch.testing.assert_close(sampled, torch.tensor(expected_slices.get_expectation()), atol=1e-3, rtol=1e-3)
 
+    @require_deterministic_for_xpu
     def test_pi05_libero_finetuned_bfloat16(self):
         loss, sampled = self.run_model("lerobot/pi05_libero_finetuned_v044", LIBERO_MEAN_STD, torch.bfloat16)
         expected_slices = Expectations(
@@ -155,11 +162,16 @@ class PI05ModelIntegrationTest(unittest.TestCase):
                     [-0.1523, -0.4453, 0.1865, -0.2441, -0.0332, 0.0977, -0.9570],
                     [-0.1553, -0.4355, 0.1934, -0.0942, -0.0552, 0.0791, -0.9492],
                 ],
+                ("xpu", 5): [
+                    [-0.1533, -0.4453, 0.1875, -0.2402, -0.0332, 0.0986, -0.9531],
+                    [-0.1562, -0.4355, 0.1924, -0.0923, -0.0544, 0.0801, -0.9492],
+                ],
             }
         )  # fmt: skip
         self.assertAlmostEqual(loss, 0.086115, places=2)
         torch.testing.assert_close(sampled, torch.tensor(expected_slices.get_expectation()), atol=5e-3, rtol=5e-3)
 
+    @require_deterministic_for_xpu
     def test_pi05_base_float32(self):
         loss, sampled = self.run_model("lerobot/pi05_base", LIBERO_QUANTILES, torch.float32)
         expected_slices = Expectations(
@@ -168,11 +180,16 @@ class PI05ModelIntegrationTest(unittest.TestCase):
                     [-0.1276, 0.0243, -0.3314, 0.5690, 0.2550, 0.0592, -0.0338],
                     [-0.1332, 0.0320, -0.3256, 0.5542, 0.2623, 0.0591, -0.0317],
                 ],
+                ("xpu", 5): [
+                    [-0.1275, 0.0241, -0.3312, 0.5688, 0.2548, 0.0592, -0.0336],
+                    [-0.1330, 0.0317, -0.3253, 0.5540, 0.2621, 0.0590, -0.0316],
+                ],
             }
         )  # fmt: skip
         self.assertAlmostEqual(loss, 0.096026, places=3)
         torch.testing.assert_close(sampled, torch.tensor(expected_slices.get_expectation()), atol=1e-3, rtol=1e-3)
 
+    @require_deterministic_for_xpu
     def test_pi05_base_bfloat16(self):
         loss, sampled = self.run_model("lerobot/pi05_base", LIBERO_QUANTILES, torch.bfloat16)
         expected_slices = Expectations(
@@ -184,6 +201,10 @@ class PI05ModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 6)): [
                     [-0.1299, 0.0293, -0.3379, 0.5742, 0.2559, 0.0581, -0.0437],
                     [-0.1348, 0.0371, -0.3301, 0.5625, 0.2656, 0.0579, -0.0413],
+                ],
+                ("xpu", 5): [
+                    [-0.1289, 0.0264, -0.3320, 0.5664, 0.2520, 0.0581, -0.0366],
+                    [-0.1348, 0.0352, -0.3242, 0.5547, 0.2617, 0.0576, -0.0352],
                 ],
             }
         )  # fmt: skip

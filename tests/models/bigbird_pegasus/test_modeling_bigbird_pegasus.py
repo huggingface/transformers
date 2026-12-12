@@ -618,7 +618,16 @@ class BigBirdPegasusStandaloneDecoderModelTester(ModelTesterConfigMixin):
         if self.use_labels:
             lm_labels = ids_tensor([self.batch_size, self.decoder_seq_length], self.vocab_size)
 
-        config = BigBirdPegasusConfig(
+        config = self.get_config()
+        return (
+            config,
+            input_ids,
+            attention_mask,
+            lm_labels,
+        )
+
+    def get_config(self):
+        return BigBirdPegasusConfig(
             vocab_size=self.vocab_size,
             d_model=self.d_model,
             decoder_layers=self.decoder_layers,
@@ -637,13 +646,6 @@ class BigBirdPegasusStandaloneDecoderModelTester(ModelTesterConfigMixin):
             use_bias=self.use_bias,
             block_size=self.block_size,
             num_random_blocks=self.num_random_blocks,
-        )
-
-        return (
-            config,
-            input_ids,
-            attention_mask,
-            lm_labels,
         )
 
     def create_and_check_decoder_model_past(

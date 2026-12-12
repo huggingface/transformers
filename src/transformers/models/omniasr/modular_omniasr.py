@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
 
 import torch
 from torch import nn
@@ -20,7 +19,7 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
+from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalCausalLMOutputWithPast
 from ...processing_utils import Unpack
 from ...utils import (
     TransformersKwargs,
@@ -31,6 +30,7 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..parakeet.modeling_parakeet import ParakeetEncoderModelOutput, ParakeetPreTrainedModel
+from ..vibevoice.modeling_vibevoice import VibeVoiceBaseModelOutputWithPast
 from ..voxtral.modeling_voxtral import VoxtralForConditionalGeneration, VoxtralModel
 from ..wav2vec2.modeling_wav2vec2 import (
     Wav2Vec2Attention,
@@ -218,15 +218,8 @@ class OmniASRAudioModel(OmniASRPreTrainedModel):
         )
 
 
-@auto_docstring(custom_intro="""Base class for OmniASR outputs, with hidden states and attentions.""")
-@dataclass
-class OmniASRBaseModelOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    audio_features (`torch.Tensor` of shape `(num_audio_frames, hidden_size)`, *optional*):
-        Encoder output frames, before the multi-modal projector, for the non-padded audio frames.
-    """
-
-    audio_features: torch.Tensor | None = None
+class OmniASRBaseModelOutputWithPast(VibeVoiceBaseModelOutputWithPast):
+    pass
 
 
 @auto_docstring(
@@ -286,11 +279,10 @@ class OmniASRModel(VoxtralModel):
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        audio_features = None
+        audio_outputs = None
         if input_values is not None:
             audio_outputs = self.get_audio_features(input_values, padding_mask)
             audio_embeds = audio_outputs.pooler_output
-            audio_features = audio_outputs.last_hidden_state
 
             # Replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
@@ -301,7 +293,7 @@ class OmniASRModel(VoxtralModel):
             )
 
         outputs = self.language_model(inputs_embeds=inputs_embeds, **kwargs)
-        return OmniASRBaseModelOutputWithPast(audio_features=audio_features, **outputs)
+        return OmniASRBaseModelOutputWithPast(audio_outputs=audio_outputs, **outputs)
 
 
 @auto_docstring(
@@ -331,7 +323,7 @@ class OmniASRForConditionalGeneration(VoxtralForConditionalGeneration):
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | CausalLMOutputWithPast:
+    ) -> tuple | MultimodalCausalLMOutputWithPast:
         r"""
         input_values (`torch.Tensor` of shape `(batch_size, 1, num_samples)`, *optional*):
             Float values of the raw audio waveform, scattered over the audio placeholders of `input_ids`. See
@@ -383,12 +375,13 @@ class OmniASRForConditionalGeneration(VoxtralForConditionalGeneration):
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
 
-        return CausalLMOutputWithPast(
+        return MultimodalCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            audio_outputs=outputs.audio_outputs,
         )
 
 

@@ -682,7 +682,11 @@ class MT5EncoderOnlyModelTester(ModelTesterConfigMixin):
         if self.use_attention_mask:
             attention_mask = ids_tensor([self.batch_size, self.encoder_seq_length], vocab_size=2)
 
-        config = MT5Config(
+        config = self.get_config()
+        return config, input_ids, attention_mask
+
+    def get_config(self):
+        return MT5Config(
             vocab_size=self.vocab_size,
             d_model=self.hidden_size,
             d_ff=self.d_ff,
@@ -696,12 +700,6 @@ class MT5EncoderOnlyModelTester(ModelTesterConfigMixin):
             bos_token_id=self.pad_token_id,
             pad_token_id=self.pad_token_id,
             is_encoder_decoder=self.is_encoder_decoder,
-        )
-
-        return (
-            config,
-            input_ids,
-            attention_mask,
         )
 
     def create_and_check_model(

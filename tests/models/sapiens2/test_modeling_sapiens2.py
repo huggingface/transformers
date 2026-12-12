@@ -127,6 +127,9 @@ class Sapiens2ModelTester(ModelTesterConfigMixin):
                 scale_conv_out_channels=[8, 4, 4],
                 scale_conv_kernel_sizes=[1, 1, 1],
                 scale_final_hidden_sizes=[8, 4],
+                # Use pixel-shuffle so all model classes (including Normal/Pointmap/Matting) instantiate
+                # decode_head.input_conv, satisfying the conversion patterns checked by test_reverse_loading_mapping.
+                use_pixel_shuffle=True,
             ),
         )
 
@@ -262,22 +265,19 @@ class Sapiens2ModelTester(ModelTesterConfigMixin):
 
     def prepare_config_and_inputs_for_semantic_segmentation(self):
         config = self.get_config()
+        config.head_config.use_pixel_shuffle = False
         pixel_values = floats_tensor([self.batch_size, self.num_channels, self.image_size, self.image_size])
         labels = ids_tensor([self.batch_size, self.image_size, self.image_size], config.num_labels)
         return config, pixel_values, labels
 
     def prepare_config_and_inputs_for_pointmap_estimation(self):
         config = self.get_config()
-        config.head_config.use_pixel_shuffle = True
         pixel_values = floats_tensor([self.batch_size, self.num_channels, config.image_size, config.image_size])
         labels = None
         return config, pixel_values, labels
 
     def prepare_config_and_inputs_for_common(self):
         config = self.get_config()
-        # Use pixel-shuffle so all model classes (including Normal/Pointmap/Matting) instantiate
-        # decode_head.input_conv, satisfying the conversion patterns checked by test_reverse_loading_mapping.
-        config.head_config.use_pixel_shuffle = True
         pixel_values = floats_tensor([self.batch_size, self.num_channels, self.image_size, self.image_size])
         inputs_dict = {"pixel_values": pixel_values}
         return config, inputs_dict
@@ -285,6 +285,7 @@ class Sapiens2ModelTester(ModelTesterConfigMixin):
     def prepare_config_and_inputs_for_pose_estimation(self):
         config_and_inputs = self.prepare_config_and_inputs()
         config, pixel_values = config_and_inputs[0], config_and_inputs[1]
+        config.head_config.use_pixel_shuffle = False
 
         patch_height = self.image_size // self.patch_size
         expected_h = patch_height * (2 ** len(config.head_config.upsample_out_channels))

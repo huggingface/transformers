@@ -409,8 +409,16 @@ class HiggsAudioV2GenerationMixin(GenerationMixin):
             next_tokens_flat[has_audio_stream_eos | (input_ids[:, -1] == self.config.audio_delay_token_id)] = (
                 self.config.audio_delay_token_id
             )
-            if self.config.eos_token_id is not None:
-                next_tokens_flat[has_all_audio_stream_eos] = self.config.eos_token_id
+            # Rows whose audio stream has fully ended get a 0 in audio_input_ids_mask above, so their
+            # next text token must NOT be an audio placeholder (audio_token_id / audio_delay_token_id).
+            # Otherwise the placeholder count in input_ids desyncs from audio_input_ids_mask and the
+            # model's masked_scatter underflows (surfaces with use_cache=False, where the full sequence
+            # is rescanned every step). Fall back to pad_token_id when eos_token_id is unset.
+            finished_token_id = self.config.eos_token_id
+            if finished_token_id is None:
+                finished_token_id = self.config.pad_token_id
+            if finished_token_id is not None:
+                next_tokens_flat[has_all_audio_stream_eos] = finished_token_id
             next_tokens = next_tokens_flat
             # ============================
 

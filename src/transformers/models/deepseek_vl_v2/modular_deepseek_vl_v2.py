@@ -37,8 +37,8 @@ from ...image_utils import (
 )
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    MultimodalCausalLMOutputWithPast,
     MultimodalMoeBaseModelOutputWithPast,
+    MultimodalMoeCausalLMOutputWithPast,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import ImagesKwargs, ProcessingKwargs, ProcessorMixin, Unpack
@@ -301,9 +301,6 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekOcr2ForConditionalGeneration)
         """
         return self.model.get_image_features(pixel_values, pixel_values_local, image_spatial_crop, **kwargs)
 
-    def pack_image_features(self):
-        raise AttributeError("Not needed for DeepseekVLV2")
-
     @can_return_tuple
     @auto_docstring
     def forward(
@@ -321,7 +318,7 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekOcr2ForConditionalGeneration)
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MultimodalCausalLMOutputWithPast:
+    ) -> tuple | MultimodalMoeCausalLMOutputWithPast:
         r"""
         pixel_values_local (`torch.Tensor` of shape `(total_tiles, 3, image_size, image_size)`, *optional*):
             The local tiles of every image, row by row, concatenated across images.
@@ -354,13 +351,14 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekOcr2ForConditionalGeneration)
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
 
-        return MultimodalCausalLMOutputWithPast(
+        return MultimodalMoeCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             image_outputs=outputs.image_outputs,
+            router_logits=outputs.router_logits,
         )
 
 

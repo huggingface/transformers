@@ -2382,6 +2382,7 @@ class Gemma4Model(Gemma4PreTrainedModel):
             # embed_tokens is sharded so we try to skip it
             if llm_input_ids is None:
                 pad_embedding = self.language_model.embed_tokens.weight[self.config.text_config.pad_token_id, :]
+                pad_embedding = pad_embedding * self.config.text_config.hidden_size**0.5
                 multimodal_mask = multimodal_mask.to(inputs_embeds.device)
                 llm_inputs_embeds = torch.where(
                     multimodal_mask[..., None], pad_embedding.view(1, 1, -1), inputs_embeds

@@ -340,6 +340,10 @@ class NllbMoeModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
     def test_generate_continue_from_cache(self):
         pass
 
+    @unittest.skip(reason="Encoder-decoder outputs have `encoder_router_logits` and `decoder_router_logits`")
+    def test_output_router_logits_from_config(self):
+        pass
+
 
 @require_torch
 @require_sentencepiece
