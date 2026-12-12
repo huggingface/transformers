@@ -1334,6 +1334,7 @@ class Inkling2VisionEmbeddings(nn.Module):
             align_corners=False,
             spatial_merge_size=merge,
             kwargs=kwargs,
+            num_patches=patch_embeddings.shape[0],
         )
         interp_indices = interp_indices.to(pixel_values.device, non_blocking=True)
         interp_weights = interp_weights.to(pixel_values.device, non_blocking=True)
@@ -1681,7 +1682,8 @@ class Inkling2VisionModel(Inkling2PreTrainedModel):
             cu_seqlens = F.pad((patches_per_image + 1).cumsum(0), (1, 0)).to(torch.int32)
         # sequence index of every patch, skipping the class token in front of each image
         image_ids = torch.arange(1, patch_grid_thw.shape[0] + 1)
-        patch_index = torch.arange(num_patches) + torch.repeat_interleave(image_ids, patches_per_image)
+        image_ids = image_ids.repeat_interleave(patches_per_image, output_size=num_patches)
+        patch_index = torch.arange(num_patches) + image_ids
         patch_index = patch_index.to(device, non_blocking=True)
 
         pixel_values = pixel_values.to(self.dtype)
