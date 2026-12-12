@@ -1040,6 +1040,15 @@ def _build_checkpoint_conversion_mapping():
         "VibeVoiceAsrModel": [
             WeightRenaming(source_patterns=r"^language_model.model", target_patterns="language_model"),
         ],
+        "llava_onevision2_vision": [
+            PrefixChange(prefix_to_remove="model.visual"),
+            WeightRenaming(r"^encoder\.layers\.", "layers."),
+            WeightRenaming(r"^layers\.(\d+)\.layer_norm1\.", r"layers.\1.norm1."),
+            WeightRenaming(r"^layers\.(\d+)\.layer_norm2\.", r"layers.\1.norm2."),
+            WeightRenaming(r"^layers\.(\d+)\.self_attn\.", r"layers.\1.attn."),
+            WeightRenaming(r"merger\.mlp\.0\.", "merger.fc1."),
+            WeightRenaming(r"merger\.mlp\.2\.", "merger.fc2."),
+        ],
         "llava_next": [
             WeightRenaming(source_patterns=r"^language_model.lm_head", target_patterns="lm_head"),
             WeightRenaming(source_patterns=r"^language_model", target_patterns="model.language_model"),

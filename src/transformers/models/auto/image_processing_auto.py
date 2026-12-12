@@ -117,6 +117,7 @@ else:
             ("lighton_ocr", {"torchvision": "PixtralImageProcessor", "pil": "PixtralImageProcessorPil"}),
             ("llava_next_video", {"torchvision": "LlavaNextImageProcessor", "pil": "LlavaNextImageProcessorPil"}),
             ("llava_onevision1_5", {"torchvision": "Qwen2VLImageProcessor", "pil": "Qwen2VLImageProcessorPil"}),
+            ("llava_onevision2", {"torchvision": "Qwen2VLImageProcessor", "pil": "Qwen2VLImageProcessorPil"}),
             ("lw_detr", {"torchvision": "DeformableDetrImageProcessor", "pil": "DeformableDetrImageProcessorPil"}),
             ("metaclip_2", {"torchvision": "CLIPImageProcessor", "pil": "CLIPImageProcessorPil"}),
             ("mgp-str", {"torchvision": "ViTImageProcessor", "pil": "ViTImageProcessorPil"}),
@@ -706,6 +707,13 @@ class AutoImageProcessor:
                 # Continue to fallback logic below (AutoTokenizer, AutoImageProcessor, etc.)
                 pass
 
+        is_legacy_ov2_processor = image_processor_type in (
+            "LlavaOnevision2ImageProcessor",
+            "LlavaOnevision2ImageProcessorPil",
+        )
+        if is_legacy_ov2_processor:
+            image_processor_type = "Qwen2VLImageProcessor"
+
         # Derive base_class_name from image_processor_type
         is_legacy_fast = False
         base_class_name = None
@@ -746,7 +754,14 @@ class AutoImageProcessor:
             )
             image_processor_class.register_for_auto_class()
             return image_processor_class.from_dict(config_dict, *inputs, **kwargs)
-        elif image_processor_class is not None:
+
+        # OV2 image patches use one frame even when an older config omits this setting.
+        if is_legacy_ov2_processor or (
+            image_processor_type is None and getattr(config, "model_type", None) == "llava_onevision2"
+        ):
+            config_dict = {"temporal_patch_size": 1, **config_dict}
+
+        if image_processor_class is not None:
             return image_processor_class.from_dict(config_dict, *inputs, **kwargs)
         # Last try: we use the IMAGE_PROCESSOR_MAPPING.
         elif type(config) in IMAGE_PROCESSOR_MAPPING:
