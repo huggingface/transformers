@@ -398,7 +398,7 @@ class RwkvPreTrainedModel(PreTrainedModel):
             )
 
             init.copy_(module.time_decay, decay_speed)
-            init.copy_(module.time_first, torch.ones_like(module.time_first * math.log(0.3) + zigzag))
+            init.copy_(module.time_first, math.log(0.3) + zigzag)
 
             init.copy_(module.time_mix_key, torch.pow(time_weight, ratio_1_to_almost0))
             init.copy_(module.time_mix_value, torch.pow(time_weight, ratio_1_to_almost0) + 0.3 * ratio_0_to_1)
