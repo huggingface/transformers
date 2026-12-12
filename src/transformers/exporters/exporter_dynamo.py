@@ -235,7 +235,7 @@ def _patch_sliding_window_layer(original):
     """Trace sliding-window cache layers as a full `DynamicLayer`; the sliding mask still applies the window.
 
     A trace bakes in the sliding layer's Python token counter and its cut to the window, so the exported decode breaks
-    past the window. Temporary: it goes once huggingface/transformers#49542 keeps sliding-window decode on one graph.
+    past the window. Only a `DynamicCache` needs this: `StaticSlidingWindowLayer` is a ring buffer that exports as is.
     """
     return getattr(DynamicLayer, original.__name__)
 

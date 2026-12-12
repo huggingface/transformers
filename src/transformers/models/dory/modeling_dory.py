@@ -151,12 +151,11 @@ class DoryPastReader(DummyLayer):
             states = torch.cat([past, states], dim=-2)
             # The cache may hold more than the window if past recording is on
             return states[..., -(layer.sliding_window - 1 + num_new) :, :] if layer.is_sliding else states
-        if layer.is_sliding and layer.cumulative_length_int + num_new > layer.max_cache_len:
-            # Full or becoming full: the window slides, as in `StaticSlidingWindowLayer.update`
-            start = 1 if layer.cumulative_length_int >= layer.max_cache_len else 0
-            return torch.cat([past[..., start : layer.cumulative_length_int, :], states], dim=-2)
-        # Out-of-place write into the static buffer, keeping its shape
-        cache_position = torch.arange(num_new, device=past.device) + layer.cumulative_length
+        if layer.is_sliding and num_new > 1:
+            # As in `StaticSlidingWindowLayer.update`: several tokens follow the window, unless it is empty
+            return states if layer.is_empty else torch.cat([layer.in_order(past), states], dim=-2)
+        # Out-of-place write into the static buffer, keeping its shape (a ring buffer for a sliding window)
+        cache_position = (torch.arange(num_new, device=past.device) + layer.cumulative_length) % layer.max_cache_len
         return past.index_copy(2, cache_position, states)
 
     def get_seq_length(self) -> int:

@@ -26,6 +26,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...masking_utils import (
     ALL_MASK_ATTENTION_FUNCTIONS,
+    and_masks,
     bidirectional_mask_function,
     create_causal_mask,
     create_masks_for_generate,
@@ -429,6 +430,12 @@ class DiffusionGemmaDecoderTextAttention(nn.Module):
         if not cache.is_compileable:
             keys = torch.cat([cache_layer.keys, key_states], dim=-2)
             values = torch.cat([cache_layer.values, value_states], dim=-2)
+        elif cache_layer.is_sliding:
+            # As in `StaticSlidingWindowLayer.update`: the new states follow the window, unless it is empty
+            if cache_layer.is_empty:
+                return key_states, value_states
+            keys = torch.cat([cache_layer.in_order(cache_layer.keys), key_states], dim=-2)
+            values = torch.cat([cache_layer.in_order(cache_layer.values), value_states], dim=-2)
         else:
             batch, num_heads, max_len, dim = cache_layer.keys.shape
             new_length = key_states.shape[-2]
@@ -1224,14 +1231,14 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
                 layer_idx = cache.is_sliding.index(False)
 
             kv_length, kv_offset = cache.get_mask_sizes(q_length, layer_idx)
-            kv_length += additional_kv_length  # Add current canvas length
-
-            # StaticSlidingLayers cannot go beyond sliding window, even with `additional_kv_length`!
+            mask_function = bidirectional_mask_function
             if layer_pattern == "sliding_attention" and cache.is_compileable:
-                layer_idx = cache.is_sliding.index(True)
-                sliding_layer = cache.layers[layer_idx]
-                if kv_length >= sliding_layer.get_max_length() + additional_kv_length:
-                    kv_length = sliding_layer.get_max_length() + additional_kv_length
+                # The static window already counts the canvas, and holds one more past state than a dynamic one
+                mask_function = and_masks(
+                    mask_function, lambda b, h, q_idx, kv_idx: kv_idx > q_offset - text_config.sliding_window
+                )
+            else:
+                kv_length += additional_kv_length  # Add current canvas length
 
             mask_interface = ALL_MASK_ATTENTION_FUNCTIONS[config._attn_implementation]
             attention_mask = mask_interface(
@@ -1240,7 +1247,7 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
                 kv_length=kv_length,
                 q_offset=q_offset,
                 kv_offset=kv_offset,
-                mask_function=bidirectional_mask_function,
+                mask_function=mask_function,
                 attention_mask=decoder_attention_mask,
                 allow_is_causal_skip=False,
                 allow_is_bidirectional_skip=True,

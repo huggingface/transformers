@@ -81,13 +81,17 @@ class DoryModelTest(CausalLMModelTest, unittest.TestCase):
                 config.recurrent_kv_cache_mode = mode
                 config.__post_init__()
                 model = DoryForCausalLM(config).to(torch_device).eval()
-                dynamic, static = DynamicCache(config=config), StaticCache(config=config, max_cache_len=16)
-                with torch.no_grad():
-                    for start, end in ((0, 2), (2, 4), (4, 7), (7, 8), (8, 12)):
-                        expected = model(input_ids[:, start:end], cache=dynamic).logits
-                        actual = model(input_ids[:, start:end], cache=static).logits
-                        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
-                self.assertTrue(all(layer.get_seq_length() == 12 for layer in static.layers))
+                static = StaticCache(config=config, max_cache_len=16)
+                # A reset static cache must behave as a new one
+                for _ in range(2):
+                    static.reset()
+                    dynamic = DynamicCache(config=config)
+                    with torch.no_grad():
+                        for start, end in ((0, 2), (2, 4), (4, 7), (7, 8), (8, 12)):
+                            expected = model(input_ids[:, start:end], cache=dynamic).logits
+                            actual = model(input_ids[:, start:end], cache=static).logits
+                            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+                    self.assertTrue(all(layer.get_seq_length() == 12 for layer in static.layers))
 
     def test_prompt_lookup_past_sliding_window_with_loops(self):
         # Assisted decoding rolls the cache back: the later loops' sliding layers must record their past too
