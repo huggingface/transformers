@@ -40,6 +40,7 @@ if is_torch_available():
         Qwen3NextModel,
     )
     from transformers.models.qwen3_next.modeling_qwen3_next import (
+        l2norm,
         torch_chunk_gated_delta_rule,
         torch_recurrent_gated_delta_rule,
     )
@@ -372,6 +373,27 @@ class Qwen3NextModelTest(CausalLMModelTest, unittest.TestCase):
             repeated_grads = torch.autograd.grad(repeated_out, (query, key, value), grad_out)
             for grouped_grad, repeated_grad in zip(grouped_grads, repeated_grads):
                 torch.testing.assert_close(grouped_grad, repeated_grad, rtol=1e-4, atol=1e-5)
+
+    def test_torch_chunk_gated_delta_rule_preserves_fp32_under_autocast(self):
+        torch.manual_seed(17)
+        query, key, value, g, beta = self.model_tester.get_gated_delta_rule_inputs(
+            1, 65, 2, 2, 8, 8, dtype=torch.bfloat16
+        )
+        kwargs = {"g": g, "beta": beta, "output_final_state": True, "use_qk_l2norm_in_kernel": True}
+
+        ref_out, ref_state = torch_chunk_gated_delta_rule(query, key, value, **kwargs)
+        with torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
+            amp_out, amp_state = torch_chunk_gated_delta_rule(query, key, value, **kwargs)
+
+        torch.testing.assert_close(amp_out, ref_out, rtol=0, atol=0)
+        torch.testing.assert_close(amp_state, ref_state, rtol=0, atol=0)
+
+    @parameterized.expand([(torch.bfloat16,), (torch.float16,)])
+    def test_l2norm_computes_in_fp32_for_low_precision_dtypes(self, dtype: torch.dtype):
+        x = torch.tensor([[128.0, 1.0, 1.0, 1.0]], dtype=dtype, device=torch_device)
+        x_fp32 = x.float()
+        expected = (x_fp32 * torch.rsqrt((x_fp32 * x_fp32).sum(dim=-1, keepdim=True) + 1e-6)).to(dtype)
+        torch.testing.assert_close(l2norm(x), expected, rtol=0, atol=0)
 
 
 @slow
