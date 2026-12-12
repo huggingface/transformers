@@ -434,6 +434,7 @@ class RfDetrDinov2Config(Dinov2Config):
     model_type = "rf_detr_dinov2"
 
     num_windows: int = 4
+    interpolate_offset = AttributeError()
 
     def __post_init__(self, **kwargs):
         self.stage_names = ["stem"] + [f"stage{idx}" for idx in range(1, self.num_hidden_layers + 1)]

@@ -70,6 +70,7 @@ class PixioConfig(Dinov2Config):
     layerscale_value = AttributeError()
     use_swiglu_ffn = AttributeError()
     use_mask_token = AttributeError()
+    interpolate_offset = AttributeError()
 
 
 class PixioPatchEmbeddings(ViTPatchEmbeddings):
