@@ -18,14 +18,14 @@ import unittest
 from transformers import AutoProcessor, MiniCPMV2_5Config, is_torch_available
 from transformers.testing_utils import (
     Expectations,
-    cleanup,
     require_torch,
     require_torch_accelerator,
     slow,
     torch_device,
 )
 
-from ...test_modeling_common import floats_tensor
+from ..._helpers import floats_tensor
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -46,8 +46,8 @@ class MiniCPMV2_5VisionText2TextModelTester(VLMModelTester):
         "image_token_id": 3,  # low id, so it survives tests that shrink the embedding table
         "image_size": 32,
         "patch_size": 8,  # each test image is one 4x4-patch slice
-        "resampler_n_latents": 4,  # ... which the resampler turns into 4 tokens
-        "resampler_n_heads": 4,
+        "resampler_num_latents": 4,  # ... which the resampler turns into 4 tokens
+        "resampler_num_heads": 4,
         "num_image_tokens": 4,
         "hidden_size": 128,
         "intermediate_size": 37,
@@ -106,13 +106,10 @@ class MiniCPMV2_5ModelTest(VLMModelTest, unittest.TestCase):
 
 @slow
 @require_torch_accelerator
-class MiniCPMV2_5IntegrationTest(unittest.TestCase):
+class MiniCPMV2_5IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     model_id = "openbmb/MiniCPM-Llama3-V-2_5"
     # Hub PR with the converted config and processor files (the weights are the original ones)
     revision = "refs/pr/80"
-
-    def tearDown(self):
-        cleanup(torch_device, gc_collect=True)
 
     def test_small_model_vision_generation(self):
         processor = AutoProcessor.from_pretrained(self.model_id, revision=self.revision)
@@ -150,7 +147,6 @@ class MiniCPMV2_5IntegrationTest(unittest.TestCase):
     def test_small_model_vision_generation_batched(self):
         # Two images of different sizes: their slices have different lengths, so the batch exercises the padding
         processor = AutoProcessor.from_pretrained(self.model_id, revision=self.revision)
-        processor.tokenizer.padding_side = "left"
         model = MiniCPMV2_5ForConditionalGeneration.from_pretrained(
             self.model_id, revision=self.revision, dtype=torch.float16, device_map=torch_device
         )

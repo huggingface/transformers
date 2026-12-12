@@ -900,6 +900,9 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"^llm\.lm_head\.", "lm_head."),
             WeightRenaming(r"^vpm\.", "model.vision_tower."),
             WeightRenaming(r"resampler\.attn\.out_proj\.", "resampler.attn.o_proj."),
+            WeightRenaming(r"resampler\.ln_q\.", "resampler.q_norm."),
+            WeightRenaming(r"resampler\.ln_kv\.", "resampler.kv_norm."),
+            WeightRenaming(r"resampler\.ln_post\.", "resampler.norm."),
             WeightRenaming(r"^resampler\.", "model.resampler."),
             WeightConverter(
                 source_patterns="resampler.attn.in_proj_weight",

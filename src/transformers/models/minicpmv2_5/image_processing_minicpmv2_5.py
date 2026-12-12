@@ -53,21 +53,6 @@ def ensure_divide(length: int, divisor: int) -> int:
     return max(round(length / divisor) * divisor, divisor)
 
 
-def find_best_resize(
-    image_size: tuple[float, float], scale_resolution: int, patch_size: int, allow_upscale: bool = False
-) -> tuple[int, int]:
-    """
-    Resize `(height, width)` to roughly `scale_resolution**2` pixels (only when larger, unless `allow_upscale`), keeping
-    the aspect ratio, then round each side to a multiple of `patch_size`.
-    """
-    height, width = image_size
-    if (height * width > scale_resolution * scale_resolution) or allow_upscale:
-        aspect_ratio = width / height
-        height = int(scale_resolution / math.sqrt(aspect_ratio))
-        width = int(height * aspect_ratio)
-    return ensure_divide(height, patch_size), ensure_divide(width, patch_size)
-
-
 @auto_docstring
 class MiniCPMV2_5ImageProcessor(TorchvisionBackend):
     resample = PILImageResampling.BICUBIC
@@ -92,8 +77,22 @@ class MiniCPMV2_5ImageProcessor(TorchvisionBackend):
         kwargs.pop("do_resize")
         super()._validate_preprocess_kwargs(**kwargs)
 
-    def find_best_resize(self, image_size, scale_resolution, patch_size, allow_upscale=False) -> tuple[int, int]:
-        return find_best_resize(image_size, scale_resolution, patch_size, allow_upscale)
+    def find_best_resize(
+        self,
+        image_size: tuple[int, int],
+        scale_resolution: int,
+        patch_size: int,
+        allow_upscale: bool = False,
+    ) -> tuple[int, int]:
+        height, width = image_size
+        if (height * width > scale_resolution * scale_resolution) or allow_upscale:
+            aspect_ratio = width / height
+            height = int(scale_resolution / math.sqrt(aspect_ratio))
+            width = int(height * aspect_ratio)
+        # No visual-token merger: sides only need to be multiples of the patch size
+        best_width = ensure_divide(width, patch_size)
+        best_height = ensure_divide(height, patch_size)
+        return best_height, best_width
 
     def get_refine_size(
         self,
@@ -105,8 +104,12 @@ class MiniCPMV2_5ImageProcessor(TorchvisionBackend):
     ) -> tuple[int, int]:
         height, width = image_size
         grid_y, grid_x = grid
+        refine_width = ensure_divide(width, grid_x)
+        refine_height = ensure_divide(height, grid_y)
+
+        # Size one slice like a whole image, then tile it: all slices get the same patch-aligned size
         best_height, best_width = self.find_best_resize(
-            image_size=(ensure_divide(height, grid_y) / grid_y, ensure_divide(width, grid_x) / grid_x),
+            image_size=(refine_height / grid_y, refine_width / grid_x),
             scale_resolution=scale_resolution,
             patch_size=patch_size,
             allow_upscale=allow_upscale,
@@ -144,12 +147,10 @@ class MiniCPMV2_5ImageProcessor(TorchvisionBackend):
 
     def reshape_by_patch(self, image: "torch.Tensor", patch_size: int) -> "torch.Tensor":
         """Reshape ``[C, H, W]`` into NaViT patchified format ``[C, patch_size, H*W/patch_size]``."""
-        num_channels = image.shape[0]
-        patches = torch.nn.functional.unfold(
-            image.unsqueeze(0), (patch_size, patch_size), stride=(patch_size, patch_size)
-        )
-        patches = patches.reshape(num_channels, patch_size, patch_size, -1)
-        patches = patches.permute(0, 1, 3, 2).reshape(num_channels, patch_size, -1)
+        num_channels, height, width = image.shape
+        num_patches_h, num_patches_w = height // patch_size, width // patch_size
+        patches = image.reshape(num_channels, num_patches_h, patch_size, num_patches_w, patch_size)
+        patches = patches.permute(0, 2, 1, 3, 4).reshape(num_channels, patch_size, -1)
         return patches
 
     @auto_docstring

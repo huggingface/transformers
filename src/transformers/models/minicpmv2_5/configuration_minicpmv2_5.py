@@ -29,12 +29,15 @@ from ..auto import AutoConfig
 @strict
 class MiniCPMV2_5Config(PreTrainedConfig):
     r"""
-    resampler_n_latents (`int`, *optional*, defaults to 96):
+    resampler_num_latents (`int`, *optional*, defaults to 96):
         Number of learned latent queries of the resampler, i.e. the number of tokens each image slice becomes.
-    resampler_n_heads (`int`, *optional*, defaults to 32):
+    resampler_num_heads (`int`, *optional*, defaults to 32):
         Number of attention heads of the resampler's cross-attention.
+    resampler_rope_theta (`float`, *optional*, defaults to 10000.0):
+        Base period of the resampler's 2D sin-cos position embedding. Kept apart from `rope_parameters`: the
+        checkpoints also store the language model's `rope_theta` at the top level of their config.
     image_token_id (`int`, *optional*, defaults to 128002):
-        Token id of the image placeholder (`<unk>`), repeated `resampler_n_latents` times per image slice.
+        Token id of the image placeholder (`<unk>`), repeated `resampler_num_latents` times per image slice.
 
     Example:
 
@@ -81,8 +84,9 @@ class MiniCPMV2_5Config(PreTrainedConfig):
 
     vision_config: dict | PreTrainedConfig | None = None
     text_config: dict | PreTrainedConfig | None = None
-    resampler_n_latents: int = 96
-    resampler_n_heads: int = 32
+    resampler_num_latents: int = 96
+    resampler_num_heads: int = 32
+    resampler_rope_theta: float = 10000.0
     image_token_id: int = 128002
     tie_word_embeddings: bool = False
 
