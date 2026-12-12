@@ -286,19 +286,20 @@ def _build_checkpoint_conversion_mapping():
                 r"\.self_attn\.compressed_indexer\.token_key_norm\.weight", ".self_attn.indexer.k_norm.weight"
             ),
             WeightRenaming(
-                r"\.self_attn\.compressed_indexer\.intra_group_ape", ".self_attn.indexer.index_kpool_compress_ape"
+                r"\.self_attn\.compressed_indexer\.intra_group_ape",
+                ".self_attn.indexer.key_compressor.position_bias",
             ),
             WeightRenaming(
                 r"\.self_attn\.compressed_indexer\.key_gate_projection\.weight",
-                ".self_attn.indexer.index_kpool_compress_gate.weight",
+                ".self_attn.indexer.key_compressor.gate_proj.weight",
             ),
             WeightRenaming(
                 r"\.self_attn\.compressed_indexer\.key_value_projection\.weight",
-                ".self_attn.indexer.index_kpool_compress_value.weight",
+                ".self_attn.indexer.key_compressor.value_proj.weight",
             ),
             WeightRenaming(
                 r"\.self_attn\.compressed_indexer\.key_norm\.weight",
-                ".self_attn.indexer.index_kpool_compress_norm.weight",
+                ".self_attn.indexer.key_compressor.norm.weight",
             ),
             # Follow DSv4 HC standards, dropping the `hc_pre` level the checkpoint carries
             WeightRenaming(r"\.hc_attn_layer\.hc_pre\.hc_fn", ".attn_hc.fn"),

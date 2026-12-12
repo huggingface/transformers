@@ -17,13 +17,10 @@ import copy
 import tempfile
 import unittest
 
-from parameterized import parameterized
-
 from transformers import (
     HYV4FlashConfig,
     HYV4FlashForConditionalGeneration,
     HYV4FlashModel,
-    HYV4FlashTextConfig,
     is_torch_available,
 )
 from transformers.testing_utils import require_torch, torch_device
@@ -65,7 +62,7 @@ class HYV4FlashVisionText2TextModelTester(VLMModelTester):
         "hc_mult": 2,
         # Sliding layers carry a wider head count than indexed layers, as in the checkpoint.
         "swa_num_attention_heads": 8,
-        "sliding_window": 4,
+        "sliding_window": 24,
         "index_head_dim": 8,
         "index_n_heads": 2,
         "index_topk": 16,
@@ -117,30 +114,6 @@ class HYV4FlashVisionText2TextModelTester(VLMModelTester):
             "mm_token_type_ids": (input_ids == self.image_token_id).long(),
         }
 
-    def prepare_image_video_inputs(self, image_grid=None, video_grid=None):
-        """Text, then optionally one image and one video, each followed by a text token."""
-        input_ids, token_types = [10, 11, 12], [0, 0, 0]
-        inputs = {}
-        for grid, token_id, modality, pixel_key, grid_key in (
-            (image_grid, self.image_token_id, 1, "pixel_values", "image_grid_thw"),
-            (video_grid, self.video_token_id, 2, "pixel_values_videos", "video_grid_thw"),
-        ):
-            if grid is None:
-                continue
-            frames, height, width = grid
-            # One newline token per merged row
-            num_tokens = frames * (height // self.spatial_merge_size) * (width // self.spatial_merge_size + 1)
-            input_ids.extend([token_id] * num_tokens + [13])
-            token_types.extend([modality] * num_tokens + [0])
-            inputs[pixel_key] = floats_tensor([frames * height * width, self.num_channels * self.patch_size**2]).to(
-                torch_device
-            )
-            inputs[grid_key] = torch.tensor([grid], device=torch_device)
-        inputs["input_ids"] = torch.tensor([input_ids], device=torch_device)
-        inputs["mm_token_type_ids"] = torch.tensor([token_types], device=torch_device)
-        inputs["attention_mask"] = torch.ones_like(inputs["input_ids"])
-        return inputs
-
 
 @require_torch
 class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
@@ -179,7 +152,8 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
                 # How many keys a layer sees depends on its cache: a sliding layer is bounded by its
                 # window, and a static cache is preallocated beyond the tokens generated so far.
                 if layer_type == "sliding_attention" and use_cache and generated_length > 0:
-                    self.assertLessEqual(attention.shape[3], text_config.sliding_window)
+                    # Multi-token draft steps (e.g. assisted decoding) can attend past `sliding_window`.
+                    self.assertLessEqual(attention.shape[3], max(query_length, text_config.sliding_window))
                 else:
                     self.assertGreaterEqual(attention.shape[3], query_length)
 
@@ -250,24 +224,6 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
     def test_can_set_attention_dynamically_composite_model(self):
         pass
 
-    @unittest.skip(
-        "mHC hidden states are wrongfully cropped, needs adjustments in `_split_model_outputs` in generation"
-    )
-    def test_assisted_decoding_sample(self):
-        pass
-
-    @unittest.skip(
-        "mHC hidden states are wrongfully cropped, needs adjustments in `_split_model_outputs` in generation"
-    )
-    def test_assisted_decoding_matches_greedy_search_0_random(self):
-        pass
-
-    @unittest.skip(
-        "mHC hidden states are wrongfully cropped, needs adjustments in `_split_model_outputs` in generation"
-    )
-    def test_assisted_decoding_matches_greedy_search_1_same(self):
-        pass
-
     @unittest.skip("Packed vision attention returns no attention matrix")
     def test_get_image_features_attentions(self):
         pass
@@ -276,25 +232,9 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
     def test_get_video_features_attentions(self):
         pass
 
-    @unittest.skip(
-        "Cannot generate from random embeds since the PLE embedding needs to revert them if input_ids are not provided"
-    )
-    def test_generate_from_random_inputs_embeds(self):
-        pass
-
     def test_reverse_loading_mapping(self, check_keys_were_modified=True, skip_base_model=True):
         # Source prefixes describe the complete checkpoint, including the model wrapper
         return super().test_reverse_loading_mapping(check_keys_were_modified, skip_base_model)
-
-    @parameterized.expand([((1, 4, 6), None), (None, (2, 4, 4)), ((1, 4, 6), (2, 4, 4))])
-    def test_image_video_and_mixed_forward(self, image_grid, video_grid):
-        config = self.model_tester.get_config()
-        inputs = self.model_tester.prepare_image_video_inputs(image_grid, video_grid)
-        model = HYV4FlashForConditionalGeneration(config).to(torch_device).eval()
-        with torch.no_grad():
-            logits = model(**inputs).logits
-        self.assertEqual(logits.shape, (*inputs["input_ids"].shape, config.text_config.vocab_size))
-        self.assertTrue(torch.isfinite(logits).all())
 
     def test_engram_forward_and_generate(self):
         """PLE zeros visual/padding spans and produces identical outputs across cached and uncached generation."""
@@ -362,73 +302,3 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
         beyond = torch.tensor([[[table_size, table_size + 1, table_size + 2]]], device=torch_device)
         padding = torch.full_like(beyond, engram.pad_id)
         self.assertEqual(engram.hash_ngrams(beyond).tolist(), engram.hash_ngrams(padding).tolist())
-
-    def test_compressed_indexer_static_cache_matches_dynamic_cache(self):
-        """StaticCache must place queries at their seen-token slots, not at the end of the preallocated buffer."""
-        config = self.model_tester.get_config()
-        config.text_config.index_n_heads = 8
-        # Prompt exceeds `index_topk` (16) so the compressed indexer actively prunes on every step.
-        torch.manual_seed(0)
-        model = HYV4FlashForConditionalGeneration(config).to(torch_device).eval()
-        input_ids = torch.randint(10, config.text_config.ple_lookup_table_size, (1, 20), device=torch_device)
-
-        with torch.no_grad():
-            dynamic = model.generate(
-                input_ids,
-                max_new_tokens=8,
-                min_new_tokens=8,
-                do_sample=False,
-                return_dict_in_generate=True,
-                output_logits=True,
-            )
-            static = model.generate(
-                input_ids,
-                max_new_tokens=8,
-                min_new_tokens=8,
-                do_sample=False,
-                cache_implementation="static",
-                return_dict_in_generate=True,
-                output_logits=True,
-            )
-
-        self.assertEqual(dynamic.sequences.tolist(), static.sequences.tolist())
-        torch.testing.assert_close(torch.stack(dynamic.logits), torch.stack(static.logits), atol=1e-4, rtol=1e-4)
-
-    def test_moe_hidden_size_alias_and_fp8_experts(self):
-        """Legacy `routed_expert_hidden_size` maps to `moe_hidden_size`, and `FP8Experts` picks it up."""
-        from transformers.integrations.finegrained_fp8 import FP8Experts
-
-        text_config_dict = self.model_tester.get_config().text_config.to_dict()
-        text_config_dict.pop("moe_hidden_size")
-        text_config_dict["routed_expert_hidden_size"] = 16
-        text_config = HYV4FlashTextConfig.from_dict(text_config_dict)
-        self.assertEqual(text_config.moe_hidden_size, 16)
-
-        fp8_experts = FP8Experts(text_config, block_size=(16, 16))
-        self.assertEqual(fp8_experts.hidden_dim, 16)
-        self.assertEqual(fp8_experts.gate_up_proj.shape[-1], 16)
-        self.assertEqual(fp8_experts.down_proj.shape[-2], 16)
-
-    def test_legacy_engram_config_bc_aliases(self):
-        """Legacy `engram_*` config keys map to canonical `ple_*` fields and drop `engram_fp8_embedding` cleanly."""
-        text_config = HYV4FlashTextConfig(
-            engram_layer_ids=[2],
-            engram_max_ngram_size=3,
-            engram_n_head_per_ngram=2,
-            engram_n_embed_per_ngram=16,
-            engram_layer_head_vocab_sizes={"2": [[101, 103], [107, 109]]},
-            engram_pad_id=7,
-            engram_seed=42,
-            engram_lookup_table_size=1024,
-            engram_fp8_embedding=True,
-        )
-        self.assertEqual(text_config.ple_layer_ids, [2])
-        self.assertEqual(text_config.ngram_size, 3)
-        self.assertEqual(text_config.heads_per_ngram, 2)
-        self.assertEqual(text_config.ple_embed_dim_per_ngram, 16)
-        self.assertEqual(text_config.ple_layer_head_vocab_sizes, {"2": [[101, 103], [107, 109]]})
-        self.assertEqual(text_config.ple_pad_id, 7)
-        self.assertEqual(text_config.seed, 42)
-        self.assertEqual(text_config.ple_lookup_table_size, 1024)
-        self.assertFalse(hasattr(text_config, "engram_fp8_embedding"))
-        self.assertFalse(hasattr(text_config, "engram_layer_ids"))

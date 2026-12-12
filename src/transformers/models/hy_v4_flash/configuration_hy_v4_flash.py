@@ -191,13 +191,9 @@ class HYV4FlashTextConfig(PreTrainedConfig):
         # BC: per-vector fp8 e4m3 round-trip on PLE lookups is always enabled; discard legacy flag.
         kwargs.pop("engram_fp8_embedding", None)
 
-        # Accept the published checkpoint's compressed-indexer aliases alongside the canonical `index_*` names.
+        # Accept the published checkpoint's compressed-indexer compress-ratio alias alongside `index_kpool`.
         if "compressed_indexer_compress_ratio" in kwargs:
             self.index_kpool = kwargs.pop("compressed_indexer_compress_ratio")
-        kwargs.pop("compressed_indexer_num_attention_heads", None)
-        kwargs.pop("compressed_indexer_head_dim", None)
-        kwargs.pop("compressed_indexer_group_topk", None)
-        kwargs.pop("compressed_indexer_candidate_topk", None)
 
         # MLA expands the latent to one key/value per query head, so keys are never grouped.
         self.num_key_value_heads = self.num_attention_heads
