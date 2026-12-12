@@ -54,3 +54,11 @@ class AlbertTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         tokenizer_from_vocab.pad_token = tokenizer_from_vocab.eos_token
 
         cls.tokenizers = [tokenizer, tokenizer_from_vocab]
+
+    def test_pair_encoding_returns_token_type_ids(self):
+        # ALBERT checkpoints are trained with segment ids, so pair encodings must
+        # expose token_type_ids (see https://github.com/huggingface/transformers/issues/51765)
+        for tokenizer in self.tokenizers:
+            encoded = tokenizer("this is a test", "and this is a pair")
+            self.assertIn("token_type_ids", encoded)
+            self.assertEqual(set(encoded["token_type_ids"]), {0, 1})
