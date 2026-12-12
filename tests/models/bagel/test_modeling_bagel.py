@@ -224,7 +224,7 @@ class BagelForConditionalGenerationIntegrationTest(MemoryCleanupMixin, unittest.
         self.assertEqual(generated_texts, [expected_text])
 
     def test_batched_image_understanding(self):
-        # Two prompts of different lengths, left-padded into one batch
+        # Two prompts of different lengths, left-padded into one batch; same texts as each prompt run alone (bf16, 2x T4)
         generated_texts = self.generate(
             [
                 self.conversation(self.bee_url, "Identify the main subject of this image briefly."),
@@ -235,7 +235,7 @@ class BagelForConditionalGenerationIntegrationTest(MemoryCleanupMixin, unittest.
             {
                 ("cuda", None): [
                     "The main subject of the image is a bee collecting nectar from a pink flower.",
-                    "TODO: fill in from the Kaggle run",
+                    "2",
                 ],
             }
         ).get_expectation()  # fmt: skip
