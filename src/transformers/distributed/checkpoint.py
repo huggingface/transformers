@@ -13,8 +13,12 @@
 # limitations under the License.
 from __future__ import annotations
 
+import json
 import os
 import re
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from huggingface_hub import split_torch_state_dict_into_shards
@@ -24,7 +28,6 @@ from ..utils import (
     is_torch_greater_or_equal,
     logging,
 )
-from ..utils.hub import convert_file_size_to_int
 from .utils import (
     _check_distributed_checkpointing_available,
     _distributed_barrier,
@@ -45,7 +48,7 @@ logger = logging.get_logger(__name__)
 
 if is_torch_available():
     import torch
-    from safetensors.torch import save_file as safe_save_file
+    from safetensors.torch import save as safe_save
     from torch.utils._pytree import tree_map
 
     from ..core_model_loading import _revert_weight_conversion_per_transform, revert_weight_conversion
@@ -155,6 +158,193 @@ def _save_model_checkpoint_distributed(model, checkpoint_dir: str | os.PathLike)
     _distributed_barrier()
 
 
+_STAGING_BUFFER_BYTES = 32 * 2**20  # 32 MiB
+_MAX_PENDING_WRITE_BYTES = 2**30  # 1 GiB
+
+
+@lru_cache
+def _safetensors_dtype(dtype: torch.dtype) -> str:
+    # Serialize an empty tensor to read the dtype name safetensors uses, rather than relying on its private tables.
+    data = safe_save({"tensor": torch.empty(0, dtype=dtype)})
+    header_size = int.from_bytes(data[:8], "little")
+    return json.loads(data[8 : 8 + header_size])["tensor"]["dtype"]
+
+
+def _plan_safetensors_files(
+    filename_to_tensors: dict[str, list[str]], tensors: dict[str, torch.Tensor], metadata: dict[str, str] | None
+) -> tuple[dict[str, bytes], dict[str, tuple[str, int]]]:
+    """
+    Build the header of every safetensors file from meta `tensors`, and the location (file and absolute
+    byte offset) of every tensor. Like `safetensors`, larger dtypes come first so that every tensor is aligned on its dtype.
+    """
+    headers, locations = {}, {}
+    for filename, names in filename_to_tensors.items():
+        names = sorted(names, key=lambda name: (-tensors[name].element_size(), name))
+        header = {"__metadata__": metadata} if metadata else {}
+        offsets, offset = {}, 0
+        for name in names:
+            tensor = tensors[name]
+            header[name] = {
+                "dtype": _safetensors_dtype(tensor.dtype),
+                "shape": list(tensor.shape),
+                "data_offsets": [offset, offset + tensor.nbytes],
+            }
+            offsets[name] = offset
+            offset += tensor.nbytes
+        header = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        # The data starts on an 8-byte boundary, as in files written by `safetensors`.
+        header += b" " * (-len(header) % 8)
+        header = len(header).to_bytes(8, "little") + header
+        headers[filename] = header
+        locations.update({name: (filename, len(header) + tensor_offset) for name, tensor_offset in offsets.items()})
+    return headers, locations
+
+
+def _write_at(fd: int, data: memoryview, offset: int) -> None:
+    # Each file descriptor is only used by one thread, so seeking then writing is safe and also works on Windows.
+    os.lseek(fd, offset, os.SEEK_SET)
+    while data:
+        data = data[os.write(fd, data) :]
+
+
+def _create_safetensors_file(path: str, header: bytes) -> int:
+    """Create the file with its header, and return it open for writing the tensors at their planned offsets."""
+    # `O_BINARY` only exists, and is needed, on Windows.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        _write_at(fd, memoryview(header), 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+class _SafetensorsWriter:
+    """Write tensors to their assigned offsets in safetensors files on a background thread.
+
+    For asynchronous device-to-CPU copies, the writer alternates between two pinned buffers
+    so it can write one chunk while the next is being copied. Call `close()` to wait for
+    pending writes and close the files.
+    """
+
+    def __init__(
+        self,
+        fds: dict[str, int],
+        locations: dict[str, tuple[str, int]],
+        device: torch.device,
+        buffer_size: int | None = None,
+        max_pending_bytes: int = _MAX_PENDING_WRITE_BYTES,
+    ):
+        self._fds = fds
+        self._locations = locations
+        self.buffer_size = _STAGING_BUFFER_BYTES if buffer_size is None else buffer_size
+        self.max_pending_bytes = max_pending_bytes
+
+        self._buffers = self._stream = None
+        if fds and device.type != "cpu" and is_torch_greater_or_equal("2.7"):
+            self._stream = torch.Stream(device=device)
+            self._buffers = [torch.empty(self.buffer_size, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="safetensors-writer")
+        self._pending = deque()
+        self._pending_bytes = 0
+
+    def submit(self, name: str, tensor: torch.Tensor) -> None:
+        if name not in self._locations:
+            raise ValueError(f"Tensor {name} is not in the locations mapping.")
+
+        while self._pending and self._pending_bytes + tensor.nbytes > self.max_pending_bytes:
+            pending_future, pending_size = self._pending.popleft()
+            pending_future.result()
+            self._pending_bytes -= pending_size
+
+        produced = None
+        if tensor.device.type != "cpu":
+            if self._stream is None:
+                tensor = tensor.cpu()
+            else:
+                # To make sure the tensor being written has been produced properly,
+                # we record an event on the current stream of the tensor's device.
+                # The writer thread will wait for this event to start copying the tensor
+                # to CPU.
+                produced = torch.Event(device=tensor.device)
+                current_stream = torch.get_device_module(tensor.device).current_stream(tensor.device)
+                produced.record(current_stream)
+
+        future = self._pool.submit(self._move_and_write, name, tensor, produced)
+        self._pending.append((future, tensor.nbytes))
+        self._pending_bytes += tensor.nbytes
+
+    def close(self) -> None:
+        try:
+            self._pool.shutdown(wait=True)
+            for future, _ in self._pending:
+                future.result()
+        finally:
+            for fd in self._fds.values():
+                os.close(fd)
+
+    def _move_and_write(self, name: str, tensor: torch.Tensor, produced: torch.Event | None) -> None:
+        with torch.no_grad():
+            if produced is None:
+                filename, offset = self._locations[name]
+                tensor = tensor.contiguous().reshape(-1).view(torch.uint8)
+                _write_at(self._fds[filename], memoryview(tensor.numpy()), offset)
+                return
+
+            previous = None
+            with self._stream:
+                self._stream.wait_event(produced)
+                data = tensor.contiguous().reshape(-1).view(torch.uint8)
+                data = data.split(self.buffer_size)
+
+                for index, chunk in enumerate(data):
+                    buffer = self._buffers[index % 2][: chunk.numel()]
+                    buffer.copy_(chunk, non_blocking=True)
+                    ready = torch.Event(device=tensor.device)
+                    ready.record()
+
+                    if previous is not None:
+                        previous_buffer, previous_event, previous_local_offset = previous
+                        previous_event.synchronize()
+                        filename, offset = self._locations[name]
+                        _write_at(
+                            self._fds[filename], memoryview(previous_buffer.numpy()), offset + previous_local_offset
+                        )
+                    previous = (buffer, ready, index * self.buffer_size)
+                if previous is not None:
+                    previous_buffer, previous_event, previous_local_offset = previous
+                    previous_event.synchronize()
+                    filename, offset = self._locations[name]
+                    _write_at(self._fds[filename], memoryview(previous_buffer.numpy()), offset + previous_local_offset)
+
+
+def _interleave_output_files(groups, weight_map, world_size):
+    """Order one group per rank per round, preferring distinct files and then larger groups."""
+    groups = sorted(groups, key=lambda group: sum(tensor.nbytes for tensor in group[1].values()), reverse=True)
+    pending = defaultdict(deque)
+    for index, (_, outputs) in enumerate(groups):
+        files = frozenset(weight_map[name] for name in outputs)
+        pending[files].append(index)
+
+    ordered = []
+    file_uses = Counter()
+
+    def priority(files):
+        # For a group spanning several files, consider its busiest file this round.
+        busiest = max((file_uses[filename] for filename in files), default=0)
+        return busiest, pending[files][0]
+
+    while pending:
+        if len(ordered) % world_size == 0:
+            file_uses.clear()
+        files = min(pending, key=priority)
+        ordered.append(groups[pending[files].popleft()])
+        file_uses.update(files)
+        if not pending[files]:
+            del pending[files]
+    return ordered
+
+
 def save_sharded_state_dict(
     model,
     state_dict: dict[str, torch.Tensor],
@@ -170,12 +360,9 @@ def save_sharded_state_dict(
 
     1. Each rank uses meta tensors to plan which output weights go in each file. When `save_original_format=True`,
        the plan accounts for the weights produced by reversing each conversion.
-    2. Process up to `world_size` files per round. Rank `r` owns the file at index `r` within the round, if present.
-    3. Gather the weights in groups. A group contains the inputs needed for one conversion, or a single weight
-       when no conversion is needed. At step `k`, all ranks gather the k-th group of each file that has one, in
-       the same order. Each owner then reverts its group if needed and copies the outputs for its file to CPU.
-       This lets the owners' CPU copies overlap.
-    4. Once all groups in the round have been processed, each owner writes its file.
+    2. Assign one conversion group per rank per round, preferring distinct files and then larger groups.
+    3. All ranks gather each group in the same order. Its assigned rank reverts the conversion if needed
+       and submits all outputs to its background writer, even when they span multiple files.
 
     Returns the shard plan and a mapping from output weight names to filenames.
     """
@@ -212,81 +399,53 @@ def save_sharded_state_dict(
     for _, output_tensors in groups:
         meta_state_dict_to_save.update(to_meta(output_tensors))
 
-    # Compute the size of each file.
-    total_bytes = sum(tensor.nbytes for tensor in meta_state_dict_to_save.values())
-
-    # For large models, cap the target file size to spread writes across ranks.
-    file_size = min(
-        convert_file_size_to_int(max_shard_size),
-        max(-(-total_bytes // world_size), _MIN_CAPPED_FILE_BYTES),
-    )
-
     state_dict_split = split_torch_state_dict_into_shards(
-        meta_state_dict_to_save, filename_pattern=filename_pattern, max_shard_size=file_size
+        meta_state_dict_to_save, filename_pattern=filename_pattern, max_shard_size=max_shard_size
     )
-    files = list(state_dict_split.filename_to_tensors)
     weight_map = state_dict_split.tensor_to_filename
+    headers, locations = _plan_safetensors_files(
+        state_dict_split.filename_to_tensors, meta_state_dict_to_save, metadata
+    )
 
-    # Build a mapping from each filename to group indices.
-    # An output group can be split across several files, so we associate a group index to filename
-    # as long as at least one of its weights is in the file.
-    file_groups = {}
-    for filename, output_names in state_dict_split.filename_to_tensors.items():
-        file_groups[filename] = []
-        for name in output_names:
-            for group_index, group in enumerate(groups):
-                output_group = group[1]
-                if name in output_group and group_index not in file_groups[filename]:
-                    file_groups[filename].append(group_index)
+    groups = _interleave_output_files(groups, weight_map, world_size)
 
-    with torch.no_grad():
-        for round in range(0, len(files), world_size):
-            round_files = files[round : round + world_size]
-            max_number_of_groups = max(len(file_groups[filename]) for filename in round_files)
+    # Every file is created with its header before any rank writes into it.
+    fds = {
+        filename: _create_safetensors_file(os.path.join(save_directory, filename), header)
+        for index, (filename, header) in enumerate(headers.items())
+        if index % world_size == rank
+    }
+    _distributed_barrier()
+    for _, outputs in groups[rank::world_size]:
+        for filename in {weight_map[name] for name in outputs} - fds.keys():
+            fds[filename] = os.open(os.path.join(save_directory, filename), os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    device = next((tensor.device for tensor in state_dict.values()), torch.device("cpu"))
+    writer = _SafetensorsWriter(fds, locations, device)
+    try:
+        with torch.no_grad():
+            for index, (input_names, _) in enumerate(groups):
+                owns_output = index % world_size == rank
+                tensors = {}
+                for name in input_names:
+                    tensor = state_dict[name]
+                    # Collective: every rank must gather, even if it does not own the group.
+                    if is_dtensor(tensor):
+                        tensor = tensor.full_tensor()
+                    if owns_output:
+                        tensors[name] = tensor.detach()
+                    del tensor
+                if not owns_output:
+                    continue
+                outputs = revert(tensors)
+                for name, tensor in outputs.items():
+                    writer.submit(name, tensor)
+                del tensors, outputs
+    finally:
+        writer.close()
 
-            # Each rank will populate this dict with the weights that are in its file.
-            state_dict_to_save = {}
-            for k in range(max_number_of_groups):
-                owned_groups = []
-                # All ranks participate in these gathers in the same order.
-                for owner_rank, filename in enumerate(round_files):
-                    if k >= len(file_groups[filename]):
-                        # This file is completely handled, we can skip.
-                        continue
-
-                    # Retrieve the k-th group for this file.
-                    group_index = file_groups[filename][k]
-                    input_group_names, _ = groups[group_index]
-
-                    gathered_inputs_group = {}
-                    for name in input_group_names:
-                        tensor = state_dict[name]
-                        tensor = tensor.full_tensor() if is_dtensor(tensor) else tensor
-                        if owner_rank == rank:
-                            gathered_inputs_group[name] = tensor.detach()
-                        del tensor
-
-                    if owner_rank == rank:
-                        owned_groups.append((filename, gathered_inputs_group))
-
-                # Defer the blocking CPU copies until after the gathers so the owners can copy concurrently.
-                for filename, gathered_inputs_group in owned_groups:
-                    outputs_group = revert(gathered_inputs_group)
-                    for name, tensor in outputs_group.items():
-                        # No every output weight in the group is necessarily in the file,
-                        # we only keep the ones that are.
-                        if weight_map[name] == filename:
-                            state_dict_to_save[name] = tensor.contiguous().cpu()
-                    del gathered_inputs_group, outputs_group
-
-            if rank < len(round_files):
-                safe_save_file(state_dict_to_save, os.path.join(save_directory, round_files[rank]), metadata=metadata)
-            del state_dict_to_save
-
-        # Wait until all ranks have finished.
-        _distributed_barrier()
-
-        return state_dict_split, weight_map
+    # The files are only complete once every rank is done writing.
+    _distributed_barrier()
+    return state_dict_split, weight_map
 
 
 def consolidate_distributed_checkpoint(
