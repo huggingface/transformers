@@ -458,7 +458,7 @@ Every quantized model loads through an [`HfQuantizer`] (or [`MixQuantizationQuan
 
 - **Ops (`weight_converter`) & emit (`resolve_leaf`)**: `hf_quantizer.weight_converter` attaches the format's [`QuantizationOp`] (`dequantize` before structural ops; `deserialize` or on-the-fly `quantize` after them; optional `serialize` on save). `QuantizationOp.__call__` acts across components per `(pattern, index)` while passing `"bias"` through untouched, and writes the target leaf components directly. At emit time, `resolve_leaf(target_name, component)` re-attaches each component (`experts.gate_up_proj` + `"_scale_inv"` → `experts.gate_up_proj_scale_inv`, `q_proj.weight` + `"bias"` → `q_proj.bias`).
 
-Checkpoint dtypes of pre-quantized tensors are preserved to avoid unwanted casts.
+Checkpoint dtypes of pre-quantized tensors are preserved to avoid unwanted casts. See [Add a quantized format](./quantization/add_format) for how a format declares these.
 
 ## Fast and efficient model loading
 
