@@ -310,6 +310,37 @@ class ModelNotServedError(ValueError):
     """A request names no model, or another than the one the server serves: a 400 for its client."""
 
 
+class ModelNotFoundError(Exception):
+    """A request names a model the Hub doesn't have (a 404 for its client), or a gated one the server can't access (a
+    403), with the message of the error loading it.
+
+    Args:
+        message (`str`): The error's message.
+        status_code (`int`): The HTTP status the client gets.
+    """
+
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def hub_error_status_code(error: BaseException) -> int | None:
+    """The HTTP status of a model that couldn't load because of the Hub, or `None` for any other error.
+
+    `from_pretrained` raises an `OSError` with a readable message whose cause is the Hub's error, so the whole chain is
+    checked: 403 for a gated repo, 404 for a repo or revision that doesn't exist.
+    """
+    from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError, RevisionNotFoundError
+
+    while error is not None:
+        if isinstance(error, GatedRepoError):
+            return 403
+        if isinstance(error, (RepositoryNotFoundError, RevisionNotFoundError)):
+            return 404
+        error = error.__cause__
+    return None
+
+
 class EngineDeadError(RuntimeError):
     """A model's engine died, for good, with the cause in its message: its process crashed, or its continuous batching
     did. Its requests fail with this error, a 503 for their clients, and the server stops (see `EngineClient.is_dead`).
