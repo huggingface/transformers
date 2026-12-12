@@ -55,7 +55,11 @@ from .core_model_loading import (
     revert_weight_conversion,
 )
 from .distributed import DistributedConfig
-from .distributed.checkpoint import _get_resolved_distributed_checkpoint_files, get_distributed_checkpoint_dir
+from .distributed.checkpoint import (
+    _get_resolved_distributed_checkpoint_files,
+    get_distributed_checkpoint_dir,
+    save_sharded_state_dict,
+)
 from .distributed.mixin import DistributedMixin
 from .distributed.sharding_utils import _dtensor_from_local_like, _tied_params_are_equal
 from .distributed.tensor_parallel import verify_tp_plan
@@ -3380,7 +3384,7 @@ class PreTrainedModel(
             distributed_checkpoint (`bool`, *optional*, defaults to `False`):
                 When saving an FSDP- or TP-sharded model, write safetensors with distributed checkpointing (DCP) instead of
                 gathering weights to CPU first. Every rank must call this method.
-                When `False`, weights are gathered to CPU on rank 0 via `gather_full_state_dict` before writing.
+                When `False`, the weights are gathered file by file and every rank writes some of the files.
                 It is only intended to save and resume training, set it to `False` if you want full `save_pretrained`
                 features. With `push_to_hub=True`, rank 0 consolidates the checkpoint in a `consolidated/` subdirectory
                 and uploads that directory.
@@ -3462,30 +3466,32 @@ class PreTrainedModel(
             if self.can_generate():
                 model_to_save.generation_config.save_pretrained(save_directory)
 
-            if _hf_peft_config_loaded:
+        # Every rank selects the adapter weights: the ranks of a TP/FSDP-sharded model save them together.
+        if _hf_peft_config_loaded:
+            logger.info(
+                "Detected adapters on the model, saving the model in the PEFT format, only adapter weights will be saved."
+            )
+            state_dict = model_to_save.get_adapter_state_dict(state_dict=state_dict)
+
+            if save_peft_format:
                 logger.info(
-                    "Detected adapters on the model, saving the model in the PEFT format, only adapter weights will be saved."
+                    "To match the expected format of the PEFT library, all keys of the state dict of adapters will be prepended with `base_model.model`."
                 )
-                state_dict = model_to_save.get_adapter_state_dict(state_dict=state_dict)
+                peft_state_dict = {}
+                for key, value in state_dict.items():
+                    peft_state_dict[f"base_model.model.{key}"] = value
+                state_dict = peft_state_dict
 
-                if save_peft_format:
-                    logger.info(
-                        "To match the expected format of the PEFT library, all keys of the state dict of adapters will be prepended with `base_model.model`."
-                    )
-                    peft_state_dict = {}
-                    for key, value in state_dict.items():
-                        peft_state_dict[f"base_model.model.{key}"] = value
-                    state_dict = peft_state_dict
+            active_adapter = self.active_adapters()
 
-                active_adapter = self.active_adapters()
+            if len(active_adapter) > 1:
+                raise ValueError(
+                    "Multiple active adapters detected, saving multiple active adapters is not supported yet. You can save adapters separately one by one "
+                    "by iteratively calling `model.set_adapter(adapter_name)` then `model.save_pretrained(...)`"
+                )
+            active_adapter = active_adapter[0]
 
-                if len(active_adapter) > 1:
-                    raise ValueError(
-                        "Multiple active adapters detected, saving multiple active adapters is not supported yet. You can save adapters separately one by one "
-                        "by iteratively calling `model.set_adapter(adapter_name)` then `model.save_pretrained(...)`"
-                    )
-                active_adapter = active_adapter[0]
-
+            if save_on_this_rank:
                 current_peft_config = self.peft_config[active_adapter]
                 current_peft_config.save_pretrained(save_directory)
 
@@ -3526,23 +3532,8 @@ class PreTrainedModel(
                 if ignore_key in state_dict:
                     del state_dict[ignore_key]
 
-        # If model was sharded with TP/FSDP, gather full tensors for saving
-        state_dict = self.gather_sharded_state_dict_for_save(
-            model_to_save,
-            state_dict,
-            distributed_config,
-            save_on_this_rank=save_on_this_rank,
-        )
-
         # Remove tied weights as safetensors do not handle them
         state_dict = remove_tied_weights_from_state_dict(state_dict, model_to_save)
-
-        # Revert all renaming and/or weight operations. In general, due to potential many-weights-to-one conversion patterns,
-        # we need to revert the whole state_dict at once to make sure all weights are available. For offloaded models though,
-        # some weights are on meta device, so we need to first load them back into cpu then convert (and we do it later inside a
-        # given shard, to avoid blowing cpu memory since offloading means constrained resources)
-        if save_original_format and not is_offloaded and not _hf_peft_config_loaded:
-            state_dict = revert_weight_conversion(model_to_save, state_dict)
 
         # Shard the model if it is too big.
         if not _hf_peft_config_loaded:
@@ -3552,9 +3543,43 @@ class PreTrainedModel(
             weights_name = ADAPTER_SAFE_WEIGHTS_NAME
 
         filename_pattern = weights_name.replace(".bin", "{suffix}.bin").replace(".safetensors", "{suffix}.safetensors")
-        state_dict_split = split_torch_state_dict_into_shards(
-            state_dict, filename_pattern=filename_pattern, max_shard_size=max_shard_size
+
+        # If the model was sharded with TP/FSDP, every rank gathers and writes some of the files.
+        is_sharded_model = distributed_config is not None and (
+            distributed_config.tp_size > 1 or distributed_config.dp_size > 1
         )
+        if is_sharded_model:
+            state_dict_split, weight_map = save_sharded_state_dict(
+                model_to_save,
+                state_dict,
+                save_directory,
+                filename_pattern=filename_pattern,
+                max_shard_size=max_shard_size,
+                metadata=metadata,
+                save_original_format=save_original_format and not _hf_peft_config_loaded,
+            )
+        else:
+            # Revert all renaming and/or weight operations. In general, due to potential many-weights-to-one conversion patterns,
+            # we need to revert the whole state_dict at once to make sure all weights are available. For offloaded models though,
+            # some weights are on meta device, so we need to first load them back into cpu then convert (and we do it later inside a
+            # given shard, to avoid blowing cpu memory since offloading means constrained resources)
+            if save_original_format and not is_offloaded and not _hf_peft_config_loaded:
+                state_dict = revert_weight_conversion(model_to_save, state_dict)
+
+            state_dict_split = split_torch_state_dict_into_shards(
+                state_dict, filename_pattern=filename_pattern, max_shard_size=max_shard_size
+            )
+
+            # The weight_map may change compared to state_dict_split.tensor_to_filename due to revert weight conversions
+            weight_map = None
+            if state_dict_split.is_sharded:
+                # For offloaded weights, we will convert each shard later, so the weight names will change and we will fill
+                # the weight_map as we get them
+                weight_map = (
+                    state_dict_split.tensor_to_filename
+                    if not (is_offloaded and save_original_format and not _hf_peft_config_loaded)
+                    else {}
+                )
 
         # Clean the folder from a previous save
         for filename in os.listdir(save_directory):
@@ -3576,19 +3601,8 @@ class PreTrainedModel(
             ):
                 os.remove(full_filename)
 
-        # The weight_map may change compared to state_dict_split.tensor_to_filename due to revert weight conversions
-        weight_map = None
-        if state_dict_split.is_sharded:
-            # For offloaded weights, we will convert each shard later, so the weight names will change and we will fill
-            # the weight_map as we get them
-            weight_map = (
-                state_dict_split.tensor_to_filename
-                if not (is_offloaded and save_original_format and not _hf_peft_config_loaded)
-                else {}
-            )
-
-        # Save the model
-        if save_on_this_rank:
+        # Save the model. The files of a TP/FSDP-sharded model were already written by all ranks.
+        if save_on_this_rank and not is_sharded_model:
             for shard_file, tensor_names in logging.tqdm(
                 state_dict_split.filename_to_tensors.items(), desc="Writing model shards"
             ):
@@ -3631,6 +3645,7 @@ class PreTrainedModel(
                 # Cleanup the data before next loop (important with offloading, so we don't blowup cpu RAM)
                 del shard_state_dict
 
+        if save_on_this_rank:
             index = None
             if state_dict_split.is_sharded:
                 index = {
