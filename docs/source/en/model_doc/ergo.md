@@ -43,8 +43,8 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
-tokenizer = AutoTokenizer.from_pretrained("Amazon-FMR/Ergo")
-model = AutoModelForCausalLM.from_pretrained("Amazon-FMR/Ergo", dtype=torch.bfloat16, device_map="auto")
+tokenizer = AutoTokenizer.from_pretrained("Amazon-FMR/Ergo-bf16")
+model = AutoModelForCausalLM.from_pretrained("Amazon-FMR/Ergo-bf16", dtype=torch.bfloat16, device_map="auto")
 
 inputs = tokenizer("The capital of France is", return_tensors="pt").to(model.device)
 output = model.generate(**inputs, max_new_tokens=32)
