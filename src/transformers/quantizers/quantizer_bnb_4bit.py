@@ -156,8 +156,8 @@ class Bnb4BitHfQuantizer(HfQuantizer):
 
         return Bnb4bitQuantize(self)
 
-    serialized_names = {
-        "weight": [
+    serialized_names = dict.fromkeys(
+        (
             "weight",
             "weight.nested_absmax",
             "weight.nested_quant_map",
@@ -165,8 +165,9 @@ class Bnb4BitHfQuantizer(HfQuantizer):
             "weight.absmax",
             "weight.quant_state.bitsandbytes__nf4",
             "weight.quant_state.bitsandbytes__fp4",
-        ]
-    }
+        ),
+        "weight",
+    )
 
     def get_load_operations(self):
         from ..integrations.bitsandbytes import Bnb4bitDeserialize

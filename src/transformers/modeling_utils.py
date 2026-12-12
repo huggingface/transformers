@@ -4469,7 +4469,8 @@ class PreTrainedModel(
         dtype_plan = model._get_dtype_plan(dtype)
 
         # Obtain the weight conversion mapping for this model if any are registered and apply to all submodels recursively
-        weight_conversions = get_model_conversion_mapping(model, key_mapping, hf_quantizer)
+        gguf_mapping = hf_quantizer.mapping if gguf_file else None
+        weight_conversions = get_model_conversion_mapping(model, key_mapping, mapping=gguf_mapping)
 
         if distributed_config is not None:
             model = cls.maybe_distribute_model(model, distributed_config, mesh_manager)
@@ -4528,9 +4529,8 @@ class PreTrainedModel(
 
         if hf_quantizer is not None:
             model.hf_quantizer = hf_quantizer
-            hf_quantizer.postprocess_model(
-                model
-            )  # usually a no-op but sometimes needed, e.g to remove the quant config when dequantizing
+            # usually a no-op but sometimes needed, e.g to remove the quant config when dequantizing
+            hf_quantizer.postprocess_model(model)
 
         if _adapter_model_path is not None:
             if token is not None:
@@ -4555,12 +4555,7 @@ class PreTrainedModel(
         expected_keys: list[str] | None = None,
     ) -> tuple[LoadStateDictInfo, dict]:
         """Perform the actual loading of some checkpoints into a `model`, by reading them from disk and dispatching them accordingly."""
-        hf_quantizer = load_config.hf_quantizer
-        is_quantized = load_config.is_quantized
-        is_hqq_or_quark = hf_quantizer is not None and hf_quantizer.quantization_config.quant_method in {
-            QuantizationMethod.HQQ,
-            QuantizationMethod.QUARK,
-        }
+        skip_allocator = getattr(load_config.hf_quantizer, "skip_cache_allocator", False)
 
         # Model's definition arriving here is final (TP hooks added, quantized layers replaces)
         expected_keys = list(model.state_dict().keys()) if expected_keys is None else expected_keys
@@ -4582,13 +4577,11 @@ class PreTrainedModel(
             )
 
         # Warmup cuda to load the weights much faster on devices
-        if load_config.device_map is not None and not is_hqq_or_quark:
+        if load_config.device_map is not None and not skip_allocator:
             expanded_device_map = expand_device_map(load_config.device_map, expected_keys)
             caching_allocator_warmup(model, expanded_device_map, load_config.hf_quantizer)
 
-        error_msgs = []
-
-        if is_deepspeed_zero3_enabled() and not is_quantized:
+        if is_deepspeed_zero3_enabled() and not load_config.is_quantized:
             if state_dict is None:
                 # Only rank 0 copies checkpoint values into the model, the other ranks only need the keys and shapes
                 map_location = "cpu" if torch.distributed.get_rank() == 0 else "meta"  # ty: ignore
@@ -4704,29 +4697,6 @@ class PreTrainedModel(
             )
 
         return loading_info
-
-    def retrieve_modules_from_names(self, names, add_prefix=False, remove_prefix=False):
-        module_keys = {".".join(key.split(".")[:-1]) for key in names}
-
-        # torch.nn.ParameterList is a special case where two parameter keywords
-        # are appended to the module name, *e.g.* bert.special_embeddings.0
-        module_keys = module_keys.union(
-            {".".join(key.split(".")[:-2]) for key in names if len(key) > 0 and key[-1].isdigit()}
-        )
-
-        retrieved_modules = []
-        # retrieve all modules that has at least one missing weight name
-        for name, module in self.named_modules():
-            if remove_prefix:
-                _prefix = f"{self.base_model_prefix}."
-                name = name.removeprefix(_prefix)
-            elif add_prefix:
-                name = ".".join([self.base_model_prefix, name]) if len(name) > 0 else self.base_model_prefix
-
-            if name in module_keys:
-                retrieved_modules.append(module)
-
-        return retrieved_modules
 
     @classmethod
     def register_for_auto_class(cls, auto_class="AutoModel"):

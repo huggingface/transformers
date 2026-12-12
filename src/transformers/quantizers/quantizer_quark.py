@@ -44,6 +44,7 @@ class QuarkHfQuantizer(HfQuantizer):
     Quark quantizer (https://quark.docs.amd.com/latest/).
     """
 
+    skip_cache_allocator = True
     requires_calibration = True  # On-the-fly quantization with quark is not supported for now.
     quantization_config: "QuarkConfig"
 
@@ -77,8 +78,4 @@ class QuarkHfQuantizer(HfQuantizer):
     def is_trainable(self):
         return False
 
-    def get_weight_conversions(self):
-        from ..core_model_loading import WeightRenaming
-
-        # The checkpoint stores `weight_scale`, ... while `QParamsLinear` holds them in its quantizers (`weight_quantizer.scale`)
-        return [WeightRenaming(source, target) for source, target in CHECKPOINT_KEYS.items()]
+    checkpoint_renames = CHECKPOINT_KEYS

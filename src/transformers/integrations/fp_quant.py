@@ -26,11 +26,11 @@ if is_fp_quant_available():
 
 from transformers.utils.quantization_config import FPQuantConfig
 
-from ..core_model_loading import ConversionOps
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name
 
 
-class FpQuantQuantize(ConversionOps):
+class FpQuantQuantize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
@@ -68,7 +68,7 @@ class FpQuantQuantize(ConversionOps):
         return {}
 
 
-class FpQuantDeserialize(ConversionOps):
+class FpQuantDeserialize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 

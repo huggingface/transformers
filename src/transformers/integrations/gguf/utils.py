@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import re
 from copy import deepcopy
 
 import torch
@@ -21,7 +20,7 @@ from torch import nn
 from ...core_model_loading import WeightConverter, WeightRenaming, WeightTransform, rename_source_key
 from ...utils import logging
 from .dequant import GGML_BLOCK, row_bytes
-from .gguf_conversion_mapping import GGUF_ARCHS, Cast, Dequantize
+from .gguf_conversion_mapping import GGUF_ARCHS
 from .kernels import DEQUANT_CHUNK_ELEMS, MAX_GEMV_ROWS, dequantize_blocks, mul_mat_id, mul_mat_vec
 from .reader import GgufHeader
 
@@ -92,35 +91,6 @@ def get_unconverted_keys(mapping: list[WeightTransform], header: GgufHeader) -> 
     converters = [entry for entry in mapping if isinstance(entry, WeightConverter)]
     renamed = [rename_source_key(name, renamings, converters) for name in header.ggml_types]
     return [name for name, converter_pattern in renamed if converter_pattern is None]
-
-
-def add_gguf_load_ops(
-    mapping: list[WeightTransform], needs_unpacking: dict[str, int], header: GgufHeader, dtype
-) -> list:
-    """Give every tensor the two ops it needs: unpack its blocks first, cast to `dtype` last.
-
-    A tensor that already has a converter gets them added at either end of it. One that has none gets
-    a converter created for it, which only runs those two ops and leaves the name alone.
-    """
-    unconverted = get_unconverted_keys(mapping, header)
-    converters = [entry for entry in mapping if isinstance(entry, WeightConverter)]
-    dequantize_op = Dequantize(needs_unpacking, dtype) if needs_unpacking else None
-    cast_op = Cast(dtype)
-    for converter in converters:
-        if dequantize_op is not None:
-            converter.operations.insert(0, dequantize_op)
-        converter.operations.append(cast_op)
-    # `Dequantize` passes through a name it was not given, so one converter serves both kinds here
-    operations = [dequantize_op, cast_op] if dequantize_op is not None else [cast_op]
-    if unconverted:
-        return mapping + [
-            WeightConverter(
-                source_patterns=[f"({re.escape(name)})" for name in unconverted],
-                target_patterns=[r"\1"],
-                operations=operations,
-            )
-        ]
-    return mapping
 
 
 class GgufLinear(nn.Module):

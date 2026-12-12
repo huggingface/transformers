@@ -18,69 +18,17 @@ from typing import Any
 
 from transformers.utils import is_torch_available, logging
 
-from ..core_model_loading import ConversionOps
-from ..quantizers.quantizers_utils import get_module_from_name, should_convert_module
+from ..quantizers.base import QuantizationOp
+from ..quantizers.quantizers_utils import get_module_from_name
 
 
 logger = logging.get_logger(__name__)
 
 if is_torch_available():
     import torch
-    import torch.nn as nn
 
 
-def replace_with_sinq_linear(
-    model: torch.nn.Module,
-    modules_to_not_convert: list[str] | None = None,
-    quant_config: dict | None = None,
-    compute_dtype: torch.dtype = None,
-    device: str = "cuda:0",
-    pre_quantized: bool = False,
-) -> torch.nn.Module:
-    """
-    Replace nn.Linear modules with empty SINQLinear modules.
-
-    Args:
-        model: The model to modify
-        modules_to_not_convert: List of module names to skip
-        quant_config: SINQ quantization config dict (None for pre-quantized models)
-        compute_dtype: Computation dtype for the quantized layers
-        device: Device string for the quantized layers
-        pre_quantized: Whether loading a pre-quantized checkpoint
-
-    Returns:
-        The modified model with SINQLinear modules
-    """
-    from sinq.sinqlinear_hf import SINQLinear
-
-    if modules_to_not_convert is None:
-        modules_to_not_convert = []
-
-    for full_name, module in list(model.named_modules()):
-        if not isinstance(module, nn.Linear):
-            continue
-        if not should_convert_module(full_name, modules_to_not_convert):
-            continue
-
-        parent_path, _, child_name = full_name.rpartition(".")
-        parent = model.get_submodule(parent_path) if parent_path else model
-
-        sinq_layer = SINQLinear(
-            in_features=module.in_features if not pre_quantized else None,
-            out_features=module.out_features if not pre_quantized else None,
-            bias=(module.bias is not None) if not pre_quantized else False,
-            quant_config=quant_config,
-            compute_dtype=compute_dtype,
-            device=device,
-            use_unpack_kernel=True,
-        )
-
-        setattr(parent, child_name, sinq_layer)
-
-    return model
-
-
-class SinqQuantize(ConversionOps):
+class SinqQuantize(QuantizationOp):
     """
     Param-level ConversionOp for SINQ (from FP weights).
 
@@ -115,7 +63,7 @@ class SinqQuantize(ConversionOps):
         return {}
 
 
-class SinqDeserialize(ConversionOps):
+class SinqDeserialize(QuantizationOp):
     """
     ConversionOp for loading *pre-quantized* SINQ checkpoints.
 
@@ -132,6 +80,8 @@ class SinqDeserialize(ConversionOps):
     The returned dict is {} because we load directly into the module.
     """
 
+    skip_components: tuple[str, ...] = ()
+
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
@@ -146,9 +96,9 @@ class SinqDeserialize(ConversionOps):
             if isinstance(v, list):
                 input_dict[k] = v[0]
 
-        W_q = input_dict.get(".W_q")
-        meta = input_dict.get(".meta")
-        bias = input_dict.get(".bias")
+        W_q = input_dict.get("W_q")
+        meta = input_dict.get("meta")
+        bias = input_dict.get("bias")
 
         # Fallback path: if W_q or meta is missing, this is not a valid SINQ checkpoint.
         # Return the tensor as-is so standard HF weight loading can handle it.

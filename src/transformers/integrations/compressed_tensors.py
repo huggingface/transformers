@@ -17,6 +17,7 @@ import torch
 from torch import nn
 
 from ..core_model_loading import ConversionOps, _IdentityOp
+from ..quantizers.base import QuantizationOp
 from ..utils import logging
 from ..utils.import_utils import is_torch_greater_or_equal
 
@@ -52,7 +53,7 @@ def get_dense_scheme(quantization_config):
     return groups[0]
 
 
-class CompressedTensorsDequantize(ConversionOps):
+class CompressedTensorsDequantize(QuantizationOp):
     """
     Decompresses the checkpoint weights while loading: each dense module's serialized tensors (general converter),
     and the MoE experts, which are in the new fused layout and aren't `nn.Module`s anymore.
@@ -83,14 +84,19 @@ class CompressedTensorsDequantize(ConversionOps):
         ct_quantization_config = self.hf_quantizer.compressor.quantization_config
         dtype = kwargs["model"].get_parameter(full_layer_name).dtype
 
-        if "weight" in input_dict or "weight_scale" in input_dict:
-            # The quantizer's general converter: the keys are the serialized names of one dense module
-            state_dict = {name: value[0] if isinstance(value, list) else value for name, value in input_dict.items()}
+        if any(k in input_dict for k in ("", "weight", "_scale", "weight_scale", "_packed", "weight_packed")):
+            # The quantizer's general converter: keys are component leaves of one dense module
+            state_dict = {
+                (f"weight{name}" if name == "" or name.startswith("_") else name): (
+                    value[0] if isinstance(value, list) else value
+                )
+                for name, value in input_dict.items()
+            }
             if "weight_scale" in state_dict:
                 scheme = self.scheme or get_dense_scheme(ct_quantization_config)
                 compressor = BaseCompressor.get_value_from_registry(scheme.format or ct_quantization_config.format)
                 state_dict = compressor.decompress(state_dict, scheme)
-            return {full_layer_name: state_dict["weight"].to(dtype)}
+            return {"": state_dict["weight"].to(dtype)}
 
         quantization_scheme = self.scheme or get_experts_scheme(ct_quantization_config)
 

@@ -19,8 +19,6 @@ This module provides:
   - ``MetalLinear``: a drop-in replacement for ``nn.Linear`` that stores weights
     as affine-quantized uint32 packed tensors and uses the ``quantization-mlx``
     Metal kernels for the forward pass.
-  - ``replace_with_metal_linear``: walks a model and swaps every eligible
-    ``nn.Linear`` with ``MetalLinear``.
   - ``MetalQuantize`` / ``MetalDequantize``: weight conversion operations that
     participate in the new ``WeightConverter`` pipeline.
 
@@ -34,7 +32,7 @@ which computes ``y = x @ dequant(weight).T``, identical to ``nn.Linear``.
 """
 
 from ..core_model_loading import ConversionOps, _IdentityOp
-from ..quantizers.quantizers_utils import should_convert_module
+from ..quantizers.base import QuantizationOp
 from ..utils import is_torch_available, logging
 
 
@@ -132,56 +130,6 @@ class MetalLinear(nn.Linear):
         return output
 
 
-def replace_with_metal_linear(
-    model,
-    modules_to_not_convert: list[str] | None = None,
-    quantization_config=None,
-    pre_quantized: bool = False,
-):
-    """
-    Replace every eligible ``nn.Linear`` with ``MetalLinear``.
-
-    Args:
-        model: the ``PreTrainedModel`` (on the meta device at this point).
-        modules_to_not_convert: module names to leave untouched.
-        quantization_config: the ``MetalConfig`` instance.
-        pre_quantized: ``True`` when loading from a quantized checkpoint.
-    """
-    if quantization_config.dequantize:
-        return model
-
-    bits = quantization_config.bits
-    group_size = quantization_config.group_size
-
-    has_been_replaced = False
-
-    for module_name, module in model.named_modules():
-        if not should_convert_module(module_name, modules_to_not_convert):
-            continue
-
-        if isinstance(module, nn.Linear):
-            module_kwargs = {} if pre_quantized else {"dtype": None}
-            new_module = MetalLinear(
-                in_features=module.in_features,
-                out_features=module.out_features,
-                bias=module.bias is not None,
-                bits=bits,
-                group_size=group_size,
-                **module_kwargs,
-            )
-
-            model.set_submodule(module_name, new_module)
-            has_been_replaced = True
-
-    if not has_been_replaced:
-        logger.warning(
-            "You are loading a model with Metal quantization but no nn.Linear modules were found. "
-            "Please double check your model architecture."
-        )
-
-    return model
-
-
 def _affine_quantize_tensor(weight: torch.Tensor, group_size: int, bits: int):
     """
     Quantize a 2-D float weight ``[N, K]`` into packed uint32 + scales + biases.
@@ -238,7 +186,7 @@ def _affine_dequantize_tensor(
     return w_deq.reshape(N, K)
 
 
-class MetalQuantize(ConversionOps):
+class MetalQuantize(QuantizationOp):
     """
     Quantize a full-precision weight tensor into (weight, scales, qbiases).
 
@@ -250,27 +198,22 @@ class MetalQuantize(ConversionOps):
         self.hf_quantizer = hf_quantizer
 
     def convert(self, input_dict: dict, **kwargs) -> dict:
-        target_key, value = next(iter(input_dict.items()))
+        value = next(iter(input_dict.values()))
         value = value[0] if isinstance(value, list) else value
 
         bits = self.hf_quantizer.quantization_config.bits
         group_size = self.hf_quantizer.quantization_config.group_size
 
         w_packed, scales, biases = _affine_quantize_tensor(value, group_size, bits)
-
-        base = target_key.rsplit(".", 1)[0] if "." in target_key else ""
-        scale_key = f"{base}.scales" if base else "scales"
-        bias_key = f"{base}.qbiases" if base else "qbiases"
-
         orig_dtype = value.dtype
         return {
-            target_key: w_packed,
-            scale_key: scales.to(orig_dtype),
-            bias_key: biases.to(orig_dtype),
+            "": w_packed,
+            "scales": scales.to(orig_dtype),
+            "qbiases": biases.to(orig_dtype),
         }
 
 
-class MetalDequantize(ConversionOps):
+class MetalDequantize(QuantizationOp):
     """
     Dequantize (weight, scales, qbiases) back to a full-precision tensor.
 
@@ -285,23 +228,15 @@ class MetalDequantize(ConversionOps):
         bits = self.hf_quantizer.quantization_config.bits
         group_size = self.hf_quantizer.quantization_config.group_size
 
-        # A model converter collects several weights (e.g. per expert): `*.weight` comes with `*.scales`, `*.qbiases`
-        result = {}
-        for key, weights in input_dict.items():
-            prefix = key.removesuffix("weight")
-            if key.endswith(("scales", "qbiases")):
-                continue
-            if prefix + "scales" not in input_dict:
-                result[key] = weights
-                continue
-            scales, qbiases = input_dict[prefix + "scales"], input_dict[prefix + "qbiases"]
-            result[key] = [
-                _affine_dequantize_tensor(w, s, b, group_size, bits).to(s.dtype)
-                for w, s, b in zip(weights, scales, qbiases)
-            ]
-        if "weight" in result:  # the general converter: one module
-            return {full_layer_name: result["weight"][0]}
-        return result
+        weight = input_dict.get("", input_dict.get("weight", next(iter(input_dict.values()))))
+        weight = weight[0] if isinstance(weight, list) else weight
+        scales = input_dict.get("scales")
+        qbiases = input_dict.get("qbiases")
+        if scales is None or qbiases is None:
+            return {"": weight}
+        scales = scales[0] if isinstance(scales, list) else scales
+        qbiases = qbiases[0] if isinstance(qbiases, list) else qbiases
+        return {"": _affine_dequantize_tensor(weight, scales, qbiases, group_size, bits).to(scales.dtype)}
 
     @property
     def reverse_op(self) -> "ConversionOps":

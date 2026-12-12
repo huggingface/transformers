@@ -44,7 +44,14 @@ class FbgemmFp8HfQuantizer(HfQuantizer):
     """
 
     requires_calibration = False
-    serialized_names = {"weight": ["weight", "weight_scale"]}
+    serialized_names = {
+        "weight": "weight",
+        "weight_scale": "weight",
+        "gate_up_proj": "gate_up_proj",
+        "gate_up_proj_scale": "gate_up_proj",
+        "down_proj": "down_proj",
+        "down_proj_scale": "down_proj",
+    }
     quantization_config: "FbgemmFp8Config"
 
     @property

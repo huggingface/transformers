@@ -7,6 +7,7 @@ from .quantizers_utils import get_module_from_name
 
 if is_torch_available():
     import torch
+    from torch import nn
 
 if TYPE_CHECKING:
     from ..modeling_utils import PreTrainedModel
@@ -82,7 +83,7 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
 
         module, tensor_name = get_module_from_name(model, param_name)
         if isinstance(module, (FP8Linear, FP8Experts)):
-            if self.pre_quantized or tensor_name == "bias":
+            if self.pre_quantized or tensor_name in ("bias", "weight_scale_inv", "activation_scale", "input_scale"):
                 return False
             else:
                 return True
@@ -115,46 +116,90 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
         model: "PreTrainedModel",
         **kwargs,
     ):
-        from ..integrations.finegrained_fp8 import replace_with_fp8_embedding, replace_with_fp8_linear
-
         self._normalize_modules_to_not_convert(model)
+        self.swapped_modules = []  # filled by `quantized_module`, read once after loading
         self.modules_to_not_convert = self.get_modules_to_not_convert(
             model, self.quantization_config.modules_to_not_convert, model._keep_in_fp32_modules
         )
+        self.text_config = model.config.get_text_config()
 
-        modules_to_convert = self.quantization_config.modules_to_convert
-        if self.pre_quantized and modules_to_convert:
-            replace_with_fp8_embedding(model, modules_to_convert, self.modules_to_not_convert)
-
-        model = replace_with_fp8_linear(
-            model,
-            modules_to_not_convert=self.modules_to_not_convert,
-            quantization_config=self.quantization_config,
-            pre_quantized=self.pre_quantized,
+    def quantized_module(self, name, module):
+        from ..integrations.finegrained_fp8 import (
+            ALL_FP8_EXPERTS_FUNCTIONS,
+            FP8Embedding,
+            FP8Experts,
+            FP8GroupedLinear,
+            FP8Linear,
         )
+        from ..integrations.moe import use_experts_implementation
 
-    def _process_model_after_weight_loading(self, model, **kwargs):
-        # Single-process multi-device is unsafe for DeepGEMM (its kernels are bound to one CUDA
-        # context); route those models through Triton/grouped_mm instead.
-        from ..integrations.finegrained_fp8 import _disable_deepgemm_on_multi_device, _get_ue8m0_dtype
+        config = self.quantization_config
+        if config.dequantize:
+            return None
 
-        _disable_deepgemm_on_multi_device(model)
-        # MXFP8 checkpoints (e.g. Inkling2) save their ue8m0 scales as bytes
-        if self.pre_quantized and self.quantization_config.scale_fmt == "ue8m0":
-            for module in model.modules():
-                for name, param in module.named_parameters(recurse=False):
-                    if name.endswith("scale_inv") and param.dtype == torch.uint8:
-                        scales = torch.nn.Parameter(param.data.view(_get_ue8m0_dtype()), requires_grad=False)
-                        setattr(module, name, scales)
+        kwargs = {
+            "block_size": config.weight_block_size,
+            "activation_scheme": config.activation_scheme,
+            "scale_fmt": config.scale_fmt,
+        }
+
+        modules_to_convert = config.modules_to_convert if self.pre_quantized else None
+        if modules_to_convert and type(module) is nn.Embedding and name.endswith(tuple(modules_to_convert)):
+            new_module = FP8Embedding(module.num_embeddings, module.embedding_dim, module.padding_idx)
+        elif name.endswith(".experts"):
+            has_gate, has_bias = getattr(module, "has_gate", True), getattr(module, "has_bias", False)
+            experts_class = use_experts_implementation(
+                experts_class=FP8Experts,
+                experts_interface=ALL_FP8_EXPERTS_FUNCTIONS,
+                has_bias=has_bias,
+                has_gate=has_gate,
+            )
+            experts_config = getattr(module, "config", self.text_config)
+            new_module = experts_class(
+                experts_config,
+                has_bias=has_bias,
+                has_gate=has_gate,
+                expert_dtype=config.expert_dtype,
+                swiglu_limit=getattr(module, "limit", None),
+                **kwargs,
+            )
+        elif type(module) is nn.Linear:
+            new_module = FP8Linear(module.in_features, module.out_features, has_bias=module.bias is not None, **kwargs)
+        elif isinstance(module, nn.Linear) and "GroupedLinear" in type(module).__name__:
+            new_module = FP8GroupedLinear(
+                module.in_features, module.out_features, module.n_groups, has_bias=module.bias is not None, **kwargs
+            )
+        else:
+            return None
+
+        new_module._hf_quantized_needs_local_tp = True  # ty: ignore[unresolved-attribute]
+        self.swapped_modules = getattr(self, "swapped_modules", []) + [(name, new_module)]
+        return new_module
+
+    def _process_model_after_weight_loading(self, model: "PreTrainedModel", **kwargs):
+        # A module is swapped to FP8 only when the plan says it is FP8, so a parameter still in full precision means
+        # the checkpoint did not quantize it (`ignore`, a partially quantized export...), and it runs in full precision
+        full_precision = [
+            name
+            for name, module in getattr(self, "swapped_modules", [])
+            if any(p.element_size() > 1 for p in module.parameters())
+        ]
+        if full_precision:
+            logger.warning_once(
+                f"{len(full_precision)} FP8 module(s) load full-precision weights, the checkpoint did not quantize "
+                f"them: they run in full precision, e.g. `{full_precision[0]}`."
+            )
         return model
 
-    def update_parallel_plan(self, model, plan):
+    def update_parallel_plan(self, model, parallel_plan):
         from ..distributed.parallel_utils import _get_parameter_plan, replace_layer_number_by_wildcard
 
-        super().update_parallel_plan(model, plan)
-        # Per-tensor scales (`activation_scale`, `weight_scale_inv` without blocks) are scalars, not sharded
-        scalars = {replace_layer_number_by_wildcard(n) for n, p in model.named_parameters() if p.ndim == 0}
-        plan.update({name: "replicate" for name in scalars if _get_parameter_plan(name, plan) is not None})
+        super().update_parallel_plan(model, parallel_plan)
+        # Per-tensor scales and the experts' per-expert `activation_scale`s are replicated
+        for name, param in model.named_parameters():
+            name = replace_layer_number_by_wildcard(name)
+            if (param.ndim == 0 or name.endswith("activation_scale")) and _get_parameter_plan(name, parallel_plan):
+                parallel_plan[name] = "replicate"
 
     def is_serializable(self):
         return True
@@ -170,25 +215,34 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
     def get_quantize_ops(self):
         from ..integrations.finegrained_fp8 import Fp8Quantize
 
-        return Fp8Quantize(self)
+        return Fp8Quantize(self.quantization_config)
 
-    serialized_names = {"weight": ["weight", "weight_scale_inv", "activation_scale"]}
+    serialized_names = {
+        "weight": "weight",
+        "weight_scale_inv": "weight",
+        "activation_scale": "weight",
+        "gate_up_proj": "gate_up_proj",
+        "gate_up_proj_scale_inv": "gate_up_proj",
+        "gate_up_proj_activation_scale": "gate_up_proj",
+        "down_proj": "down_proj",
+        "down_proj_scale_inv": "down_proj",
+        "down_proj_activation_scale": "down_proj",
+        "w13_weight": "w13_weight",
+        "w13_weight_scale": "w13_weight",
+        "w2_weight": "w2_weight",
+        "w2_weight_scale": "w2_weight",
+    }
 
     def get_load_operations(self):
-        from ..integrations.finegrained_fp8 import Fp8Dequantize
+        from ..integrations.finegrained_fp8 import Fp8Dequantize, Fp8Deserialize
 
-        return {"dequantize": Fp8Dequantize}
+        return {"deserialize": Fp8Deserialize, "dequantize": Fp8Dequantize}
 
-    def update_weight_conversions(self, weight_conversions, model):
-        from ..core_model_loading import WeightRenaming
-
-        # Some FP8 checkpoints ship per-block scales under `.scale` (e.g. DeepSeek-V4-Flash) or `.qscale_weight`
-        # (e.g. Mistral Large 4)
-        scale_renames = [
-            WeightRenaming(source_patterns=r"^(.+)\.scale", target_patterns=r"\1.weight_scale_inv"),
-            WeightRenaming(source_patterns=r"\.qscale_weight", target_patterns=".weight_scale_inv"),
-        ]
-        # Inkling2 has params ending with `.scale` which should not be renamed (e.g. `q_norm.scale`)
-        if model.config.model_type.startswith("inkling2"):
-            scale_renames = scale_renames[1:]
-        return scale_renames + super().update_weight_conversions(weight_conversions, model)
+    # Exceptions, for checkpoints that don't store our names (not a pattern for new formats): DeepSeek-V4-Flash's
+    # per-block `.scale`, Mistral Large 4's `.qscale_weight`, ModelOpt's names (and FP8 embeddings').
+    checkpoint_renames = {
+        "scale": "weight_scale_inv",
+        "qscale_weight": "weight_scale_inv",
+        "weight_scale": "weight_scale_inv",
+        "input_scale": "activation_scale",
+    }
