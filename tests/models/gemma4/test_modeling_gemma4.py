@@ -131,6 +131,11 @@ class Gemma4TextModelTest(CausalLMModelTest, unittest.TestCase):
 
         self.assertEqual(reloaded.sliding_window, config.sliding_window)
 
+    def test_sliding_window_can_be_disabled(self):
+        config = Gemma4TextConfig()
+        config.sliding_window = None
+        self.assertIsNone(config.sliding_window)
+
     @unittest.skip(
         "Gemma4 cannot use random inputs_embeds, as it needs to reverse them when input_ids is not provided"
     )
