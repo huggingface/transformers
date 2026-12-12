@@ -172,8 +172,8 @@ class BagelModelTest(VLMModelTest, unittest.TestCase):
 @require_torch_accelerator
 class BagelForConditionalGenerationIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     model_id = "ByteDance-Seed/BAGEL-7B-MoT"
-    # TODO: drop once https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT/discussions/29 (processor, chat template,
-    # generation config) is merged
+    # TODO: drop once https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT/discussions/29 (processor config and chat
+    # template) is merged
     revision = "refs/pr/29"
     bee_url = "https://huggingface.co/datasets/hf-internal-testing/fixtures_image_utils/resolve/main/bee.jpg"
     cats_url = (
