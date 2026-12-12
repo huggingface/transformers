@@ -40,3 +40,10 @@ class SkipListTest(unittest.TestCase):
 
         # A name still covers the names ending in it, as Hub skip-lists rely on
         self.assertFalse(should_convert_module("model.layers.0.mlp.shared_expert_gate", ["gate"]))
+
+        # ...and the layers inside a module whose name ends in it, as pre-quantized VLM skip-lists name `visual`
+        self.assertFalse(should_convert_module("model.visual.blocks.0.attn.qkv", ["visual"]))
+        self.assertFalse(should_convert_module("model.visual.merger.mlp.0", ["merger"]))
+        self.assertTrue(should_convert_module("model.language_model.layers.0.self_attn.q_proj", ["visual", "merger"]))
+        self.assertTrue(should_convert_module("model.visual.deepstack_merger_list.0.linear_fc1", ["merger"]))
+        self.assertTrue(should_convert_module("model.layers.10.mlp.up_proj", ["layers.1"]))
