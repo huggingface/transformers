@@ -28,7 +28,7 @@ from ...test_decision_head_common import DecisionHeadTesterMixin, render, tiny_q
 if is_torch_available():
     import torch
 
-    from transformers import AutoModelForDecision, JevaForDecision
+    from transformers import AutoModelForDecision, JevaForDecision, JevaProcessor
 
 
 class JevaModelTester:
@@ -84,18 +84,16 @@ class JevaForDecisionTest(DecisionHeadTesterMixin, unittest.TestCase):
 
     def test_training_loss_with_nullable_decisions(self):
         model = JevaForDecision(self.config).train()
-        first, second = self.decision_config.prepare_inputs(
-            {
-                "state": self.request["state"],
-                "questions": {
-                    "intent": {**self.request["questions"]["intent"], "allow_null": True},
-                    "urgency": {"type": "score", "criteria": ["Low", "Medium", "High"]},
-                },
+        processor = JevaProcessor(self.tokenizer, self.decision_config)
+        request = {
+            "state": self.request["state"],
+            "questions": {
+                "intent": {**self.request["questions"]["intent"], "allow_null": True},
+                "urgency": {"type": "score", "criteria": ["Low", "Medium", "High"]},
             },
-            self.tokenizer,
-        )
+        }
         targets = [[0.2, 0.3, 0.5], [0.0, 0.1, 0.3, 0.6]]
-        inputs = model.prepare_inputs_for_decision([first, second], targets=targets)
+        inputs = processor(request, targets=targets)
         outputs = model(**inputs, num_items_in_batch=3)
 
         first_candidates = torch.nn.functional.cross_entropy(outputs.logits[0, :2], torch.tensor(targets[0][1:]))

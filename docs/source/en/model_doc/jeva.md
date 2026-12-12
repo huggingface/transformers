@@ -28,7 +28,7 @@ python src/transformers/models/jeva/convert_jeva_weights_to_hf.py --checkpoint L
 To train a new head, initialize it on a pretrained text encoder:
 
 ```python
-from transformers import AutoModel, AutoTokenizer, JevaConfig, JevaForDecision, pipeline
+from transformers import AutoModel, AutoTokenizer, JevaConfig, JevaForDecision, JevaProcessor, pipeline
 
 repo = "Qwen/Qwen3-0.6B"
 encoder = AutoModel.from_pretrained(repo)
@@ -49,13 +49,13 @@ request = {
         "intent": {"type": "choice", "criteria": {"refund": None, "delivery": None}, "allow_null": True},
     },
 }
-prompts = model.decision_config.prepare_inputs(request, tokenizer)
-batch = model.prepare_inputs_for_decision(prompts, targets=[[0.2, 0.8, 0.0]])
+processor = JevaProcessor(tokenizer, model.decision_config)
+batch = processor(request, targets=[[0.2, 0.8, 0.0]])
 model.train()
 model(**batch).loss.backward()
 ```
 
-The helper right-pads states and options and reads the coverage flags from the questions. Training updates the encoder
+The processor right-pads states and options and reads the coverage flags from the questions. Training updates the encoder
 and head by default. When passing tensors directly, put null probability first in `labels` and supply `allow_null`
 to train coverage for selected decisions. If your `Trainer` dataset has an
 `allow_null` column, set `remove_unused_columns=False` to pass it through.
@@ -76,8 +76,14 @@ decide("My card was charged twice.", questions={
 
 [[autodoc]] JevaConfig
 
+## JevaProcessor
+
+[[autodoc]] JevaProcessor
+    - __call__
+    - render
+    - prepare_batch
+
 ## JevaForDecision
 
 [[autodoc]] JevaForDecision
-    - prepare_inputs_for_decision
     - forward

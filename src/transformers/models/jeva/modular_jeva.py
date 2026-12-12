@@ -29,6 +29,8 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...decision import DecisionConfig, DecisionMixin, Question, process_scores
+from ...decision.span_utils import DecisionSpanProcessor
+from ...feature_extraction_utils import BatchFeature
 from ...modeling_utils import PreTrainedModel
 from ...utils import ModelOutput, auto_docstring, can_return_tuple
 from ..auto import AutoConfig, AutoModel
@@ -386,17 +388,42 @@ class JevaForDecision(DecisionMixin, JevaPreTrainedModel):
             )
         return JevaDecisionOutput(loss=loss, logits=log_q, coverage_logits=coverage_logit)
 
-    def prepare_inputs_for_decision(
-        self,
+    @torch.no_grad()
+    def decide(self, input_ids, marks, decision_questions, decision_config=None, **kwargs):
+        """Return conditional option scores for a question rendered with the Jeva decision template."""
+        decision_config = decision_config or self.decision_config
+        inputs = JevaProcessor.prepare_batch(
+            [({"input_ids": input_ids, "marks": marks}, decision_questions)],
+            pad_token_id=self.config.get_text_config().pad_token_id or 0,
+        )
+        output = self(**inputs.to(self.device), return_dict=True)
+        scores = process_scores(decision_config, input_ids, marks, decision_questions, [output.logits[0]])
+        if decision_questions[0].allow_null:
+            scores = [
+                torch.cat(
+                    [
+                        F.logsigmoid(-output.coverage_logits),
+                        F.logsigmoid(output.coverage_logits) + _log_softmax(scores[0]),
+                    ]
+                )
+            ]
+        return scores
+
+
+class JevaProcessor(DecisionSpanProcessor):
+    """Prepare Jeva inputs from a tokenizer and a decision config."""
+
+    @staticmethod
+    def prepare_batch(
         prompts: Sequence[tuple[dict, list[Question]]],
         *,
         targets: Sequence[Sequence[float]] | None = None,
         max_state_length: int | None = None,
         max_option_length: int | None = None,
         truncation: str = "error",
-        pad_token_id: int | None = None,
+        pad_token_id: int = 0,
         option_chunk_size: int | None = None,
-    ) -> dict:
+    ) -> BatchFeature:
         """Right-pad states and flattened options for a batch of rendered Jeva prompts.
 
         Args:
@@ -410,17 +437,16 @@ class JevaForDecision(DecisionMixin, JevaPreTrainedModel):
                 Maximum length of each option span, in tokens.
             truncation (`str`, *optional*, defaults to `"error"`):
                 Use `"left"` or `"right"` to truncate overflowing spans on that side.
-            pad_token_id (`int`, *optional*):
-                Override the encoder's padding token ID.
+            pad_token_id (`int`, *optional*, defaults to 0):
+                Token ID used to right-pad states and options.
             option_chunk_size (`int`, *optional*):
                 Number of options to encode in each chunk.
         """
         if option_chunk_size is not None and option_chunk_size < 1:
             raise ValueError("option_chunk_size must be positive.")
 
-        spans = self._split_decision_spans(prompts, max_state_length, max_option_length, truncation)
+        spans = DecisionSpanProcessor._split_decision_spans(prompts, max_state_length, max_option_length, truncation)
         states, options, questions = zip(*spans)
-        pad_token_id = (self.config.text_config.pad_token_id or 0) if pad_token_id is None else pad_token_id
 
         def pad_segments(segments):
             ids = nn.utils.rnn.pad_sequence(segments, batch_first=True, padding_value=pad_token_id)
@@ -455,25 +481,7 @@ class JevaForDecision(DecisionMixin, JevaPreTrainedModel):
                 [question.allow_null for question in questions], dtype=torch.bool
             )
 
-        return batch
-
-    @torch.no_grad()
-    def decide(self, input_ids, marks, decision_questions, decision_config=None, **kwargs):
-        """Return conditional option scores for a question rendered with the Jeva decision template."""
-        decision_config = decision_config or self.decision_config
-        inputs = self.prepare_inputs_for_decision([({"input_ids": input_ids, "marks": marks}, decision_questions)])
-        output = self(**{key: value.to(self.device) for key, value in inputs.items()}, return_dict=True)
-        scores = process_scores(decision_config, input_ids, marks, decision_questions, [output.logits[0]])
-        if decision_questions[0].allow_null:
-            scores = [
-                torch.cat(
-                    [
-                        F.logsigmoid(-output.coverage_logits),
-                        F.logsigmoid(output.coverage_logits) + _log_softmax(scores[0]),
-                    ]
-                )
-            ]
-        return scores
+        return BatchFeature(data=batch)
 
 
-__all__ = ["JevaConfig", "JevaForDecision", "JevaPreTrainedModel"]
+__all__ = ["JevaProcessor", "JevaConfig", "JevaForDecision", "JevaPreTrainedModel"]
