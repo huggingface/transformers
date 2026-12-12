@@ -260,6 +260,15 @@ def _build_checkpoint_conversion_mapping():
             ),
             WeightRenaming(source_patterns=r"^vit", target_patterns="model.vision_tower"),
         ],
+        "bagel": [
+            WeightRenaming(r"^language_model\.lm_head\.", "lm_head."),
+            WeightRenaming(r"^language_model\.model\.", "model.language_model."),
+            WeightRenaming(r"^vit_model\.vision_model\.embeddings\.", "model.vision_tower.embeddings."),
+            WeightRenaming(r"^vit_model\.vision_model\.encoder\.layers\.", "model.vision_tower.layers."),
+            WeightRenaming(r"^vit_model\.vision_model\.post_layernorm\.", "model.vision_tower.post_layernorm."),
+            WeightRenaming(r"^connector\.fc1\.", "model.multi_modal_projector.linear_1."),
+            WeightRenaming(r"^connector\.fc2\.", "model.multi_modal_projector.linear_2."),
+        ],
         # Cosmos3 Edge's composite checkpoint stores its dense reasoner text tower as conventional attention + MLP
         # blocks. The visual/projector tensors already use their native module names and intentionally need no mapping.
         "cosmos3_edge": [

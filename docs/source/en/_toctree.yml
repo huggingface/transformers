@@ -1357,6 +1357,8 @@
         title: AudioFlamingo3
       - local: model_doc/aya_vision
         title: AyaVision
+      - local: model_doc/bagel
+        title: BAGEL
       - local: model_doc/blip
         title: BLIP
       - local: model_doc/blip-2
