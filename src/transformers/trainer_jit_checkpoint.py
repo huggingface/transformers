@@ -69,6 +69,7 @@ class CheckpointManager:
                 os.remove(sentinel_file)
                 logger.info("Sentinel marker file removed")
 
+            self.trainer._jit_checkpoint_saved = True
             logger.info("Immediate JIT checkpoint completed successfully")
 
         except Exception as e:
