@@ -10,13 +10,30 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     GenerationConfig,
+    LlamaConfig,
+    LlamaForCausalLM,
     pipeline,
 )
 from transformers.generation.candidate_generator import (
     AssistantToTargetTranslator,
     AssistantVocabTranslatorCache,
+    AssistedCandidateGenerator,
     UniversalSpeculativeDecodingGenerator,
 )
+from transformers.generation.logits_process import (
+    EpsilonLogitsWarper,
+    EtaLogitsWarper,
+    LogitNormalization,
+    LogitsProcessorList,
+    MinLengthLogitsProcessor,
+    MinPLogitsWarper,
+    RepetitionPenaltyLogitsProcessor,
+    TemperatureLogitsWarper,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
+    TypicalLogitsWarper,
+)
+from transformers.generation.utils import GenerationMixin
 from transformers.testing_utils import require_torch, torch_device
 
 
@@ -342,3 +359,131 @@ class TestUniversalSpeculativeDecoding(unittest.TestCase):
 
         # Assert that the outputs match
         cls.assertEqual(usd_text, vanilla_text)
+
+
+@require_torch
+class TestAssistedCandidateGeneratorWarpers(unittest.TestCase):
+    def _tiny_models(self):
+        config = LlamaConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=64,
+            eos_token_id=2,
+            pad_token_id=0,
+            bos_token_id=1,
+        )
+        torch.manual_seed(0)
+        target_model = LlamaForCausalLM(config).to(torch_device).eval()
+        assistant_model = LlamaForCausalLM(config).to(torch_device).eval()
+        return target_model, assistant_model
+
+    def test_assisted_generation_does_not_duplicate_sampling_warpers(self):
+        target_model, assistant_model = self._tiny_models()
+        recorded: list[list[type]] = []
+        original_get_logits_processor = GenerationMixin._get_logits_processor
+
+        def spy_get_logits_processor(model_self, *args, **kwargs):
+            processors = original_get_logits_processor(model_self, *args, **kwargs)
+            recorded.append([type(p) for p in processors])
+            return processors
+
+        input_ids = torch.tensor([[1, 4, 5]], dtype=torch.long, device=torch_device)
+        with unittest.mock.patch.object(GenerationMixin, "_get_logits_processor", spy_get_logits_processor):
+            target_model.generate(
+                input_ids,
+                assistant_model=assistant_model,
+                do_sample=True,
+                temperature=0.7,
+                top_k=10,
+                top_p=0.8,
+                min_p=0.05,
+                typical_p=0.9,
+                epsilon_cutoff=0.01,
+                eta_cutoff=0.01,
+                renormalize_logits=True,
+                repetition_penalty=1.1,
+                eos_token_id=-1,
+                max_new_tokens=3,
+            )
+
+        self.assertGreaterEqual(len(recorded), 2)
+        expected_types = [
+            RepetitionPenaltyLogitsProcessor,
+            TemperatureLogitsWarper,
+            TopKLogitsWarper,
+            TopPLogitsWarper,
+            MinPLogitsWarper,
+            TypicalLogitsWarper,
+            EpsilonLogitsWarper,
+            EtaLogitsWarper,
+            LogitNormalization,
+        ]
+        for proc_types in recorded:
+            for cls in expected_types:
+                self.assertEqual(
+                    proc_types.count(cls),
+                    1,
+                    f"Expected {cls.__name__} once, got processor list {proc_types}",
+                )
+
+    def test_assisted_generation_applies_temperature_once_to_assistant_scores(self):
+        _, assistant_model = self._tiny_models()
+        input_ids = torch.tensor([[1, 4, 5]], dtype=torch.long, device=torch_device)
+        temperature = 0.5
+        assistant_model.generation_config.num_assistant_tokens = 1
+        assistant_model.generation_config.num_assistant_tokens_schedule = "constant"
+
+        gen_config = GenerationConfig(
+            do_sample=True,
+            temperature=temperature,
+            min_length=0,
+            max_length=10,
+            eos_token_id=-1,
+            pad_token_id=0,
+        )
+        initial_processors = LogitsProcessorList([TemperatureLogitsWarper(temperature)])
+        generator = AssistedCandidateGenerator(
+            input_ids=input_ids,
+            assistant_model=assistant_model,
+            generation_config=gen_config,
+            model_kwargs={},
+            logits_processor=initial_processors,
+        )
+
+        with torch.no_grad():
+            raw_logits = assistant_model(input_ids).logits[:, -1, :].float()
+            _, candidate_logits = generator.get_candidates(input_ids)
+
+        expected_scaled = raw_logits / temperature
+        torch.testing.assert_close(candidate_logits[:, 0, :], expected_scaled, rtol=1e-4, atol=1e-4)
+
+    def test_assisted_candidate_generator_keeps_custom_warper_when_flag_unset(self):
+        assistant_model = MagicMock(device=torch_device)
+        assistant_model.generation_config = GenerationConfig()
+        assistant_model.config.is_encoder_decoder = False
+
+        custom_temp = TemperatureLogitsWarper(0.5)
+        processors = LogitsProcessorList([MinLengthLogitsProcessor(2, eos_token_id=2), custom_temp])
+        # When temperature=1.0, assistant_model._get_logits_processor will not build TemperatureLogitsWarper.
+        gen_unset = AssistedCandidateGenerator(
+            input_ids=torch.tensor([[1, 2]], device=torch_device),
+            assistant_model=assistant_model,
+            generation_config=GenerationConfig(do_sample=True, temperature=1.0, max_length=20),
+            model_kwargs={},
+            logits_processor=processors,
+        )
+        self.assertEqual([type(p) for p in gen_unset.logits_processor], [TemperatureLogitsWarper])
+
+        # When temperature=0.7, assistant_model._get_logits_processor rebuilds it, so strip the copy.
+        gen_set = AssistedCandidateGenerator(
+            input_ids=torch.tensor([[1, 2]], device=torch_device),
+            assistant_model=assistant_model,
+            generation_config=GenerationConfig(do_sample=True, temperature=0.7, max_length=20),
+            model_kwargs={},
+            logits_processor=processors,
+        )
+        self.assertEqual(gen_set.logits_processor, [])
