@@ -1404,7 +1404,7 @@ if is_sagemaker_mp_enabled():
     def smp_forward_backward(model, inputs, gradient_accumulation_steps=1):
         outputs = model(**inputs)
         loss = outputs["loss"] if isinstance(outputs, dict) else outputs[0]
-        loss /= gradient_accumulation_steps
+        loss = loss / gradient_accumulation_steps
         model.backward(loss)
         return loss
 
