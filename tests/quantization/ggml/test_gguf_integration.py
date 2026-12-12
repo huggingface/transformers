@@ -65,6 +65,39 @@ class GgufDequantizeTest(unittest.TestCase):
                 # `equal_nan`: a random scale can be a NaN, and both sides must produce the same one
                 self.assertTrue(np.array_equal(ours, theirs.reshape(-1)[: ours.size], equal_nan=True))
 
+    @require_gguf
+    def test_reads_mxfp4_experts(self):
+        """llama.cpp's MXFP4_MOE files store every expert tensor as MXFP4 (ggml type 39)."""
+        import numpy as np
+        from gguf import GGMLQuantizationType, GGUFWriter
+        from gguf.quants import dequantize as reference
+        from gguf.quants import quantize
+
+        from transformers.integrations.gguf.dequant import dequantize
+        from transformers.integrations.gguf.reader import GgufHeader, load_gguf_state_dict
+
+        name = "blk.0.ffn_down_exps.weight"
+        weight = torch.randn(2, 8, 64, generator=torch.Generator().manual_seed(0)).numpy() * 0.02
+        packed = quantize(weight, GGMLQuantizationType.MXFP4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/experts.gguf"
+            writer = GGUFWriter(path, "qwen35moe")
+            writer.add_tensor(name, packed, raw_dtype=GGMLQuantizationType.MXFP4)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+
+            header = GgufHeader.from_file(path)
+            self.assertEqual(header.ggml_types, {name: GGMLQuantizationType.MXFP4})
+            self.assertTrue(header.has_quantized_weights)
+            state_dict = load_gguf_state_dict(header)
+            blocks = state_dict[name][...]
+            del state_dict  # the file stays mapped while a view of it is alive
+        self.assertEqual(tuple(blocks.shape), (2, 8, 34))
+        ours = dequantize(blocks.reshape(-1), GGMLQuantizationType.MXFP4, torch.float32).reshape(weight.shape)
+        self.assertTrue(np.array_equal(ours.numpy(), reference(packed, GGMLQuantizationType.MXFP4)))
+
 
 class GgufTokenizerTesterMixin:
     """A tokenizer built from a GGUF file's metadata is the one the reference repo ships.

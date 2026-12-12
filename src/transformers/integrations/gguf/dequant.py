@@ -24,6 +24,7 @@ GGML_Q4_0, GGML_Q4_1, GGML_Q8_0 = 2, 3, 8
 GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K = 10, 11, 12, 13, 14
 GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ3_XXS, GGML_IQ1_S = 16, 17, 18, 19
 GGML_IQ4_NL, GGML_IQ3_S, GGML_IQ2_S, GGML_IQ4_XS, GGML_IQ1_M = 20, 21, 22, 23, 29
+GGML_MXFP4 = 39
 
 # ggml type id -> (elements per block, bytes per block)
 GGML_BLOCK = {
@@ -44,6 +45,7 @@ GGML_BLOCK = {
     GGML_IQ2_S: (256, 82),
     GGML_IQ4_XS: (256, 136),
     GGML_IQ1_M: (256, 56),
+    GGML_MXFP4: (32, 17),
 }
 
 
@@ -71,10 +73,13 @@ GGML_NAME = {
     GGML_IQ2_S: "IQ2_S",
     GGML_IQ4_XS: "IQ4_XS",
     GGML_IQ1_M: "IQ1_M",
+    GGML_MXFP4: "MXFP4",
 }
 
 # The 16 levels an IQ4 nibble indexes, shared by IQ4_NL and IQ4_XS (ggml's `kvalues_iq4nl`).
 _IQ4_LEVELS = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+# The 16 E2M1 values an MXFP4 nibble indexes, doubled so they are integers (ggml's `kvalues_mxfp4`).
+_MXFP4_LEVELS = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
 
 
 def dequantize(data: torch.Tensor, ggml_type: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
@@ -199,6 +204,16 @@ def _dequant_iq4_xs(blocks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 
     nibbles = _shifted(blocks[:, 8:136], (0, 4), 16).reshape(-1, 8, 32) & 0xF
     return ((d.to(dtype) * scale)[..., None] * _iq4_levels(nibbles, dtype)).reshape(blocks.shape[0], -1)
+
+
+def _dequant_mxfp4(blocks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    # The scale is a bare E8M0 exponent, halved for the doubled levels: 2 ** (e - 128). Built from its
+    # float32 bits like ggml's `ggml_e8m0_to_fp32_half`, since e = 0 and e = 1 give subnormals.
+    e = blocks[:, :1].to(torch.int32)
+    bits = torch.where(e < 2, torch.full_like(e, 0x00200000) << e, (e - 1) << 23)
+    nibbles = _shifted(blocks[:, 1:17], (0, 4), 16).reshape(-1, 32) & 0xF
+    levels = torch.tensor(_MXFP4_LEVELS, device=blocks.device, dtype=dtype)
+    return bits.view(torch.float32).to(dtype) * levels[nibbles.long()]
 
 
 # The fixed codebooks the IQ types index. An IQ block stores indices rather than values: each names a
@@ -687,4 +702,5 @@ _DEQUANT = {
     GGML_IQ2_S: _dequant_iq2_s,
     GGML_IQ1_M: _dequant_iq1_m,
     GGML_IQ4_XS: _dequant_iq4_xs,
+    GGML_MXFP4: _dequant_mxfp4,
 }
