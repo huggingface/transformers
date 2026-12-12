@@ -156,7 +156,12 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
             )
             experts_config = getattr(module, "config", self.text_config)
             new_module = experts_class(
-                experts_config, has_bias=has_bias, has_gate=has_gate, expert_dtype=config.expert_dtype, **kwargs
+                experts_config,
+                has_bias=has_bias,
+                has_gate=has_gate,
+                expert_dtype=config.expert_dtype,
+                swiglu_limit=getattr(module, "limit", None),
+                **kwargs,
             )
         elif type(module) is nn.Linear:
             new_module = FP8Linear(module.in_features, module.out_features, has_bias=module.bias is not None, **kwargs)

@@ -441,6 +441,8 @@ class Transpose(ConversionOps):
 class Conv3dToLinear(ConversionOps):
     """Conv3d weights → flattened Linear layout."""
 
+    skip_components: tuple[str, ...] = ("bias",)
+
     def __init__(self, in_channels: int, kernel_size: tuple[int, int, int]):
         self.in_channels = in_channels
         self.kernel_size = kernel_size
@@ -480,6 +482,8 @@ class Conv3dToLinear(ConversionOps):
 
 class LinearToConv3d(ConversionOps):
     """Flattened Linear weights → Conv3d layout."""
+
+    skip_components: tuple[str, ...] = ("bias",)
 
     def __init__(self, in_channels: int, kernel_size: tuple[int, int, int]):
         self.in_channels = in_channels
@@ -1814,24 +1818,47 @@ def convert_and_load_state_dict_in_model(
 
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     # Known leaf -> canonical leaf (`weight`, `bias`, plus quantizer `serialized_names`)
-    variants = {"weight": "weight", "bias": "weight"}
-    if hf_quantizer is not None:
-        variants.update(getattr(hf_quantizer, "serialized_names", {}))
+    quantizer_variants = getattr(hf_quantizer, "serialized_names", {}) if hf_quantizer is not None else {}
+    variants = {"weight": "weight", "bias": "weight", **quantizer_variants}
     multi_dot = tuple(sorted((k for k in variants if "." in k), key=len, reverse=True))
 
     for original_key, tensor in state_dict:
         # 1. Model renamings first
         key = apply_renamings(original_key, renamings)
-        # 2. Split leaf -> canonical key + component (`bias`, `_scale_inv`, `.absmax`, ...)
-        canonical_key, component = split_variant(key, variants, multi_dot)
-        # 3. Match at most one WeightConverter + adjust `base_model_prefix`
-        renamed_key, source_pattern = rename_source_key(
-            canonical_key, [], converters, base_model_prefix, meta_model_state_dict
-        )
+        # 2. Match explicit converter on `key` first (e.g. `.in_proj_bias`); else split leaf variant
+        renamed_key, source_pattern = rename_source_key(key, [], converters, base_model_prefix, meta_model_state_dict)
+        component = ""
+        if source_pattern is None:
+            canonical_key, component = split_variant(key, variants, multi_dot)
+            # 3. Match at most one WeightConverter + adjust `base_model_prefix`
+            renamed_key, source_pattern = rename_source_key(
+                canonical_key, [], converters, base_model_prefix, meta_model_state_dict
+            )
 
         # Resolve concrete serialized param (e.g. `.bias`, `gate_up_proj_scale`, `gate_up_proj_blocks`)
         resolved = resolve_leaf(renamed_key, component)
+        if base_model_prefix is not None and resolved not in meta_model_state_dict:
+            prefix_dot = f"{base_model_prefix}."
+            if renamed_key.startswith(prefix_dot) and resolved[len(prefix_dot) :] in meta_model_state_dict:
+                renamed_key, resolved = renamed_key[len(prefix_dot) :], resolved[len(prefix_dot) :]
+            elif f"{prefix_dot}{resolved}" in meta_model_state_dict:
+                renamed_key, resolved = f"{prefix_dot}{renamed_key}", f"{prefix_dot}{resolved}"
+        # Keep unmatched `bias` on its own key (unless a quantizer like SINQ explicitly bundles `bias`)
+        # so a renamed bias (e.g. `fusion_mapping`) never creates an empty placeholder at `.weight`.
+        if source_pattern is None and component == "bias" and "bias" not in quantizer_variants:
+            renamed_key, component = resolved, ""
         meta_key = resolved if resolved in meta_model_state_dict else renamed_key
+
+        if (
+            renamed_key not in meta_model_state_dict
+            and meta_key not in meta_model_state_dict
+            and original_key in meta_model_state_dict
+        ):
+            renamed_key, source_pattern = rename_source_key(
+                original_key, [], [], base_model_prefix=base_model_prefix, meta_state_dict=meta_model_state_dict
+            )
+            component = ""
+            meta_key = renamed_key
 
         # 4. Collect into 3-level converter (`component -> pattern -> list`)
         if meta_key in meta_model_state_dict:
@@ -1961,8 +1988,11 @@ def revert_weight_conversion(
     conversion_mapping: dict[str, WeightRenaming | WeightConverter] = {}
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
-        key, component = split_variant(original_key, variants, multi_dot)
-        renamed_key, source_pattern = apply_converters(key, converters)
+        renamed_key, source_pattern = apply_converters(original_key, converters)
+        key, component = original_key, ""
+        if source_pattern is None:
+            key, component = split_variant(original_key, variants, multi_dot)
+            renamed_key, source_pattern = apply_converters(key, converters)
         if source_pattern is not None:
             if renamed_key not in conversion_mapping:
                 conv = deepcopy(pattern_to_converter[source_pattern])

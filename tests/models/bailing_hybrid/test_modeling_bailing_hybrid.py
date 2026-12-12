@@ -201,7 +201,7 @@ class BailingHybridModelTest(CausalLMModelTest, unittest.TestCase):
             torch.testing.assert_close(output, torch.full_like(output, [6.25, 15.71222][i]))
 
         quantizer = FineGrainedFP8HfQuantizer(FineGrainedFP8Config())
-        quantizer._process_model_before_weight_loading(model)
+        quantizer.preprocess_model(model)
         for i, layer in enumerate(model.model.layers):
             self.assertIsInstance(layer.mlp.experts, FP8Experts)
             torch.testing.assert_close(layer.mlp.experts._apply_gate(gate_up), expected[i : i + 1])
@@ -226,7 +226,7 @@ class BailingHybridModelTest(CausalLMModelTest, unittest.TestCase):
         with torch.device("meta"):
             model = BailingHybridForCausalLM(fp8_config)
         quantizer = FineGrainedFP8HfQuantizer(FineGrainedFP8Config.from_dict(fp8_config.quantization_config))
-        quantizer._process_model_before_weight_loading(model)
+        quantizer.preprocess_model(model)
 
         linear_attention = model.model.layers[0].self_attn
         full_attention = model.model.layers[1].self_attn
