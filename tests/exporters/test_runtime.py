@@ -90,6 +90,77 @@ def _decompose_static_decode(model, prompt):
     )["decode"]
 
 
+@require_torch
+@require_executorch
+@pytest.mark.executorch_export_test
+def test_executorch_minimax_prefill_block_bounds(tmp_path):
+    from executorch.exir import to_edge_transform_and_lower
+    from executorch.runtime import Runtime
+
+    from transformers import MiniMaxM3VLTextConfig, MiniMaxM3VLTextModel
+    from transformers.exporters import ExecutorchConfig, ExecutorchExporter, ExportedModel
+    from transformers.exporters.utils import apply_fx_node_fixes, apply_patches
+
+    torch.manual_seed(0)
+    config = MiniMaxM3VLTextConfig(
+        vocab_size=64,
+        bos_token_id=1,
+        eos_token_id=2,
+        hidden_size=32,
+        dense_intermediate_size=64,
+        num_hidden_layers=1,
+        layer_types=["indexed_attention"],
+        mlp_layer_types=["dense"],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        rotary_dim=8,
+        rope_parameters={"rope_type": "default", "partial_rotary_factor": 0.5},
+        index_n_heads=1,
+        index_head_dim=8,
+        index_block_size=128,
+        index_topk_blocks=2,
+        attn_implementation="eager",
+        use_cache=False,
+    )
+    model = MiniMaxM3VLTextModel(config).eval()
+    blocks = torch.export.Dim("blocks", min=2, max=4)
+    seq = config.index_block_size * blocks
+    profile = ExecutorchConfig(dynamic_shapes={"input_ids": {1: seq}, "attention_mask": {1: seq}})
+    input_ids = torch.randint(config.vocab_size, (1, 384))
+    inputs = {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
+
+    with torch.no_grad():
+        exported = ExecutorchExporter().export(model, inputs, config=profile)
+        exported.save_pretrained(tmp_path)
+        loaded = ExportedModel.from_pretrained(tmp_path)
+        assert loaded.program.metadata("forward").input_tensor_meta(0).sizes() == (1, 512)
+
+        for length, bucket in ((256, 256), (384, 384), (512, 512), (317, 384)):
+            ids = torch.randint(config.vocab_size, (1, length))
+            padding = (0, bucket - length)
+            padded = torch.nn.functional.pad(ids, padding)
+            mask = torch.nn.functional.pad(torch.ones_like(ids), padding)
+            actual = loaded(input_ids=padded, attention_mask=mask).last_hidden_state
+            expected = model(input_ids=ids).last_hidden_state
+            torch.testing.assert_close(actual[:, :length], expected, atol=1e-4, rtol=1e-4)
+
+        # Repeat the capture with the same operator rewrites, then lower using native ExecuTorch bounds.
+        with apply_patches("executorch"), apply_patches("executorch.xnnpack"):
+            program = torch.export.export(
+                model, (), kwargs=inputs, dynamic_shapes=profile.dynamic_shapes, strict=False
+            )
+        (topk,) = program.graph.find_nodes(op="call_function", target=torch.ops.aten.topk.default)
+        num_blocks = topk.args[0].meta["val"].shape[-1]
+        assert program.range_constraints[num_blocks.node.expr].upper == 4
+        # ExecuTorch 1.4.1 needs the sym_min in top-k rewritten before edge verification.
+        apply_fx_node_fixes("executorch", program.graph_module)
+        portable = to_edge_transform_and_lower(program).to_executorch()
+        runtime = Runtime.get().load_program(portable.buffer)
+        (actual,) = runtime.load_method("forward").execute([input_ids, inputs["attention_mask"]])
+        torch.testing.assert_close(actual, model(**inputs).last_hidden_state, atol=1e-4, rtol=1e-4)
+
+
 @slow
 @require_torch
 class ExportedDecodeRuntimeTest(unittest.TestCase):

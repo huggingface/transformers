@@ -171,6 +171,9 @@ class ExecutorchConfig(DynamoConfig):
 
     Inherits all fields from [`DynamoConfig`] (`dynamic`, `strict`,
     `dynamic_shapes`, `prefer_deferred_runtime_asserts_over_guards`).
+    Pass bounded dimensions in `dynamic_shapes` to specify the input capacity for memory planning.
+    For an axis that varies in whole blocks, see the
+    [block-aligned prefill example](../exporters#block-aligned-prefill-with-executorch).
 
     Args:
         backend (`str`, *optional*, defaults to `"xnnpack"`):
