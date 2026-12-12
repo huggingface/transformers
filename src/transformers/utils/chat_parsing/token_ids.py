@@ -29,6 +29,9 @@ from ..chat_template_utils import _get_control_token_patterns
 # the parser's output. A noncharacter, which Unicode reserves for internal use, so model output doesn't contain it.
 MARKER = "\ufdd2"
 
+# The latest ids decoding a delta resumes from, when it must decode text the caller already decoded
+_CONTEXT_IDS = 8
+
 
 @lru_cache
 def _control_token_prefixes(control_tokens: tuple[str, ...]) -> frozenset[str]:
@@ -69,15 +72,31 @@ class TokenIdDecoder:
         }
         self._control_tokens_re, _ = _get_control_token_patterns(control_tokens)
         self._prefixes = _control_token_prefixes(control_tokens)
+        self._first_chars = {token[0] for token in control_tokens}
         self._longest_prefix = max(map(len, self._prefixes), default=0)
         self._backend = tokenizer.backend_tokenizer
         self._stream = DecodeStream(skip_special_tokens=False)
         self._pending: list[int] = []  # ids `DecodeStream` holds back as an incomplete character
         self._tail = ""  # text held back as a possible control-token spelling
+        self._context: list[int] = []  # the latest ids
 
-    def feed(self, token_ids: list[int]) -> str:
+    def feed(self, token_ids: list[int], decoded: str | None = None) -> str:
         """Decode the next token ids, and return the text they add for the parser. It can be empty while text is held
-        back, either as an incomplete character or as the possible start of a spelled-out control token."""
+        back, either as an incomplete character or as the possible start of a spelled-out control token.
+
+        `decoded` is the text the caller already decoded from these ids, with special tokens. The ids then only tell
+        which control tokens were generated as ids, and are decoded again only when a delta mixes control tokens with
+        other tokens."""
+        context, self._context = self._context, (self._context + token_ids)[-_CONTEXT_IDS:]
+        if decoded is not None:
+            self._pending = []  # the caller's decoding holds back incomplete characters itself
+            generated = [spelling for token_id in token_ids if (spelling := self._control_token_ids.get(token_id))]
+            if not generated:
+                return self._defuse(decoded)
+            if len(token_ids) == 1:
+                # Decoding a control token also releases any incomplete character held back before it
+                return self._defuse(decoded.removesuffix(generated[0]), final=True) + generated[0]
+            self._stream, self._pending = DecodeStream(ids=context, skip_special_tokens=False), []
         new_text = []
         for is_control, run in groupby(token_ids, self._control_token_ids.__contains__):
             if is_control:
@@ -107,6 +126,8 @@ class TokenIdDecoder:
     def _defuse(self, text: str, final: bool = False) -> str:
         """Defuse control-token spellings in `text`, holding back a tail that could still become one unless `final`."""
         text, self._tail = self._tail + text, ""
+        if not any(character in text for character in self._first_chars):
+            return text  # no control token or part of one
         if not final:
             held = next(
                 (

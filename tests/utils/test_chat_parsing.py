@@ -25,6 +25,8 @@ import re
 import tempfile
 import unittest
 
+from tokenizers.decoders import DecodeStream
+
 from transformers import AutoTokenizer
 from transformers.testing_utils import get_tests_dir, require_torch
 from transformers.utils.chat_parsing import ResponseParser, parse_response
@@ -2346,6 +2348,14 @@ class TokenIdParsingTest(unittest.TestCase):
                 for token_id in generation:
                     parser.feed([token_id])
                 self.assertEqual(parser.finalize()[0], parsed)
+                # Token ids the caller already decoded, in deltas of one or several tokens
+                stream = DecodeStream(skip_special_tokens=False)
+                texts = [stream.step(self.tokenizer.backend_tokenizer, i) or "" for i in generation]
+                for size in (1, 3):
+                    parser = ResponseParser(template, prefix=prompt, tokenizer=self.tokenizer)
+                    for start in range(0, len(generation), size):
+                        parser.feed(generation[start : start + size], decoded="".join(texts[start : start + size]))
+                    self.assertEqual(parser.finalize()[0], parsed)
                 # Parsing the decoded text either gets these wrong or fails
                 with contextlib.suppress(ValueError):
                     decoded = parse_response(self.tokenizer.decode(generation), template, prefix="<|start|>assistant")
