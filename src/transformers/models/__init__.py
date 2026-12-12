@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from .chameleon import *
     from .chinese_clip import *
     from .chmv2 import *
+    from .chronos2 import *
     from .clap import *
     from .clip import *
     from .clipseg import *
