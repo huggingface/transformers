@@ -20,11 +20,17 @@ import asyncio
 import itertools
 import json
 import multiprocessing
+import os
 import queue
+import secrets
+import socket
 import threading
+import time
 from collections.abc import Callable
 from functools import cached_property, partial
-from typing import TYPE_CHECKING, Any
+from multiprocessing.connection import Connection
+from multiprocessing.connection import wait as wait_connections
+from typing import TYPE_CHECKING, Any, cast
 
 from huggingface_hub import CacheNotFound
 
@@ -75,6 +81,33 @@ logger = logging.get_logger(__name__)
 METAL_FLASH_ATTN = "kernels-community/metal-flash-sdpa"
 
 
+def _find_local_rendezvous() -> tuple[str, int]:
+    """Find a free loopback `(host, port)` for `torch.distributed` rendezvous, preferring IPv4 with IPv6 fallback."""
+    last_error: OSError | None = None
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                sock.bind((host, 0))
+                return host, int(sock.getsockname()[1])
+        except OSError as error:
+            last_error = error
+    raise RuntimeError(f"Could not bind a local rendezvous port on IPv4 or IPv6: {last_error}") from last_error
+
+
+def _terminate_processes(processes: list[multiprocessing.process.BaseProcess], timeout: float = 5.0) -> None:
+    """Terminate `processes` cleanly and kill any survivors after `timeout` seconds."""
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+    deadline = time.monotonic() + timeout
+    for process in processes:
+        process.join(max(0.0, deadline - time.monotonic()))
+    for process in processes:
+        if process.is_alive():
+            process.kill()
+            process.join()
+
+
 class EngineClient:
     """
     A model, as handlers use it: its config and processor here, its weights in a process of its own (the engine).
@@ -116,7 +149,7 @@ class EngineClient:
         self.requests_queue: Any = None
         self.results_queue: Any = None
         self.api_server_id = 0
-        self.managed_process: multiprocessing.process.BaseProcess | None = None
+        self.managed_processes: list[multiprocessing.process.BaseProcess] = []
         self.is_dead = False
         self.fatal_error: str | None = None
         # The requests in progress, by id: the future of their result, and the streamer of those that stream
@@ -138,18 +171,33 @@ class EngineClient:
             self.requests_queue, self.results_queue, self.api_server_id = connection
             self._start_reading_results()
 
+    @property
+    def managed_process(self) -> multiprocessing.process.BaseProcess | None:
+        """Rank 0 engine process, or `None` if no engine process is managed by this client."""
+        return self.managed_processes[0] if self.managed_processes else None
+
+    @managed_process.setter
+    def managed_process(self, process: multiprocessing.process.BaseProcess | None) -> None:
+        self.managed_processes = [] if process is None else [process]
+
     def start(self, on_progress: Callable[[dict], None] | None = None) -> None:
-        """Starts the model's process if it isn't running, and waits for the model to load."""
+        """Starts the model's process(es) if not running, and waits for the model to load."""
         with self._lock:
             if self.process_running:
                 return
             if self.is_dead:
                 raise EngineDeadError(self.fatal_error)
-            process, requests, results = self.start_process(
-                self.model_id, self.loader, self.generation_state, on_progress=on_progress
-            )
+            if self.loader.is_distributed is True:
+                processes, requests, results = self.start_processes(
+                    self.model_id, self.loader, self.generation_state, on_progress=on_progress
+                )
+            else:
+                process, requests, results = self.start_process(
+                    self.model_id, self.loader, self.generation_state, on_progress=on_progress
+                )
+                processes = [process]
             self.requests_queue, self.results_queue = requests, results[0]
-            self.managed_process = process
+            self.managed_processes = processes
             self._start_reading_results()
             if self._loop is not None:  # its idle timer starts now, for a model no request comes to
                 self._loop.call_soon_threadsafe(self._schedule_idle_shutdown)
@@ -180,14 +228,15 @@ class EngineClient:
         return self._send_streaming_request("submit", (function, args))
 
     def shutdown(self, reason: str = "The model's process stopped.") -> None:
-        """Stops the model's process, if this client manages it. Its requests in progress fail with `reason`."""
-        process = self.managed_process
-        if process is None:  # not started, stopped already, or managed externally
+        """Stops the model's process(es), if this client manages them. Its requests in progress fail with `reason`."""
+        processes = list(self.managed_processes)
+        if not processes:  # not started, stopped already, or managed externally
             return
 
-        self.managed_process = None
+        self.managed_processes = []
         self._shutdown_requested.set()
-        self.requests_queue.cancel_join_thread()
+        if self.requests_queue is not None:
+            self.requests_queue.cancel_join_thread()
         error = EngineDeadError(reason) if self.is_dead else RuntimeError(reason)
 
         def fail_all_requests() -> None:
@@ -200,13 +249,18 @@ class EngineClient:
             self._loop.call_soon_threadsafe(self._cancel_idle_shutdown)
 
         self._lock.acquire()
-        process.terminate()
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
 
         def release_once_exited() -> None:
-            process.join(5)
-            if process.is_alive():  # it ignored SIGTERM
-                process.kill()
-                process.join()
+            deadline = time.monotonic() + 5.0
+            for process in processes:
+                process.join(max(0.0, deadline - time.monotonic()))
+            for process in processes:
+                if process.is_alive():  # it ignored SIGTERM
+                    process.kill()
+                    process.join()
             self._lock.release()
 
         threading.Thread(target=release_once_exited, daemon=True).start()
@@ -275,7 +329,7 @@ class EngineClient:
         process is alive when this client manages it; with several API servers, the supervisor watches it instead (see
         `Serve.run_api_servers`). It stops with `shutdown`.
         """
-        process, shutdown_requested = self.managed_process, threading.Event()
+        processes, shutdown_requested = list(self.managed_processes), threading.Event()
         self._shutdown_requested = shutdown_requested
 
         def read_results(results_queue) -> None:
@@ -306,8 +360,10 @@ class EngineClient:
                 except queue.Empty:
                     if shutdown_requested.is_set():
                         return
-                    if process is not None and not process.is_alive():
-                        self._mark_dead(f"The model's process crashed (exit code {process.exitcode}).")
+                    dead = [process for process in processes if not process.is_alive()]
+                    if dead:
+                        names = ", ".join(f"{process.name} (exit code {process.exitcode})" for process in dead)
+                        self._mark_dead(f"The model's process crashed: {names}.")
                         self.shutdown(self.fatal_error)
                         return
                     continue
@@ -351,6 +407,98 @@ class EngineClient:
     def process_running(self) -> bool:
         """Whether the model's process is running."""
         return self.externally_managed or self.managed_process is not None
+
+    _find_local_rendezvous = staticmethod(_find_local_rendezvous)
+
+    @staticmethod
+    def start_processes(
+        model: str,
+        loader: "ModelLoader",
+        generation_state: "GenerationState",
+        api_servers: int = 1,
+        on_progress: Callable[[dict], None] | None = None,
+    ) -> tuple[list[multiprocessing.process.BaseProcess], Any, list]:
+        """Starts an SPMD group of `loader.world_size` model processes and waits for all ranks to load.
+        Returns the list of processes (rank 0 first), the requests queue, and the results queues (one per API server)."""
+        world_size = loader.world_size
+        if world_size <= 1:
+            process, requests, results = EngineClient.start_process(
+                model, loader, generation_state, api_servers=api_servers, on_progress=on_progress
+            )
+            return [process], requests, results
+
+        default_addr, default_port = EngineClient._find_local_rendezvous()
+        master_addr = os.environ.get("MASTER_ADDR", default_addr)
+        master_port = int(os.environ["MASTER_PORT"]) if "MASTER_PORT" in os.environ else default_port
+        load = partial(loader.load_model_and_processor, canonical_model_id(model))
+        context = multiprocessing.get_context("spawn")
+        requests = context.Queue()
+        results = [context.Queue() for _ in range(api_servers)]
+        peer_queues = [context.Queue() for _ in range(world_size - 1)]
+        pipes = [context.Pipe(duplex=False) for _ in range(world_size)]
+        log_level = logging.get_logger("transformers.cli").level
+
+        processes: list[multiprocessing.process.BaseProcess] = []
+        for rank in range(world_size):
+            _, writer = pipes[rank]
+            rank_requests = requests if rank == 0 else peer_queues[rank - 1]
+            process = context.Process(
+                target=run_until_parent_exits,
+                args=(
+                    EngineClient.run_engine,
+                    load,
+                    generation_state,
+                    rank_requests,
+                    results if rank == 0 else [],
+                    writer,
+                    on_progress is not None and rank == 0,
+                    log_level,
+                    rank,
+                    world_size,
+                    master_addr,
+                    master_port,
+                    peer_queues if rank == 0 else None,
+                    None if rank == 0 else peer_queues[rank - 1],
+                ),
+                name=f"model-rank-{rank}",
+                daemon=True,
+            )
+            processes.append(process)
+
+        for process in processes:
+            process.start()
+        for _, writer in pipes:
+            writer.close()
+
+        readers_to_rank: dict[Any, int] = {reader: rank for rank, (reader, _) in enumerate(pipes)}
+        try:
+            while readers_to_rank:
+                for ready_reader in wait_connections(list(readers_to_rank.keys())):
+                    reader = cast(Connection, ready_reader)
+                    rank = readers_to_rank[reader]
+                    try:
+                        message = reader.recv()
+                    except EOFError:
+                        raise RuntimeError(
+                            f"The model's process ({processes[rank].name}) stopped while loading the model."
+                        ) from None
+                    if isinstance(message, dict):
+                        if on_progress is not None and rank == 0:
+                            on_progress(message)
+                        continue
+                    del readers_to_rank[reader]
+                    reader.close()
+                    if isinstance(message, BaseException):
+                        raise message
+                    if message is not None:
+                        raise RuntimeError(str(message))
+        except BaseException:
+            for reader in list(readers_to_rank.keys()):
+                reader.close()
+            _terminate_processes(processes)
+            raise
+
+        return processes, requests, results
 
     @staticmethod
     def start_process(
@@ -406,13 +554,30 @@ class EngineClient:
         writer,
         report_progress: bool,
         log_level: int,
+        rank: int = 0,
+        world_size: int = 1,
+        master_addr: str | None = None,
+        master_port: int | None = None,
+        broadcast_queues: list | None = None,
+        peer_queue: Any = None,
     ) -> None:
-        """What the model's process runs: loads the model, then hands each request to a runner."""
+        """What a model's process runs: loads the model, then hands each request to a runner."""
+        if world_size > 1:
+            os.environ["RANK"] = str(rank)
+            os.environ["LOCAL_RANK"] = str(rank)
+            os.environ["WORLD_SIZE"] = str(world_size)
+            if master_addr is not None:
+                os.environ["MASTER_ADDR"] = str(master_addr)
+            if master_port is not None:
+                os.environ["MASTER_PORT"] = str(master_port)
+
         set_serve_log_level(log_level)
         if generation_state.seed is not None:
             set_torch_seed(generation_state.seed)
 
         def send_results(ids: list[int], tokens: list[int], finished: list[tuple[int | None, Any]]) -> None:
+            if rank != 0 or not results:
+                return
             if len(results) == 1:
                 results[0].put((ids, tokens, finished))
                 return
@@ -425,24 +590,48 @@ class EngineClient:
                     )
 
         try:
-            model, processor = load(on_progress=writer.send if report_progress else None)
+            model, processor = load(on_progress=writer.send if (report_progress and rank == 0) else None)
             set_torch_threads_for_serving(model.device)  # after loading, which uses them all
             context_length = generation_state.context_length(model.config)  # fails on a `--max-model-len` too long
             if generation_state.use_continuous_batching(model.config, processor):
                 runner = CBGenerateRunner(model, processor, send_results, generation_state.cb_config, context_length)
             else:
-                runner = GenerateRunner(model, processor, send_results)
+                runner = GenerateRunner(model, processor, send_results, is_distributed=world_size > 1)
         except Exception as error:
             logger.exception("Loading the model failed")
             writer.send(RuntimeError(f"{type(error).__name__}: {error}"))
             return
         writer.send(None)  # loaded
         writer.close()
-        threading.Thread(target=runner.log_stats, name="stats", daemon=True).start()
+        if rank == 0:
+            threading.Thread(target=runner.log_stats, name="stats", daemon=True).start()
         freeze_garbage_collector()
 
+        incoming_queue = peer_queue if (rank != 0 and peer_queue is not None) else requests
         while True:
-            method, request_id, *args = requests.get()
+            message = incoming_queue.get()
+            broadcast_message = message
+            if (
+                rank == 0
+                and world_size > 1
+                and message[0] == "generate"
+                and len(message) >= 4
+                and isinstance(message[3], dict)
+            ):
+                generation_kwargs = message[3]
+                if generation_state.seed is None and generation_kwargs.get("seed") is None:
+                    # Keep sampling in lockstep across TP ranks when neither --default-seed nor request seed is set.
+                    shared_seed = secrets.randbelow(2**31)
+                    broadcast_message = (*message[:3], {**generation_kwargs, "seed": shared_seed}, *message[4:])
+                    message = (*message[:3], {**generation_kwargs, "seed": shared_seed}, *message[4:])
+                elif "seed" in generation_kwargs:
+                    # Separate shallow copies so Rank 0's runner popping "seed" cannot race with Queue pickling.
+                    broadcast_message = (*message[:3], dict(generation_kwargs), *message[4:])
+                    message = (*message[:3], dict(generation_kwargs), *message[4:])
+            if rank == 0 and broadcast_queues:
+                for peer_q in broadcast_queues:
+                    peer_q.put(broadcast_message)
+            method, request_id, *args = message
             try:
                 getattr(runner, method)(request_id, *args)
             except ValueError as error:  # the request's fault, e.g. a setting continuous batching can't take
@@ -675,6 +864,8 @@ class ModelLoader:
         quantization: Quantization method ("bnb-4bit" or "bnb-8bit").
         continuous_batching: Whether models generate with continuous batching, to default to a Metal flash kernel on
             MPS.
+        tp_size: Number of accelerators for tensor parallelism (`int >= 1` or `"auto"`).
+        tp_plan: Tensor parallel sharding plan (`"auto"`, a JSON object string, or a dict).
     """
 
     def __init__(
@@ -685,16 +876,30 @@ class ModelLoader:
         attn_implementation: str | None = None,
         quantization: str | None = None,
         continuous_batching: bool = False,
+        tp_size: str | int | None = None,
+        tp_plan: str | dict[str, str] | None = None,
     ):
         # A GPU index, as `device_map` takes it
-        self.device = int(device) if device.isdigit() else device
+        self.device = int(device) if isinstance(device, str) and device.isdigit() else device
         self.dtype = self._resolve_dtype(dtype)
         self.trust_remote_code = trust_remote_code
         self.attn_implementation = self._resolve_attn_implementation(
             attn_implementation, self.device, continuous_batching
         )
         self.quantization = quantization
+        self.tp_size = self._resolve_tp_size(tp_size)
+        self.tp_plan = self._resolve_tp_plan(tp_plan)
         self._validate_args()
+
+    @property
+    def world_size(self) -> int:
+        """Number of SPMD worker ranks for serving (1 when non-distributed)."""
+        return self.tp_size or 1
+
+    @property
+    def is_distributed(self) -> bool:
+        """Whether the model is sharded across multiple tensor-parallel ranks."""
+        return self.world_size > 1
 
     def load_model_and_processor(
         self, model_id: str, on_progress: Callable | None = None
@@ -800,10 +1005,11 @@ class ModelLoader:
             "revision": revision,
             "attn_implementation": self.attn_implementation,
             "dtype": self.dtype,
-            "device_map": self.device,
             "trust_remote_code": self.trust_remote_code,
             "tqdm_class": tqdm_class,
         }
+        if not self.is_distributed and self.tp_plan is None:
+            model_kwargs["device_map"] = self.device
         quantization_config = self.get_quantization_config()
         if quantization_config is not None:
             model_kwargs["quantization_config"] = quantization_config
@@ -814,6 +1020,14 @@ class ModelLoader:
         if progress_callback is not None:
             progress_callback({"status": "loading", "model": model_id, "stage": "config"})
         config = AutoConfig.from_pretrained(repo, **model_kwargs)
+
+        if self.is_distributed or self.tp_plan is not None:
+            from transformers import DistributedConfig
+
+            model_kwargs["distributed_config"] = DistributedConfig(
+                tp_size=self.tp_size,
+                tp_plan=self.tp_plan if self.tp_plan is not None else "auto",
+            )
 
         from transformers.models.auto.modeling_auto import MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES
 
@@ -883,7 +1097,67 @@ class ModelLoader:
             return METAL_FLASH_ATTN
         return attn_implementation
 
+    @staticmethod
+    def _resolve_tp_size(tp_size: str | int | None) -> int | None:
+        if tp_size is None:
+            return None
+        if isinstance(tp_size, bool):
+            raise ValueError(f"Unsupported tp_size: {tp_size!r}. Must be a positive integer or 'auto'.")
+        if isinstance(tp_size, str):
+            stripped = tp_size.strip()
+            if stripped.lower() == "auto":
+                import torch
+
+                if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+                    count = int(torch.accelerator.device_count())
+                    return count if count > 1 else None
+                return None
+            try:
+                resolved = int(stripped)
+            except ValueError:
+                raise ValueError(f"Unsupported tp_size: '{tp_size}'. Must be a positive integer or 'auto'.") from None
+        elif isinstance(tp_size, int):
+            resolved = tp_size
+        else:
+            raise ValueError(f"Unsupported tp_size: {tp_size!r}. Must be a positive integer or 'auto'.")
+
+        if resolved < 1:
+            raise ValueError(f"Unsupported tp_size: {resolved}. Must be a positive integer (>= 1) or 'auto'.")
+        return resolved if resolved > 1 else None
+
+    @staticmethod
+    def _resolve_tp_plan(tp_plan: str | dict[str, str] | None) -> str | dict[str, str] | None:
+        if tp_plan is None:
+            return None
+        if isinstance(tp_plan, dict):
+            if not all(isinstance(k, str) and isinstance(v, str) for k, v in tp_plan.items()):
+                raise ValueError("`tp_plan` must map string module patterns to string sharding styles.")
+            return tp_plan
+        if isinstance(tp_plan, str):
+            stripped = tp_plan.strip()
+            if stripped == "auto":
+                return "auto"
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"Invalid tp_plan: '{tp_plan}'. Must be 'auto' or a valid JSON object: {error}"
+                ) from error
+            if not isinstance(parsed, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()
+            ):
+                raise ValueError(
+                    "`tp_plan` must be 'auto' or a JSON object mapping string module patterns to string sharding styles."
+                )
+            return parsed
+        raise ValueError(f"Unsupported tp_plan: {tp_plan!r}. Must be 'auto', a JSON object string, or a dict.")
+
     def _validate_args(self):
+        if (self.is_distributed or self.tp_plan is not None) and self.device != "auto":
+            raise ValueError(
+                f"`tp_size`/`tp_plan` cannot be combined with an explicit `--device {self.device}`. "
+                "Use `--device auto` so each rank binds to its own accelerator."
+            )
         if self.quantization is not None and self.quantization not in ("bnb-4bit", "bnb-8bit"):
             raise ValueError(
                 f"Unsupported quantization method: '{self.quantization}'. Must be 'bnb-4bit' or 'bnb-8bit'."
