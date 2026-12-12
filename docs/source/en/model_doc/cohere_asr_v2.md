@@ -67,7 +67,11 @@ embeddings.
 The simplest way to transcribe audio is with [`~CohereAsrV2Processor.apply_transcription_request`], which builds the
 decoder prompt with the checkpoint's chat template (it is a convenience wrapper for `apply_chat_template`). The audio
 can be a URL, a local path or an array sampled at 16 kHz. Decoding is greedy unless you pass `num_beams` to
-`generate`. The `automatic-speech-recognition` pipeline isn't supported: it doesn't build this prompt.
+`generate`.
+
+The `automatic-speech-recognition` pipeline builds this prompt automatically. Pass `language` to select a language
+or omit it for automatic detection. Set `transcript_mode="clean"` to remove fillers and repetitions. The default
+is `transcript_mode="verbatim"`.
 
 ```python
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
@@ -366,6 +370,25 @@ inputs = processor.apply_chat_template(
 ).to(model.device, dtype=model.dtype)
 loss = model(**inputs).loss
 loss.backward()
+```
+
+### Pipeline
+
+The [`pipeline`] API wraps the processor and the model. Pass `language` and `transcript_mode` when you call it, and
+`return_timestamps="word"` to get word timestamps in `chunks`. The pipeline splits long audio with the processor, so
+`chunk_length_s` is ignored and `stride_length_s` isn't supported.
+
+```python
+from transformers import pipeline
+
+pipe = pipeline("automatic-speech-recognition", model="CohereLabs/cohere-transcribe-2.0", device_map="auto")
+
+audio = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav"
+output = pipe(audio, language="en", transcript_mode="verbatim", return_timestamps="word")
+print(output["text"])
+# mister Quilter is the apostle of the middle classes and we are glad to welcome his gospel.
+print(output["chunks"][:2])
+# [{'text': 'mister', 'timestamp': (0.54, 0.79)}, {'text': 'Quilter', 'timestamp': (0.79, 1.26)}]
 ```
 
 ## CohereAsrV2Config
