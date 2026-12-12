@@ -53,7 +53,7 @@ class NomicBertModelTester(ModelTesterConfigMixin):
         "hidden_size": 32,
         "num_hidden_layers": 2,
         "num_attention_heads": 4,
-        "intermediate_size": 37,
+        "intermediate_size": 32,
         "hidden_act": "gelu",
         "hidden_dropout_prob": 0.1,
         "attention_probs_dropout_prob": 0.1,
@@ -64,6 +64,11 @@ class NomicBertModelTester(ModelTesterConfigMixin):
         "num_labels": 3,
         "num_choices": 4,
         "scope": None,
+        "attention_bias": False,
+        "mlp_bias": False,
+        "use_gated_mlp": True,
+        "num_experts": 4,
+        "mlp_layer_types": ["dense", "sparse"],
     }
 
     def __init__(self, parent, **kwargs):
@@ -124,6 +129,11 @@ class NomicBertModelTester(ModelTesterConfigMixin):
             is_decoder=False,
             use_cache=False,
             initializer_range=self.initializer_range,
+            attention_bias=self.attention_bias,
+            mlp_bias=self.mlp_bias,
+            use_gated_mlp=self.use_gated_mlp,
+            num_experts=self.num_experts,
+            mlp_layer_types=self.mlp_layer_types,
         )
 
     def create_and_check_model(
@@ -279,6 +289,26 @@ class NomicBertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCas
     def test_forward_beyond_max_position_embeddings(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_forward_beyond_max_position_embeddings(*config_and_inputs)
+
+
+class NomicBertUngatedModelTester(NomicBertModelTester):
+    # Like `nomic-ai/nomic-embed-text-v2-moe`
+    small_config_overrides = NomicBertModelTester.small_config_overrides | {
+        "attention_bias": True,
+        "mlp_bias": True,
+        "use_gated_mlp": False,
+    }
+
+
+@require_torch
+class NomicBertUngatedModelTest(NomicBertModelTest):
+    def setUp(self):
+        self.model_tester = NomicBertUngatedModelTester(self)
+        self.config_tester = ConfigTester(self, config_class=NomicBertConfig, hidden_size=48)
+
+    @unittest.skip(reason="The gated MLP renamings can't match, `NomicBertModelTest` covers every conversion")
+    def test_reverse_loading_mapping(self):
+        pass
 
 
 @require_torch
