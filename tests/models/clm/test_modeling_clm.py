@@ -27,7 +27,7 @@ if is_torch_available():
     import torch
     import torch.nn.functional as F
 
-    from transformers import AutoModelForDecision, ClmForDecision
+    from transformers import AutoModelForDecision, ClmForDecision, ClmProcessor
 
 
 class ClmModelTester:
@@ -105,13 +105,14 @@ class ClmForDecisionTest(DecisionHeadTesterMixin, unittest.TestCase):
 
     def test_training_loss_with_shared_candidates(self):
         model = ClmForDecision(self.config).train()
-        prompts = []
+        processor = ClmProcessor(self.tokenizer, self.decision_config)
+        requests = []
         for state, options in (("An invoice", ["billing", "delivery"]), ("A parcel", ["delivery", "returns"])):
             request = {"state": state, "questions": {"team": {"type": "choice", "criteria": dict.fromkeys(options)}}}
-            prompts.extend(self.decision_config.prepare_inputs(request, self.tokenizer))
+            requests.append(request)
 
         targets = [[0.0, 0.75, 0.25], [0.0, 0.5, 0.5]]
-        inputs = model.prepare_inputs_for_decision(prompts, targets=targets)
+        inputs = processor(requests, targets=targets)
         outputs = model(**inputs, num_items_in_batch=3)
 
         expected_targets = torch.tensor([[0.75, 0.25, 0.0], [0.0, 0.5, 0.5]])

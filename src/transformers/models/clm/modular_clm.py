@@ -23,6 +23,8 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...decision import DecisionConfig, DecisionMixin, Question, process_scores
+from ...decision.span_utils import DecisionSpanProcessor
+from ...feature_extraction_utils import BatchFeature
 from ...modeling_utils import PreTrainedModel
 from ...utils import ModelOutput, auto_docstring, can_return_tuple
 from ..auto import AutoConfig, AutoModel
@@ -240,15 +242,47 @@ class ClmForDecision(DecisionMixin, ClmPreTrainedModel):
             loss = self.loss_function(logits=logits, labels=labels, **kwargs)
         return ClmDecisionOutput(loss=loss, logits=logits)
 
-    def prepare_inputs_for_decision(
+    @torch.no_grad()
+    def decide(
         self,
+        input_ids: torch.LongTensor,
+        marks: torch.LongTensor,
+        decision_questions: list[Question],
+        decision_config: DecisionConfig | None = None,
+        **kwargs,
+    ) -> list[torch.Tensor]:
+        """Score each question's candidates with the same decision API as the other decision heads."""
+        decision_config = decision_config or self.decision_config
+        # Override any caller preference because we read `.logits` below.
+        kwargs["return_dict"] = True
+        inputs = {"input_ids": input_ids, **kwargs}
+        num_options = torch.tensor([[len(question.options) for question in decision_questions]], device=self.device)
+        question_types = [Question.questions_types.index(question.type) for question in decision_questions]
+        output = self(
+            marks=marks[None].to(self.device),
+            num_options=num_options,
+            question_type_ids=torch.tensor([question_types], device=self.device),
+            **{key: value.to(self.device) if hasattr(value, "to") else value for key, value in inputs.items()},
+        )
+        option_question_ids = torch.repeat_interleave(num_options[0])
+        scores = output.logits[option_question_ids, torch.arange(option_question_ids.shape[0], device=self.device)]
+        return process_scores(
+            decision_config, inputs["input_ids"], marks, decision_questions, scores.split(num_options[0].tolist())
+        )
+
+
+class ClmProcessor(DecisionSpanProcessor):
+    """Prepare CLM inputs from a tokenizer and a decision config."""
+
+    @staticmethod
+    def prepare_batch(
         prompts: Sequence[tuple[dict, list[Question]]],
         *,
         targets: Sequence[Sequence[float]] | None = None,
         max_state_length: int | None = None,
         max_option_length: int | None = None,
         truncation: str = "error",
-    ) -> dict:
+    ) -> BatchFeature:
         """Pack rendered CLM prompts into a single model input.
 
         Args:
@@ -264,7 +298,7 @@ class ClmForDecision(DecisionMixin, ClmPreTrainedModel):
             truncation (`str`, *optional*, defaults to `"error"`):
                 Use `"left"` or `"right"` to truncate overflowing spans on that side.
         """
-        spans = self._split_decision_spans(prompts, max_state_length, max_option_length, truncation)
+        spans = DecisionSpanProcessor._split_decision_spans(prompts, max_state_length, max_option_length, truncation)
         segments, counts = [], []
         pool, option_columns = {}, []
 
@@ -309,35 +343,7 @@ class ClmForDecision(DecisionMixin, ClmPreTrainedModel):
 
             batch.update(labels=labels, option_mask=option_mask)
 
-        return batch
-
-    @torch.no_grad()
-    def decide(
-        self,
-        input_ids: torch.LongTensor,
-        marks: torch.LongTensor,
-        decision_questions: list[Question],
-        decision_config: DecisionConfig | None = None,
-        **kwargs,
-    ) -> list[torch.Tensor]:
-        """Score each question's candidates with the same decision API as the other decision heads."""
-        decision_config = decision_config or self.decision_config
-        # Override any caller preference because we read `.logits` below.
-        kwargs["return_dict"] = True
-        inputs = {"input_ids": input_ids, **kwargs}
-        num_options = torch.tensor([[len(question.options) for question in decision_questions]], device=self.device)
-        question_types = [Question.questions_types.index(question.type) for question in decision_questions]
-        output = self(
-            marks=marks[None].to(self.device),
-            num_options=num_options,
-            question_type_ids=torch.tensor([question_types], device=self.device),
-            **{key: value.to(self.device) if hasattr(value, "to") else value for key, value in inputs.items()},
-        )
-        option_question_ids = torch.repeat_interleave(num_options[0])
-        scores = output.logits[option_question_ids, torch.arange(option_question_ids.shape[0], device=self.device)]
-        return process_scores(
-            decision_config, inputs["input_ids"], marks, decision_questions, scores.split(num_options[0].tolist())
-        )
+        return BatchFeature(data=batch)
 
 
-__all__ = ["ClmConfig", "ClmForDecision", "ClmPreTrainedModel"]
+__all__ = ["ClmProcessor", "ClmConfig", "ClmForDecision", "ClmPreTrainedModel"]

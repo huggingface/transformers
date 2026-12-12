@@ -28,11 +28,11 @@ otherwise its key is used. Candidates do not see the current state or other cand
 
 ## Training
 
-CLM uses bidirectional InfoNCE over the candidates in each forward pass. Pass rendered prompts and targets to
-`prepare_inputs_for_decision` to pack the states and build a shared candidate pool.
+CLM uses bidirectional InfoNCE over the candidates in each forward pass. Use [`ClmProcessor`] to pack the states
+and build a shared candidate pool.
 
 ```python
-from transformers import AutoModelForDecision, AutoTokenizer
+from transformers import AutoModelForDecision, AutoTokenizer, ClmProcessor
 
 model = AutoModelForDecision.from_pretrained("clm-8b")
 tokenizer = AutoTokenizer.from_pretrained("clm-8b")
@@ -40,8 +40,8 @@ request = {
     "state": "I was charged twice.",
     "questions": {"team": {"type": "choice", "criteria": {"billing": None, "delivery": None}}},
 }
-prompts = model.decision_config.prepare_inputs(request, tokenizer)
-batch = model.prepare_inputs_for_decision(prompts, targets=[[0.0, 1.0, 0.0]])
+processor = ClmProcessor(tokenizer, model.decision_config)
+batch = processor(request, targets=[[0.0, 1.0, 0.0]])
 model.train()
 model(**batch).loss.backward()
 ```
@@ -74,9 +74,15 @@ answers = decide({"state": "My invoice was charged twice.", "questions": {
 
 [[autodoc]] ClmConfig
 
+## ClmProcessor
+
+[[autodoc]] ClmProcessor
+    - __call__
+    - render
+    - prepare_batch
+
 ## ClmForDecision
 
 [[autodoc]] ClmForDecision
-    - prepare_inputs_for_decision
     - forward
     - decide

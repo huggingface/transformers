@@ -26,6 +26,7 @@ from ...utils.import_utils import define_import_structure
 if TYPE_CHECKING:
     from .configuration_clm import *
     from .modeling_clm import *
+    from .processing_clm import *
 else:
     import sys
 

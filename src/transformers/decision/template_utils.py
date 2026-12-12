@@ -200,6 +200,7 @@ class Question:
             options,
             labels[: len(options)],
             descriptions,
+            allow_null=question.get("allow_null", False),
             values=question.get("values"),
         )
 
