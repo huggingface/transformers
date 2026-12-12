@@ -30,9 +30,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -454,8 +455,8 @@ class EsmModelIntegrationTest(TestCasePlus):
         config = EsmConfig.from_pretrained("facebook/esm2_t6_8M_UR50D")
         model_fresh = EsmModel(config)
 
-        inv_freq_ckpt = model_from_ckpt.rotary_embeddings.inv_freq
-        inv_freq_fresh = model_fresh.rotary_embeddings.inv_freq
+        inv_freq_ckpt = model_from_ckpt.rotary_emb.inv_freq
+        inv_freq_fresh = model_fresh.rotary_emb.inv_freq
 
         self.assertFalse(torch.equal(inv_freq_ckpt, inv_freq_fresh))
         self.assertTrue(torch.equal(inv_freq_ckpt, inv_freq_fresh.to(torch.float16).float()))

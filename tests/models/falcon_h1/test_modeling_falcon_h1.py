@@ -28,10 +28,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -228,6 +229,10 @@ class FalconH1ModelTester(ModelTesterConfigMixin):
         model = FalconH1Model(config=config)
         model.to(device)
         model.eval()
+
+        # Enable kernels path
+        if device != "cpu":
+            model.use_kernels = True
 
         input_ids = input_ids[:1].to(device)
         prefill_len = input_ids.shape[1] // 2 + 1

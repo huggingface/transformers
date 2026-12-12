@@ -25,6 +25,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict, TypeVar, Union, Unpack, is_typeddict
 
@@ -68,6 +69,7 @@ from .utils import (
     list_repo_templates,
     logging,
     resolve_revision,
+    to_py_obj,
 )
 from .utils.chat_template_utils import (
     _CONTROL_TOKEN_END,
@@ -145,6 +147,7 @@ MODALITY_TO_BASE_CLASS_MAPPING = {
     "audio_tokenizer": (
         "HiggsAudioV2TokenizerModel",
         "DacModel",
+        "LiquidCodecModel",
         "PocketTTSAudioTokenizerModel",
     ),  # TODO: @eustlb, to be replaced with PreTrainedAudioTokenizerBase
     "audio_processor": "FeatureExtractionMixin",
@@ -2143,8 +2146,8 @@ class ProcessorMixin(PushToHubMixin):
         ]
         for lookup_location in lookup_locations:
             for custom_class in lookup_location._extra_content.values():
-                if isinstance(custom_class, tuple):
-                    for custom_subclass in custom_class:
+                if isinstance(custom_class, dict):
+                    for custom_subclass in custom_class.values():
                         if custom_subclass is not None and custom_subclass.__name__ == module_name:
                             return custom_subclass
                 elif custom_class is not None and custom_class.__name__ == module_name:
@@ -2396,15 +2399,21 @@ class ProcessorMixin(PushToHubMixin):
             current_mask = [0] * len(input_ids[i])
             placeholder_ends = [r["span"][1] for r in replacement_offsets[i]]
             chars_gained = [0] + [r["new_span"][1] - r["span"][1] for r in replacement_offsets[i]]
-            for span in generation_indices[i]:
-                # Shift the span past any placeholders that were expanded before it
-                start_char, end_char = (
-                    char + chars_gained[bisect.bisect_right(placeholder_ends, char)] for char in span
-                )
-                # Mask every token overlapping the span. Zero-width tokens (padding, added specials) never
-                # match, and a span truncated away simply matches nothing
-                for pos, (token_start, token_end) in enumerate(offset_mapping[i]):
-                    if token_start < end_char and token_end > start_char:
+            # Shift both ends of each span past any placeholders expanded before them.
+            spans = sorted(
+                tuple(char + chars_gained[bisect.bisect_right(placeholder_ends, char)] for char in span)
+                for span in generation_indices[i]
+            )
+            if spans:
+                starts, ends = zip(*spans)
+                # Among spans starting before a token's end, only the latest end matters for overlap.
+                latest_ends = list(accumulate(ends, max))
+                offsets = offset_mapping[i]
+                if not isinstance(offsets, (list, tuple)):
+                    offsets = to_py_obj(offsets)
+                for pos, (token_start, token_end) in enumerate(offsets):
+                    span_index = bisect.bisect_left(starts, token_end) - 1
+                    if span_index >= 0 and token_start < latest_ends[span_index]:
                         current_mask[pos] = 1
             assistant_masks.append(current_mask)
         processed_dict["assistant_masks"] = assistant_masks
@@ -2424,7 +2433,7 @@ class ProcessorMixin(PushToHubMixin):
         return_dict: bool = False,
         load_audio_from_video: bool = False,
         processor_kwargs: dict | None = None,
-        sanitize_control_tokens: bool = False,
+        sanitize_control_tokens: bool | None = None,
         **kwargs,
     ) -> str:
         """
@@ -2451,11 +2460,12 @@ class ProcessorMixin(PushToHubMixin):
             chat_template (`Optional[str]`, *optional*):
                 The Jinja template to use for formatting the conversation. If not provided, the tokenizer's
                 chat template is used.
-            sanitize_control_tokens (`bool`, defaults to `False`):
+            sanitize_control_tokens (`bool`, *optional*):
                 Whether to encode the control tokens found in the conversation, tools, documents and the template
                 variables passed as `**kwargs` as plain text, so that user input can't write them, nor mm placeholders.
                 See the tokenizer's `apply_chat_template`.
-                Requires `tokenize=True`.
+                Requires `tokenize=True`. Defaults to `tokenizer.sanitize_control_tokens` when the output is tokenized
+                and `return_assistant_tokens_mask` is not set.
         """
         processor_kwargs = processor_kwargs or {}
 
@@ -2476,6 +2486,10 @@ class ProcessorMixin(PushToHubMixin):
                 conversations, audio_loading_params, load_audio_from_video
             )
 
+        if sanitize_control_tokens is None:
+            # Text and assistant masks can't be sanitized, so the tokenizer's default doesn't apply to them
+            default = getattr(self.tokenizer, "sanitize_control_tokens", False)
+            sanitize_control_tokens = default and tokenize and not return_assistant_tokens_mask
         # `kwargs` overwrite special tokens if both are present
         if sanitize_control_tokens:
             conversations, tools, documents, kwargs = self.tokenizer._mark_chat_inputs(

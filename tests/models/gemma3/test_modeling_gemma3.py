@@ -104,7 +104,9 @@ class Gemma3TextModelTest(CausalLMModelTest, unittest.TestCase):
 
     def test_bidirectional_sliding_window_survives_save_and_reload(self):
         config = Gemma3TextConfig(sliding_window=512, use_bidirectional_attention=True)
-        self.assertEqual(config.sliding_window, 257)
+        self.assertEqual(config.sliding_window, 256)
+        # Saved configs keep the original window, so they load the same as before
+        self.assertEqual(config.to_dict()["sliding_window"], 512)
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             config.save_pretrained(tmpdirname)

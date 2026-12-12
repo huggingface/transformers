@@ -19,7 +19,6 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
-    FalconConfig,
     is_torch_available,
 )
 from transformers.testing_utils import (
@@ -49,6 +48,7 @@ class FalconModelTester(CausalLMModelTester):
         "new_decoder_architecture": True,
         "hidden_size": 64,
         "num_attention_heads": 4,
+        "num_kv_heads": 2,
     }
 
 
@@ -78,6 +78,24 @@ class FalconModelTest(CausalLMModelTest, unittest.TestCase):
     @unittest.skip(reason="To support alibi, we are forced to create a mask in all cases")
     def test_sdpa_can_dispatch_on_flash(self):
         pass
+
+    def test_falcon_alibi_sdpa_matches_eager(self):
+        """ALiBi eager and sdpa attention must agree.
+
+        Regression test for https://github.com/huggingface/transformers/pull/51359: the eager path added the ALiBi
+        bias a second time on top of the mask that already carries it.
+        """
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.alibi = True
+        model = FalconForCausalLM(config).to(torch_device).eval()
+
+        with torch.no_grad():
+            model.set_attn_implementation("eager")
+            output_eager = model(**inputs_dict).logits
+            model.set_attn_implementation("sdpa")
+            output_sdpa = model(**inputs_dict).logits
+
+        torch.testing.assert_close(output_eager, output_sdpa, rtol=1e-3, atol=1e-3)
 
     def test_packed_sequences_do_not_attend_across_documents(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -202,26 +220,3 @@ class FalconLanguageGenerationTest(unittest.TestCase):
         self.assertLess(unpadded_inputs.input_ids.shape[-1], padded_inputs.input_ids.shape[-1])  # left-padding exists
         self.assertEqual(unpadded_gen_text[0], expected_output)
         self.assertEqual(padded_gen_text[0], expected_output)
-
-    @slow
-    def test_falcon_alibi_sdpa_matches_eager(self):
-        input_ids = torch.randint(0, 1000, (5, 20))
-
-        config = FalconConfig(
-            vocab_size=1000,
-            hidden_size=64,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            new_decoder_architecture=True,
-            alibi=True,
-        )
-
-        falcon = FalconForCausalLM(config)
-        falcon = falcon.eval()
-
-        with torch.no_grad():
-            # output_attentions=True dispatches to eager path
-            falcon_output_eager = falcon(input_ids, output_attentions=True)[0]
-            falcon_output_sdpa = falcon(input_ids)[0]
-
-        torch.testing.assert_close(falcon_output_eager, falcon_output_sdpa, rtol=1e-3, atol=1e-3)

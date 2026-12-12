@@ -25,11 +25,12 @@ from huggingface_hub import download_bucket_files, hf_hub_download
 from transformers import PocketTTSConfig, PocketTTSFlowHeadConfig
 from transformers.testing_utils import is_torch_available, require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin, with_grad
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -215,6 +216,7 @@ class PocketTTSModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestC
             "test_beam",
             "test_sample_generate",
             "test_greedy_generate",
+            "test_kernels_greedy_generate",
             "test_generate_continue_from_cache",
             "test_generate_from_random_inputs_embeds",
             "test_generate_from_inputs_embeds",

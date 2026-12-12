@@ -13,19 +13,14 @@
 # limitations under the License.
 """Testing suite for the PyTorch Ernie4.5 MoE model."""
 
-import tempfile
 import unittest
-
-import pytest
 
 from transformers import BitsAndBytesConfig, is_torch_available
 from transformers.models.ernie4_5_moe.modeling_ernie4_5_moe import load_balancing_loss_func
 from transformers.testing_utils import (
     is_flaky,
     require_bitsandbytes,
-    require_flash_attn,
     require_torch,
-    require_torch_accelerator,
     require_torch_large_accelerator,
     slow,
     torch_device,
@@ -55,40 +50,6 @@ class Ernie4_5_MoeModelTester(CausalLMModelTester):
 @require_torch
 class Ernie4_5_MoeModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = Ernie4_5_MoeModelTester
-
-    @require_flash_attn
-    @require_torch_accelerator
-    @pytest.mark.flash_attn_test
-    @is_flaky()
-    @slow
-    def test_flash_attn_2_equivalence(self):
-        for model_class in self.all_model_classes:
-            if not model_class._supports_flash_attn:
-                self.skipTest(reason="Model does not support Flash Attention 2")
-
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            model = model_class(config)
-
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-                model_fa = model_class.from_pretrained(
-                    tmpdirname, dtype=torch.bfloat16, attn_implementation="flash_attention_2"
-                )
-                model_fa.to(torch_device)
-
-                model = model_class.from_pretrained(tmpdirname, dtype=torch.bfloat16, attn_implementation="eager")
-                model.to(torch_device)
-
-                dummy_input = inputs_dict[model_class.main_input_name]
-                dummy_input = dummy_input.to(torch_device)
-                outputs = model(dummy_input, output_hidden_states=True)
-                outputs_fa = model_fa(dummy_input, output_hidden_states=True)
-
-                logits = outputs.hidden_states[-1]
-                logits_fa = outputs_fa.hidden_states[-1]
-
-                # higher tolerance, not sure where it stems from
-                assert torch.allclose(logits_fa, logits, atol=1e-2, rtol=1e-2)
 
     @is_flaky(max_attempts=2)
     def test_load_balancing_loss(self):
