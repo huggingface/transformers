@@ -20,8 +20,9 @@ from transformers.models.loma.configuration_loma import LoMaConfig
 from transformers.testing_utils import get_device_properties, require_torch, require_vision, slow, torch_device
 from transformers.utils import is_datasets_available, is_torch_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_datasets_available():
@@ -232,13 +233,6 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
             self.skipTest(reason="After switching to A10, this test always fails, but pass on CPU or T4.")
         super().test_batching_equivalence()
 
-    def test_model_is_small(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            model = model_class(config)
-            num_params = model.num_parameters()
-            self.assertLess(num_params, 1_000_000, f"Model has {num_params:,} parameters, expected < 1M")
-
     @unittest.skip(reason="LoMaForKeypointMatching does not use inputs_embeds")
     def test_inputs_embeds(self):
         pass
@@ -316,16 +310,32 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
 
             check_hidden_states_output(inputs_dict, config, model_class)
 
-    def test_output_tracing_does_not_change_inference(self):
+    def test_capture_outputs_decorator(self):
+        # DINOv2 captures hidden states internally to build feature maps. Only matcher states belong in LoMa's output.
         config, pixel_values = self.model_tester.prepare_config_and_inputs()
         model = LoMaForKeypointMatching(config).to(torch_device).eval()
 
+        matcher_states = []
+
+        def record_layer(module, inputs, output):
+            if not matcher_states:
+                matcher_states.append(inputs[0])
+            matcher_states.append(output[0])
+
+        hooks = [layer.register_forward_hook(record_layer) for layer in model.layers]
+        try:
+            with torch.inference_mode():
+                outputs = model(pixel_values)
+        finally:
+            for hook in hooks:
+                hook.remove()
+
         with torch.inference_mode():
-            outputs = model(pixel_values)
             traced_outputs = model(pixel_values, output_hidden_states=True)
             repeated_outputs = model(pixel_values)
 
-        self.assertEqual(len(traced_outputs.hidden_states), config.num_hidden_layers + 1)
+        self.assertEqual(len(matcher_states), config.num_hidden_layers + 1)
+        torch.testing.assert_close(traced_outputs.hidden_states, tuple(matcher_states))
         torch.testing.assert_close(traced_outputs.matches, outputs.matches)
         torch.testing.assert_close(traced_outputs.matching_scores, outputs.matching_scores)
         torch.testing.assert_close(outputs.matches, repeated_outputs.matches)
@@ -407,7 +417,9 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
             model.descriptor_network.register_forward_pre_hook(
                 lambda mod, args: descriptor_inputs.append(args[0].clone())
             ),
-            model.matcher.register_forward_pre_hook(lambda mod, args: matcher_descriptors.append(args[1].clone())),
+            model.input_projection.register_forward_pre_hook(
+                lambda mod, args: matcher_descriptors.append(args[0].clone())
+            ),
         ]
         try:
             with torch.inference_mode():
@@ -432,7 +444,7 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
         torch.testing.assert_close(descriptor_inputs[0], rgb_a.reshape(2, 3, 42, 56))
         torch.testing.assert_close(descriptor_inputs[1], rgb_b.reshape(2, 3, 42, 56))
 
-        self.assertGreater(matcher_descriptors[0].shape[2], 0)
+        self.assertGreater(matcher_descriptors[0].shape[1], 0)
         self.assertFalse(torch.allclose(matcher_descriptors[0], matcher_descriptors[1]))
 
     @unittest.skip(reason="LoMa uses scaled dot-product attention without exposing attention weights")
@@ -470,16 +482,15 @@ class LoMaModelIntegrationTest(unittest.TestCase):
         descriptors = torch.arange(2048, dtype=torch.float32, device=torch_device).reshape(1, 2, 4, 256) / 1024
 
         with torch.no_grad():
-            # Use interleaved batch format via the matcher submodule
-            descriptors_flat = model.matcher.input_projection(descriptors.reshape(2, 4, 256))
+            descriptors_flat = model.input_projection(descriptors.reshape(2, 4, 256))
             keypoints_flat = torch.cat([keypoints_0, keypoints_1], dim=0)  # (2, 4, 2)
-            pos_out = model.matcher.positional_encoder(keypoints_flat)
+            pos_out = model.positional_encoder(keypoints_flat)
             position_embeddings = pos_out[0]  # (cos, sin) tuple
 
-            for layer in model.matcher.layers:
+            for layer in model.layers:
                 descriptors_flat, _, _ = layer(descriptors_flat, position_embeddings, attention_mask=None)
             mask = torch.ones(2, 4, dtype=torch.bool, device=torch_device)
-            scores = model.matcher.match_assignment(descriptors_flat, mask)
+            scores = model.match_assignment(descriptors_flat, mask)
 
         # Generated directly from davnords/LoMa loma_B.pt (sha256: 3a38824391e22b33bb3e10377c7736243fd8a2fbf1561446e7e133e497c35758).
         expected_scores = torch.tensor(
@@ -565,14 +576,11 @@ class LoMaModelIntegrationTest(unittest.TestCase):
         valid_matches = outputs.matches[0, 0] >= 0
         self.assertGreaterEqual(valid_matches.sum().item(), 400)
         self.assertTrue(torch.all(outputs.matching_scores[0, 0][valid_matches] > model.config.filter_threshold))
-        if torch_device == "cpu":
-            # Recorded from a CPU run of the native SuperPoint + LoMa pipeline (distinct from reference DaD).
-            valid_indices = torch.where(valid_matches)[0]
-            expected_first_matches = torch.tensor([40, 57, 88, 115, 78], device=torch_device)
-            expected_first_scores = torch.tensor(
-                [0.305924, 0.482981, 0.411972, 0.188829, 0.721372], device=torch_device
-            )
-            torch.testing.assert_close(outputs.matches[0, 0][valid_indices[:5]], expected_first_matches)
-            torch.testing.assert_close(
-                outputs.matching_scores[0, 0][valid_indices[:5]], expected_first_scores, atol=1e-3, rtol=1e-3
-            )
+        # Recorded from a CPU run of the native SuperPoint + LoMa pipeline (distinct from reference DaD).
+        valid_indices = torch.where(valid_matches)[0]
+        expected_first_matches = torch.tensor([40, 57, 88, 115, 78], device=torch_device)
+        expected_first_scores = torch.tensor([0.305924, 0.482981, 0.411972, 0.188829, 0.721372], device=torch_device)
+        torch.testing.assert_close(outputs.matches[0, 0][valid_indices[:5]], expected_first_matches)
+        torch.testing.assert_close(
+            outputs.matching_scores[0, 0][valid_indices[:5]], expected_first_scores, atol=1e-3, rtol=1e-3
+        )

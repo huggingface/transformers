@@ -2723,9 +2723,9 @@ def _build_checkpoint_conversion_mapping():
 
     # LoMa matching transformer weight renamings.
     loma_mapping = [
-        WeightRenaming(r"^posenc\.Wr\.weight", "matcher.positional_encoder.projector.weight"),
-        WeightRenaming(r"^input_proj\.", "matcher.input_projection."),
-        WeightRenaming(r"^transformers\.(\d+)\.", r"matcher.layers.\1."),
+        WeightRenaming(r"^posenc\.Wr\.weight", "positional_encoder.projector.weight"),
+        WeightRenaming(r"^input_proj\.", "input_projection."),
+        WeightRenaming(r"^transformers\.(\d+)\.", r"layers.\1."),
         WeightRenaming(r"\.self_attn\.ffn\.0\.", ".self_mlp.fc1."),
         WeightRenaming(r"\.self_attn\.ffn\.1\.", ".self_mlp.layer_norm."),
         WeightRenaming(r"\.self_attn\.ffn\.3\.", ".self_mlp.fc2."),
@@ -2737,7 +2737,7 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.cross_attn\.to_out\.", ".cross_attn.o_proj."),
         WeightRenaming(r"\.self_attn\.", ".self_attention."),
         WeightRenaming(r"\.cross_attn\.", ".cross_attention."),
-        WeightRenaming(r"^log_assignment\.8\.final_proj\.", "matcher.match_assignment.final_projection."),
+        WeightRenaming(r"^log_assignment\.8\.final_proj\.", "match_assignment.final_projection."),
     ]
     mapping["loma"] = loma_mapping
     # Gradium's runtime checkpoint (`model.safetensors` next to the runtime's files). Its codec (`mimi.`) and its
@@ -3115,19 +3115,6 @@ def get_model_conversion_mapping(
 
         if conversions is None:
             continue
-
-        # LoMa instantiates `input_projection` as `nn.Identity()` (no parameters) when `input_descriptor_dim == descriptor_dim`
-        # (`loma-b` / default `LoMaConfig`), and `nn.Linear` only when dimensions differ (`loma-l` / `loma-g`).
-        if (
-            model_type == "loma"
-            and (input_dim := getattr(submodule.config, "input_descriptor_dim", None)) is not None
-            and input_dim == getattr(submodule.config, "descriptor_dim", None)
-        ):
-            conversions = [
-                conversion
-                for conversion in conversions
-                if "matcher.input_projection." not in conversion.target_patterns
-            ]
 
         is_root_model = module_name == ""
         if not is_root_model:
