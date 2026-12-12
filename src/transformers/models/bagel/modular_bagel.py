@@ -313,7 +313,8 @@ class BagelModel(LlavaModel):
             pixel_values, grid_thw=image_grid_thw, position_ids=position_ids, return_dict=True, **kwargs
         )
         image_features = self.multi_modal_projector(image_outputs.last_hidden_state)
-        image_features = image_features + self.vision_position_embedding(position_ids).to(image_features.dtype)
+        position_embeds = self.vision_position_embedding(position_ids)
+        image_features = image_features + position_embeds.to(image_features.device, image_features.dtype)
         image_outputs.pooler_output = torch.split(image_features, image_grid_thw.prod(-1).tolist())
         return image_outputs
 
