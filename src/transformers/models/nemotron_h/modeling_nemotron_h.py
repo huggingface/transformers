@@ -267,13 +267,13 @@ def mamba2_selective_state_update(
     B = B.reshape(batch_size, num_groups, 1, state_size)
     B = B.expand(batch_size, num_groups, num_heads // num_groups, state_size).contiguous()
     B = B.reshape(batch_size, num_heads, 1, state_size)
-    dB = dt * B
+    dB = dt.float() * B.float()
 
     # Discretize x into dB
-    dBx = (dB * hidden_states[..., None]).to(device=state.device)
+    dBx = (dB * hidden_states.float()[..., None]).to(device=state.device)
 
     # State calculation
-    ssm_states = state * dA + dBx
+    ssm_states = state.float() * dA + dBx
     state.copy_(ssm_states.to(state.dtype))
 
     # Subsequent output
@@ -281,19 +281,19 @@ def mamba2_selective_state_update(
     C = C.expand(batch_size, num_groups, num_heads // num_groups, state_size).contiguous()
     C = C.reshape(batch_size, num_heads, state_size)
 
-    # Reshape ssm_states to merge the first two dimensions
-    ssm_states = ssm_states.to(device=C.device, dtype=C.dtype)
+    # Reshape ssm_states to merge the first two dimensions (contract in fp32 matching nemotron_h_chunk_scan & Triton kernel)
+    ssm_states = ssm_states.to(device=C.device, dtype=torch.float32)
     ssm_states_reshaped = ssm_states.view(batch_size * num_heads, head_dim, state_size)
-    C_reshaped = C.view(batch_size * num_heads, state_size, 1)
+    C_reshaped = C.float().view(batch_size * num_heads, state_size, 1)
     out = torch.bmm(ssm_states_reshaped, C_reshaped)
     out = out.view(batch_size, num_heads, head_dim)
 
     # D skip connection
     if D is not None:
-        out = (out + hidden_states * D).to(out.dtype)
+        out = out + hidden_states.float() * D.float()
 
     if z is not None:
-        out = out * F.silu(z)
+        out = out * F.silu(z.float())
 
     return out.to(hidden_states.dtype)
 
