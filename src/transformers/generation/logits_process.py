@@ -1120,6 +1120,8 @@ class NoRepeatNGramLogitsProcessor(LogitsProcessor):
     Args:
         ngram_size (`int`):
             All ngrams of size `ngram_size` can only occur once.
+        prompt_attention_mask (`torch.Tensor`, *optional*):
+            Mask of shape `(batch_size, prompt_length)`. N-grams containing masked prompt tokens are ignored.
 
     Examples:
 
@@ -1141,10 +1143,16 @@ class NoRepeatNGramLogitsProcessor(LogitsProcessor):
     ```
     """
 
-    def __init__(self, ngram_size: int):
+    def __init__(self, ngram_size: int, prompt_attention_mask: torch.Tensor | None = None):
         if not isinstance(ngram_size, int) or ngram_size <= 0:
             raise ValueError(f"`ngram_size` has to be a strictly positive integer, but is {ngram_size}")
         self.ngram_size = ngram_size
+        self.valid_prompt_windows = None
+        if prompt_attention_mask is not None and prompt_attention_mask.shape[1] > 0:
+            # Windows starting near the end of the prompt can include generated tokens, which are always valid.
+            width = min(ngram_size, prompt_attention_mask.shape[1])
+            mask = torch.nn.functional.pad(prompt_attention_mask.bool(), (0, width - 1), value=True)
+            self.valid_prompt_windows = mask.unfold(dimension=1, size=width, step=1).all(dim=-1)
 
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
@@ -1159,6 +1167,10 @@ class NoRepeatNGramLogitsProcessor(LogitsProcessor):
         prefix = input_ids[:, cur_len + 1 - self.ngram_size :]
         windows = input_ids.unfold(dimension=1, size=self.ngram_size, step=1)
         matches = (windows[..., :-1] == prefix.unsqueeze(1)).all(dim=-1)
+        if self.valid_prompt_windows is not None:
+            self.valid_prompt_windows = self.valid_prompt_windows.to(matches.device)
+            prompt_windows = min(matches.shape[1], self.valid_prompt_windows.shape[1])
+            matches[:, :prompt_windows] &= self.valid_prompt_windows[:, :prompt_windows]
 
         # Non-matching windows go to a spare column past the vocab, where they can't unban another window's token
         vocab_size = scores.shape[-1]

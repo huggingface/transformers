@@ -1493,10 +1493,10 @@ class GenerationMixin(ContinuousMixin):
                     "`generate`, ignoring the argument.",
                     UserWarning,
                 )
+        mask = (model_kwargs or {}).get(
+            "decoder_attention_mask" if self.config.is_encoder_decoder else "attention_mask"
+        )
         if generation_config.repetition_penalty is not None and generation_config.repetition_penalty != 1.0:
-            mask = (model_kwargs or {}).get(
-                "decoder_attention_mask" if self.config.is_encoder_decoder else "attention_mask"
-            )
             padding_lengths = (mask != 0).int().argmax(dim=1) if mask is not None else None
             processors.append(
                 RepetitionPenaltyLogitsProcessor(
@@ -1510,7 +1510,15 @@ class GenerationMixin(ContinuousMixin):
                     UserWarning,
                 )
         if generation_config.no_repeat_ngram_size is not None and generation_config.no_repeat_ngram_size > 0:
-            processors.append(NoRepeatNGramLogitsProcessor(generation_config.no_repeat_ngram_size))
+            # A resumed prompt can contain only the new IDs while the mask also covers cached tokens.
+            prompt_mask = (
+                mask[:, -input_ids_seq_length:]
+                if isinstance(mask, torch.Tensor) and mask.ndim == 2 and input_ids_seq_length
+                else None
+            )
+            processors.append(
+                NoRepeatNGramLogitsProcessor(generation_config.no_repeat_ngram_size, prompt_attention_mask=prompt_mask)
+            )
             if not self.config.is_encoder_decoder and (input_ids_seq_length is None or input_ids_seq_length == 0):
                 warnings.warn(
                     "Passing `no_repeat_ngram_size` with `inputs_embeds` and without `input_ids` to `generate` will "

@@ -3621,6 +3621,34 @@ def floats_tensor(shape, scale=1.0, rng=None, name=None):
 @pytest.mark.generate
 @require_torch
 class GenerationIntegrationTests(unittest.TestCase):
+    def test_no_repeat_ngram_ignores_left_padding(self):
+        config = AutoConfig.for_model(
+            "gpt2",
+            vocab_size=32,
+            n_positions=32,
+            n_embd=32,
+            n_layer=1,
+            n_head=2,
+            bos_token_id=1,
+            eos_token_id=2,
+            pad_token_id=2,
+        )
+        model = GPT2LMHeadModel(config).to(torch_device).eval()
+        # The same leading EOS is padding in the first row and a real token in the second.
+        mask = torch.tensor([[0, 1, 1], [1, 1, 1]], device=torch_device)
+        for n, prompt, token in [(1, [2, 7, 8], 2), (2, [2, 7, 2], 7)]:
+            with self.subTest(ngram_size=n):
+                output = model.generate(
+                    torch.tensor([prompt, prompt], device=torch_device),
+                    attention_mask=mask,
+                    no_repeat_ngram_size=n,
+                    max_new_tokens=1,
+                    return_dict_in_generate=True,
+                    output_scores=True,
+                )
+                self.assertTrue(torch.isfinite(output.scores[0][0, token]))
+                self.assertTrue(torch.isneginf(output.scores[0][1, token]))
+
     def test_prefix_constraints_with_multiple_sampled_returns(self):
         config = AutoConfig.for_model(
             "gpt2",
