@@ -448,12 +448,17 @@ if matched_tp_pattern := tp_plan_alt.search(renamed_key):
 
 ## Quantization integration
 
-Quantization hooks into the loading pipeline in two ways, depending on whether the checkpoint is already quantized:
+Every quantized model loads through an [`HfQuantizer`] (or [`MixQuantizationQuantizer`], built by `AutoHfQuantizer.from_plan`, which maps module glob patterns to per-layer quantizers; checkpoint-native schemes like ModelOpt's `quantized_layers` are translated into a plan by `read_quantization_schema`). It hooks into both loading (`convert_and_load_state_dict_in_model`) and saving (`revert_weight_conversion`) at four points:
 
-- **Pre-quantized checkpoints**: The quantizer provides [`WeightConverter`] instances (via `get_weight_conversions()`) that deserialize quantized tensors. Checkpoint dtypes are preserved to avoid unwanted casts.
-- **On-the-fly quantization**: The quantizer provides a quantization operation that is applied after conversion ops, quantizing weights as they are loaded.
+- **Preparation (`prepare_for_conversion`)**: called once before iterating the checkpoint so `core_model_loading` stays agnostic to how a quantizer hooks in (new quantizers populate module mappings via `map_module_to_quantizer`; legacy quantizers fall back to `update_weight_conversions`).
 
-The quantizer can also rewrite the entire conversion list at the end of [`get_model_conversion_mapping`] via `update_weight_conversions(...)` — for example, the FP8 dequantizer prepends a `Fp8Dequantize` op to every existing converter so per-block scales are applied *before* any expert-merge / concat ops flatten the per-expert structure.
+- **Leaf-variant normalization (`rpartition(".")` + `serialized_names`)**: after model [`WeightRenaming`]s run, the loader splits each key's dot-leaf (`prefix, _, leaf = key.rpartition(".")`) and maps known variants to their canonical weight leaf using `variants = {"weight": "weight", "bias": "weight"}` updated with `hf_quantizer.serialized_names` (a flat `{leaf: canonical_leaf}` dict, e.g. `{"weight_scale_inv": "weight", "gate_up_proj_scale": "gate_up_proj"}`). Because `conversion_mapping.py` patterns target canonical names like `layers.*.self_attn.qkv_proj.weight` or `experts.*.w1.weight`, normalizing `bias` and companion scales to their canonical key lets a single [`WeightConverter`] match `weight`, `bias`, and all quantization companions without duplicating or rewriting converter patterns.
+
+- **3-level collection (`collected_tensors[component][pattern]`) & `skip_components`**: each [`WeightConverter`] collects every component (`""` for the canonical weight, `"bias"`, `"_scale_inv"`, ...) in parallel. Structural [`ConversionOps`] (`MergeModulelist`, `Concatenate`, `Chunk`, `SplitModulelist`, ...) run per component through `ConversionOps.__call__` and skip components listed in `skip_components` (e.g. `Transpose` and non-`dim=0` `Chunk`/`Split`/`Concatenate` skip `"bias"`).
+
+- **Ops (`weight_converter`) & emit (`resolve_leaf`)**: `hf_quantizer.weight_converter` attaches the format's [`QuantizationOp`] (`dequantize` before structural ops; `deserialize` or on-the-fly `quantize` after them; optional `serialize` on save). `QuantizationOp.__call__` acts across components per `(pattern, index)` while passing `"bias"` through untouched, and writes the target leaf components directly. At emit time, `resolve_leaf(target_name, component)` re-attaches each component (`experts.gate_up_proj` + `"_scale_inv"` → `experts.gate_up_proj_scale_inv`, `q_proj.weight` + `"bias"` → `q_proj.bias`).
+
+Checkpoint dtypes of pre-quantized tensors are preserved to avoid unwanted casts.
 
 ## Fast and efficient model loading
 

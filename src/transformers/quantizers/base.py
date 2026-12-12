@@ -13,6 +13,7 @@
 # limitations under the License.
 import re
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from ..utils import is_torch_available, logging
@@ -23,6 +24,7 @@ from .quantizers_utils import get_module_from_name
 if TYPE_CHECKING:
     from torch.nn import ModuleList
 
+    from ..core_model_loading import ConversionOps
     from ..modeling_utils import PreTrainedModel
 
 if is_torch_available():
@@ -30,8 +32,76 @@ if is_torch_available():
 
     if not TYPE_CHECKING:
         from torch.nn import ModuleList
+
+        from ..core_model_loading import ConversionOps
 else:
     ModuleList = str
+    ConversionOps = object
+
+
+class QuantizationOp(ConversionOps):
+    """Base class for quantization ops acting across components (`{component: {pattern: tensors}}`).
+
+    `__call__` zips matching components per `(pattern, index)` and calls `convert(...)` on
+    `{component: tensor}`, writing back to `{component: {pattern: [tensor]}}`.
+    Components in `skip_components` (e.g. `"bias"`) pass through untouched.
+    """
+
+    is_quantization_op = True
+    skip_components: tuple[str, ...] = ("bias",)
+
+    def __init__(self, hf_quantizer: Any = None):
+        self.hf_quantizer: Any = hf_quantizer
+
+    def convert(self, input_dict: dict[Any, Any], full_layer_name: str = "", **kwargs) -> dict[Any, "torch.Tensor"]:
+        return {component: (value[0] if isinstance(value, list) else value) for component, value in input_dict.items()}
+
+    def __call__(
+        self,
+        collected: dict[Any, dict[str, Any]],
+        source_patterns: list[str],
+        target_patterns: list[str],
+        prefix: str = "",
+        suffix: str = "",
+        full_layer_name: str = "",
+        **kwargs,
+    ) -> dict[Any, dict[str, list["torch.Tensor"]]]:
+        """Run `self.convert` across components for each `(pattern, index)` in `collected`."""
+        output: dict[Any, dict[str, list[torch.Tensor]]] = defaultdict(lambda: defaultdict(list))
+        active: dict[Any, dict[str, Any]] = {}
+        for component, mapping in collected.items():
+            if component in self.skip_components:
+                output[component] = mapping
+            else:
+                active[component] = mapping
+
+        patterns = list(dict.fromkeys(pattern for mapping in active.values() for pattern in mapping))
+        for pattern in patterns:
+            per_component = {
+                component: (mapping[pattern] if isinstance(mapping[pattern], list) else [mapping[pattern]])
+                for component, mapping in active.items()
+                if pattern in mapping
+            }
+            num_items = max((len(tensors) for tensors in per_component.values()), default=0)
+
+            for index in range(num_items):
+                component_slice = {
+                    component: tensors[index] for component, tensors in per_component.items() if index < len(tensors)
+                }
+                layer_name = f"{prefix}{pattern.replace('*', str(index))}{suffix}"
+                converted = self.convert(
+                    input_dict=component_slice,
+                    source_patterns=source_patterns,
+                    target_patterns=target_patterns,
+                    full_layer_name=layer_name,
+                    target_layer_name=full_layer_name,
+                    **kwargs,
+                )
+                for output_component, value in converted.items():
+                    tensor = value[0] if isinstance(value, list) else value
+                    output[output_component][pattern].append(tensor)
+        return output
+
 
 logger = logging.get_logger(__file__)
 
@@ -170,7 +240,14 @@ class HfQuantizer(ABC):
         from ..distributed.parallel_utils import replace_layer_number_by_wildcard
 
         params = {replace_layer_number_by_wildcard(name) for name, _ in model.named_parameters()}
-        suffixes = {n.removeprefix(p) for p, names in self.serialized_names.items() for n in names}
+        suffixes = set()
+        for k, v in self.serialized_names.items():
+            if isinstance(v, str):
+                # New flat shape: `{leaf: canonical_leaf}`
+                suffixes.add(k.removeprefix(v))
+            else:
+                # Legacy shape: `{canonical_leaf: [leaves...]}`
+                suffixes.update(n.removeprefix(k) for n in v)
         extra = {key + suffix: style for key, style in plan.items() for suffix in suffixes}
         plan.update({key: style for key, style in extra.items() if key in params and key not in plan})
 
@@ -339,6 +416,20 @@ class HfQuantizer(ABC):
         if operation is None:
             return []
         return [WeightConverter(names, param, [operation(self)]) for param, names in self.serialized_names.items()]
+
+    def prepare_for_conversion(self, weight_mapping, model):
+        """
+        Single entry point called by `convert_and_load_state_dict_in_model` before iterating the checkpoint.
+
+        Unifies two quantizer hooks so the core loader does not branch on them:
+        - Legacy quantizers rewrite `weight_mapping` via `update_weight_conversions` (cloning converters per companion).
+        - New quantizers (using `QuantizationOp` + `weight_converter`) register per-module quantizers via
+          `map_module_to_quantizer` without mutating model converters.
+        """
+        if hasattr(self, "map_module_to_quantizer"):
+            self.map_module_to_quantizer(model, weight_mapping)
+            return weight_mapping
+        return self.update_weight_conversions(weight_mapping, model) or weight_mapping
 
     def update_weight_conversions(self, weight_conversions, model):
         """
