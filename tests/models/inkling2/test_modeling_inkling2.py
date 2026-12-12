@@ -208,13 +208,10 @@ class Inkling2VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
             explanation = torch._dynamo.explain(model.vision_tower)(
                 pixel_values=inputs_dict["pixel_values"], image_grid_thw=inputs_dict["image_grid_thw"]
             )
-        helper = "get_vision_interpolation_indices_and_weights"
-        bad = [
-            str(b.reason)
-            for b in explanation.break_reasons
-            if "repeat_interleave" in str(b.reason) or b.user_stack[-1].name == helper
-        ]
-        self.assertEqual(bad, [])
+        reasons = " ".join(str(b.reason) for b in explanation.break_reasons)
+        frames = [b.user_stack[-1].name for b in explanation.break_reasons]
+        self.assertNotIn("repeat_interleave", reasons)
+        self.assertNotIn("get_vision_interpolation_indices_and_weights", frames)
 
     @require_bitsandbytes
     @require_torch_gpu
