@@ -352,6 +352,14 @@ class LayoutLMv2Encoder(nn.Module):
 
         self.gradient_checkpointing = False
 
+    def _lookup_bias(self, bias, buckets):
+        if self.config.train_relative_position_bias:
+            # The backward pass of an embedding lookup is much faster than the one of advanced indexing
+            return nn.functional.embedding(buckets, bias.weight.t()).permute(0, 3, 1, 2)
+        # Without this no_grad context, training speed slows down significantly
+        with torch.no_grad():
+            return bias.weight.t()[buckets].permute(0, 3, 1, 2)
+
     def _calculate_1d_position_embeddings(self, position_ids):
         rel_pos_mat = position_ids.unsqueeze(-2) - position_ids.unsqueeze(-1)
         rel_pos = relative_position_bucket(
@@ -359,12 +367,7 @@ class LayoutLMv2Encoder(nn.Module):
             num_buckets=self.rel_pos_bins,
             max_distance=self.max_rel_pos,
         )
-        # Since this is a simple indexing operation that is independent of the input,
-        # no need to track gradients for this operation
-        #
-        # Without this no_grad context, training speed slows down significantly
-        with torch.no_grad():
-            rel_pos = self.rel_pos_bias.weight.t()[rel_pos].permute(0, 3, 1, 2)
+        rel_pos = self._lookup_bias(self.rel_pos_bias, rel_pos)
         rel_pos = rel_pos.contiguous()
         return rel_pos
 
@@ -383,13 +386,8 @@ class LayoutLMv2Encoder(nn.Module):
             num_buckets=self.rel_2d_pos_bins,
             max_distance=self.max_rel_2d_pos,
         )
-        # Since this is a simple indexing operation that is independent of the input,
-        # no need to track gradients for this operation
-        #
-        # Without this no_grad context, training speed slows down significantly
-        with torch.no_grad():
-            rel_pos_x = self.rel_pos_x_bias.weight.t()[rel_pos_x].permute(0, 3, 1, 2)
-            rel_pos_y = self.rel_pos_y_bias.weight.t()[rel_pos_y].permute(0, 3, 1, 2)
+        rel_pos_x = self._lookup_bias(self.rel_pos_x_bias, rel_pos_x)
+        rel_pos_y = self._lookup_bias(self.rel_pos_y_bias, rel_pos_y)
         rel_pos_x = rel_pos_x.contiguous()
         rel_pos_y = rel_pos_y.contiguous()
         rel_2d_pos = rel_pos_x + rel_pos_y

@@ -15,6 +15,8 @@
 
 import unittest
 
+from parameterized import parameterized
+
 from transformers.testing_utils import (
     require_detectron2,
     require_non_xpu,
@@ -295,6 +297,19 @@ class LayoutLMv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCa
     def test_model(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model(*config_and_inputs)
+
+    @parameterized.expand([False, True])
+    def test_train_relative_position_bias(self, train_bias):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.train_relative_position_bias = train_bias
+        model = LayoutLMv2Model(config).to(torch_device).eval()
+        model(**inputs_dict).last_hidden_state.pow(2).mean().backward()
+        for name in ["rel_pos_bias", "rel_pos_x_bias", "rel_pos_y_bias"]:
+            grad = getattr(model.encoder, name).weight.grad
+            if train_bias:
+                self.assertTrue(grad.abs().sum() > 0)
+            else:
+                self.assertIsNone(grad)
 
     @unittest.skip("LayoutLM needs specific combination of config values and cannot run with defaults")
     def test_model_forward_default_config_values(self):

@@ -48,6 +48,9 @@ class LayoutXLMConfig(LayoutLMv2Config):
         Whether or not to use a relative attention bias in the self-attention mechanism.
     has_spatial_attention_bias (`bool`, *optional*, defaults to `True`):
         Whether or not to use a spatial attention bias in the self-attention mechanism.
+    train_relative_position_bias (`bool`, *optional*, defaults to `False`):
+        Whether or not to compute gradients for the relative attention bias tables, so that they are trained. This makes
+        training slower. By default, the tables keep their current values during training.
     has_visual_segment_embedding (`bool`, *optional*, defaults to `False`):
         Whether or not to add visual segment embeddings.
     detectron2_config_args (`dict`, *optional*):
