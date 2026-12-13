@@ -27,6 +27,7 @@ from transformers import (
     CohereAsrV2EncoderConfig,
     is_torch_available,
 )
+from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
 from transformers.testing_utils import (
     require_flash_attn,
     require_torch,
@@ -35,9 +36,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import GenerationTesterMixin, ModelTesterMixin, floats_tensor, random_attention_mask
+from ...test_modeling_common import GenerationTesterMixin, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -328,8 +330,11 @@ class CohereAsrV2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
 
         for model_class in self.all_model_classes:
             config = copy.deepcopy(original_config)
-            model = model_class(config)
-            model.to(torch_device)
+            if is_deepspeed_zero3_enabled():
+                model = model_class._from_config(config)
+            else:
+                model = model_class(config)
+                model.to(torch_device)
 
             if self.model_tester.is_training is False:
                 model.eval()
@@ -345,7 +350,9 @@ class CohereAsrV2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
             # Check that it actually resizes the embeddings matrix
             self.assertEqual(model_embed.weight.shape[0], cloned_embeddings.shape[0] + 10)
             # Check that the model can still do a forward pass successfully (every parameter should be resized)
-            model(**self._prepare_for_class(inputs_dict, model_class))
+            if not is_deepspeed_zero3_enabled():
+                # A distributed launcher is needed for the forward pass when deepspeed is enabled
+                model(**self._prepare_for_class(inputs_dict, model_class))
 
             # Check that resizing the token embeddings with a smaller vocab size decreases the model's vocab size
             model_embed = model.resize_token_embeddings(model_vocab_size - 15)
@@ -356,7 +363,8 @@ class CohereAsrV2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
             # make sure that decoder_input_ids are resized
             if "decoder_input_ids" in inputs_dict:
                 inputs_dict["decoder_input_ids"].clamp_(max=model_vocab_size - 15 - 1)
-            model(**self._prepare_for_class(inputs_dict, model_class))
+            if not is_deepspeed_zero3_enabled():
+                model(**self._prepare_for_class(inputs_dict, model_class))
 
             # Check that adding and removing tokens has not modified the first part of the embedding matrix.
             models_equal = True
@@ -400,7 +408,9 @@ class CohereAsrV2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
             if output_embeds.bias is not None:
                 self.assertEqual(output_embeds.bias.shape[0], model_vocab_size + 10)
             # Check that the model can still do a forward pass successfully (every parameter should be resized)
-            model(**self._prepare_for_class(inputs_dict, model_class))
+            if not is_deepspeed_zero3_enabled():
+                # A distributed launcher is needed for the forward pass when deepspeed is enabled
+                model(**self._prepare_for_class(inputs_dict, model_class))
 
             # Check that resizing the token embeddings with a smaller vocab size decreases the model's vocab size
             model.resize_token_embeddings(model_vocab_size - 15)
@@ -415,7 +425,9 @@ class CohereAsrV2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
             if "decoder_input_ids" in inputs_dict:
                 inputs_dict["decoder_input_ids"].clamp_(max=model_vocab_size - 15 - 1)
             # Check that the model can still do a forward pass successfully (every parameter should be resized)
-            model(**self._prepare_for_class(inputs_dict, model_class))
+            if not is_deepspeed_zero3_enabled():
+                # A distributed launcher is needed for the forward pass when deepspeed is enabled
+                model(**self._prepare_for_class(inputs_dict, model_class))
 
     @unittest.skip(reason="The encoder-decoder requires the audio features directly and can not work on ids only.")
     def test_generate_without_input_ids(self):

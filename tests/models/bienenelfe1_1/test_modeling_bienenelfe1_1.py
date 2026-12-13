@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Testing suite for the PyTorch Kolibri1_1 model."""
+"""Testing suite for the PyTorch Bienenelfe1_1 model."""
 
 import unittest
 
@@ -25,11 +25,11 @@ from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 if is_torch_available():
     import torch
 
-    from transformers import Kolibri1_1ForCausalLM, Kolibri1_1Model
+    from transformers import Bienenelfe1_1ForCausalLM, Bienenelfe1_1Model
 
 
-class Kolibri1_1ModelTester(CausalLMModelTester):
-    base_model_class = Kolibri1_1Model
+class Bienenelfe1_1ModelTester(CausalLMModelTester):
+    base_model_class = Bienenelfe1_1Model
 
     small_config_overrides = {
         # Covers all four sparse roles: an indexer and a reindexer, each producing its K/V or reading another layer's
@@ -50,7 +50,7 @@ class Kolibri1_1ModelTester(CausalLMModelTester):
         "index_num_heads": 1,
         "index_num_local_tokens": 2,
         "index_num_sink_tokens": 1,
-        # A dense MLP layer in front, like the checkpoints of Kolibri 1.1
+        # A dense MLP layer in front, like the checkpoints of Bienenelfe 1.1
         "mlp_only_layers": [0],
         "mlp_only_intermediate_size": 40,
         # Two query heads per key head, so that the indexers can score keys with more than one head
@@ -59,9 +59,9 @@ class Kolibri1_1ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Kolibri1_1ModelTest(CausalLMModelTest, unittest.TestCase):
-    model_tester_class = Kolibri1_1ModelTester
-    # The indexer groups queries by their first visible key (`Kolibri1_1Indexer.query_groups`): data-dependent control flow
+class Bienenelfe1_1ModelTest(CausalLMModelTest, unittest.TestCase):
+    model_tester_class = Bienenelfe1_1ModelTester
+    # The indexer groups queries by their first visible key (`Bienenelfe1_1Indexer.query_groups`): data-dependent control flow
     test_torch_exportable = False
     is_compression_based = True
 
@@ -80,8 +80,8 @@ class Kolibri1_1ModelTest(CausalLMModelTest, unittest.TestCase):
 
 @slow
 @require_torch_accelerator_memory(memory=90)
-class Kolibri1_1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
-    TEST_MODEL_ID = "Aleph-Alpha/Kolibri-1.1"
+class Bienenelfe1_1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
+    TEST_MODEL_ID = "Aleph-Alpha/Bienenelfe-1.1"
 
     @classmethod
     def setUpClass(cls):
@@ -92,7 +92,7 @@ class Kolibri1_1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     @classmethod
     def get_model(cls):
         if cls.model is None:
-            cls.model = Kolibri1_1ForCausalLM.from_pretrained(cls.TEST_MODEL_ID, device_map="auto")
+            cls.model = Bienenelfe1_1ForCausalLM.from_pretrained(cls.TEST_MODEL_ID, device_map="auto")
         return cls.model
 
     def generate_reply(self, content, max_new_tokens):

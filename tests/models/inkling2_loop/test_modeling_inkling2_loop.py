@@ -14,12 +14,14 @@
 """Testing suite for the PyTorch Inkling2Loop model."""
 
 import copy
+import tempfile
 import unittest
 
 from parameterized import parameterized
 
 from transformers import (
     AutoProcessor,
+    BitsAndBytesConfig,
     Inkling2LoopConfig,
     Inkling2LoopTextConfig,
     Inkling2VisionConfig,
@@ -27,21 +29,23 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    require_bitsandbytes,
     require_deterministic_for_xpu,
     require_torch,
     require_torch_accelerator,
     require_torch_accelerator_memory,
+    require_torch_gpu,
     require_vision,
     slow,
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
     _test_eager_matches_batched_and_grouped_inference,
-    floats_tensor,
 )
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
@@ -138,6 +142,28 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, unittest.TestCase):
         if dtype in ("fp16", "bf16"):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
         _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
+
+    @require_bitsandbytes
+    @require_torch_gpu
+    def test_bnb_4bit_message_gates(self):
+        # The message gates cast their input to the dtype of `down_proj`'s weight, which is `uint8` once quantized
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            Inkling2LoopForCausalLM(config).save_pretrained(tmp_dir)
+            model = Inkling2LoopForCausalLM.from_pretrained(
+                tmp_dir, quantization_config=BitsAndBytesConfig(load_in_4bit=True), device_map=torch_device
+            )
+
+        input_dtypes = []
+        for name, module in model.named_modules():
+            if name.endswith("message_gate.down_proj"):
+                module.register_forward_pre_hook(lambda module, args: input_dtypes.append(args[0].dtype))
+        with torch.no_grad():
+            model(**inputs_dict)
+
+        self.assertTrue(input_dtypes)
+        for input_dtype in input_dtypes:
+            self.assertTrue(input_dtype.is_floating_point)
 
 
 class Inkling2LoopVisionText2TextModelTester(VLMModelTester):
@@ -299,8 +325,9 @@ class Inkling2LoopSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCas
 
         EXPECTED_LOGITS = Expectations(
             {
-                ("cuda", 8): [1.9270305633544922, 0.287100613117218, 3.4533743858337402, 2.711331605911255, 0.878654956817627],
+                ("cuda", 8): [1.9348, 0.3047, 3.4534, 2.7268, 0.8904],
                 ("cuda", 10): [1.9970425367355347, 0.26171210408210754, 3.4687917232513428, 2.6803338527679443, 0.9059745073318481],
+                ("xpu", 5): [1.934810996055603, 0.2949123680591583, 3.4533743858337402, 2.7268283367156982, 0.878654956817627],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -310,6 +337,7 @@ class Inkling2LoopSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCas
             {
                 ("cuda", 8): "floursigne턽 перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек",
                 ("cuda", 10): "floursigne턽 перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек",
+                ("xpu", 5): "floursigne턽 перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек перек",
             }
         )  # fmt: skip
         self.assertEqual(completion, EXPECTED_COMPLETION.get_expectation())
@@ -332,6 +360,7 @@ class Inkling2LoopSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCas
             {
                 ("cuda", 8): [0.4433271288871765, -1.3506488800048828, 3.853593111038208, 0.593672513961792, 1.5766711235046387],
                 ("cuda", 10): [0.4452798366546631, -1.3506488800048828, 3.8689591884613037, 0.6053866147994995, 1.5688800811767578],
+                ("xpu", 5): [0.41013070940971375, -1.303865671157837, 3.8228540420532227, 0.57805335521698, 1.607832908630371],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -341,6 +370,7 @@ class Inkling2LoopSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCas
             {
                 ("cuda", 8): " Studyпсихијатventovécudostępучитель�SenStudieпсихијатventoperdere● Studyпсихијатventoperdere",
                 ("cuda", 10): " Studyпсихијатventovécudostępучитель�SenStudieпсихијатventoperdere● Studyпсихијатventoperdere",
+                ("xpu", 5): " Studyпсихијатventovécudostępучитель�SenStudieпсихијатventoperdere● Studyпсихијатventoperdere",
             }
         )  # fmt: skip
         self.assertEqual(completion, EXPECTED_COMPLETION.get_expectation())
@@ -402,6 +432,7 @@ class Inkling2LoopIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_LOGITS = Expectations(
             {
                 ("cuda", 10): [-12.755270957946777, -11.535194396972656, -16.171504974365234, -17.790428161621094, -19.750545501708984],
+                ("xpu", 5): [-13.765021324157715, -12.347102165222168, -16.724346160888672, -18.59990692138672, -20.333465576171875],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -410,6 +441,10 @@ class Inkling2LoopIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_COMPLETION = Expectations(
             {
                 ("cuda", 10): (
+                    "<|message_model|><|content_thinking|>The user asks for one sentence explanation why sky is "
+                    "usually blue. Need answer concise. Need ensure accuracy: Rayleigh scattering: shorter blue"
+                ),
+                ("xpu", 5): (
                     "<|message_model|><|content_thinking|>The user asks for one sentence explanation why sky is "
                     "usually blue. Need answer concise. Need ensure accuracy: Rayleigh scattering: shorter blue"
                 ),
@@ -433,6 +468,7 @@ class Inkling2LoopIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_LOGITS = Expectations(
             {
                 ("cuda", 10): [-3.7679390907287598, -3.2080488204956055, -4.347489356994629, -9.261019706726074, -11.941338539123535],
+                ("xpu", 5): [-3.576658248901367, -2.819777011871338, -4.129861831665039, -9.081292152404785, -11.770722389221191],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -441,6 +477,10 @@ class Inkling2LoopIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_COMPLETION = Expectations(
             {
                 ("cuda", 10): (
+                    "<|message_model|><|content_thinking|>The user is asking what animal is in the image and where it "
+                    "is. Let me analyze the image.\n\nThe image shows a stocky"
+                ),
+                ("xpu", 5): (
                     "<|message_model|><|content_thinking|>The user is asking what animal is in the image and where it "
                     "is. Let me analyze the image.\n\nThe image shows a stocky"
                 ),
