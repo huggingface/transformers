@@ -76,6 +76,67 @@ class Wav2Vec2CTCTokenizerTest(TokenizerTesterMixin, unittest.TestCase):
 
         self.assertDictEqual(before_vocab, reloaded.get_vocab())
 
+    def test_word_delimiters_around_special_tokens(self):
+        vocab = {
+            "<pad>": 0,
+            "|": 1,
+            "<s>": 2,
+            "</s>": 3,
+            "<unk>": 4,
+            "a": 5,
+            "b": 6,
+            "c": 7,
+            " ": 8,
+            "A": 9,
+            "B": 10,
+            "C": 11,
+        }
+        vocab_file = os.path.join(self.tmpdirname, "vocab_word_delimiters.json")
+        with open(vocab_file, "w", encoding="utf-8") as f:
+            json.dump(vocab, f)
+
+        tokenizer = Wav2Vec2CTCTokenizer(vocab_file)
+        cases = [
+            ("ab <unk> cab", ["a", "b", "|", "<unk>", "|", "c", "a", "b"]),
+            (" ab <unk> cab ", ["|", "a", "b", "|", "<unk>", "|", "c", "a", "b", "|"]),
+            ("ab  <unk>  cab", ["a", "b", "|", "|", "<unk>", "|", "|", "c", "a", "b"]),
+            ("<unk> <unk>", ["<unk>", "|", "<unk>"]),
+            ("<s> ab <unk> cab </s>", ["<s>", "|", "a", "b", "|", "<unk>", "|", "c", "a", "b", "|", "</s>"]),
+            ("ab<unk>cab", ["a", "b", "<unk>", "c", "a", "b"]),
+        ]
+        for text, expected_tokens in cases:
+            with self.subTest(text=text):
+                expected_ids = [vocab[token] for token in expected_tokens]
+                self.assertEqual(tokenizer.tokenize(text), expected_tokens)
+                self.assertEqual(tokenizer(text).input_ids, expected_ids)
+
+        ids = tokenizer("ab <unk> cab").input_ids
+        self.assertEqual(tokenizer.decode(ids, group_tokens=False), "ab <unk> cab")
+
+        # This option affects decoding, not how spaces are encoded.
+        no_replacement = Wav2Vec2CTCTokenizer(vocab_file, replace_word_delimiter_char=False)
+        self.assertEqual(no_replacement("ab <unk> cab").input_ids, ids)
+
+        without_delimiter = Wav2Vec2CTCTokenizer(vocab_file, word_delimiter_token=None)
+        self.assertEqual(without_delimiter("ab <unk> cab").input_ids, [5, 6, 8, 4, 8, 7, 5, 6])
+
+        split_tokens = tokenizer("ab <unk> cab", split_special_tokens=True).input_ids
+        self.assertEqual(split_tokens, [5, 6, 1, 4, 4, 4, 4, 4, 1, 7, 5, 6])
+
+        lower_case = Wav2Vec2CTCTokenizer(vocab_file, do_lower_case=True)
+        self.assertEqual(lower_case("ab <unk> cab").input_ids, [9, 10, 1, 4, 1, 11, 9, 10])
+
+    def test_word_delimiters_around_special_tokens_after_language_change(self):
+        vocab = {"eng": {"<pad>": 0, "|": 1, "<s>": 2, "</s>": 3, "<unk>": 4, "a": 5, "b": 6}}
+        vocab["spa"] = vocab["eng"].copy()
+        vocab_file = os.path.join(self.tmpdirname, "vocab_nested_word_delimiters.json")
+        with open(vocab_file, "w", encoding="utf-8") as f:
+            json.dump(vocab, f)
+
+        tokenizer = Wav2Vec2CTCTokenizer(vocab_file, target_lang="eng")
+        tokenizer.set_target_lang("spa")
+        self.assertEqual(tokenizer("a <unk> b").input_ids, [5, 1, 4, 1, 6])
+
     def test_tokenizer_add_token_chars(self):
         tokenizer = self.tokenizer_class.from_pretrained("facebook/wav2vec2-base-960h")
 
