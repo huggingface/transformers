@@ -63,8 +63,8 @@ from .configuration_lfm3_audio import Lfm3AudioAudioConfig, Lfm3AudioConfig, Lfm
 from .generation_lfm3_audio import Lfm3AudioGenerationMixin
 
 
-class Lfm3AudioRotaryEmbedding(nn.Module):
-    def __init__(self, config: Lfm3AudioAudioConfig | Lfm3AudioDepthDecoderConfig, device=None):
+class Lfm3AudioAudioRotaryEmbedding(nn.Module):
+    def __init__(self, config: Lfm3AudioAudioConfig, device=None):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -110,7 +110,6 @@ class Lfm3AudioRotaryEmbedding(nn.Module):
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
-        # diff -> returns cos/sin in fp32 without casting to `x.dtype`
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
         attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
 
@@ -119,21 +118,66 @@ class Lfm3AudioRotaryEmbedding(nn.Module):
         cos = emb.cos() * attention_scaling
         sin = emb.sin() * attention_scaling
 
-        return cos, sin
-
-
-class Lfm3AudioAudioRotaryEmbedding(Lfm3AudioRotaryEmbedding):
-    # diff -> cos / sin in the model dtype: the rotation runs in it, as in the original (an LFM2 model)
-    def forward(self, x, position_ids, layer_type):
-        cos, sin = super().forward(x, position_ids, layer_type)
+        # the original rotates in the model dtype: cast so that `apply_rotary_pos_emb` does too
         return cos.to(x.dtype), sin.to(x.dtype)
 
 
-class Lfm3AudioDepthDecoderRotaryEmbedding(Lfm3AudioRotaryEmbedding):
-    # diff -> cos / sin rounded to the model dtype, then back to float32: the rotation runs in float32 on rounded
-    # values, as in the original
+class Lfm3AudioDepthDecoderRotaryEmbedding(nn.Module):
+    def __init__(self, config: Lfm3AudioDepthDecoderConfig, device=None):
+        super().__init__()
+        self.max_seq_len_cached = config.max_position_embeddings
+        self.original_max_seq_len = config.max_position_embeddings
+        self.config = config
+        # diff -> only the attention layer types have a RoPE entry, `conv` layers have none
+        self.layer_types = [layer_type for layer_type in config._rope_type_labels if layer_type in config.layer_types]
+        self.rope_type = {}
+        for layer_type in self.layer_types:
+            self.rope_type[layer_type] = config.rope_parameters[layer_type]["rope_type"]
+            rope_init_fn: Callable = self.compute_default_rope_parameters
+            if self.rope_type[layer_type] != "default":
+                rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, layer_type=layer_type)
+            setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
+            setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
+            setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
+
+    @staticmethod
+    def compute_default_rope_parameters(
+        config: Lfm3AudioConfig, layer_type: str | None = None, **kwargs
+    ) -> tuple[torch.Tensor, float]:
+        """
+        Computes the inverse frequencies according to the original RoPE implementation
+        Args:
+            config ([`~transformers.PreTrainedConfig`]):
+                The model configuration.
+            layer_type (`str`):
+                The current layer type if the model has different RoPE parameters per type.
+                Should not be used unless `config.layer_types is not None`
+
+        Returns:
+            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
+            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
+        """
+        # For backward compatibility standardize the `rope_parameters_dict` if it uses old format
+        base = config.rope_parameters[layer_type]["rope_theta"]
+        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+
+        attention_factor = 1.0  # Unused in this type of RoPE
+        # Compute the inverse frequencies
+        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+        return inv_freq, attention_factor
+
+    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
-        cos, sin = super().forward(x, position_ids, layer_type)
+        inv_freq = getattr(self, f"{layer_type}_inv_freq")
+        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
+
+        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos() * attention_scaling
+        sin = emb.sin() * attention_scaling
+
+        # the original rounds cos / sin to the model dtype, then rotates in float32: round, then cast back to float32
         return cos.to(x.dtype).float(), sin.to(x.dtype).float()
 
 
@@ -563,7 +607,7 @@ class Lfm3AudioPreTrainedModel(PreTrainedModel):
 
     def _init_weights(self, module):
         super()._init_weights(module)
-        if isinstance(module, Lfm3AudioRotaryEmbedding):
+        if isinstance(module, (Lfm3AudioAudioRotaryEmbedding, Lfm3AudioDepthDecoderRotaryEmbedding)):
             for layer_type in module.layer_types:
                 rope_init_fn = module.compute_default_rope_parameters
                 if module.rope_type[layer_type] != "default":
@@ -571,6 +615,7 @@ class Lfm3AudioPreTrainedModel(PreTrainedModel):
                 curr_inv_freq, _ = rope_init_fn(module.config, layer_type=layer_type)
                 init.copy_(getattr(module, f"{layer_type}_inv_freq"), curr_inv_freq)
                 init.copy_(getattr(module, f"{layer_type}_original_inv_freq"), curr_inv_freq)
+
         if isinstance(module, Lfm3AudioEmbeddings):
             init.copy_(
                 module.audio_tokens_offsets, torch.arange(self.config.num_codebooks) * self.config.codebook_size

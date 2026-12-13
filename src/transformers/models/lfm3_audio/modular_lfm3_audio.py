@@ -35,7 +35,8 @@ from ...modeling_outputs import (
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
 )
-from ...modeling_utils import slice_logits_to_keep
+from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
+from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import (
     TransformersKwargs,
@@ -294,23 +295,39 @@ class Lfm3AudioConfig(PreTrainedConfig):
             )
 
 
-class Lfm3AudioRotaryEmbedding(Lfm3RotaryEmbedding):
-    def __init__(self, config: Lfm3AudioAudioConfig | Lfm3AudioDepthDecoderConfig, device=None):
+class Lfm3AudioAudioRotaryEmbedding(Lfm3RotaryEmbedding):
+    def __init__(self, config: Lfm3AudioAudioConfig, device=None):
         super().__init__(config, device)
 
-
-class Lfm3AudioAudioRotaryEmbedding(Lfm3AudioRotaryEmbedding):
-    # diff -> cos / sin in the model dtype: the rotation runs in it, as in the original (an LFM2 model)
+    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
-        cos, sin = super().forward(x, position_ids, layer_type)
+        inv_freq = getattr(self, f"{layer_type}_inv_freq")
+        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
+
+        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos() * attention_scaling
+        sin = emb.sin() * attention_scaling
+
+        # the original rotates in the model dtype: cast so that `apply_rotary_pos_emb` does too
         return cos.to(x.dtype), sin.to(x.dtype)
 
 
-class Lfm3AudioDepthDecoderRotaryEmbedding(Lfm3AudioRotaryEmbedding):
-    # diff -> cos / sin rounded to the model dtype, then back to float32: the rotation runs in float32 on rounded
-    # values, as in the original
+class Lfm3AudioDepthDecoderRotaryEmbedding(Lfm3RotaryEmbedding):
+    def __init__(self, config: Lfm3AudioDepthDecoderConfig, device=None):
+        super().__init__(config, device)
+
+    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
-        cos, sin = super().forward(x, position_ids, layer_type)
+        inv_freq = getattr(self, f"{layer_type}_inv_freq")
+        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
+
+        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos() * attention_scaling
+        sin = emb.sin() * attention_scaling
+
+        # the original rounds cos / sin to the model dtype, then rotates in float32: round, then cast back to float32
         return cos.to(x.dtype).float(), sin.to(x.dtype).float()
 
 
@@ -334,7 +351,16 @@ class Lfm3AudioPreTrainedModel(Lfm3PreTrainedModel):
     ]
 
     def _init_weights(self, module):
-        super()._init_weights(module)
+        PreTrainedModel._init_weights(self, module)
+        if isinstance(module, (Lfm3AudioAudioRotaryEmbedding, Lfm3AudioDepthDecoderRotaryEmbedding)):
+            for layer_type in module.layer_types:
+                rope_init_fn = module.compute_default_rope_parameters
+                if module.rope_type[layer_type] != "default":
+                    rope_init_fn = ROPE_INIT_FUNCTIONS[module.rope_type[layer_type]]
+                curr_inv_freq, _ = rope_init_fn(module.config, layer_type=layer_type)
+                init.copy_(getattr(module, f"{layer_type}_inv_freq"), curr_inv_freq)
+                init.copy_(getattr(module, f"{layer_type}_original_inv_freq"), curr_inv_freq)
+
         if isinstance(module, Lfm3AudioEmbeddings):
             init.copy_(
                 module.audio_tokens_offsets, torch.arange(self.config.num_codebooks) * self.config.codebook_size
