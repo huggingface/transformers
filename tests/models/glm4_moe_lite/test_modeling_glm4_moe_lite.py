@@ -13,6 +13,7 @@
 # limitations under the License.
 """Testing suite for the PyTorch GLM-4-MoE-Lite model."""
 
+import tempfile
 import unittest
 
 import pytest
@@ -20,7 +21,8 @@ import torch
 
 from transformers import is_torch_available
 from transformers.testing_utils import (
-    cleanup,
+    backend_device_count,
+    get_cpu_ram_total_gib,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -28,6 +30,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...unittest_compat import UnittestCompatMixin
 
 
@@ -61,10 +64,52 @@ class Glm4MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
 
 @require_torch_accelerator
 @slow
-class Glm4MoeIntegrationTest(unittest.TestCase):
-    def tearDown(self):
-        # See LlamaIntegrationTest.tearDown(). Can be removed once LlamaIntegrationTest.tearDown() is removed.
-        cleanup(torch_device, gc_collect=False)
+class Glm4MoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # `MemoryCleanupMixin` snapshots the class body and protects it from teardown,
+        # so a class-body `model` would never be released.
+        cls.model = None
+        cls.tokenizer = None
+        cls.offload_dir = None
+
+    @staticmethod
+    def get_max_memory():
+        # The checkpoint is ~31B parameters (~61 GiB in bfloat16), far more than one 22 GiB card, so it has to be
+        # spread with `device_map="auto"`. The 70% per-GPU cap also reserves the headroom the MergeModulelist
+        # temporary buffer needs while fusing per-expert shards into `gate_up_proj` during from_pretrained.
+        n = backend_device_count(torch_device)
+        if n > 0 and torch_device != "cpu":
+            torch_accel = getattr(torch, torch_device)
+            per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)
+            max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+            max_memory["cpu"] = (
+                f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"  # To avoid runner failing with exit code 137.
+            )
+        else:
+            max_memory = None
+        return max_memory
+
+    @classmethod
+    def get_model(cls):
+        if cls.model is None:
+            cls.offload_dir = tempfile.TemporaryDirectory()
+            cls.model = Glm4MoeLiteForCausalLM.from_pretrained(
+                "zai-org/GLM-4.7-Flash",
+                dtype=torch.bfloat16,
+                device_map="auto",
+                max_memory=cls.get_max_memory(),
+                offload_folder=cls.offload_dir.name,
+            )
+            cls.tokenizer = AutoTokenizer.from_pretrained("zai-org/GLM-4.7-Flash")
+        return cls.model, cls.tokenizer
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.offload_dir is not None:
+            cls.offload_dir.cleanup()
+        super().tearDownClass()
 
     @slow
     @require_torch_accelerator
@@ -77,10 +122,7 @@ class Glm4MoeIntegrationTest(unittest.TestCase):
         ]
 
         prompts = ["[gMASK]<sop>hello", "[gMASK]<sop>tell me"]
-        tokenizer = AutoTokenizer.from_pretrained("zai-org/GLM-4.7-Flash")
-        model = Glm4MoeLiteForCausalLM.from_pretrained(
-            "zai-org/GLM-4.7-Flash", device_map=torch_device, dtype=torch.bfloat16
-        )
+        model, tokenizer = self.get_model()
         inputs = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
 
         # Dynamic Cache
