@@ -520,7 +520,7 @@ class Kosmos2_5ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
         )
 
     @pytest.mark.generate
-    @is_flaky
+    @is_flaky()
     def test_cached_decode_matches_cacheless(self):
         super().test_cached_decode_matches_cacheless()
 
