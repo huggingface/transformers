@@ -61,6 +61,8 @@ class PipelineIterator(IterableDataset):
         self._loader_batch_data = None
 
     def __len__(self):
+        if self.loader_batch_size is not None and hasattr(self.loader, "dataset"):
+            return len(self.loader.dataset)
         return len(self.loader)
 
     def __iter__(self):
