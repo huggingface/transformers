@@ -23,7 +23,6 @@ import torch
 from ..configuration_utils import PreTrainedConfig
 from ..utils import cached_file
 from .configuration_utils import DecisionConfig
-from .processing_decision import DecisionProcessor
 from .template_utils import Question
 
 
@@ -41,12 +40,7 @@ class DecisionMixin:
     """
     The `decide` of the `XxxForDecision` models, with their `decision_config`: the decision config of their repo, or the
     one of the checkpoint they read the head of, like `generation_config` for `generate`.
-
-    Models that return flat option logits can reuse `decide` by setting `decision_processor_class` to their
-    [`DecisionProcessor`] subclass. Its `prepare_batch` method must return `num_options` for splitting the logits.
     """
-
-    decision_processor_class: type[DecisionProcessor]
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path, *args, config=None, decision_config=None, **kwargs):
@@ -119,13 +113,18 @@ class DecisionMixin:
         decision_config = decision_config or self.decision_config
         # Override any caller preference because we read `.logits` below.
         kwargs["return_dict"] = True
-        inputs = self.decision_processor_class.prepare_batch(
-            [({"input_ids": input_ids, "marks": marks, **kwargs}, decision_questions)]
+        inputs = {"input_ids": input_ids, **kwargs}
+        num_options = torch.tensor([[len(question.options) for question in decision_questions]])
+        question_types = [Question.questions_types.index(question.type) for question in decision_questions]
+        scores = self(
+            marks=marks[None].to(self.device),
+            num_options=num_options.to(self.device),
+            question_type_ids=torch.tensor([question_types], device=self.device),
+            **{key: value.to(self.device) if hasattr(value, "to") else value for key, value in inputs.items()},
+        ).logits
+        return process_scores(
+            decision_config, inputs["input_ids"], marks, decision_questions, scores.split(num_options[0].tolist())
         )
-        num_options = inputs["num_options"][0].tolist()
-        scores = self(**inputs.to(self.device)).logits
-
-        return process_scores(decision_config, input_ids, marks, decision_questions, scores.split(num_options))
 
 
 __all__ = ["DecisionMixin"]
