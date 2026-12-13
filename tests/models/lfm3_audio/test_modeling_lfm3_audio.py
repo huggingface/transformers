@@ -265,7 +265,9 @@ class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
                 text_only["input_ids"] == config.audio_out_token_id, 10
             )
 
-            torch.testing.assert_close(asr(**text_only).audio_hidden_states, model(**text_only).audio_hidden_states)
+            torch.testing.assert_close(
+                asr(**text_only).audio_outputs.pooler_output, model(**text_only).audio_outputs.pooler_output
+            )
             with self.assertRaisesRegex(ValueError, "depth_decoder_config=None"):
                 asr(**inputs_dict)
             with self.assertRaisesRegex(ValueError, "depth_decoder_config=None"):

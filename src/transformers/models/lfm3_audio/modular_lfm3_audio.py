@@ -29,7 +29,12 @@ from ...masking_utils import (
     create_recurrent_attention_mask,
     create_sliding_window_causal_mask,
 )
-from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, CausalLMOutputWithPast, MaskedLMOutput
+from ...modeling_outputs import (
+    BaseModelOutput,
+    MaskedLMOutput,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import (
@@ -716,17 +721,14 @@ class Lfm3AudioDepthDecoderForMaskedLM(Lfm3AudioPreTrainedModel):
     """
 )
 @dataclass
-class Lfm3AudioModelOutputWithPast(BaseModelOutputWithPast):
+class Lfm3AudioModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     r"""
-    audio_hidden_states (`torch.FloatTensor` of shape `(num_audio_tokens, hidden_size)`, *optional*):
-        The projected speech encoder outputs scattered into the `audio_token_id` placeholders.
     padding_cache (`Lfm3AudioEncoderCausalConvPaddingCache`, *optional*):
         Subsampling state of the speech encoder, for the next chunk.
     encoder_cache (`Cache`, *optional*):
         Cache of the speech encoder, for the next chunk.
     """
 
-    audio_hidden_states: torch.FloatTensor | None = None
     padding_cache: Lfm3AudioEncoderCausalConvPaddingCache | None = None
     encoder_cache: Cache | None = None
 
@@ -737,10 +739,8 @@ class Lfm3AudioModelOutputWithPast(BaseModelOutputWithPast):
     """
 )
 @dataclass
-class Lfm3AudioCausalLMOutputWithPast(CausalLMOutputWithPast):
+class Lfm3AudioCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     r"""
-    audio_hidden_states (`torch.FloatTensor` of shape `(num_audio_tokens, hidden_size)`, *optional*):
-        The projected speech encoder outputs scattered into the `audio_token_id` placeholders.
     text_loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
         The language modeling loss of the text tokens.
     audio_loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `audio_labels` is provided):
@@ -753,7 +753,6 @@ class Lfm3AudioCausalLMOutputWithPast(CausalLMOutputWithPast):
         Cache of the speech encoder, for the next chunk.
     """
 
-    audio_hidden_states: torch.FloatTensor | None = None
     text_loss: torch.FloatTensor | None = None
     audio_loss: torch.FloatTensor | None = None
     last_hidden_state: torch.FloatTensor | None = None
@@ -897,11 +896,12 @@ class Lfm3AudioModel(Lfm3AudioPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        audio_embeds = None
+        audio_outputs = None
         if input_features is not None:
-            audio_embeds = self.get_audio_features(
+            audio_outputs = self.get_audio_features(
                 input_features, input_features_mask, padding_cache, encoder_cache, return_dict=True
-            ).pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            )
+            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
             audio_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds, self.config.audio_token_id, audio_embeds.shape[0]
             )
@@ -935,7 +935,7 @@ class Lfm3AudioModel(Lfm3AudioPreTrainedModel):
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            audio_hidden_states=audio_embeds,
+            audio_outputs=audio_outputs,
             padding_cache=padding_cache,
             encoder_cache=encoder_cache,
         )
@@ -1084,7 +1084,7 @@ class Lfm3AudioForConditionalGeneration(Lfm3AudioPreTrainedModel, Lfm3AudioGener
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            audio_hidden_states=outputs.audio_hidden_states,
+            audio_outputs=outputs.audio_outputs,
             last_hidden_state=kept_hidden_states,
             padding_cache=outputs.padding_cache,
             encoder_cache=outputs.encoder_cache,
