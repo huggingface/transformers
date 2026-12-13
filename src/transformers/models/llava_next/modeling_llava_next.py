@@ -596,6 +596,11 @@ class LlavaNextForConditionalGeneration(LlavaNextPreTrainedModel, GenerationMixi
         hidden_states = outputs[0]
         hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
         logits = self.lm_head(hidden_states)
+        # Granite-Vision models map to LlavaNext model class and have scaling
+        # Llava-next models have no scaling so we need to accomodate both
+        logits_scaling = getattr(self.config.text_config, "logits_scaling", None)
+        if logits_scaling is not None and logits_scaling != 1.0:
+            logits = logits / logits_scaling
 
         loss = None
         if labels is not None:

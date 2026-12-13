@@ -18,9 +18,10 @@ import unittest
 
 import numpy as np
 
+from tests._helpers import _config_zero_init, floats_tensor, ids_tensor
 from tests.model_tester_config import ModelTesterConfigMixin
 from tests.test_configuration_common import ConfigTester
-from tests.test_modeling_common import ModelTesterMixin, _config_zero_init, floats_tensor, ids_tensor
+from tests.test_modeling_common import ModelTesterMixin
 from transformers import DacConfig, HiggsAudioV2TokenizerConfig, HubertConfig
 from transformers.testing_utils import (
     is_torch_available,

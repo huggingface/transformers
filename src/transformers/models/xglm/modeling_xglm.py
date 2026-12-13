@@ -442,6 +442,7 @@ class XGLMModel(XGLMPreTrainedModel):
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             cache=cache,
+            position_ids=position_ids,
         )
 
         if position_ids is None:

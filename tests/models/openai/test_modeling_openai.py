@@ -18,9 +18,10 @@ import unittest
 from transformers import is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -99,7 +100,18 @@ class OpenAIGPTModelTester:
             token_labels = ids_tensor([self.batch_size, self.seq_length], self.num_labels)
             choice_labels = ids_tensor([self.batch_size], self.num_choices)
 
-        config = OpenAIGPTConfig(
+        config = self.get_config()
+        return (
+            config,
+            input_ids,
+            token_type_ids,
+            sequence_labels,
+            token_labels,
+            choice_labels,
+        )
+
+    def get_config(self):
+        return OpenAIGPTConfig(
             vocab_size=self.vocab_size,
             n_embd=self.hidden_size,
             n_layer=self.num_hidden_layers,
@@ -112,15 +124,6 @@ class OpenAIGPTModelTester:
             # type_vocab_size=self.type_vocab_size,
             # initializer_range=self.initializer_range
             pad_token_id=self.pad_token_id,
-        )
-
-        return (
-            config,
-            input_ids,
-            token_type_ids,
-            sequence_labels,
-            token_labels,
-            choice_labels,
         )
 
     def create_and_check_openai_gpt_model(self, config, input_ids, token_type_ids, *args):

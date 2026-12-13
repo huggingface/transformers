@@ -17,15 +17,45 @@ import tempfile
 import unittest
 
 from transformers import is_torch_available
-from transformers.testing_utils import require_torch, torch_device
+from transformers.testing_utils import is_fsdp_test, require_torch, require_torch_greater_or_equal, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...distributed_testing_utils import _get_rank_device, run_distributed
 
 
 if is_torch_available():
     import torch
 
     from transformers import ErgoConfig, ErgoForCausalLM, ErgoModel
+    from transformers.distributed import DistributedConfig
+
+
+def _test_fsdp2_mixed_dtype_training(rank, checkpoint_dir, input_ids):
+    device = _get_rank_device(rank)
+    input_ids = input_ids.to(device)
+    reference = ErgoForCausalLM.from_pretrained(checkpoint_dir, dtype=torch.bfloat16, attn_implementation="sdpa").to(
+        device
+    )
+    model = ErgoForCausalLM.from_pretrained(
+        checkpoint_dir,
+        dtype=torch.bfloat16,
+        attn_implementation="sdpa",
+        distributed_config=DistributedConfig(fsdp_size=2, fsdp_cpu_offload=False),
+    )
+    reference.train()
+    model.train()
+    expected = reference(input_ids, labels=input_ids, use_cache=False)
+    actual = model(input_ids, labels=input_ids, use_cache=False)
+    torch.testing.assert_close(actual.loss, expected.loss)
+    expected.loss.backward()
+    actual.loss.backward()
+    reference_parameters = dict(reference.named_parameters())
+    for name, parameter in model.named_parameters():
+        expected_parameter = reference_parameters[name]
+        assert parameter.dtype == expected_parameter.dtype, name
+        torch.testing.assert_close(
+            parameter.grad.full_tensor(), expected_parameter.grad, rtol=2e-2, atol=1e-5, msg=name
+        )
 
 
 class ErgoModelTester(CausalLMModelTester):
@@ -73,6 +103,18 @@ class ErgoModelTest(CausalLMModelTest, unittest.TestCase):
             outputs = model(**inputs_dict, output_hidden_states=True)
         self.assertEqual({hidden_states.dtype for hidden_states in outputs.hidden_states}, {torch.float32})
         self.assertEqual(outputs.logits.dtype, torch.float32)
+
+    @require_torch_greater_or_equal("2.8")
+    @is_fsdp_test
+    def test_fsdp2_mixed_dtype_training(self):
+        self._skip_if_mps()
+        self._skip_if_single_process_device()
+        self._skip_if_insufficient_devices(2)
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        with tempfile.TemporaryDirectory() as checkpoint_dir:
+            # Isolate FSDP grouping from the original checkpoint format's transposed weights.
+            ErgoForCausalLM(config).save_pretrained(checkpoint_dir, save_original_format=False)
+            run_distributed(2)(_test_fsdp2_mixed_dtype_training)(checkpoint_dir, inputs_dict["input_ids"].cpu())
 
 
 @require_torch
