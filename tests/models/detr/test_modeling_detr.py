@@ -33,6 +33,7 @@ from ...test_modeling_common import (
     _test_eager_matches_sdpa_inference,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -167,7 +168,7 @@ class DetrModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = DetrModelTester
 
     all_model_classes = (
