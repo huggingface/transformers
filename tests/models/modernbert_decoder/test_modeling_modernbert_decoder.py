@@ -20,6 +20,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -38,7 +39,7 @@ class ModernBertDecoderModelTester(CausalLMModelTester):
 
 
 @require_torch
-class ModernBertDecoderModelTest(CausalLMModelTest, unittest.TestCase):
+class ModernBertDecoderModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = ModernBertDecoderModelTester
 
 
