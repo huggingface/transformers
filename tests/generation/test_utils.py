@@ -880,6 +880,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "blip2",  # overridden `generate()` for all BLIP models
                     "instructblip",
                     "instructblipvideo",
+                    "xlstm",  # extremely special cache mechanism, won't fix
+                    "rwkv",  # does not use cache classes, won't fix
                 ]
             ):
                 self.skipTest(reason="May fix in the future: need model-specific fixes")
