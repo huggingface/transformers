@@ -20,8 +20,9 @@ from pathlib import Path
 from transformers import is_datasets_available, is_torch_available
 from transformers.testing_utils import cleanup, require_torch, require_torchaudio, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_datasets_available():
@@ -313,7 +314,7 @@ class GraniteSpeech5ForCTCIntegrationTest(unittest.TestCase):
     @slow
     def test_model_integration_single(self):
         RESULTS_PATH = FIXTURES_DIR / "expected_results_single.json"
-        with open(RESULTS_PATH, "r") as f:
+        with open(RESULTS_PATH, "r", encoding="utf-8") as f:
             raw_data = json.load(f)
         EXPECTED_TOKEN_IDS = torch.tensor(raw_data["token_ids"])
         EXPECTED_TRANSCRIPTIONS = raw_data["transcriptions"]
@@ -331,7 +332,7 @@ class GraniteSpeech5ForCTCIntegrationTest(unittest.TestCase):
     @slow
     def test_model_integration_batch(self):
         RESULTS_PATH = FIXTURES_DIR / "expected_results_batch.json"
-        with open(RESULTS_PATH, "r") as f:
+        with open(RESULTS_PATH, "r", encoding="utf-8") as f:
             raw_data = json.load(f)
         EXPECTED_TOKEN_IDS = torch.tensor(raw_data["token_ids"])
         EXPECTED_TRANSCRIPTIONS = raw_data["transcriptions"]

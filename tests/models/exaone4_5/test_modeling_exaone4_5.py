@@ -13,7 +13,6 @@
 # limitations under the License.
 """Testing suite for the PyTorch EXAONE 4.5 model."""
 
-import copy
 import unittest
 
 from transformers import (
@@ -40,51 +39,55 @@ if is_torch_available():
         Exaone4_5_ForConditionalGeneration,
         Exaone4_5_Model,
         Exaone4_5_Processor,
-        Exaone4_5_VisionConfig,
-        Exaone4Config,
     )
 
 
 class Exaone4_5_ModelTester(VLMModelTester):
     base_model_class = Exaone4_5_Model
     config_class = Exaone4_5_Config
-    text_config_class = Exaone4Config
-    vision_config_class = Exaone4_5_VisionConfig
+
     conditional_generation_class = Exaone4_5_ForConditionalGeneration
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("image_token_id", 3)
-        kwargs.setdefault("video_token_id", 4)
-        kwargs.setdefault("vision_start_token_id", 5)
-        kwargs.setdefault("vision_end_token_id", 6)
-        kwargs.setdefault("image_size", 16)
-        kwargs.setdefault("patch_size", 16)
-        kwargs.setdefault("num_image_tokens", 1)
-        kwargs.setdefault("hidden_act", "silu")
-        kwargs.setdefault("num_attention_heads", 4)
-        kwargs.setdefault("num_key_value_heads", 2)
-        kwargs.setdefault("head_dim", 8)
-        kwargs.setdefault("depth", 2)
-        kwargs.setdefault("num_heads", 4)
-        kwargs.setdefault("spatial_merge_size", 1)
-        kwargs.setdefault("temporal_patch_size", 2)
-        kwargs.setdefault("out_hidden_size", 32)
-        super().__init__(parent, **kwargs)
+    small_config_overrides = {
+        "image_token_id": 3,
+        "video_token_id": 4,
+        "vision_start_token_id": 5,
+        "vision_end_token_id": 6,
+        "image_size": 32,
+        "patch_size": 16,
+        "num_image_tokens": 4,
+        "hidden_act": "silu",
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "depth": 2,
+        "num_heads": 4,
+        "spatial_merge_size": 1,
+        "temporal_patch_size": 2,
+        "out_hidden_size": 32,
+    }
 
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
         # Exaone4_5 vision config expects `in_channels` instead of `num_channels`.
-        self.in_channels = self.num_channels
+        values["in_channels"] = values["num_channels"]
+        return values
 
-    def create_pixel_values(self):
+    def create_pixel_values(self, batch_size: int | None = None):
+        # Override to 5D for patch-based models
+        batch_size = batch_size if batch_size is not None else self.batch_size
         # EXAONE 4.5 vision tower expects flattened patches:
         # (total_patches, channels * patch_size^2 * temporal_patch_size)
         return torch.rand(
-            self.batch_size * (self.image_size**2) // (self.patch_size**2),
+            batch_size * (self.image_size**2) // (self.patch_size**2),
             self.num_channels * (self.patch_size**2) * self.temporal_patch_size,
             device=torch_device,
         )
 
-    def get_additional_inputs(self, config, input_ids, pixel_values):
-        return {"image_grid_thw": torch.tensor([[1, 1, 1]] * self.batch_size, device=torch_device)}
+    def get_additional_inputs(self, config, input_ids, pixel_values, batch_size: int | None = None):
+        batch_size = batch_size if batch_size is not None else self.batch_size
+        return {"image_grid_thw": torch.tensor([[1, 2, 2]] * batch_size, device=torch_device)}
 
     def get_config(self):
         config = super().get_config()
@@ -97,49 +100,9 @@ class Exaone4_5_ModelTester(VLMModelTester):
 @require_torch
 class Exaone4_5_ModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = Exaone4_5_ModelTester
-    test_all_params_have_gradient = False
 
     def test_reverse_loading_mapping(self):
         super().test_reverse_loading_mapping(skip_base_model=True)
-
-    def test_mismatching_num_image_tokens(self):
-        config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            model = model_class(config).to(torch_device)
-            model.eval()
-            curr_input_dict = copy.deepcopy(input_dict)
-            _ = model(**curr_input_dict)
-
-            # Test 1: fewer images than image placeholders -> should raise.
-            curr_input_dict["pixel_values"] = curr_input_dict["pixel_values"][-1:, ...]
-            if "image_grid_thw" in curr_input_dict:
-                curr_input_dict["image_grid_thw"] = curr_input_dict["image_grid_thw"][-1:, ...]
-            if "image_sizes" in curr_input_dict:
-                curr_input_dict["image_sizes"] = curr_input_dict["image_sizes"][-1:, ...]
-            with self.assertRaises(ValueError):
-                _ = model(**curr_input_dict)
-
-            # Test 2: one image but two prompts with image placeholders -> should raise.
-            curr_input_dict = {key: val[:1] for key, val in curr_input_dict.items()}
-            for key in ["input_ids", "attention_mask", "token_type_ids"]:
-                if key in curr_input_dict and curr_input_dict[key] is not None:
-                    curr_input_dict[key] = torch.cat([curr_input_dict[key], curr_input_dict[key]], dim=0)
-            with self.assertRaises(ValueError):
-                _ = model(**curr_input_dict)
-
-            # Test 3: two images and two image placeholders -> should pass.
-            curr_input_dict["pixel_values"] = torch.cat(
-                [curr_input_dict["pixel_values"], curr_input_dict["pixel_values"]], dim=0
-            )
-            if "image_grid_thw" in curr_input_dict:
-                curr_input_dict["image_grid_thw"] = torch.cat(
-                    [curr_input_dict["image_grid_thw"], curr_input_dict["image_grid_thw"]], dim=0
-                )
-            if "image_sizes" in curr_input_dict:
-                curr_input_dict["image_sizes"] = torch.cat(
-                    [curr_input_dict["image_sizes"], curr_input_dict["image_sizes"]], dim=0
-                )
-            _ = model(**curr_input_dict)
 
     @unittest.skip("Model parallel auto-sharding for EXAONE 4.5 VLM is not supported yet.")
     def test_model_parallelism(self):
@@ -175,8 +138,8 @@ class Exaone4_5_IntegrationTest(unittest.TestCase):
                 ("cuda", (8, 6)): torch.tensor(
                     [[44.8527, 45.7216, 71.1159, 36.9564, 44.3283, 22.0527, 28.3233, 62.5739, 46.0708]]
                 ),
-                ("xpu", None): torch.tensor(
-                    [[45.2173, 45.4939, 71.0896, 37.1218, 44.3504, 22.1194, 28.6795, 62.5956, 45.9839]]
+                ("xpu", 5): torch.tensor(
+                    [[45.3240, 45.4474, 71.1335, 36.9607, 44.2124, 21.9089, 28.4014, 62.6306, 46.1001]]
                 ),
             }
         )
@@ -185,8 +148,8 @@ class Exaone4_5_IntegrationTest(unittest.TestCase):
                 ("cuda", (8, 6)): torch.tensor(
                     [42.2500, 43.0000, 42.5000, 44.7500, 49.5000, 46.0000, 46.5000, 46.5000, 45.7500, 46.2500]
                 ),
-                ("xpu", None): torch.tensor(
-                    [42.7500, 43.5000, 42.7500, 45.2500, 50.0000, 46.5000, 46.7500, 46.7500, 46.0000, 46.5000]
+                ("xpu", 5): torch.tensor(
+                    [42.7500, 43.5000, 43.0000, 45.5000, 50.0000, 46.5000, 46.7500, 46.7500, 46.0000, 46.5000]
                 ),
             }
         )
@@ -202,7 +165,7 @@ class Exaone4_5_IntegrationTest(unittest.TestCase):
                     '\nTell me about the Miracle on the Han river.\n\n<think>\n\n</think>\n\nThe **"Miracle on the Han River"**'
                     " is a term used to describe the rapid economic development and industrialization that South Korea experienced"
                 ),
-                ("xpu", None): (
+                ("xpu", 5): (
                     '\nTell me about the Miracle on the Han river.\n\n<think>\n\n</think>\n\nThe **"Miracle on the Han River"**'
                     " is a term used to describe the rapid economic development and industrialization that South Korea experienced"
                 ),
@@ -231,8 +194,8 @@ class Exaone4_5_IntegrationTest(unittest.TestCase):
                 ("cuda", 8): (
                     "\n\nDescribe the image.\n\n<think>\n\n</think>\n\nThe image captures a fluffy, young lynx kitten walking across a snowy surface, its thick"
                 ),
-                ("xpu", 3): (
-                    "\n\nDescribe the image.\n\n<think>\n\n</think>\n\nThe image captures a young, fluffy wild cat—likely a lynx kitten—walking through a"
+                ("xpu", 5): (
+                    "\n\nDescribe the image.\n\n<think>\n\n</think>\n\nThe image captures a young, fluffy wild cat—likely a lynx kitten or bobcat cub"
                 ),
             }
         )

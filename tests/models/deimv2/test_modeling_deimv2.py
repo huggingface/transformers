@@ -43,12 +43,12 @@ if is_torch_available():
 
     from transformers import Deimv2ForObjectDetection, Deimv2Model
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
     _test_eager_matches_sdpa_inference,
-    floats_tensor,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
@@ -185,7 +185,6 @@ class Deimv2ModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -248,6 +247,7 @@ class Deimv2ModelTester:
             image_size=self.image_size,
             disable_custom_kernels=self.disable_custom_kernels,
             with_box_refine=self.with_box_refine,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -293,8 +293,6 @@ class Deimv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     )
     is_encoder_decoder = True
     test_resize_embeddings = False
-
-    test_missing_keys = False
 
     def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
         inputs_dict = super()._prepare_for_class(inputs_dict, model_class, return_labels=return_labels)
@@ -347,10 +345,6 @@ class Deimv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
 
     @unittest.skip(reason="Base test asserts get_input_embeddings() returns nn.Embedding which vision models lack")
     def test_model_get_set_embeddings(self):
-        pass
-
-    @unittest.skip(reason="Decoder heads are shared via reference assignment so untied saving is not applicable")
-    def test_load_save_without_tied_weights(self):
         pass
 
     # Override: Multi-scale deformable attention outputs have different shapes than standard self-attention
@@ -766,7 +760,6 @@ class Deimv2LiteEncoderModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -831,6 +824,7 @@ class Deimv2LiteEncoderModelTester:
             encoder_type="lite",
             use_gateway=False,
             share_bbox_head=False,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -877,8 +871,6 @@ class Deimv2LiteEncoderModelTest(ModelTesterMixin, PipelineTesterMixin, unittest
     is_encoder_decoder = True
     test_resize_embeddings = False
     has_attentions = False
-
-    test_missing_keys = False
 
     def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
         inputs_dict = super()._prepare_for_class(inputs_dict, model_class, return_labels=return_labels)
@@ -931,10 +923,6 @@ class Deimv2LiteEncoderModelTest(ModelTesterMixin, PipelineTesterMixin, unittest
 
     @unittest.skip(reason="Base test asserts get_input_embeddings() returns nn.Embedding which vision models lack")
     def test_model_get_set_embeddings(self):
-        pass
-
-    @unittest.skip(reason="Decoder heads are shared via reference assignment so untied saving is not applicable")
-    def test_load_save_without_tied_weights(self):
         pass
 
     @unittest.skip(
@@ -1113,7 +1101,6 @@ class Deimv2DINOv3ModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -1175,6 +1162,7 @@ class Deimv2DINOv3ModelTester:
             with_box_refine=self.with_box_refine,
             sta_inplanes=self.sta_inplanes,
             encoder_has_trailing_conv=False,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -1220,8 +1208,6 @@ class Deimv2DINOv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
     )
     is_encoder_decoder = True
     test_resize_embeddings = False
-
-    test_missing_keys = False
 
     def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
         inputs_dict = super()._prepare_for_class(inputs_dict, model_class, return_labels=return_labels)
@@ -1274,10 +1260,6 @@ class Deimv2DINOv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
 
     @unittest.skip(reason="Base test asserts get_input_embeddings() returns nn.Embedding which vision models lack")
     def test_model_get_set_embeddings(self):
-        pass
-
-    @unittest.skip(reason="Decoder heads are shared via reference assignment so untied saving is not applicable")
-    def test_load_save_without_tied_weights(self):
         pass
 
     @unittest.skip(reason="DINOv3 RoPE with dynamic interpolation causes torch.compile inductor overflow")

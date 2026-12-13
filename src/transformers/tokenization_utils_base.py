@@ -48,7 +48,6 @@ from .utils import (
     add_end_docstrings,
     cached_file,
     copy_func,
-    extract_commit_hash,
     hf_api,
     is_mlx_available,
     is_numpy_array,
@@ -60,11 +59,18 @@ from .utils import (
     list_repo_templates,
     logging,
     requires_backends,
+    resolve_revision,
     to_py_obj,
 )
 from .utils.chat_parsing import ResponseParser
 from .utils.chat_parsing import parse_response as _template_parse_response
-from .utils.chat_template_utils import render_jinja_template
+from .utils.chat_template_utils import (
+    _get_control_token_patterns,
+    _get_template_literal_text,
+    _normalize_chat_messages,
+    mark_control_tokens,
+    render_jinja_template,
+)
 
 
 if TYPE_CHECKING:
@@ -89,6 +95,15 @@ def flatten(arr: list):
             else:
                 res.append(sub_arr)
     return res
+
+
+def _is_empty(arr: list) -> bool:
+    """True if arr contains no leaf elements (nested empty lists/tuples)."""
+    if len(arr) == 0:
+        return True
+    if not isinstance(arr[0], (list, tuple)):
+        return False
+    return all(_is_empty(sub_arr) for sub_arr in arr)
 
 
 if is_tokenizers_available() or TYPE_CHECKING:
@@ -688,7 +703,7 @@ class BatchEncoding(UserDict, Generic[_V]):
             def as_tensor(value, dtype=None):
                 if isinstance(value, list) and len(value) > 0 and isinstance(value[0], np.ndarray):
                     return torch.from_numpy(np.array(value))
-                if len(flatten(value)) == 0 and dtype is None:
+                if _is_empty(value) and dtype is None:
                     dtype = torch.int64
                 return torch.tensor(value, dtype=dtype)
 
@@ -700,7 +715,7 @@ class BatchEncoding(UserDict, Generic[_V]):
             import mlx.core as mx
 
             def as_tensor(value, dtype=None):
-                if len(flatten(value)) == 0 and dtype is None:
+                if _is_empty(value) and dtype is None:
                     dtype = mx.int32
                 return mx.array(value, dtype=dtype)
 
@@ -718,7 +733,7 @@ class BatchEncoding(UserDict, Generic[_V]):
                     if len(set(value_lens)) > 1 and dtype is None:
                         # we have a ragged list so handle explicitly
                         value = as_tensor([np.asarray(val) for val in value], dtype=object)
-                if len(flatten(value)) == 0 and dtype is None:
+                if _is_empty(value) and dtype is None:
                     dtype = np.int64
                 return np.asarray(value, dtype=dtype)
 
@@ -1062,7 +1077,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 f"Truncation side should be selected between 'right' and 'left', current value: {self.truncation_side}"
             )
 
-        self.model_input_names = kwargs.pop("model_input_names", self.model_input_names)
+        self.model_input_names = list(kwargs.pop("model_input_names", self.model_input_names))
 
         # By default, do not clean up tokenization spaces for both fast and slow tokenizers
         self.clean_up_tokenization_spaces = kwargs.pop("clean_up_tokenization_spaces", False)
@@ -1083,6 +1098,13 @@ class PreTrainedTokenizerBase(PushToHubMixin):
 
         self.response_template = kwargs.pop("response_template", None)
         kwargs.pop("response_schema", None)  # Silently drop the legacy response parser if present
+
+        # We use a heuristic for sanitizing control tokens in chats, an explicit list can override it
+        self.chat_control_tokens = kwargs.pop("chat_control_tokens", None)
+        if self.chat_control_tokens is not None and not isinstance(self.chat_control_tokens, (list, tuple)):
+            raise TypeError(f"`chat_control_tokens` should be a list of strings, got {self.chat_control_tokens!r}")
+        # The default of `apply_chat_template(sanitize_control_tokens=...)`, which a model can turn on
+        self.sanitize_control_tokens = kwargs.pop("sanitize_control_tokens", False)
 
         model_specific_tokens = {**auto_model_specific_tokens, **explicit_model_specific_tokens}
         if model_specific_tokens:
@@ -1165,10 +1187,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         # V5: Allowed keys are SPECIAL_TOKENS_ATTRIBUTES + "extra_special_tokens"
         # Backward compatibility: convert "additional_special_tokens" to "extra_special_tokens"
         special_tokens_dict = dict(special_tokens_dict)
-        if "additional_special_tokens" in special_tokens_dict:
-            special_tokens_dict.setdefault(
-                "extra_special_tokens", special_tokens_dict.pop("additional_special_tokens")
-            )
+        if "additional_special_tokens" in special_tokens_dict and not special_tokens_dict.get("extra_special_tokens"):
+            special_tokens_dict["extra_special_tokens"] = special_tokens_dict.pop("additional_special_tokens")
 
         allowed_keys = set(self.SPECIAL_TOKENS_ATTRIBUTES) | {"extra_special_tokens"}
         tokens_to_add = []
@@ -1227,6 +1247,24 @@ class PreTrainedTokenizerBase(PushToHubMixin):
 
         Returns:
             `int`: Number of tokens added to the vocabulary.
+
+        <Tip>
+
+        Fast tokenizers with a `Metaspace` pre-tokenizer using `prepend_scheme="always"` (e.g. NLLB) prepend `"▁"` to the
+        text that follows an added token. After `tokenizer.add_tokens(["abcd"])`, `"abcdgym"` is tokenized as
+        `["abcd", "▁gym"]` and decodes to `"abcd gym"`. If added tokens can appear inside words, switch the pre-tokenizer
+        to `prepend_scheme="first"` so only the start of the input is prefixed:
+
+        ```python
+        from tokenizers import pre_tokenizers
+
+        pre_tokenizer = tokenizer.backend_tokenizer.pre_tokenizer
+        tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(
+            replacement=pre_tokenizer.replacement, prepend_scheme="first", split=pre_tokenizer.split
+        )
+        ```
+
+        </Tip>
 
         Examples:
 
@@ -1577,7 +1615,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         subfolder = kwargs.pop("subfolder", None)
         from_pipeline = kwargs.pop("_from_pipeline", None)
         from_auto_class = kwargs.pop("_from_auto", False)
-        commit_hash = kwargs.pop("_commit_hash", None)
+        kwargs.pop("_commit_hash", None)  # BC: not used anymore, `revision` is resolved to a commit hash instead
         gguf_file = kwargs.get("gguf_file")
 
         user_agent = {"file_type": "tokenizer", "from_auto_class": from_auto_class}
@@ -1587,6 +1625,15 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         if is_offline_mode() and not local_files_only:
             logger.info("Offline mode: forcing local_files_only=True")
             local_files_only = True
+
+        # Resolve the revision once: the repo listings and all the files below then come from the same repo state.
+        revision = resolve_revision(
+            pretrained_model_name_or_path,
+            revision,
+            token=token,
+            local_files_only=local_files_only,
+            cache_dir=cache_dir,
+        )
 
         pretrained_model_name_or_path = str(pretrained_model_name_or_path)
         vocab_files = {}
@@ -1644,14 +1691,12 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                     subfolder=subfolder,
                     user_agent=user_agent,
                     _raise_exceptions_for_missing_entries=False,
-                    _commit_hash=commit_hash,
                 )
                 if resolved_config_file is not None:
                     with open(resolved_config_file, encoding="utf-8") as reader:
                         tokenizer_config = json.load(reader)
                         if "fast_tokenizer_files" in tokenizer_config:
                             fast_tokenizer_file = get_fast_tokenizer_file(tokenizer_config["fast_tokenizer_files"])
-                    commit_hash = extract_commit_hash(resolved_config_file, commit_hash)
                 vocab_files["tokenizer_file"] = fast_tokenizer_file
 
             # This block looks for any extra chat template files
@@ -1714,7 +1759,6 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                         revision=revision,
                         subfolder=subfolder,
                         _raise_exceptions_for_missing_entries=False,
-                        _commit_hash=commit_hash,
                     )
                 except OSError:
                     # Re-raise any error raised by cached_file in order to get a helpful error message
@@ -1727,7 +1771,6 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                         f"Otherwise, make sure '{pretrained_model_name_or_path}' is the correct path to a directory "
                         f"containing all relevant files for a {cls.__name__} tokenizer."
                     )
-                commit_hash = extract_commit_hash(resolved_vocab_files[file_id], commit_hash)
 
         for file_id, file_path in vocab_files.items():
             if file_id not in resolved_vocab_files:
@@ -1741,7 +1784,6 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             token=token,
             cache_dir=cache_dir,
             local_files_only=local_files_only,
-            _commit_hash=commit_hash,
             _is_local=is_local,
             trust_remote_code=trust_remote_code,
             **kwargs,
@@ -1757,7 +1799,6 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         token=None,
         cache_dir=None,
         local_files_only=False,
-        _commit_hash=None,
         _is_local=False,
         trust_remote_code=False,
         **kwargs,
@@ -1792,7 +1833,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             if template_file is None:
                 continue  # I think this should never happen, but just in case
             template_name = extra_chat_template.removeprefix("chat_template_")
-            with open(template_file) as chat_template_handle:
+            with open(template_file, encoding="utf-8") as chat_template_handle:
                 chat_templates[template_name] = chat_template_handle.read()
         if len(chat_templates) == 1 and "default" in chat_templates:
             init_kwargs["chat_template"] = chat_templates["default"]
@@ -1809,8 +1850,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         init_kwargs.update(kwargs)
 
         # V5: Convert deprecated additional_special_tokens to extra_special_tokens
-        if "additional_special_tokens" in init_kwargs:
-            init_kwargs.setdefault("extra_special_tokens", init_kwargs.pop("additional_special_tokens"))
+        if "additional_special_tokens" in init_kwargs and not init_kwargs.get("extra_special_tokens"):
+            init_kwargs["extra_special_tokens"] = init_kwargs.pop("additional_special_tokens")
 
         # V5: Collect model-specific tokens (custom *_token keys not in standard attributes)
         default_attrs = set(cls.SPECIAL_TOKENS_ATTRIBUTES)
@@ -2061,6 +2102,10 @@ class PreTrainedTokenizerBase(PushToHubMixin):
 
         if getattr(self, "response_template", None) is not None:
             tokenizer_config["response_template"] = self.response_template
+        if getattr(self, "chat_control_tokens", None) is not None:
+            tokenizer_config["chat_control_tokens"] = list(self.chat_control_tokens)
+        if getattr(self, "sanitize_control_tokens", False):
+            tokenizer_config["sanitize_control_tokens"] = True
 
         if len(self.init_inputs) > 0:
             tokenizer_config["init_inputs"] = copy.deepcopy(self.init_inputs)
@@ -2925,6 +2970,11 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         Returns:
             `list[str]`: The list of decoded sentences.
         """
+        sequences = to_py_obj(sequences)
+        # An empty batch has no sequences to decode, `decode` would read it as a single empty sequence
+        if len(sequences) == 0:
+            return []
+
         # Forward to decode() which now handles batched input natively
         result = self.decode(
             token_ids=sequences,
@@ -2934,6 +2984,11 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         )
         # Ensure we always return a list for backwards compatibility
         if isinstance(result, str):
+            # See #41872: `batch_decode` expects a batch, single sequences belong to `decode`
+            logger.warning_once(
+                "Passing a single sequence to `batch_decode` is deprecated and will be removed in a future version, "
+                "use `decode` instead."
+            )
             return [result]
         return result
 
@@ -2995,6 +3050,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         add_generation_prompt: bool = False,
         continue_final_message: bool | str = False,
         tokenize: bool = True,
+        sanitize_control_tokens: bool | None = None,
         padding: bool | str | PaddingStrategy = False,
         truncation: bool = False,
         max_length: int | None = None,
@@ -3038,6 +3094,17 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 (e.g. "reasoning_content"). Cannot be used at the same time as `add_generation_prompt`.
             tokenize (`bool`, defaults to `True`):
                 Whether to tokenize the output. If `False`, the output will be a string.
+            sanitize_control_tokens (`bool`, *optional*):
+                If set, control tokens that appear in messages, tools, documents or the template variables passed as
+                `**kwargs` are encoded as ordinary text, so only the control tokens written by the chat template itself
+                are encoded as tokens. Defaults to `tokenizer.sanitize_control_tokens`, which is `False` unless the
+                model sets it in `tokenizer_config.json`. That default only applies when the output is tokenized
+                and `return_assistant_tokens_mask` is not set. Control tokens are
+                the tokenizer's special tokens, plus the added tokens in `tokenizer.chat_control_tokens`. If that
+                variable is not set, control tokens are inferred from the added tokens that appear in the chat
+                template's text and string literals. Only whole control tokens are sanitized, so if the template joins
+                strings from the input into control tokens (like `'<|' + message['role'] + '|>'`), those strings must
+                be validated separately. Dict keys aren't sanitized either.
             padding (`bool`, `str` or [`~utils.PaddingStrategy`], *optional*, defaults to `False`):
                  Select a strategy to pad the returned sequences (according to the model's padding side and padding
                  index) among:
@@ -3096,6 +3163,9 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             conversations = [conversation]
             is_batched = False
 
+        # Normalize: convert message objects to dicts and drop the keys whose value is None
+        conversations = [_normalize_chat_messages(conversation) for conversation in conversations]
+
         if continue_final_message:
             if add_generation_prompt:
                 raise ValueError(
@@ -3103,6 +3173,14 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 )
             if return_assistant_tokens_mask:
                 raise ValueError("continue_final_message is not compatible with return_assistant_tokens_mask.")
+
+        if sanitize_control_tokens is None:
+            # Text and assistant masks can't be sanitized, so the tokenizer's default doesn't apply to them
+            sanitize_control_tokens = self.sanitize_control_tokens and tokenize and not return_assistant_tokens_mask
+        if sanitize_control_tokens:
+            conversations, tools, documents, kwargs = self._mark_chat_inputs(
+                chat_template, conversations, tools, documents, kwargs, tokenize, return_assistant_tokens_mask
+            )
 
         template_kwargs = {**self.special_tokens_map, **kwargs}  # kwargs overwrite special tokens if both are present
         rendered_chat, generation_indices = render_jinja_template(
@@ -3127,8 +3205,11 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 max_length=max_length,
                 add_special_tokens=False,
                 return_tensors=return_tensors,
+                sanitize_control_tokens=sanitize_control_tokens,
                 **tokenizer_kwargs,
             )
+
+        if tokenize:
             if return_dict:
                 if return_assistant_tokens_mask:
                     assistant_masks = []
@@ -3138,13 +3219,17 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                         input_ids = [out["input_ids"]]
                     for i in range(len(input_ids)):
                         current_mask = [0] * len(input_ids[i])
-                        for assistant_start_char, assistant_end_char in generation_indices[i]:
-                            start_token = out.char_to_token(i, assistant_start_char)
-                            end_token = out.char_to_token(i, assistant_end_char - 1)
-                            if start_token is None:
-                                # start_token is out of bounds maybe due to truncation.
+                        # Mask every token overlapping a span, so a span cut by left or right truncation keeps
+                        # its remaining tokens (same approach as `ProcessorMixin`). Spans and token offsets are
+                        # both in order, so a single pass over the tokens is enough.
+                        spans = generation_indices[i]
+                        span_idx = 0
+                        for token_id, (token_start, token_end) in enumerate(out.encodings[i].offsets):
+                            while span_idx < len(spans) and token_start >= spans[span_idx][1]:
+                                span_idx += 1
+                            if span_idx == len(spans):
                                 break
-                            for token_id in range(start_token, end_token + 1 if end_token else len(input_ids[i])):
+                            if token_end > spans[span_idx][0]:
                                 current_mask[token_id] = 1
                         assistant_masks.append(current_mask)
 
@@ -3161,6 +3246,44 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 return out["input_ids"]
         else:
             return rendered_chat
+
+    def _mark_chat_inputs(
+        self, chat_template: str, conversations, tools, documents, template_kwargs: dict, tokenize, assistant_mask
+    ):
+        """Wrap the control tokens that appear in the user's strings with private markers, see `mark_control_tokens`."""
+        if not tokenize or assistant_mask:
+            raise ValueError(
+                "`sanitize_control_tokens=True` requires `tokenize=True` and is not compatible with "
+                "`return_assistant_tokens_mask=True`."
+            )
+        control_tokens_re, _ = _get_control_token_patterns(self._get_control_tokens(chat_template))
+        conversations = [
+            mark_control_tokens(getattr(chat, "messages", chat), control_tokens_re) for chat in conversations
+        ]
+        tools = mark_control_tokens(tools, control_tokens_re)
+        documents = mark_control_tokens(documents, control_tokens_re)
+        return conversations, tools, documents, mark_control_tokens(template_kwargs, control_tokens_re)
+
+    def _get_control_tokens(self, chat_template: str) -> tuple[str, ...]:
+        """The tokens that `apply_chat_template(..., sanitize_control_tokens=True)` encodes as text in user input."""
+        added_tokens = self.added_tokens_decoder.values()
+        if self.chat_control_tokens is not None:
+            chat_control_tokens = set(self.chat_control_tokens)
+            return tuple(
+                token.content for token in added_tokens if token.special or token.content in chat_control_tokens
+            )
+        # Default to the added tokens the template contains, except whitespace tokens (like Gemma's "\n"), which
+        # templates contain as ordinary text
+        template_text = _get_template_literal_text(chat_template)
+        return tuple(
+            token.content
+            for token in added_tokens
+            if token.special or (token.content in template_text and not token.content.isspace())
+        )
+
+    def _encode_without_added_tokens(self, text: str) -> list[int]:
+        """Encode `text` as plain text, without matching any added tokens, special or not."""
+        return self.encode(text, add_special_tokens=False, split_special_tokens=True)
 
     def encode_message_with_chat_template(
         self,
@@ -3356,7 +3479,9 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 The output generated by the model. Either decoded text or token ids, as a single sequence
                 (`str` / `list[int]` / 1D array / 1D tensor) or a batch (`list[str]` / `list[list[int]]` /
                 2D array / 2D tensor). Note that this should contain only model output, not any preceding
-                prompt text (that goes in `prefix`).
+                prompt text (that goes in `prefix`). Fast tokenizers parse token ids directly, so control tokens
+                only match delimiters when they were generated as token ids: a model that spells out e.g. `<|end|>`
+                in its answer doesn't end the message.
             schema (`dict`, *optional*):
                 A response template that indicates the expected output format and how parsing should be
                 performed. If not provided, the tokenizer's `response_template` attribute will be used.
@@ -3386,13 +3511,21 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 "empty string or list."
             )
 
+        tokenizer = None  # set when parsing token ids, see `ResponseParser`
+
+        def decode(ids):
+            ids = to_py_obj(ids)
+            batched = bool(ids) and isinstance(ids[0], list)
+            items = ids if batched else [ids]
+            return (items if tokenizer is not None else [self.decode(item) for item in items]), batched
+
         if isinstance(response, str):
             responses, batched = [response], False
         elif isinstance(response, (list, tuple)) and (not response or isinstance(response[0], str)):
             responses, batched = list(response), True  # a list of (already-decoded) strings is a batch
         else:
-            decoded = self.decode(response)
-            responses, batched = ([decoded], False) if isinstance(decoded, str) else (decoded, True)
+            tokenizer = self if getattr(self, "is_fast", False) else None  # slow tokenizers parse decoded text
+            responses, batched = decode(response)
 
         if isinstance(prefix, str):
             prefix_texts, prefix_batched = [prefix], False
@@ -3402,8 +3535,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         elif isinstance(prefix, (list, tuple)) and isinstance(prefix[0], str):
             prefix_texts, prefix_batched = list(prefix), True
         else:
-            decoded = self.decode(prefix)
-            prefix_texts, prefix_batched = ([decoded], False) if isinstance(decoded, str) else (decoded, True)
+            prefix_texts, prefix_batched = decode(prefix)
         if not prefix_batched:
             prefixes = prefix_texts * len(responses)  # broadcast the single prefix to every response
         elif len(prefix_texts) != len(responses):
@@ -3415,7 +3547,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             prefixes = prefix_texts
 
         parsed = [
-            _template_parse_response(text, schema, prefix=pfx, tools=tools) for text, pfx in zip(responses, prefixes)
+            _template_parse_response(text, schema, prefix=pfx, tools=tools, tokenizer=tokenizer)
+            for text, pfx in zip(responses, prefixes)
         ]
         return parsed if batched else parsed[0]
 
@@ -3425,6 +3558,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         *,
         prefix: str | list[int] | np.ndarray | torch.Tensor | None = None,
         tools: list[dict | Callable] | None = None,
+        token_ids: bool = False,
     ):
         """Return a stateful [`~utils.chat_parsing.ResponseParser`] for incrementally
         parsing a streamed response. Uses the tokenizer's `response_template` attribute unless
@@ -3440,12 +3574,17 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         same format as `apply_chat_template` accepts. When set, tool-call arguments are cast using
         the calling tool's JSON schema as each region closes, so streaming `region_close` events
         carry typed arguments.
+
+        `token_ids` (`bool`, *optional*, defaults to `False`): feed the parser generated token ids instead of
+        text (fast tokenizers only), with the prompt's token ids as `prefix`. See `parse_response`.
         """
         template = response_template if response_template is not None else getattr(self, "response_template", None)
         if template is None:
             raise AttributeError(
                 "This tokenizer does not have a `response_template` set; cannot create a response event stream."
             )
+        if token_ids:
+            return ResponseParser(template, prefix=prefix, tools=tools, tokenizer=self)
         if prefix is not None and not isinstance(prefix, str):
             prefix = self.decode(prefix)
             if not isinstance(prefix, str):

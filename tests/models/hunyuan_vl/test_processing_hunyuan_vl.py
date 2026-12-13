@@ -103,6 +103,12 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertGreater(inputs["pixel_values"].shape[0], 0)
         self.assertEqual(inputs["image_grid_thw"].shape[-1], 3)
 
+    @unittest.skip(
+        "HunYuanVL requires image start/end tokens around the placeholder, which the generic template does not add"
+    )
+    def test_apply_chat_template_assistant_mask(self):
+        pass
+
     def test_get_num_multimodal_tokens(self):
         processor = self.get_processor()
         output = processor._get_num_multimodal_tokens(image_sizes=[(32, 32)])
@@ -128,13 +134,6 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(processor.image_end_token_id, processor.tokenizer.image_end_token_id)
         self.assertIn(processor.image_token_id, input_ids)
         self.assertNotIn(processor.tokenizer.convert_tokens_to_ids("<new_tail>"), input_ids)
-
-    def test_processor_rejects_bare_image_tokens(self):
-        processor = self.get_processor()
-        image = Image.new("RGB", (32, 32), color="white")
-
-        with self.assertRaisesRegex(ValueError, r"tokens in text \(0\) does not match the number of images"):
-            processor(text=["<image> hello"], images=[image], padding=True, return_tensors="pt")
 
     def test_apply_chat_template_keeps_wrapped_image_tokens_single_wrapped(self):
         processor = self.get_processor()
@@ -186,13 +185,10 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         image_token = f"{self.image_start_token}{self.image_token}{self.image_end_token}"
         text = [f"This is an image {image_token}"] * len(image_inputs)
         inputs = processor(
-            text=text, images=image_inputs, padding=True, return_mm_token_type_ids=True, return_tensors="pt"
+            text=text, images=image_inputs, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
         )
 
-        if "mm_token_type_ids" not in inputs:
-            self.skipTest("Processor doesn't support `mm_token_type_ids`")
-
-        num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
+        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
         num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
         self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
@@ -202,13 +198,13 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             text=text,
             images=image_inputs * 2,
             padding=True,
-            return_mm_token_type_ids=True,
+            return_text_replacement_offsets=True,
             return_tensors="pt",
         )
 
-        num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
+        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
         num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes * 2)
-        self.assertEqual(sum(num_image_tokens_from_call), sum(num_image_tokens_from_helper["num_image_tokens"]))
+        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
     def _test_apply_chat_template(
         self,

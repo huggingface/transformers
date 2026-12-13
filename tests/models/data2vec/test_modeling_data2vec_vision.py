@@ -30,8 +30,9 @@ from transformers.utils import (
     is_vision_available,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -275,7 +276,7 @@ class Data2VecVisionModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Te
                     [self.model_tester.batch_size, height, width], device=torch_device
                 ).long()
             model = model_class(config)
-            model.gradient_checkpointing_enable()
+            model.activation_checkpointing_enable()
             model.to(torch_device)
             model.train()
             inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)

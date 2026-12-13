@@ -19,7 +19,7 @@ import unittest
 import numpy as np
 from datasets import load_dataset
 
-from tests.test_modeling_common import floats_tensor, ids_tensor, random_attention_mask
+from tests._helpers import floats_tensor, ids_tensor, random_attention_mask
 from transformers import Data2VecAudioConfig, is_torch_available
 from transformers.testing_utils import require_torch, require_torchcodec, slow, torch_device
 
@@ -353,6 +353,7 @@ class Data2VecAudioModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Tes
         if is_torch_available()
         else {}
     )
+    test_can_init_all_missing_weights_before_2023 = True
 
     def setUp(self):
         self.model_tester = Data2VecAudioModelTester(self)

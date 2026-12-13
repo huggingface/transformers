@@ -1,65 +1,50 @@
-FROM google/cloud-sdk:slim
+FROM ubuntu:24.04
+LABEL maintainer="Hugging Face"
 
-# Build args.
-ARG GITHUB_REF=refs/heads/main
+SHELL ["/bin/bash", "-c"]
 
-# TODO: This Dockerfile installs pytorch/xla 3.6 wheels. There are also 3.7
-# wheels available; see below.
-ENV PYTHON_VERSION=3.6
+ARG DEBIAN_FRONTEND=noninteractive
+ARG PYTHON_VER=3.13
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-         build-essential \
-         cmake \
-         git \
-         curl \
-         ca-certificates
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        curl \
+        git \
+        git-lfs \
+        ffmpeg \
+        espeak-ng \
+        tesseract-ocr \
+        libsndfile1 \
+        libtcmalloc-minimal4t64 && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
 
-# Install conda and python.
-# NOTE new Conda does not forward the exit status... https://github.com/conda/conda/issues/8385
-RUN curl -o ~/miniconda.sh https://repo.anaconda.com/miniconda/Miniconda3-4.7.12-Linux-x86_64.sh  && \
-    chmod +x ~/miniconda.sh && \
-    ~/miniconda.sh -b && \
-    rm ~/miniconda.sh
+# torch-tpu warns that host performance may be degraded without tcmalloc.
+ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4
 
-ENV PATH=/root/miniconda3/bin:$PATH
+# The CI runs `python3 -m pip` and `python3 -m venv`, so the venv is seeded with pip.
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+ENV PATH="/root/.local/bin:$PATH"
+ENV VIRTUAL_ENV="/opt/venv"
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
+RUN uv venv --python ${PYTHON_VER} --python-preference only-managed --seed ${VIRTUAL_ENV}
+ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
-RUN conda create -y --name container python=$PYTHON_VERSION
+# The TPU compilation cache is keyed on these builds: change them together with the cache.
+ARG TORCH=2.15.0
+ARG TORCH_TPU=0.3.0
+ARG LIBTPU=0.0.53.1
+RUN uv pip install --no-cache-dir \
+        torch==${TORCH}+cpu torchvision==0.29.2+cpu torchaudio==2.11.1+cpu torchcodec==0.17.0+cpu \
+        --index-url https://download.pytorch.org/whl/cpu && \
+    uv pip install --no-cache-dir torch-tpu==${TORCH_TPU} libtpu==${LIBTPU} && \
+    uv pip freeze | grep -E '^(torch|torchvision|torchaudio|torchcodec|torch-tpu|libtpu)==' > /opt/torch-constraints.txt
 
-# Run the rest of commands within the new conda env.
-# Use absolute path to appease Codefactor.
-SHELL ["/root/miniconda3/bin/conda", "run", "-n", "container", "/bin/bash", "-c"]
-RUN conda install -y python=$PYTHON_VERSION mkl
-
-RUN pip uninstall -y torch && \
-    # Python 3.7 wheels are available. Replace cp36-cp36m with cp37-cp37m
-    gsutil cp 'gs://tpu-pytorch/wheels/torch-nightly-cp${PYTHON_VERSION/./}-cp${PYTHON_VERSION/./}m-linux_x86_64.whl' . && \
-    gsutil cp 'gs://tpu-pytorch/wheels/torch_xla-nightly-cp${PYTHON_VERSION/./}-cp${PYTHON_VERSION/./}m-linux_x86_64.whl' . && \
-    gsutil cp 'gs://tpu-pytorch/wheels/torchvision-nightly-cp${PYTHON_VERSION/./}-cp${PYTHON_VERSION/./}m-linux_x86_64.whl' . && \
-    pip install 'torch-nightly-cp${PYTHON_VERSION/./}-cp${PYTHON_VERSION/./}m-linux_x86_64.whl' && \
-    pip install 'torch_xla-nightly-cp${PYTHON_VERSION/./}-cp${PYTHON_VERSION/./}m-linux_x86_64.whl' && \
-    pip install 'torchvision-nightly-cp${PYTHON_VERSION/./}-cp${PYTHON_VERSION/./}m-linux_x86_64.whl' && \
-    rm 'torch-nightly-cp${PYTHON_VERSION/./}-cp${PYTHON_VERSION/./}m-linux_x86_64.whl' && \
-    rm 'torch_xla-nightly-cp${PYTHON_VERSION/./}-cp${PYTHON_VERSION/./}m-linux_x86_64.whl' && \
-    rm 'torchvision-nightly-cp${PYTHON_VERSION/./}-cp${PYTHON_VERSION/./}m-linux_x86_64.whl' && \
-    apt-get install -y libomp5
-
-ENV LD_LIBRARY_PATH=root/miniconda3/envs/container/lib
-
-
-# Install huggingface/transformers at the current PR, plus dependencies.
-RUN git clone https://github.com/huggingface/transformers.git && \
-    cd transformers && \
-    git fetch origin $GITHUB_REF:CI && \
-    git checkout CI && \
-    cd .. && \
-    pip install ./transformers && \
-    pip install -r ./transformers/examples/pytorch/_test_requirements.txt && \
-    pip install pytest
-
-RUN python -c "import torch_xla; print(torch_xla.__version__)"
-RUN python -c "import transformers as trf; print(trf.__version__)"
-RUN conda init bash
-COPY docker-entrypoint.sh /usr/local/bin/
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-CMD ["bash"]
+# Install the test dependencies only: the CI installs its own checkout of transformers on top.
+ARG REF=main
+RUN git clone https://github.com/huggingface/transformers && cd transformers && git checkout $REF && \
+    uv pip install --no-cache-dir -c /opt/torch-constraints.txt ".[all,testing,sklearn]" pytesseract && \
+    uv pip uninstall transformers && \
+    cd .. && rm -rf transformers
