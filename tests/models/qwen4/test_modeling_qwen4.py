@@ -21,6 +21,7 @@ from transformers.testing_utils import require_torch, torch_device
 
 from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -62,7 +63,7 @@ class Qwen4TextModelTester(CausalLMModelTester):
     }
 
 
-class Qwen4TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Qwen4TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen4TextModelTester
     # QSA indexer parameters are trained through a separate objective rather than the causal-LM loss.
     test_all_params_have_gradient = False

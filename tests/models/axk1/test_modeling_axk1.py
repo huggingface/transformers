@@ -26,6 +26,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -61,7 +62,7 @@ class AXK1ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class AXK1ModelTest(CausalLMModelTest, unittest.TestCase):
+class AXK1ModelTest(CausalLMModelTest, UnittestCompatMixin):
     # Routed experts that receive no token in a step get no gradient.
     model_tester_class = AXK1ModelTester
     model_split_percents = [0.5, 0.8, 0.9]
