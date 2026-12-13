@@ -32,6 +32,8 @@ def eager_paged_attention_forward(
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
+    dtype = torch.promote_types(query.dtype, torch.float32)
+
     # Handle attention sinks if the model has them
     if hasattr(module, "sinks"):
         # Retrieve the sink and add it to the attention weights
@@ -40,10 +42,10 @@ def eager_paged_attention_forward(
         # Normalize the attention weights for better numerical stability
         attn_weights = attn_weights - attn_weights.max(dim=-1, keepdim=True).values
         # Apply softmax and drop the sink. Not exactly the same code as eager w/ sink, but the same code does not produce the same results.
-        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=dtype).to(query.dtype)
         attn_weights = attn_weights[..., :-1]
     else:
-        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=dtype).to(query.dtype)
 
     attn_output = torch.matmul(attn_weights, value)
     attn_output = attn_output.transpose(1, 2).contiguous()

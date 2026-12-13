@@ -61,6 +61,37 @@ class LlamaModelTest(CausalLMModelTest, UnittestCompatMixin):
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = LlamaForCausalLM if is_torch_available() else None
 
+    def test_eager_attention_forward_float64_fully_masked_row(self):
+        """Float64 eager attention must not downcast the softmax to float32.
+
+        Regression test for #52043: a fully-masked row carries the float64
+        finfo-min mask value, which overflows to -inf when cast to float32
+        inside the softmax and produces NaNs instead of finite (uniform)
+        attention weights.
+        """
+        from transformers.models.llama.modeling_llama import eager_attention_forward
+
+        class DummyModule(torch.nn.Module):
+            pass
+
+        module = DummyModule()
+        module.num_key_value_groups = 1
+        module.training = False
+
+        query = torch.ones(1, 1, 2, 2, dtype=torch.float64)
+        key = torch.ones(1, 1, 2, 2, dtype=torch.float64)
+        value = torch.tensor([[[[1.0, 2.0], [3.0, 4.0]]]], dtype=torch.float64)
+        attention_mask = torch.full((1, 1, 2, 2), torch.finfo(torch.float64).min, dtype=torch.float64)
+
+        attn_output, attn_weights = eager_attention_forward(
+            module, query, key, value, attention_mask=attention_mask, scaling=1.0
+        )
+
+        self.assertTrue(torch.isfinite(attn_weights).all())
+        self.assertTrue(torch.isfinite(attn_output).all())
+        torch.testing.assert_close(attn_weights, torch.full_like(attn_weights, 0.5))
+        torch.testing.assert_close(attn_output, torch.tensor([[[[2.0, 3.0]], [[2.0, 3.0]]]], dtype=torch.float64))
+
 
 @require_torch_accelerator
 @slow
