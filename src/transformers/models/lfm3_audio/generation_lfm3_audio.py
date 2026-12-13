@@ -514,8 +514,15 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
 
         cache = model_kwargs.get("cache")
         if cache is not None and cache.get_seq_length():
-            # cached speech is already consumed: keep speech inputs only for placeholders in the new part
-            new_ids = input_ids[:, cache.get_seq_length() :]
+            # cached speech is already consumed: keep speech inputs only for placeholders in the new part. As in
+            # `_prefill`, `input_ids` is the full prompt only when it is as long as the mask, else just the new part
+            attention_mask = model_kwargs.get("attention_mask")
+            mask_length = (
+                attention_mask.shape[1]
+                if attention_mask is not None
+                else getattr(generation_config, "_mask_length", -1)
+            )
+            new_ids = input_ids[:, cache.get_seq_length() :] if mask_length == input_ids.shape[1] else input_ids
             if not (new_ids == config.audio_token_id).any():
                 model_kwargs.pop("input_features", None)
                 model_kwargs.pop("input_features_mask", None)

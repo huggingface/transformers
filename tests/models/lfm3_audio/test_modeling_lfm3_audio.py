@@ -457,16 +457,28 @@ class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
         prefix = torch.tensor([[pad, 10, 11], [10, 12, 13]], device=torch_device)
         prefix_mask = prefix.ne(pad).long()
 
-        for last_token in (config.audio_start_token_id, config.mixed_start_token_id):
-            with self.subTest(last_token=last_token), torch.no_grad():
+        # the suffix may also hold a speech frame, given as `audio_input_ids`: it must not be dropped
+        frames = torch.randint(0, config.codebook_size, (2, config.num_codebooks), device=torch_device)
+        for last_token, speech_in_suffix in itertools.product(
+            (config.audio_start_token_id, config.mixed_start_token_id), (False, True)
+        ):
+            with self.subTest(last_token=last_token, speech_in_suffix=speech_in_suffix), torch.no_grad():
                 suffix = prefix.new_full((2, 2), last_token)
+                speech_kwargs = {}
+                if speech_in_suffix:
+                    suffix[:, 0] = config.audio_out_token_id
+                    speech_kwargs["audio_input_ids"] = frames
                 input_ids = torch.cat((prefix, suffix), dim=-1)
                 mask = input_ids.ne(pad).long()
 
                 torch.manual_seed(12)
                 # the two text slots of a block are forced, so no row ends before its speech
                 expected = model.generate(
-                    input_ids, attention_mask=mask, max_new_tokens=5, logits_processor=force_tokens(10, 10)
+                    input_ids,
+                    attention_mask=mask,
+                    max_new_tokens=5,
+                    logits_processor=force_tokens(10, 10),
+                    **speech_kwargs,
                 )
 
                 cache = model(
@@ -483,6 +495,7 @@ class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
                     attention_mask=mask,
                     max_new_tokens=5,
                     logits_processor=force_tokens(10, 10),
+                    **speech_kwargs,
                 )
 
                 torch.testing.assert_close(actual.sequences[:, 2:], expected.sequences[:, 5:])
