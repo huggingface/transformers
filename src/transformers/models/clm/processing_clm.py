@@ -22,7 +22,7 @@ from collections.abc import Sequence
 import torch
 
 from ...decision import Question
-from ...decision.span_utils import DecisionSpanProcessor
+from ...decision.span_utils import DecisionSpanProcessor, _split_decision_spans
 from ...feature_extraction_utils import BatchFeature
 
 
@@ -53,7 +53,7 @@ class ClmProcessor(DecisionSpanProcessor):
             truncation (`str`, *optional*, defaults to `"error"`):
                 Use `"left"` or `"right"` to truncate overflowing spans on that side.
         """
-        spans = DecisionSpanProcessor._split_decision_spans(prompts, max_state_length, max_option_length, truncation)
+        spans = _split_decision_spans(prompts, max_state_length, max_option_length, truncation)
         segments, counts = [], []
         pool, option_columns = {}, []
 

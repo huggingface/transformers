@@ -23,7 +23,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...decision import DecisionConfig, DecisionMixin, Question, process_scores
-from ...decision.span_utils import DecisionSpanProcessor
+from ...decision.span_utils import DecisionSpanProcessor, _split_decision_spans
 from ...feature_extraction_utils import BatchFeature
 from ...modeling_utils import PreTrainedModel
 from ...utils import ModelOutput, auto_docstring, can_return_tuple
@@ -298,7 +298,7 @@ class ClmProcessor(DecisionSpanProcessor):
             truncation (`str`, *optional*, defaults to `"error"`):
                 Use `"left"` or `"right"` to truncate overflowing spans on that side.
         """
-        spans = DecisionSpanProcessor._split_decision_spans(prompts, max_state_length, max_option_length, truncation)
+        spans = _split_decision_spans(prompts, max_state_length, max_option_length, truncation)
         segments, counts = [], []
         pool, option_columns = {}, []
 
