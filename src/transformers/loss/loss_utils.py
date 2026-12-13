@@ -59,8 +59,9 @@ def ForCausalLMLoss(
     shift_labels: torch.Tensor | None = None,
     **kwargs,
 ) -> torch.Tensor:
-    # Upcast to float if we need to compute the loss to avoid potential precision issues
-    logits = logits.float()
+    # Upcast low-precision logits to float32 while preserving float64 precision
+    if logits.dtype != torch.float64:
+        logits = logits.float()
 
     if shift_labels is None:
         # Shift so that tokens < n predict n
@@ -83,8 +84,9 @@ def ForMaskedLMLoss(
     ignore_index: int = -100,
     **kwargs,
 ):
-    # Upcast to float if we need to compute the loss to avoid potential precision issues
-    logits = logits.float()
+    # Upcast low-precision logits to float32 while preserving float64 precision
+    if logits.dtype != torch.float64:
+        logits = logits.float()
 
     # Flatten the tokens
     logits = logits.view(-1, vocab_size)
@@ -142,10 +144,11 @@ def ForQuestionAnsweringLoss(start_logits, end_logits, start_positions, end_posi
 
 
 def ForTokenClassification(logits: torch.Tensor, labels, config, **kwargs):
-    # Upcast to float if we need to compute the loss to avoid potential precision issues
+    # Upcast low-precision logits to float32 while preserving float64 precision
     logits = logits.view(-1, config.num_labels)
     labels = labels.view(-1).to(logits.device)
-    logits = logits.float()
+    if logits.dtype != torch.float64:
+        logits = logits.float()
     # Flatten the tokens
     return fixed_cross_entropy(logits, labels, **kwargs)
 
