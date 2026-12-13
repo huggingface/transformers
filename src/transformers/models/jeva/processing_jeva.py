@@ -27,8 +27,26 @@ import torch
 from torch import nn
 
 from ...decision import Question
-from ...decision.span_utils import DecisionSpanProcessor
+from ...decision.span_utils import DecisionSpanProcessor, _split_decision_spans
 from ...feature_extraction_utils import BatchFeature
+
+
+def _pad_jeva_inputs(states, options, pad_token_id):
+    def pad_segments(segments):
+        ids = nn.utils.rnn.pad_sequence(segments, batch_first=True, padding_value=pad_token_id)
+        lengths = ids.new_tensor([len(segment) for segment in segments])
+        mask = torch.arange(ids.shape[1], device=ids.device)[None] < lengths[:, None]
+        return {"input_ids": ids, "attention_mask": mask.long()}
+
+    num_options = states[0].new_tensor([len(row) for row in options])
+    state_inputs = pad_segments(states)
+    option_inputs = pad_segments([option for row in options for option in row])
+    return {
+        **state_inputs,
+        **{f"option_{key}": value for key, value in option_inputs.items()},
+        "num_options": num_options,
+        "option_mask": torch.arange(num_options.max(), device=num_options.device)[None] < num_options[:, None],
+    }
 
 
 class JevaProcessor(DecisionSpanProcessor):
@@ -66,29 +84,16 @@ class JevaProcessor(DecisionSpanProcessor):
         if option_chunk_size is not None and option_chunk_size < 1:
             raise ValueError("option_chunk_size must be positive.")
 
-        spans = DecisionSpanProcessor._split_decision_spans(prompts, max_state_length, max_option_length, truncation)
+        spans = _split_decision_spans(prompts, max_state_length, max_option_length, truncation)
         states, options, questions = zip(*spans)
 
-        def pad_segments(segments):
-            ids = nn.utils.rnn.pad_sequence(segments, batch_first=True, padding_value=pad_token_id)
-            lengths = ids.new_tensor([len(segment) for segment in segments])
-            mask = torch.arange(ids.shape[1], device=ids.device)[None] < lengths[:, None]
-            return {"input_ids": ids, "attention_mask": mask.long()}
-
-        num_options = states[0].new_tensor([len(row) for row in options])
-        state_inputs = pad_segments(states)
-        option_inputs = pad_segments([option for row in options for option in row])
-        batch = {
-            **state_inputs,
-            **{f"option_{key}": value for key, value in option_inputs.items()},
-            "num_options": num_options,
-            "option_mask": torch.arange(num_options.max(), device=num_options.device)[None] < num_options[:, None],
-        }
+        batch = _pad_jeva_inputs(states, options, pad_token_id)
 
         if option_chunk_size is not None:
             batch["option_chunk_size"] = option_chunk_size
 
         if targets is not None:
+            num_options = batch["num_options"]
             labels = []
             for target, question in zip(targets, questions, strict=True):
                 if len(target) != len(question.options) + 1:

@@ -31,11 +31,11 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...decision import DecisionConfig, DecisionMixin, process_scores
+from ...decision.span_utils import _split_decision_spans
 from ...modeling_utils import PreTrainedModel
 from ...utils import ModelOutput, auto_docstring, can_return_tuple
 from ..auto import AutoModel
 from .configuration_jeva import JevaConfig
-from .processing_jeva import JevaProcessor
 
 
 class JevaPositiveScalar(nn.Module):
@@ -204,6 +204,24 @@ JEVA_TEMPLATE = r"""
 """
 
 
+def _pad_jeva_inputs(states, options, pad_token_id):
+    def pad_segments(segments):
+        ids = nn.utils.rnn.pad_sequence(segments, batch_first=True, padding_value=pad_token_id)
+        lengths = ids.new_tensor([len(segment) for segment in segments])
+        mask = torch.arange(ids.shape[1], device=ids.device)[None] < lengths[:, None]
+        return {"input_ids": ids, "attention_mask": mask.long()}
+
+    num_options = states[0].new_tensor([len(row) for row in options])
+    state_inputs = pad_segments(states)
+    option_inputs = pad_segments([option for row in options for option in row])
+    return {
+        **state_inputs,
+        **{f"option_{key}": value for key, value in option_inputs.items()},
+        "num_options": num_options,
+        "option_mask": torch.arange(num_options.max(), device=num_options.device)[None] < num_options[:, None],
+    }
+
+
 @auto_docstring(
     custom_intro="""
     Jeva encodes the state and each option independently with a shared text model. A matrix decision stack updates the
@@ -325,11 +343,11 @@ class JevaForDecision(DecisionMixin, JevaPreTrainedModel):
     def decide(self, input_ids, marks, decision_questions, decision_config=None, **kwargs):
         """Return conditional option scores for a question rendered with the Jeva decision template."""
         decision_config = decision_config or self.decision_config
-        inputs = JevaProcessor.prepare_batch(
-            [({"input_ids": input_ids, "marks": marks}, decision_questions)],
-            pad_token_id=self.config.get_text_config().pad_token_id or 0,
-        )
-        output = self(**inputs.to(self.device), return_dict=True)
+        prompts = [({"input_ids": input_ids, "marks": marks}, decision_questions)]
+        states, options, _ = zip(*_split_decision_spans(prompts))
+        inputs = _pad_jeva_inputs(states, options, self.config.get_text_config().pad_token_id or 0)
+
+        output = self(**{key: value.to(self.device) for key, value in inputs.items()}, return_dict=True)
         scores = process_scores(decision_config, input_ids, marks, decision_questions, [output.logits[0]])
         if decision_questions[0].allow_null:
             scores = [
