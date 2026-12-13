@@ -205,12 +205,5 @@ class LlavaOnevision2Processor(ProcessorMixin):
     def unused_input_names(self):
         return ["num_chunks_per_video", "frame_timestamps", "is_codec"]
 
-    def _merge_kwargs(self, *args, **kwargs):
-        merged_kwargs = super()._merge_kwargs(*args, **kwargs)
-        merge_size = merged_kwargs["images_kwargs"].get("merge_size")
-        if merge_size is not None and merge_size != self.image_processor.merge_size:
-            raise ValueError(f"Image merge_size must match the configured value ({self.image_processor.merge_size})")
-        return merged_kwargs
-
 
 __all__ = ["LlavaOnevision2Processor"]

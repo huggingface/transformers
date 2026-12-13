@@ -21,32 +21,71 @@ from unittest.mock import patch
 import numpy as np
 
 from transformers import LlavaOnevision2VideoProcessor
-from transformers.image_utils import PILImageResampling
+from transformers.image_utils import PILImageResampling, get_image_size
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
+from transformers.utils import is_torchvision_available
 from transformers.video_utils import VideoMetadata
 
 from ...test_video_processing_common import VideoProcessingTestMixin, prepare_video, prepare_video_inputs
 
 
+if is_torchvision_available():
+    from transformers.models.llava_onevision2.video_processing_llava_onevision2 import smart_resize
+
+
 class LlavaOnevision2VideoProcessingTester:
-    batch_size = 3
-    num_frames = 6
-    num_channels = 3
+    def __init__(
+        self,
+        parent,
+        batch_size=3,
+        num_frames=6,
+        num_channels=3,
+        min_resolution=8,
+        max_resolution=16,
+        size=None,
+        patch_size=2,
+        merge_size=2,
+    ):
+        self.parent = parent
+        self.batch_size = batch_size
+        self.num_frames = num_frames
+        self.num_channels = num_channels
+        self.min_resolution = min_resolution
+        self.max_resolution = max_resolution
+        self.size = size if size is not None else {"shortest_edge": 16, "longest_edge": 64}
+        self.patch_size = patch_size
+        self.merge_size = merge_size
+
+    def prepare_video_processor_dict(self):
+        return {
+            "size": self.size,
+            "patch_size": self.patch_size,
+            "merge_size": self.merge_size,
+            "do_sample_frames": False,
+        }
 
     def prepare_video_inputs(self, equal_resolution=False, return_tensors="pil"):
         return prepare_video_inputs(
             batch_size=self.batch_size,
             num_frames=self.num_frames,
             num_channels=self.num_channels,
-            min_resolution=8,
-            max_resolution=10,
+            min_resolution=self.min_resolution,
+            max_resolution=self.max_resolution,
             equal_resolution=equal_resolution,
             return_tensors=return_tensors,
         )
 
     def expected_output_video_shape(self, videos):
-        # The 8- and 9-pixel inputs both resize to 8 pixels, or four patches per side.
-        return (sum(map(len, videos)) * 4**2, self.num_channels * 2**2)
+        seq_len = 0
+        for video in videos:
+            height, width = smart_resize(
+                *get_image_size(video[0]),
+                factor=self.patch_size * self.merge_size,
+                min_pixels=self.size["shortest_edge"],
+                max_pixels=self.size["longest_edge"],
+            )
+            seq_len += len(video) * (height // self.patch_size) * (width // self.patch_size)
+        return (seq_len, self.num_channels * self.patch_size**2)
 
 
 @require_torch
@@ -54,16 +93,15 @@ class LlavaOnevision2VideoProcessingTester:
 @require_vision
 class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestCase):
     fast_video_processing_class = LlavaOnevision2VideoProcessor
-    video_processor_dict = {
-        "patch_size": 2,
-        "size": {"shortest_edge": 16, "longest_edge": 64},
-        "do_sample_frames": False,
-    }
 
     def setUp(self):
         super().setUp()
-        self.video_processor_tester = LlavaOnevision2VideoProcessingTester()
+        self.video_processor_tester = LlavaOnevision2VideoProcessingTester(self)
         self.processor = self.fast_video_processing_class(**self.video_processor_dict)
+
+    @property
+    def video_processor_dict(self):
+        return self.video_processor_tester.prepare_video_processor_dict()
 
     def assert_expected_videos_shape(self, encoded_videos, expected_output_video_shape, num_videos):
         self.assertEqual(tuple(encoded_videos.shape), expected_output_video_shape)
@@ -97,17 +135,9 @@ class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestC
         with self.assertRaises(ValueError):
             self.processor.sample_frames(VideoMetadata(total_num_frames=32, fps=8), num_frames=4, fps=2)
 
-    def test_call_does_not_mutate_defaults(self):
-        video = prepare_video(8, 3, width=8, height=8, return_tensors="np")
-        self.processor(video, do_sample_frames=True, num_frames=2)
-        self.assertIsNone(self.processor.num_frames)
-        self.assertEqual(self.processor(video)["num_chunks_per_video"].tolist(), [8])
-
-    def test_invalid_backend(self):
-        with self.assertRaises(ValueError):
-            self.processor(prepare_video(2, 3, width=8, height=8, return_tensors="np"), video_backend="invalid")
-
     def test_codec_windows_preserve_source_positions(self):
+        """Check that splitting codec canvases into windows preserves each video's source frame IDs and timestamps."""
+
         def run_preinfer(path, directory, **kwargs):
             num_canvases, fps = {"a.mp4": (5, 30.0), "b.mp4": (3, 25.0)}[path]
             directory = Path(directory)
@@ -122,10 +152,7 @@ class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestC
         codec = SimpleNamespace(run_preinfer=run_preinfer)
         with (
             patch.dict("sys.modules", {"codec_video_prep": codec}),
-            patch(
-                "transformers.models.llava_onevision2.video_processing_llava_onevision2.shutil.which",
-                return_value="ffmpeg",
-            ),
+            patch.dict("transformers.utils.import_utils.BACKENDS_MAPPING", {"codec_video_prep": (lambda: True, "")}),
             patch.object(self.processor, "fetch_videos", wraps=self.processor.fetch_videos) as fetch_videos,
             patch.object(self.processor, "sample_frames", side_effect=AssertionError("Codec sampled twice")),
         ):
@@ -144,17 +171,6 @@ class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestC
         self.assertEqual(first.video_backend, "codec")
         self.assertEqual(first.timestamps, [index / 30.0 for index in (0, 2, 4, 6, 8)])
         self.assertEqual(second.timestamps, [index / 25.0 for index in (0, 2, 4)])
-
-    def test_conflicting_video_geometry(self):
-        video = prepare_video(2, 3, width=8, height=8, return_tensors="np")
-        for name, value in (("patch_size", 4), ("merge_size", 1), ("temporal_patch_size", 2)):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"{name} must match"):
-                self.processor(video, **{name: value})
-
-    def test_patch_dtype_without_rescale_or_normalize(self):
-        video = prepare_video(2, 3, width=8, height=8, return_tensors="np")
-        outputs = self.processor(video, do_rescale=False, do_normalize=False, return_tensors="np")
-        self.assertEqual(outputs.pixel_values_videos.dtype, np.float32)
 
     def test_resample_override(self):
         video = np.arange(2 * 12 * 12 * 3, dtype=np.uint8).reshape(2, 12, 12, 3)

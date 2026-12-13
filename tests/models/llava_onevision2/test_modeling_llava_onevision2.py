@@ -25,7 +25,14 @@ from transformers import (
     Qwen3Config,
     is_torch_available,
 )
-from transformers.testing_utils import require_torch, require_torch_accelerator, require_vision, slow, torch_device
+from transformers.testing_utils import (
+    Expectations,
+    require_torch,
+    require_torch_accelerator,
+    require_vision,
+    slow,
+    torch_device,
+)
 
 from ...test_image_processing_common import load_test_image
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
@@ -109,10 +116,10 @@ class LlavaOnevision2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     model_id = "lmms-lab-encoder/LLaVA-OneVision-2-8B-Instruct"
 
     def test_image_generation(self):
-        processor = AutoProcessor.from_pretrained(self.model_id, trust_remote_code=False)
+        processor = AutoProcessor.from_pretrained(self.model_id)
         self.assertIsInstance(processor, LlavaOnevision2Processor)
         model, loading_info = AutoModelForImageTextToText.from_pretrained(
-            self.model_id, dtype="auto", device_map=torch_device, output_loading_info=True, trust_remote_code=False
+            self.model_id, device_map=torch_device, output_loading_info=True
         )
         self.assertFalse(any(loading_info.values()), loading_info)
 
@@ -126,4 +133,5 @@ class LlavaOnevision2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         inputs = processor(text=prompt, images=image, return_tensors="pt").to(model.device)
         generated = model.generate(**inputs, max_new_tokens=16, do_sample=False)
         result = processor.decode(generated[0, inputs.input_ids.shape[-1] :], skip_special_tokens=True)
-        self.assertEqual(result, "There is a cat in the image.")
+        expected = Expectations({(None, None): "There is a cat in the image."}).get_expectation()
+        self.assertEqual(result, expected)

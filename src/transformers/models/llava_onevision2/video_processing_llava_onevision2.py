@@ -20,26 +20,32 @@
 
 import json
 import math
-import shutil
 import tempfile
-import warnings
+from functools import partial
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import torch
+from huggingface_hub.dataclasses import validate_typed_dict
+from huggingface_hub.utils import httpx
 from PIL import Image
-from torchvision.transforms.v2 import functional as tvF
 
 from ...image_processing_utils import BatchFeature
-from ...image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, ChannelDimension, PILImageResampling, SizeDict
+from ...image_utils import (
+    OPENAI_CLIP_MEAN,
+    OPENAI_CLIP_STD,
+    ChannelDimension,
+    PILImageResampling,
+    SizeDict,
+    validate_kwargs,
+)
 from ...processing_utils import Unpack, VideosKwargs
-from ...utils import TensorType, auto_docstring, logging, to_numpy
+from ...utils import TensorType, auto_docstring
+from ...utils.import_utils import requires
 from ...video_processing_utils import BaseVideoProcessor
 from ...video_utils import VideoInput, VideoMetadata, group_videos_by_shape, reorder_videos
 from ...vision_utils import get_vision_position_ids
-
-
-logger = logging.get_logger(__name__)
 
 
 class LlavaOnevision2VideoProcessorInitKwargs(VideosKwargs, total=False):
@@ -50,10 +56,8 @@ class LlavaOnevision2VideoProcessorInitKwargs(VideosKwargs, total=False):
         Number of patches merged along each spatial dimension.
     temporal_patch_size (`int`, *optional*, defaults to 1):
         Number of frames represented by each input patch. Must be 1 for LLaVA-OneVision-2.
-    min_pixels (`int`, *optional*):
-        Minimum area per frame when resizing.
-    max_pixels (`int`, *optional*):
-        Maximum area per frame when resizing.
+    size (`dict[str, int]`, *optional*):
+        Minimum and maximum pixel area per frame, set by `shortest_edge` and `longest_edge`.
     max_frames (`int`, *optional*, defaults to 384):
         Maximum number of frames selected by duration-based sampling.
     frame_windows_size (`int`, *optional*, defaults to 4):
@@ -61,18 +65,16 @@ class LlavaOnevision2VideoProcessorInitKwargs(VideosKwargs, total=False):
     video_backend (`str`, *optional*, defaults to `"frames"`):
         Use uniform frame sampling or the optional `"codec"` canvas preprocessing backend.
     codec_config (`dict`, *optional*):
-        Codec canvas settings: `target_canvas`, `group_size`, `images_per_group`,
-        `min_group_frames`, and `max_group_frames`.
+        Per-call settings replace the saved codec configuration. For example, `{"target_canvas": 64}` changes
+        the sampling budget and uses the default grouping settings. The actual canvas count can vary by video.
     """
 
     patch_size: int
     merge_size: int
     temporal_patch_size: int
-    min_pixels: int
-    max_pixels: int
     max_frames: int
     frame_windows_size: int
-    video_backend: str
+    video_backend: Literal["frames", "codec"]
     codec_config: dict
 
 
@@ -135,12 +137,9 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
     model_input_names = ["pixel_values_videos", "video_grid_thw", "patch_positions_videos", "num_chunks_per_video"]
     frame_windows_size = 4
     video_backend = "frames"
-    codec_config = None
+    codec_config = {}
 
     def __init__(self, **kwargs: Unpack[LlavaOnevision2VideoProcessorInitKwargs]):
-        # The published legacy values for these fields match the native defaults.
-        for name in ("spatial_merge_size", "fixed_num_frames", "target_fps", "resize_frames"):
-            kwargs.pop(name, None)
         # backward compatibility: override size with min_pixels and max_pixels if they are provided
         size = kwargs.pop("size", None)
         size = dict(self.size) if size is None else size
@@ -151,30 +150,6 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
             size["longest_edge"] = max_pixels
             size.pop("max_pixels", None)
         super().__init__(size=size, **kwargs)
-        if self.temporal_patch_size != 1:
-            raise ValueError("LLaVA-OneVision-2 requires temporal_patch_size=1")
-
-    def _standardize_kwargs(
-        self,
-        size: SizeDict | None = None,
-        min_pixels: int | None = None,
-        max_pixels: int | None = None,
-        **kwargs,
-    ) -> dict:
-        if min_pixels is not None or max_pixels is not None:
-            warnings.warn(
-                "Passing `min_pixels` and `max_pixels` to a processor call is deprecated and will be removed in v5.23. "
-                "Pass in `size={'longest_edge': xxx, 'shortest_edge': xxx} to override the target size.`",
-                FutureWarning,
-            )
-
-            size_dict = dict(size) if isinstance(size, (dict, SizeDict)) else {}
-            if min_pixels is not None:
-                size_dict["shortest_edge"] = min_pixels
-            if max_pixels is not None:
-                size_dict["longest_edge"] = max_pixels
-            size = SizeDict(**size_dict)
-        return super()._standardize_kwargs(size=size, **kwargs)
 
     def sample_frames(
         self,
@@ -222,14 +197,7 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
         height, width = smart_resize(
             *videos.shape[-2:], factor=factor, min_pixels=size.shortest_edge, max_pixels=size.longest_edge
         )
-        # Match the float interpolation and rounding used by the reference video processor.
-        use_float_bicubic = videos.dtype == torch.uint8 and resample == PILImageResampling.BICUBIC
-        if use_float_bicubic:
-            videos = videos.float()
-        videos = super().resize(videos, size=SizeDict(height=height, width=width), resample=resample)
-        if use_float_bicubic:
-            videos = videos.clamp_(0, 255).round_().to(torch.uint8)
-        return videos
+        return super().resize(videos, size=SizeDict(height=height, width=width), resample=resample)
 
     def patchify(
         self,
@@ -273,79 +241,78 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
 
     def _preprocess(
         self,
-        videos: list["torch.Tensor"],
+        videos: list[torch.Tensor],
+        video_metadata: list[VideoMetadata],
         do_resize: bool,
         size: SizeDict,
-        resample: "PILImageResampling | tvF.InterpolationMode | int | None",
+        resample: PILImageResampling | int | None,
         do_rescale: bool,
         rescale_factor: float,
         do_normalize: bool,
         image_mean: float | list[float] | None,
         image_std: float | list[float] | None,
-        patch_size: int | None = None,
-        temporal_patch_size: int | None = None,
-        merge_size: int | None = None,
-        cap_pixels_per_frame: bool | None = None,
+        patch_size: int,
+        temporal_patch_size: int,
+        merge_size: int,
+        frame_windows_size: int,
+        video_backend: str,
         return_tensors: str | TensorType | None = None,
-        max_video_tokens: int | None = None,
         **kwargs,
-    ):
-        if cap_pixels_per_frame is None:
-            logger.warning_once(
-                "LlavaOnevision2 video processing does not apply the per-frame pixel cap the reference "
-                "implementation (qwen-vl-utils) applies, so some videos cost far more tokens than they "
-                "would there. In v5.22 the capped behavior will become the default and "
-                "`cap_pixels_per_frame` will be removed. Pass `cap_pixels_per_frame=True` to adopt the "
-                "reference behavior now, or `False` to keep the current behavior and silence this "
-                "warning."
-            )
-            cap_pixels_per_frame = False
-        # Group videos by size for batched resizing
+    ) -> BatchFeature:
         grouped_videos, grouped_videos_index = group_videos_by_shape(videos)
-        resized_videos_grouped = {}
+        processed_videos, processed_grids = {}, {}
         for shape, stacked_videos in grouped_videos.items():
             if do_resize:
-                stacked_videos = self.resize(
-                    videos=stacked_videos,
-                    size=size,
-                    resample=resample,
-                    factor=patch_size * merge_size,
-                    temporal_factor=temporal_patch_size,
-                    cap_pixels_per_frame=cap_pixels_per_frame,
-                    max_video_tokens=max_video_tokens,
-                )
-            resized_videos_grouped[shape] = stacked_videos
-        resized_videos = reorder_videos(resized_videos_grouped, grouped_videos_index)
-
-        # Group videos by size for further processing
-        # Needed in case do_resize is False, or resize returns videos with different sizes
-        grouped_videos, grouped_videos_index = group_videos_by_shape(resized_videos)
-        processed_videos_grouped = {}
-        processed_grids = {}
-        for shape, stacked_videos in grouped_videos.items():
-            # Fused rescale and normalize
+                stacked_videos = self.resize(stacked_videos, size, resample, factor=patch_size * merge_size)
             stacked_videos = self.rescale_and_normalize(
                 stacked_videos, do_rescale, rescale_factor, do_normalize, image_mean, image_std
             )
             patches, grid_t, grid_h, grid_w = self.patchify(
-                stacked_videos,
-                patch_size=patch_size,
-                merge_size=merge_size,
-                temporal_patch_size=temporal_patch_size,
+                stacked_videos, patch_size, merge_size, temporal_patch_size
             )
-
-            processed_videos_grouped[shape] = patches
+            processed_videos[shape] = patches
             processed_grids[shape] = [[grid_t, grid_h, grid_w]] * len(stacked_videos)
 
-        processed_videos = reorder_videos(processed_videos_grouped, grouped_videos_index)
-        processed_grids = reorder_videos(processed_grids, grouped_videos_index)
-        pixel_values_videos = torch.cat(processed_videos, dim=0)
-        video_grid_thw = torch.tensor(processed_grids)
+        pixel_values_videos = torch.cat(reorder_videos(processed_videos, grouped_videos_index))
+        grids = torch.tensor(reorder_videos(processed_grids, grouped_videos_index))
+        positions, timestamps = [], []
+        is_codec = video_backend == "codec"
+        for grid, metadata in zip(grids, video_metadata):
+            if is_codec:
+                time, height, width = grid.tolist()
+                source = metadata["_codec_source_positions"]
+                delattr(metadata, "_codec_source_positions")
+                # Match the block order used by patchify while keeping the original frame coordinates.
+                coordinates = torch.from_numpy(source).reshape(
+                    time, height // merge_size, merge_size, width // merge_size, merge_size, 3
+                )
+                positions.append(coordinates.transpose(2, 3).reshape(-1, 3))
+                timestamps.append(metadata.fps or 30.0)
+            else:
+                # Use the first source frame of each temporal patch.
+                if metadata.frames_indices is None:
+                    indices = torch.arange(grid[0]) * temporal_patch_size
+                else:
+                    indices = torch.as_tensor(metadata.frames_indices)[::temporal_patch_size]
+                coordinates = get_vision_position_ids(grid[None], merge_size, include_temporal=True)
+                coordinates[:, 0] = indices[coordinates[:, 0]]
+                positions.append(coordinates)
+                timestamps.append((indices / (metadata.fps or 1.0)).tolist())
 
-        return BatchFeature(
-            data={"pixel_values_videos": pixel_values_videos, "video_grid_thw": video_grid_thw},
+        grids, num_chunks = split_video_grid(grids, frame_windows_size if is_codec else 1)
+        outputs = BatchFeature(
+            data={
+                "pixel_values_videos": pixel_values_videos,
+                "video_grid_thw": grids,
+                "patch_positions_videos": torch.cat(positions),
+                "num_chunks_per_video": num_chunks,
+            },
             tensor_type=return_tensors,
         )
+        outputs["frame_timestamps"] = timestamps
+        if is_codec:
+            outputs["is_codec"] = True
+        return outputs
 
     def get_num_of_video_patches(self, num_frames: int, height: int, width: int, videos_kwargs=None):
         """
@@ -377,192 +344,150 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
         grid_t = (num_frames + -num_frames % temporal_patch_size) // temporal_patch_size
         return grid_t * grid_h * grid_w
 
-    def _merge_and_standardize_kwargs(self, **kwargs):
-        # OV2 uses an independent pixel budget for each frame.
-        kwargs["cap_pixels_per_frame"] = False
-        return super()._merge_and_standardize_kwargs(**kwargs)
-
     @auto_docstring
     def preprocess(
         self, videos: VideoInput, **kwargs: Unpack[LlavaOnevision2VideoProcessorInitKwargs]
     ) -> BatchFeature:
-        for name in ("patch_size", "merge_size", "temporal_patch_size"):
-            if name in kwargs and kwargs[name] != getattr(self, name):
-                raise ValueError(f"{name} must match the video processor configuration ({getattr(self, name)})")
-        backend = kwargs.pop("video_backend", self.video_backend)
-        if backend not in ("frames", "codec"):
-            raise ValueError("video_backend must be 'frames' or 'codec'")
-        is_codec = backend == "codec"
-        window_size = kwargs.pop("frame_windows_size", self.frame_windows_size)
-        if window_size < 0:
-            raise ValueError("frame_windows_size must be non-negative")
-        codec_config = kwargs.pop("codec_config", None)
-        if is_codec:
-            if kwargs.get("do_sample_frames"):
-                raise ValueError("Set do_sample_frames=False for codec video preprocessing")
-            size = kwargs.get("size")
-            max_pixels = kwargs.get("max_pixels")
-            if max_pixels is None and size is not None:
-                max_pixels = size["longest_edge"]
-            video_paths = [videos] if isinstance(videos, (str, Path)) else videos
+        validate_kwargs(captured_kwargs=kwargs.keys(), valid_processor_keys=list(self.valid_kwargs.__annotations__))
+        validate_typed_dict(self.valid_kwargs, kwargs)
+
+        size = kwargs.get("size")
+        kwargs = self._merge_and_standardize_kwargs(**kwargs)
+        video_metadata = kwargs.pop("video_metadata")
+        do_sample_frames = kwargs.pop("do_sample_frames")
+        input_data_format = kwargs.pop("input_data_format")
+        if kwargs["video_backend"] == "codec":
+            codec_kwargs = {} if size is None else {"max_pixels": kwargs["size"].longest_edge}
             videos, video_metadata = self.fetch_videos(
-                video_paths, video_backend=backend, codec_config=codec_config, max_pixels=max_pixels
+                [videos] if isinstance(videos, (str, Path)) else videos,
+                video_backend="codec",
+                codec_config=kwargs.pop("codec_config"),
+                patch_size=kwargs["patch_size"],
+                merge_size=kwargs["merge_size"],
+                **codec_kwargs,
             )
-            # Codec canvases have already been selected and laid out on the patch grid.
-            kwargs.update(
-                do_sample_frames=False,
-                do_resize=False,
-                input_data_format=ChannelDimension.FIRST,
-                video_metadata=video_metadata,
-            )
-
-        return_metadata = kwargs.pop("return_metadata", False)
-        return_tensors = kwargs.pop("return_tensors", None)
-        outputs = super().preprocess(videos, return_metadata=True, **kwargs)
-        metadata = outputs["video_metadata"]
-        grids = outputs["video_grid_thw"]
-        positions = []
-        if is_codec:
-            timestamps = [item.fps or 30.0 for item in metadata]
-            merge = self.merge_size
-            for (time, height, width), item in zip(grids.tolist(), metadata):
-                coordinates = item["_codec_source_positions"]
-                delattr(item, "_codec_source_positions")
-                if coordinates.shape[:2] != (time, height * width):
-                    raise ValueError("Codec source positions do not match the canvas patch grid")
-                positions.append(
-                    coordinates.reshape(time, height // merge, merge, width // merge, merge, 3)
-                    .transpose(0, 1, 3, 2, 4, 5)
-                    .reshape(-1, 3)
-                )
-            outputs["is_codec"] = True
+            # Codec canvases are already sampled and aligned to the patch grid.
+            input_data_format = ChannelDimension.FIRST
+            kwargs["do_resize"] = False
         else:
-            timestamps = []
-            for grid, item in zip(grids, metadata):
-                indices = torch.as_tensor(item.frames_indices if item.frames_indices is not None else range(grid[0]))
-                coordinates = get_vision_position_ids(grid[None], self.merge_size, include_temporal=True)
-                coordinates[:, 0] = indices[coordinates[:, 0]]
-                positions.append(coordinates.numpy())
-                timestamps.append((indices / (item.fps or 1.0)).tolist())
-        outputs["patch_positions_videos"] = np.concatenate(positions)
-        outputs["frame_timestamps"] = timestamps
-        if not return_metadata:
-            outputs.pop("video_metadata")
-        outputs["pixel_values_videos"] = outputs["pixel_values_videos"].float()
-        grids, num_chunks = split_video_grid(grids, window_size if is_codec else 1)
-        outputs["video_grid_thw"] = grids
-        outputs["num_chunks_per_video"] = num_chunks
-        if return_tensors in (None, "np"):
-            outputs["pixel_values_videos"] = to_numpy(outputs["pixel_values_videos"])
-            outputs["video_grid_thw"] = to_numpy(grids)
-            outputs["num_chunks_per_video"] = to_numpy(num_chunks)
-        return BatchFeature(
-            dict(outputs),
-            tensor_type=return_tensors,
-            skip_tensor_conversion=["frame_timestamps", "video_metadata", "is_codec"],
+            videos, video_metadata = self._decode_and_sample_videos(
+                videos,
+                video_metadata=video_metadata,
+                do_sample_frames=do_sample_frames,
+                sample_indices_fn=partial(self.sample_frames, **kwargs) if do_sample_frames else None,
+            )
+
+        videos = self._prepare_input_videos(
+            videos=videos,
+            do_convert_rgb=kwargs.pop("do_convert_rgb"),
+            input_data_format=input_data_format,
+            device=kwargs.pop("device"),
         )
+        self._validate_preprocess_kwargs(**kwargs)
+        kwargs.pop("data_format")
+        return_metadata = kwargs.pop("return_metadata")
+        outputs = self._preprocess(videos=videos, video_metadata=video_metadata, **kwargs)
+        if return_metadata:
+            outputs["video_metadata"] = video_metadata
+        return outputs
 
-    def fetch_videos(
-        self,
-        video_url_or_urls,
-        sample_indices_fn=None,
-        *,
-        video_backend="frames",
-        codec_config=None,
-        max_pixels=None,
-    ):
+    def fetch_videos(self, video_url_or_urls, sample_indices_fn=None, *, video_backend="frames", **kwargs):
         """Read ordinary frames or codec canvases and return them with per-video metadata."""
-        if video_backend == "frames":
-            return super().fetch_videos(video_url_or_urls, sample_indices_fn=sample_indices_fn)
         if video_backend != "codec":
-            raise ValueError("video_backend must be 'frames' or 'codec'")
-        if sample_indices_fn is not None:
-            raise ValueError("Set do_sample_frames=False for codec video preprocessing")
-        max_pixels = 150000 if max_pixels is None else max_pixels
+            return super().fetch_videos(video_url_or_urls, sample_indices_fn=sample_indices_fn)
 
-        try:
-            from codec_video_prep import run_preinfer
-        except ImportError as error:
-            raise ImportError(
-                "Install `codec-video-prep` and make sure `ffmpeg` and `ffprobe` are on PATH to use codec preprocessing"
-            ) from error
-        for executable in ("ffmpeg", "ffprobe"):
-            if shutil.which(executable) is None:
-                raise ImportError(f"Codec video preprocessing requires `{executable}` on PATH")
-        config = {
-            "target_canvas": 32,
-            "group_size": 32,
-            "images_per_group": 4,
-            "min_group_frames": 8,
-            "max_group_frames": 64,
-            **(self.codec_config or {}),
-            **(codec_config or {}),
-        }
-        target = config.pop("target_canvas")
+        codec_config = kwargs.pop("codec_config")
+        if isinstance(video_url_or_urls, (str, Path)):
+            return self.fetch_videos_with_codec(video_url_or_urls, **kwargs, **codec_config)
+
+        videos, metadata = [], []
+        for item in video_url_or_urls:
+            urls = item if isinstance(item, (list, tuple)) else [item]
+            for url in urls:
+                video, info = self.fetch_videos_with_codec(url, **kwargs, **codec_config)
+                videos.append(video)
+                metadata.append(info)
+        return videos, metadata
+
+    @requires(backends=("codec_video_prep",))
+    def fetch_videos_with_codec(
+        self,
+        video_url,
+        *,
+        patch_size,
+        merge_size,
+        target_canvas=32,
+        group_size=32,
+        images_per_group=4,
+        min_group_frames=8,
+        max_group_frames=64,
+        max_pixels=150_000,
+        **kwargs,
+    ):
+        """Build codec canvases from an encoded video and keep the source coordinates of each patch."""
+        from codec_video_prep import run_preinfer
+
         if (
-            min(target, config["images_per_group"], config["group_size"]) <= 0
-            or target % config["images_per_group"]
-            or config["group_size"] % config["images_per_group"]
+            min(target_canvas, images_per_group, group_size) <= 0
+            or target_canvas % images_per_group
+            or group_size % images_per_group
         ):
             raise ValueError("target_canvas and group_size must be positive multiples of images_per_group")
-        single_video = isinstance(video_url_or_urls, (str, Path))
-        if single_video:
-            paths = [video_url_or_urls]
-        elif isinstance(video_url_or_urls, (list, tuple)):
-            paths = [
-                path for item in video_url_or_urls for path in (item if isinstance(item, (list, tuple)) else [item])
-            ]
-        else:
-            paths = []
-        if not paths or not all(isinstance(path, (str, Path)) for path in paths):
-            raise ValueError("The codec backend requires encoded video file paths")
 
-        canvases, metadata = [], []
-        for path in paths:
-            with tempfile.TemporaryDirectory(prefix="ov2-codec-") as directory:
-                result = run_preinfer(
-                    str(path),
-                    directory,
-                    num_sampled_frames=target // config["images_per_group"] * config["group_size"],
-                    patch=self.patch_size,
-                    max_pixels=max_pixels,
-                    block_size=self.merge_size,
-                    canvas_format="jpg",
-                    **config,
-                )
-                meta = json.loads(Path(result.meta_path).read_text(encoding="utf-8"))
-                source = np.load(Path(directory) / "src_patch_position.npy").reshape(len(result.canvas_files), -1, 3)
-                keep = (source[:, :, 0] >= 0).all(axis=1)
-                if ((source[:, :, 0] >= 0).any(axis=1) != keep).any():
-                    raise ValueError("Codec canvases must contain either valid patches or padding, not both")
-                frames = []
-                for name, valid in zip(result.canvas_files, keep):
-                    if valid:
-                        with Image.open(Path(directory) / name) as image:
-                            canvas = torch.from_numpy(np.array(image.convert("RGB")))
-                        frames.append(canvas.permute(2, 0, 1))
-                if not frames:
-                    raise ValueError("Codec preprocessing produced no usable canvases")
-                source = source[keep]
-                canvases.append(torch.stack(frames))
-                height, width = meta.get("orig_hw", (None, None))
-                total_frames = meta["total_frames"]
-                fps = meta.get("fps") or None
-                item = VideoMetadata(
-                    total_num_frames=total_frames,
-                    fps=fps,
-                    width=width,
-                    height=height,
-                    duration=total_frames / fps if fps else None,
-                    video_backend="codec",
-                    frames_indices=np.unique(source[..., 0]).tolist(),
-                )
-                # Keep the source positions with the decoded video until patchification is complete.
-                item["_codec_source_positions"] = source
-                metadata.append(item)
-        if single_video:
-            return canvases[0], metadata[0]
-        return canvases, metadata
+        with tempfile.TemporaryDirectory(prefix="ov2-codec-") as directory:
+            path = str(video_url)
+            if path.startswith(("http://", "https://")):
+                # The codec reader needs a seekable copy of the encoded video.
+                path = str(Path(directory) / "video.mp4")
+                with httpx.stream("GET", video_url, follow_redirects=True) as response:
+                    response.raise_for_status()
+                    with open(path, "wb") as file:
+                        file.writelines(response.iter_bytes())
+
+            result = run_preinfer(
+                path,
+                directory,
+                num_sampled_frames=target_canvas // images_per_group * group_size,
+                group_size=group_size,
+                images_per_group=images_per_group,
+                min_group_frames=min_group_frames,
+                max_group_frames=max_group_frames,
+                patch=patch_size,
+                max_pixels=max_pixels,
+                block_size=merge_size,
+                canvas_format="jpg",
+                **kwargs,
+            )
+            meta = json.loads(Path(result.meta_path).read_text(encoding="utf-8"))
+            source = np.load(Path(directory) / "src_patch_position.npy").reshape(len(result.canvas_files), -1, 3)
+            keep = (source[:, :, 0] >= 0).all(axis=1)
+            if ((source[:, :, 0] >= 0).any(axis=1) != keep).any():
+                raise ValueError("Codec canvases must contain either valid patches or padding, not both")
+            frames = []
+            for name, valid in zip(result.canvas_files, keep):
+                if valid:
+                    with Image.open(Path(directory) / name) as image:
+                        canvas = torch.from_numpy(np.array(image.convert("RGB")))
+                    frames.append(canvas.permute(2, 0, 1))
+            if not frames:
+                raise ValueError("Codec preprocessing produced no usable canvases")
+            source = source[keep]
+
+        height, width = meta.get("orig_hw", (None, None))
+        total_frames = meta["total_frames"]
+        fps = meta.get("fps") or None
+        metadata = VideoMetadata(
+            total_num_frames=total_frames,
+            fps=fps,
+            width=width,
+            height=height,
+            duration=total_frames / fps if fps else None,
+            video_backend="codec",
+            frames_indices=np.unique(source[..., 0]).tolist(),
+        )
+        # Keep the source positions with the decoded video until patchification is complete.
+        metadata["_codec_source_positions"] = source
+        return torch.stack(frames), metadata
 
 
 __all__ = ["LlavaOnevision2VideoProcessor"]

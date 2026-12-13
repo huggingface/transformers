@@ -74,26 +74,35 @@ generated_ids = model.generate(**inputs, max_new_tokens=64, do_sample=False)
 print(processor.batch_decode(generated_ids[:, inputs.input_ids.shape[-1]:], skip_special_tokens=True))
 ```
 
-### Adjust the pixel budget
-
-Set `size` in `images_kwargs` to bound the pixel area of each image. A lower `longest_edge` can reduce the number of visual tokens.
-
-```python
-inputs = processor.apply_chat_template(
-    messages,
-    tokenize=True,
-    add_generation_prompt=True,
-    return_dict=True,
-    return_tensors="pt",
-    processor_kwargs={"images_kwargs": {"size": {"shortest_edge": 3136, "longest_edge": 200704}}},
-).to(model.device)
-```
-
-For sampled video, set `size` in `videos_kwargs` to bound the pixel area per frame.
-
 ### Video inference with sampled frames
 
 Reuse the model and processor from the quickstart. Install TorchCodec with FFmpeg for video decoding. Pass a video URL to the chat template so the processor can fetch the clip, sample frames during decoding, and add their timestamps to the prompt.
+
+```python
+messages = [
+    {
+        "role": "user",
+        "content": [
+            {
+                "type": "video",
+                "url": "https://huggingface.co/datasets/raushan-testing-hf/videos-test/resolve/main/sample_demo_1.mp4",
+            },
+            {"type": "text", "text": "Describe what happens in this video."},
+        ],
+    }
+]
+inputs = processor.apply_chat_template(
+    messages, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
+).to(model.device)
+generated_ids = model.generate(**inputs, max_new_tokens=64, do_sample=False)
+print(processor.batch_decode(generated_ids[:, inputs.input_ids.shape[-1]:], skip_special_tokens=True))
+```
+
+### Video inference with codec canvases
+
+Codec preprocessing uses motion and residual information from the compressed video to select patches from multiple frames and pack them into canvases. Each patch keeps its original frame and spatial coordinates. The number of canvases depends on the video and how the backend groups the frames.
+
+Install `codec-video-prep` and make sure `ffmpeg` and `ffprobe` are on your `PATH`. Set `video_backend="codec"` and `do_sample_frames=False` because the codec backend handles sampling.
 
 ```python
 messages = [
@@ -114,61 +123,21 @@ inputs = processor.apply_chat_template(
     add_generation_prompt=True,
     return_dict=True,
     return_tensors="pt",
-    processor_kwargs={
-        "videos_kwargs": {
-            "num_frames": 24,
-            "size": {"shortest_edge": 3136, "longest_edge": 200704},
-        }
-    },
+    processor_kwargs={"videos_kwargs": {"video_backend": "codec", "do_sample_frames": False}},
 ).to(model.device)
 generated_ids = model.generate(**inputs, max_new_tokens=64, do_sample=False)
 print(processor.batch_decode(generated_ids[:, inputs.input_ids.shape[-1]:], skip_special_tokens=True))
 ```
 
-### Video inference with codec canvases
-
-For codec preprocessing, install `codec-video-prep` and make sure `ffmpeg` and `ffprobe` are on `PATH`. Pass the local path of an encoded video file. The backend builds visual canvases and retains each patch's source position for spatiotemporal encoding.
-
-The codec backend derives its sampling budget from `target_canvas` and uses `size["longest_edge"]` to set the canvas pixel budget.
-
-```python
-messages = [
-    {
-        "role": "user",
-        "content": [
-            {"type": "video", "path": "path/to/video.mp4"},
-            {"type": "text", "text": "Describe what happens in this video."},
-        ],
-    }
-]
-inputs = processor.apply_chat_template(
-    messages,
-    tokenize=True,
-    add_generation_prompt=True,
-    return_dict=True,
-    return_tensors="pt",
-    processor_kwargs={
-        "videos_kwargs": {
-            "video_backend": "codec",
-            "do_sample_frames": False,
-            "size": {"shortest_edge": 3136, "longest_edge": 50176},
-            "codec_config": {
-                "target_canvas": 8,
-                "group_size": 8,
-                "images_per_group": 4,
-                "min_group_frames": 8,
-                "max_group_frames": 8,
-            },
-        }
-    },
-).to(model.device)
-```
-
-Pass these inputs to `model.generate()` and decode the generated tokens as in the sampled-frame example. The number of usable canvases depends on the clip and how the codec backend groups the sampled frames.
-
 <img src="https://raw.githubusercontent.com/EvolvingLMMs-Lab/LLaVA-OneVision-2/5837d88ac60bd922a38464938f9a24ebfc2a2e2f/asset/method_codec_selection_light.svg" alt="Illustration comparing dense uniform frame sampling with codec-aligned selection of dense I-frame patches and sparse P-frame patches." width="900"/>
 
 <small>Codec patch selection from the <a href="https://github.com/EvolvingLMMs-Lab/LLaVA-OneVision-2/tree/5837d88ac60bd922a38464938f9a24ebfc2a2e2f">official project</a>. The displayed token budget and temporal coverage are illustrative rather than fixed processor settings.</small>
+
+### Adjust the pixel budget
+
+The examples use the default pixel budgets. To adjust them, pass a `size` dictionary with `shortest_edge` and `longest_edge` in `images_kwargs` or `videos_kwargs`. These values set the minimum and maximum pixel area per image or sampled frame.
+
+For codec videos, `size["longest_edge"]` sets the pixel budget per canvas. You can adjust the sampling budget with `codec_config["target_canvas"]` in `videos_kwargs`.
 
 ## LlavaOnevision2Config
 
