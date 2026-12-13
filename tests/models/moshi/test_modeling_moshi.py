@@ -47,6 +47,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_deepspeed_available():
@@ -136,7 +137,7 @@ class MoshiDecoderTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MoshiDecoderTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MoshiDecoderTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = MoshiDecoderTester
 
     all_model_classes = (MoshiModel, MoshiForCausalLM) if is_torch_available() else ()
