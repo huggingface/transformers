@@ -21,7 +21,7 @@ from pathlib import Path
 from huggingface_hub import hf_hub_download
 from safetensors.torch import save_file
 
-from transformers import AutoProcessor, DecisionProcessor, is_torch_available, pipeline
+from transformers import AutoProcessor, JevProcessor, is_torch_available, pipeline
 from transformers.decision import DecisionConfig, Question
 from transformers.testing_utils import require_torch, require_torch_accelerator, require_vision, slow
 
@@ -74,7 +74,7 @@ class JevForDecisionTest(DecisionHeadTesterMixin, unittest.TestCase):
         model = JevForDecision(copy.deepcopy(self.config)).train()
         config = copy.deepcopy(self.decision_config)
         config.chat_template = "{% for question in questions %}{{ question.name }}<|mark|>{% endfor %}{{ state }}"
-        processor = DecisionProcessor(self.tokenizer, config)
+        processor = JevProcessor(self.tokenizer, config)
         request = {
             "state": "My card was charged twice.",
             "questions": {

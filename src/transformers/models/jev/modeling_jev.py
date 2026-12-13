@@ -22,6 +22,7 @@ from ...modeling_utils import PreTrainedModel
 from ...utils import ModelOutput, auto_docstring, can_return_tuple
 from ..auto import AutoModel
 from .configuration_jev import JevConfig
+from .processing_jev import JevProcessor
 
 
 @auto_docstring
@@ -52,6 +53,8 @@ class JevDecisionOutput(ModelOutput):
     """
 )
 class JevForDecision(DecisionMixin, JevPreTrainedModel):
+    decision_processor_class = JevProcessor
+
     # Trainer averages microbatch losses. Its automatic item count would count options for soft labels.
     accepts_loss_kwargs = False
 

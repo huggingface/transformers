@@ -41,7 +41,12 @@ class DecisionMixin:
     """
     The `decide` of the `XxxForDecision` models, with their `decision_config`: the decision config of their repo, or the
     one of the checkpoint they read the head of, like `generation_config` for `generate`.
+
+    Models that return flat option logits can reuse `decide` by setting `decision_processor_class` to their
+    [`DecisionProcessor`] subclass. Its `prepare_batch` method must return `num_options` for splitting the logits.
     """
+
+    decision_processor_class: type[DecisionProcessor]
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path, *args, config=None, decision_config=None, **kwargs):
@@ -114,7 +119,7 @@ class DecisionMixin:
         decision_config = decision_config or self.decision_config
         # Override any caller preference because we read `.logits` below.
         kwargs["return_dict"] = True
-        inputs = DecisionProcessor.prepare_batch(
+        inputs = self.decision_processor_class.prepare_batch(
             [({"input_ids": input_ids, "marks": marks, **kwargs}, decision_questions)]
         )
         num_options = inputs["num_options"][0].tolist()

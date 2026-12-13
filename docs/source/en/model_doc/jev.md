@@ -51,7 +51,7 @@ the scores into answers:
 
 ```python
 import torch
-from transformers import AutoTokenizer, DecisionProcessor, JevForDecision
+from transformers import AutoTokenizer, JevForDecision, JevProcessor
 
 repo = "autotrust/JEV-9B"
 model = JevForDecision.from_pretrained(repo, dtype=torch.bfloat16, device_map="auto")
@@ -59,7 +59,7 @@ tokenizer, config = AutoTokenizer.from_pretrained(repo), model.decision_config  
 if config.adapter:  # JEV keeps its LoRA in a subfolder: `from_pretrained` doesn't load it, the pipeline does
     model.load_adapter(repo, adapter_kwargs={"subfolder": config.adapter})
 
-decision_processor = DecisionProcessor(tokenizer, config)
+decision_processor = JevProcessor(tokenizer, config)
 request = {
     "state": "I was charged twice for my order and I want my money back today.",
     "questions": {
@@ -86,7 +86,7 @@ pipeline("decision", model="vllm-sr/d3")(request)  # or perplexity-ai/pplx-decid
 
 [JEV](https://huggingface.co/autotrust/JEV-9B#training-details) uses KL divergence over the active options and adds
 half the ranked probability score for ordered Score questions.
-Use [`DecisionProcessor`] to render a request and build a batch. For JEV, each batch contains one rendered prompt.
+Use [`JevProcessor`] to render a request and build a batch. For JEV, each batch contains one rendered prompt.
 The targets for the `refund` question are ordered as null, false, and true.
 
 ```python
@@ -109,9 +109,9 @@ different numbers of questions correctly. The standard `Trainer` averages the mi
 
 [[autodoc]] JevConfig
 
-## DecisionProcessor
+## JevProcessor
 
-[[autodoc]] DecisionProcessor
+[[autodoc]] JevProcessor
     - __call__
     - render
     - prepare_batch
