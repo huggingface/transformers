@@ -269,7 +269,10 @@ def eager_attention_forward(
     attn_weights = torch.matmul(query, key.transpose(-1, -2)) * scaling
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+    upcast_softmax = attn_weights.dtype in (torch.float16, torch.bfloat16)
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32 if upcast_softmax else None).to(
+        query.dtype
+    )
     attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
 
     attn_output = torch.matmul(attn_weights, value)
