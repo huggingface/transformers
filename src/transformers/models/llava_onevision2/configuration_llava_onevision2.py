@@ -21,6 +21,7 @@
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 from ..auto import AutoConfig
 
@@ -33,67 +34,39 @@ class LlavaOnevision2VisionConfig(PreTrainedConfig):
         Number of patches merged along each spatial dimension.
     out_hidden_size (`int`, *optional*, defaults to 4096):
         Output dimension of the patch merger, equal to the language model hidden size.
-    frame_windows_size (`int`, *optional*, defaults to 4):
-        Maximum number of consecutive frames attending jointly within one grid entry.
-    use_patch_position_encoding (`bool`, *optional*, defaults to `False`):
-        Whether the merger adds learned absolute spatial position embeddings.
     """
 
     model_type = "llava_onevision2_vision"
-    base_config_key = "vision_config"
-    default_rope_type = "axial"
-    attribute_map = {"num_heads": "num_attention_heads"}
-    hidden_size: int = 1024
-    hidden_act: str = "gelu"
-    attention_dropout: float = 0.0
-    image_size: int = 448
-    patch_size: int = 14
-    spatial_merge_size: int = 2
-    out_hidden_size: int = 4096
-    intermediate_size: int = 4096
-    initializer_range: float = 0.02
-    rope_parameters: dict | None = None
-    ignore_keys_at_rope_validation = {"mrope_section"}
 
+    hidden_size: int = 1024
+    intermediate_size: int = 4096
     num_hidden_layers: int = 24
     num_attention_heads: int = 16
     num_channels: int = 3
-    frame_windows_size: int = 4
+
+    image_size: int = 448
+    patch_size: int = 14
+    hidden_act: str = "gelu"
+    attention_dropout: float | int = 0.0
+    rope_parameters: RopeParameters | dict | None = None
+    initializer_range: float = 0.02
+
+    default_rope_type = "axial"
+    base_config_key = "vision_config"
+    attribute_map = {"num_heads": "num_attention_heads"}
+    ignore_keys_at_rope_validation = {"mrope_section"}
+    spatial_merge_size: int = 2
+    out_hidden_size: int = 4096
     layer_norm_eps: float = 1e-6
-    use_patch_position_encoding: bool = False
-    max_position_embeddings: int = 8192
 
     def __post_init__(self, **kwargs):
-        kwargs.pop("patch_position_encoding_type", None)  # Legacy configs only supported absolute positions.
-        if kwargs.pop("temporal_patch_size", 1) != 1:
-            raise ValueError("LLaVA-OneVision-2 requires temporal_patch_size=1")
-        if kwargs.pop("layer_norm_type", "layer_norm") != "layer_norm":
-            raise ValueError("LLaVA-OneVision-2 vision only supports LayerNorm.")
         # Normalize the legacy type from the public config before looking up weight conversions.
         if kwargs.get("model_type") == "onevision_encoder":
             kwargs["model_type"] = type(self).model_type
         super().__post_init__(**kwargs)
 
-    def convert_rope_params_to_dict(self, **kwargs):
-        kwargs = super().convert_rope_params_to_dict(**kwargs)
         unit = self.hidden_size // self.num_attention_heads // 32
         self.rope_parameters.setdefault("mrope_section", [4 * unit, 6 * unit, 6 * unit])
-        return kwargs
-
-    @classmethod
-    def from_dict(cls, config_dict, **kwargs):
-        rope_parameters = kwargs.pop("rope_parameters", None)
-        rope_theta = kwargs.pop("rope_theta", None)
-        if rope_parameters is not None or rope_theta is not None:
-            config_dict = config_dict.copy()
-            saved_rope_parameters = config_dict.pop("rope_scaling", None) or config_dict.get("rope_parameters")
-            merged_rope_parameters = dict(saved_rope_parameters or {})
-            if rope_theta is not None:
-                merged_rope_parameters["rope_theta"] = rope_theta
-            merged_rope_parameters.update(rope_parameters or {})
-            config_dict["rope_parameters"] = merged_rope_parameters
-        config = super().from_dict(config_dict, **kwargs)
-        return config
 
     def validate_architecture(self):
         super().validate_architecture()

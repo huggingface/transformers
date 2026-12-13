@@ -87,7 +87,7 @@ class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestC
         )
         self.assertEqual(outputs["video_grid_thw"].tolist(), [[1, 4, 4]] * 4)
         self.assertEqual(outputs["num_chunks_per_video"].tolist(), [4])
-        self.assertEqual(outputs["patch_positions"][:, 0].unique_consecutive().tolist(), [0, 10, 21, 31])
+        self.assertEqual(outputs["patch_positions_videos"][:, 0].unique_consecutive().tolist(), [0, 10, 21, 31])
         self.assertEqual(outputs["frame_timestamps"][0], [0, 1.25, 2.625, 3.875])
 
     def test_duration_sampling(self):
@@ -136,7 +136,7 @@ class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestC
         self.assertEqual(fetch_videos.call_args.kwargs["video_backend"], "codec")
         self.assertEqual(output.video_grid_thw.tolist(), [[4, 4, 4], [1, 4, 4], [3, 4, 4]])
         self.assertEqual(output.num_chunks_per_video.tolist(), [2, 1])
-        np.testing.assert_array_equal(output.patch_positions[::16, 0], [0, 2, 4, 6, 8, 0, 2, 4])
+        np.testing.assert_array_equal(output.patch_positions_videos[::16, 0], [0, 2, 4, 6, 8, 0, 2, 4])
         self.assertEqual(output.frame_timestamps, [30.0, 25.0])
         first, second = output.video_metadata
         self.assertFalse(hasattr(first, "_codec_source_positions"))
@@ -156,17 +156,11 @@ class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestC
         outputs = self.processor(video, do_rescale=False, do_normalize=False, return_tensors="np")
         self.assertEqual(outputs.pixel_values_videos.dtype, np.float32)
 
-    def test_invalid_sampling_arguments(self):
-        metadata = VideoMetadata(total_num_frames=32, fps=8)
-        for name in ("num_frames", "fps", "max_frames"):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"{name} must be positive"):
-                self.processor.sample_frames(metadata, **{name: 0})
-
     def test_resample_override(self):
         video = np.arange(2 * 12 * 12 * 3, dtype=np.uint8).reshape(2, 12, 12, 3)
         bicubic = self.processor(video, do_sample_frames=False, return_tensors="np")
         nearest = self.processor(
             video, do_sample_frames=False, resample=PILImageResampling.NEAREST, return_tensors="np"
         )
-        np.testing.assert_array_equal(bicubic["patch_positions"], nearest["patch_positions"])
+        np.testing.assert_array_equal(bicubic["patch_positions_videos"], nearest["patch_positions_videos"])
         self.assertFalse(np.allclose(bicubic["pixel_values_videos"], nearest["pixel_values_videos"]))

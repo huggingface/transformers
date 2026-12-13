@@ -193,12 +193,16 @@ Pass these inputs to `model.generate()` and decode the generated tokens as in th
 
 ## LlavaOnevision2Model
 
+For direct feature extraction, use the flattened patches `(num_patches, patch_dim)` and matching grid returned by the processor. For videos, also pass `patch_positions_videos` to preserve the source coordinates.
+
 [[autodoc]] LlavaOnevision2Model
     - forward
     - get_image_features
+    - get_video_features
 
 ## LlavaOnevision2ForConditionalGeneration
 
 [[autodoc]] LlavaOnevision2ForConditionalGeneration
     - forward
     - get_image_features
+    - get_video_features

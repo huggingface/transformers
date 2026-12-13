@@ -57,7 +57,7 @@ class LlavaOnevision2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 inputs = processor(videos=videos, videos_kwargs=kwargs)
 
                 np.testing.assert_array_equal(inputs["pixel_values_videos"], video_inputs["pixel_values_videos"])
-                np.testing.assert_array_equal(inputs["patch_positions_videos"], video_inputs["patch_positions"])
+                np.testing.assert_array_equal(inputs["patch_positions_videos"], video_inputs["patch_positions_videos"])
                 video_grid = video_inputs["video_grid_thw"]
                 self.assertIsInstance(inputs["video_grid_thw"], type(video_grid))
                 np.testing.assert_array_equal(inputs["video_grid_thw"], video_grid)
@@ -83,10 +83,8 @@ class LlavaOnevision2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     def test_image_merge_size_override(self):
         processor = self.get_processor()
-        outputs = processor(
-            images=self.image, text=self.image_prompt, images_kwargs={"merge_size": 1}, return_tensors="np"
-        )
-        self.assertEqual((outputs["input_ids"] == processor.image_token_id).sum(), len(outputs["pixel_values"]))
+        with self.assertRaisesRegex(ValueError, "merge_size"):
+            processor(images=self.image, text=self.image_prompt, images_kwargs={"merge_size": 1})
 
     def test_truncated_visual_tokens(self):
         processor = self.get_processor()

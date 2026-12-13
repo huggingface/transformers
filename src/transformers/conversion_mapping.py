@@ -1042,8 +1042,9 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"^layers\.(\d+)\.layer_norm1\.", r"layers.\1.norm1."),
             WeightRenaming(r"^layers\.(\d+)\.layer_norm2\.", r"layers.\1.norm2."),
             WeightRenaming(r"^layers\.(\d+)\.self_attn\.", r"layers.\1.attn."),
-            WeightRenaming(r"merger\.mlp\.0\.", "merger.fc1."),
-            WeightRenaming(r"merger\.mlp\.2\.", "merger.fc2."),
+            WeightRenaming(r"merger\.mlp\.0\.", "merger.linear_fc1."),
+            WeightRenaming(r"merger\.mlp\.2\.", "merger.linear_fc2."),
+            WeightRenaming(r"merger\.ln_q\.", "merger.norm."),
         ],
         "llava_next": [
             WeightRenaming(source_patterns=r"^language_model.lm_head", target_patterns="lm_head"),

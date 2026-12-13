@@ -23,7 +23,6 @@ from collections.abc import Callable
 import torch
 from torch import nn
 
-from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
@@ -39,37 +38,63 @@ from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import get_max_seqlen, is_flash_attention_requested
 from ...utils.output_capturing import capture_outputs
-from ...vision_utils import get_vision_cu_seqlens, get_vision_position_ids
+from ...vision_utils import get_vision_attention_seqlens, get_vision_position_ids
 from ..auto import AutoModel
 from .configuration_llava_onevision2 import LlavaOnevision2Config, LlavaOnevision2VisionConfig
 
 
 class LlavaOnevision2VisionRotaryEmbedding(nn.Module):
+    """Axial RoPE with independent frequency schedules for time, height and width."""
+
     def __init__(self, config: LlavaOnevision2VisionConfig):
         super().__init__()
         self.config = config
-        self.mrope_section = config.rope_parameters["mrope_section"]
-        self.inv_freq = nn.Buffer(self.compute_inv_freq(), persistent=False)
 
-    def compute_inv_freq(self):
-        base = self.config.rope_parameters["rope_theta"]
-        # The frequency schedule restarts for each axis.
-        return torch.cat(
-            [1.0 / (base ** (torch.arange(width, dtype=torch.float32) / width)) for width in self.mrope_section]
-        )
+        self.rope_type = self.config.rope_parameters["rope_type"]
+        rope_init_fn: Callable = self.compute_axial_rope_parameters
+        if self.rope_type != "axial":
+            raise ValueError(f"{self.__class__.__name__} supports only axial rope, but requested {self.rope_type}")
+        inv_freq, self.attention_scaling = rope_init_fn(self.config)
 
-    def forward(self, positions):
-        inv_freq = self.inv_freq.float().split(self.mrope_section)
-        frequencies = torch.cat(
-            [
-                position[:, None].float() * frequency
-                for position, frequency in zip(positions.unbind(-1), inv_freq, strict=True)
-            ],
-            dim=-1,
+        self.inv_freq = nn.Buffer(inv_freq, persistent=False)
+        self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
+
+    @staticmethod
+    def compute_axial_rope_parameters(
+        config: LlavaOnevision2VisionConfig, device=None, **kwargs
+    ) -> tuple[torch.Tensor, float]:
+        """
+        Computes the inverse frequencies according to the original RoPE implementation
+        Args:
+            config ([`~transformers.PreTrainedConfig`]):
+                The model configuration.
+        Returns:
+            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
+            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
+        """
+        base = config.rope_parameters["rope_theta"]
+        sections = config.rope_parameters["mrope_section"]
+        # Each axis starts at frequency 1 with its own step size.
+        inv_freq = torch.cat(
+            [1.0 / (base ** (torch.arange(size, device=device, dtype=torch.float32) / size)) for size in sections]
         )
-        # The checkpoint repeats the entire frequency table before interleaved rotation.
-        frequencies = torch.cat((frequencies, frequencies), dim=-1)
-        return frequencies.cos(), frequencies.sin()
+        return inv_freq, 1.0
+
+    def forward(self, x, position_ids):
+        # position_ids: (2, N) — row 0 = h coords, row 1 = w coords
+        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
+        cos = freqs.cos() * self.attention_scaling
+        sin = freqs.sin() * self.attention_scaling
+
+        cos = self.recomposition_frequencies(cos)
+        sin = self.recomposition_frequencies(sin)
+        return cos, sin
+
+    def recomposition_frequencies(self, freq):
+        """Select the matching frequency band for each patch coordinate in (time, height, width) order."""
+        freq_t, freq_h, freq_w = freq.split(self.config.rope_parameters["mrope_section"], dim=-1)
+        freq_thw = torch.cat((freq_t[:, 0], freq_h[:, 1], freq_w[:, 2]), dim=-1)
+        return torch.cat((freq_thw, freq_thw), dim=-1)
 
 
 class LlavaOnevision2VisionEmbeddings(nn.Module):
@@ -78,18 +103,15 @@ class LlavaOnevision2VisionEmbeddings(nn.Module):
         self.config = config
         self.embed_dim = config.hidden_size
         self.patch_size = config.patch_size
-
         self.patch_embedding = nn.Conv2d(
             in_channels=config.num_channels,
             out_channels=self.embed_dim,
             kernel_size=self.patch_size,
             stride=self.patch_size,
-            padding="valid",
+            bias=False,
         )
-        self.patch_embedding.bias = None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = hidden_states.to(self.patch_embedding.weight.dtype).contiguous()
         hidden_states = hidden_states.view(-1, self.config.num_channels, self.patch_size, self.patch_size)
         patch_embeds = self.patch_embedding(hidden_states)
         embeddings = patch_embeds.view(-1, self.embed_dim)
@@ -265,46 +287,44 @@ class LlavaOnevision2VisionBlock(GradientCheckpointingLayer):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        **kwargs,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         r"""
-        cu_seqlens (`torch.Tensor`):
-            Cumulative sequence lengths used for packed variable-length attention in Flash Attention kernels.
+        cu_seqlens (`torch.Tensor` of shape `(num_images_or_videos + 1,)`):
+            The cumulative sequence lengths of each image or video feature.
         """
-        hidden_states = hidden_states + self.attn(
-            self.norm1(hidden_states),
+        residual = hidden_states
+
+        hidden_states = self.norm1(hidden_states)
+        hidden_states = self.attn(
+            hidden_states,
             cu_seqlens=cu_seqlens,
-            position_embeddings=position_embeddings,
             **kwargs,
         )
-        hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+        hidden_states = self.norm2(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = residual + hidden_states
+
         return hidden_states
 
 
 class LlavaOnevision2VisionPatchMerger(nn.Module):
-    def __init__(self, config: LlavaOnevision2VisionConfig):
+    def __init__(self, config: LlavaOnevision2VisionConfig) -> None:
         super().__init__()
-        self.config = config
-        self.hidden_size = config.hidden_size * config.spatial_merge_size**2
-        self.ln_q = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
-        self.fc1 = nn.Linear(self.hidden_size, self.hidden_size)
-        self.act = nn.GELU()
-        self.fc2 = nn.Linear(self.hidden_size, config.out_hidden_size)
-        if config.use_patch_position_encoding:
-            self.pos_emb_h = nn.Embedding(config.max_position_embeddings, config.out_hidden_size)
-            self.pos_emb_w = nn.Embedding(config.max_position_embeddings, config.out_hidden_size)
+        self.hidden_size = config.hidden_size * (config.spatial_merge_size**2)
+        self.use_postshuffle_norm = False
+        self.norm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+        self.linear_fc1 = nn.Linear(self.hidden_size, self.hidden_size)
+        self.act_fn = nn.GELU()
+        self.linear_fc2 = nn.Linear(self.hidden_size, config.out_hidden_size)
 
-    def forward(self, hidden_states, patch_positions):
-        hidden_states = self.ln_q(hidden_states)
-        hidden_states = hidden_states.reshape(-1, self.hidden_size)
-        hidden_states = self.fc1(hidden_states)
-        hidden_states = self.act(hidden_states)
-        hidden_states = self.fc2(hidden_states)
-        if self.config.use_patch_position_encoding:
-            positions = patch_positions[:: self.config.spatial_merge_size**2] // self.config.spatial_merge_size
-            hidden_states = hidden_states + self.pos_emb_h(positions[:, 1]) + self.pos_emb_w(positions[:, 2])
-        return hidden_states
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.norm(x.view(-1, self.hidden_size) if self.use_postshuffle_norm else x).view(-1, self.hidden_size)
+        x = self.linear_fc2(self.act_fn(self.linear_fc1(x)))
+        return x
 
 
 @auto_docstring
@@ -320,22 +340,6 @@ class LlavaOnevision2PreTrainedModel(PreTrainedModel):
     _supports_flex_attn = True
     _supports_attention_backend = True
     _no_split_modules = ["LlavaOnevision2VisionBlock"]
-
-    def _init_weights(self, module):
-        super()._init_weights(module)
-        if isinstance(module, LlavaOnevision2VisionRotaryEmbedding):
-            init.copy_(module.inv_freq, module.compute_inv_freq())
-
-
-def split_video_grid(grid_thw: torch.Tensor, window_size: int) -> tuple[torch.Tensor, torch.Tensor]:
-    if not window_size:
-        return grid_thw, torch.ones_like(grid_thw[:, 0])
-    frame_counts = grid_thw[:, 0]
-    num_chunks = (frame_counts + window_size - 1) // window_size
-    chunks = grid_thw.repeat_interleave(num_chunks, dim=0)
-    chunks[:, 0] = window_size
-    chunks[num_chunks.cumsum(0) - 1, 0] = (frame_counts - 1) % window_size + 1
-    return chunks, num_chunks
 
 
 @auto_docstring
@@ -364,29 +368,24 @@ class LlavaOnevision2VisionModel(LlavaOnevision2PreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         r"""
-        image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`):
-            Temporal, height and width dimensions of each patch grid.
         patch_positions (`torch.LongTensor` of shape `(num_patches, 3)`, *optional*):
             Source `(time, height, width)` coordinates in spatial merge block order. If omitted, positions are
             computed from `image_grid_thw`. Sampled frames and codec canvases pass source positions explicitly.
         """
-        hidden_states = self.layernorm_pre(self.embeddings(pixel_values))
+        hidden_states = self.embeddings(pixel_values.type(self.dtype))
+        hidden_states = self.layernorm_pre(hidden_states)
+
         if patch_positions is None:
             patch_positions = get_vision_position_ids(
                 image_grid_thw, self.config.spatial_merge_size, include_temporal=True
             )
-        patch_positions = patch_positions.reshape(-1, 3)
-        if len(patch_positions) != len(hidden_states):
-            raise ValueError("patch_positions must contain one coordinate per input patch")
-        attention_grid = image_grid_thw
-        window_size = self.config.frame_windows_size
-        if window_size and (image_grid_thw[:, 0] > window_size).any():
-            # Standalone callers can still pass an unsplit video grid.
-            attention_grid, _ = split_video_grid(image_grid_thw, window_size)
-        cu_seqlens = get_vision_cu_seqlens(attention_grid, merge_temporal=True)
-        cu_seqlens = cu_seqlens.to(hidden_states.device)
-        max_seqlen = get_max_seqlen(cu_seqlens, self.config, kwargs=kwargs)
-        position_embeddings = self.rotary_emb(patch_positions)
+
+        position_embeddings = self.rotary_emb(hidden_states, patch_positions)
+
+        # Each grid entry is one attention window, including multi-frame codec windows.
+        cu_seqlens, max_seqlen = get_vision_attention_seqlens(
+            image_grid_thw, self.config, merge_temporal=True, kwargs=kwargs
+        )
         for layer in self.layers:
             hidden_states = layer(
                 hidden_states,
@@ -396,17 +395,36 @@ class LlavaOnevision2VisionModel(LlavaOnevision2PreTrainedModel):
                 **kwargs,
             )
 
-        hidden_states = self.merger(hidden_states, patch_positions)
+        hidden_states = self.merger(hidden_states)
         return BaseModelOutputWithPooling(last_hidden_state=hidden_states)
 
 
 @auto_docstring
 class LlavaOnevision2Model(LlavaOnevision2PreTrainedModel):
+    base_model_prefix = "model"
+    # Reference: fix gemma3 grad acc #37208
+    accepts_loss_kwargs = False
+    input_modalities = ("image", "video", "text")
+
     def __init__(self, config: LlavaOnevision2Config):
         super().__init__(config)
+        self.visual = LlavaOnevision2VisionModel._from_config(config.vision_config)
         self.language_model = AutoModel.from_config(config.text_config)
-        self.visual = LlavaOnevision2VisionModel(config.vision_config)
         self.post_init()
+
+    @auto_docstring
+    def get_video_features(
+        self,
+        pixel_values_videos: torch.Tensor,
+        video_grid_thw: torch.Tensor,
+        patch_positions_videos: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithPooling:
+        r"""
+        patch_positions_videos (`torch.LongTensor` of shape `(num_video_patches, 3)`, *optional*):
+            Source coordinates for sampled frame or codec patches.
+        """
+        return self.get_image_features(pixel_values_videos, video_grid_thw, patch_positions_videos, **kwargs)
 
     @can_return_tuple
     @auto_docstring
@@ -418,8 +436,6 @@ class LlavaOnevision2Model(LlavaOnevision2PreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         r"""
-        image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`):
-            Temporal, height and width dimensions of each patch grid.
         patch_positions (`torch.LongTensor` of shape `(num_patches, 3)`, *optional*):
             Source coordinates for image, frame or codec patches.
         """
@@ -431,7 +447,11 @@ class LlavaOnevision2Model(LlavaOnevision2PreTrainedModel):
         return outputs
 
     def get_placeholder_mask(
-        self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features: torch.Tensor
+        self,
+        input_ids: torch.LongTensor,
+        inputs_embeds: torch.Tensor,
+        image_features: torch.Tensor | None = None,
+        video_features: torch.Tensor | None = None,
     ):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
@@ -442,17 +462,30 @@ class LlavaOnevision2Model(LlavaOnevision2PreTrainedModel):
                 torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
             )
             special_image_mask = special_image_mask.all(-1)
+            special_video_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.video_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            special_video_mask = special_video_mask.all(-1)
         else:
             special_image_mask = input_ids == self.config.image_token_id
+            special_video_mask = input_ids == self.config.video_token_id
 
         n_image_tokens = special_image_mask.sum()
-        n_image_features = image_features.shape[0] * image_features.shape[1]
         special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
-        torch_compilable_check(
-            n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
-            f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}",
-        )
-        return special_image_mask
+        if image_features is not None:
+            torch_compilable_check(
+                n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
+                f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {image_features.shape[0]}",
+            )
+
+        n_video_tokens = special_video_mask.sum()
+        special_video_mask = special_video_mask.unsqueeze(-1).to(inputs_embeds.device)
+        if video_features is not None:
+            torch_compilable_check(
+                n_video_tokens * inputs_embeds.shape[-1] == video_features.numel(),
+                f"Video features and video tokens do not match, tokens: {n_video_tokens}, features: {video_features.shape[0]}",
+            )
+        return special_image_mask, special_video_mask
 
     @can_return_tuple
     @auto_docstring
@@ -474,14 +507,8 @@ class LlavaOnevision2Model(LlavaOnevision2PreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> MultimodalBaseModelOutputWithPast:
         r"""
-        image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
-            Temporal, height and width dimensions of each patch grid.
         patch_positions (`torch.LongTensor` of shape `(num_patches, 3)`, *optional*):
             Source coordinates for image, frame or codec patches.
-        pixel_values_videos (`torch.FloatTensor` of shape `(num_video_patches, patch_dim)`, *optional*):
-            Flattened pixel patches from sampled video frames or codec canvases.
-        video_grid_thw (`torch.LongTensor` of shape `(num_video_grids, 3)`, *optional*):
-            Temporal, height and width dimensions of each video patch grid.
         patch_positions_videos (`torch.LongTensor` of shape `(num_video_patches, 3)`, *optional*):
             Source coordinates for sampled frame or codec patches.
         """
@@ -493,26 +520,26 @@ class LlavaOnevision2Model(LlavaOnevision2PreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        encoder_outputs = mm_encoder_outputs or {}
+        mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if pixel_values is not None:
-            encoder_outputs["image"] = self.get_image_features(
+            mm_encoder_outputs["image"] = self.get_image_features(
                 pixel_values, image_grid_thw, patch_positions, return_dict=True, **kwargs
             )
+
         if pixel_values_videos is not None:
-            encoder_outputs["video"] = self.get_video_features(
+            mm_encoder_outputs["video"] = self.get_video_features(
                 pixel_values_videos, video_grid_thw, patch_positions_videos, return_dict=True, **kwargs
             )
 
-        token_embeddings = inputs_embeds
-        if encoder_outputs.get("image") is not None:
-            image_features = torch.cat(encoder_outputs["image"].pooler_output, dim=0).to(inputs_embeds)
-            image_mask = self.get_placeholder_mask(input_ids, token_embeddings, image_features)
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_features)
+        if mm_encoder_outputs.get("image") is not None:
+            image_embeds = torch.cat(mm_encoder_outputs["image"].pooler_output, dim=0).to(inputs_embeds)
+            image_mask, _ = self.get_placeholder_mask(input_ids, inputs_embeds, image_features=image_embeds)
+            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
-        if encoder_outputs.get("video") is not None:
-            video_features = torch.cat(encoder_outputs["video"].pooler_output, dim=0).to(inputs_embeds)
-            video_mask = self._get_video_placeholder_mask(input_ids, token_embeddings, video_features)
-            inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_features)
+        if mm_encoder_outputs.get("video") is not None:
+            video_embeds = torch.cat(mm_encoder_outputs["video"].pooler_output, dim=0).to(inputs_embeds)
+            _, video_mask = self.get_placeholder_mask(input_ids, inputs_embeds, video_features=video_embeds)
+            inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
 
         outputs = self.language_model(
             inputs_embeds=inputs_embeds,
@@ -523,8 +550,21 @@ class LlavaOnevision2Model(LlavaOnevision2PreTrainedModel):
         )
 
         return MultimodalBaseModelOutputWithPast(
-            **outputs, image_outputs=encoder_outputs.get("image"), video_outputs=encoder_outputs.get("video")
+            **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
         )
+
+
+@auto_docstring
+class LlavaOnevision2ForConditionalGeneration(LlavaOnevision2PreTrainedModel, GenerationMixin):
+    _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
+    _tp_plan = {"lm_head": "colwise_gather_output"}
+
+    def __init__(self, config: LlavaOnevision2Config):
+        super().__init__(config)
+        self.model = LlavaOnevision2Model(config)
+        self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+
+        self.post_init()
 
     @auto_docstring
     def get_video_features(
@@ -535,44 +575,10 @@ class LlavaOnevision2Model(LlavaOnevision2PreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         r"""
-        pixel_values_videos (`torch.FloatTensor` of shape `(num_video_patches, patch_dim)`):
-            Flattened pixel patches from sampled video frames or codec canvases.
-        video_grid_thw (`torch.LongTensor` of shape `(num_video_grids, 3)`):
-            Temporal, height and width dimensions of each video patch grid.
         patch_positions_videos (`torch.LongTensor` of shape `(num_video_patches, 3)`, *optional*):
             Source coordinates for sampled frame or codec patches.
         """
-        return self.get_image_features(pixel_values_videos, video_grid_thw, patch_positions_videos, **kwargs)
-
-    def _get_video_placeholder_mask(self, input_ids, inputs_embeds, video_features):
-        if input_ids is None:
-            video_token = torch.full((), self.config.video_token_id, dtype=torch.long, device=inputs_embeds.device)
-            video_mask = (inputs_embeds == self.get_input_embeddings()(video_token)).all(-1)
-        else:
-            video_mask = input_ids == self.config.video_token_id
-
-        num_video_tokens = video_mask.sum()
-        torch_compilable_check(
-            num_video_tokens * inputs_embeds.shape[-1] == video_features.numel(),
-            f"Video features and video tokens do not match, tokens: {num_video_tokens}, features: {video_features.shape[0]}",
-        )
-        return video_mask.unsqueeze(-1).to(inputs_embeds.device)
-
-
-@auto_docstring
-class LlavaOnevision2ForConditionalGeneration(LlavaOnevision2PreTrainedModel, GenerationMixin):
-    _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
-    _tp_plan = {"lm_head": "colwise_gather_output"}
-    config: LlavaOnevision2Config
-
-    def __init__(self, config: LlavaOnevision2Config):
-        super().__init__(config)
-        self.model = LlavaOnevision2Model(config)
-        self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
-        self.post_init()
-
-    def get_output_embeddings(self) -> nn.Module:
-        return self.lm_head
+        return self.model.get_video_features(pixel_values_videos, video_grid_thw, patch_positions_videos, **kwargs)
 
     @auto_docstring
     def get_image_features(
@@ -583,8 +589,6 @@ class LlavaOnevision2ForConditionalGeneration(LlavaOnevision2PreTrainedModel, Ge
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         r"""
-        image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`):
-            Temporal, height and width dimensions of each patch grid.
         patch_positions (`torch.LongTensor` of shape `(num_patches, 3)`, *optional*):
             Source coordinates for image, frame or codec patches.
         """
@@ -612,14 +616,8 @@ class LlavaOnevision2ForConditionalGeneration(LlavaOnevision2PreTrainedModel, Ge
         **kwargs: Unpack[TransformersKwargs],
     ) -> MultimodalCausalLMOutputWithPast:
         r"""
-        image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
-            Temporal, height and width dimensions of each patch grid.
         patch_positions (`torch.LongTensor` of shape `(num_patches, 3)`, *optional*):
             Source coordinates for image, frame or codec patches.
-        pixel_values_videos (`torch.FloatTensor` of shape `(num_video_patches, patch_dim)`, *optional*):
-            Flattened pixel patches from sampled video frames or codec canvases.
-        video_grid_thw (`torch.LongTensor` of shape `(num_video_grids, 3)`, *optional*):
-            Temporal, height and width dimensions of each video patch grid.
         patch_positions_videos (`torch.LongTensor` of shape `(num_video_patches, 3)`, *optional*):
             Source coordinates for sampled frame or codec patches.
         """

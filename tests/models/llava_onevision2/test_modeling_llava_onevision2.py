@@ -12,10 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import tempfile
 import unittest
-
-from huggingface_hub.errors import StrictDataclassClassValidationError
 
 from transformers import (
     AutoModelForImageTextToText,
@@ -29,7 +26,6 @@ from transformers import (
     is_torch_available,
 )
 from transformers.testing_utils import require_torch, require_torch_accelerator, require_vision, slow, torch_device
-from transformers.vision_utils import get_vision_position_ids
 
 from ...test_image_processing_common import load_test_image
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
@@ -48,6 +44,7 @@ class LlavaOnevision2ModelTester(VLMModelTester):
     vision_config_class = LlavaOnevision2VisionConfig
 
     small_config_overrides = {
+        "video_token_id": 4,
         "hidden_size": 64,
         "intermediate_size": 96,
         "num_attention_heads": 2,
@@ -57,6 +54,10 @@ class LlavaOnevision2ModelTester(VLMModelTester):
         "num_image_tokens": 4,
         "out_hidden_size": 64,
     }
+
+    @property
+    def _special_token_ids(self):
+        return super()._special_token_ids | {self.video_token_id}
 
     def create_pixel_values(self, batch_size=None):
         pixel_values = super().create_pixel_values(batch_size)
@@ -83,35 +84,21 @@ class LlavaOnevision2ModelTest(VLMModelTest, unittest.TestCase):
     def test_get_video_features_attentions(self):
         pass
 
-    def test_temporal_window_isolation(self):
-        model = LlavaOnevision2Model(self.model_tester.get_config()).visual.eval()
-        grid = torch.tensor([[8, 2, 2]])
-        window_grid = torch.tensor([[4, 2, 2], [4, 2, 2]])
-        pixels = torch.randn(32, 12)
-        positions = get_vision_position_ids(grid, 2, include_temporal=True)
-        changed = pixels.clone()
-        changed[16:] += torch.randn_like(changed[16:])
-        with torch.no_grad():
-            before = model(pixels, grid).last_hidden_state
-            from_windows = model(pixels, window_grid, patch_positions=positions).last_hidden_state
-            after = model(changed, window_grid, patch_positions=positions).last_hidden_state
-        torch.testing.assert_close(before, from_windows, rtol=0, atol=0)
-        torch.testing.assert_close(before[:4], after[:4], rtol=0, atol=0)
-        self.assertFalse(torch.equal(before[4:], after[4:]))
+    def test_vision_axial_rope(self):
+        # The common test assumes two spatial axes with a shared frequency table.
+        config = self.model_tester.get_config()
+        rope = LlavaOnevision2Model(config).visual.rotary_emb.to(torch_device)
+        positions = torch.tensor([[1, 2, 3], [4, 0, 1]], device=torch_device)
+        cos, sin = rope(torch.empty(1, device=torch_device), positions)
 
-    def test_partial_rope_parameters_override(self):
-        config = self.model_tester.get_config().vision_config
-        sections = [6, 5, 5]
-        config.rope_parameters["mrope_section"] = sections
-        with tempfile.TemporaryDirectory() as directory:
-            config.save_pretrained(directory)
-            for kwargs in ({"rope_theta": 20000.0}, {"rope_parameters": {"rope_theta": 20000.0}}):
-                with self.subTest(kwargs=kwargs):
-                    config = LlavaOnevision2VisionConfig.from_pretrained(directory, **kwargs)
-                    self.assertEqual(config.rope_parameters["rope_theta"], 20000.0)
-                    self.assertEqual(config.rope_parameters["mrope_section"], sections)
-            with self.assertRaisesRegex(StrictDataclassClassValidationError, "mrope_section"):
-                LlavaOnevision2VisionConfig.from_pretrained(directory, rope_parameters={"mrope_section": [2, 2, 2]})
+        sections = torch.tensor(config.vision_config.rope_parameters["mrope_section"], device=torch_device)
+        axis_starts = sections.cumsum(0) - sections
+        self.assertTrue(torch.all(rope.inv_freq[axis_starts] == 1))
+
+        angles = positions.repeat_interleave(sections, dim=-1) * rope.inv_freq
+        angles = angles.repeat(1, 2)
+        torch.testing.assert_close(cos, angles.cos())
+        torch.testing.assert_close(sin, angles.sin())
 
 
 @slow

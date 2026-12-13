@@ -27,8 +27,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torchvision.transforms.v2.functional as tvF
 from PIL import Image
+from torchvision.transforms.v2 import functional as tvF
 
 from ...image_processing_utils import BatchFeature
 from ...image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, ChannelDimension, PILImageResampling, SizeDict
@@ -57,7 +57,7 @@ class LlavaOnevision2VideoProcessorInitKwargs(VideosKwargs, total=False):
     max_frames (`int`, *optional*, defaults to 384):
         Maximum number of frames selected by duration-based sampling.
     frame_windows_size (`int`, *optional*, defaults to 4):
-        Maximum codec canvases per attention window. Match the vision config when using a custom checkpoint.
+        Maximum number of codec canvases per attention window.
     video_backend (`str`, *optional*, defaults to `"frames"`):
         Use uniform frame sampling or the optional `"codec"` canvas preprocessing backend.
     codec_config (`dict`, *optional*):
@@ -132,7 +132,7 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
     max_frames = 384
     do_sample_frames = True
     valid_kwargs = LlavaOnevision2VideoProcessorInitKwargs
-    model_input_names = ["pixel_values_videos", "video_grid_thw", "patch_positions", "num_chunks_per_video"]
+    model_input_names = ["pixel_values_videos", "video_grid_thw", "patch_positions_videos", "num_chunks_per_video"]
     frame_windows_size = 4
     video_backend = "frames"
     codec_config = None
@@ -176,46 +176,46 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
             size = SizeDict(**size_dict)
         return super()._standardize_kwargs(size=size, **kwargs)
 
-    def sample_frames(self, metadata: VideoMetadata, num_frames=None, fps=None, max_frames=None, **kwargs):
+    def sample_frames(
+        self,
+        metadata: VideoMetadata,
+        num_frames: int | None = None,
+        fps: int | float | None = None,
+        max_frames: int | None = None,
+        **kwargs,
+    ) -> np.ndarray:
         """
-        Default sampling function which uniformly samples the desired number of frames between 0 and total number of frames.
-        If `fps` is passed along with metadata, `fps` frames per second are sampled uniformly. Arguments `num_frames`
-        and `fps` are mutually exclusive.
+        Sample frames uniformly across the video. If neither `num_frames` nor `fps` is set, the video duration
+        determines the number of frames.
 
         Args:
             metadata (`VideoMetadata`):
-                Metadata of the video containing information about total duration, fps and total number of frames.
-            temporal_patch_size (`int`, *optional*):
-                The temporal patch size of the vision encoder. Number of sampled frames will be rounded to be divisible by frame factor.
-            min_frames (`int`, *optional*):
-                The minimum number of frames that can be sampled.
-            max_frames (`int`, *optional*):
-                The maximum number of frames that can be sampled.
+                Video metadata containing the total frame count and source frame rate.
             num_frames (`int`, *optional*):
-                Maximum number of frames to sample. Defaults to `self.num_frames`.
+                Number of frames to sample. Mutually exclusive with `fps`.
             fps (`int` or `float`, *optional*):
-                Target frames to sample per second. Defaults to `self.fps`.
+                Target sampling rate in frames per second.
+            max_frames (`int`, *optional*):
+                Frame limit for FPS sampling and default frame count for videos of at least 30 seconds.
+                Defaults to `self.max_frames`.
 
         Returns:
-            torch.Tensor: Indices to sample video frames.
+            `np.ndarray`: Indices of the sampled frames.
         """
         if num_frames is not None and fps is not None:
             raise ValueError("num_frames and fps are mutually exclusive")
+
         max_frames = self.max_frames if max_frames is None else max_frames
-        for name, value in (("num_frames", num_frames), ("fps", fps), ("max_frames", max_frames)):
-            if value is not None and value <= 0:
-                raise ValueError(f"{name} must be positive")
-        count = metadata.total_num_frames
-        if count <= 0:
-            raise ValueError("The video must contain at least one frame")
-        duration = count / metadata.fps if metadata.fps else count
+        total_num_frames = metadata.total_num_frames
+        duration = total_num_frames / metadata.fps if metadata.fps else total_num_frames
+
         if fps is not None:
-            target = min(max(1, int(duration * fps)), max_frames)
-        elif num_frames is not None:
-            target = num_frames
-        else:
-            target = 8 if duration < 10 else 16 if duration < 30 else max_frames
-        return torch.linspace(0, count - 1, min(count, target)).round().long().numpy()
+            num_frames = min(max(1, int(duration * fps)), max_frames)
+        elif num_frames is None:
+            # Match the duration thresholds in the released LLaVA-OneVision-2 processor's choose_target_frames.
+            num_frames = 8 if duration < 10 else 16 if duration < 30 else max_frames
+
+        return torch.linspace(0, total_num_frames - 1, min(total_num_frames, num_frames)).round().long().numpy()
 
     def resize(self, videos, size, resample, factor, **kwargs) -> "torch.Tensor":
         """Resize dynamically based on input video aspect ratio."""
@@ -444,7 +444,7 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
                 coordinates[:, 0] = indices[coordinates[:, 0]]
                 positions.append(coordinates.numpy())
                 timestamps.append((indices / (item.fps or 1.0)).tolist())
-        outputs["patch_positions"] = np.concatenate(positions)
+        outputs["patch_positions_videos"] = np.concatenate(positions)
         outputs["frame_timestamps"] = timestamps
         if not return_metadata:
             outputs.pop("video_metadata")
