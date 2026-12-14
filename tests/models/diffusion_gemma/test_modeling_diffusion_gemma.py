@@ -103,6 +103,7 @@ class DiffusionGemmaVisionText2TextModelTester(ModelTesterConfigMixin):
             "dropout": 0.1,
             "attention_dropout": 0.1,
             "initializer_range": 0.02,
+            "pooling_kernel_size": 2,
         },
         "mm_tokens_per_image": 2,
         # `image_token_id` is set to 0 to pass "resize_embeddings" test, do not modify
@@ -147,7 +148,6 @@ class DiffusionGemmaVisionText2TextModelTester(ModelTesterConfigMixin):
     def prepare_config_and_inputs_for_common(self):
         # 1. config preparation
         config = self.get_config()
-        config.vision_config.pooling_kernel_size = 2
 
         # 2. image inputs preparation
         # (num_images, max_num_patches, patch_size * patch_size * num_channels)

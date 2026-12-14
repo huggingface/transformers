@@ -63,31 +63,27 @@ generation goes on, there are two dimensions that change:
 - the number of queries tokens (Q), which can vary from batch to batch
 - the number of keys/values tokens (KV), which grows as the cache does
 
-To solve this, we slice along those dimensions to fixed lengths. The size of the slices is controlled by interval sizes:
-- q_padding_interval_size: the padding granularity for queries (in tokens)
-- kv_padding_interval_size: the padding granularity for KV cache (in tokens)
+To solve this, we pad those dimensions to powers of 2, with a lower bound of q_padding_lower_bound query tokens (64 by
+default) and kv_padding_lower_bound KV tokens read from cache (1024 by default). For example, with the defaults, a
+query length of 20 is padded to 64 tokens and one of 100 to 128 tokens. Raising a lower bound means fewer unique graph
+signatures, but more padding for small batches. Graphs take memory and time to create, and are kept until
+`clear_graphs` is called.
 
-For example, with q_padding_interval_size=64 and an actual query length of 100, we pad to 128 tokens.
-
-Smaller intervals mean finer granularity and thus less padding, but more unique graph signatures. Since graphs take
-memory and time to create, we use an LRU cache with a fixed size to limit memory usage. Good defaults:
-- Q: 64 tokens gives ~4 graphs for max_batch_tokens=256, which is a good balance
-- KV: 8192 tokens (256 blocks at block_size=32) gives reasonable granularity for large caches
-
-All defaults are stored in ContinuousBatchingConfig.resolve_sentinel_values().
+The padding defaults are the fields of ContinuousBatchingConfig, other defaults are in initialization.FALLBACK_DEFAULTS.
 
 There are two kinds of batches:
 - varlen batches, where requests can have any number of query tokens
 - decode batches, where each request has a single query token
 Each kind has its own CUDA graph and compile settings: `use_cuda_graph=(varlen, decode)`, `varlen_compile_config` and
-`decode_compile_config`. The intervals above pad varlen batches, while decode batches pad their number of requests to a
-power of 2, capped at max_requests_per_batch.
+`decode_compile_config`. A batch is only padded if its kind uses CUDA graphs or compile. The query tokens of varlen
+batches are padded as above, while decode batches pad their number of requests to a power of 2, capped at
+max_requests_per_batch.
 
 The padded sizes form the graph key. It also holds max_length_q, the longest query of a request: num_q_tokens for padded
 varlen batches and 1 for decode batches, so the key keeps the two kinds apart. Batches that use the block table read
 the cache through it and gather no KV, so they are keyed by (num_q_tokens, max_length_q) only. Other batches are keyed
 by (num_q_tokens, max_length_q, max_kv_read, *max_length_k), where max_length_k, the longest key of a request (one per
-attention type), is padded to a power of 2. Decode batches use the block table when the model and the attention kernel
+attention type), is padded to a power of 4. Decode batches use the block table when the model and the attention kernel
 support it. With FA3, varlen batches whose requests all fit in the block table use it too.
 """
 
@@ -177,11 +173,15 @@ class BackgroundThreadStatus:
     def __init__(self) -> None:
         self.fatal_error = None
         self._condition = threading.Condition()
+        # These variables reflect the local stop_status and the stop_status agreed upon by the TP group
         self._local_status = self.DONT_STOP
         self._tp_status = self.DONT_STOP
+        # Same for the pause mechanism, with also a counter to track the number of threads that have requested a pause
         self._pauses_requested = 0
         self._local_pauses_requested = ThreadLocalCounter()
         self._paused = False
+        # Whether a prefix cache reset was requested since the last TP sync
+        self._prefix_cache_reset_requested = False
 
     def clear(self) -> None:
         """Clear the statuses and the pause state. This method should ONLY be called by the main thread itself BEFORE
@@ -269,12 +269,14 @@ class BackgroundThreadStatus:
             self._paused = False
         self._condition.notify_all()
 
-    def acquire_pause(self, wake_up_loop: threading.Event) -> None:
+    def acquire_pause(self, wake_up_loop: threading.Event, reset_prefix_cache: bool = False) -> None:
         """Called by a thread sharing the model to ask the generation loop to pause. The request is picked up by the
         loop at its next TP all-reduce, see `is_pause_requested`. Any number of threads may ask at the same time. The
-        thread then waits until the loop is paused, and raises if the loop is gone before waiting is over."""
+        thread then waits until the loop is paused, and raises if the loop is gone before waiting is over.
+        If `reset_prefix_cache` is True, the loop also resets the prefix cache when the pause ends."""
         with self._condition:
-            # Request the pause
+            # Request the pause, and the reset with it so the loop reads both at the same TP all-reduce
+            self._prefix_cache_reset_requested |= reset_prefix_cache
             self._pauses_requested += 1
             self._local_pauses_requested.value += 1
             # This wakes up the loop if it is waiting for new work (new or cancelled requests)
@@ -316,6 +318,22 @@ class BackgroundThreadStatus:
             self._paused = True
             self._condition.notify_all()
             self._condition.wait_for(lambda: not self._paused)
+
+    # --------------------------------------------- PREFIX CACHE METHODS --------------------------------------------- #
+
+    def request_prefix_cache_reset(self) -> None:
+        """Called by any thread to ask the generation loop to reset the prefix cache. The loop applies it at its next
+        TP all-reduce, on all ranks, before it schedules the requests it receives there."""
+        with self._condition:
+            self._prefix_cache_reset_requested = True
+
+    def read_pause_and_reset_requests(self) -> tuple[bool, bool]:
+        """Called by the generation loop. Returns whether a pause is requested and whether a prefix cache reset was
+        requested since the last call, then clears the reset request."""
+        with self._condition:
+            reset_requested = self._prefix_cache_reset_requested
+            self._prefix_cache_reset_requested = False
+            return self._pauses_requested > 0, reset_requested
 
 
 # Continuous Batch Processor (Internal Logic)
@@ -446,11 +464,14 @@ class ContinuousBatchProcessor:
         else:
             payload = ([], [])
 
-        # Cheap 3 ints broadcast of payload size (from rank 0), requested stop status and requested pause (all to all)
-        payload_size, tp_status, pause_requested = self.distributed_helper.tp_all_reduce_state(
+        # Cheap 4 ints broadcast of payload size (from rank 0), requested stop status, requested pause and requested
+        # prefix cache reset (all to all)
+        pause_requested, reset_prefix_cache = self.background_thread_status.read_pause_and_reset_requests()
+        payload_size, tp_status, pause_requested, reset_prefix_cache = self.distributed_helper.tp_all_reduce_state(
             payload_size=len(payload[0]) + len(payload[1]),  # always 0 for non-TP drivers
             stop_status=self.background_thread_status.local_status,
-            pause_requested=self.background_thread_status.is_pause_requested(),
+            pause_requested=pause_requested,
+            reset_prefix_cache=reset_prefix_cache,
         )
 
         # Update the local stop status with the new one
@@ -485,6 +506,10 @@ class ContinuousBatchProcessor:
                     timeout=timedelta(seconds=timeout) if timeout is not None else None,
                     wait_all_ranks=True,
                 )
+
+        # The reset happens before the new requests are added, so none of them can match a block cached before it
+        if reset_prefix_cache:
+            self.cache.reset_prefix_cache()
 
         # After the pause window is done, we can still exit early if there is no payload
         if payload_size == 0:
@@ -541,45 +566,32 @@ class ContinuousBatchProcessor:
             return False
 
         # Schedule the next batch of requests
-        requests_in_batch, use_block_table, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
-            self.max_batch_tokens, self.cache.max_tokens_read
-        )
+        scheduled_batch = self.scheduler.schedule_batch(self.max_batch_tokens, self.cache.max_tokens_read)
 
-        # If requests_in_batch is None, it means the cache is full and no requests can be scheduled. We loop over active
-        # requests and offload enough so that the remaining ones can all be scheduled. The loop is necessary because of
-        # prefix sharing: offloading a fully shared request has 0 impact. Its termination is guaranteed.
-        while requests_in_batch is None:
+        # If the scheduled_batch is None, it means the cache is full and no requests can be scheduled. We loop over
+        # active requests and offload enough so that the remaining ones can all be scheduled. The loop is necessary
+        # because of prefix sharing: offloading a fully shared request has 0 impact. Its termination is guaranteed.
+        while scheduled_batch is None:
             # Stop case: no request can be offloaded
             if not self.offloading_manager.offload_requests():
                 raise RuntimeError("No requests can be scheduled and no requests can be offloaded.")
             # Otherwise, the loop has offloaded at least one request, and we try scheduling again.
-            requests_in_batch, use_block_table, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
-                self.max_batch_tokens, self.cache.max_tokens_read
-            )
+            scheduled_batch = self.scheduler.schedule_batch(self.max_batch_tokens, self.cache.max_tokens_read)
 
-        # If requests_in_batch is an empty list, it means we have no requests to process anymore
-        if not requests_in_batch:
+        # If the list of scheduled requests is empty, it means we have no requests to process anymore
+        if scheduled_batch.is_empty:
             return False
         # If some active requests could not get new blocks, offload enough of them so it won't happen again next batch
         if self.scheduler.starved_requests:
             self.offloading_manager.offload_requests()  # NOTE: this only offload non-scheduled requests
 
         # Restore any CPU-offloaded requests that were just scheduled
-        self.offloading_manager.restore_scheduled_requests(requests_in_batch)
+        self.offloading_manager.restore_scheduled_requests(scheduled_batch.requests)
 
         # If inputs are static sized, eg. for compile, we find the padded sizes of the queries and keys/values
-        num_q_tokens, max_kv_read = self.model_runner.maybe_pad_inputs(
-            num_q_tokens, max_kv_read, len(requests_in_batch), use_block_table
-        )
+        self.model_runner.maybe_pad_inputs(scheduled_batch)
 
-        self.inputs_and_outputs.prepare_batch_tensors(
-            requests_in_batch=requests_in_batch,
-            logits_processors=self.logit_processor,
-            use_block_table=use_block_table,
-            num_q_tokens=num_q_tokens,
-            max_kv_read=max_kv_read,
-            use_padding=self.model_runner.pad_inputs,
-        )
+        self.inputs_and_outputs.prepare_batch_tensors(scheduled_batch, logits_processors=self.logit_processor)
         return True
 
     def update_batch(self) -> None:
@@ -671,7 +683,7 @@ class ContinuousBatchProcessor:
         """Check if there are any active or waiting requests."""
         return self.scheduler.has_pending_requests()
 
-    def handle_batch_error(self, error):
+    def handle_batch_error(self, error):  # TODO: this is dead code, deprecate it and the rest
         """Handle errors during batch processing."""
         failed_future_states = self.inputs_and_outputs.prepare_batch_update()[0]
         for future_state in failed_future_states:
@@ -700,7 +712,7 @@ class ContinuousBatchProcessor:
         """Perform a single generation step."""
         # Retrieve the model kwargs with or without padding. After this function returns, everything happens on the
         # device. Hence, to make the limit clear, this is left out of the model runner scope.
-        batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=self.model_runner.pad_inputs)
+        batch_data = self.inputs_and_outputs.get_model_kwargs()
 
         # This takes care of the forward pass, logits processing, and sampling. After this returns, the compute is
         # scheduled on the device's compute stream, but may not have finished yet. A batch with no query token, eg. a
@@ -965,7 +977,7 @@ class ContinuousBatchingManager:
         self.distributed_helper.destroy_cpu_comm_group()
 
     @contextmanager
-    def pause(self, release_memory: bool = False) -> Generator[int | None]:
+    def pause(self, release_memory: bool = False, reset_prefix_cache: bool = False) -> Generator[int | None]:
         """A context manager that pauses the generation loop, so the calling thread can use the model, typically to
         update it in place. The thread only enters this context once the loop is paused, and the loop resumes on exit,
         keeping its cache and its in-flight requests: nothing is drained and no request is lost.
@@ -976,12 +988,15 @@ class ContinuousBatchingManager:
         cache comes back at a different address). The host-side buffer is kept alive for future releases.
         If `release_memory` is True, this yields the number of bytes released by this thread, or 0 if the cache was
         already released. If `release_memory` is False, this yields None.
+        If `reset_prefix_cache` is True, the prefix cache is reset when the pause ends, before the loop runs anything
+        with the new weights. Use it when you update the weights inside the pause. Under TP, pass the same value on
+        every rank. If another thread already holds the pause, the reset only happens one step after the pause ends.
         """
         # Error out if the caller asks for a pause while no generation loop is running
         if not self.is_running():
             raise RuntimeError("Cannot pause generation while no generation loop is running.")
 
-        self.background_thread_status.acquire_pause(self._wake_up_loop)
+        self.background_thread_status.acquire_pause(self._wake_up_loop, reset_prefix_cache)
         try:
             released_bytes = None
             if release_memory:
@@ -992,6 +1007,12 @@ class ContinuousBatchingManager:
             yield released_bytes
         finally:
             self.background_thread_status.release_pause()
+
+    def reset_prefix_cache(self) -> None:
+        """Resets the prefix cache: requests submitted after this call never reuse the keys and values cached before
+        it, for example after the weights of the model changed. Requests in flight keep their cache. The generation
+        loop applies the reset at its next step, on all TP ranks, so it can be called from any rank."""
+        self.background_thread_status.request_prefix_cache_reset()
 
     # ---------------------------- REQUEST SUBMISSION, CANCELLATION AND RETRIEVAL METHODS ---------------------------- #
 
@@ -1190,8 +1211,9 @@ class ContinuousBatchingManager:
     def _run_generation_loop(self, use_inference_mode: bool) -> None:
         """Main processing loop running in the background thread, in the caller's inference mode."""
         batch_processor = None
+        torch_cm = torch.inference_mode if use_inference_mode else torch.no_grad
 
-        with torch.inference_mode(use_inference_mode):
+        with torch_cm():
             # Everything is inside this try / except / finally block so we can handle critical errors gracefully
             try:
                 # Scope the device for the generation loop (thread-scoped)

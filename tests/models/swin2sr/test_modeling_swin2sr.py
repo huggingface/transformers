@@ -24,6 +24,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -144,7 +145,7 @@ class Swin2SRModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Swin2SRModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Swin2SRModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = Swin2SRModelTester
     all_model_classes = (Swin2SRModel, Swin2SRForImageSuperResolution) if is_torch_available() else ()
     pipeline_model_mapping = {"image-feature-extraction": Swin2SRModel} if is_torch_available() else {}

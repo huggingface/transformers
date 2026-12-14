@@ -29,6 +29,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -53,7 +54,7 @@ class FlexOlmoModelTester(CausalLMModelTester):
 
 
 @require_torch
-class FlexOlmoModelTest(CausalLMModelTest, unittest.TestCase):
+class FlexOlmoModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = FlexOlmoModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`
