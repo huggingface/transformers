@@ -1002,8 +1002,8 @@ class ContinuousBatchingManager:
         If `release_memory` is True, this yields the number of bytes released by this thread, or 0 if the cache was
         already released. If `release_memory` is False, this yields None.
         If `reset_prefix_cache` is True, the prefix cache is reset when the pause ends, before the loop runs anything
-        with the new weights. Use it when you update the weights inside the pause. Under TP, one rank passing it is
-        enough.
+        with the new weights. Use it when you update the weights inside the pause. Under TP, pass the same value on
+        every rank. If another thread already holds the pause, the reset only happens one step after the pause ends.
         """
         # Error out if the caller asks for a pause while no generation loop is running
         if not self.is_running():
