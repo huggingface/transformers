@@ -25,9 +25,10 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, eager_at
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from ..auto import AutoModel
-from ..qwen3.modeling_qwen3 import Qwen3Attention, Qwen3DecoderLayer, Qwen3RMSNorm, Qwen3RotaryEmbedding
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
+from ..qwen3.modeling_qwen3 import Qwen3Attention, Qwen3DecoderLayer, Qwen3MLP
 from .configuration_pe_audio_video import PeAudioVideoConfig, PeAudioVideoEncoderConfig
 
 
@@ -278,13 +279,17 @@ class PeAudioVideoEncoderAttention(Qwen3Attention):
         return attn_output, attn_weights
 
 
+class PeAudioVideoEncoderMLP(Qwen3MLP):
+    pass
+
+
 class PeAudioVideoEncoderLayer(Qwen3DecoderLayer):
     def __init__(self, config, layer_idx):
         super().__init__(config, layer_idx)
         del self.attention_type
 
 
-class PeAudioVideoEncoderRMSNorm(Qwen3RMSNorm): ...
+class PeAudioVideoEncoderRMSNorm(LlamaRMSNorm): ...
 
 
 def stack_freqs(cos: torch.Tensor, sin: torch.Tensor):
@@ -303,7 +308,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     return (q_ * freqs_cis).sum(5).flatten(3), (k_ * freqs_cis).sum(5).flatten(3)
 
 
-class PeAudioVideoEncoderRotaryEmbedding(Qwen3RotaryEmbedding): ...
+class PeAudioVideoEncoderRotaryEmbedding(LlamaRotaryEmbedding): ...
 
 
 @auto_docstring
@@ -688,6 +693,7 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
         return self.video_plus_text_head(video_plus_text_embeds)
 
     @can_return_tuple
+    @select_hidden_states(lambda self: -1)
     @auto_docstring
     def forward(
         self,
@@ -777,7 +783,6 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
                 audio_video_loss=audio_video_loss,
             )
 
-        kwargs["output_hidden_states"] = kwargs.get("output_hidden_states") or -1
         text_outputs = self.text_model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
         text_embeds = text_outputs.hidden_states[-1][:, 0]
         audio_plus_text_embeds = torch.cat([audio_video_outputs.audio_model_output.pooler_output, text_embeds], dim=-1)
