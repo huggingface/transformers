@@ -854,6 +854,8 @@ def _flash_attention_forward(
     # sequence appends its new K/V to its pages and attends over them. The padded tail of the queries belongs to no
     # sequence, as cu_seq_lens_q plateaus
     if is_fa_with_paged_kwargs and max_length_q > 1:
+        if qv is not None:
+            raise ValueError("`qv` is not supported with a block table: MLA layers must expand their latents.")
         q, k, v = (x.reshape(-1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
         cache_seqlens = cu_seq_lens_k.diff() - cu_seq_lens_q.diff()  # number of tokens of each sequence in the cache
         flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, block_table=block_table, cache_seqlens=cache_seqlens)
