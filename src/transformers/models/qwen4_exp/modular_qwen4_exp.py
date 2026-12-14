@@ -25,9 +25,10 @@ from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernelized_func
+from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, MoeModelOutputWithPast
+from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
@@ -427,7 +428,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
 
         # Get pools and tails (of keys, cos, and sin) of size compress_ratio
-        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail, **kwargs)
 
         # Compress pools by mean -> norm -> (grouped) rope
         keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
@@ -442,11 +443,11 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+        # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
         scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
 
-        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)
+        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size, **kwargs)
 
 
 class Qwen4ExpTextAttention(Qwen3_5Attention):
@@ -789,6 +790,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
 
         return hidden_states.transpose(1, 2)
 
+    @force_accelerate_hooks("conv1d")
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
@@ -966,7 +968,7 @@ class Qwen4ExpTextModel(Qwen3_5MoeTextModel):
         use_cache: bool | None = None,
         ple_input_ids: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
+    ) -> MoeModelOutputWithPast:
         r"""
         ple_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Original token ids used by Per-Layer Embedding (PLE). This is only needed when PLE is enabled and

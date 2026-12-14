@@ -48,7 +48,7 @@ from ...utils.generic import (
     is_flash_attention_requested,
     merge_with_config_defaults,
 )
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from ...vision_utils import (
     get_vision_attention_seqlens,
     get_vision_interpolation_indices_and_weights,
@@ -582,6 +582,7 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel):
 
     @accepts_precomputed_kwargs(modality="image")
     @can_return_tuple
+    @select_hidden_states(lambda self: -1)
     @auto_docstring(custom_intro="Encodes images into Ovis2.5 visual embeddings.")
     def get_image_features(
         self,
@@ -589,7 +590,6 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel):
         image_grid_thw: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
-        kwargs["output_hidden_states"] = kwargs.get("output_hidden_states") or -1
         vision_outputs = self.vision_tower(
             pixel_values=pixel_values,
             grid_thw=image_grid_thw,
