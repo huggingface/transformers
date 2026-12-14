@@ -49,7 +49,7 @@ class VideoLlama3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         nested: bool = False,
     ):
         return super().prepare_images_inputs(
-            batch_size=batch_size or 1,
+            batch_size=batch_size,
             min_resolution=min_resolution,
             max_resolution=max_resolution,
             num_channels=num_channels,

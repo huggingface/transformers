@@ -86,6 +86,7 @@ def load_test_image(url: str):
 
     return load_image(url_to_local_path(url))
 
+
 # TODO: use only `size` arg as a dict to control size and delete `max/min_resolution/equal_resolution`
 # and remove torchify/numpify in favor of `return_tensors` (@raushan)
 def prepare_image_inputs(

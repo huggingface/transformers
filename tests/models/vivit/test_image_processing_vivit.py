@@ -137,8 +137,7 @@ class VivitImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         self.image_processor_tester.num_channels = 4
         video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
         for video in video_inputs:
-            self.assertIsInstance(video, list)
-            self.assertIsInstance(video[0], np.ndarray)
+            self.assertIsInstance(video, np.ndarray)
 
         # Test not batched input
         encoded_videos = image_processing(
