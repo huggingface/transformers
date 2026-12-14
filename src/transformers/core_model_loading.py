@@ -1929,8 +1929,10 @@ def convert_and_load_state_dict_in_model(
     for original_key, tensor in state_dict:
         # 1. Model renamings, then align `base_model_prefix` if needed
         key = apply_renamings(original_key, renamings)
-        if prefix_renaming is not None and key not in meta_model_state_dict:
-            key, _ = prefix_renaming.rename_source_key(key)
+        if prefix_renaming is not None:
+            prefixed_key, _ = prefix_renaming.rename_source_key(key)
+            if key not in meta_model_state_dict or prefixed_key in meta_model_state_dict:
+                key = prefixed_key
 
         # 2. Split quantizer leaf variant -> canonical key, then match at most one WeightConverter
         canonical_key, component = extract_canonical_key(key, variants)

@@ -804,7 +804,7 @@ def _build_checkpoint_conversion_mapping():
                 target_patterns=r"\.compressor\.indexer\.scorer\.weights_proj\.",
             ),
             WeightRenaming(source_patterns=r"\.indexer\.wq_b\.", target_patterns=r"\.compressor\.indexer\.q_b_proj\."),
-            WeightRenaming(source_patterns=r"\.norm\.", target_patterns=r"\.kv_norm\."),
+            WeightRenaming(source_patterns=r"(?<!^model)\.norm\.", target_patterns=r"\.kv_norm\."),
             WeightRenaming(source_patterns=r"\.ape", target_patterns=r"\.position_bias"),
             WeightRenaming(source_patterns=r"\.wq_a\.", target_patterns=r".q_a_proj."),
             WeightRenaming(source_patterns=r"\.self_attn\.wq_b\.", target_patterns=r"\.self_attn\.q_b_proj\."),
@@ -1405,7 +1405,9 @@ def _build_checkpoint_conversion_mapping():
             ),
         ],
         "colqwen2": [PrefixChange(prefix_to_remove="model", model_prefix="vlm")],
-        "shieldgemma2": [PrefixChange(prefix_to_add="model", model_prefix="model")],
+        "shieldgemma2": [
+            WeightRenaming(source_patterns=r"^model\.(?!model\.|lm_head\.)", target_patterns="model.model.")
+        ],
         "timm_wrapper": [PrefixChange(prefix_to_add="timm_model")],
         "pi0": [
             WeightRenaming(source_patterns=r"^model\.(?!vlm\.|dit\.)", target_patterns=""),
@@ -1759,6 +1761,9 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"layers.(\d+).fc1", r"layers.\1.mlp.fc1"),
             WeightRenaming(r"layers.(\d+).fc2", r"layers.\1.mlp.fc2"),
         ],
+        # MaskFormerSwinBackbone keeps legacy Swin parameter names even though its config has model_type="swin"
+        "MaskFormerSwinBackbone": [],
+        "MaskFormerSwinModel": [],
         "DetrModel": [
             WeightRenaming("backbone.conv_encoder", "backbone"),
             WeightRenaming("out_proj", "o_proj"),
@@ -2846,9 +2851,9 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.kv_a_norm\.", r"\.kv_a_layernorm\."),
         # Rename MLPs and MoEs to the "mlp" prefix
         WeightRenaming(r"\.feed_forward\.", r"\.mlp\."),
-        WeightRenaming(r"\.gate\.", r"\.mlp.gate\."),
-        WeightRenaming(r"\.experts\.", r"\.mlp.experts\."),
-        WeightRenaming(r"\.shared_experts\.", r"\.mlp.shared_experts\."),
+        WeightRenaming(r"(?<!\.mlp)\.gate\.", r"\.mlp.gate\."),
+        WeightRenaming(r"(?<!\.mlp)\.experts\.", r"\.mlp.experts\."),
+        WeightRenaming(r"(?<!\.mlp)\.shared_experts\.", r"\.mlp.shared_experts\."),
         # Rename softmax scaling module
         WeightRenaming(r"\.ssmax_scaling.s", r"\.softmax_scaling.scale"),
         WeightRenaming(r"\.ssmax_scaling.b", r"\.softmax_scaling.bias"),
