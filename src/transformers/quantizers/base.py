@@ -155,6 +155,7 @@ class HfQuantizer(ABC):
     """
 
     requires_calibration = False
+    serialized_names: dict[str, str] = None
 
     def __init__(self, quantization_config: QuantizationConfigMixin, **kwargs):
         self.quantization_config = quantization_config
