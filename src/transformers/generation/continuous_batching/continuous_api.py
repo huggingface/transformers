@@ -834,9 +834,10 @@ class ContinuousBatchingManager:
             # Change and warn
             msg = "Continuous batching is much better when using flash attention."
             if version is None or unsupported_head_dims:
-                msg = f"{msg} Consider using a flash `attn_implementation` when loading the model."
                 if unsupported_head_dims:
                     msg = f"{msg} Tried auto-switching to flash, but the model has {unsupported_head_dims = }"
+                else:
+                    msg = f"{msg} Consider using a flash `attn_implementation` when loading the model."
                 logger.info(msg)
             else:
                 target_implem = flash_implem
