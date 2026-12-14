@@ -38,6 +38,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -254,7 +255,11 @@ class BartHeadTests(unittest.TestCase):
         )
 
         batch_size = input_ids.shape[0]
-        config = BartConfig(
+        config = self.get_config()
+        return config, input_ids, batch_size
+
+    def get_config(self):
+        return BartConfig(
             vocab_size=self.vocab_size,
             d_model=24,
             encoder_layers=2,
@@ -268,7 +273,6 @@ class BartHeadTests(unittest.TestCase):
             pad_token_id=1,
             bos_token_id=0,
         )
-        return config, input_ids, batch_size
 
     def test_sequence_classification_forward(self):
         config, input_ids, batch_size = self._get_config_and_data()
@@ -380,7 +384,7 @@ class BartHeadTests(unittest.TestCase):
 
 
 @require_torch
-class BartModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class BartModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = BartModelTester
 
     all_model_classes = (
@@ -1301,7 +1305,16 @@ class BartStandaloneDecoderModelTester(ModelTesterConfigMixin):
         if self.use_labels:
             lm_labels = ids_tensor([self.batch_size, self.decoder_seq_length], self.vocab_size)
 
-        config = BartConfig(
+        config = self.get_config()
+        return (
+            config,
+            input_ids,
+            attention_mask,
+            lm_labels,
+        )
+
+    def get_config(self):
+        return BartConfig(
             vocab_size=self.vocab_size,
             d_model=self.d_model,
             encoder_layers=self.decoder_layers,
@@ -1317,13 +1330,6 @@ class BartStandaloneDecoderModelTester(ModelTesterConfigMixin):
             max_position_embeddings=self.max_position_embeddings,
             is_encoder_decoder=self.is_encoder_decoder,
             forced_eos_token_id=None,
-        )
-
-        return (
-            config,
-            input_ids,
-            attention_mask,
-            lm_labels,
         )
 
     def prepare_config_and_inputs_for_decoder(self):

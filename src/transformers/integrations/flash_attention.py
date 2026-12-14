@@ -1,7 +1,12 @@
+from functools import lru_cache
+
 import torch
 
 from ..modeling_flash_attention_utils import _flash_attention_forward, flash_attn_supports_top_left_mask
 from ..utils import logging
+from ..utils.generic import is_flash_attention_requested
+from ..utils.import_utils import _make_compile_constant
+from .latent_attention import per_head_matmul, precompute_mla_tensors
 
 
 logger = logging.get_logger(__name__)
@@ -21,6 +26,30 @@ def get_target_dtype(query: torch.Tensor, module: torch.nn.Module) -> torch.dtyp
         else:
             return next(layer for layer in module.modules() if isinstance(layer, torch.nn.Linear)).weight.dtype
     return None
+
+
+@lru_cache
+@_make_compile_constant
+def _flash_need_head_padding(attn_implementation: str, head_dim: int, v_head_dim: int) -> bool:
+    """Returns True if the flash version needs to pad the value head dim to the query head dim."""
+    # Padding for the values head is never needed if it is already larger than the query head dim
+    if head_dim <= v_head_dim:
+        return False
+
+    major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+
+    # FA3 on Hopper accepts a smaller value head dim for some shapes, e.g. DeepSeek's (192, 128)
+    if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=3):
+        if major == 9:
+            return not ((128 < head_dim <= 192 and 96 < v_head_dim <= 128) or head_dim <= 64)
+
+    # FA4 supports most different head dims, but on Blackwell a query head dim of 256 or 512 still needs padding
+    if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
+        if major in (10, 11):
+            return head_dim in (256, 512)
+
+    # Other versions, like FA2, require the same head dims
+    return True
 
 
 def flash_attention_forward(
@@ -58,10 +87,18 @@ def flash_attention_forward(
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
 
-    # FlashAttention requires the query and value to share a head dim; pad `value` up to the
-    # query head dim (e.g. MLA, where `v_head_dim < qk_head_dim`) and crop the output below.
+    # If the module is an MLA layer and if the latents are not expanded, some tensors need to be precomputed
+    if getattr(module, "is_mla", False):
+        query, qv, value_weight = precompute_mla_tensors(module, query, key, value)
+    else:
+        qv, value_weight = None, None
+
+    # FA2 and FA3 (outside a few shapes) require the query and value to share a head dim, so pad `value` up to the query
+    # head dim. FA4 supports different head dims for some specific shapes, hence the small (cached) helper
     head_dim, v_head_dim = query.shape[-1], value.shape[-1]
-    if v_head_dim != head_dim:
+    attn_implementation = module.config._attn_implementation  # type: ignore <- the config is cached on the module
+    pad_value = qv is None and _flash_need_head_padding(attn_implementation, head_dim, v_head_dim)
+    if pad_value:
         value = torch.nn.functional.pad(value, [0, head_dim - v_head_dim])
 
     # In PEFT, usually we cast the layer norms in float32 for training stability reasons
@@ -87,13 +124,18 @@ def flash_attention_forward(
         softcap=softcap,
         use_top_left_mask=_use_top_left_mask,
         target_dtype=target_dtype,
-        attn_implementation=module.config._attn_implementation,  # type: ignore <- the config is cached on the module
+        attn_implementation=attn_implementation,
         layer_idx=module.layer_idx if hasattr(module, "layer_idx") else None,
         s_aux=(s_aux.to(query.dtype) if s_aux is not None else None),  # FA only accepts half precision
+        qv=qv,
         **kwargs,
     )
 
-    if v_head_dim != head_dim:
+    # The output of MLA layers is still a latent per head, which needs to be expanded to the original head dim
+    if value_weight is not None:
+        attn_output = per_head_matmul(attn_output, value_weight.transpose(1, 2))
+    # If we padded the value, crop the output to the original head dim
+    elif pad_value:
         attn_output = attn_output[..., :v_head_dim]
 
     return attn_output, None

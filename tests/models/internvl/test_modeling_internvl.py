@@ -45,6 +45,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image, url_to_local_path
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -182,7 +183,7 @@ class InternVLVisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class InternVLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class InternVLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = InternVLVisionText2TextModelTester
 
     all_model_classes = (InternVLForConditionalGeneration, InternVLModel) if is_torch_available() else ()

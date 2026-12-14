@@ -35,6 +35,7 @@ from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -124,7 +125,6 @@ class RfDetrModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -162,7 +162,7 @@ class RfDetrModelTester:
             activation_dropout=self.activation_dropout,
             attention_dropout=self.attention_dropout,
             attn_implementation=self.attn_implementation,
-            _attn_implementation=self.attn_implementation,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -199,7 +199,7 @@ class RfDetrModelTester:
 
 
 @require_torch
-class RfDetrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class RfDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (RfDetrModel, RfDetrForObjectDetection, RfDetrForInstanceSegmentation) if is_torch_available() else ()
     )
