@@ -228,6 +228,8 @@ def _diarization_segments(is_active: "torch.Tensor", frame_duration: float, audi
 @requires(backends=("torch",))
 @auto_docstring
 class Nemotron3_5TranscribeProcessor(ProcessorMixin):
+    max_audios_per_text = 1
+
     def __init__(
         self,
         feature_extractor,
@@ -290,17 +292,6 @@ class Nemotron3_5TranscribeProcessor(ProcessorMixin):
             labels[labels == self.tokenizer.pad_token_id] = -100
             model_inputs["labels"] = labels
         return BatchFeature(data=model_inputs, tensor_type="pt")
-
-    def validate_inputs(
-        self,
-        audio: AudioInput | None = None,
-        text: TextInput | list[TextInput] | None = None,
-        **kwargs: Unpack[ProcessingKwargs],
-    ):
-        super().validate_inputs(audio=audio, text=text, **kwargs)
-
-        if text is not None and audio is not None and len(text) != len(audio):
-            raise ValueError(f"Got {len(text)} text but {len(audio)} audios; they must match 1:1.")
 
     def _get_audio_token_length(self, audio_lengths: "torch.Tensor") -> "torch.Tensor":
         # one audio token per `subsampling_factor` spectrogram frames, the last group may be incomplete

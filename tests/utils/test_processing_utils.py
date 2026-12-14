@@ -207,3 +207,78 @@ class ProcessorMixinTest(unittest.TestCase):
         with CaptureLogger(logger) as caplog:
             processor._merge_kwargs(text_kwargs={"unknown_kwarg": True})
         self.assertEqual(caplog.out, "")
+
+    def test_validate_inputs_max_audios_per_text(self):
+        class UnlimitedAudioProcessor(ProcessorMixin):
+            audio_token = "<audio>"
+
+        class SingleAudioProcessor(ProcessorMixin):
+            audio_token = "<audio>"
+            max_audios_per_text = 1
+
+        class DualAudioProcessor(ProcessorMixin):
+            audio_token = "<audio>"
+            max_audios_per_text = 2
+
+        class NoTokenSingleAudioProcessor(ProcessorMixin):
+            max_audios_per_text = 1
+
+        self.assertIsNone(ProcessorMixin.max_audios_per_text)
+        self.assertIsNone(UnlimitedAudioProcessor.max_audios_per_text)
+
+        # Unlimited accepts multiple audios in one text
+        UnlimitedAudioProcessor().validate_inputs(text=["<audio> <audio>"], audio=[1, 2])
+
+        # max_audios_per_text = 1 accepts up to 1 audio per text
+        single = SingleAudioProcessor()
+        single.validate_inputs(text=["<audio> hi"], audio=[1])
+        single.validate_inputs(text=["<audio> a", "<audio> b"], audio=[1, 2])
+        single.validate_inputs(text=["plain", "<audio> b"], audio=[1])
+
+        with self.assertRaisesRegex(ValueError, "accepts at most 1 audio"):
+            single.validate_inputs(text=["<audio> <audio> hi"], audio=[1, 2])
+
+        # Catches per-text overflow even when total audios equals total texts
+        with self.assertRaisesRegex(ValueError, "accepts at most 1 audio"):
+            single.validate_inputs(text=["plain", "<audio> <audio> b"], audio=[1, 2])
+
+        # Works when bare string text is passed directly
+        with self.assertRaisesRegex(ValueError, "accepts at most 1 audio"):
+            single.validate_inputs(text="<audio> <audio>", audio=[1, 2])
+
+        # max_audios_per_text = 2 accepts 2 and rejects 3
+        dual = DualAudioProcessor()
+        dual.validate_inputs(text=["<audio> <audio>"], audio=[1, 2])
+        with self.assertRaisesRegex(ValueError, "accepts at most 2 audio"):
+            dual.validate_inputs(text=["<audio> <audio> <audio>"], audio=[1, 2, 3])
+
+        # Fallback when processor has no audio_token
+        no_tok = NoTokenSingleAudioProcessor()
+        no_tok.validate_inputs(text=["hi"], audio=[1])
+        with self.assertRaisesRegex(ValueError, "accepts at most 1 audio"):
+            no_tok.validate_inputs(text=["hi"], audio=[1, 2])
+
+    def test_single_audio_processors_declare_max_audios_per_text(self):
+        from transformers.models.audioflamingo3.processing_audioflamingo3 import AudioFlamingo3Processor
+        from transformers.models.fun_asr_nano.processing_fun_asr_nano import FunAsrNanoProcessor
+        from transformers.models.glmasr.processing_glmasr import GlmAsrProcessor
+        from transformers.models.musicflamingo.processing_musicflamingo import MusicFlamingoProcessor
+        from transformers.models.nemotron3_5_transcribe.processing_nemotron3_5_transcribe import (
+            Nemotron3_5TranscribeProcessor,
+        )
+        from transformers.models.omniasr.processing_omniasr import OmniASRProcessor
+        from transformers.models.qwen3_asr.processing_qwen3_asr import Qwen3ASRProcessor
+        from transformers.models.vibevoice_asr.processing_vibevoice_asr import VibeVoiceAsrProcessor
+
+        for processor_cls in (
+            AudioFlamingo3Processor,
+            FunAsrNanoProcessor,
+            GlmAsrProcessor,
+            MusicFlamingoProcessor,
+            Nemotron3_5TranscribeProcessor,
+            OmniASRProcessor,
+            Qwen3ASRProcessor,
+        ):
+            self.assertEqual(processor_cls.max_audios_per_text, 1)
+
+        self.assertIsNone(VibeVoiceAsrProcessor.max_audios_per_text)

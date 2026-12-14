@@ -711,6 +711,7 @@ class ProcessorMixin(PushToHubMixin):
 
     return_mm_token_type_ids = False
     return_text_replacement_offsets = False
+    max_audios_per_text: int | None = None
 
     # args have to match the attributes class attribute
     def __init__(self, *args, **kwargs):
@@ -902,7 +903,8 @@ class ProcessorMixin(PushToHubMixin):
 
             if getattr(self, "audio_token", None) is not None:
                 # by this point audio is a flat list because `prepare_inputs` has applied `make_list`
-                n_audio_in_text = [sample.count(self.audio_token) for sample in text]
+                text_samples = [text] if isinstance(text, str) else text
+                n_audio_in_text = [sample.count(self.audio_token) for sample in text_samples]
                 if audio is not None:
                     n_audio_passed = len(audio) if isinstance(audio, (list, tuple)) else 1
                     if sum(n_audio_in_text) != n_audio_passed:
@@ -910,9 +912,24 @@ class ProcessorMixin(PushToHubMixin):
                             f"The total number of {self.audio_token} tokens in the prompts should be the same as the number of audio inputs passed."
                             f" Found total {sum(n_audio_in_text)} {self.audio_token} tokens and {n_audio_passed} audio inputs."
                         )
+                    if self.max_audios_per_text is not None and any(
+                        n > self.max_audios_per_text for n in n_audio_in_text
+                    ):
+                        raise ValueError(
+                            f"{self.__class__.__name__} accepts at most {self.max_audios_per_text} audio(s) per text, "
+                            f"but got {max(n_audio_in_text)} {self.audio_token} tokens in a single text."
+                        )
                 elif any(n_audio_in_text):
                     raise ValueError(
                         f"Found {sum(n_audio_in_text)} {self.audio_token} tokens in the text but no audio inputs were passed."
+                    )
+            elif audio is not None and self.max_audios_per_text is not None:
+                n_audio_passed = len(audio) if isinstance(audio, (list, tuple)) else 1
+                n_texts = 1 if isinstance(text, str) else len(text)
+                if n_audio_passed > n_texts * self.max_audios_per_text:
+                    raise ValueError(
+                        f"{self.__class__.__name__} accepts at most {self.max_audios_per_text} audio(s) per text, "
+                        f"but got {n_audio_passed} audio(s) for {n_texts} text(s)."
                     )
 
     # Simple preprocessing includes calling the `subprocessor` and optionally

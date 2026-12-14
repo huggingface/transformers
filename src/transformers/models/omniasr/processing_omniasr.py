@@ -63,6 +63,7 @@ ISO_639_1_TO_LANGUAGE = {
 @auto_docstring
 class OmniASRProcessor(ProcessorMixin):
     valid_processor_kwargs = ProcessingKwargs
+    max_audios_per_text = 1
 
     def __init__(
         self,
@@ -122,17 +123,6 @@ class OmniASRProcessor(ProcessorMixin):
             model_inputs["labels"] = labels
 
         return model_inputs
-
-    def validate_inputs(
-        self,
-        audio: AudioInput | None = None,
-        text: TextInput | list[TextInput] | None = None,
-        **kwargs: Unpack[ProcessingKwargs],
-    ):
-        super().validate_inputs(audio=audio, text=text, **kwargs)
-
-        if text is not None and audio is not None and len(text) != len(audio):
-            raise ValueError(f"Got {len(text)} text but {len(audio)} audios; they must match 1:1.")
 
     def _process_audio(self, audio: AudioInput, **kwargs):
         audio_inputs = self.feature_extractor(audio, **kwargs)
