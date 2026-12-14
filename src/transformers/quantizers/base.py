@@ -68,6 +68,8 @@ class QuantizationOp(ConversionOps):
         """Run `self.convert` across components for each `(pattern, index)` in `collected`."""
         output: dict[Any, dict[str, list[torch.Tensor]]] = defaultdict(lambda: defaultdict(list))
         active: dict[Any, dict[str, Any]] = {}
+
+        # TODO will get rid of the active vs output :)
         for component, mapping in collected.items():
             if component in self.skip_components:
                 output[component] = mapping
@@ -222,11 +224,11 @@ class HfQuantizer(ABC):
         """adjust max_memory argument for infer_auto_device_map() if extra memory is needed for quantization"""
         return max_memory
 
-    def param_needs_quantization(self, model: "PreTrainedModel", param_name: str, **kwargs) -> bool:
+    def param_needs_quantization(self, model: "PreTrainedModel", param_name: str, converter=None, **kwargs) -> bool:
         """
         Check whether a given param needs to be quantized.
         """
-        return False
+        return any(getattr(op, "is_quantization_op", False) for op in getattr(converter, "operations", ()))
 
     @property
     def all_quantizers(self) -> list["HfQuantizer"]:
