@@ -54,3 +54,13 @@ class AlbertTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         tokenizer_from_vocab.pad_token = tokenizer_from_vocab.eos_token
 
         cls.tokenizers = [tokenizer, tokenizer_from_vocab]
+
+    def test_model_input_names_include_token_type_ids(self):
+        # ALBERT sentence-pair models need segment ids (regression: #51765)
+        self.assertIn("token_type_ids", self.tokenizer_class.model_input_names)
+
+    def test_encode_plus_returns_token_type_ids_for_pairs(self):
+        tokenizer = self.get_tokenizers()[0]
+        encoded = tokenizer("first sentence", "second sentence")
+        self.assertIn("token_type_ids", encoded)
+        self.assertTrue(any(t == 1 for t in encoded["token_type_ids"]))
