@@ -31,6 +31,7 @@ from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -105,7 +106,7 @@ class VideomtForUniversalSegmentationTester:
 
 
 @require_torch
-class VideomtForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class VideomtForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (VideomtForUniversalSegmentation,) if is_torch_available() else ()
     pipeline_model_mapping = {}
     is_encoder_decoder = False
