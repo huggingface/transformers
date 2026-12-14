@@ -388,7 +388,7 @@ def _build_checkpoint_conversion_mapping():
                 target_patterns=r"vision_tower.embeddings.",
             ),
             WeightRenaming(
-                source_patterns=r"vision_tower\.embeddings\.position_embedding",
+                source_patterns=r"vision_tower\.embeddings\.position_embedding(?!\.weight)",
                 target_patterns=r"vision_tower.embeddings.position_embedding.weight",
             ),
             WeightRenaming(
@@ -435,7 +435,9 @@ def _build_checkpoint_conversion_mapping():
             ),
             WeightRenaming(source_patterns=r"model\.llm\.", target_patterns=r"model."),
             WeightRenaming(source_patterns=r"embed\.weight", target_patterns=r"embed_tokens.weight"),
-            WeightRenaming(source_patterns=r"embed_norm\.", target_patterns=r"embed_tokens.embed_norm."),
+            WeightRenaming(
+                source_patterns=r"(?<!embed_tokens\.)embed_norm\.", target_patterns=r"embed_tokens.embed_norm."
+            ),
             WeightConverter(
                 source_patterns=r"mlp\.experts\.w13_weight",
                 target_patterns=r"mlp.experts.gate_up_proj",
@@ -467,7 +469,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(source_patterns=r"(convolution|sconv)\.weight(?!_)", target_patterns=r"\1.conv1d.weight"),
             WeightRenaming(source_patterns=r"(convolution|sconv)\.static_w", target_patterns=r"\1.static_weight"),
             WeightRenaming(
-                source_patterns=r"(convolution|sconv)\.weight_proj", target_patterns=r"\1.weight_proj.weight"
+                source_patterns=r"(convolution|sconv)\.weight_proj(?!\.weight)",
+                target_patterns=r"\1.weight_proj.weight",
             ),
             WeightRenaming(source_patterns=r"mlp_norm", target_patterns=r"post_attention_layernorm"),
             WeightRenaming(source_patterns=r"attn_norm", target_patterns=r"input_layernorm"),
@@ -608,8 +611,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming("attention.attention.value", "attention.v_proj"),
             WeightRenaming("attention.output.dense", "attention.o_proj"),
             WeightConverter(
-                source_patterns="mlp.weights_in.weight",
-                target_patterns=["mlp.gate_proj.weight", "mlp.up_proj.weight"],
+                source_patterns="mlp.weights_in",
+                target_patterns=["mlp.gate_proj", "mlp.up_proj"],
                 operations=[Chunk(dim=0)],
             ),
             WeightRenaming("mlp.weights_out", "mlp.down_proj"),
@@ -620,8 +623,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming("attention.attention.value", "attention.v_proj"),
             WeightRenaming("attention.output.dense", "attention.o_proj"),
             WeightConverter(
-                source_patterns="mlp.weights_in.weight",
-                target_patterns=["mlp.gate_proj.weight", "mlp.up_proj.weight"],
+                source_patterns="mlp.weights_in",
+                target_patterns=["mlp.gate_proj", "mlp.up_proj"],
                 operations=[Chunk(dim=0)],
             ),
             WeightRenaming("mlp.weights_out", "mlp.down_proj"),
@@ -1134,7 +1137,8 @@ def _build_checkpoint_conversion_mapping():
             ),
             WeightRenaming(source_patterns=r"x_norm\.", target_patterns="grounding.norm."),
             WeightRenaming(
-                source_patterns=r"(subpatch_conv|mask_affinity)\.", target_patterns=r"grounding.image_encoder.\1."
+                source_patterns=r"(?<!grounding\.image_encoder\.)(subpatch_conv|mask_affinity)\.",
+                target_patterns=r"grounding.image_encoder.\1.",
             ),
             WeightRenaming(
                 source_patterns=r"patch_k\.", target_patterns="grounding.image_encoder.pooled_patch_k_proj."
@@ -1167,8 +1171,8 @@ def _build_checkpoint_conversion_mapping():
         "Molmo3TextModel": [
             WeightRenaming(source_patterns=r"\.attn_norm\.", target_patterns=".input_layernorm."),
             WeightRenaming(source_patterns=r"\.ff_norm\.", target_patterns=".post_attention_layernorm."),
-            WeightRenaming(source_patterns=r"\.q_norm\.", target_patterns=".self_attn.q_norm."),
-            WeightRenaming(source_patterns=r"\.k_norm\.", target_patterns=".self_attn.k_norm."),
+            WeightRenaming(source_patterns=r"(?<!\.self_attn)\.q_norm\.", target_patterns=".self_attn.q_norm."),
+            WeightRenaming(source_patterns=r"(?<!\.self_attn)\.k_norm\.", target_patterns=".self_attn.k_norm."),
             WeightConverter(
                 source_patterns="att_proj.weight",
                 target_patterns=["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
@@ -1296,11 +1300,11 @@ def _build_checkpoint_conversion_mapping():
             ),
             WeightRenaming(source_patterns=r"view_seperator", target_patterns="view_separator"),
             WeightRenaming(
-                source_patterns=r"(^|model\.)embed_tokens\.",
+                source_patterns=r"^(|model\.)embed_tokens\.",
                 target_patterns=r"\1language_model.embed_tokens.",
             ),
-            WeightRenaming(source_patterns=r"(^|model\.)layers\.", target_patterns=r"\1language_model.layers."),
-            WeightRenaming(source_patterns=r"(^|model\.)norm\.", target_patterns=r"\1language_model.norm."),
+            WeightRenaming(source_patterns=r"^(|model\.)layers\.", target_patterns=r"\1language_model.layers."),
+            WeightRenaming(source_patterns=r"^(|model\.)norm\.", target_patterns=r"\1language_model.norm."),
             WeightConverter(
                 source_patterns=[
                     "mlp.experts.*.gate_proj.weight",
@@ -1391,14 +1395,21 @@ def _build_checkpoint_conversion_mapping():
         "shieldgemma2": [PrefixChange(prefix_to_add="model", model_prefix="model")],
         "timm_wrapper": [PrefixChange(prefix_to_add="timm_model")],
         "pi0": [
-            PrefixChange(prefix_to_remove="model"),
-            WeightRenaming(source_patterns=r"state_proj", target_patterns="embed_action_time.state_proj"),
-            WeightRenaming(source_patterns=r"action_in_proj", target_patterns="embed_action_time.action_in_proj"),
+            WeightRenaming(source_patterns=r"^model\.(?!vlm\.|dit\.)", target_patterns=""),
             WeightRenaming(
-                source_patterns=r"action_time_mlp_in", target_patterns="embed_action_time.action_time_mlp_in"
+                source_patterns=r"(?<!embed_action_time\.)state_proj", target_patterns="embed_action_time.state_proj"
             ),
             WeightRenaming(
-                source_patterns=r"action_time_mlp_out", target_patterns="embed_action_time.action_time_mlp_out"
+                source_patterns=r"(?<!embed_action_time\.)action_in_proj",
+                target_patterns="embed_action_time.action_in_proj",
+            ),
+            WeightRenaming(
+                source_patterns=r"(?<!embed_action_time\.)action_time_mlp_in",
+                target_patterns="embed_action_time.action_time_mlp_in",
+            ),
+            WeightRenaming(
+                source_patterns=r"(?<!embed_action_time\.)action_time_mlp_out",
+                target_patterns="embed_action_time.action_time_mlp_out",
             ),
             WeightRenaming(source_patterns=r"^time_mlp_(in|out)", target_patterns=r"embed_action_time.time_mlp_\1"),
             WeightRenaming(source_patterns=r"^paligemma_with_expert.paligemma.model", target_patterns="model.vlm"),
@@ -1685,7 +1696,7 @@ def _build_checkpoint_conversion_mapping():
             # language model
             WeightRenaming(r"(?<!language_model\.)embed_tokens", "language_model.embed_tokens"),
             WeightRenaming(r"(?<!language_model\.)layers", "language_model.layers"),
-            WeightRenaming(r"(?<!_)(?<!\w)norm\.", "language_model.norm."),
+            WeightRenaming(r"(?<!language_model\.)(?<!_)(?<!\w)norm\.", "language_model.norm."),
             WeightConverter(
                 source_patterns="mlp.gate.weight_1",
                 target_patterns="mlp.vision_moe.gate.weight",
@@ -1807,10 +1818,16 @@ def _build_checkpoint_conversion_mapping():
             ),
         ],
         "RfDetrForObjectDetection": [
-            WeightRenaming(source_patterns="^", target_patterns="model."),
+            WeightRenaming(
+                source_patterns=r"^(?=backbone\.|decoder\.|enc_out|query_feat\.|reference_point_embed\.|refpoint_embed\.|transformer\.)",
+                target_patterns="model.",
+            ),
         ],
         "RfDetrForInstanceSegmentation": [
-            WeightRenaming(source_patterns="^(?!segmentation_head)", target_patterns="model."),
+            WeightRenaming(
+                source_patterns=r"^(?!model\.|segmentation_head|blocks\.|spatial_features_proj|query_features_block|query_features_proj|segmentation_bias)",
+                target_patterns="model.",
+            ),
             WeightRenaming(r"segmentation_head\.query_features_block\.layers\.0", r"query_features_block.mlp.fc1"),
             WeightRenaming(r"segmentation_head\.query_features_block\.layers\.2", r"query_features_block.mlp.fc2"),
             WeightRenaming(r"segmentation_head\.query_features_block\.norm_in", r"query_features_block.norm"),
@@ -2039,8 +2056,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"^mlp1\.1\.", r"model\.multi_modal_projector\.linear_1\."),
             WeightRenaming(r"^mlp1\.3\.", r"model\.multi_modal_projector\.linear_2\."),
             WeightConverter(
-                source_patterns=["attn.qkv.weight"],
-                target_patterns=["attention.q_proj.weight", "attention.k_proj.weight", "attention.v_proj.weight"],
+                source_patterns=["attn.qkv"],
+                target_patterns=["attention.q_proj", "attention.k_proj", "attention.v_proj"],
                 operations=[Chunk(dim=0)],
             ),
         ],
@@ -2071,8 +2088,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.ln2\.", r".norm2."),
             WeightRenaming(r"^ln1\.", r"norm."),
             WeightConverter(
-                source_patterns=r"ffn\.w12\.weight",
-                target_patterns=[r"mlp.gate_proj.weight", r"mlp.up_proj.weight"],
+                source_patterns=r"ffn\.w12",
+                target_patterns=[r"mlp.gate_proj", r"mlp.up_proj"],
                 operations=[Chunk(dim=0)],
             ),
         ],
@@ -2219,14 +2236,14 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"decode_head\.conv_matting\.", r"decode_head.predictor."),
         ],
         "unlimited_ocr": [
-            WeightRenaming(r"(^|model\.)sam_model", r"\1vision_tower.sam_encoder"),
-            WeightRenaming(r"(^|model\.)vision_model", r"\1vision_tower.vision_encoder"),
-            WeightRenaming(r"(^|model\.)view_seperator", r"\1view_separator"),
-            WeightRenaming(r"(^|model\.)projector\.layers\.weight", r"\1multi_modal_projector.weight"),
-            WeightRenaming(r"(^|model\.)projector\.layers\.bias", r"\1multi_modal_projector.bias"),
-            WeightRenaming(r"(^|model\.)embed_tokens\.", r"\1language_model.embed_tokens."),
-            WeightRenaming(r"(^|model\.)layers\.", r"\1language_model.layers."),
-            WeightRenaming(r"(^|model\.)norm\.", r"\1language_model.norm."),
+            WeightRenaming(r"^(|model\.)sam_model", r"\1vision_tower.sam_encoder"),
+            WeightRenaming(r"^(|model\.)vision_model", r"\1vision_tower.vision_encoder"),
+            WeightRenaming(r"^(|model\.)view_seperator", r"\1view_separator"),
+            WeightRenaming(r"^(|model\.)projector\.layers\.weight", r"\1multi_modal_projector.weight"),
+            WeightRenaming(r"^(|model\.)projector\.layers\.bias", r"\1multi_modal_projector.bias"),
+            WeightRenaming(r"^(|model\.)embed_tokens\.", r"\1language_model.embed_tokens."),
+            WeightRenaming(r"^(|model\.)layers\.", r"\1language_model.layers."),
+            WeightRenaming(r"^(|model\.)norm\.", r"\1language_model.norm."),
         ],
         "UnlimitedOcrSamVisionEncoder": [
             WeightRenaming(r"blocks\.(\d+)\.norm1\.", r"layers.\1.layer_norm1."),
@@ -2244,11 +2261,11 @@ def _build_checkpoint_conversion_mapping():
         "UnlimitedOcrVisionEncoder": [
             WeightRenaming(r"transformer", "encoder"),
             WeightConverter(
-                source_patterns="qkv_proj.weight",
+                source_patterns="qkv_proj",
                 target_patterns=[
-                    "q_proj.weight",
-                    "k_proj.weight",
-                    "v_proj.weight",
+                    "q_proj",
+                    "k_proj",
+                    "v_proj",
                 ],
                 operations=[Chunk(dim=0)],
             ),
@@ -2260,7 +2277,7 @@ def _build_checkpoint_conversion_mapping():
         "Tipsv2TextModel": [
             PrefixChange(prefix_to_remove="text_encoder"),
             WeightRenaming(r"ln_final\.", "final_layer_norm."),
-            WeightRenaming(r"token_embedding\.", "embeddings.token_embedding."),
+            WeightRenaming(r"(?<!embeddings\.)token_embedding\.", "embeddings.token_embedding."),
             WeightRenaming(r"transformer\.resblocks\.", r"encoder.layers."),
             WeightRenaming(r"\.ln_1\.", ".layer_norm1."),
             WeightRenaming(r"\.ln_2\.", ".layer_norm2."),
@@ -2281,11 +2298,11 @@ def _build_checkpoint_conversion_mapping():
         "Tipsv2VisionModel": [
             PrefixChange(prefix_to_remove="vision_encoder"),
             WeightRenaming(r"patch_embed\.proj\.", "embeddings.patch_embeddings.projection."),
-            WeightRenaming(r"cls_token", "embeddings.cls_token"),
-            WeightRenaming(r"mask_token", "embeddings.mask_token"),
-            WeightRenaming(r"register_tokens", "embeddings.register_tokens"),
+            WeightRenaming(r"(?<!embeddings\.)cls_token", "embeddings.cls_token"),
+            WeightRenaming(r"(?<!embeddings\.)mask_token", "embeddings.mask_token"),
+            WeightRenaming(r"(?<!embeddings\.)register_tokens", "embeddings.register_tokens"),
             WeightRenaming(r"pos_embed", "embeddings.position_embeddings"),
-            WeightRenaming(r"norm\.", "layernorm."),
+            WeightRenaming(r"(?<!\w)norm\.", "layernorm."),
             WeightRenaming(r"blocks\.", r"encoder.layer."),
             WeightRenaming(r"\.attn\.proj\.", ".attention.o_proj."),
             WeightRenaming(r"\.ls1\.gamma", ".layer_scale1.lambda1"),
@@ -2294,13 +2311,13 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.mlp\.c_proj\.", ".mlp.fc2."),  # if config.use_swiglu_ffn=False
             WeightRenaming(r"\.mlp\.w3\.", ".mlp.down_proj."),  # if config.use_swiglu_ffn=True
             WeightConverter(
-                source_patterns=r"\.mlp\.w12\.weight",  # if config.use_swiglu_ffn=True
-                target_patterns=[".mlp.gate_proj.weight", ".mlp.up_proj.weight"],
+                source_patterns=r"\.mlp\.w12",  # if config.use_swiglu_ffn=True
+                target_patterns=[".mlp.gate_proj", ".mlp.up_proj"],
                 operations=[Chunk(dim=0)],
             ),
             WeightConverter(
-                source_patterns=r"\.attn\.qkv\.weight",
-                target_patterns=[".attention.q_proj.weight", ".attention.k_proj.weight", ".attention.v_proj.weight"],
+                source_patterns=r"\.attn\.qkv",
+                target_patterns=[".attention.q_proj", ".attention.k_proj", ".attention.v_proj"],
                 operations=[Chunk(dim=0)],
             ),
         ],
@@ -2552,13 +2569,13 @@ def _build_checkpoint_conversion_mapping():
     mapping["laguna"] = mapping["qwen2_moe"].copy()
     mapping["laguna"] += [
         WeightRenaming("mlp.experts.e_score_correction_bias", "mlp.gate.e_score_correction_bias"),
-        WeightRenaming("mlp.shared_expert.", "mlp.shared_experts."),
+        WeightRenaming(r"mlp\.shared_expert\.", "mlp.shared_experts."),
     ]
 
     # A.X-K1 checkpoints store the MoE output norm at the decoder-layer level.
     mapping["axk1"] = mapping["qwen2_moe"].copy()
     mapping["axk1"] += [
-        WeightRenaming("post_mlp_layernorm", "mlp.post_mlp_layernorm"),
+        WeightRenaming(r"(?<!mlp\.)post_mlp_layernorm", "mlp.post_mlp_layernorm"),
     ]
 
     mapping["qwen4_exp_text"] = mapping["qwen3_5_moe_text"].copy()

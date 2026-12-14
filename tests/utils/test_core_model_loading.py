@@ -48,7 +48,7 @@ from transformers.core_model_loading import (
     spawn_materialize,
 )
 from transformers.modeling_utils import LoadStateDictConfig
-from transformers.quantizers.base import QuantizationOp
+from transformers.quantizers.base import HfQuantizer, QuantizationOp
 
 from .._helpers import compare_state_dicts
 from .test_distributed_sharding_utils import FakeMesh, _make_dtensor_shard_op
@@ -619,12 +619,10 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         class MiniFP8Quantizer:
             pre_quantized = False
             serialized_names = {"weight_scale_inv": "weight"}
+            param_needs_quantization = HfQuantizer.param_needs_quantization
 
             def __init__(self):
                 self.quantization_config = SimpleNamespace(weight_block_size=block_size, scale_fmt="float")
-
-            def param_needs_quantization(self, _model, param_name):
-                return param_name.endswith(("q_proj.weight", "k_proj.weight", "v_proj.weight"))
 
             def weight_converter(self, transform, model, param_name, reverse=False):
                 transform.operations = [*transform.operations, Fp8Quantize(self.quantization_config)]
@@ -1347,6 +1345,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
 
         class OnTheFlyQuantizer:
             pre_quantized = False
+            param_needs_quantization = HfQuantizer.param_needs_quantization
 
             def weight_converter(self, transform, model, param_name, reverse=False):
                 if param_name.endswith("down_proj.weight"):
@@ -1471,9 +1470,10 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         class MockQuantizer:
             pre_quantized = False
             serialized_names = {"weight_scale": "weight"}
+            param_needs_quantization = HfQuantizer.param_needs_quantization
 
             def weight_converter(self, transform, model, param_name, reverse=False):
-                if not reverse:
+                if not reverse and param_name.endswith(".weight"):
                     transform.operations = [*transform.operations, MockQuantizeOp()]
                 return transform
 
@@ -1485,8 +1485,8 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         }
         mapping = [
             WeightConverter(
-                "self_attn.qkv_proj.weight",
-                ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                "self_attn.qkv_proj",
+                ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
                 operations=[Chunk(dim=0)],
             )
         ]
