@@ -421,6 +421,56 @@ class CacheTest(unittest.TestCase):
                 torch.testing.assert_close(keys, torch.cat([states, new_states], dim=-2), rtol=0, atol=0)
                 torch.testing.assert_close(values, torch.cat([states, new_states], dim=-2), rtol=0, atol=0)
 
+    @require_torch_accelerator
+    def test_offloaded_static_cache_with_only_sliding_layers(self):
+        """
+        Regression test for `offloaded_static` on models whose layers are all sliding (e.g. Mistral-7B-v0.1 or
+        Phi-3-mini). `StaticCache` only offloads the non-sliding layers by default, so no layer is offloaded, and
+        `update` used to raise `ValueError: True is not in list` while looking for a layer to prefetch.
+        """
+        config = LlamaConfig(
+            hidden_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4, sliding_window=8
+        )
+        cache = StaticCache(config=config, max_cache_len=32, offloading=True)
+        self.assertTrue(all(cache.is_sliding))
+
+        for seq_len in (5, 1):
+            for layer_idx in range(2):
+                states = torch.rand(1, 4, seq_len, 16, device=torch_device)
+                keys, _ = cache.update(states, states.clone(), layer_idx)
+                self.assertEqual(keys.device.type, torch.device(torch_device).type)
+
+    @require_torch_gpu
+    def test_offloaded_hybrid_cache_skips_linear_parts(self):
+        """
+        Test that full linear or hybrid linear+full layers keep the linear part on device all the time, i.e. they are not offloaded.
+        """
+        hybrid_classes = [
+            LinearAttentionAndFullAttentionLayer,
+            LinearAttentionAndSlidingWindowAttentionLayer,
+            LinearAttentionAndStaticFullAttentionLayer,
+            LinearAttentionAndStaticSlidingWindowAttentionLayer,
+        ]
+        layers = [cls(number_of_states=1, sliding_window=4096, max_cache_len=30) for cls in hybrid_classes]
+        cache = Cache(layers=layers, offloading=True, offload_only_non_sliding=False)
+
+        # Update conv parts
+        for i in range(len(layers)):
+            conv_state = torch.rand(1, 12, 4, device=torch_device)
+            cache.update_conv_state(conv_state, i)
+
+        # Now update the kv and check devices
+        for i in range(len(layers)):
+            k, v = torch.rand(1, 1, 1, 1, device=torch_device), torch.rand(1, 1, 1, 1, device=torch_device)
+            cache.update(k, v, i)
+            # sync in case some movements are not finished on some streams
+            torch.cuda.synchronize(torch_device)
+            # linear part should still be on device
+            self.assertTrue(cache.get_conv_state(i).device.type == torch_device)
+            # k/v should be offloaded
+            self.assertTrue(cache.layers[i].keys.device.type == "cpu")
+            self.assertTrue(cache.layers[i].values.device.type == "cpu")
+
     def test_chunked_prefill_static_cache_per_layer_head_shapes(self):
         """
         Regression test for heterogeneous models with per-layer head shapes. The static cache is eagerly initialized
