@@ -30,6 +30,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -429,7 +430,7 @@ class MT5ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MT5ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MT5ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = MT5ModelTester
 
     all_model_classes = (
@@ -762,7 +763,7 @@ class MT5EncoderOnlyModelTester(ModelTesterConfigMixin):
 
 
 # Copied from tests.models.t5.test_modeling_t5.T5EncoderOnlyModelTest with T5->MT5
-class MT5EncoderOnlyModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MT5EncoderOnlyModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = MT5EncoderOnlyModelTester
 
     all_model_classes = (MT5EncoderModel, MT5ForTokenClassification) if is_torch_available() else ()
