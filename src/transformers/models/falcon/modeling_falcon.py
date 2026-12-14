@@ -21,7 +21,6 @@ from torch import nn
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, LayerNorm, MSELoss
 from torch.nn import functional as F
 
-from ... import initialization as init
 from ...activations import get_activation
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
@@ -55,11 +54,12 @@ logger = logging.get_logger(__name__)
 
 # NOTE(Hesslow): Unfortunately we did not fuse matmul and bias during training, this means that there's one additional quantization to bfloat16 between the operations.
 # In order not to degrade the quality of our HF-port, we keep these characteristics in the final model.
+#
+# Only used with a bias (falcon-rw): without one, `nn.Linear` computes the same, and bitsandbytes and fine-grained
+# FP8 only replace exact `nn.Linear` modules.
 class FalconLinear(nn.Linear):
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         hidden_states = input @ self.weight.T
-        if self.bias is None:
-            return hidden_states
         return hidden_states + self.bias
 
 
@@ -270,10 +270,11 @@ class FalconAttention(nn.Module):
             qkv_out_dim = self.hidden_size + 2 * self.head_dim
         else:
             qkv_out_dim = 3 * self.hidden_size
-        self.query_key_value = FalconLinear(self.hidden_size, qkv_out_dim, bias=config.bias)
+        linear_cls = FalconLinear if config.bias else nn.Linear
+        self.query_key_value = linear_cls(self.hidden_size, qkv_out_dim, bias=config.bias)
         self.new_decoder_architecture = config.new_decoder_architecture
         self.multi_query = config.multi_query
-        self.dense = FalconLinear(self.hidden_size, self.hidden_size, bias=config.bias)
+        self.dense = linear_cls(self.hidden_size, self.hidden_size, bias=config.bias)
         self.attention_dropout = config.attention_dropout
         self.num_kv_heads = config.num_kv_heads if (self.new_decoder_architecture or not self.multi_query) else 1
         self.num_key_value_groups = self.num_heads // self.num_kv_heads
@@ -342,10 +343,11 @@ class FalconMLP(nn.Module):
     def __init__(self, config: FalconConfig):
         super().__init__()
         hidden_size = config.hidden_size
+        linear_cls = FalconLinear if config.bias else nn.Linear
 
-        self.dense_h_to_4h = FalconLinear(hidden_size, config.ffn_hidden_size, bias=config.bias)
+        self.dense_h_to_4h = linear_cls(hidden_size, config.ffn_hidden_size, bias=config.bias)
         self.act = get_activation(config.activation)
-        self.dense_4h_to_h = FalconLinear(config.ffn_hidden_size, hidden_size, bias=config.bias)
+        self.dense_4h_to_h = linear_cls(config.ffn_hidden_size, hidden_size, bias=config.bias)
         self.hidden_dropout = config.hidden_dropout
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -430,7 +432,7 @@ class FalconDecoderLayer(GradientCheckpointingLayer):
         mlp_output = self.mlp(mlp_layernorm_out)
 
         if self.config.new_decoder_architecture or self.config.parallel_attn:
-            mlp_output += attention_output
+            mlp_output = mlp_output + attention_output
 
         output = dropout_add(mlp_output, residual, self.config.hidden_dropout, training=self.training)
 
@@ -446,14 +448,6 @@ class FalconPreTrainedModel(PreTrainedModel):
     _supports_flash_attn = True
     _supports_sdpa = True
     _can_compile_fullgraph = True
-
-    def _init_weights(self, module: nn.Module):
-        """Initialize the weights."""
-        super()._init_weights(module)
-        if isinstance(module, FalconLinear):
-            init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
-            if module.bias is not None:
-                init.zeros_(module.bias)
 
     # Adapted from transformers.modeling_utils.PreTrainedModel._check_and_enable_sdpa
     @classmethod
