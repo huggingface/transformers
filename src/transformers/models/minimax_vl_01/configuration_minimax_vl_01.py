@@ -18,8 +18,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from copy import deepcopy
-
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
@@ -35,15 +33,15 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
     block_size (`int`, *optional*, defaults to 256):
         The length of each attention block, determining how queries, keys, and values
         are grouped and processed for intra- and inter-block attention.
-    full_attn_alpha_factor (`float`, *optional*, defaults to 1):
+    full_attn_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
         Weight for residual value in residual connection after normal attention.
     full_attn_beta_factor (`float`, *optional*, defaults to 1):
         Weight for hidden state value in residual connection after normal attention.
-    linear_attn_alpha_factor (`float`, *optional*, defaults to 1):
+    linear_attn_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
         Weight for residual value in residual connection after lightning attention.
     linear_attn_beta_factor (`float`, *optional*, defaults to 1):
         Weight for hidden state value in residual connection after lightning attention.
-    mlp_alpha_factor (`float`, *optional*, defaults to 1):
+    mlp_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
         Weight for residual value in residual connection after MLP.
     mlp_beta_factor (`float`, *optional*, defaults to 1):
         Weight for hidden state value in residual connection after MLP.
@@ -62,7 +60,7 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
     ```"""
 
     model_type = "minimax_vl_01_text"
-    default_theta = 1000000.0
+    default_theta = 10_000_000.0
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
         "layers.*.self_attn.k_proj": "colwise",
@@ -89,47 +87,53 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
         "layernorm_mlp_alpha": "mlp_alpha_factor",
         "layernorm_mlp_beta": "mlp_beta_factor",
     }
-
-    vocab_size: int = 32000
-    hidden_size: int = 4096
-    intermediate_size: int = 14336
-    num_hidden_layers: int = 32
-    num_attention_heads: int = 32
+    vocab_size: int = 200064
+    hidden_size: int = 6144
+    intermediate_size: int = 9216
+    num_hidden_layers: int = 80
+    num_attention_heads: int = 64
     num_key_value_heads: int = 8
-    head_dim: int | None = None
+    head_dim: int | None = 128
     hidden_act: str = "silu"
-    max_position_embeddings: int = 4096 * 32
+    max_position_embeddings: int = 8192
     initializer_range: float = 0.02
     rms_norm_eps: float = 1e-5
     use_cache: bool = True
     pad_token_id: int | None = None
-    bos_token_id: int | None = 1
-    eos_token_id: int | list[int] | None = 2
+    bos_token_id: int | None = None
+    eos_token_id: int | list[int] | None = None
     tie_word_embeddings: bool = False
     sliding_window: None = None
     attention_dropout: float | int = 0.0
     num_experts_per_tok: int = 2
-    num_local_experts: int = 8
+    num_local_experts: int = 32
     output_router_logits: bool = False
     router_jitter_noise: float = 0.0
     rope_parameters: RopeParameters | dict | None = None
     layer_types: list[str] | None = None
     block_size: int = 256
-    full_attn_alpha_factor: int | float = 1
+    full_attn_alpha_factor: int | float = 3.5565588200778455
     full_attn_beta_factor: int | float = 1
-    linear_attn_alpha_factor: int | float = 1
+    linear_attn_alpha_factor: int | float = 3.5565588200778455
     linear_attn_beta_factor: int | float = 1
-    mlp_alpha_factor: int | float = 1
+    mlp_alpha_factor: int | float = 3.5565588200778455
     mlp_beta_factor: int | float = 1
     base_config_key = "text_config"
 
     def __post_init__(self, **kwargs):
         kwargs.pop("model_type", None)
         attn_type_list = kwargs.pop("attn_type_list", None)
-        if self.layer_types is None and attn_type_list is not None:
-            self.layer_types = [
-                "linear_attention" if attention_type == 0 else "full_attention" for attention_type in attn_type_list
-            ]
+        if self.layer_types is None:
+            if attn_type_list is not None:
+                self.layer_types = [
+                    "linear_attention" if attention_type == 0 else "full_attention"
+                    for attention_type in attn_type_list
+                ]
+            else:
+                self.layer_types = [
+                    "full_attention" if (layer_idx + 1) % 8 == 0 else "linear_attention"
+                    for layer_idx in range(self.num_hidden_layers)
+                ]
         if self.num_key_value_heads is None:
             self.num_key_value_heads = self.num_attention_heads
 
@@ -145,6 +149,7 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
         if rotary_dim is not None:
             head_dim = self.head_dim or self.hidden_size // self.num_attention_heads
             kwargs.setdefault("partial_rotary_factor", rotary_dim / head_dim)
+        kwargs.setdefault("partial_rotary_factor", 0.5)
         return super().convert_rope_params_to_dict(**kwargs)
 
 
@@ -171,31 +176,7 @@ class MiniMaxVL01Config(PreTrainedConfig):
     model_type = "minimax_vl_01"
     attribute_map = {"image_token_index": "image_token_id"}
     sub_configs_defaults = {
-        "text_config": SubConfigSpec(
-            config_class=MiniMaxVL01TextConfig,
-            init_kwargs={
-                "vocab_size": 200064,
-                "hidden_size": 6144,
-                "intermediate_size": 9216,
-                "num_hidden_layers": 80,
-                "num_attention_heads": 64,
-                "head_dim": 128,
-                "max_position_embeddings": 8192,
-                "bos_token_id": None,
-                "eos_token_id": None,
-                "num_local_experts": 32,
-                "layer_types": [
-                    "full_attention" if (layer_idx + 1) % 8 == 0 else "linear_attention" for layer_idx in range(80)
-                ],
-                "full_attn_alpha_factor": 3.5565588200778455,
-                "linear_attn_alpha_factor": 3.5565588200778455,
-                "mlp_alpha_factor": 3.5565588200778455,
-                "rope_parameters": {
-                    "rope_theta": 10_000_000,
-                    "partial_rotary_factor": 0.5,
-                },
-            },
-        ),
+        "text_config": MiniMaxVL01TextConfig,
         "vision_config": SubConfigSpec(
             config_class=AutoConfig,
             model_type="clip_vision_model",
@@ -207,6 +188,7 @@ class MiniMaxVL01Config(PreTrainedConfig):
                 "num_attention_heads": 16,
                 "num_hidden_layers": 24,
                 "patch_size": 14,
+                "projection_dim": 6144,
             },
         ),
     }
@@ -227,10 +209,6 @@ class MiniMaxVL01Config(PreTrainedConfig):
             if self.image_grid_pinpoints is not None
             else [pinpoint.copy() for pinpoint in MINIMAX_VL_01_IMAGE_GRID_PINPOINTS]
         )
-
-        if self.text_config is None:
-            # SubConfigSpec passes nested defaults through by reference.
-            self.text_config = deepcopy(self.sub_configs_defaults["text_config"].init_kwargs)
 
         super().__post_init__(**kwargs)
 

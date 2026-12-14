@@ -60,6 +60,10 @@ class MiniMaxVL01VisionText2TextModelTester(VLMModelTester):
         "num_experts": 2,
         "layer_types": ["linear_attention", "full_attention"],
         "block_size": 4,
+        # Keep the tiny checkpoint's residual scale for the RoPE scaling checks.
+        "full_attn_alpha_factor": 1.0,
+        "linear_attn_alpha_factor": 1.0,
+        "mlp_alpha_factor": 1.0,
         "rope_parameters": {"rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": 0.5},
         "num_patches_per_image": 2,
         # Two 2x2 grids (thumbnail and crop) plus two crop-row newlines.

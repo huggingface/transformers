@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from copy import deepcopy
-
 import numpy as np
 import torch
 from huggingface_hub.dataclasses import strict
@@ -80,8 +78,39 @@ MINIMAX_VL_01_IMAGE_GRID_PINPOINTS = [
 @auto_docstring(checkpoint="MiniMaxAI/MiniMax-VL-01")
 @strict
 class MiniMaxVL01TextConfig(MiniMaxConfig):
+    r"""
+    block_size (`int`, *optional*, defaults to 256):
+        The length of each attention block, determining how queries, keys, and values
+        are grouped and processed for intra- and inter-block attention.
+    full_attn_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
+        Weight for residual value in residual connection after normal attention.
+    full_attn_beta_factor (`float`, *optional*, defaults to 1):
+        Weight for hidden state value in residual connection after normal attention.
+    linear_attn_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
+        Weight for residual value in residual connection after lightning attention.
+    linear_attn_beta_factor (`float`, *optional*, defaults to 1):
+        Weight for hidden state value in residual connection after lightning attention.
+    mlp_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
+        Weight for residual value in residual connection after MLP.
+    mlp_beta_factor (`float`, *optional*, defaults to 1):
+        Weight for hidden state value in residual connection after MLP.
+
+    ```python
+    >>> from transformers import MiniMaxVL01TextModel, MiniMaxVL01TextConfig
+
+    >>> # Initializing a MiniMaxVL01Text style configuration
+    >>> configuration = MiniMaxVL01TextConfig()
+
+    >>> # Initializing a model from the MiniMaxVL01Text style configuration
+    >>> model = MiniMaxVL01TextModel(configuration)
+
+    >>> # Accessing the model configuration
+    >>> configuration = model.config
+    ```"""
+
     model_type = "minimax_vl_01_text"
     base_config_key = "text_config"
+    default_theta = 10_000_000.0
     # The released checkpoint uses the original MiniMax names for the residual scaling factors.
     attribute_map = {
         "num_experts": "num_local_experts",
@@ -92,16 +121,36 @@ class MiniMaxVL01TextConfig(MiniMaxConfig):
         "layernorm_mlp_alpha": "mlp_alpha_factor",
         "layernorm_mlp_beta": "mlp_beta_factor",
     }
+    vocab_size: int = 200064
+    hidden_size: int = 6144
+    intermediate_size: int = 9216
+    num_hidden_layers: int = 80
+    num_attention_heads: int = 64
+    head_dim: int | None = 128
+    max_position_embeddings: int = 8192
+    bos_token_id: int | None = None
+    eos_token_id: int | list[int] | None = None
     sliding_window: None = None
+    num_local_experts: int = 32
     router_aux_loss_coef = AttributeError()
+    full_attn_alpha_factor: int | float = 3.5565588200778455
+    linear_attn_alpha_factor: int | float = 3.5565588200778455
+    mlp_alpha_factor: int | float = 3.5565588200778455
 
     def __post_init__(self, **kwargs):
         kwargs.pop("model_type", None)
         attn_type_list = kwargs.pop("attn_type_list", None)
-        if self.layer_types is None and attn_type_list is not None:
-            self.layer_types = [
-                "linear_attention" if attention_type == 0 else "full_attention" for attention_type in attn_type_list
-            ]
+        if self.layer_types is None:
+            if attn_type_list is not None:
+                self.layer_types = [
+                    "linear_attention" if attention_type == 0 else "full_attention"
+                    for attention_type in attn_type_list
+                ]
+            else:
+                self.layer_types = [
+                    "full_attention" if (layer_idx + 1) % 8 == 0 else "linear_attention"
+                    for layer_idx in range(self.num_hidden_layers)
+                ]
         super().__post_init__(**kwargs)
 
     def convert_rope_params_to_dict(self, **kwargs):
@@ -109,6 +158,7 @@ class MiniMaxVL01TextConfig(MiniMaxConfig):
         if rotary_dim is not None:
             head_dim = self.head_dim or self.hidden_size // self.num_attention_heads
             kwargs.setdefault("partial_rotary_factor", rotary_dim / head_dim)
+        kwargs.setdefault("partial_rotary_factor", 0.5)
         return PreTrainedConfig.convert_rope_params_to_dict(self, **kwargs)
 
 
@@ -124,31 +174,7 @@ class MiniMaxVL01Config(LlavaNextConfig):
     model_type = "minimax_vl_01"
     attribute_map = {"image_token_index": "image_token_id"}
     sub_configs_defaults = {
-        "text_config": SubConfigSpec(
-            config_class=MiniMaxVL01TextConfig,
-            init_kwargs={
-                "vocab_size": 200064,
-                "hidden_size": 6144,
-                "intermediate_size": 9216,
-                "num_hidden_layers": 80,
-                "num_attention_heads": 64,
-                "head_dim": 128,
-                "max_position_embeddings": 8192,
-                "bos_token_id": None,
-                "eos_token_id": None,
-                "num_local_experts": 32,
-                "layer_types": [
-                    "full_attention" if (layer_idx + 1) % 8 == 0 else "linear_attention" for layer_idx in range(80)
-                ],
-                "full_attn_alpha_factor": 3.5565588200778455,
-                "linear_attn_alpha_factor": 3.5565588200778455,
-                "mlp_alpha_factor": 3.5565588200778455,
-                "rope_parameters": {
-                    "rope_theta": 10_000_000,
-                    "partial_rotary_factor": 0.5,
-                },
-            },
-        ),
+        "text_config": MiniMaxVL01TextConfig,
         "vision_config": SubConfigSpec(
             config_class=AutoConfig,
             model_type="clip_vision_model",
@@ -160,6 +186,7 @@ class MiniMaxVL01Config(LlavaNextConfig):
                 "num_attention_heads": 16,
                 "num_hidden_layers": 24,
                 "patch_size": 14,
+                "projection_dim": 6144,
             },
         ),
     }
@@ -176,10 +203,6 @@ class MiniMaxVL01Config(LlavaNextConfig):
             if self.image_grid_pinpoints is not None
             else [pinpoint.copy() for pinpoint in MINIMAX_VL_01_IMAGE_GRID_PINPOINTS]
         )
-
-        if self.text_config is None:
-            # SubConfigSpec passes nested defaults through by reference.
-            self.text_config = deepcopy(self.sub_configs_defaults["text_config"].init_kwargs)
 
         PreTrainedConfig.__post_init__(self, **kwargs)
 
