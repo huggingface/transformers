@@ -130,6 +130,7 @@ class RequestState:
     logprobs: list[float] = field(default_factory=list)  # Log probabilities of the generated tokens
     position_offset: int = 0  # Current position in the sequence for position_ids
     allocated_blocks: int = 0  # Number of blocks allocated to the request
+    _hash_root: int = 0  # Hash root when the request started, so its blocks never match after a prefix cache reset
 
     _status: RequestStatus = RequestStatus.PENDING  # Status of the request, hidden behind a property
     _eos_token_ids: set[int] = field(default_factory=set)  # IDs of the end-of-sequence tokens, formatted as a set
