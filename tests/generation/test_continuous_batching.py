@@ -1137,6 +1137,28 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             else:
                 os.environ["WORLD_SIZE"] = original_ws
 
+    def test_reserve_cpu_blocks_after_releasing_sectors(self) -> None:
+        """Releasing fully free CPU sectors must not leave the reservation counting those blocks as still free."""
+        allocators = {
+            "a": SimpleNamespace(index=0, blocks_per_sector=4),
+            "b": SimpleNamespace(index=1, blocks_per_sector=4),
+        }
+        pool = CachePool(num_sectors=2, num_allocators=2, num_reserved_sectors=0)
+        for allocator in allocators.values():
+            pool.set_blocks_per_sector(allocator.index, allocator.blocks_per_sector)
+            pool.allocate_sector(allocator.index)
+        pool.get_free_blocks(1, 4)  # allocator "b" has no free block left, allocator "a" has one fully free sector
+
+        manager = OffloadingManager.__new__(OffloadingManager)
+        manager.cache = SimpleNamespace(cache_allocators=allocators)
+        manager._cpu_pool = pool
+
+        # Fitting 4 "a" blocks and 1 "b" block needs 2 sectors, but only the one released from "a" would be free
+        self.assertIsNone(manager._reserve_cpu_blocks({"a": 4, "b": 1}))
+        # The failed reservation must leave the pool usable
+        reserved = manager._reserve_cpu_blocks({"a": 4})
+        self.assertEqual(len(reserved["a"]), 4)
+
 
 class ContinuousBatchingPauseTest(unittest.TestCase):
     """Tests for the pause API in states a real single-rank generation loop cannot reach. The generation loop is
