@@ -119,9 +119,6 @@ class PPDocLayoutV2ImageProcessor(TorchvisionBackend):
 
         return order_seq
 
-    def extract_custom_vertices(self):
-        raise AttributeError("Not needed for PPDocLayoutV2")
-
     def post_process_object_detection(
         self,
         outputs,

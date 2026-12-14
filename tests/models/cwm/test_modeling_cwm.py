@@ -27,6 +27,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -62,7 +63,7 @@ class CwmModelTester(CausalLMModelTester):
 
 
 @require_torch
-class CwmModelTest(CausalLMModelTest, unittest.TestCase):
+class CwmModelTest(CausalLMModelTest, UnittestCompatMixin):
     all_model_classes = (
         (
             CwmModel,

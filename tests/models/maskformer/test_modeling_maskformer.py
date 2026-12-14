@@ -19,7 +19,7 @@ from functools import cached_property
 
 import numpy as np
 
-from tests.test_modeling_common import floats_tensor
+from tests._helpers import floats_tensor
 from transformers import DetrConfig, MaskFormerConfig, SwinConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import (
     Expectations,
@@ -36,6 +36,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -188,7 +189,7 @@ class MaskFormerModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MaskFormerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MaskFormerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = MaskFormerModelTester
 
     all_model_classes = (MaskFormerModel, MaskFormerForInstanceSegmentation) if is_torch_available() else ()
