@@ -2268,7 +2268,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
                 inputs=[prompt] * 4,
                 generation_config=generation_config,
                 continuous_batching_config=ContinuousBatchingConfig(
-                    page_size=16, use_async_batching=use_async_batching
+                    num_blocks=16, page_size=16, use_async_batching=use_async_batching
                 ),
             )
 
