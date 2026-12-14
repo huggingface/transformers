@@ -23,6 +23,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -93,7 +94,11 @@ class RemBertModelTester(ModelTesterConfigMixin):
             token_labels = ids_tensor([self.batch_size, self.seq_length], self.num_labels)
             choice_labels = ids_tensor([self.batch_size], self.num_choices)
 
-        config = RemBertConfig(
+        config = self.get_config()
+        return config, input_ids, token_type_ids, input_mask, sequence_labels, token_labels, choice_labels
+
+    def get_config(self):
+        return RemBertConfig(
             vocab_size=self.vocab_size,
             hidden_size=self.hidden_size,
             input_embedding_size=self.input_embedding_size,
@@ -109,8 +114,6 @@ class RemBertModelTester(ModelTesterConfigMixin):
             is_decoder=False,
             initializer_range=self.initializer_range,
         )
-
-        return config, input_ids, token_type_ids, input_mask, sequence_labels, token_labels, choice_labels
 
     def prepare_config_and_inputs_for_decoder(self):
         (
@@ -323,7 +326,7 @@ class RemBertModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class RemBertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class RemBertModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = RemBertModelTester
 
     all_model_classes = (

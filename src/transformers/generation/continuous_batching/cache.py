@@ -207,6 +207,8 @@ class PagedAttentionCache:
         self.allow_block_sharing = continuous_batching_config.allow_block_sharing
         allocators_can_share = all(ca.use_block_sharing for ca in self.cache_allocators.values())
         self.use_prefix_sharing = allocators_can_share and self.allow_block_sharing
+        # Root of every hash chain. Bumping it makes the blocks hashed before unreachable to new prefix matches
+        self.hash_root = 0
         # Hashes of the prompt pages that forwards in flight are computing, with the request computing each, so a new
         # request that needs one of them waits for it instead of computing it again
         self.pages_in_flight: dict[int, str] = {}
@@ -408,7 +410,7 @@ class PagedAttentionCache:
         prefix_len = 2**32 - 1  # ~inf
         all_matched_blocks = {}
         for name, allocator in self.cache_allocators.items():
-            matched_blocks = allocator.match_prefix_blocks(prompt_ids)
+            matched_blocks = allocator.match_prefix_blocks(prompt_ids, self.hash_root)
             # Stop if there was no prefill match
             if not matched_blocks:
                 prefix_len = 0
@@ -446,8 +448,8 @@ class PagedAttentionCache:
         if not self.allow_block_sharing or not complete_blocks or state.status == RequestStatus.FINISHED:
             return
         token_ids = state.initial_tokens + state.generated_tokens
-        for name, new_complete_blocks in complete_blocks.items():
-            self.cache_allocators[name].mark_complete_blocks(state.request_id, token_ids, new_complete_blocks)
+        for name, num_blocks in complete_blocks.items():
+            self.cache_allocators[name].mark_complete_blocks(state.request_id, token_ids, num_blocks, state._hash_root)
         # Registered pages are matched from the ledger now, so they are no longer waited for
         if self.pages_in_flight:
             ledger = next(iter(self.cache_allocators.values())).ledger
@@ -455,11 +457,11 @@ class PagedAttentionCache:
 
     def prompt_page_in_flight(self, prompt_ids: list[int]) -> bool:
         """Checks if the first page of the prompt that is not in the cache is being computed by a forward in flight.
-        Pages are hashed as in `CacheAllocator.match_prefix_blocks`."""
+        Pages are hashed as in `CacheAllocator.match_prefix_blocks`, from the current hash root."""
         if not self.pages_in_flight:
             return False
         allocator = next(iter(self.cache_allocators.values()))
-        page_size, page_hash = allocator.tokens_per_page, None
+        page_size, page_hash = allocator.tokens_per_page, self.hash_root
         for b in range((len(prompt_ids) - 1) // page_size):
             page_hash = compute_block_hash(page_hash, prompt_ids[b * page_size : (b + 1) * page_size])
             if page_hash not in allocator.ledger.hash_to_block:
@@ -468,13 +470,14 @@ class PagedAttentionCache:
 
     def note_pages_in_flight(self, state: RequestState, request_len: int) -> None:
         """Records the prompt pages that the forward pass over request_len new tokens completes for the request, among
-        those `search_prefix_match` can share, until `mark_complete_blocks` registers them."""
+        those `search_prefix_match` can share, until `mark_complete_blocks` registers them. Pages are hashed from the
+        request's hash root, as `mark_complete_blocks` registers them."""
         page_size = next(iter(self.cache_allocators.values())).tokens_per_page
         start = state.current_len()
         end = min(start + request_len, len(state.initial_tokens) - 1)
         if end // page_size <= start // page_size:
             return
-        page_hash = None
+        page_hash = state._hash_root
         for b in range(end // page_size):
             page_hash = compute_block_hash(page_hash, state.initial_tokens[b * page_size : (b + 1) * page_size])
             if b >= start // page_size:
@@ -491,6 +494,13 @@ class PagedAttentionCache:
                 self.pool.free_blocks(allocator.index, evicted_blocks)
                 evicted_any = True
         return evicted_any
+
+    def reset_prefix_cache(self) -> None:
+        """Resets the prefix cache by evicting cached blocks (those with no requests in flight) and changing the hash
+        root, so existing blocks can never match the prefixes of new requests. This method is typically called because
+        the weights of the model changed."""
+        self.evict_cached_blocks()
+        self.hash_root += 1
 
     def extend_read_and_write_indices(
         self,
