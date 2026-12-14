@@ -384,6 +384,7 @@ class LayoutLMv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCa
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         config.train_relative_position_bias = train_bias
         model = LayoutLMv3Model(config).to(torch_device).eval()
+        # Arbitrary loss, only needed to get gradients
         model(**inputs_dict).last_hidden_state.pow(2).mean().backward()
         for name in ["rel_pos_bias", "rel_pos_x_bias", "rel_pos_y_bias"]:
             grad = getattr(model.encoder, name).weight.grad
