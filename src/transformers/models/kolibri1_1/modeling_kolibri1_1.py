@@ -128,7 +128,7 @@ def select_compression_indices(
 def nvfp4_fake_quantize(hidden_states: torch.Tensor) -> torch.Tensor:
     """
     Round to NVFP4 and back: E2M1 values with one E4M3 scale per 16 consecutive values of the last dimension, rounded
-    to nearest-even. Kolibri 1.1 was trained with its sparse attention keys and values, and its routing queries and
+    to nearest-even. Bienenelfe 1.1 was trained with its sparse attention keys and values, and its routing queries and
     keys, rounded like this.
     """
     blocks = hidden_states.float().unflatten(-1, (-1, 16))
@@ -209,8 +209,8 @@ class Kolibri1_1Indexer(nn.Module):
             chunk_lengths = lengths[:, chunk]
 
             if builds_pool:
-                # Score groups of tokens
-                scores = torch.matmul(q[:, chunk], summaries.transpose(-1, -2).unsqueeze(1))
+                # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+                scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk], summaries)
                 scores = scores.relu().sum(dim=-2) * self.head_weight
 
                 # Incomplete groups compete with a zero score
@@ -226,8 +226,8 @@ class Kolibri1_1Indexer(nn.Module):
                 )
                 pools.append(build_selection_mask(pool_indices, summaries.shape[1]))
 
-            # Score individual keys
-            scores = torch.matmul(q[:, chunk], k.transpose(-1, -2).unsqueeze(1))
+            # Score individual keys: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk], k)
             scores = scores.relu().sum(dim=-2) * self.head_weight
 
             # Restrict selection to the pool, except for short contexts
@@ -315,6 +315,27 @@ def eager_attention_forward(
     attn_output = attn_output.transpose(1, 2).contiguous()
 
     return attn_output, attn_weights
+
+
+@use_kernel_forward_from_hub("RMSNorm")
+class Kolibri1_1RMSNorm(nn.Module):
+    def __init__(self, hidden_size, eps: float = 1e-6) -> None:
+        """
+        Kolibri1_1RMSNorm is equivalent to T5LayerNorm
+        """
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.variance_epsilon = eps
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return self.weight * hidden_states.to(input_dtype)
+
+    def extra_repr(self):
+        return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
 class Kolibri1_1Attention(nn.Module):
@@ -426,27 +447,6 @@ class Kolibri1_1MLP(nn.Module):
     def forward(self, x):
         down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         return down_proj
-
-
-@use_kernel_forward_from_hub("RMSNorm")
-class Kolibri1_1RMSNorm(nn.Module):
-    def __init__(self, hidden_size, eps: float = 1e-6) -> None:
-        """
-        Kolibri1_1RMSNorm is equivalent to T5LayerNorm
-        """
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_size))
-        self.variance_epsilon = eps
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.to(torch.float32)
-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        return self.weight * hidden_states.to(input_dtype)
-
-    def extra_repr(self):
-        return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
 @use_experts_implementation
@@ -801,8 +801,8 @@ class Kolibri1_1ForCausalLM(Kolibri1_1PreTrainedModel, GenerationMixin):
         ```python
         >>> from transformers import AutoTokenizer, Kolibri1_1ForCausalLM
 
-        >>> model = Kolibri1_1ForCausalLM.from_pretrained("Aleph-Alpha/Kolibri-1.1")
-        >>> tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Kolibri-1.1")
+        >>> model = Kolibri1_1ForCausalLM.from_pretrained("Aleph-Alpha/Bienenelfe-1.1")
+        >>> tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Bienenelfe-1.1")
 
         >>> prompt = "Hey, are you conscious? Can you talk to me?"
         >>> inputs = tokenizer(prompt, return_tensors="pt")

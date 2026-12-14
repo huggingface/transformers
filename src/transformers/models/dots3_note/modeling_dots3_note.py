@@ -30,6 +30,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
+from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import (
     build_attention_mask_from_topk,
     create_bidirectional_mask,
@@ -386,8 +387,8 @@ class Dots3NoteTextIndexer(nn.Module):
         for start in range(0, seq_len, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_len))
 
-            # Score each token
-            scores = torch.matmul(q[:, chunk].float(), k.transpose(-1, -2).float().unsqueeze(1))
+            # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk].float(), k.float())
             scores = F.relu(scores * self.softmax_scale)
             scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
 
@@ -577,6 +578,7 @@ class Dots3NoteTextAttention(nn.Module):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = config.layer_types[layer_idx] != "indexed_attention"  # DSA layers expand the latents for now
 
         self.q_proj = (
             None
@@ -624,7 +626,8 @@ class Dots3NoteTextAttention(nn.Module):
             Dots3NoteTextIndexer(config, layer_idx) if config.layer_types[layer_idx] == "indexed_attention" else None
         )
 
-    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    @conditional_kv_expansion
+    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         """Expands the compressed latents into key and value states. Args:
             - kv_nope: key + value without positional encoding, shape [batch_size, 1, seqlen, self.kv_lora_rank]
             - k_rot: shared key with positional encoding, shape [batch_size, 1, seqlen, self.qk_rope_head_dim]
@@ -679,7 +682,7 @@ class Dots3NoteTextAttention(nn.Module):
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         topk_indices = None
         if self.indexer is not None:
@@ -1744,7 +1747,7 @@ class Dots3NoteModel(Dots3NotePreTrainedModel):
         n_tokens = special_mask.sum()
         special_mask = special_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
         torch_compilable_check(
-            inputs_embeds[special_mask].numel() == features.numel(),
+            n_tokens * inputs_embeds.shape[-1] == features.numel(),
             f"Multimodal features and placeholder tokens do not match, tokens: {n_tokens}, features: {features.shape[0]}",
         )
         return special_mask

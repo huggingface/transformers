@@ -200,8 +200,8 @@ class GlmMoeDsaIndexer(DeepseekV32Indexer):
         for start in range(0, seq_len, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_len))
 
-            # Score each token
-            scores = torch.matmul(q[:, chunk].float(), k.transpose(-1, -2).float().unsqueeze(1))
+            # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk].float(), k.float())
             scores = F.relu(scores * self.softmax_scale)
             scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
 
@@ -222,6 +222,7 @@ class GlmMoeDsaAttention(AXK1Attention):
 
     def __init__(self, config: GlmMoeDsaConfig, layer_idx: int):
         super().__init__(config, layer_idx)
+        self.is_mla = False  # DSA attention always expands the latents for now
         # Refer: https://arxiv.org/abs/2603.12201 for more details.
         self.skip_topk = config.indexer_types[layer_idx] == "shared"
         self.indexer = None if self.skip_topk else GlmMoeDsaIndexer(config, layer_idx)
@@ -259,7 +260,7 @@ class GlmMoeDsaAttention(AXK1Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:

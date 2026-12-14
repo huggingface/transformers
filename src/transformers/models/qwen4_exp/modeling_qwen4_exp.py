@@ -41,7 +41,6 @@ from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
-    BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
     MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
@@ -680,9 +679,6 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             all_outputs.append(chunked_attn_out)
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
@@ -984,8 +980,8 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         for start in range(0, seq_length, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_length))
 
-            # Score groups of tokens
-            scores = torch.matmul(q[:, chunk].float(), k.transpose(-1, -2).float().unsqueeze(1))
+            # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk].float(), k.float())
             scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
 
             chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_length + chunk.stop]
@@ -1633,7 +1629,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         use_cache: bool | None = None,
         ple_input_ids: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
+    ) -> MoeModelOutputWithPast:
         r"""
         ple_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Original token ids used by Per-Layer Embedding (PLE). This is only needed when PLE is enabled and
@@ -2484,7 +2480,7 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
             batch_size, seq_length, _ = inputs_embeds.shape
             if attention_mask is not None:
                 position_ids = attention_mask.long().cumsum(-1) - 1
-                position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+                position_ids = position_ids.masked_fill(attention_mask == 0, 0)[:, -seq_length:]
                 position_ids = position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
             else:
                 position_ids = torch.arange(cache_length, cache_length + seq_length)

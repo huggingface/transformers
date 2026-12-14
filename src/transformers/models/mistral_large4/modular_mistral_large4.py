@@ -394,8 +394,8 @@ class MistralLarge4TextIndexer(DeepseekV32Indexer):
         for start in range(0, seq_len, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_len))
 
-            # Score each token
-            scores = torch.matmul(q[:, chunk].float(), k.transpose(-1, -2).float().unsqueeze(1))
+            # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk].float(), k.float())
             scores = F.relu(scores * self.softmax_scale)
             scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
 
@@ -480,7 +480,7 @@ class MistralLarge4TextAttention(GlmMoeDsaAttention):
         query_states = torch.cat((q_pass, q_rot), dim=-1)
         query_states = self.softmax_scaling(query_states, position_ids, head_dim_first=True)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:

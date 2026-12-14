@@ -33,7 +33,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ...test_modeling_common import ids_tensor
+from ..._helpers import ids_tensor
 
 
 if is_torch_available():
@@ -52,6 +52,7 @@ if is_torch_available():
     from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Indexer
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 def _v4_chat(prompt: str) -> str:
@@ -107,7 +108,7 @@ class DeepseekV4ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class DeepseekV4ModelTest(CausalLMModelTest, unittest.TestCase):
+class DeepseekV4ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekV4ModelTester
 
     # Not every expert receives a gradient, and indexer selection is non-differentiable.

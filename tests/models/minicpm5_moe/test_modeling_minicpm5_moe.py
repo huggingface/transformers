@@ -18,6 +18,7 @@ from transformers.testing_utils import require_torch, require_torch_accelerator,
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -35,7 +36,7 @@ class MiniCPM5MoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MiniCPM5MoeModelTest(CausalLMModelTest, unittest.TestCase):
+class MiniCPM5MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MiniCPM5MoeModelTester
 
 
