@@ -139,7 +139,9 @@ def check_decision(
     test = json.loads(Path(hf_hub_download(decision_repo, "decision_test.json")).read_bytes())
     # By default the original checkpoint, which the decision files are converted from. The deciders are 27B checkpoints,
     # so `device_map="auto"` offloads the layers that don't fit on the runner. `pipeline_class` keeps our pipeline for
-    # repos that declare their own remote `decision` pipeline.
+    # repos that declare their own remote `decision` pipeline. The answers are compared to 1e-2, so the model is read in
+    # float32 unless the caller asks for a dtype: bf16 GEMMs of a split model are not supported on every CI GPU.
+    pipeline_kwargs.setdefault("dtype", torch.float32)
     decide = pipeline(
         "decision",
         model=model or test["model"],
