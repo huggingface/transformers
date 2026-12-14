@@ -25,12 +25,15 @@ from ...configuration_utils import PreTrainedConfig
 from ...modeling_utils import PreTrainedAudioTokenizerBase, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple
+from ...utils.deprecation import deprecate_kwarg
+from ...utils.output_capturing import capture_outputs
 from ...utils.type_validators import activation_fn_key, interval, positive_int_field
 from ..auto import AutoModel
 from ..mimi.configuration_mimi import MimiConfig, MimiDecoderConfig, MimiEncoderConfig
 from ..mimi.modeling_mimi import (
     MimiConv1d,
     MimiConv1dPaddingCache,
+    MimiConvTranspose1d,
     MimiDecoderModel,
     MimiDecoderOutput,
     MimiEncoderModel,
@@ -87,6 +90,10 @@ class PocketTTSAudioTokenizerConfig(MimiConfig):
         Dimension of the continuous latents. Mimi's residual vector quantizer is replaced by this bottleneck: the
         encoder's downsampling convolution outputs `latent_dim` channels, and the decoder projects them back to
         `hidden_size` before upsampling.
+    upsample_hidden_size (`int`, *optional*):
+        Width the decoder projects the latents to and upsamples them at, when it differs from `hidden_size`: a linear
+        layer without bias then projects the upsampled latents to `hidden_size`, the width of the decoder transformer
+        and of the SEANet decoder. If not specified, the decoder works at `hidden_size` throughout, without that layer.
 
     Example:
 
@@ -103,6 +110,7 @@ class PocketTTSAudioTokenizerConfig(MimiConfig):
 
     latent_stride: int = positive_int_field(default=16)
     latent_dim: int = positive_int_field(default=32)
+    upsample_hidden_size: int | None = None
     audio_channels: int = mono(default=1)
     num_hidden_layers: int = positive_int_field(default=2)
     hidden_act: str = activation_fn_key(default="gelu_pytorch_tanh")
@@ -241,8 +249,68 @@ class PocketTTSAudioTokenizerEncoderModel(MimiEncoderModel):
     _keys_to_ignore_on_load_unexpected = [r"^decoder\.", r"^latent_proj\."]
 
 
+class PocketTTSAudioTokenizerConvTranspose1d(MimiConvTranspose1d):
+    pass
+
+
 class PocketTTSAudioTokenizerDecoderModel(MimiDecoderModel):
     _keys_to_ignore_on_load_unexpected = [r"^encoder\.", r"^latent_proj\."]
+
+    def __init__(self, config: PocketTTSAudioTokenizerDecoderConfig):
+        super().__init__(config)
+        self.upsample = (
+            PocketTTSAudioTokenizerConvTranspose1d(
+                config,
+                config.upsample_hidden_size or config.hidden_size,
+                config.upsample_hidden_size or config.hidden_size,
+                kernel_size=2 * config.latent_stride,
+                stride=config.latent_stride,
+                bias=False,
+                groups=config.upsample_groups,
+            )
+            if config.frame_rate != config.encodec_frame_rate
+            else None
+        )
+        self.input_proj = (
+            nn.Linear(config.upsample_hidden_size, config.hidden_size, bias=False)
+            if config.upsample_hidden_size is not None
+            else None
+        )
+
+    @capture_outputs
+    @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(
+        self,
+        latents: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+        cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> PocketTTSAudioTokenizerDecoderOutput:
+        r"""
+        latents (`torch.Tensor` of shape `(batch_size, upsample_hidden_size, frames)`):
+            Continuous latents to decode, as computed by [`PocketTTSAudioTokenizerModel.decode`].
+        padding_mask (`torch.Tensor` of shape `(batch_size, channels, sequence_length)`, *optional*):
+            Indicates which inputs are to be ignored due to padding, where elements are either 1 for *not masked* or 0
+            for *masked*.
+        cache (`Cache`, *optional*):
+            Pre-computed hidden-states (key and values in the self-attention blocks) of the decoder transformer, used to
+            speed up streaming decoding.
+
+        Decodes the given frames into an output audio waveform. Note that the output might be a bit bigger than the
+        input. In that case, any extra steps at the end can be trimmed.
+        """
+        hidden_states = self.upsample(latents).transpose(1, 2)
+        if self.input_proj is not None:
+            hidden_states = self.input_proj(hidden_states)
+        decoder_outputs = self.decoder_transformer(hidden_states, cache=cache, **kwargs)
+        audio_values = self.decoder_seanet(decoder_outputs.last_hidden_state.transpose(1, 2))
+
+        # truncate based on padding mask
+        if padding_mask is not None and padding_mask.shape[-1] < audio_values.shape[-1]:
+            audio_values = audio_values[..., : padding_mask.shape[-1]]
+
+        return PocketTTSAudioTokenizerDecoderOutput(audio_values=audio_values, decoder_cache=decoder_outputs.cache)
 
 
 @auto_docstring(
@@ -258,7 +326,9 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
         super().__init__(config)
         self.encoder = AutoModel.from_config(config.encoder_config) if config.encoder_config is not None else None
         self.decoder = AutoModel.from_config(config.decoder_config) if config.decoder_config is not None else None
-        self.latent_proj = nn.Conv1d(config.latent_dim, config.hidden_size, kernel_size=1, bias=False)
+        self.latent_proj = nn.Conv1d(
+            config.latent_dim, config.upsample_hidden_size or config.hidden_size, kernel_size=1, bias=False
+        )
         self.post_init()
 
     @can_return_tuple
@@ -324,7 +394,8 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
         **kwargs: Unpack[TransformersKwargs],
     ) -> PocketTTSAudioTokenizerDecoderOutput:
         """
-        Decodes continuous latents into audio: the latents are projected to `hidden_size`, then decoded by
+        Decodes continuous latents into audio: the latents are projected to `upsample_hidden_size` (`hidden_size` when
+        not specified), then decoded by
         [`PocketTTSAudioTokenizerDecoderModel.forward`].
 
         Args:

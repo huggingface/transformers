@@ -169,6 +169,7 @@ def build_normalizer(letters: str) -> list:
 AUDIO_TOKENIZER_MAPPING = [
     (r"^mimi\.quantizer\.output_proj\.weight$", "latent_proj.weight"),
     (r"^mimi\.upsample\.convtr\.convtr\.weight$", "decoder.upsample.conv.weight"),
+    (r"^mimi\.decoder_transformer\.input_proj\.weight$", "decoder.input_proj.weight"),
     (
         r"^mimi\.decoder_transformer\.transformer\.layers\.(\d+)\.self_attn\.out_proj\.weight$",
         r"decoder.decoder_transformer.layers.\1.self_attn.o_proj.weight",
@@ -218,14 +219,23 @@ def permute_for_rope(weight: torch.Tensor, num_heads: int) -> torch.Tensor:
 
 
 def build_audio_tokenizer_config(original: dict) -> PocketTTSAudioTokenizerConfig:
-    """The package's codec, decoder only: the encoder is not released."""
+    """
+    The package's codec, decoder only: the encoder is not released. Small decoders run their transformer and SEANet at
+    `decoder_dimension`, narrower than the upsampled latents (`dimension`), behind the transformer's input projection.
+    """
     mimi = original["mimi"]
+    decoder_dimension = mimi.get("decoder_dimension", mimi["dimension"])
+    # the runtime projects the transformer's output to `decoder_dimension` when they differ, which no checkpoint does
+    if mimi["transformer_d_model"] != decoder_dimension:
+        raise ValueError(
+            f"Unsupported codec: transformer width {mimi['transformer_d_model']}, decoder width {decoder_dimension}."
+        )
     samples_per_frame = mimi["sample_rate"] / mimi["frame_rate"]
     fields = {
         "latent_stride": int(samples_per_frame) // math.prod(mimi["ratios"]),
         "audio_channels": mimi["channels"],
         "latent_dim": mimi["quantizer_dimension"],
-        "hidden_size": mimi["dimension"],
+        "hidden_size": decoder_dimension,
         "num_filters": mimi["n_filters"],
         "num_residual_layers": mimi["n_residual_layers"],
         "upsampling_ratios": mimi["ratios"],
@@ -246,6 +256,8 @@ def build_audio_tokenizer_config(original: dict) -> PocketTTSAudioTokenizerConfi
         "layer_scale_initial_scale": mimi["transformer_layer_scale"],
         "rope_parameters": {"rope_type": "default", "rope_theta": mimi["transformer_max_period"]},
     }
+    if decoder_dimension != mimi["dimension"]:
+        fields["upsample_hidden_size"] = mimi["dimension"]
     return PocketTTSAudioTokenizerConfig(**fields, encoder_config=None)
 
 

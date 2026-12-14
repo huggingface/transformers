@@ -77,6 +77,10 @@ class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
         Dimension of the continuous latents. Mimi's residual vector quantizer is replaced by this bottleneck: the
         encoder's downsampling convolution outputs `latent_dim` channels, and the decoder projects them back to
         `hidden_size` before upsampling.
+    upsample_hidden_size (`int`, *optional*):
+        Width the decoder projects the latents to and upsamples them at, when it differs from `hidden_size`: a linear
+        layer without bias then projects the upsampled latents to `hidden_size`, the width of the decoder transformer
+        and of the SEANet decoder. If not specified, the decoder works at `hidden_size` throughout, without that layer.
 
     Example:
 
@@ -126,6 +130,7 @@ class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
 
     latent_stride: int = positive_int_field(default=16)
     latent_dim: int = positive_int_field(default=32)
+    upsample_hidden_size: int | None = None
 
     def __post_init__(self, **kwargs):
         self.upsampling_ratios = self.upsampling_ratios if self.upsampling_ratios else [6, 5, 4]
