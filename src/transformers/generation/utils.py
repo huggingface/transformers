@@ -3940,7 +3940,7 @@ class GenerationMixin(ContinuousMixin):
         assistant_tokenizer: Optional["PreTrainedTokenizerBase"] = None,
         tokenizer: Optional["PreTrainedTokenizerBase"] = None,
         **model_kwargs,
-    ) -> GenerateNonBeamOutput | torch.LongTensor:
+    ) -> GenerateNonBeamOutput | torch.LongTensor | tuple[GenerateNonBeamOutput | torch.LongTensor, list[int]]:
         r"""
         Generates sequences of token ids for models with a language modeling head using **greedy decoding** or
         **sample** (depending on `do_sample`), assisted by candidate sequences. Assisted generation is an example of a
@@ -4012,6 +4012,7 @@ class GenerationMixin(ContinuousMixin):
         output_hidden_states = generation_config.output_hidden_states
         output_scores = generation_config.output_scores
         output_logits = generation_config.output_logits
+        output_num_accepted_tokens = generation_config.output_num_accepted_tokens
         return_dict_in_generate = generation_config.return_dict_in_generate
 
         # init attention / hidden states / scores tuples
@@ -4020,6 +4021,7 @@ class GenerationMixin(ContinuousMixin):
         decoder_attentions = () if (return_dict_in_generate and output_attentions) else None
         cross_attentions = () if (return_dict_in_generate and output_attentions) else None
         decoder_hidden_states = () if (return_dict_in_generate and output_hidden_states) else None
+        num_accepted_tokens = [] if output_num_accepted_tokens else None
 
         # if model is an encoder-decoder, retrieve encoder attention weights and hidden states
         if return_dict_in_generate and self.config.is_encoder_decoder:
@@ -4174,6 +4176,10 @@ class GenerationMixin(ContinuousMixin):
             # Recompute how many matches we accepted if we just cropped above due to length/eos
             n_matches = valid_tokens.shape[1] - 1
 
+            # If we need to record the number of accepted tokens
+            if num_accepted_tokens is not None:
+                num_accepted_tokens.append(n_matches)
+
             # 4. Update variables according to the number of matching assistant tokens. Remember: the token generated
             # by the model after the last candidate match is also valid, as it is generated from a correct sequence.
             # Because of this last token, assisted generation search reduces to a normal greedy search/sample if there
@@ -4274,7 +4280,7 @@ class GenerationMixin(ContinuousMixin):
                 cache_key = next(cache_key for cache_key in ALL_CACHE_NAMES if cache_key in model_kwargs)
                 cache = model_kwargs[cache_key]
             if self.config.is_encoder_decoder:
-                return GenerateEncoderDecoderOutput(
+                final_output = GenerateEncoderDecoderOutput(
                     sequences=input_ids,
                     scores=scores,
                     logits=raw_logits,
@@ -4286,7 +4292,7 @@ class GenerationMixin(ContinuousMixin):
                     cache=cache,
                 )
             else:
-                return GenerateDecoderOnlyOutput(
+                final_output = GenerateDecoderOnlyOutput(
                     sequences=input_ids,
                     scores=scores,
                     logits=raw_logits,
@@ -4295,7 +4301,9 @@ class GenerationMixin(ContinuousMixin):
                     cache=cache,
                 )
         else:
-            return input_ids
+            final_output = input_ids
+
+        return (final_output, num_accepted_tokens) if num_accepted_tokens is not None else final_output
 
     # TODO: v5.1: make public once API stabilized
     def _prefill(
