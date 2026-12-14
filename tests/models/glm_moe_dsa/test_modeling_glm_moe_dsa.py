@@ -34,6 +34,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -58,7 +59,7 @@ class GlmMoeDsaModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GlmMoeDsaModelTest(CausalLMModelTest, unittest.TestCase):
+class GlmMoeDsaModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = GlmMoeDsaModelTester
     test_all_params_have_gradient = False
     is_compression_based = True

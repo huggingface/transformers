@@ -21,6 +21,7 @@ from transformers.testing_utils import is_fsdp_test, require_torch, require_torc
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...distributed_testing_utils import _get_rank_device, run_distributed
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -75,7 +76,7 @@ class ErgoModelTester(CausalLMModelTester):
 
 
 @require_torch
-class ErgoModelTest(CausalLMModelTest, unittest.TestCase):
+class ErgoModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = ErgoModelTester
     model_split_percents = [0.5, 0.85, 0.9]  # it tries to offload everything with the default value
 
