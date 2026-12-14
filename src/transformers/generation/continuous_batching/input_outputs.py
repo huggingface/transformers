@@ -872,8 +872,6 @@ class ContinuousBatchingIOs:
             self.position_ids[: len(position_ids)] = to_tensor(position_ids)
             self.cumulative_seqlens_q[: len(cumulative_seqlens_q)] = to_tensor(cumulative_seqlens_q)
             self.logits_indices[: len(logits_indices)] = to_tensor(logits_indices)
-        if self.cumulative_seqlens_q_cpu is not None:
-            self.cumulative_seqlens_q_cpu = torch.tensor(cumulative_seqlens_q, dtype=torch.int32)
 
             # Those kwargs are either dict of tensors or tensors, so we need to handle both cases
             for layer_type, layer_type_seqlens_k in cumulative_seqlens_k.items():
@@ -881,6 +879,8 @@ class ContinuousBatchingIOs:
                 self.total_seqlen_k[layer_type] = total_seqlen_k
                 layer_type_seqlens_k.extend(repeat(total_seqlen_k, fake_sequences))
                 self.cumulative_seqlens_k[layer_type][: len(layer_type_seqlens_k)] = to_tensor(layer_type_seqlens_k)
+        if self.cumulative_seqlens_q_cpu is not None:
+            self.cumulative_seqlens_q_cpu = torch.tensor(cumulative_seqlens_q, dtype=torch.int32)
 
         # If we are not using the block table, we populate the write indices (and maybe the read indices)
         if not self.current_batch.use_block_table:
