@@ -37,7 +37,7 @@ from ...vlm_tester import VLMModelTest, VLMModelTester
 if is_torch_available():
     import torch
 
-    from transformers import Step3p7ForConditionalGeneration, Step3p7Model, Step3p7TextConfig
+    from transformers import Step3p7ForConditionalGeneration, Step3p7Model
     from transformers.models.step3p7.modeling_step3p7 import Step3p7TopKRouter
 
 
@@ -155,7 +155,8 @@ class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
 
     @require_torch_bf16
     def test_router_computes_in_float32(self):
-        config = Step3p7TextConfig(hidden_size=128, n_routed_experts=288, num_experts_per_tok=8)
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = config.text_config
         torch.manual_seed(0)
         router = Step3p7TopKRouter(config)
         torch.nn.init.normal_(router.weight, std=0.02)
