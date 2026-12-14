@@ -26,6 +26,10 @@ from ...utils import auto_docstring
 from ..auto import AutoConfig
 
 
+MINIMAX_VL_01_NUM_HIDDEN_LAYERS = 80
+MINIMAX_VL_01_RESIDUAL_ALPHA = (2 * MINIMAX_VL_01_NUM_HIDDEN_LAYERS) ** 0.25
+
+
 @auto_docstring(checkpoint="MiniMaxAI/MiniMax-VL-01")
 @strict
 class MiniMaxVL01TextConfig(PreTrainedConfig):
@@ -33,15 +37,15 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
     block_size (`int`, *optional*, defaults to 256):
         The length of each attention block, determining how queries, keys, and values
         are grouped and processed for intra- and inter-block attention.
-    full_attn_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
+    full_attn_alpha_factor (`int` or `float`, *optional*, defaults to `(2 * 80) ** 0.25`):
         Weight for residual value in residual connection after normal attention.
     full_attn_beta_factor (`float`, *optional*, defaults to 1):
         Weight for hidden state value in residual connection after normal attention.
-    linear_attn_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
+    linear_attn_alpha_factor (`int` or `float`, *optional*, defaults to `(2 * 80) ** 0.25`):
         Weight for residual value in residual connection after lightning attention.
     linear_attn_beta_factor (`float`, *optional*, defaults to 1):
         Weight for hidden state value in residual connection after lightning attention.
-    mlp_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
+    mlp_alpha_factor (`int` or `float`, *optional*, defaults to `(2 * 80) ** 0.25`):
         Weight for residual value in residual connection after MLP.
     mlp_beta_factor (`float`, *optional*, defaults to 1):
         Weight for hidden state value in residual connection after MLP.
@@ -90,7 +94,7 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
     vocab_size: int = 200064
     hidden_size: int = 6144
     intermediate_size: int = 9216
-    num_hidden_layers: int = 80
+    num_hidden_layers: int = MINIMAX_VL_01_NUM_HIDDEN_LAYERS
     num_attention_heads: int = 64
     num_key_value_heads: int = 8
     head_dim: int | None = 128
@@ -112,11 +116,11 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
     rope_parameters: RopeParameters | dict | None = None
     layer_types: list[str] | None = None
     block_size: int = 256
-    full_attn_alpha_factor: int | float = 3.5565588200778455
+    full_attn_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
     full_attn_beta_factor: int | float = 1
-    linear_attn_alpha_factor: int | float = 3.5565588200778455
+    linear_attn_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
     linear_attn_beta_factor: int | float = 1
-    mlp_alpha_factor: int | float = 3.5565588200778455
+    mlp_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
     mlp_beta_factor: int | float = 1
     base_config_key = "text_config"
 

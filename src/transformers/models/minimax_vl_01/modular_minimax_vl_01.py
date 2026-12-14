@@ -73,6 +73,8 @@ MINIMAX_VL_01_IMAGE_GRID_PINPOINTS = [
     for cols in range(1, MINIMAX_VL_01_MAX_TILES_PER_SIDE + 1)
     if rows * cols <= MINIMAX_VL_01_MAX_TILES
 ]
+MINIMAX_VL_01_NUM_HIDDEN_LAYERS = 80
+MINIMAX_VL_01_RESIDUAL_ALPHA = (2 * MINIMAX_VL_01_NUM_HIDDEN_LAYERS) ** 0.25
 
 
 @auto_docstring(checkpoint="MiniMaxAI/MiniMax-VL-01")
@@ -82,15 +84,15 @@ class MiniMaxVL01TextConfig(MiniMaxConfig):
     block_size (`int`, *optional*, defaults to 256):
         The length of each attention block, determining how queries, keys, and values
         are grouped and processed for intra- and inter-block attention.
-    full_attn_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
+    full_attn_alpha_factor (`int` or `float`, *optional*, defaults to `(2 * 80) ** 0.25`):
         Weight for residual value in residual connection after normal attention.
     full_attn_beta_factor (`float`, *optional*, defaults to 1):
         Weight for hidden state value in residual connection after normal attention.
-    linear_attn_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
+    linear_attn_alpha_factor (`int` or `float`, *optional*, defaults to `(2 * 80) ** 0.25`):
         Weight for residual value in residual connection after lightning attention.
     linear_attn_beta_factor (`float`, *optional*, defaults to 1):
         Weight for hidden state value in residual connection after lightning attention.
-    mlp_alpha_factor (`int` or `float`, *optional*, defaults to 3.5565588200778455):
+    mlp_alpha_factor (`int` or `float`, *optional*, defaults to `(2 * 80) ** 0.25`):
         Weight for residual value in residual connection after MLP.
     mlp_beta_factor (`float`, *optional*, defaults to 1):
         Weight for hidden state value in residual connection after MLP.
@@ -124,7 +126,7 @@ class MiniMaxVL01TextConfig(MiniMaxConfig):
     vocab_size: int = 200064
     hidden_size: int = 6144
     intermediate_size: int = 9216
-    num_hidden_layers: int = 80
+    num_hidden_layers: int = MINIMAX_VL_01_NUM_HIDDEN_LAYERS
     num_attention_heads: int = 64
     head_dim: int | None = 128
     max_position_embeddings: int = 8192
@@ -133,9 +135,9 @@ class MiniMaxVL01TextConfig(MiniMaxConfig):
     sliding_window: None = None
     num_local_experts: int = 32
     router_aux_loss_coef = AttributeError()
-    full_attn_alpha_factor: int | float = 3.5565588200778455
-    linear_attn_alpha_factor: int | float = 3.5565588200778455
-    mlp_alpha_factor: int | float = 3.5565588200778455
+    full_attn_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
+    linear_attn_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
+    mlp_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
 
     def __post_init__(self, **kwargs):
         kwargs.pop("model_type", None)
