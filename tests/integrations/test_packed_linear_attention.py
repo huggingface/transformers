@@ -24,7 +24,15 @@ from transformers.integrations.packed_linear_attention.conv1d import (
     conv1d_and_update_decode,
     packed_causal_conv1d_forward,
 )
+from transformers.integrations.packed_linear_attention.gated_delta_net import (
+    gated_delta_rule_decode,
+    gated_delta_rule_varlen,
+)
 from transformers.integrations.packed_linear_attention.utils import supports_packed_inference
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    torch_chunk_gated_delta_rule,
+    torch_recurrent_gated_delta_rule,
+)
 from transformers.testing_utils import require_torch
 
 
@@ -78,6 +86,74 @@ class PackedCausalConv1dTest(unittest.TestCase):
             for start, end in zip(bounds[:-1], bounds[1:]):
                 expected = conv1d(hidden_states[..., start:end])[..., : end - start]
                 torch.testing.assert_close(out[..., start:end], torch.nn.functional.silu(expected))
+
+
+@require_torch
+class PackedGatedDeltaRuleTest(unittest.TestCase):
+    def test_gated_delta_rule_varlen(self) -> None:
+        """Checks that the gated delta rule over packed sequences gives the same outputs and final states as
+        `torch_chunk_gated_delta_rule` run on each sequence alone. The sequences are not sorted by length, and some
+        cross the 64-token chunk boundary. The tokens after the last sequence are padding, and should not change the
+        other outputs. There are two value heads per key head. The inputs are on the CPU, so this checks the PyTorch
+        implementation."""
+        torch.manual_seed(0)
+        num_k_heads, num_v_heads, k_head_dim, v_head_dim = 2, 4, 16, 8
+        lengths = [70, 1, 130, 64, 3]
+        num_tokens = sum(lengths) + 5  # 5 padding tokens
+        query = torch.randn(1, num_tokens, num_k_heads, k_head_dim)
+        key = torch.randn(1, num_tokens, num_k_heads, k_head_dim)
+        value = torch.randn(1, num_tokens, num_v_heads, v_head_dim)
+        # Decays in log space, small enough for the states to carry over several chunks
+        g = -0.05 * torch.rand(1, num_tokens, num_v_heads)
+        beta = torch.rand(1, num_tokens, num_v_heads)
+        initial_state = torch.randn(len(lengths), num_v_heads, k_head_dim, v_head_dim)
+        cu_seqlens = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
+
+        out, final_state = gated_delta_rule_varlen(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            initial_state=initial_state,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+
+        bounds = cu_seqlens.tolist()
+        for i, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
+            expected_out, expected_state = torch_chunk_gated_delta_rule(
+                *(x[:, start:end] for x in (query, key, value, g, beta)),
+                initial_state=initial_state[i : i + 1],
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+            )
+            torch.testing.assert_close(out[:, start:end], expected_out, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(final_state[i : i + 1], expected_state, atol=1e-4, rtol=1e-4)
+
+    def test_gated_delta_rule_decode(self) -> None:
+        """Checks that decoding one token per sequence gives the same outputs and final states as one step of
+        `torch_recurrent_gated_delta_rule`. There are two value heads per key head. The inputs are on the CPU, so this
+        checks the PyTorch implementation."""
+        torch.manual_seed(0)
+        num_k_heads, num_v_heads, k_head_dim, v_head_dim = 2, 4, 16, 8
+        query = torch.randn(3, 1, num_k_heads, k_head_dim)
+        key = torch.randn(3, 1, num_k_heads, k_head_dim)
+        value = torch.randn(3, 1, num_v_heads, v_head_dim)
+        g = -torch.rand(3, 1, num_v_heads)  # decays in log space
+        beta = torch.rand(3, 1, num_v_heads)
+        initial_state = torch.randn(3, num_v_heads, k_head_dim, v_head_dim)
+        inputs = {"g": g, "beta": beta, "initial_state": initial_state, "output_final_state": True}
+
+        out, final_state = gated_delta_rule_decode(query, key, value, **inputs, use_qk_l2norm_in_kernel=True)
+
+        # The reference takes the sequences as a batch of single-token sequences
+        expected_out, expected_state = torch_recurrent_gated_delta_rule(
+            query, key, value, **inputs, use_qk_l2norm_in_kernel=True
+        )
+        torch.testing.assert_close(out, expected_out, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(final_state, expected_state, atol=1e-5, rtol=1e-5)
 
 
 @require_torch
