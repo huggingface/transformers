@@ -344,7 +344,7 @@ def _compute_local_source_files_hash(
     return source_files_hash.hexdigest()[:16]
 
 
-def atomic_copy(source: str | Path, destination: str | Path):
+def _atomic_copy(source: str | Path, destination: str | Path):
     """
     Copy `source` to `destination` atomically. This is used to avoid race conditions when several processes (such as running
     `torchrun`) try to concurrently check if the file exists and otherwise would copy it.
@@ -475,7 +475,7 @@ def get_cached_module_file(
             resolved_module_file, str(submodule_path / module_file)
         ):
             (submodule_path / module_file).parent.mkdir(parents=True, exist_ok=True)
-            atomic_copy(resolved_module_file, submodule_path / module_file)
+            _atomic_copy(resolved_module_file, submodule_path / module_file)
             importlib.invalidate_caches()
         for source_file in get_relative_import_files(resolved_module_file):
             try:
@@ -485,7 +485,7 @@ def get_cached_module_file(
                 continue
             if not target_path.exists() or not filecmp.cmp(source_file, str(target_path)):
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                atomic_copy(source_file, target_path)
+                _atomic_copy(source_file, target_path)
                 importlib.invalidate_caches()
     else:
         # Get the commit hash
@@ -499,7 +499,7 @@ def get_cached_module_file(
         create_dynamic_module(Path(full_submodule_module_file_path).parent)
 
         if not (submodule_path / module_file).exists():
-            atomic_copy(resolved_module_file, submodule_path / module_file)
+            _atomic_copy(resolved_module_file, submodule_path / module_file)
             importlib.invalidate_caches()
         # Make sure we also have every file with relative
         for module_needed in modules_needed:
