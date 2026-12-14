@@ -1,6 +1,6 @@
 # Qwen-Audio-Jev
 
-*This model was contributed to Hugging Face Transformers on 2026-12-01.*
+*This model was contributed to Hugging Face Transformers on 2026-12-14.*
 
 Qwen-Audio-Jev makes decisions about audio, not transcripts. Base uses a
 mixture-of-experts text decoder; Tiny uses a dense decoder. Both support choice
