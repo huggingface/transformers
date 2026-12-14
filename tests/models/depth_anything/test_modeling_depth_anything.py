@@ -203,6 +203,7 @@ class DepthAnythingModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Tes
     def test_for_relative_depth_estimation_loss(self):
         config, pixel_values, _ = self.model_tester.prepare_config_and_inputs()
         config.depth_estimation_type = "relative"
+        config.initializer_range = 0.2  # default init gives near-constant predictions
         model = DepthAnythingForDepthEstimation(config).to(torch_device).eval()
 
         with torch.no_grad():
