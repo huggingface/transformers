@@ -480,25 +480,28 @@ class ModelRunner:
         return pre_lm_head_peak, lm_head_peak, allocated_at_lm_head
 
     @classmethod
-    def _infer_probe_num_blocks(cls, cb_config: ContinuousBatchingConfig) -> int:
-        """Infers the number of cache blocks the probe needs to run `_measure_batch_activations`. Since the probe
-        forwards run one by one and free their blocks, the probe cache only needs to fit the largest forward."""
+    def _infer_probe_num_blocks(cls, cb_config: ContinuousBatchingConfig) -> tuple[int, int]:
+        """Infers the number of cache blocks the probe needs to run `_measure_batch_activations`, and the most requests
+        it holds at once. Since the probe forwards run one by one and free their blocks, the probe cache only needs to
+        fit the largest forward."""
         max_batch_tokens, page_size = cb_config.max_batch_tokens, cb_config.page_size
         probed_rows = min(cb_config.max_requests_per_batch, cls._probe_max_rows)
         read_tokens = max(max_batch_tokens, cls._probe_read_tokens)
-        return max(
+        num_blocks = max(
             ceil(max_batch_tokens / page_size),  # one request with all the batch tokens
             probed_rows,  # requests of 2 or 4 tokens, each holding one block -> one token would be a decode batch
             ceil((read_tokens + max(cls._probe_query_tokens)) / page_size),  # few query tokens reading a long context
         )
+        return num_blocks, probed_rows
 
     def _measure_batch_activations(self, model: nn.Module) -> tuple[float, ...]:
         """Measures the activations of the worst-case batch with eager steps on fake requests. Returns the peak before
-        the LM head of a batch reading no cache, the growth of that peak per cache token read, and the peak of the LM
-        head onwards (LM head, logits processing and sampling) for `max_requests_per_batch` rows of logits. The cache
-        must have at least `probe_num_blocks` blocks."""
-        max_batch_tokens, num_rows = self.cache.max_batch_tokens, self.cb_config.max_requests_per_batch
-        probed_rows = min(num_rows, self._probe_max_rows, max_batch_tokens // 2)
+        the LM head of a one-request batch reading no cache, its growth per request, its growth per cache token read, and
+        the peak of the LM head onwards (LM head, logits processing and sampling) for one row of logits and its growth
+        per row. The growths per request are left to the cache sizing, since a batch cannot hold more requests than the
+        cache. The cache must have at least `probe_num_blocks` blocks."""
+        max_batch_tokens = self.cache.max_batch_tokens
+        probed_rows = min(self.cb_config.max_requests_per_batch, self._probe_max_rows, max_batch_tokens // 2)
         read_tokens = max(max_batch_tokens, self._probe_read_tokens)
 
         # Peaks of a batch made of a single request with all the batch tokens
@@ -506,17 +509,16 @@ class ModelRunner:
         # Both peaks grow linearly with the number of requests. The slope is measured between two small forwards with
         # the same number of tokens, so token activations cancel out, made of requests of 2+ tokens to take the varlen
         # path, which can allocate per request (eg. linear attention states)
+        pre_row_cost, row_cost = 0.0, 0.0
         if probed_rows > 1:
             half_rows = probed_rows // 2
             half_pre_peak, half_lm_head_peak, half_alloc_head = self._measure_peak_memory(model, half_rows, 4, 0)
             full_pre_peak, full_lm_head_peak, full_alloc_head = self._measure_peak_memory(model, probed_rows, 2, 0)
             pre_row_cost = max(0, full_pre_peak - half_pre_peak) / (probed_rows - half_rows)
-            pre_lm_head_peak += pre_row_cost * (num_rows - 1)
             # What the LM head onwards allocates by itself, on top of what the decoder left allocated
             half_rows_cost = half_lm_head_peak - half_alloc_head
             full_rows_cost = full_lm_head_peak - full_alloc_head
             row_cost = max(0, full_rows_cost - half_rows_cost) / (probed_rows - half_rows)
-            lm_head_peak += row_cost * (num_rows - 1)
 
         # Here, we want to measure the growth of memory cost per cache token read. To avoid measuring something that
         # only depends on the number of input tokens, we use only a few query tokens, and measure the slope between two
@@ -533,4 +535,4 @@ class ModelRunner:
         if len(read_costs) > 1:
             per_query_token = max(0.0, (read_costs[1] - read_costs[0]) / (query_lengths[1] - query_lengths[0]))
             read_cost += per_query_token * (max_batch_tokens - query_lengths[0])
-        return pre_lm_head_peak, read_cost, lm_head_peak
+        return pre_lm_head_peak, pre_row_cost, read_cost, lm_head_peak, row_cost
