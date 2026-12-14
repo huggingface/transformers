@@ -159,9 +159,7 @@ class IndexedMLACacheAllocator(MLACacheAllocator):
         # gap2-mtp prototype: the MTP module's slot (see `group_layers_by_attn_type`) is not hooked, it caches the same
         # latents as the main layers
         cached_tensor_meta = {i: cached_tensor_meta.get(i, cached_tensor_meta[layer_indices[0]]) for i in layer_indices}
-        super().__init__(
-            index, config, cached_tensor_meta, cache_dtype, page_size, layer_indices, allow_block_sharing
-        )
+        super().__init__(index, config, cached_tensor_meta, cache_dtype, page_size, layer_indices, allow_block_sharing)
         self._last_indices: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def register_cache_tensor(

@@ -269,9 +269,10 @@ def prepare_indexer_keys(
         - Unused slots are retained to keep uniform shapes across the batch.
           They will be filtered out later on in `select_indexer_tokens`.
         - Packed sequences may introduce additional slots at sequence boundaries.
-        - With a 4D attention mask instead of the counts, the keys are kept as they are, see `select_indexer_tokens`.
+        - With `cu_seq_lens_k`, the keys are already packed without padding and are kept as they are, see
+          `select_indexer_tokens`.
     """
-    if attention_mask.ndim == 4:
+    if kwargs.get("cu_seq_lens_k") is not None:
         return keys
 
     batch_size, seq_length, dim = keys.shape
@@ -327,13 +328,25 @@ def select_indexer_tokens(
 
     Finally, we pad unavailable token selections with -1 to keep uniform shapes.
 
-    A 4D attention mask over the keys can be given instead of the counts: it marks the visible tokens of each query,
-    and the selected indices are key positions. Continuous batching gives one, as it packs requests that each read
-    their past tokens from the cache, which the counts cannot describe.
+    With `cu_seq_lens_q` and `cu_seq_lens_k`, the sequences are packed and the keys of each sequence end with its
+    queries, as under continuous batching where each sequence also reads its past keys from the cache. The counts
+    cannot describe this layout, so the selected indices are key positions.
+
+    Example:
+        Keys:          [A0, A1, A2, B0, B1]    cu_seq_lens_k: [0, 3, 5]
+        Queries:       [A2, B0, B1]            cu_seq_lens_q: [0, 1, 3]
+        Visible keys:  A2 -> [0, 1, 2], B0 -> [3], B1 -> [3, 4]
     """
-    if attention_mask.ndim == 4:
-        visible = attention_mask[:, 0] if attention_mask.dtype == torch.bool else attention_mask[:, 0] == 0
-        indices = select_topk_indices(scores.masked_fill(~visible, float("-inf")), budget)
+    if (cu_seq_lens_k := kwargs.get("cu_seq_lens_k")) is not None:
+        cu_seq_lens_q = kwargs["cu_seq_lens_q"]
+        queries = torch.arange(scores.shape[-2], device=scores.device, dtype=cu_seq_lens_q.dtype)
+        # Padding queries past the last sequence are counted in it
+        sequences = torch.searchsorted(cu_seq_lens_q[1:-1], queries, right=True)
+        first_key = cu_seq_lens_k[sequences, None]
+        last_key = (queries + cu_seq_lens_k[sequences + 1] - cu_seq_lens_q[sequences + 1])[:, None]
+        candidates = torch.arange(scores.shape[-1], device=scores.device)
+        scores = scores.masked_fill((candidates < first_key) | (candidates > last_key), float("-inf"))
+        indices = select_topk_indices(scores, budget)
         return F.pad(indices, (0, budget - indices.shape[-1]), value=-1).int()
 
     attention_mask = torch.atleast_2d(attention_mask)
@@ -1262,8 +1275,17 @@ def _proto_sparse_mla_attention(module, q_pass, q_rot, k_pass, k_rot, hidden_sta
                 stats["kept_diff"] = stats.get("kept_diff", 0) + int((top.sort(-1).values != top_full.sort(-1).values).sum())
                 del scores, top, scores_full, top_full, kept, kept_full, cache._proto_shard_q_scores
         else:
-            positions = module.indexer(hidden_states, q_resid, position_embeddings, attention_mask, cache=cache)[0]
-            # [M, topk] positions in the packed context, -1 where the mask leaves nothing to select
+            # The indexer selects from each request's packed context (past + new) through the varlen lengths
+            positions = module.indexer(
+                hidden_states,
+                q_resid,
+                position_embeddings,
+                attention_mask,
+                cache=cache,
+                cu_seq_lens_q=kwargs["cu_seq_lens_q"],
+                cu_seq_lens_k=kwargs["cu_seq_lens_k"][allocator.layer_type],
+            )[0]
+            # [M, topk] positions in the packed context, -1 where the context leaves nothing to select
             topk_indices = (positions.long().clamp_min(0), positions >= 0)
     else:
         topk_indices = prev_topk_indices
