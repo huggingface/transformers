@@ -69,6 +69,8 @@ class QuantizationOp(ConversionOps):
         """Run `self.convert` across components for each `(pattern, index)` in `collected`."""
         output: dict[Any, dict[str, list[torch.Tensor]]] = defaultdict(lambda: defaultdict(list))
         active: dict[Any, dict[str, Any]] = {}
+
+        # TODO will get rid of the active vs output :)
         for component, mapping in collected.items():
             if component in self.skip_components:
                 output[component] = mapping
@@ -420,12 +422,12 @@ class HfQuantizer(ABC):
 
     def prepare_for_conversion(self, weight_mapping, model):
         """
-        Single entry point called by `convert_and_load_state_dict_in_model` before iterating the checkpoint.
-
         Unifies two quantizer hooks so the core loader does not branch on them:
         - Legacy quantizers rewrite `weight_mapping` via `update_weight_conversions` (cloning converters per companion).
         - New quantizers (using `QuantizationOp` + `weight_converter`) register per-module quantizers via
           `map_module_to_quantizer` without mutating model converters.
+
+        Once all quantizers are updated we'll only keep `map_module_to_quantizer`
         """
         if hasattr(self, "map_module_to_quantizer"):
             self.map_module_to_quantizer(model, weight_mapping)
