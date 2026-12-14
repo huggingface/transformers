@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import warnings
 from functools import partial
 from itertools import repeat
 from typing import TypedDict
@@ -26,7 +25,7 @@ from ...utils import get_available_devices
 from .cache import PagedAttentionCache
 from .cache_allocators import FULL_ATTENTION, SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
-from .requests import TMP_TOKEN_ID, FutureRequestState, ScheduledBatch
+from .requests import TMP_TOKEN_ID, FutureRequestState
 from .utils import (
     CudaGraphBuffer,
     aligned_divide,
@@ -81,24 +80,6 @@ class PagedAttentionArgs(TypedDict):
     is_causal: bool
 
 
-def _deprecated_batch_attribute(name: str, replacement: str) -> property:
-    """Returns a read-only property for an attribute of the IOs that now lives in their `current_batch`. The
-    replacement is either an attribute of the batch or `len`, for the number of requests."""
-
-    def getter(self: "ContinuousBatchingIOs"):
-        new_name = "len(current_batch)" if replacement == "len" else f"current_batch.{replacement}"
-        warnings.warn(
-            f"`{name}` is deprecated as an attribute of the continuous batching IOs and will be removed in v5.32. "
-            f"Please use `{new_name}` instead.",
-            FutureWarning,
-            stacklevel=2,
-        )
-        batch = self.current_batch
-        return len(batch) if replacement == "len" else getattr(batch, replacement)
-
-    return property(getter)
-
-
 class ContinuousBatchingIOs:
     """A class to hold inputs and outputs for a continuous batching forward pass, using static tensors as storage. The
     class is meant to be self-contained, so once a set of inputs have been created, the class can be used to update the
@@ -106,13 +87,6 @@ class ContinuousBatchingIOs:
     """
 
     static_inputs: int = 7  # Number of static inputs always present in the bulk tensor
-
-    # Deprecated attributes, which are now attributes of the current batch
-    num_q_tokens = _deprecated_batch_attribute("num_q_tokens", "num_q_tokens")
-    max_kv_read = _deprecated_batch_attribute("max_kv_read", "max_kv_read")
-    use_block_table = _deprecated_batch_attribute("use_block_table", "use_block_table")
-    requests_in_batch = _deprecated_batch_attribute("requests_in_batch", "requests")
-    num_request_in_batch = _deprecated_batch_attribute("num_request_in_batch", "len")
 
     def __init__(
         self,
@@ -139,10 +113,15 @@ class ContinuousBatchingIOs:
         self.max_requests_per_batch = continuous_batching_config.max_requests_per_batch
         self.return_logprobs = continuous_batching_config.return_logprobs
         # Setup input-related accumulators
-        self.current_batch = ScheduledBatch([], False, 0, 0)
+        self.num_q_tokens = 0  # number of query tokens in the batch. Can be padded.
+        self.max_kv_read = 0  # number of KV tokens read from cache (maxed across all groups). Can be padded.
+        self.num_request_in_batch = 0
         self.true_read_sizes = [0 for _ in cache.cache_allocators]
         self.true_write_sizes = [0 for _ in cache.cache_allocators]
+        self.use_block_table = False  # True if the batch reads and writes the cache through the block table
+        self.use_padding = False  # True if the batch is padded, ie. if its kind uses CUDA graphs or compile
         # Setup other accumulators
+        self.requests_in_batch: list[FutureRequestState] = []
         self.req_id_to_new_token_position: dict[str, int] = {}  # only used for async API
         self.graphs: CudaGraphBuffer = CudaGraphBuffer()
         # Setup static tensors
@@ -261,9 +240,13 @@ class ContinuousBatchingIOs:
         self, other: "ContinuousBatchingIOs", stream: torch.cuda.Stream, non_blocking: bool = False
     ) -> None:
         # Transfer accumulators
-        other.current_batch = self.current_batch
+        other.num_q_tokens = self.num_q_tokens
+        other.max_kv_read = self.max_kv_read
+        other.num_request_in_batch = self.num_request_in_batch
         other.true_read_sizes = self.true_read_sizes[:]
         other.true_write_sizes = self.true_write_sizes[:]
+        other.use_block_table = self.use_block_table
+        other.use_padding = self.use_padding
         # Transfer scalar attributes
         other.total_seqlen_q = self.total_seqlen_q
         other.total_seqlen_k = dict(self.total_seqlen_k)
@@ -273,12 +256,12 @@ class ContinuousBatchingIOs:
         with stream_context(stream):
             other._bulk_input_tensor.copy_(self._bulk_input_tensor, non_blocking=non_blocking)  # fast bulk transfer
             # Only transfer the block table if the batch uses it
-            if self.current_batch.use_block_table:
+            if self.use_block_table:
                 other.block_table.copy_(self.block_table, non_blocking=non_blocking)
             # Otherwise, we transfer the write indices (and read indices if the batch uses any cache reads)
             else:
                 other.write_index_storage.copy_(self.write_index_storage, non_blocking=non_blocking)
-                if self.current_batch.max_kv_read > 0:
+                if self.max_kv_read > 0:
                     other.read_index_storage.copy_(self.read_index_storage, non_blocking=non_blocking)
             # Transfer the attention masks if needed
             if self.attention_mask is not None and other.attention_mask is not None:
@@ -292,14 +275,9 @@ class ContinuousBatchingIOs:
         is requested, the entire tensor storage is reset.
         """
         # Compute the slice to reset
-        if full_reset:
-            q_len = self.write_index_storage.size(-1)
-            kv_len = self.read_index_storage.size(-1)
-            b_size = self.max_requests_per_batch + 1
-        else:
-            q_len = self.current_batch.num_q_tokens
-            kv_len = self.current_batch.max_kv_read
-            b_size = self._get_num_sequences()
+        q_len = self.write_index_storage.size(-1) if full_reset else self.num_q_tokens
+        kv_len = self.read_index_storage.size(-1) if full_reset else self.max_kv_read
+        b_size = self.max_requests_per_batch + 1 if full_reset else min(self.num_q_tokens, self.max_requests_per_batch)
 
         # Reset the attributes part of the bulk input tensor in one kernel
         self._bulk_input_tensor[: self.static_inputs, : q_len + 1].zero_()
@@ -325,7 +303,7 @@ class ContinuousBatchingIOs:
             self.numpy_block_table[:, :b_size] = -1
             self._reset_read_and_write_indices(q_len, kv_len)
         # If this is not a full reset, and we are going to use the block table, we only reset it
-        elif self.current_batch.use_block_table:
+        elif self.use_block_table:
             self.numpy_block_table[:, :b_size] = -1
         # Otherwise, the read and write indices are the ones used, so we reset them
         else:
@@ -340,7 +318,7 @@ class ContinuousBatchingIOs:
     def reset(self) -> None:
         """Reset all relevant states for a new generation loop."""
         self._reset_static_tensors(full_reset=True)
-        self.current_batch = ScheduledBatch(requests=[], use_block_table=False, num_q_tokens=0, max_kv_read=0)
+        self.requests_in_batch = []
         self.req_id_to_new_token_position = {}
         if self.compute_stream is not None:
             self.compute_stream.synchronize()
@@ -360,17 +338,23 @@ class ContinuousBatchingIOs:
             self.compute_stream.synchronize()
 
     def prepare_batch_update(self) -> tuple[list[FutureRequestState], list[int], list[float] | None]:
-        new_tokens = self.output_ids[0, : len(self.current_batch)].tolist()
+        new_tokens = self.output_ids[0, : self.num_request_in_batch].tolist()
         # If logprobs are generated, we retrieve them from the output tensor and cast them to the right dtype
         if self.return_logprobs:
-            logprobs = self.output_ids[1, : len(self.current_batch)].view(dtype=torch.float32).tolist()
+            logprobs = self.output_ids[1, : self.num_request_in_batch].view(dtype=torch.float32).tolist()
         # Otherwise, we can return an empty list because they won't be used
         else:
             logprobs = None
-        return self.current_batch.requests, new_tokens, logprobs
+        return self.requests_in_batch, new_tokens, logprobs
 
     def prepare_batch_tensors(
-        self, batch: ScheduledBatch, logits_processors: ContinuousBatchingLogitsProcessorList
+        self,
+        requests_in_batch: list[FutureRequestState],
+        logits_processors: ContinuousBatchingLogitsProcessorList,
+        use_block_table: bool,
+        num_q_tokens: int,
+        max_kv_read: int,
+        use_padding: bool,
     ) -> None:
         """Prepare tensors and metadata for the next model forward pass, using the given requests as data. This method:
 
@@ -383,11 +367,17 @@ class ContinuousBatchingIOs:
         This method also modifies the `position_offset` attribute of each request to track progress and adds a
         temporary token at the end of the requests for which there will a new token.
         """
-        if batch.is_empty:
+        # Keep track of this requests in the batch, which will be useful to update the batch later
+        if not requests_in_batch:
             raise ValueError("No requests in batch")
 
-        # Keep track of the batch, which is used to build the model kwargs and to update the requests later
-        self.current_batch = batch
+        # Determine if the block table is used before we start to prepare the batch, to avoid useless preparation
+        self.use_block_table = use_block_table and self.block_table.numel() > 0
+        # Memoize the length of Q and KV
+        self.num_q_tokens = num_q_tokens
+        self.max_kv_read = 0 if self.use_block_table else max_kv_read  # The block table reads no KV
+        self.num_request_in_batch = len(requests_in_batch)
+        self.use_padding = use_padding
         # Reset the static storage that is going to be used for the next batch
         self._reset_static_tensors()
 
@@ -395,6 +385,7 @@ class ContinuousBatchingIOs:
         num_attn_types = len(self.cache.cache_allocators)
         self.true_read_sizes = [0 for _ in range(num_attn_types)]
         self.true_write_sizes = [0 for _ in range(num_attn_types)]
+        self.requests_in_batch = []
         self.req_id_to_new_token_position = {}
 
         # Prepare accumulators. For batches with no past cache to read, we leave read_index empty: the cache.update
@@ -405,10 +396,10 @@ class ContinuousBatchingIOs:
         logits_indices = []
         cumulative_seqlens_k = {layer_type: [0] for layer_type in self.cumulative_seqlens_k.keys()}
         write_index = [[] for _ in range(num_attn_types)]
-        read_index = None if self.current_batch.max_kv_read == 0 else [[] for _ in range(num_attn_types)]
+        read_index = None if self.max_kv_read == 0 else [[] for _ in range(num_attn_types)]
 
         # Go through all the requests in the batch
-        for i, future_state in enumerate(batch.requests):
+        for i, future_state in enumerate(requests_in_batch):
             # First we retrieve the lengths related to the request
             state = future_state.state
             past_length = state.position_offset
@@ -431,7 +422,7 @@ class ContinuousBatchingIOs:
 
             # We extend the read and write indices for the cache, or fill the block table if the kernel can read and
             # write the cache itself
-            if self.current_batch.use_block_table:
+            if self.use_block_table:
                 self.cache.fill_block_table(state.request_id, past_length, query_length, self.numpy_block_table[:, i])
             else:
                 self.cache.extend_read_and_write_indices(
@@ -444,9 +435,11 @@ class ContinuousBatchingIOs:
                 state.tokens_to_process = [TMP_TOKEN_ID]
                 self.req_id_to_new_token_position[state.request_id] = logits_indices[-1]
 
+            self.requests_in_batch.append(future_state)
+
         # Also prepare the tensor arguments for the logits processors
         logits_processors.prepare_tensor_args(
-            requests_in_batch=batch.requests,
+            requests_in_batch=requests_in_batch,
             arg_storage=self._bulk_input_tensor[self.static_inputs :],
         )
 
@@ -467,9 +460,9 @@ class ContinuousBatchingIOs:
                 )
 
         # If there is padding, we need to make sure the cumulative_seqlens and total_seqlen are coherent
-        if self.current_batch.is_padded:
-            num_sequences_in_next_batch = self._get_num_sequences()
-            fake_sequences = num_sequences_in_next_batch - len(self.current_batch)
+        if use_padding:
+            num_sequences_in_next_batch = self._get_num_sequences(use_padding=use_padding)
+            fake_sequences = num_sequences_in_next_batch - self.num_request_in_batch
             cumulative_seqlens_q.extend(repeat(self.total_seqlen_q, fake_sequences))
             # k will be padded in its own loop to avoid multiple loops
         else:
@@ -493,7 +486,7 @@ class ContinuousBatchingIOs:
             self.cumulative_seqlens_k[layer_type][: len(layer_type_seqlens_k)] = to_tensor(layer_type_seqlens_k)
 
         # If we are not using the block table, we populate the write indices (and maybe the read indices)
-        if not self.current_batch.use_block_table:
+        if not self.use_block_table:
             to_index_tensor = partial(torch.tensor, dtype=torch.int64, device=self.device)
             for i, group_write_indices in enumerate(write_index):
                 self.write_index_storage[i, : len(group_write_indices)] = to_index_tensor(group_write_indices)
@@ -504,22 +497,23 @@ class ContinuousBatchingIOs:
                     self.true_read_sizes[i] = len(group_read_indices)
         # Otherwise, if the numpy block table is not a view of the block table tensor, copy the array into the tensor
         elif self.device.type != "cpu":
-            b_size = self._get_num_sequences()
+            b_size = min(self.num_q_tokens, self.max_requests_per_batch)
             tensor_view = torch.from_numpy(self.numpy_block_table[:, :b_size])
             self.block_table[:, :b_size].copy_(tensor_view)
 
-    def _get_num_sequences(self) -> int:
+    def _get_num_sequences(self, use_padding: bool) -> int:
         """Get the number of sequences for the current batch, accounting for padding if there is any."""
-        if self.current_batch.is_padded:
-            return min(self.current_batch.num_q_tokens, self.max_requests_per_batch)
-        return len(self.current_batch)
+        if use_padding:
+            return min(self.num_q_tokens, self.max_requests_per_batch)
+        return self.num_request_in_batch
 
     def get_model_kwargs(self) -> PagedAttentionArgs:
         """Get model keyword arguments for the current batch, eventually padding the query dimension and KV dimensions
         if the batch is padded. The padding is only useful if we want static shapes, like when using cuda graphs."""
-        q_size = self.current_batch.num_q_tokens
-        kv_size = self.current_batch.max_kv_read + self.current_batch.num_q_tokens
-        num_sequences = self._get_num_sequences()
+        use_padding = self.use_padding
+        q_size = self.num_q_tokens
+        kv_size = self.max_kv_read + self.num_q_tokens
+        num_sequences = self._get_num_sequences(use_padding=use_padding)
 
         # Prepare the kwargs, the attributes that are either tensors or dict of tensors are initialized to empty dicts.
         kwargs = PagedAttentionArgs(
@@ -535,19 +529,19 @@ class ContinuousBatchingIOs:
             read_index=[],
             write_index=[],
             cache=self.cache,
-            block_table=self.block_table[:, :num_sequences] if self.current_batch.use_block_table else None,
+            block_table=self.block_table[:, :num_sequences] if self.use_block_table else None,
             use_cache=False,
             is_causal=self.attention_mask is None,  # False for SDPA and eager, True for flash
         )
 
         # If there is padding, the max lengths are padded too, because they are part of the graph key
-        if self.current_batch.is_padded:
+        if use_padding:
             # For varlen batches, we pad max_length_q to q_size = sum(query_lengths) >= max_length_q
             if self.max_length_q > 1:
                 self.max_length_q = q_size
             # If the block table is not used, max_length_k is padded to a power of 4, to lower the number of graphs. It
             # sizes the kernel's work split, not the KV gathered from the cache, so it is padded more coarsely
-            if not self.current_batch.use_block_table:
+            if not self.use_block_table:
                 self.max_length_k = {
                     layer_type: pad_to_pow4(self.max_length_k[layer_type], self.cache.max_tokens_read, 1024)
                     for layer_type in self.max_length_k.keys()
@@ -555,26 +549,25 @@ class ContinuousBatchingIOs:
 
         # When using block table, max_length_q and max_length_k are not used by flash_attn_with_kvcache, so we set them
         # to constant `1` to avoid dynamo guards on these changing integer values. This applies throughout this method.
-        kwargs["max_length_q"] = 1 if self.current_batch.use_block_table else self.max_length_q
+        kwargs["max_length_q"] = 1 if self.use_block_table else self.max_length_q
 
         # For the attributes that are lists of tensors, we construct list of tensor references
         for i in range(len(self.cache.cache_allocators)):
-            write_index_size = q_size if self.current_batch.is_padded else self.true_write_sizes[i]
+            write_index_size = q_size if use_padding else self.true_write_sizes[i]
             kwargs["write_index"].append(self.write_index_storage[i, :write_index_size])
             # If there is no cache to read, pass a list of empty tensors so `cache.update` uses the write-only fast path
-            if self.current_batch.max_kv_read == 0:
+            if self.max_kv_read == 0:
                 read_index_size = 0
             else:
-                read_index_size = kv_size if self.current_batch.is_padded else self.true_read_sizes[i]
+                read_index_size = kv_size if use_padding else self.true_read_sizes[i]
             kwargs["read_index"].append(self.read_index_storage[i, :read_index_size])
 
         # For the attributes that are dict of tensors, we first fill the dict with the actual values
         for layer_type, seqlens_k in self.cumulative_seqlens_k.items():
             kwargs["cu_seq_lens_k"][layer_type] = seqlens_k[: num_sequences + 1]
-            max_length_k = 1 if self.current_batch.use_block_table else self.max_length_k[layer_type]
-            kwargs["max_length_k"][layer_type] = max_length_k
+            kwargs["max_length_k"][layer_type] = 1 if self.use_block_table else self.max_length_k[layer_type]
             if self.attention_mask is not None:
-                k_len = kv_size if self.current_batch.is_padded else self.total_seqlen_k[layer_type]
+                k_len = kv_size if use_padding else self.total_seqlen_k[layer_type]
                 kwargs["attention_mask"][layer_type] = self.attention_mask[layer_type][..., :q_size, :k_len]
 
         # The masking utils expect a single tensor if the model has only one layer type
@@ -592,12 +585,11 @@ class ContinuousBatchingIOs:
     def _get_graph_key(self) -> tuple[int, ...]:
         """Returns the key for the CUDA graph used for the current batch. Since the key includes `max_length_q`, the
         varlen and decode batches can never be mixed up."""
-        key = (self.current_batch.num_q_tokens, self.max_length_q)
-        #  If the batch uses a block table, since there is no KV index, this is enough
-        if self.current_batch.use_block_table:
-            return key
-        # Otherwise, we need to add the max KV read and the max length of each KV type
-        return key + (self.current_batch.max_kv_read, *self.max_length_k.values())
+        # Keys for batches using the block table, which reads no KV
+        if self.use_block_table:
+            return (self.num_q_tokens, self.max_length_q)
+        # Keys for batches without the block table
+        return (self.num_q_tokens, self.max_length_q, self.max_kv_read, *self.max_length_k.values())
 
     def get_graph(self, prefix: str = "") -> torch.cuda.CUDAGraph | None:
         key = self._get_graph_key()
@@ -767,10 +759,18 @@ class ContinuousBatchingAsyncIOs:
 
     # The prepare_batch_tensor method also has to prepare the carry over ids
     def prepare_batch_tensors(
-        self, batch: ScheduledBatch, logits_processors: ContinuousBatchingLogitsProcessorList
+        self,
+        requests_in_batch: list[FutureRequestState],
+        logits_processors: ContinuousBatchingLogitsProcessorList,
+        use_block_table: bool,
+        num_q_tokens: int,
+        max_kv_read: int,
+        use_padding: bool,
     ) -> None:
         io_pair = self.io_pairs[self.current_pair]
-        io_pair.host_io.prepare_batch_tensors(batch, logits_processors)
+        io_pair.host_io.prepare_batch_tensors(
+            requests_in_batch, logits_processors, use_block_table, num_q_tokens, max_kv_read, use_padding
+        )
         io_pair.host_io.carry_over_ids.copy_(self.infer_carry_over_ids())
 
     def infer_carry_over_ids(self) -> torch.Tensor:
@@ -843,8 +843,8 @@ class ContinuousBatchingAsyncIOs:
 
     # Same as above, this is called during compute, so the batch being computed is the one in the device IO
     @property
-    def current_batch(self) -> ScheduledBatch:
-        return self.io_pairs[self.current_pair].device_io.current_batch
+    def use_padding(self) -> bool:
+        return self.io_pairs[self.current_pair].device_io.use_padding
 
     def get_graph(self) -> torch.cuda.CUDAGraph | None:
         prefix = f"(IO {self.current_pair})"
