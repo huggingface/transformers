@@ -6230,6 +6230,41 @@ class GenerationIntegrationTests(unittest.TestCase):
         assisted = model.generate(input_ids, assistant_model=assistant_model, **kwargs)
         torch.testing.assert_close(torch.stack(assisted.logits), torch.stack(greedy.logits))
 
+    @parameterized.expand([True, False])
+    def test_output_num_accepted_tokens(self, return_dict_in_generate: bool):
+        """Test the `output_num_accepted_tokens` flag, and the fact that it works independently of `return_dict_in_generate`"""
+        config = LlamaConfig(vocab_size=100, hidden_size=32, intermediate_size=32, num_hidden_layers=2)
+        model = LlamaForCausalLM(config).eval()
+        assistant = copy.deepcopy(model).eval()
+        assistant.generation_config.num_assistant_tokens = 4
+        assistant.generation_config.assistant_confidence_threshold = 0.0
+
+        prompt = torch.tensor([[1, 11, 12, 13, 14, 15, 16, 17]])
+        kwargs = {
+            "assistant_model": assistant,
+            "max_new_tokens": 8,
+            "do_sample": False,
+            "return_dict_in_generate": return_dict_in_generate,
+        }
+
+        baseline = model.generate(prompt, **kwargs)
+        subject, num_accepted_tokens = model.generate(prompt, output_num_accepted_tokens=True, **kwargs)
+
+        # Make sure it's correct
+        if return_dict_in_generate:
+            self.assertTrue((baseline.sequences == subject.sequences).all())
+        else:
+            self.assertTrue((baseline == subject).all())
+        # Make sure we gathered correctly
+        self.assertTrue(isinstance(num_accepted_tokens, list))
+        self.assertTrue(all(isinstance(x, int) and 0 <= x <= 4 for x in num_accepted_tokens))
+
+        # Make sure that when we don't pass the flag, we do not get an additional output
+        output = model.generate(prompt, output_num_accepted_tokens=False, **kwargs)
+        self.assertIs(type(output), type(baseline))
+        output = model.generate(prompt, **kwargs)
+        self.assertIs(type(output), type(baseline))
+
 
 @require_torch
 class TokenHealingTestCase(unittest.TestCase):
