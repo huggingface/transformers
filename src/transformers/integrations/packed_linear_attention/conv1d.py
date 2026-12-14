@@ -45,9 +45,15 @@ def packed_causal_conv1d_forward(
         raise ValueError("`cu_seq_lens_q` is required for packed-sequence convolution.")
     conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx, kwargs=kwargs) if cache is not None else None
 
-    # If some prompts have more than one token, use the varlen path
+    # If some prompts have more than one token, use the varlen path. [scratch] On CUDA with a paged cache, two Triton
+    # kernels convolve and update the states in place
     if max_length_q != 1:
-        out = conv1d_and_update_varlen(
+        varlen_conv = conv1d_and_update_varlen
+        if hidden_states.is_cuda and conv_state is not None and kwargs.get("read_index") is not None:
+            from ._triton_conv_varlen import conv1d_varlen_inplace
+
+            varlen_conv = conv1d_varlen_inplace
+        out = varlen_conv(
             hidden_states[0],
             conv1d.weight.squeeze(1),
             conv1d.bias,
