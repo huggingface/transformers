@@ -92,11 +92,12 @@ PROCESSOR_KWARGS = {
     "fade_in_duration": 0.0,
 }
 # The placeholders take the tokenizer's first reserved control tokens (special pieces that text never produces, unused
-# by the runtime), renamed: the first audio position, the voice frames and the audio latents.
+# by the runtime), renamed: the first audio position, the voice frames and the audio latents. Some packages carry a
+# leading NUL in the content of these and of the other special pieces.
 RESERVED_TOKENS = {
-    "\x00<|c000|>": AUDIO_BOS_TOKEN,
-    "\x00<|c001|>": AUDIO_PROMPT_TOKEN,
-    "\x00<|c002|>": AUDIO_LATENT_TOKEN,
+    "<|c000|>": AUDIO_BOS_TOKEN,
+    "<|c001|>": AUDIO_PROMPT_TOKEN,
+    "<|c002|>": AUDIO_LATENT_TOKEN,
 }
 
 # The transformers format sits next to Gradium's runtime package: the runtime's `config.json` gets the transformers
@@ -378,16 +379,19 @@ def convert_tokenizer(model_dir: Path, output_dir: Path) -> dict[str, int]:
     shutil.copy(model_dir / "tokenizer.json", output_dir / "tokenizer.json")
     tokenizer = json.loads((model_dir / "tokenizer.json").read_text())
     for token in tokenizer["added_tokens"]:
-        token["content"] = RESERVED_TOKENS.get(token["content"], token["content"])
+        token["content"] = RESERVED_TOKENS.get(token["content"].removeprefix("\x00"), token["content"])
     for piece in tokenizer["model"]["vocab"]:
-        piece[0] = RESERVED_TOKENS.get(piece[0], piece[0])
+        piece[0] = RESERVED_TOKENS.get(piece[0].removeprefix("\x00"), piece[0])
     backend = Tokenizer.from_str(json.dumps(tokenizer))
     letters = "".join(sorted(c for c in {c for piece in backend.get_vocab() for c in piece} if c.upper() != c))
     backend.normalizer = normalizers.Sequence([*build_normalizer(letters), backend.normalizer])
     backend.save(str(output_dir / TRANSFORMERS_TOKENIZER_FILE))
 
-    # The checkpoint's special pieces carry a leading NUL in their content.
-    special = {piece: f"\x00{piece}" for piece in ("<unk>", "<s>", "</s>", "<pad>")}
+    # with the leading NUL of their content, if any
+    vocab = backend.get_vocab()
+    special = {
+        piece: f"\x00{piece}" if f"\x00{piece}" in vocab else piece for piece in ("<unk>", "<s>", "</s>", "<pad>")
+    }
     tokenizer_config = {
         "tokenizer_class": "TokenizersBackend",
         "fast_tokenizer_files": [TRANSFORMERS_TOKENIZER_FILE],
@@ -409,7 +413,7 @@ def convert_tokenizer(model_dir: Path, output_dir: Path) -> dict[str, int]:
         },
     }
     (output_dir / "tokenizer_config.json").write_text(json.dumps(tokenizer_config, indent=2) + "\n")
-    return backend.get_vocab()
+    return vocab
 
 
 def load_voice(model_dir: Path) -> torch.Tensor:
