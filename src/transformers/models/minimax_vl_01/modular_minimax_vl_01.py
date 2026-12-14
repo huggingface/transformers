@@ -557,8 +557,10 @@ class MiniMaxVL01MultiModalProjector(LlavaNextMultiModalProjector):
 class MiniMaxVL01PreTrainedModel(LlavaNextPreTrainedModel):
     _no_split_modules = ["MiniMaxVL01TextDecoderLayer"]
     _can_compile_fullgraph = False
-    # The checkpoint's custom CLIP omits the final pooling LayerNorm, which is unused because VL-01 consumes hidden states.
     _keys_to_ignore_on_load_missing = [
+        # MiniMax computes these buffers from the text config when initializing the attention layers.
+        r"(?:model\.)?language_model\.layers\.\d+\.self_attn\.(slope_rate|query_decay|key_decay|diagonal_decay)$",
+        # The checkpoint's CLIP omits the pooling LayerNorm. VL-01 consumes the encoder hidden states.
         r"(?:model\.)?vision_tower\.post_layernorm\.(weight|bias)",
     ]
 

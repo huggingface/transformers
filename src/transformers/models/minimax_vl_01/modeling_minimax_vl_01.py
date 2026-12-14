@@ -152,24 +152,16 @@ class MiniMaxVL01TextLightningAttention(nn.Module):
         slope_rate = self.get_slope_rate()
         query_decay, key_decay, diagonal_decay = self.decay_factors(slope_rate)
 
-        self.slope_rate = nn.Buffer(slope_rate, persistent=False)
-        self.query_decay = nn.Buffer(query_decay, persistent=False)
-        self.key_decay = nn.Buffer(key_decay, persistent=False)
-        self.diagonal_decay = nn.Buffer(diagonal_decay, persistent=False)
+        self.slope_rate = nn.Buffer(slope_rate)
+        self.query_decay = nn.Buffer(query_decay)
+        self.key_decay = nn.Buffer(key_decay)
+        self.diagonal_decay = nn.Buffer(diagonal_decay)
 
         self.layer_type = config.layer_types[layer_idx]
 
-    def _apply(self, fn, recurse=True):
-        super()._apply(fn, recurse=recurse)
-        # Restore FP32 values after a dtype cast; device-only moves already preserve their precision.
-        if self.slope_rate.dtype != torch.float32:
-            self.slope_rate = self.get_slope_rate(device=self.slope_rate.device)
-            self.query_decay, self.key_decay, self.diagonal_decay = self.decay_factors(self.slope_rate)
-        return self
-
     def get_slope_rate(self, device=None):
         base = 1 / (2 ** (8 / self.num_attention_heads))
-        exponent = torch.arange(self.num_attention_heads, dtype=torch.float32, device=device) + 1
+        exponent = torch.arange(self.num_attention_heads, device=device) + 1
         factor = 1 - self.layer_idx / max(self.num_hidden_layers - 1, 1) + 1e-5
 
         rate = base**exponent
@@ -179,7 +171,7 @@ class MiniMaxVL01TextLightningAttention(nn.Module):
         return rate
 
     def decay_factors(self, slope_rate):
-        block_size_range = torch.arange(self.block_size, dtype=torch.float32, device=slope_rate.device) + 1
+        block_size_range = torch.arange(self.block_size, device=slope_rate.device) + 1
 
         query_decay = torch.exp(-slope_rate * block_size_range[:, None])
         key_decay = torch.exp(-slope_rate * (self.block_size - block_size_range[:, None]))
@@ -229,7 +221,7 @@ class MiniMaxVL01TextLightningAttention(nn.Module):
                 self.head_dim,
                 self.head_dim,
                 device=value_states.device,
-                dtype=torch.float32,
+                dtype=value_states.dtype,
             )
 
             attn_output = []
@@ -248,29 +240,23 @@ class MiniMaxVL01TextLightningAttention(nn.Module):
                 block_decay = torch.exp(-self.slope_rate * current_block_size)
 
                 # intra: ( Q @ K.T ) @ V -> QK * V
-                attn_weights_intra = torch.matmul(current_query_states, current_key_states.transpose(-1, -2)).float()
-                attn_output_intra = torch.matmul(
-                    attn_weights_intra * current_diagonal_decay, current_value_states.float()
-                )
+                attn_weights_intra = torch.matmul(current_query_states, current_key_states.transpose(-1, -2))
+                attn_output_intra = torch.matmul(attn_weights_intra * current_diagonal_decay, current_value_states)
 
                 # inter: Q @ ( K.T @ V ) -> Q * KV
-                attn_output_inter = torch.matmul(
-                    current_query_states * current_query_decay, attn_weights_inter.float()
-                )
+                attn_output_inter = torch.matmul(current_query_states * current_query_decay, attn_weights_inter)
 
                 # final attention output
-                current_attn_output = (attn_output_inter + attn_output_intra).to(query_states.dtype)
+                current_attn_output = attn_output_inter + attn_output_intra
                 attn_output.append(current_attn_output)
 
                 # calculate attn_weights_inter for next block or cache
                 next_attn_weights_inter = torch.matmul(
-                    (current_key_states * current_key_decay).transpose(-1, -2).to(current_value_states.dtype),
-                    current_value_states,
+                    (current_key_states * current_key_decay).transpose(-1, -2), current_value_states
                 )
-                attn_weights_inter = attn_weights_inter.float() * block_decay + next_attn_weights_inter
+                attn_weights_inter = attn_weights_inter * block_decay + next_attn_weights_inter
 
         else:
-            attn_weights_inter = attn_weights_inter.float()
             ratio = torch.exp(-self.slope_rate)
             attn_output = []
             for i in range(seq_len):
@@ -280,7 +266,7 @@ class MiniMaxVL01TextLightningAttention(nn.Module):
 
                 current_attn_weights_inter = torch.matmul(current_key_states.transpose(-1, -2), current_value_states)
                 attn_weights_inter = ratio * attn_weights_inter + current_attn_weights_inter
-                current_attn_output = torch.matmul(current_query_states, attn_weights_inter.to(query_states.dtype))
+                current_attn_output = torch.matmul(current_query_states, attn_weights_inter)
 
                 attn_output.append(current_attn_output)
 
@@ -783,8 +769,10 @@ class MiniMaxVL01PreTrainedModel(PreTrainedModel):
     _supports_flex_attn = True
     _supports_attention_backend = True
     _no_split_modules = ["MiniMaxVL01TextDecoderLayer"]
-    # The checkpoint's custom CLIP omits the final pooling LayerNorm, which is unused because VL-01 consumes hidden states.
     _keys_to_ignore_on_load_missing = [
+        # MiniMax computes these buffers from the text config when initializing the attention layers.
+        r"(?:model\.)?language_model\.layers\.\d+\.self_attn\.(slope_rate|query_decay|key_decay|diagonal_decay)$",
+        # The checkpoint's CLIP omits the pooling LayerNorm. VL-01 consumes the encoder hidden states.
         r"(?:model\.)?vision_tower\.post_layernorm\.(weight|bias)",
     ]
 
