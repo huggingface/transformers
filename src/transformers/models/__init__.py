@@ -464,8 +464,8 @@ if TYPE_CHECKING:
     from .qwen4 import *
     from .qwen4_exp import *
     from .qwen4_moe import *
-    from .radio import *
     from .qwen_audio_jev import *
+    from .radio import *
     from .rag import *
     from .recurrent_gemma import *
     from .reformer import *
