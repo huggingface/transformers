@@ -119,12 +119,12 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
                 if self.ledger.release(old_block):
                     self.pool.free_blocks(self.index, [old_block])
 
-    def mark_complete_blocks(self, request_id: str, token_ids: list[int], new_new_blocks: int) -> None:
+    def mark_complete_blocks(self, request_id: str, token_ids: list[int], new_new_blocks: int, hash_root: int) -> None:
         """Registers the content hashes of the request's complete blocks, while the request has not wrapped around the
         ring: afterwards its blocks no longer hold the tokens their position in the table stands for."""
         if len(token_ids) > self.ring_size:
             return
-        super().mark_complete_blocks(request_id, token_ids, new_new_blocks)
+        super().mark_complete_blocks(request_id, token_ids, new_new_blocks, hash_root)
 
     def count_shareable_blocks(self, source_request_id: str, past_length: int) -> int:
         """A fork shares the source's blocks only while the source has not wrapped around the ring."""
