@@ -86,7 +86,7 @@ class PromptDepthAnythingConfig(PreTrainedConfig):
     head_in_index: int = -1
     head_hidden_size: int = 32
     depth_estimation_type: str = "relative"
-    max_depth: int | None = 1
+    max_depth: float | None = 1
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""

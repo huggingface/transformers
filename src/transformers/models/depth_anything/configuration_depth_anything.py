@@ -96,7 +96,7 @@ class DepthAnythingConfig(PreTrainedConfig):
     head_in_index: int = -1
     head_hidden_size: int = 32
     depth_estimation_type: str = "relative"
-    max_depth: int | None = 1
+    max_depth: float | None = 1
     min_depth: float = 0.001
     silog_loss_lambda: float = 0.5
     gradient_matching_weight: float = 2.0
