@@ -49,13 +49,13 @@ def flash_supports_head_dims(attn_implementation: str, head_dim: int, v_head_dim
         return major == 9 and (is_deepseek_shape or is_latent_shape)
 
     # FA4 checks head dims on Hopper and Blackwell. Hopper takes any head dims up to 256. Blackwell takes head dims up
-    # to 128, DeepSeek's (192, 128), MLA latents (64, 512), and has dedicated kernels for (256, 256) and (512, 512)
+    # to 128, DeepSeek's (192, 128), and has a dedicated kernel for (256, 256)
     if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
         if major == 9:
             return head_dim <= 256 and v_head_dim <= 256
         if major in (10, 11):
             is_standard_shape = head_dim <= 128 and v_head_dim <= 128
-            is_odd_shape = (head_dim, v_head_dim) in ((192, 128), (64, 512), (256, 256), (512, 512))
+            is_odd_shape = (head_dim, v_head_dim) in ((192, 128), (256, 256))
             return is_standard_shape or is_odd_shape
 
     # Other versions, like FA2, take head dims up to 256 and require the same head dims. FA4 does not check head dims on
