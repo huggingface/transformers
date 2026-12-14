@@ -133,9 +133,7 @@ class IndexedMLACacheAllocator(MLACacheAllocator):
     ) -> None:
         """Initializes the cache allocator for a group of indexed MLA layers, with the parent class arguments."""
         self.index_head_dim = config.index_head_dim
-        super().__init__(
-            index, config, cached_tensor_meta, cache_dtype, page_size, layer_indices, allow_block_sharing
-        )
+        super().__init__(index, config, cached_tensor_meta, cache_dtype, page_size, layer_indices, allow_block_sharing)
         self._last_indices: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def register_cache_tensor(
