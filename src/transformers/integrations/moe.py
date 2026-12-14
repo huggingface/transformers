@@ -627,7 +627,7 @@ def _cuda_strategy(device: torch.device) -> tuple[float, bool]:
     matmul kernel on Hopper and Blackwell datacenter GPUs.
     """
     properties = torch.cuda.get_device_properties(device)
-    bandwidth = 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    bandwidth = 2 * getattr(properties, "memory_clock_rate", 0) * 1e3 * getattr(properties, "memory_bus_width", 0) / 8
     return bandwidth, torch.cuda.get_device_capability(device)[0] in (9, 10)
 
 
@@ -645,7 +645,13 @@ def _rocm_strategy(device: torch.device) -> tuple[float, bool]:
         transfers_per_clock = 16
     elif (9, 4) <= capability < (10, 0):
         transfers_per_clock = 4
-    bandwidth = transfers_per_clock * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    bandwidth = (
+        transfers_per_clock
+        * getattr(properties, "memory_clock_rate", 0)
+        * 1e3
+        * getattr(properties, "memory_bus_width", 0)
+        / 8
+    )
     return bandwidth, False
 
 
