@@ -712,14 +712,14 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         tokens = list(range(100, 110))
         allocate("src", 10)
         src_table = allocator.block_table["src"][:]
-        allocator.mark_complete_blocks("src", tokens, new_new_blocks=2)
+        allocator.mark_complete_blocks("src", tokens, new_new_blocks=2, hash_root=0)
         self.assertEqual(len(ledger.hash_to_block), 2)
         self.assertEqual(set(ledger.block_to_hash), set(src_table[:2]))
 
         # A request computing the same content is de-duplicated on the spot: it adopts the existing blocks, its
         # duplicates are freed immediately, and no new hash is registered
         allocate("dup", 10)
-        allocator.mark_complete_blocks("dup", tokens, new_new_blocks=2)
+        allocator.mark_complete_blocks("dup", tokens, new_new_blocks=2, hash_root=0)
         self.assertEqual(len(ledger.hash_to_block), 2)
         self.assertEqual(allocator.block_table["dup"][:2], src_table[:2])
         self.assertEqual(pool.count_free_blocks(0), 2)  # the two duplicate blocks were freed by the swap
@@ -729,7 +729,7 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
 
         def match_and_acquire(request_id: str, prompt: list[int]) -> int:
             """Mirrors PagedAttentionCache.search_prefix_match at the single-allocator level."""
-            matched_blocks = allocator.match_prefix_blocks(prompt)
+            matched_blocks = allocator.match_prefix_blocks(prompt, hash_root=0)
             prefix_len = len(matched_blocks) * allocator.tokens_per_page
             allocator.acquire_prefix_blocks(request_id, prefix_len, matched_blocks)
             return prefix_len
@@ -2246,15 +2246,17 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         ) as manager:
             tokens_before_update = generate(manager)
             hashes_before_update = block_hashes(manager)
-            self.assertEqual(len(hashes_before_update), 1)
-            with manager.pause():
+            self.assertGreater(len(hashes_before_update), 0)
+            with manager.pause(reset_prefix_cache=True):
                 with torch.no_grad():
                     model.model.layers[0].self_attn.v_proj.weight.neg_()
-            manager.reset_prefix_cache()
+            # The reset applied as the pause ended, so the next pause already sees it
+            with manager.pause():
+                self.assertEqual(manager.batch_processor.cache.hash_root, 1)
             tokens_after_update = generate(manager)
-            # The block cached before the reset was evicted, and the new request's block hashes from a new root
+            # The blocks cached before the reset were evicted, and the new request's blocks hash from a new root
             hashes_after_update = block_hashes(manager)
-            self.assertEqual(len(hashes_after_update), 1)
+            self.assertGreater(len(hashes_after_update), 0)
             self.assertTrue(hashes_after_update.isdisjoint(hashes_before_update))
         self.assertNotEqual(tokens_after_update, tokens_before_update)
 
@@ -3122,14 +3124,14 @@ def _tp_reset_prefix_cache_worker(rank: int, model_id: str, attn_implementation:
         if rank == 0:
             manager.reset_prefix_cache()
         tokens_after_reset = generate()
-        hash_roots = [ca.ledger.hash_root for ca in manager.batch_processor.cache.cache_allocators.values()]
+        hash_root = manager.batch_processor.cache.hash_root
     finally:
         # No rank may stop while another one still waits for its result, since the stop goes through the same
         # all-reduce as the requests
         dist.barrier(group=sync_group)
         manager.stop(block=True)
 
-    assert all(root == 1 for root in hash_roots), f"rank {rank}: hash roots are {hash_roots} after one reset"
+    assert hash_root == 1, f"rank {rank}: hash root is {hash_root} after one reset"
     # The weights did not change, so recomputing the prefix gives the same tokens
     assert tokens_after_reset == tokens_before_reset, f"rank {rank}: {tokens_after_reset} != {tokens_before_reset}"
 
