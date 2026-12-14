@@ -1771,7 +1771,7 @@ def extract_canonical_key(key: str, variants: dict[str, str]):
     canonical = variants.get(leaf) if dot else None
     component = (leaf.removeprefix(canonical) if leaf.startswith(canonical) else leaf) if canonical else ""
     canonical_key = f"{prefix}.{canonical}" if canonical else key
-    return key
+    return canonical_key, component
 
 
 def legacy_quantize(
@@ -1916,7 +1916,7 @@ def convert_and_load_state_dict_in_model(
         renamed_key, source_pattern = rename_source_key(key, [], converters, base_model_prefix, meta_model_state_dict)
         component = ""
         if source_pattern is None:
-            canonical_key = extract_canonical_key(key, variants)
+            canonical_key, component = extract_canonical_key(key, variants)
             # 3. Match at most one WeightConverter + adjust `base_model_prefix`
             renamed_key, source_pattern = rename_source_key(
                 canonical_key, [], converters, base_model_prefix, meta_model_state_dict
@@ -1939,18 +1939,6 @@ def convert_and_load_state_dict_in_model(
 
         meta_key = resolved if resolved in meta_model_state_dict else renamed_key
 
-        # TODO: this should be nuked
-        if (
-            renamed_key not in meta_model_state_dict
-            and meta_key not in meta_model_state_dict
-            and original_key in meta_model_state_dict
-        ):
-            renamed_key, source_pattern = rename_source_key(
-                original_key, [], [], base_model_prefix=base_model_prefix, meta_state_dict=meta_model_state_dict
-            )
-            component = ""
-            meta_key = renamed_key
-
         # 4. Collect into 3-level converter (`component -> pattern -> list`)
         if meta_key in meta_model_state_dict:
             empty_param = meta_model_state_dict.get(meta_key)
@@ -1966,7 +1954,7 @@ def convert_and_load_state_dict_in_model(
 
             mapping = param_name_to_load[renamed_key]
 
-            needs_quantization = False if has_new_quantizer else hf_quantizer.param_needs_quantization(model, meta_key)
+            needs_quantization = False if (has_new_quantizer or hf_quantizer is None) else hf_quantizer.param_needs_quantization(model, meta_key)
             _dtype = dtype
             if dtype_plan and (matched := dtype_policy_alt.search(meta_key)):
                 _dtype = dtype_plan[dtype_policy_by_group_name[matched.lastgroup]]
