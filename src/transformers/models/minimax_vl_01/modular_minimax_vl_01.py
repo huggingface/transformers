@@ -351,10 +351,7 @@ class MiniMaxVL01ImageProcessor(LlavaNextImageProcessor):
                 resample=resample,
             )
             if do_resize:
-                image_patches = [
-                    patch if patch.shape[-2:] == size_tuple else self.resize(patch, size=size, resample=resample)
-                    for patch in image_patches
-                ]
+                image_patches = [self.resize(patch, size=size, resample=resample) for patch in image_patches]
             stacked_patches = torch.stack(image_patches, dim=1)
             if do_center_crop:
                 stacked_patches = self.center_crop(stacked_patches, crop_size)
