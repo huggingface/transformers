@@ -19,6 +19,7 @@ from transformers import is_torch_available
 from transformers.testing_utils import Expectations, require_torch, require_torch_accelerator, slow, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -41,7 +42,7 @@ class MiniCPM3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MiniCPM3ModelTest(CausalLMModelTest, unittest.TestCase):
+class MiniCPM3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MiniCPM3ModelTester
     model_split_percents = [0.5, 0.7, 0.8]
 

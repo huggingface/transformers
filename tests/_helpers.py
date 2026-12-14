@@ -17,7 +17,7 @@ import copy
 import math
 import random
 from contextlib import contextmanager
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from typing import Any, ClassVar, Protocol
 
 from transformers import PreTrainedConfig, PreTrainedModel, is_torch_available, set_seed
 from transformers.integrations import HfDeepSpeedConfig
@@ -391,12 +391,14 @@ class ModelTesterProtocol(Protocol):
     def prepare_config_and_inputs_for_common(self) -> tuple[PreTrainedConfig, dict[str, Any]]: ...
 
 
-@runtime_checkable
-class ModelTesterHost(Protocol):
+class ModelTesterHost:
     """
-    Contract between the input-agnostic mixins and the class that hosts them (a `unittest.TestCase`
-    composed from `ModelTesterMixin`). Defaults live ONCE in `ModelTesterMixin`; model test files override
-    them as plain class attributes. Nothing is assigned here, so this class can never shadow those defaults.
+    Contract between the input-agnostic mixins and the class that hosts them (a test class composed from
+    `ModelTesterMixin`). Defaults live ONCE in `ModelTesterMixin`; model test files override them as plain
+    class attributes. Nothing is assigned here, so this class can never shadow those defaults.
+
+    This is a plain class on purpose, not a `typing.Protocol`: a protocol gives its subclasses an `__init__`, and
+    pytest doesn't collect test classes with an `__init__` (unless they inherit from `unittest.TestCase`).
     """
 
     # --- Lego constructors, provided by each model's test class ---

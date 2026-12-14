@@ -48,6 +48,7 @@ from ...test_modeling_common import (
     _test_eager_matches_batched_and_grouped_inference,
 )
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -113,7 +114,7 @@ class Inkling2LoopTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Inkling2LoopTextModelTest(CausalLMModelTest, unittest.TestCase):
+class Inkling2LoopTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Inkling2LoopTextModelTester
     # `copy.deepcopy` of the cache layers appended for the loop layers in `forward` fails on export's fake tensors
     test_torch_exportable = False
