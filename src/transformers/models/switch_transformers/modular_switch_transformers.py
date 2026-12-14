@@ -516,9 +516,11 @@ class SwitchTransformersStack(SwitchTransformersPreTrainedModel):
                 cache=cache,
             )
         else:
-            causal_mask = attention_mask[:, None, None, :]
-            causal_mask = causal_mask.to(dtype=inputs_embeds.dtype)
-            causal_mask = (1.0 - causal_mask) * torch.finfo(inputs_embeds.dtype).min
+            causal_mask = create_bidirectional_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+            )
 
         if encoder_attention_mask is not None:
             encoder_attention_mask = create_bidirectional_mask(
