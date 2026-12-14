@@ -30,26 +30,37 @@ def get_target_dtype(query: torch.Tensor, module: torch.nn.Module) -> torch.dtyp
 
 @lru_cache
 @_make_compile_constant
-def _flash_need_head_padding(attn_implementation: str, head_dim: int, v_head_dim: int) -> bool:
-    """Returns True if the flash version needs to pad the value head dim to the query head dim."""
-    # Padding for the values head is never needed if it is already larger than the query head dim
-    if head_dim <= v_head_dim:
+def flash_supports_head_dims(attn_implementation: str, head_dim: int, v_head_dim: int) -> bool:
+    """Returns True if the flash version takes these query and value head dims on the current hardware, mirroring the
+    head dim checks of its kernels in half precision."""
+    # The kernels of all versions take head dims that are multiples of 8
+    if head_dim % 8 or v_head_dim % 8:
         return False
-
+    same_head_dims = head_dim == v_head_dim
     major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
 
-    # FA3 on Hopper accepts a smaller value head dim for some shapes, e.g. DeepSeek's (192, 128)
+    # FA3 takes head dims up to 256. Only Hopper takes a different value head dim, for DeepSeek-like shapes (query in
+    # (128, 192], value in (96, 128]) and MLA latents (query up to 64, value up to 512)
     if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=3):
-        if major == 9:
-            return not ((128 < head_dim <= 192 and 96 < v_head_dim <= 128) or head_dim <= 64)
+        if same_head_dims:
+            return head_dim <= 256
+        is_deepseek_shape = 128 < head_dim <= 192 and 96 < v_head_dim <= 128
+        is_latent_shape = head_dim <= 64 and v_head_dim <= 512
+        return major == 9 and (is_deepseek_shape or is_latent_shape)
 
-    # FA4 supports most different head dims, but on Blackwell a query head dim of 256 or 512 still needs padding
+    # FA4 checks head dims on Hopper and Blackwell. Hopper takes any head dims up to 256. Blackwell takes head dims up
+    # to 128, DeepSeek's (192, 128), MLA latents (64, 512), and has dedicated kernels for (256, 256) and (512, 512)
     if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
+        if major == 9:
+            return head_dim <= 256 and v_head_dim <= 256
         if major in (10, 11):
-            return head_dim in (256, 512)
+            is_standard_shape = head_dim <= 128 and v_head_dim <= 128
+            is_odd_shape = (head_dim, v_head_dim) in ((192, 128), (64, 512), (256, 256), (512, 512))
+            return is_standard_shape or is_odd_shape
 
-    # Other versions, like FA2, require the same head dims
-    return True
+    # Other versions, like FA2, take head dims up to 256 and require the same head dims. FA4 does not check head dims on
+    # other GPUs, so it gets the same rule
+    return same_head_dims and head_dim <= 256
 
 
 def flash_attention_forward(
@@ -97,7 +108,11 @@ def flash_attention_forward(
     # head dim. FA4 supports different head dims for some specific shapes, hence the small (cached) helper
     head_dim, v_head_dim = query.shape[-1], value.shape[-1]
     attn_implementation = module.config._attn_implementation  # type: ignore <- the config is cached on the module
-    pad_value = qv is None and _flash_need_head_padding(attn_implementation, head_dim, v_head_dim)
+    pad_value = (
+        qv is None
+        and head_dim > v_head_dim
+        and not flash_supports_head_dims(attn_implementation, head_dim, v_head_dim)
+    )
     if pad_value:
         value = torch.nn.functional.pad(value, [0, head_dim - v_head_dim])
 
