@@ -80,6 +80,7 @@ from transformers.testing_utils import (
     require_deterministic_for_xpu,
     require_flash_attn,
     require_flash_attn_3,
+    require_flash_linear_attention,
     require_torch_accelerator,
     require_torch_gpu,
     require_torch_multi_accelerator,
@@ -1854,6 +1855,24 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         self._test_continuous_batching_parity(
             model_id="hf-tiny-v2/tiny-random-Qwen3_5ForCausalLM",
             continuous_batching_config=continuous_batching_config,
+            attn_implementation="sdpa",
+        )
+
+    @parameterized.expand(
+        [
+            ("qwen3_next", "hf-tiny-v2/tiny-random-Qwen3NextForCausalLM"),
+            ("granitemoehybrid", "hf-tiny-v2/tiny-random-GraniteMoeHybridForCausalLM"),
+        ]
+    )
+    @require_flash_linear_attention
+    @require_torch_accelerator
+    @slow
+    def test_continuous_batching_linear_attention_models_parity(self, _: str, model_id: str) -> None:
+        """Checks that continuous batching matches `generate` on hybrid models whose linear attention layers take the
+        packed path: the gated delta rule of Qwen3-Next and the Mamba2 scan of Granite-4.0-H."""
+        self._test_continuous_batching_parity(
+            model_id=model_id,
+            continuous_batching_config=ContinuousBatchingConfig(use_cuda_graph=True, use_async_batching=True),
             attn_implementation="sdpa",
         )
 
