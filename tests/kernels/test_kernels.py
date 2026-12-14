@@ -1020,6 +1020,16 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
 class TestKernelMappingDeviceFiltering(TestCasePlus):
     """Test that kernel mappings correctly filter by current device."""
 
+    def test_parameterless_module_uses_its_device(self):
+        model = torch.nn.ModuleList([torch.nn.Identity()]).eval()
+        model.device = torch.device("cuda")
+        backend = get_device_type(model.device)
+        kernel_config = KernelConfig({"RMSNorm": {backend: "kernels-community/liger-kernels:LigerRMSNorm"}})
+
+        kernel_config.create_compatible_mapping(model)
+
+        self.assertIn(Mode.INFERENCE, kernel_config.kernel_mapping["RMSNorm"][backend])
+
     @parameterized.expand([("cuda",), ("rocm",)])
     def test_multi_device_mapping_filters_correctly(self, backend):
         """
