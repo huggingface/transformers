@@ -41,6 +41,20 @@ class DepthAnythingConfig(PreTrainedConfig):
     max_depth (`float`, *optional*):
         The maximum depth to use for the "metric" depth estimation head. 20 should be used for indoor models
         and 80 for outdoor models. For "relative" depth estimation, this value is ignored.
+    min_depth (`float`, *optional*, defaults to 0.001):
+        The minimum valid ground truth depth for the "metric" depth estimation loss. Pixels with a smaller depth are
+        ignored in the loss.
+    silog_loss_lambda (`float`, *optional*, defaults to 0.5):
+        The weight of the subtracted squared mean of the log differences in the scale-invariant log loss. `1.0`
+        makes the loss fully scale-invariant, `0.0` reduces it to the RMSE of the log depths.
+    gradient_matching_weight (`float`, *optional*, defaults to 2.0):
+        The weight of the multi-scale gradient matching term in the "relative" depth estimation loss.
+    gradient_matching_scales (`int`, *optional*, defaults to 4):
+        Number of dyadic scales at which to compute the multi-scale gradient matching term in the "relative" depth
+        estimation loss.
+    trim_fraction (`float`, *optional*, defaults to 0.1):
+        Fraction of valid pixels with the largest absolute errors to exclude per image in the "relative" depth
+        estimation loss.
 
     Example:
 
@@ -83,6 +97,11 @@ class DepthAnythingConfig(PreTrainedConfig):
     head_hidden_size: int = 32
     depth_estimation_type: str = "relative"
     max_depth: int | None = 1
+    min_depth: float = 0.001
+    silog_loss_lambda: float = 0.5
+    gradient_matching_weight: float = 2.0
+    gradient_matching_scales: int = 4
+    trim_fraction: float = 0.1
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""

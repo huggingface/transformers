@@ -38,7 +38,6 @@ if is_vision_available():
 
 
 class DepthAnythingModelTester:
-    # Copied from tests.models.dpt.test_modeling_dpt_auto_backbone.DPTModelTester.__init__
     def __init__(
         self,
         parent,
@@ -58,6 +57,8 @@ class DepthAnythingModelTester:
         reshape_hidden_states=False,
         neck_hidden_sizes=[2, 2],
         fusion_hidden_size=6,
+        depth_estimation_type="metric",
+        max_depth=20,
     ):
         self.parent = parent
         self.batch_size = batch_size
@@ -76,6 +77,8 @@ class DepthAnythingModelTester:
         self.is_training = is_training
         self.neck_hidden_sizes = neck_hidden_sizes
         self.fusion_hidden_size = fusion_hidden_size
+        self.depth_estimation_type = depth_estimation_type
+        self.max_depth = max_depth
         # DPT's sequence length
         self.seq_length = (self.image_size // self.patch_size) ** 2 + 1
 
@@ -98,6 +101,8 @@ class DepthAnythingModelTester:
             patch_size=self.patch_size,
             neck_hidden_sizes=self.neck_hidden_sizes,
             fusion_hidden_size=self.fusion_hidden_size,
+            depth_estimation_type=self.depth_estimation_type,
+            max_depth=self.max_depth,
         )
 
     # Copied from tests.models.dpt.test_modeling_dpt_auto_backbone.DPTModelTester.get_backbone_config
@@ -143,6 +148,7 @@ class DepthAnythingModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Tes
     pipeline_model_mapping = {"depth-estimation": DepthAnythingForDepthEstimation} if is_torch_available() else {}
 
     test_resize_embeddings = False
+    test_all_params_have_gradient = False  # The backbone's mask_token is unused
 
     def setUp(self):
         self.model_tester = DepthAnythingModelTester(self)
@@ -153,6 +159,17 @@ class DepthAnythingModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Tes
             hidden_size=32,
             common_properties=["patch_size"],
         )
+
+    def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
+        inputs_dict = super()._prepare_for_class(inputs_dict, model_class, return_labels=return_labels)
+
+        if return_labels:
+            batch_size, _, height, width = inputs_dict["pixel_values"].shape
+            inputs_dict["labels"] = torch.linspace(
+                0, self.model_tester.max_depth, batch_size * height * width, device=torch_device
+            ).view(batch_size, height, width)
+
+        return inputs_dict
 
     def test_config(self):
         self.config_tester.run_common_tests()
@@ -169,21 +186,46 @@ class DepthAnythingModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Tes
     def test_model_get_set_embeddings(self):
         pass
 
-    @unittest.skip(reason="Training is not yet supported")
-    def test_training(self):
-        pass
+    def test_for_depth_estimation_loss(self):
+        config, pixel_values, _ = self.model_tester.prepare_config_and_inputs()
+        model = DepthAnythingForDepthEstimation(config).to(torch_device).eval()
 
-    @unittest.skip(reason="Training is not yet supported")
-    def test_training_gradient_checkpointing(self):
-        pass
+        with torch.no_grad():
+            predicted_depth = model(pixel_values).predicted_depth
+            labels = predicted_depth / 2
+            labels[:, 0] = 0  # invalid pixels are ignored
+            loss = model(pixel_values, labels=labels).loss
 
-    @unittest.skip(reason="Training is not yet supported")
-    def test_training_gradient_checkpointing_use_reentrant_false(self):
-        pass
+        # Every valid log difference is log(2), so the SiLog loss is log(2) * sqrt(1 - silog_loss_lambda)
+        expected_loss = torch.tensor(2.0, device=torch_device).log() * (1 - config.silog_loss_lambda) ** 0.5
+        torch.testing.assert_close(loss, expected_loss)
 
-    @unittest.skip(reason="Training is not yet supported")
-    def test_training_gradient_checkpointing_use_reentrant_true(self):
-        pass
+    def test_for_relative_depth_estimation_loss(self):
+        config, pixel_values, _ = self.model_tester.prepare_config_and_inputs()
+        config.depth_estimation_type = "relative"
+        model = DepthAnythingForDepthEstimation(config).to(torch_device)
+        self.assertEqual(model.loss_type, "ForRelativeDepthEstimation")
+
+        # Affine-transformed predictions should have zero loss
+        predictions = torch.linspace(0.5, 4.5, 2 * 16 * 16, device=torch_device).view(2, 16, 16)
+        labels = 3.0 * predictions + 5.0
+        labels[:, 0] = 0  # invalid pixels are ignored
+        zero_loss = model.loss_function(predictions, labels)
+        torch.testing.assert_close(zero_loss, torch.tensor(0.0, device=torch_device))
+
+        # All-invalid labels should also return zero loss
+        empty_loss = model.loss_function(predictions, torch.zeros_like(labels))
+        torch.testing.assert_close(empty_loss, torch.tensor(0.0, device=torch_device))
+
+        # End-to-end forward and backward through the model
+        batch_size, _, height, width = pixel_values.shape
+        target_labels = torch.linspace(1.0, 10.0, batch_size * height * width, device=torch_device).view(
+            batch_size, height, width
+        )
+        loss = model(pixel_values, labels=target_labels).loss
+        self.assertGreater(loss.item(), 0.0)
+        loss.backward()
+        self.assertTrue(torch.isfinite(model.head.conv3.weight.grad).all())
 
     @slow
     def test_model_from_pretrained(self):
