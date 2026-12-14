@@ -17,6 +17,10 @@ rendered properly in your Markdown viewer.
 
 # Kolibri 1.1
 
+> [!WARNING]
+> Kolibri 1.1 is now called [Bienenelfe 1.1](./bienenelfe1_1). The Kolibri classes remain so that the
+> checkpoints published as Kolibri 1.1 keep loading.
+
 Kolibri 1.1 is Aleph Alpha's successor to [Kolibri 1](./kolibri1).
 Comparison to Kolibri 1:
 - It keeps the mixture-of-experts layers and the sliding-window attention layers of Kolibri 1.
@@ -33,7 +37,6 @@ The sparse attention is designed as follows:
 The sparse attention keys and values, as well as the routing queries and keys, are rounded to NVFP4.
 
 This is a reference implementation. Sparse layers apply their key selection as an explicit attention mask, so only the eager and SDPA attention implementations are supported, selecting keys costs time and memory quadratic in the prompt length, and every decoding step rescans the whole context. A prefill of about 50k tokens fits on two 180 GB GPUs; 128k tokens does not.
-
 
 ```python
 from transformers import AutoModelForCausalLM, AutoTokenizer

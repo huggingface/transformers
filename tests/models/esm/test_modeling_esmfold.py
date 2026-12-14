@@ -18,10 +18,12 @@ import unittest
 from transformers import EsmConfig, is_torch_available
 from transformers.testing_utils import TestCasePlus, is_flaky, require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -148,7 +150,7 @@ class EsmFoldModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class EsmFoldModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class EsmFoldModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = EsmFoldModelTester
 
     test_mismatched_shapes = False
