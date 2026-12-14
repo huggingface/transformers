@@ -21,6 +21,7 @@ from transformers import (
     MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING,
     AutoModelForVideoClassification,
     VideoMAEImageProcessor,
+    VideoMAEVideoProcessor,
     is_torch_available,
 )
 from transformers.pipelines import VideoClassificationPipeline, pipeline
@@ -28,7 +29,6 @@ from transformers.testing_utils import (
     compare_pipeline_output_to_hub_spec,
     is_pipeline_test,
     nested_simplify,
-    require_av,
     require_torch,
     require_torchcodec,
     require_torchvision,
@@ -58,11 +58,18 @@ class VideoProcessorBackendTests(unittest.TestCase):
             classifier = pipeline("video-classification", model=model, video_processor=processor, device="cpu")
         self.assertIs(classifier.video_processor, processor)
 
+    def test_image_processor_only_raises(self):
+        model = VJEPA2ForVideoClassification(VJEPA2ModelTester(self).get_config()).eval()
+        image_processor = VideoMAEImageProcessor(size={"shortest_edge": 10}, crop_size={"height": 10, "width": 10})
+        with self.assertRaises(ValueError):
+            VideoClassificationPipeline(model=model, image_processor=image_processor, device="cpu")
+
 
 @is_pipeline_test
 @require_torch
 @require_vision
-@require_av
+@require_torchvision
+@require_torchcodec
 class VideoClassificationPipelineTests(unittest.TestCase):
     model_mapping = MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING
     example_video_filepath = None
@@ -82,6 +89,7 @@ class VideoClassificationPipelineTests(unittest.TestCase):
         image_processor=None,
         feature_extractor=None,
         processor=None,
+        video_processor=None,
         dtype="float32",
     ):
         self._load_dataset()
@@ -91,6 +99,7 @@ class VideoClassificationPipelineTests(unittest.TestCase):
             feature_extractor=feature_extractor,
             image_processor=image_processor,
             processor=processor,
+            video_processor=video_processor,
             dtype=dtype,
             top_k=2,
         )
@@ -115,7 +124,6 @@ class VideoClassificationPipelineTests(unittest.TestCase):
             for element in outputs:
                 compare_pipeline_output_to_hub_spec(element, VideoClassificationOutputElement)
 
-    @require_torchcodec
     def test_vjepa2_uses_configured_frame_count(self):
         self._load_dataset()
         config = VJEPA2ModelTester(self).get_config()
@@ -129,11 +137,11 @@ class VideoClassificationPipelineTests(unittest.TestCase):
     @require_torch
     def test_small_model_pt(self):
         small_model = "hf-internal-testing/tiny-random-VideoMAEForVideoClassification"
-        small_feature_extractor = VideoMAEImageProcessor(
+        small_video_processor = VideoMAEVideoProcessor(
             size={"shortest_edge": 10}, crop_size={"height": 10, "width": 10}
         )
         video_classifier = pipeline(
-            "video-classification", model=small_model, feature_extractor=small_feature_extractor, frame_sampling_rate=4
+            "video-classification", model=small_model, video_processor=small_video_processor, frame_sampling_rate=4
         )
 
         video_file_path = hf_hub_download(repo_id="nateraw/video-demo", filename="archery.mp4", repo_type="dataset")
@@ -168,13 +176,13 @@ class VideoClassificationPipelineTests(unittest.TestCase):
         small_model = AutoModelForVideoClassification.from_pretrained(
             "hf-internal-testing/tiny-random-VideoMAEForVideoClassification"
         )
-        small_image_processor = VideoMAEImageProcessor(
+        small_video_processor = VideoMAEVideoProcessor(
             size={"shortest_edge": 10}, crop_size={"height": 10, "width": 10}
         )
         classifier = pipeline(
             "video-classification",
             model=small_model,
-            image_processor=small_image_processor,
+            video_processor=small_video_processor,
             frame_sampling_rate=4,
         )
         video_file_path = hf_hub_download(repo_id="nateraw/video-demo", filename="archery.mp4", repo_type="dataset")
@@ -208,7 +216,7 @@ class VideoClassificationPipelineTests(unittest.TestCase):
         initialized = pipeline(
             "video-classification",
             model=classifier.model,
-            image_processor=small_image_processor,
+            video_processor=small_video_processor,
             frame_sampling_rate=4,
             function_to_apply="softmax",
         )
