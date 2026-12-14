@@ -723,8 +723,13 @@ def pad(
         if isinstance(values, (int, float)):
             values = ((values, values), (values, values))
         elif isinstance(values, tuple) and len(values) == 1:
-            values = ((values[0], values[0]), (values[0], values[0]))
-        elif isinstance(values, tuple) and len(values) == 2 and isinstance(values[0], int):
+            if isinstance(values[0], (int, float)):
+                values = ((values[0], values[0]), (values[0], values[0]))
+            elif isinstance(values[0], tuple) and len(values[0]) == 2:
+                values = (values[0], values[0])
+            else:
+                raise ValueError(f"Unsupported format: {values}")
+        elif isinstance(values, tuple) and len(values) == 2 and isinstance(values[0], (int, float)):
             values = (values, values)
         elif isinstance(values, tuple) and len(values) == 2 and isinstance(values[0], tuple):
             pass

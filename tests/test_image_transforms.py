@@ -445,6 +445,8 @@ class ImageTransformsTester(unittest.TestCase):
              [0, 0, 0, 0, 0]])
         # fmt: on
         self.assertTrue(np.allclose(expected_image, pad(image, (2, 1))))
+        # Test the documented ((before, after),) format produces the same result
+        self.assertTrue(np.allclose(expected_image, pad(image, ((2, 1),))))
 
         # Test only one axis is padded (pad_left, pad_right)
         # fmt: off
@@ -468,6 +470,19 @@ class ImageTransformsTester(unittest.TestCase):
         ]])
         # fmt: on
         self.assertTrue(np.allclose(expected_image, pad(image, ((0, 2), (2, 1)), constant_values=((6, 7), (8, 9)))))
+
+        # Test padding with float tuple constant_values
+        float_image = image.astype(np.float32)
+        # fmt: off
+        expected_float_image = np.array([[
+            [0.5, 0.5, 0.5, 1.0],
+            [0.5, 0.0, 1.0, 1.0],
+            [0.5, 2.0, 3.0, 1.0],
+            [0.5, 1.0, 1.0, 1.0],
+        ]], dtype=np.float32)
+        # fmt: on
+        self.assertTrue(np.allclose(expected_float_image, pad(float_image, 1, constant_values=(0.5, 1.0))))
+        self.assertTrue(np.allclose(expected_float_image, pad(float_image, 1, constant_values=((0.5, 1.0),))))
 
         # fmt: off
         image = np.array([[
