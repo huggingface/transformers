@@ -79,7 +79,14 @@ def build_glob_alternation(
 
 
 def resolve_leaf(name: str, component: str) -> str:
-    """Re-attach a variant component (`bias`, `_scale_inv`, `SCB`, ...) onto canonical `name`."""
+    """
+    Re-attach a variant component (`bias`, `_scale_inv`, `SCB`, ... onto canonical `name`.
+    We do this before calling the conversion operations to make sure they get the final layer name
+    and not just the canonical one, and after the conversion.
+
+    We simply reconstruct the full name from something like "model.layers.0.experts.gate_up_proj" and "_scale_inv".
+    We do nothing if the component is the `weight`.
+    """
     if not component or "." not in name:
         return name
     if component.startswith("_"):
@@ -111,6 +118,7 @@ class ConversionOps(ABC):
         full_layer_name: str = "",
         **kwargs,
     ) -> dict[Any, dict[str, Any]]:
+        # Should be the same for all operations but the quantization ones
         updated: dict[Any, dict[str, Any]] = {}
         for component, pattern_tensors in collected.items():
             if component in self.skip_components:
@@ -1415,9 +1423,12 @@ class WeightConverter(WeightTransform):
         """
         Materialize `self.collected_tensors`, run every op in `self.operations`, and emit `{full_param_name: tensor}`.
 
-        - `(prefix, suffix)` are extracted once from `layer_name` against `self.target_patterns[0]`.
-        - Structural ops run per component (skipping `skip_components`); `QuantizationOp` acts across components.
-        - Final emit reattaches `(prefix, suffix)` and resolves each leaf variant via `resolve_leaf`.
+        - `(prefix, suffix)` are extracted once from the `layer_name` against `self.target_patterns[0]`. Ex:
+          layer_name: "model.layers.0.experts.*.w1.weight" -> prefix: "model.layers.0", suffix: "weight". Note that
+          layer_name is here the canonical name!
+        - Structural ops run per component (skipping `skip_components` e.g. for bias); `QuantizationOp` acts across components.
+        - Finally we create the correct names for each tensors. usually just f"{prefix}{pattern}{suffix}". Sufix is modified
+          at the end to make sure it corresponds to the correct component.
         """
         collected = self.materialize_tensors()
 
@@ -1442,6 +1453,8 @@ class WeightConverter(WeightTransform):
                     missing_keys=loading_info.missing_keys if loading_info else None,
                 )
 
+        # TODO: pretty sure this is really not needed as we already pass the prefix, suffix, patterns and leaf resolution happens
+        # while the ops are running in ops.__call__(), checking
         output: dict[str, torch.Tensor] = {}
         for component, pattern_tensors in collected.items():
             for pattern, value in pattern_tensors.items():
@@ -1753,6 +1766,14 @@ def _add_unmatched_checkpoint_key(
         loading_info.unexpected_keys.add(key)
 
 
+def extract_canonical_key(key: str, variants: dict[str, str]):
+    prefix, dot, leaf = key.rpartition(".")
+    canonical = variants.get(leaf) if dot else None
+    component = (leaf.removeprefix(canonical) if leaf.startswith(canonical) else leaf) if canonical else ""
+    canonical_key = f"{prefix}.{canonical}" if canonical else key
+    return key
+
+
 def legacy_quantize(
     realized_value: dict[str, Any],
     mapping: WeightConverter,
@@ -1760,7 +1781,7 @@ def legacy_quantize(
     loading_info: LoadStateDictInfo,
     hf_quantizer: HfQuantizer | None,
 ) -> dict[str, Any]:
-    """Run legacy on-the-fly quantizers (pre-`QuantizationOp` migration in PR 2)."""
+    """Run legacy on-the-fly quantizers (pre-`QuantizationOp` migration in PR https://github.com/huggingface/transformers/pull/51908/changes)."""
     if hf_quantizer is None or hf_quantizer.pre_quantized or hasattr(hf_quantizer, "weight_converter"):
         return realized_value
 
@@ -1790,24 +1811,27 @@ def convert_and_load_state_dict_in_model(
     disk_offload_index: dict | None = None,
 ):
     r"""
-    Convert and load a checkpoint `state_dict` into `model`.
+    Convert and load a checkpoint `state_dict` into `model`. An example will help more than a big explanation, so here's what happens:
 
     ```text
     checkpoint key:  "model.layers.0.block_sparse_moe.experts.2.w1.weight_scale_inv"
           │
-          ▼  1. apply_renamings          (.block_sparse_moe. -> .mlp.)
+          ▼  1. apply_renamings          (.block_sparse_moe. -> .mlp.) from all WeightConverter and WeightRenaming associated
+          with this `model_type`
     "model.layers.0.mlp.experts.2.w1.weight_scale_inv"
           │
           ▼  2. rpartition(".") -> canonical weight + variant (`bias` / `serialized_names`)
     key = "model.layers.0.mlp.experts.2.w1.weight",   component = "_scale_inv"
           │
-          ▼  3. rename_source_key        (match at most 1 WeightConverter)
+          ▼  3. rename_source_key        (match at most 1 WeightConverter) we rename source -> target and extract which weight
+          converter is responsible for this tensor. Because we run it on the `key` that is canonical, it matches the same converter
+          for `bias` or `scales`.
     renamed_key = "model.layers.0.mlp.experts.gate_up_proj",  pattern = ".experts.*.w1.weight"
           │
           ▼  4. spawn_materialize -> param_name_to_load[renamed_key].collected_tensors
     {
       "":           {".experts.*.w1.weight": [w0..w7], ".experts.*.w3.weight": [u0..u7]},
-      "_scale_inv": {".experts.*.w1.weight": [s0..s7], ".experts.*.w3.weight": [r0..r7]},
+      "_scale_inv": {".experts.*.w1.weight": [s0..s7], ".experts.*.w3.weight": [r0..r7]}, -> _scale_inv has ".weight", but its temporary.
     }
           │
           ├── structural ops (MergeModulelist, Concatenate, Chunk, ...) run per component (skipping `skip_components`)
@@ -1826,8 +1850,9 @@ def convert_and_load_state_dict_in_model(
     }
     ```
 
-    `revert_weight_conversion` runs the exact reverse pipeline (`Chunk` -> `SplitModulelist` -> `resolve_leaf` ->
-    reversed `WeightRenaming`s).
+    We tried our best to make the quantizer as invisible as possible. As such the only thing it does is update per-layer the `WeightConverter.operations` to
+    add the `load_operation`, which can be `Deserialize`, `Dequantize` or `Quantize`. Not all quantizer support this yet, but it allows for reverse conversion
+    to leverage the exact same API.
     """
     base_model_prefix = model.base_model_prefix
     device_map = load_config.device_map or {"": "cpu"}
@@ -1855,7 +1880,7 @@ def convert_and_load_state_dict_in_model(
 
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
     # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.
-    # When doing on-t-fly quantization, we also use sync loading to avoid worker threads loading full-precision
+    # When doing on-the-fly quantization, we also use sync loading to avoid worker threads loading full-precision
     # tensors to GPU faster than the main thread can quantize them, which would cause a large memory spike.
     has_on_the_fly_quantization = hf_quantizer is not None and not hf_quantizer.pre_quantized
     if (
@@ -1878,6 +1903,7 @@ def convert_and_load_state_dict_in_model(
 
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     has_new_quantizer = hf_quantizer is not None and hasattr(hf_quantizer, "weight_converter")
+
     # Known leaf -> canonical leaf (`weight`, `bias`, plus quantizer `serialized_names`)
     quantizer_variants = getattr(hf_quantizer, "serialized_names", {}) if has_new_quantizer else {}
     variants = {"weight": "weight", "bias": "weight", **quantizer_variants}
@@ -1885,20 +1911,18 @@ def convert_and_load_state_dict_in_model(
     for original_key, tensor in state_dict:
         # 1. Model renamings first
         key = apply_renamings(original_key, renamings)
+
         # 2. Match explicit converter on `key` first (e.g. `.in_proj_bias`); else split dot-leaf variant
         renamed_key, source_pattern = rename_source_key(key, [], converters, base_model_prefix, meta_model_state_dict)
         component = ""
         if source_pattern is None:
-            prefix, dot, leaf = key.rpartition(".")
-            canonical = variants.get(leaf) if dot else None
-            component = (leaf.removeprefix(canonical) if leaf.startswith(canonical) else leaf) if canonical else ""
-            canonical_key = f"{prefix}.{canonical}" if canonical else key
+            canonical_key = extract_canonical_key(key, variants)
             # 3. Match at most one WeightConverter + adjust `base_model_prefix`
             renamed_key, source_pattern = rename_source_key(
                 canonical_key, [], converters, base_model_prefix, meta_model_state_dict
             )
 
-        # Resolve concrete serialized param (e.g. `.bias`, `gate_up_proj_scale`, `gate_up_proj_blocks`)
+        # Resolve the component param (e.g. `.bias`, `gate_up_proj_scale`, `gate_up_proj_blocks`)
         resolved = resolve_leaf(renamed_key, component)
         if base_model_prefix is not None and resolved not in meta_model_state_dict:
             prefix_dot = f"{base_model_prefix}."
@@ -1906,12 +1930,16 @@ def convert_and_load_state_dict_in_model(
                 renamed_key, resolved = renamed_key[len(prefix_dot) :], resolved[len(prefix_dot) :]
             elif f"{prefix_dot}{resolved}" in meta_model_state_dict:
                 renamed_key, resolved = f"{prefix_dot}{renamed_key}", f"{prefix_dot}{resolved}"
+
+        # TODO: nuke this as we don't really care empty placeholder as weight should not really happen
         # Keep unmatched `bias` on its own key (unless a quantizer like SINQ explicitly bundles `bias`)
         # so a renamed bias (e.g. `fusion_mapping`) never creates an empty placeholder at `.weight`.
         if source_pattern is None and component == "bias" and "bias" not in quantizer_variants:
             renamed_key, component = resolved, ""
+
         meta_key = resolved if resolved in meta_model_state_dict else renamed_key
 
+        # TODO: this should be nuked
         if (
             renamed_key not in meta_model_state_dict
             and meta_key not in meta_model_state_dict
@@ -1928,21 +1956,17 @@ def convert_and_load_state_dict_in_model(
             empty_param = meta_model_state_dict.get(meta_key)
             if renamed_key not in param_name_to_load:
                 if source_pattern is not None:
-                    conv = deepcopy(pattern_to_converter[source_pattern])
+                    converter = deepcopy(pattern_to_converter[source_pattern])
+                    pattern_key = source_pattern
                 else:
-                    conv = WeightConverter(renamed_key, renamed_key, [])
-                if has_new_quantizer:
-                    conv = hf_quantizer.weight_converter(conv, model, renamed_key)
-                param_name_to_load[renamed_key] = conv
-            mapping = param_name_to_load[renamed_key]
-            pattern_key = source_pattern if source_pattern is not None else renamed_key
+                    converter = WeightConverter(renamed_key, renamed_key, [])
+                    pattern_key = renamed_key
+                converter = hf_quantizer.weight_converter(converter, model, renamed_key)
+                param_name_to_load[renamed_key] = converter
 
-            # Handle dtype casting
-            needs_quantization = has_on_the_fly_quantization and (
-                any(getattr(op, "is_quantization_op", False) for op in mapping.operations)
-                if has_new_quantizer
-                else hf_quantizer.param_needs_quantization(model, meta_key)
-            )
+            mapping = param_name_to_load[renamed_key]
+
+            needs_quantization = False if has_new_quantizer else hf_quantizer.param_needs_quantization(model, meta_key)
             _dtype = dtype
             if dtype_plan and (matched := dtype_policy_alt.search(meta_key)):
                 _dtype = dtype_plan[dtype_policy_by_group_name[matched.lastgroup]]

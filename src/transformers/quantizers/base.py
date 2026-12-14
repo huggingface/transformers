@@ -470,6 +470,10 @@ class HfQuantizer(ABC):
                 )
         return updated + self.get_weight_conversions()
 
+    def weight_converter(self, converter, model, renamed_key):
+        # TODO: all quantizer will implement this, but for now it does nothing
+        return converter
+
 
 class SequentialLlama4TextExperts(ModuleList):
     """
