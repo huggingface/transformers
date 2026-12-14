@@ -157,7 +157,6 @@ class HfQuantizer(ABC):
     """
 
     requires_calibration = False
-    serialized_names: dict[str, str] = None
 
     def __init__(self, quantization_config: QuantizationConfigMixin, **kwargs):
         self.quantization_config = quantization_config
@@ -222,9 +221,7 @@ class HfQuantizer(ABC):
         """adjust max_memory argument for infer_auto_device_map() if extra memory is needed for quantization"""
         return max_memory
 
-    def param_needs_quantization(
-        self, model: "PreTrainedModel", param_name: str, converter=None, **kwargs
-    ) -> bool:
+    def param_needs_quantization(self, model: "PreTrainedModel", param_name: str, converter=None, **kwargs) -> bool:
         """
         Check whether a given param needs to be quantized.
         """
