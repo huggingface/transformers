@@ -26,6 +26,7 @@ from transformers.testing_utils import Expectations, require_torch, require_torc
 from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -71,7 +72,7 @@ class CohereCompassTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class CohereCompassTextModelTest(CausalLMModelTest, unittest.TestCase):
+class CohereCompassTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = CohereCompassTextModelTester
 
     def test_text_config_is_causal(self):

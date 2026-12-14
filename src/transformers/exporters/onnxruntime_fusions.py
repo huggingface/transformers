@@ -836,8 +836,14 @@ def _fuse_group_query_attention(
     without repeating them. Its mask stays the attention's own bias, so every row's `seqlens_k` is the whole length:
     exact whatever the padding. `prefill` sets whether a prefill, starting the cache, is fused too; `head_norms`
     whether per-head query and key norms are folded in too (CUDA only); `rotary` whether the rotary embedding is
-    (WebGPU's reads its positions off `seqlens_k`, not `position_ids`)."""
+    (WebGPU's reads its positions off `seqlens_k`, not `position_ids`). `GroupQueryAttention` is always causal, so a
+    bidirectional model (PaliGemma's prefix) only gets its single-token attentions fused."""
     graph = model.graph
+    # Token types (PaliGemma's prefix, Gemma3's images) or a 4D mask built from them attend bidirectionally
+    causal = not any(
+        value.name == "token_type_ids" or (value.name == "attention_mask" and len(value.shape or ()) == 4)
+        for value in graph.inputs
+    )
     # A cache update several attentions read (layers sharing another layer's cache, Gemma 4's): its own layer's,
     # fused once; the others, reading it, stay as they are.
     readers = {}
@@ -878,7 +884,7 @@ def _fuse_group_query_attention(
             if expand is None or _static_dim(expand.inputs[0], 2) != 1 or _static_dim(expand.inputs[0], 1) != 1:
                 continue
             bias, num_heads = expand.inputs[0], kv_heads * groups
-        if new_length != query_length:
+        if new_length != query_length or (not causal and query_length != 1):
             continue
         # After a past, it takes several new tokens for one sequence only (part of its contract): a decode graph that
         # takes any number of tokens is fused only for a batch of one.
@@ -1409,7 +1415,7 @@ _STEPS = (
     (_unfuse_leftover_attentions, None),
     (_unfuse_attention_activation_biases, None),
     (_unfuse_group_norms, None),
-    (_untranspose_batch_matmuls, ("cuda", "dml")),
+    (_untranspose_batch_matmuls, ("cpu", "cuda", "dml")),
     (partial(_untranspose_batch_matmuls, matmuls=True), ("webgpu",)),
     # 5. More fusions.
     (_WEIGHTLESS_RMS_NORMS.apply_to_model, None),

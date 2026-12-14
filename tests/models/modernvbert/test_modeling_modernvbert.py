@@ -133,6 +133,11 @@ class ModernVBertModelTester(ModelTesterConfigMixin):
             pixel_shuffle_factor=self.pixel_shuffle_factor,
             vocab_size=self.vocab_size,
             attn_implementation={"text_config": "sdpa"},
+            # Tie text-level args to top-level args for test purposes!
+            pad_token_id=self.text_config.pad_token_id,
+            bos_token_id=self.text_config.bos_token_id,
+            eos_token_id=self.text_config.eos_token_id,
+            tie_word_embeddings=self.text_config.tie_word_embeddings,
         )
         return config
 
@@ -153,13 +158,6 @@ class ModernVBertModelTester(ModelTesterConfigMixin):
             token_labels = ids_tensor([self.batch_size, self.seq_length], self.num_labels)
 
         config = self.get_config()
-
-        # tie text-level args to top-level args for test purposes
-        config.pad_token_id = config.text_config.pad_token_id
-        config.bos_token_id = config.text_config.bos_token_id
-        config.eos_token_id = config.text_config.eos_token_id
-        config.tie_word_embeddings = config.text_config.tie_word_embeddings
-
         return config, input_ids, attention_mask, pixel_values, sequence_labels, token_labels
 
     def prepare_config_and_inputs_for_common(self):
