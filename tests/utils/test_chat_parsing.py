@@ -1978,6 +1978,24 @@ class ToolArgCoercionTest(unittest.TestCase):
             _first_tool_args(parse_response(model_out, qwen3_template, prefix="", tools=_SET_ALARM_TOOLS)),
             {"hour": None},
         )
+        # The recast strips like the value_parser does, also when the tag_pattern keeps the padding (as muse_spark's)
+        template = copy.deepcopy(qwen3_template)
+        template["fields"]["tool_calls"]["content_args"]["tag_pattern"] = (
+            r"<parameter=(?P<key>\w+)>(?P<value>.*?)</parameter>"
+        )
+        model_out = "<tool_call>\n<function=set_alarm>\n<parameter=label>\n1.50\n</parameter>\n</tool_call>"
+        self.assertEqual(
+            _first_tool_args(parse_response(model_out, template, prefix="", tools=_SET_ALARM_TOOLS)), {"label": "1.50"}
+        )
+        # A transform that indexes into a parsed value still parses with tools=
+        template = copy.deepcopy(qwen3_template)
+        template["fields"]["tool_calls"]["transform"]["function"]["arguments"] = "{content.call.args}"
+        model_out = (
+            '<tool_call>\n<function=set_alarm>\n<parameter=call>\n{"args": {"hour": 7}}\n</parameter>\n</tool_call>'
+        )
+        self.assertEqual(
+            _first_tool_args(parse_response(model_out, template, prefix="", tools=_SET_ALARM_TOOLS)), {"hour": 7}
+        )
 
     def test_kv_lines_string_args_are_coerced(self):
         model_out = "<tool_call>\n<function=set_alarm>\nhour: 7\nenabled: true\n</tool_call>"

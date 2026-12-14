@@ -422,11 +422,16 @@ class ResponseParser:
             value = strip_markers(value)
         # With `value_parser_by` the model's own output says how to read each value, which the tool schema must not undo
         if self._tool_params and "value_parser_by" not in field.content_args:
-            # The same field without its `value_parser`, to recast from the raw text a guess the schema contradicts
+            # The same field with its values read as text, to recast from it a guess the schema contradicts
             raw = None
             if "value_parser" in field.content_args:
-                content_args = {key: arg for key, arg in field.content_args.items() if key != "value_parser"}
-                raw = process_field(self._body, replace(field, content_args=content_args), self._captures)
+                # Keep the value_parser's own `strip`, or a padded value reaches the schema cast with its whitespace
+                strip = (field.content_args["value_parser"].get("args") or {}).get("strip", True)
+                content_args = {**field.content_args, "value_parser": {"name": "text", "args": {"strip": strip}}}
+                try:
+                    raw = process_field(self._body, replace(field, content_args=content_args), self._captures)
+                except ValueError:
+                    raw = None
                 if self._decoder is not None:
                     raw = strip_markers(raw)
             value = self._coerce_tool_calls(value, typed=field.content in TYPED_STRUCTURED_PARSERS, raw=raw)
