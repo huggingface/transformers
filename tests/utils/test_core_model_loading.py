@@ -1435,7 +1435,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             param_needs_quantization = HfQuantizer.param_needs_quantization
 
             def weight_converter(self, transform, model, param_name, reverse=False):
-                if not reverse:
+                if not reverse and param_name.endswith(".weight"):
                     transform.operations = [*transform.operations, MockQuantizeOp()]
                 return transform
 
@@ -1447,8 +1447,8 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         }
         mapping = [
             WeightConverter(
-                "self_attn.qkv_proj.weight",
-                ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                "self_attn.qkv_proj",
+                ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
                 operations=[Chunk(dim=0)],
             )
         ]

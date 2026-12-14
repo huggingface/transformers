@@ -621,8 +621,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming("attention.attention.value", "attention.v_proj"),
             WeightRenaming("attention.output.dense", "attention.o_proj"),
             WeightConverter(
-                source_patterns="mlp.weights_in.weight",
-                target_patterns=["mlp.gate_proj.weight", "mlp.up_proj.weight"],
+                source_patterns="mlp.weights_in",
+                target_patterns=["mlp.gate_proj", "mlp.up_proj"],
                 operations=[Chunk(dim=0)],
             ),
             WeightRenaming("mlp.weights_out", "mlp.down_proj"),
@@ -633,8 +633,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming("attention.attention.value", "attention.v_proj"),
             WeightRenaming("attention.output.dense", "attention.o_proj"),
             WeightConverter(
-                source_patterns="mlp.weights_in.weight",
-                target_patterns=["mlp.gate_proj.weight", "mlp.up_proj.weight"],
+                source_patterns="mlp.weights_in",
+                target_patterns=["mlp.gate_proj", "mlp.up_proj"],
                 operations=[Chunk(dim=0)],
             ),
             WeightRenaming("mlp.weights_out", "mlp.down_proj"),
@@ -2069,8 +2069,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"^mlp1\.1\.", r"model\.multi_modal_projector\.linear_1\."),
             WeightRenaming(r"^mlp1\.3\.", r"model\.multi_modal_projector\.linear_2\."),
             WeightConverter(
-                source_patterns=["attn.qkv.weight"],
-                target_patterns=["attention.q_proj.weight", "attention.k_proj.weight", "attention.v_proj.weight"],
+                source_patterns=["attn.qkv"],
+                target_patterns=["attention.q_proj", "attention.k_proj", "attention.v_proj"],
                 operations=[Chunk(dim=0)],
             ),
         ],
@@ -2101,8 +2101,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.ln2\.", r".norm2."),
             WeightRenaming(r"^ln1\.", r"norm."),
             WeightConverter(
-                source_patterns=r"ffn\.w12\.weight",
-                target_patterns=[r"mlp.gate_proj.weight", r"mlp.up_proj.weight"],
+                source_patterns=r"ffn\.w12",
+                target_patterns=[r"mlp.gate_proj", r"mlp.up_proj"],
                 operations=[Chunk(dim=0)],
             ),
         ],
@@ -2274,11 +2274,11 @@ def _build_checkpoint_conversion_mapping():
         "UnlimitedOcrVisionEncoder": [
             WeightRenaming(r"transformer", "encoder"),
             WeightConverter(
-                source_patterns="qkv_proj.weight",
+                source_patterns="qkv_proj",
                 target_patterns=[
-                    "q_proj.weight",
-                    "k_proj.weight",
-                    "v_proj.weight",
+                    "q_proj",
+                    "k_proj",
+                    "v_proj",
                 ],
                 operations=[Chunk(dim=0)],
             ),
@@ -2324,13 +2324,13 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.mlp\.c_proj\.", ".mlp.fc2."),  # if config.use_swiglu_ffn=False
             WeightRenaming(r"\.mlp\.w3\.", ".mlp.down_proj."),  # if config.use_swiglu_ffn=True
             WeightConverter(
-                source_patterns=r"\.mlp\.w12\.weight",  # if config.use_swiglu_ffn=True
-                target_patterns=[".mlp.gate_proj.weight", ".mlp.up_proj.weight"],
+                source_patterns=r"\.mlp\.w12",  # if config.use_swiglu_ffn=True
+                target_patterns=[".mlp.gate_proj", ".mlp.up_proj"],
                 operations=[Chunk(dim=0)],
             ),
             WeightConverter(
-                source_patterns=r"\.attn\.qkv\.weight",
-                target_patterns=[".attention.q_proj.weight", ".attention.k_proj.weight", ".attention.v_proj.weight"],
+                source_patterns=r"\.attn\.qkv",
+                target_patterns=[".attention.q_proj", ".attention.k_proj", ".attention.v_proj"],
                 operations=[Chunk(dim=0)],
             ),
         ],

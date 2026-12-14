@@ -1672,13 +1672,17 @@ def get_base_model_prefix_renaming(
     base_model_prefix: str | None,
     state_dict: list[tuple[str, Any]],
     meta_model_state_dict: dict[str, Any],
-) -> PrefixChange | None:
-    """Return a `PrefixChange` to align `base_model_prefix` when loading BaseModel <-> ForXxx."""
+) -> WeightRenaming | None:
+    """Return a `WeightRenaming` to align `base_model_prefix` when loading BaseModel <-> ForXxx."""
     if not base_model_prefix:
         return None
     prefix_dot = f"{base_model_prefix}."
     if not any(k.startswith(prefix_dot) for k in meta_model_state_dict):
         return PrefixChange(prefix_to_remove=base_model_prefix)
+    if any(k.startswith(f"{prefix_dot}{prefix_dot}") for k in meta_model_state_dict) and not any(
+        k.startswith(f"{prefix_dot}{prefix_dot}") for k, _ in state_dict
+    ):
+        return WeightRenaming(r"^(.+)", rf"{prefix_dot}\1")
     if not any(k.startswith(prefix_dot) for k, _ in state_dict):
         return PrefixChange(prefix_to_add=base_model_prefix)
     return None
@@ -1921,9 +1925,8 @@ def convert_and_load_state_dict_in_model(
     prefix_renaming = get_base_model_prefix_renaming(base_model_prefix, state_dict, meta_model_state_dict)
     has_new_quantizer = hf_quantizer is not None and hasattr(hf_quantizer, "weight_converter")
 
-    # Known leaf -> canonical leaf (`weight`, `bias`, plus quantizer `serialized_names`)
-    quantizer_variants = getattr(hf_quantizer, "serialized_names", {}) if has_new_quantizer else {}
-    variants = {"weight": "weight", "bias": "weight", **quantizer_variants}
+    # Known leaf -> canonical leaf from quantizer `serialized_names` (e.g. `weight_scale_inv` -> `weight`)
+    variants = getattr(hf_quantizer, "serialized_names", {}) if has_new_quantizer else {}
 
     for original_key, tensor in state_dict:
         # 1. Model renamings, then align `base_model_prefix` if needed
@@ -1931,16 +1934,11 @@ def convert_and_load_state_dict_in_model(
         if prefix_renaming is not None and key not in meta_model_state_dict:
             key, _ = prefix_renaming.rename_source_key(key)
 
-        # 2. Match explicit converter on `key` first (e.g. `.in_proj_bias`); else split dot-leaf variant
-        renamed_key, source_pattern = apply_converters(key, converters)
-        component = ""
-        if source_pattern is None:
-            canonical_key, component = extract_canonical_key(key, variants)
-            renamed_key, source_pattern = apply_converters(canonical_key, converters)
-            if source_pattern is None and key.rpartition(".")[2] not in quantizer_variants:
-                renamed_key, component = key, ""
+        # 2. Split quantizer leaf variant -> canonical key, then match at most one WeightConverter
+        canonical_key, component = extract_canonical_key(key, variants)
+        renamed_key, source_pattern = apply_converters(canonical_key, converters)
 
-        # 3. Resolve concrete leaf param (e.g. `.bias`, `gate_up_proj_scale`, `gate_up_proj_blocks`)
+        # 3. Resolve concrete leaf param (e.g. `gate_up_proj_scale`, `gate_up_proj_blocks`)
         resolved = resolve_leaf(renamed_key, component)
         meta_key = resolved if resolved in meta_model_state_dict else renamed_key
 
@@ -2057,9 +2055,7 @@ def revert_weight_conversion(
 
     weight_conversions = [x.reverse_transform() for x in reversed(weight_conversions)]
 
-    variants = {"weight": "weight", "bias": "weight"}
-    if has_new_quantizer:
-        variants.update(getattr(hf_quantizer, "serialized_names", {}))
+    variants = getattr(hf_quantizer, "serialized_names", {}) if has_new_quantizer else {}
 
     renamings = [entry for entry in weight_conversions if isinstance(entry, WeightRenaming)]
     converters = [entry for entry in weight_conversions if isinstance(entry, WeightConverter)]
@@ -2068,11 +2064,8 @@ def revert_weight_conversion(
     conversion_mapping: dict[str, WeightRenaming | WeightConverter] = {}
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
-        renamed_key, source_pattern = apply_converters(original_key, converters)
-        key, component = original_key, ""
-        if source_pattern is None:
-            key, component = extract_canonical_key(original_key, variants)
-            renamed_key, source_pattern = apply_converters(key, converters)
+        key, component = extract_canonical_key(original_key, variants)
+        renamed_key, source_pattern = apply_converters(key, converters)
         if source_pattern is not None:
             if renamed_key not in conversion_mapping:
                 conv = deepcopy(pattern_to_converter[source_pattern])
