@@ -417,13 +417,12 @@ class MiniMaxVL01ImageProcessorPil(LlavaNextImageProcessorPil):
     ) -> BatchFeature:
         processed_images = []
         image_sizes = []
-        size_tuple = (size.height, size.width)
 
         for image in images:
             image_patches = self.get_image_patches(
                 image,
                 image_grid_pinpoints,
-                size=size_tuple,
+                size=(size.height, size.width),
                 patch_size=size.height,
                 resample=resample,
             )
