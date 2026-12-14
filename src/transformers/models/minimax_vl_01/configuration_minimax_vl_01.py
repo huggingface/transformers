@@ -148,35 +148,14 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
         return super().convert_rope_params_to_dict(**kwargs)
 
 
+MINIMAX_VL_01_TILE_SIZE = 336
+MINIMAX_VL_01_MAX_TILES_PER_SIDE = 6
+MINIMAX_VL_01_MAX_TILES = 18
 MINIMAX_VL_01_IMAGE_GRID_PINPOINTS = [
-    [336, 336],
-    [336, 672],
-    [336, 1008],
-    [336, 1344],
-    [336, 1680],
-    [336, 2016],
-    [672, 336],
-    [672, 672],
-    [672, 1008],
-    [672, 1344],
-    [672, 1680],
-    [672, 2016],
-    [1008, 336],
-    [1008, 672],
-    [1008, 1008],
-    [1008, 1344],
-    [1008, 1680],
-    [1008, 2016],
-    [1344, 336],
-    [1344, 672],
-    [1344, 1008],
-    [1344, 1344],
-    [1680, 336],
-    [1680, 672],
-    [1680, 1008],
-    [2016, 336],
-    [2016, 672],
-    [2016, 1008],
+    [MINIMAX_VL_01_TILE_SIZE * rows, MINIMAX_VL_01_TILE_SIZE * cols]
+    for rows in range(1, MINIMAX_VL_01_MAX_TILES_PER_SIDE + 1)
+    for cols in range(1, MINIMAX_VL_01_MAX_TILES_PER_SIDE + 1)
+    if rows * cols <= MINIMAX_VL_01_MAX_TILES
 ]
 
 
@@ -223,7 +202,7 @@ class MiniMaxVL01Config(PreTrainedConfig):
             init_kwargs={
                 "hidden_act": "gelu",
                 "hidden_size": 1024,
-                "image_size": 336,
+                "image_size": MINIMAX_VL_01_TILE_SIZE,
                 "intermediate_size": 4096,
                 "num_attention_heads": 16,
                 "num_hidden_layers": 24,
