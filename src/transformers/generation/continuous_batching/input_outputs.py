@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+import warnings
 from functools import partial
 from itertools import repeat
 from typing import TypedDict
@@ -37,7 +38,7 @@ from .cache_allocators.compressed_latents import (
     MLACacheAllocator,
 )
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
-from .requests import TMP_TOKEN_ID, FutureRequestState
+from .requests import TMP_TOKEN_ID, FutureRequestState, ScheduledBatch
 from .utils import (
     CudaGraphBuffer,
     aligned_divide,
@@ -173,6 +174,24 @@ _CB_MTP_QUERY = 1 + _CB_MTP_K if _CB_MTP_MULTI else 2
 _CB_MTP_ASYNC = _CB_MTP_BT and _mtp_os.environ.get("CB_MTP_ASYNC", "0") == "1"
 
 
+def _deprecated_batch_attribute(name: str, replacement: str) -> property:
+    """Returns a read-only property for an attribute of the IOs that now lives in their `current_batch`. The
+    replacement is either an attribute of the batch or `len`, for the number of requests."""
+
+    def getter(self: "ContinuousBatchingIOs"):
+        new_name = "len(current_batch)" if replacement == "len" else f"current_batch.{replacement}"
+        warnings.warn(
+            f"`{name}` is deprecated as an attribute of the continuous batching IOs and will be removed in v5.32. "
+            f"Please use `{new_name}` instead.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        batch = self.current_batch
+        return len(batch) if replacement == "len" else getattr(batch, replacement)
+
+    return property(getter)
+
+
 class ContinuousBatchingIOs:
     """A class to hold inputs and outputs for a continuous batching forward pass, using static tensors as storage. The
     class is meant to be self-contained, so once a set of inputs have been created, the class can be used to update the
@@ -182,6 +201,13 @@ class ContinuousBatchingIOs:
     static_inputs: int = 8  # Number of static inputs always present in the bulk tensor
     # [scratch] MLA block table decode steps: the least context length their bucket is sized for (set by the warm-up)
     _proto_len_k_floor: int = 0
+
+    # Deprecated attributes, which are now attributes of the current batch
+    num_q_tokens = _deprecated_batch_attribute("num_q_tokens", "num_q_tokens")
+    max_kv_read = _deprecated_batch_attribute("max_kv_read", "max_kv_read")
+    use_block_table = _deprecated_batch_attribute("use_block_table", "use_block_table")
+    requests_in_batch = _deprecated_batch_attribute("requests_in_batch", "requests")
+    num_request_in_batch = _deprecated_batch_attribute("num_request_in_batch", "len")
 
     def __init__(
         self,
@@ -215,15 +241,10 @@ class ContinuousBatchingIOs:
         ]
         self.return_logprobs = continuous_batching_config.return_logprobs
         # Setup input-related accumulators
-        self.num_q_tokens = 0  # number of query tokens in the batch. Can be padded.
-        self.max_kv_read = 0  # number of KV tokens read from cache (maxed across all groups). Can be padded.
-        self.num_request_in_batch = 0
+        self.current_batch = ScheduledBatch([], False, 0, 0)
         self.true_read_sizes = [0 for _ in cache.cache_allocators]
         self.true_write_sizes = [0 for _ in cache.cache_allocators]
-        self.use_block_table = False  # True if the batch reads and writes the cache through the block table
-        self.use_padding = False  # True if the batch is padded, ie. if its kind uses CUDA graphs or compile
         # Setup other accumulators
-        self.requests_in_batch: list[FutureRequestState] = []
         self.req_id_to_new_token_position: dict[str, int] = {}  # only used for async API
         self.graphs: CudaGraphBuffer = CudaGraphBuffer()
         self._proto_block_table_signature: dict[int, tuple] = {}  # last uploaded block table, per allocator
@@ -364,19 +385,15 @@ class ContinuousBatchingIOs:
         self, other: "ContinuousBatchingIOs", stream: torch.cuda.Stream, non_blocking: bool = False
     ) -> None:
         # Transfer accumulators
-        other.num_q_tokens = self.num_q_tokens
-        other.max_kv_read = self.max_kv_read
-        other.num_request_in_batch = self.num_request_in_batch
+        other.current_batch = self.current_batch
         other.true_read_sizes = self.true_read_sizes[:]
         other.true_write_sizes = self.true_write_sizes[:]
-        other.use_block_table = self.use_block_table
-        other.use_padding = self.use_padding
         # Transfer scalar attributes
         other.total_seqlen_q = self.total_seqlen_q
         other.total_seqlen_k = dict(self.total_seqlen_k)
         other.max_length_q = self.max_length_q
         other.max_length_k = dict(self.max_length_k)
-        if self.use_block_table and self.cache.proto_mla_block_table:
+        if self.current_batch.use_block_table and self.cache.proto_mla_block_table:
             other._proto_len_k_bucket = self._proto_len_k_bucket
         # Transfer static tensors
         with stream_context(stream):
@@ -387,7 +404,7 @@ class ContinuousBatchingIOs:
                 other.mtp_prev_draft.copy_(self.mtp_prev_draft, non_blocking=non_blocking)
             other._bulk_input_tensor.copy_(self._bulk_input_tensor, non_blocking=non_blocking)  # fast bulk transfer
             # Only transfer the block table if the batch uses it
-            if self.use_block_table:
+            if self.current_batch.use_block_table:
                 other.block_table.copy_(self.block_table, non_blocking=non_blocking)
                 # The linear attention groups do not read the block table but their indices, one per sequence
                 for i in self.linear_groups:
@@ -401,7 +418,7 @@ class ContinuousBatchingIOs:
             # Otherwise, we transfer the write indices (and read indices if the batch uses any cache reads)
             else:
                 other.write_index_storage.copy_(self.write_index_storage, non_blocking=non_blocking)
-                if self.max_kv_read > 0 or self.linear_groups:
+                if self.current_batch.max_kv_read > 0 or self.linear_groups:
                     other.read_index_storage.copy_(self.read_index_storage, non_blocking=non_blocking)
             # Transfer the attention masks if needed
             if self.attention_mask is not None and other.attention_mask is not None:
@@ -415,9 +432,14 @@ class ContinuousBatchingIOs:
         is requested, the entire tensor storage is reset.
         """
         # Compute the slice to reset
-        q_len = self.write_index_storage.size(-1) if full_reset else self.num_q_tokens
-        kv_len = self.read_index_storage.size(-1) if full_reset else self.max_kv_read
-        b_size = self.max_requests_per_batch + 1 if full_reset else min(self.num_q_tokens, self.max_requests_per_batch)
+        if full_reset:
+            q_len = self.write_index_storage.size(-1)
+            kv_len = self.read_index_storage.size(-1)
+            b_size = self.max_requests_per_batch + 1
+        else:
+            q_len = self.current_batch.num_q_tokens
+            kv_len = self.current_batch.max_kv_read
+            b_size = self._get_num_sequences()
 
         # PROTOTYPE: on the one-upload decode path, the upload overwrites the whole padded region of the small inputs
         # and of the block table, so only the outputs are reset
@@ -456,7 +478,7 @@ class ContinuousBatchingIOs:
             self.block_table[:, :b_size].fill_(-1)
             self._reset_read_and_write_indices(q_len, kv_len)
         # If this is not a full reset, and we are going to use the block table, we only reset it
-        elif self.use_block_table:
+        elif self.current_batch.use_block_table:
             if not proto_one_upload:
                 self.block_table[:, :b_size].fill_(-1)
             # The linear attention groups read and write their states at one index per sequence
@@ -473,7 +495,7 @@ class ContinuousBatchingIOs:
         return (
             _PROTO_ONE_UPLOAD
             and self.cache.proto_mla_block_table
-            and self.use_block_table
+            and self.current_batch.use_block_table
             and len(self.cumulative_seqlens_k) == 1
             and self._bulk_input_tensor.shape[0] == self.static_inputs  # no logits processor rows
         )
@@ -481,9 +503,9 @@ class ContinuousBatchingIOs:
     def _proto_skip_mask_work(self) -> bool:
         """PROTOTYPE: True when the per-step mask reset and build are skipped (mask not read by the model, or built
         in one go on the device, which also resets it)."""
-        if 0 < self.num_q_tokens <= _PROTO_SKIP_MASK_MAX_Q:
+        if 0 < self.current_batch.num_q_tokens <= _PROTO_SKIP_MASK_MAX_Q:
             return True
-        if self.cache.proto_mla_block_table and self.use_block_table:
+        if self.cache.proto_mla_block_table and self.current_batch.use_block_table:
             return True
         return _PROTO_DEVICE_MASK == "1" and getattr(self.config, "sliding_window", None) is None
 
@@ -516,7 +538,7 @@ class ContinuousBatchingIOs:
     def reset(self) -> None:
         """Reset all relevant states for a new generation loop."""
         self._reset_static_tensors(full_reset=True)
-        self.requests_in_batch = []
+        self.current_batch = ScheduledBatch(requests=[], use_block_table=False, num_q_tokens=0, max_kv_read=0)
         self.req_id_to_new_token_position = {}
         if self.compute_stream is not None:
             self.compute_stream.synchronize()
@@ -536,23 +558,17 @@ class ContinuousBatchingIOs:
             self.compute_stream.synchronize()
 
     def prepare_batch_update(self) -> tuple[list[FutureRequestState], list[int], list[float] | None]:
-        new_tokens = self.output_ids[0, : self.num_request_in_batch].tolist()
+        new_tokens = self.output_ids[0, : len(self.current_batch)].tolist()
         # If logprobs are generated, we retrieve them from the output tensor and cast them to the right dtype
         if self.return_logprobs:
-            logprobs = self.output_ids[1, : self.num_request_in_batch].view(dtype=torch.float32).tolist()
+            logprobs = self.output_ids[1, : len(self.current_batch)].view(dtype=torch.float32).tolist()
         # Otherwise, we can return an empty list because they won't be used
         else:
             logprobs = None
-        return self.requests_in_batch, new_tokens, logprobs
+        return self.current_batch.requests, new_tokens, logprobs
 
     def prepare_batch_tensors(
-        self,
-        requests_in_batch: list[FutureRequestState],
-        logits_processors: ContinuousBatchingLogitsProcessorList,
-        use_block_table: bool,
-        num_q_tokens: int,
-        max_kv_read: int,
-        use_padding: bool,
+        self, batch: ScheduledBatch, logits_processors: ContinuousBatchingLogitsProcessorList
     ) -> None:
         """Prepare tensors and metadata for the next model forward pass, using the given requests as data. This method:
 
@@ -565,17 +581,11 @@ class ContinuousBatchingIOs:
         This method also modifies the `position_offset` attribute of each request to track progress and adds a
         temporary token at the end of the requests for which there will a new token.
         """
-        # Keep track of this requests in the batch, which will be useful to update the batch later
-        if not requests_in_batch:
+        if batch.is_empty:
             raise ValueError("No requests in batch")
 
-        # Determine if the block table is used before we start to prepare the batch, to avoid useless preparation
-        self.use_block_table = use_block_table and self.block_table.numel() > 0
-        # Memoize the length of Q and KV
-        self.num_q_tokens = num_q_tokens
-        self.max_kv_read = 0 if self.use_block_table else max_kv_read  # The block table reads no KV
-        self.num_request_in_batch = len(requests_in_batch)
-        self.use_padding = use_padding
+        # Keep track of the batch, which is used to build the model kwargs and to update the requests later
+        self.current_batch = batch
         # Reset the static storage that is going to be used for the next batch
         self._reset_static_tensors()
 
@@ -583,7 +593,6 @@ class ContinuousBatchingIOs:
         num_attn_types = len(self.cache.cache_allocators)
         self.true_read_sizes = [0 for _ in range(num_attn_types)]
         self.true_write_sizes = [0 for _ in range(num_attn_types)]
-        self.requests_in_batch = []
         self.req_id_to_new_token_position = {}
 
         # Prepare accumulators. For batches with no past cache to read, we leave read_index empty: the cache.update
@@ -596,7 +605,7 @@ class ContinuousBatchingIOs:
         cumulative_seqlens_k = {layer_type: [0] for layer_type in self.cumulative_seqlens_k.keys()}
         write_index = [[] for _ in range(num_attn_types)]
         # Linear attention layers always read their states, even when no attention layer reads the cache
-        no_read = self.max_kv_read == 0 and not self.linear_groups
+        no_read = self.current_batch.max_kv_read == 0 and not self.linear_groups
         read_index = None if no_read else [[] for _ in range(num_attn_types)]
         # PROTOTYPE: groups whose read index is expanded on the device only accumulate the block ids of the requests
         allocators = list(self.cache.cache_allocators.values())
@@ -609,14 +618,14 @@ class ContinuousBatchingIOs:
         proto_block_starts = [[] for _ in range(num_attn_types)]
         host_read_index = read_index if (not proto_device_index or _PROTO_DEVICE_INDEX == "check") else None
         mtp_shift_ids, mtp_src, mtp_has_draft, mtp_prev_draft = [], [], [], []
-        mtp_num_rows = self._get_num_sequences(use_padding=use_padding)  # logits rows of the step, padding included
+        mtp_num_rows = self._get_num_sequences()  # logits rows of the step, padding included
 
         # A host table is filled through numpy: a torch view per request was most of the step's host time at hundreds
         # of requests
         block_table = self.block_table.numpy() if self.block_table.device.type == "cpu" else self.block_table
 
         # Go through all the requests in the batch
-        for i, future_state in enumerate(requests_in_batch):
+        for i, future_state in enumerate(batch.requests):
             # First we retrieve the lengths related to the request
             state = future_state.state
             past_length = state.position_offset
@@ -624,7 +633,7 @@ class ContinuousBatchingIOs:
 
             # gap3-mtp prototype: a block-table decode batch is all requests with their draft (host-side check: the rows
             # and the padding of the step follow from it)
-            if self.use_block_table and _CB_MTP_BT and query_length != _CB_MTP_QUERY:
+            if self.current_batch.use_block_table and _CB_MTP_BT and query_length != _CB_MTP_QUERY:
                 raise RuntimeError(f"CB_MTP block table path: request {state.request_id} has {query_length} tokens")
 
             # Update the internal state of the request
@@ -640,7 +649,7 @@ class ContinuousBatchingIOs:
             # Accumulate the key sequence lengths for the current request, for the attention types that read keys
             for layer_type in cumulative_seqlens_k:
                 # The block table path reads the cache by position, so every layer type sees the whole sequence
-                if self.use_block_table:
+                if self.current_batch.use_block_table:
                     seqlen_k = past_length + query_length
                 else:
                     seqlen_k = self.cache.cache_allocators[layer_type].get_seqlen_k(past_length, query_length)
@@ -649,9 +658,9 @@ class ContinuousBatchingIOs:
 
             # We extend the read and write indices for the cache, or fill the block table if the kernel can read and
             # write the cache itself
-            if self.use_block_table and self.cache.proto_mla_block_table:
+            if self.current_batch.use_block_table and self.cache.proto_mla_block_table:
                 pass  # uploaded once for the whole batch after the loop
-            elif self.use_block_table:
+            elif self.current_batch.use_block_table:
                 self.cache.fill_block_table(state.request_id, past_length, query_length, block_table[:, i])
                 # The linear attention groups do not read the block table: they get one read and write index each
                 for group in self.linear_groups:
@@ -719,11 +728,9 @@ class ContinuousBatchingIOs:
                         state.mtp_pending_acc += 1
                 self.req_id_to_new_token_position[state.request_id] = logits_indices[-1]
 
-            self.requests_in_batch.append(future_state)
-
         # Also prepare the tensor arguments for the logits processors
         logits_processors.prepare_tensor_args(
-            requests_in_batch=requests_in_batch,
+            requests_in_batch=batch.requests,
             arg_storage=self._bulk_input_tensor[self.static_inputs :],
         )
 
@@ -732,18 +739,18 @@ class ContinuousBatchingIOs:
 
         # PROTOTYPE: one block table upload for the batch, and the bucket of the longest request (the prototype
         # attention sizes its per-request key window with it, so it is part of the graph key)
-        if self.use_block_table and self.cache.proto_mla_block_table:
+        if self.current_batch.use_block_table and self.cache.proto_mla_block_table:
             width = self.block_table.shape[-1]
             proto_one_upload = self._proto_one_upload()
             for allocator in allocators:
                 if not isinstance(allocator, MLACacheAllocator):
                     raise RuntimeError("CB_PROTO_MLA_BLOCK_TABLE only handles MLA allocators")
                 pages_stride = allocator.block_physical_stride // allocator.tokens_per_page
-                request_blocks = [allocator.block_table[fs.state.request_id] for fs in requests_in_batch]
+                request_blocks = [allocator.block_table[fs.state.request_id] for fs in batch.requests]
                 if proto_one_upload:
                     # Same requests holding as many blocks as in the previous decode batch: the table is up to date
-                    padded_rows = self._get_num_sequences(use_padding=use_padding)
-                    signature = (padded_rows, [fs.state.request_id for fs in requests_in_batch], list(map(len, request_blocks)))
+                    padded_rows = self._get_num_sequences()
+                    signature = (padded_rows, [fs.state.request_id for fs in batch.requests], list(map(len, request_blocks)))
                     if self._proto_block_table_signature.get(allocator.index) == signature:
                         continue
                     self._proto_block_table_signature[allocator.index] = signature
@@ -772,18 +779,19 @@ class ContinuousBatchingIOs:
 
         # If needed, build the attention mask with the un-padded sequence lengths
         proto_device_mask = _PROTO_DEVICE_MASK != "0" and getattr(self.config, "sliding_window", None) is None
-        if self.attention_mask is not None and proto_device_mask and not 0 < self.num_q_tokens <= _PROTO_SKIP_MASK_MAX_Q:
-            k_len = self.num_q_tokens + self.max_kv_read
+        num_q_tokens = self.current_batch.num_q_tokens
+        if self.attention_mask is not None and proto_device_mask and not 0 < num_q_tokens <= _PROTO_SKIP_MASK_MAX_Q:
+            k_len = num_q_tokens + self.current_batch.max_kv_read
             for layer_type, layer_type_seqlens_k in cumulative_seqlens_k.items():
                 if _PROTO_DEVICE_MASK == "check":
                     build_attention_mask(self.attention_mask[layer_type], cumulative_seqlens_q, layer_type_seqlens_k, 1)
-                    expected = self.attention_mask[layer_type][0, 0, : self.num_q_tokens, :k_len].clone()
+                    expected = self.attention_mask[layer_type][0, 0, :num_q_tokens, :k_len].clone()
                 _proto_build_attention_mask_on_device(
                     self.attention_mask[layer_type], cumulative_seqlens_q, layer_type_seqlens_k,
-                    self.num_q_tokens, k_len, self._proto_arange,
+                    num_q_tokens, k_len, self._proto_arange,
                 )
                 if _PROTO_DEVICE_MASK == "check":
-                    built = self.attention_mask[layer_type][0, 0, : self.num_q_tokens, :k_len]
+                    built = self.attention_mask[layer_type][0, 0, :num_q_tokens, :k_len]
                     assert torch.equal(built, expected), "device-built attention mask differs from the per-request one"
         elif self.attention_mask is not None and not self._proto_skip_mask_work():
             for layer_type, layer_type_seqlens_k in cumulative_seqlens_k.items():
@@ -798,9 +806,9 @@ class ContinuousBatchingIOs:
                 )
 
         # If there is padding, we need to make sure the cumulative_seqlens and total_seqlen are coherent
-        if use_padding:
-            num_sequences_in_next_batch = self._get_num_sequences(use_padding=use_padding)
-            fake_sequences = num_sequences_in_next_batch - self.num_request_in_batch
+        if self.current_batch.is_padded:
+            num_sequences_in_next_batch = self._get_num_sequences()
+            fake_sequences = num_sequences_in_next_batch - len(self.current_batch)
             cumulative_seqlens_q.extend(repeat(self.total_seqlen_q, fake_sequences))
             # k will be padded in its own loop to avoid multiple loops
         else:
@@ -820,7 +828,7 @@ class ContinuousBatchingIOs:
             self.mtp_prev_draft[: len(mtp_prev_draft)] = to_tensor(mtp_prev_draft)
         self.cache_seqlens[: len(cache_seqlens)] = to_tensor(cache_seqlens)  # padded sequences keep their 0
 
-        if self.use_block_table and self._proto_one_upload():
+        if self.current_batch.use_block_table and self._proto_one_upload():
             # PROTOTYPE: the five small inputs of a decode batch as one host buffer and one copy. Rows follow the layout
             # of the bulk tensor: input ids, position ids, cumulative query lengths, logits indices, cumulative key
             # lengths. Everything is padded to the padded request count + 1, so no reset is needed beforehand.
@@ -828,7 +836,7 @@ class ContinuousBatchingIOs:
             total_seqlen_k = layer_type_seqlens_k[-1]
             self.total_seqlen_k[layer_type] = total_seqlen_k
             layer_type_seqlens_k.extend(repeat(total_seqlen_k, fake_sequences))
-            width = self.num_q_tokens + 1
+            width = self.current_batch.num_q_tokens + 1
             if max(len(input_ids), len(cumulative_seqlens_q), len(layer_type_seqlens_k)) > width:
                 raise RuntimeError("Inconsistent sizes for the one-upload decode path")
             if self.cumulative_seqlens_k[layer_type].data_ptr() != self._bulk_input_tensor[4].data_ptr():
@@ -868,14 +876,14 @@ class ContinuousBatchingIOs:
                 self.cumulative_seqlens_k[layer_type][: len(layer_type_seqlens_k)] = to_tensor(layer_type_seqlens_k)
 
         # If we are not using the block table, we populate the write indices (and maybe the read indices)
-        if not self.use_block_table:
+        if not self.current_batch.use_block_table:
             to_index_tensor = partial(torch.tensor, dtype=torch.int64, device=self.device)
             for i, group_write_indices in enumerate(write_index):
                 self.write_index_storage[i, : len(group_write_indices)] = to_index_tensor(group_write_indices)
                 self.true_write_sizes[i] = len(group_write_indices)
             if read_index is not None and proto_device_index:
                 for i, allocator in enumerate(allocators):
-                    seqlens_k = cumulative_seqlens_k[allocator.layer_type][: self.num_request_in_batch + 1]
+                    seqlens_k = cumulative_seqlens_k[allocator.layer_type][: len(self.current_batch) + 1]
                     self.true_read_sizes[i] = self._proto_expand_read_index(
                         i, allocator, proto_blocks[i], proto_block_starts[i], seqlens_k
                     )
@@ -894,16 +902,16 @@ class ContinuousBatchingIOs:
                 self.write_index_storage[i, : len(write_index[i])] = to_index_tensor(write_index[i])
                 self.read_index_storage[i, : len(read_index[i])] = to_index_tensor(read_index[i])
 
-        if self.use_block_table and _PROTO_MLA_BLOCK_TABLE_CHECK and not (_CB_MTP_ASYNC or _CB_MTP_MULTI):  # rows shift on the device
-            self._proto_check_block_table_rows(requests_in_batch, use_padding)
+        if self.current_batch.use_block_table and _PROTO_MLA_BLOCK_TABLE_CHECK and not (_CB_MTP_ASYNC or _CB_MTP_MULTI):  # rows shift on the device
+            self._proto_check_block_table_rows(batch.requests)
 
-    def _proto_check_block_table_rows(self, requests_in_batch: list[FutureRequestState], use_padding: bool) -> None:
+    def _proto_check_block_table_rows(self, requests_in_batch: list[FutureRequestState]) -> None:
         """PROTOTYPE, check mode: runs the attention's own row computation on the tensors the step will read (block
         table, cumulative key lengths, length bucket) and asserts that every request writes to and reads from the rows
         the allocator's index path would have used, and that every row is inside the smallest layer view."""
         from ...models.glm_moe_dsa.modeling_glm_moe_dsa import _proto_block_table_row_state
 
-        num_sequences = self._get_num_sequences(use_padding=use_padding)
+        num_sequences = self._get_num_sequences()
         if _CB_MTP_BT:
             return self._proto_check_block_table_token_rows(requests_in_batch, num_sequences)
         for allocator in self.cache.cache_allocators.values():
@@ -944,7 +952,7 @@ class ContinuousBatchingIOs:
         of its request up to itself; padding tokens write to the trash row and see nothing."""
         from ...models.glm_moe_dsa.modeling_glm_moe_dsa import _proto_block_table_token_state
 
-        num_tokens = self.num_q_tokens
+        num_tokens = self.current_batch.num_q_tokens
         cu_q = self.cumulative_seqlens_q[: num_sequences + 1]
         for allocator in self.cache.cache_allocators.values():
             page = allocator.tokens_per_page
@@ -983,13 +991,13 @@ class ContinuousBatchingIOs:
 
     def mtp_k_outputs(self) -> torch.Tensor:
         """gap3-mtpk prototype: the output rows of the step (see `num_output_rows`), on the host."""
-        return self.output_ids[:, : self.num_request_in_batch].cpu()
+        return self.output_ids[:, : len(self.current_batch)].cpu()
 
     def prepare_mtp_batch_update(self) -> tuple[list, ...]:
         """gap2-mtp prototype: per logits row, the first token and its logprob, the bonus token and its logprob,
         whether the draft was accepted, the draft for the next step, the target logprob of the previous step's draft
         and the drafter's logprob of the next draft."""
-        out = self.output_ids[:, : self.num_request_in_batch].cpu()
+        out = self.output_ids[:, : len(self.current_batch)].cpu()
         return (
             out[0].tolist(),
             out[1].contiguous().view(torch.float32).tolist(),
@@ -1001,38 +1009,38 @@ class ContinuousBatchingIOs:
             out[7].contiguous().view(torch.float32).tolist(),
         )
 
-    def _get_num_sequences(self, use_padding: bool) -> int:
+    def _get_num_sequences(self) -> int:
         """Get the number of sequences for the current batch, accounting for padding if there is any."""
-        if use_padding:
-            if self.mtp_mode and self.use_block_table:
+        batch = self.current_batch
+        if batch.is_padded:
+            if self.mtp_mode and batch.use_block_table:
                 # gap3-mtp prototype, see `_CB_MTP_BT`; "shadow" decode batches have one token per request
                 if _CB_MTP_BT:
-                    return self.num_q_tokens // _CB_MTP_QUERY
-                return min(self.num_q_tokens, self.max_requests_per_batch)
+                    return batch.num_q_tokens // _CB_MTP_QUERY
+                return min(batch.num_q_tokens, self.max_requests_per_batch)
             if self.mtp_mode:
                 # gap2-mtp prototype: a decoding request takes two query tokens, so the logits rows follow the number
                 # of requests (padded), not the number of query tokens. It joins the graph key
                 if _PROTO_VARLEN_BUCKETS_IO:  # gap4 zsbench prototype: powers of 2, see CB_PROTO_VARLEN_BUCKETS
-                    return pad_to_pow2(self.num_request_in_batch, self.max_requests_per_batch, 64)
-                return pad_to_interval(self.num_request_in_batch, 64, self.max_requests_per_batch)
+                    return pad_to_pow2(len(batch), self.max_requests_per_batch, 64)
+                return pad_to_interval(len(batch), 64, self.max_requests_per_batch)
             # Varlen batches that run eagerly get no padding sequences: each would cost a state read and write in the
             # linear attention layers
-            if self.max_length_q > 1 and not self.pad_varlen_sequences:
-                return self.num_request_in_batch
+            if not batch.is_decode and not self.pad_varlen_sequences:
+                return len(batch)
             # With varlen block tables, the logits rows (and the sequences FA sees) follow the requests, padded to a
             # power of 2, so a step that prefills a long prompt does not run the LM head on every query token
-            if self.use_block_table and self.cache.use_varlen_block_table:
-                return min(self.num_q_tokens, pad_to_pow2(self.num_request_in_batch, self.max_requests_per_batch))
-            return min(self.num_q_tokens, self.max_requests_per_batch)
-        return self.num_request_in_batch
+            if batch.use_block_table and self.cache.use_varlen_block_table:
+                return min(batch.num_q_tokens, pad_to_pow2(len(batch), self.max_requests_per_batch))
+            return min(batch.num_q_tokens, self.max_requests_per_batch)
+        return len(batch)
 
     def get_model_kwargs(self) -> PagedAttentionArgs:
         """Get model keyword arguments for the current batch, eventually padding the query dimension and KV dimensions
         if the batch is padded. The padding is only useful if we want static shapes, like when using cuda graphs."""
-        use_padding = self.use_padding
-        q_size = self.num_q_tokens
-        kv_size = self.max_kv_read + self.num_q_tokens
-        num_sequences = self._get_num_sequences(use_padding=use_padding)
+        q_size = self.current_batch.num_q_tokens
+        kv_size = self.current_batch.max_kv_read + self.current_batch.num_q_tokens
+        num_sequences = self._get_num_sequences()
 
         # Prepare the kwargs, the attributes that are either tensors or dict of tensors are initialized to empty dicts.
         kwargs = PagedAttentionArgs(
@@ -1048,12 +1056,12 @@ class ContinuousBatchingIOs:
             read_index=[],
             write_index=[],
             cache=self.cache,
-            block_table=self.block_table[:, :num_sequences] if self.use_block_table else None,
+            block_table=self.block_table[:, :num_sequences] if self.current_batch.use_block_table else None,
             use_cache=False,
             is_causal=self.attention_mask is None,  # False for SDPA and eager, True for flash
         )
 
-        is_prefill_batch = any(fs.query_length > 1 for fs in self.requests_in_batch)
+        is_prefill_batch = any(fs.query_length > 1 for fs in self.current_batch.requests)
         if self.mtp_mode:
             kwargs["mtp"] = {
                 "shift_ids": self.mtp_shift_ids[:q_size],
@@ -1063,14 +1071,14 @@ class ContinuousBatchingIOs:
             }
 
         # If there is padding, the max lengths are padded too, because they are part of the graph key
-        use_varlen_block_table = self.use_block_table and self.cache.use_varlen_block_table
-        if use_padding:
+        use_varlen_block_table = self.current_batch.use_block_table and self.cache.use_varlen_block_table
+        if self.current_batch.is_padded:
             # For varlen batches, we pad max_length_q to q_size = sum(query_lengths) >= max_length_q
             if self.max_length_q > 1:
                 self.max_length_q = q_size
             # If the block table is not used, max_length_k is padded to a power of 4, to lower the number of graphs. It
             # sizes the kernel's work split, not the KV gathered from the cache, so it is padded more coarsely
-            if not self.use_block_table:
+            if not self.current_batch.use_block_table:
                 # WP prefill (bench only), off by default: batches that hold a prefill (some request brings more than
                 # one token) get a finer key-length bucket, so short prompts do not attend through 1024-wide lists
                 min_length_k = _PROTO_PREFILL_MIN_LEN_K if is_prefill_batch and _PROTO_PREFILL_MIN_LEN_K else 1024
@@ -1086,7 +1094,9 @@ class ContinuousBatchingIOs:
 
         # When using block table, max_length_q and max_length_k are not used by flash_attn_with_kvcache, so we set them
         # to constant `1` to avoid dynamo guards on these changing integer values. This applies throughout this method.
-        kwargs["max_length_q"] = 1 if self.use_block_table and not use_varlen_block_table else self.max_length_q
+        kwargs["max_length_q"] = (
+            1 if self.current_batch.use_block_table and not use_varlen_block_table else self.max_length_q
+        )
 
         # For the attributes that are lists of tensors, we construct list of tensor references
         for i, allocator in enumerate(self.cache.cache_allocators.values()):
@@ -1095,23 +1105,24 @@ class ContinuousBatchingIOs:
             if isinstance(allocator, LinearAttentionCacheAllocator):
                 write_index_size = read_index_size = num_sequences
             else:
-                write_index_size = q_size if use_padding else self.true_write_sizes[i]
+                write_index_size = q_size if self.current_batch.is_padded else self.true_write_sizes[i]
                 # If there is no cache to read, pass an empty tensor so `cache.update` uses the write-only fast path
-                if self.max_kv_read == 0:
+                if self.current_batch.max_kv_read == 0:
                     read_index_size = 0
                 else:
-                    read_index_size = kv_size if use_padding else self.true_read_sizes[i]
+                    read_index_size = kv_size if self.current_batch.is_padded else self.true_read_sizes[i]
             kwargs["write_index"].append(self.write_index_storage[i, :write_index_size])
             kwargs["read_index"].append(self.read_index_storage[i, :read_index_size])
 
         # For the attributes that are dict of tensors, we first fill the dict with the actual values
         for layer_type, seqlens_k in self.cumulative_seqlens_k.items():
             kwargs["cu_seq_lens_k"][layer_type] = seqlens_k[: num_sequences + 1]
-            kwargs["max_length_k"][layer_type] = 1 if self.use_block_table else self.max_length_k[layer_type]
-            if self.use_block_table and self.cache.proto_mla_block_table:
+            max_length_k = 1 if self.current_batch.use_block_table else self.max_length_k[layer_type]
+            kwargs["max_length_k"][layer_type] = max_length_k
+            if self.current_batch.use_block_table and self.cache.proto_mla_block_table:
                 kwargs["max_length_k"][layer_type] = self._proto_len_k_bucket
             if self.attention_mask is not None:
-                k_len = kv_size if use_padding else self.total_seqlen_k[layer_type]
+                k_len = kv_size if self.current_batch.is_padded else self.total_seqlen_k[layer_type]
                 kwargs["attention_mask"][layer_type] = self.attention_mask[layer_type][..., :q_size, :k_len]
         # Linear attention layers take no mask: the model looks their entry up, so it has to exist
         if self.attention_mask is not None and LINEAR_ATTENTION in self.cache.cache_allocators:
@@ -1137,21 +1148,20 @@ class ContinuousBatchingIOs:
     def _get_graph_key(self) -> tuple[int, ...]:
         """Returns the key for the CUDA graph used for the current batch. Since the key includes `max_length_q`, the
         varlen and decode batches can never be mixed up."""
-        if self.use_block_table and self.cache.proto_mla_block_table:
-            return (self.num_q_tokens, self._proto_len_k_bucket)
-        # Keys for batches using the block table, which reads no KV. Varlen batches through the block table pad the
-        # number of sequences on its own (see `_get_num_sequences`), so it joins the key when it differs from the number
-        # of query tokens
-        if self.use_block_table:
-            num_sequences = self._get_num_sequences(use_padding=True)
-            if num_sequences == self.num_q_tokens:
-                return (self.num_q_tokens, self.max_length_q)
-            return (self.num_q_tokens, self.max_length_q, num_sequences)
-        # Keys for batches without the block table
+        if self.current_batch.use_block_table and self.cache.proto_mla_block_table:
+            return (self.current_batch.num_q_tokens, self._proto_len_k_bucket)
+        key = (self.current_batch.num_q_tokens, self.max_length_q)
+        #  If the batch uses a block table, since there is no KV index, this is enough. Varlen batches through the block
+        # table pad the number of sequences on their own (see `_get_num_sequences`), so it joins the key when it differs
+        # from the number of query tokens
+        if self.current_batch.use_block_table:
+            num_sequences = self._get_num_sequences()
+            return key if num_sequences == self.current_batch.num_q_tokens else key + (num_sequences,)
+        # Otherwise, we need to add the max KV read and the max length of each KV type
+        key = key + (self.current_batch.max_kv_read, *self.max_length_k.values())
         if self.mtp_mode:
-            key = (self.num_q_tokens, self.max_length_q, self.max_kv_read, *self.max_length_k.values())
-            return (*key, self._get_num_sequences(True))
-        return (self.num_q_tokens, self.max_length_q, self.max_kv_read, *self.max_length_k.values())
+            return key + (self._get_num_sequences(),)
+        return key
 
     def get_graph(self, prefix: str = "") -> torch.cuda.CUDAGraph | None:
         key = self._get_graph_key()
@@ -1321,20 +1331,12 @@ class ContinuousBatchingAsyncIOs:
 
     # The prepare_batch_tensor method also has to prepare the carry over ids
     def prepare_batch_tensors(
-        self,
-        requests_in_batch: list[FutureRequestState],
-        logits_processors: ContinuousBatchingLogitsProcessorList,
-        use_block_table: bool,
-        num_q_tokens: int,
-        max_kv_read: int,
-        use_padding: bool,
+        self, batch: ScheduledBatch, logits_processors: ContinuousBatchingLogitsProcessorList
     ) -> None:
         io_pair = self.io_pairs[self.current_pair]
-        io_pair.host_io.prepare_batch_tensors(
-            requests_in_batch, logits_processors, use_block_table, num_q_tokens, max_kv_read, use_padding
-        )
+        io_pair.host_io.prepare_batch_tensors(batch, logits_processors)
         carry_over_ids = self.infer_carry_over_ids()
-        if _CB_MTP_ASYNC and not io_pair.host_io.use_block_table:
+        if _CB_MTP_ASYNC and not batch.use_block_table:
             # gap3-mtpa: only the block table path takes the shift of an accepted draft on the device; a varlen batch must
             # not hold a request whose last step is still in flight (the scheduler keeps prefills apart from decodes)
             prev_positions = self.io_pairs[1 - self.current_pair].host_io.req_id_to_new_token_position
@@ -1413,8 +1415,8 @@ class ContinuousBatchingAsyncIOs:
 
     # Same as above, this is called during compute, so the batch being computed is the one in the device IO
     @property
-    def use_padding(self) -> bool:
-        return self.io_pairs[self.current_pair].device_io.use_padding
+    def current_batch(self) -> ScheduledBatch:
+        return self.io_pairs[self.current_pair].device_io.current_batch
 
     def get_graph(self) -> torch.cuda.CUDAGraph | None:
         prefix = f"(IO {self.current_pair})"
@@ -1427,10 +1429,6 @@ class ContinuousBatchingAsyncIOs:
         """Drops the CUDA graphs captured by both IO pairs, so the next batches capture them again."""
         for io_pair in self.io_pairs:
             io_pair.device_io.clear_graphs()
-
-    @property
-    def use_block_table(self) -> bool:
-        return self.io_pairs[self.current_pair].host_io.use_block_table
 
     # The retrieve_device_outputs method is where the D2H transfer happens AND where we switch IO pair
     def retrieve_device_outputs(self) -> None:
@@ -1465,11 +1463,6 @@ class ContinuousBatchingAsyncIOs:
         io_pair = self.io_pairs[self.current_pair]
         io_pair.d2h_over.synchronize()  # ty:ignore[unresolved-attribute]
         return io_pair.host_io.mtp_k_outputs()
-
-    @property
-    def requests_in_batch(self) -> list[FutureRequestState]:
-        """gap3-mtpa prototype: the requests of the step whose outputs were just retrieved."""
-        return self.io_pairs[self.current_pair].host_io.requests_in_batch
 
     def reset(self) -> None:
         """Reset all state for a new generation session. Used in persistent mode between sessions."""

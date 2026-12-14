@@ -645,36 +645,30 @@ class ContinuousBatchProcessor:
             return False
 
         # Schedule the next batch of requests
-        requests_in_batch, use_block_table, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
-            self.max_batch_tokens, self.cache.max_tokens_read
-        )
+        scheduled_batch = self.scheduler.schedule_batch(self.max_batch_tokens, self.cache.max_tokens_read)
 
-        # If requests_in_batch is None, it means the cache is full and no requests can be scheduled. We loop over active
-        # requests and offload enough so that the remaining ones can all be scheduled. The loop is necessary because of
-        # prefix sharing: offloading a fully shared request has 0 impact. Its termination is guaranteed.
-        while requests_in_batch is None:
+        # If the scheduled_batch is None, it means the cache is full and no requests can be scheduled. We loop over
+        # active requests and offload enough so that the remaining ones can all be scheduled. The loop is necessary
+        # because of prefix sharing: offloading a fully shared request has 0 impact. Its termination is guaranteed.
+        while scheduled_batch is None:
             # Stop case: no request can be offloaded
             if not self.offloading_manager.offload_requests():
                 raise RuntimeError("No requests can be scheduled and no requests can be offloaded.")
             # Otherwise, the loop has offloaded at least one request, and we try scheduling again.
-            requests_in_batch, use_block_table, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
-                self.max_batch_tokens, self.cache.max_tokens_read
-            )
+            scheduled_batch = self.scheduler.schedule_batch(self.max_batch_tokens, self.cache.max_tokens_read)
 
-        # If requests_in_batch is an empty list, it means we have no requests to process anymore
-        if not requests_in_batch:
+        # If the list of scheduled requests is empty, it means we have no requests to process anymore
+        if scheduled_batch.is_empty:
             return False
         # If some active requests could not get new blocks, offload enough of them so it won't happen again next batch
         if self.scheduler.starved_requests:
             self.offloading_manager.offload_requests()  # NOTE: this only offload non-scheduled requests
 
         # Restore any CPU-offloaded requests that were just scheduled
-        self.offloading_manager.restore_scheduled_requests(requests_in_batch)
+        self.offloading_manager.restore_scheduled_requests(scheduled_batch.requests)
 
         # If inputs are static sized, eg. for compile, we find the padded sizes of the queries and keys/values
-        num_q_tokens, max_kv_read, use_padding = self.model_runner.maybe_pad_inputs(
-            num_q_tokens, max_kv_read, len(requests_in_batch), use_block_table
-        )
+        self.model_runner.maybe_pad_inputs(scheduled_batch)
 
         # PROTOTYPE (CB_PROTO_UPLOADS_ON_COMPUTE_STREAM=1): in synchronous mode the inputs are written to device tensors
         # here, on the thread's current stream, while the step is launched on the compute stream: nothing orders the last
@@ -682,14 +676,7 @@ class ContinuousBatchProcessor:
         # whose host tensors are transferred on a dedicated stream with events).
         upload_stream = self.inputs_and_outputs.compute_stream if _PROTO_UPLOADS_ON_COMPUTE_STREAM else None
         with stream_context(upload_stream):
-            self.inputs_and_outputs.prepare_batch_tensors(
-                requests_in_batch=requests_in_batch,
-                logits_processors=self.logit_processor,
-                use_block_table=use_block_table,
-                num_q_tokens=num_q_tokens,
-                max_kv_read=max_kv_read,
-                use_padding=use_padding,
-            )
+            self.inputs_and_outputs.prepare_batch_tensors(scheduled_batch, logits_processors=self.logit_processor)
         return True
 
     def _update_batch_mtp(self) -> None:
@@ -704,7 +691,7 @@ class ContinuousBatchProcessor:
         self.mtp_step_times.append(perf_counter())
         row = 0
         pending_outputs = []
-        for future_state in io.requests_in_batch:
+        for future_state in io.current_batch.requests:
             state = future_state.state
             if state.status in (RequestStatus.FINISHED, RequestStatus.PENDING):
                 if _CB_MTP_ASYNC:
@@ -809,7 +796,7 @@ class ContinuousBatchProcessor:
             stats["accepted_at"] = [0] * k
         row = 0
         pending_outputs = []
-        for future_state in io.requests_in_batch:
+        for future_state in io.current_batch.requests:
             state = future_state.state
             if state.status in (RequestStatus.FINISHED, RequestStatus.PENDING):
                 if _CB_MTP_ASYNC:  # finished while this step was in flight, its outputs are dropped
@@ -944,7 +931,7 @@ class ContinuousBatchProcessor:
         """Check if there are any active or waiting requests."""
         return self.scheduler.has_pending_requests()
 
-    def handle_batch_error(self, error):
+    def handle_batch_error(self, error):  # TODO: this is dead code, deprecate it and the rest
         """Handle errors during batch processing."""
         failed_future_states = self.inputs_and_outputs.prepare_batch_update()[0]
         for future_state in failed_future_states:
