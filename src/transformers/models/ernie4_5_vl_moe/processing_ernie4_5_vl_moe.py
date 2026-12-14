@@ -18,7 +18,14 @@ from shutil import SameFileError, copyfile
 import numpy as np
 
 from ...image_utils import ImageInput
-from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack, _pop_sub_processor_kwargs
+from ...processing_utils import (
+    MultiModalData,
+    ProcessingKwargs,
+    ProcessorMixin,
+    Unpack,
+    _get_from_pretrained_defaults,
+    _pop_sub_processor_kwargs,
+)
 from ...tokenization_utils_base import TextInput
 from ...utils import auto_docstring, resolve_revision
 from ...utils.deprecation import deprecate_attr
@@ -201,9 +208,11 @@ class Ernie4_5_VLMoeProcessor(ProcessorMixin):
             # `VideoProcessor.from_dict()`` doesn't work for this model
             # so load it `from_pretrained` unless user passes their own video-processor
             shared_kwargs = original_kwargs.copy()
-            video_processor_kwargs = _pop_sub_processor_kwargs(shared_kwargs, cls.get_attributes())["video_processor"]
+            video_processor_kwargs = _pop_sub_processor_kwargs(
+                shared_kwargs, cls.get_attributes(), _get_from_pretrained_defaults(cls)
+            )["video_processor"]
             processor_dict["video_processor"] = AutoVideoProcessor.from_pretrained(
-                pretrained_model_name_or_path, **shared_kwargs, **video_processor_kwargs
+                pretrained_model_name_or_path, **{**shared_kwargs, **video_processor_kwargs}
             )
         processor_dict, kwargs = cls._resolve_subprocessors(
             pretrained_model_name_or_path, processor_dict, **original_kwargs
