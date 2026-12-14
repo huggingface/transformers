@@ -22,6 +22,7 @@ def ForDepthEstimationLoss(
     min_depth: float = 0.0,
     max_depth: float | None = None,
     silog_lambda: float = 0.5,
+    eps: float = 1e-8,
     **kwargs,
 ) -> torch.Tensor:
     r"""
@@ -45,6 +46,8 @@ def ForDepthEstimationLoss(
         silog_lambda (`float`, *optional*, defaults to 0.5):
             The weight $\lambda$ of the subtracted squared mean of the log differences. `1.0` makes the loss fully
             scale-invariant, `0.0` reduces it to the RMSE of the log depths.
+        eps (`float`, *optional*, defaults to 1e-8):
+            Lower bound for the predicted depth before taking the log, so that zero predictions keep the loss finite.
 
     Returns:
         `torch.Tensor`: Scalar loss.
@@ -61,7 +64,7 @@ def ForDepthEstimationLoss(
     if max_depth is not None:
         valid_mask &= labels <= max_depth
 
-    diff_log = torch.log(labels.where(valid_mask, 1.0)) - torch.log(predictions.where(valid_mask, 1.0))
+    diff_log = torch.log(labels.where(valid_mask, 1.0)) - torch.log(predictions.clamp(min=eps).where(valid_mask, 1.0))
     num_valid = valid_mask.sum()
     has_valid = num_valid > 0
     num_valid = num_valid.clamp(min=1)
