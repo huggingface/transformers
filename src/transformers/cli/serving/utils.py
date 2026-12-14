@@ -965,14 +965,17 @@ class CBGenerateRunner(GenerateRunner):
         send_results: Callable,
         cb_config: "ContinuousBatchingConfig | None",
         context_length: int | None = None,
+        is_distributed: bool = False,
     ):
-        super().__init__(model, processor, send_results)
+        super().__init__(model, processor, send_results, is_distributed=is_distributed)
         self.active_requests: dict[int, list] = {}
         self.manager = self._start_continuous_batching(model, cb_config, context_length)
 
     def generate(self, request_id: int, inputs: dict, generation_kwargs: dict, stream: bool) -> None:
         seed = generation_kwargs.pop("seed", None)  # the request's: continuous batching shares the random numbers
-        if seed is not None:
+        # ContinuousBatchingManager already syncs TP RNG once via DistributedHelper.set_tp_seed;
+        # calling set_torch_seed per request asynchronously races with the CB worker loop and desyncs ranks.
+        if seed is not None and not self.is_distributed:
             set_torch_seed(seed)
         if self._fail_if_worker_died(request_id):
             return

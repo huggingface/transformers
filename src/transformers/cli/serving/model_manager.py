@@ -594,7 +594,14 @@ class EngineClient:
             set_torch_threads_for_serving(model.device)  # after loading, which uses them all
             context_length = generation_state.context_length(model.config)  # fails on a `--max-model-len` too long
             if generation_state.use_continuous_batching(model.config, processor):
-                runner = CBGenerateRunner(model, processor, send_results, generation_state.cb_config, context_length)
+                runner = CBGenerateRunner(
+                    model,
+                    processor,
+                    send_results,
+                    generation_state.cb_config,
+                    context_length,
+                    is_distributed=world_size > 1,
+                )
             else:
                 runner = GenerateRunner(model, processor, send_results, is_distributed=world_size > 1)
         except Exception as error:
@@ -611,9 +618,13 @@ class EngineClient:
         while True:
             message = incoming_queue.get()
             broadcast_message = message
+            # ContinuousBatchingManager already broadcasts new requests from rank 0 over Gloo and syncs TP RNG once;
+            # keep broadcasting non-CB messages (e.g. "submit", "cancel") to peers.
+            cb_gen = isinstance(runner, CBGenerateRunner) and message[0] == "generate"
             if (
                 rank == 0
                 and world_size > 1
+                and not cb_gen
                 and message[0] == "generate"
                 and len(message) >= 4
                 and isinstance(message[3], dict)
@@ -628,7 +639,7 @@ class EngineClient:
                     # Separate shallow copies so Rank 0's runner popping "seed" cannot race with Queue pickling.
                     broadcast_message = (*message[:3], dict(generation_kwargs), *message[4:])
                     message = (*message[:3], dict(generation_kwargs), *message[4:])
-            if rank == 0 and broadcast_queues:
+            if rank == 0 and broadcast_queues and not cb_gen:
                 for peer_q in broadcast_queues:
                     peer_q.put(broadcast_message)
             method, request_id, *args = message

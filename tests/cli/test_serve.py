@@ -1240,6 +1240,119 @@ class TestDistributedTensorParallelServing(unittest.TestCase):
                 mock_runner_seed.assert_not_called()
                 mock_startup_seed.assert_called_once_with(default_seed)
 
+    def test_run_engine_cb_distributed_skips_seed_injection_and_generate_broadcast(self):
+        import os
+
+        import torch
+
+        requests_q: queue.Queue = queue.Queue()
+        peer_q: queue.Queue = queue.Queue()
+        results_q: queue.Queue = queue.Queue()
+        ready_reader, ready_writer = multiprocessing.Pipe(duplex=False)
+
+        fake_model = MagicMock()
+        fake_model.device = torch.device("cpu")
+        text_cfg = SimpleNamespace(max_position_embeddings=128)
+        fake_model.config = SimpleNamespace(max_position_embeddings=128, get_text_config=lambda: text_cfg)
+        fake_processor = MagicMock()
+
+        def fake_load(on_progress=None):
+            return fake_model, fake_processor
+
+        seen_generate_kwargs: list[dict] = []
+        seen_is_distributed: list[bool] = []
+        generate_done = threading.Event()
+
+        class FakeCBRunner(CBGenerateRunner):
+            def __init__(self, model, processor, send_results, cb_config, context_length=None, is_distributed=False):
+                seen_is_distributed.append(is_distributed)
+                self.is_distributed = is_distributed
+
+            def log_stats(self, interval: float = 10.0) -> None:
+                return
+
+            def generate(self, request_id: int, inputs: dict, generation_kwargs: dict, stream: bool) -> None:
+                seen_generate_kwargs.append(dict(generation_kwargs))
+                generate_done.set()
+
+            def cancel(self, request_id: int) -> None:
+                return
+
+        gen_state = GenerationState(continuous_batching=True, seed=None)
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(GenerationState, "use_continuous_batching", return_value=True),
+            patch("transformers.cli.serving.model_manager.CBGenerateRunner", FakeCBRunner),
+        ):
+            worker = threading.Thread(
+                target=EngineClient.run_engine,
+                args=(
+                    fake_load,
+                    gen_state,
+                    requests_q,
+                    [results_q],
+                    ready_writer,
+                    False,
+                    logging.WARNING,
+                    0,
+                    2,
+                    "127.0.0.1",
+                    29502,
+                    [peer_q],
+                ),
+                daemon=True,
+            )
+            worker.start()
+            self.assertIsNone(ready_reader.recv())
+            self.assertEqual(seen_is_distributed, [True])
+
+            gen_kwargs = {"max_new_tokens": 4, "do_sample": True, "temperature": 0.7, "top_k": 50, "top_p": 0.9}
+            requests_q.put(("generate", 11, {"input_ids": [1, 2]}, gen_kwargs, False))
+            self.assertTrue(generate_done.wait(timeout=5))
+
+            # No seed injected into CB generate kwargs, and "generate" was not broadcast to peer_q.
+            self.assertEqual(len(seen_generate_kwargs), 1)
+            self.assertNotIn("seed", seen_generate_kwargs[0])
+            self.assertTrue(peer_q.empty())
+
+            # Non-"generate" messages (e.g. "cancel") are still broadcast to peers.
+            requests_q.put(("cancel", 11))
+            self.assertEqual(peer_q.get(timeout=5), ("cancel", 11))
+
+    def test_cb_generate_runner_distributed_skips_per_request_seed(self):
+        fake_cache = MagicMock()
+        fake_cache.can_hold_request.return_value = True
+        fake_manager = MagicMock()
+        fake_manager.background_thread_status.fatal_error = None
+        fake_manager.batch_processor.cache = fake_cache
+        fake_manager.logit_processor.supported_keys = {}
+
+        base_kwargs = {
+            "seed": 1234,
+            "do_sample": False,
+            "temperature": 0.0,
+            "top_k": 1,
+            "top_p": 1.0,
+            "max_new_tokens": 4,
+            "eos_token_id": 2,
+        }
+
+        with (
+            patch.object(CBGenerateRunner, "_start_continuous_batching", return_value=fake_manager),
+            patch("transformers.cli.serving.utils.set_torch_seed") as mock_seed,
+        ):
+            distributed_runner = CBGenerateRunner(
+                MagicMock(), MagicMock(), MagicMock(), cb_config=None, is_distributed=True
+            )
+            distributed_runner.generate(1, {"input_ids": [1, 2, 3]}, dict(base_kwargs), stream=False)
+            mock_seed.assert_not_called()
+
+            local_runner = CBGenerateRunner(
+                MagicMock(), MagicMock(), MagicMock(), cb_config=None, is_distributed=False
+            )
+            local_runner.generate(2, {"input_ids": [1, 2, 3]}, dict(base_kwargs), stream=False)
+            mock_seed.assert_called_once_with(1234)
+
 
 @slow
 @require_serve
