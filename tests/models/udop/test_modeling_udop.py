@@ -35,6 +35,7 @@ from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -260,7 +261,7 @@ class UdopModelTester:
 
 
 @require_torch
-class UdopModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class UdopModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             UdopModel,

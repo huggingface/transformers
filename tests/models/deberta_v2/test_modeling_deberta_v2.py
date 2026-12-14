@@ -20,6 +20,7 @@ from ..._helpers import ids_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -226,7 +227,7 @@ class DebertaV2ModelTester:
 
 
 @require_torch
-class DebertaV2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class DebertaV2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             DebertaV2Model,

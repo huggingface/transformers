@@ -34,7 +34,12 @@ from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
+from ...modeling_outputs import (
+    BaseModelOutputWithPast,
+    BaseModelOutputWithPooling,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -117,37 +122,50 @@ class VoxtralRealtimeEncoderOutput(BaseModelOutputWithPast):
     padding_cache: VoxtralRealtimeConv1dPaddingCache | None = None
 
 
+@auto_docstring
 @dataclass
-class VoxtralRealtimeModelOutputWithPast(BaseModelOutputWithPast):
+class VoxtralRealtimeModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     r"""
-    Args:
-        encoder_cache (`Cache`, *optional*):
-            Pre-computed hidden-states (key and value in the self-attention blocks) for the audio encoder
-            that can be used to speed up sequential decoding.
-        padding_cache (`VoxtralRealtimeConv1dPaddingCache`, *optional*):
-            Cache for padding in convolutional layers to maintain state across streaming chunks.
-        audio_hidden_states (`torch.Tensor`, *optional*):
-            Projected audio hidden states before they are added to the text embeddings.
+    encoder_cache (`Cache`, *optional*):
+        Pre-computed hidden-states (key and value in the self-attention blocks) for the audio encoder
+        that can be used to speed up sequential decoding.
+    padding_cache (`VoxtralRealtimeConv1dPaddingCache`, *optional*):
+        Cache for padding in convolutional layers to maintain state across streaming chunks.
     """
 
     encoder_cache: Cache | None = None
     padding_cache: VoxtralRealtimeConv1dPaddingCache | None = None
-    audio_hidden_states: torch.Tensor | None = None
+
+    @property
+    def audio_hidden_states(self):
+        logger.warning_once(
+            "`audio_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.audio_outputs.pooler_output
 
 
+@auto_docstring
 @dataclass
-class VoxtralRealtimeCausalLMOutputWithPast(CausalLMOutputWithPast):
+class VoxtralRealtimeCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     r"""
-    Args:
-        encoder_cache (`Cache`, *optional*):
-            Pre-computed hidden-states (key and value in the self-attention blocks) for the audio encoder
-            that can be used to speed up sequential decoding.
-        padding_cache (`VoxtralRealtimeConv1dPaddingCache`, *optional*):
-            Cache for padding in convolutional layers to maintain state across streaming chunks.
+    encoder_cache (`Cache`, *optional*):
+        Pre-computed hidden-states (key and value in the self-attention blocks) for the audio encoder
+        that can be used to speed up sequential decoding.
+    padding_cache (`VoxtralRealtimeConv1dPaddingCache`, *optional*):
+        Cache for padding in convolutional layers to maintain state across streaming chunks.
     """
 
     encoder_cache: Cache | None = None
     padding_cache: VoxtralRealtimeConv1dPaddingCache | None = None
+
+    @property
+    def audio_hidden_states(self):
+        logger.warning_once(
+            "`audio_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.audio_outputs.pooler_output
 
 
 class VoxtralRealtimeRotaryEmbedding(nn.Module):
@@ -1006,7 +1024,7 @@ class VoxtralRealtimeModel(VoxtralRealtimePreTrainedModel):
             attentions=outputs.attentions,
             encoder_cache=audio_outputs.cache if (audio_outputs is not None and use_cache) else None,
             padding_cache=audio_outputs.padding_cache if (audio_outputs is not None and use_cache) else None,
-            audio_hidden_states=audio_embeds,
+            audio_outputs=audio_outputs,
         )
 
 
@@ -1107,6 +1125,7 @@ class VoxtralRealtimeForConditionalGeneration(VoxtralRealtimePreTrainedModel, Ge
             attentions=outputs.attentions,
             encoder_cache=outputs.encoder_cache,
             padding_cache=outputs.padding_cache,
+            audio_outputs=outputs.audio_outputs,
         )
 
     def prepare_inputs_for_generation(

@@ -16,6 +16,7 @@ from .utils import (
     is_torchdynamo_compiling,
     logging,
 )
+from .utils.deprecation import deprecate_kwarg
 
 
 if is_hqq_available():
@@ -787,11 +788,6 @@ class StaticCompressedLayer(StaticLayer):
         """Retain raw compression candidates until the next crop."""
         self.record_past = True
 
-    @property
-    def is_compileable(self) -> bool:
-        # TODO: We should change defaults to non cuda graph and add another flag to indicate cuda graph compatibility
-        return not self.record_past
-
     def update_compressed_states(
         self,
         states: torch.Tensor,
@@ -901,6 +897,16 @@ class StaticCompressedLayer(StaticLayer):
             for tensor in stream.values():
                 tensor.copy_(tensor.index_select(0, beam_idx.to(tensor.device)))
 
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} does not support cudagraphs when `activate_past_recording` was called. We overrode the "
+                    "compile_config with `mode=None`"
+                )
+            compile_config.mode = None
+        return compile_config
+
 
 # Compression and sliding-window methods compose through cooperative super() calls
 class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
@@ -955,6 +961,10 @@ class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWin
         super().reset()
         self.keys_history.clear()
         self.values_history.clear()
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        compile_config = StaticCompressedLayer.restrict_compile_config(self, compile_config, warnings)
+        return StaticSlidingWindowLayer.restrict_compile_config(self, compile_config, warnings)
 
 
 class BaseQuantizedLayer(DynamicLayer):
@@ -1321,22 +1331,6 @@ class LinearAttentionCacheLayerMixin(ABC):
     @abstractmethod
     def update_recurrent_state(self, recurrent_states: torch.Tensor, state_idx: int = 0) -> torch.Tensor: ...
 
-    def offload(self):
-        """Offload this layer's data to CPU device."""
-        for i in range(self.number_of_states):
-            if self.is_conv_states_initialized[i]:
-                self.conv_states[i] = self.conv_states[i].to("cpu", non_blocking=True)
-            if self.is_recurrent_states_initialized[i]:
-                self.recurrent_states[i] = self.recurrent_states[i].to("cpu", non_blocking=True)
-
-    def prefetch(self):
-        """In case of layer offloading, this allows to move the data back to the layer's device ahead of time."""
-        for i in range(self.number_of_states):
-            if self.is_conv_states_initialized[i] and self.conv_states[i].device != self.device:
-                self.conv_states[i] = self.conv_states[i].to(self.device, non_blocking=True)
-            if self.is_recurrent_states_initialized[i] and self.recurrent_states[i].device != self.device:
-                self.recurrent_states[i] = self.recurrent_states[i].to(self.device, non_blocking=True)
-
     def reset(self) -> None:
         """Resets the cache values while preserving the objects"""
         self.cumulative_length_linear.zero_()
@@ -1389,13 +1383,13 @@ class LinearAttentionCacheLayerMixin(ABC):
             if self.is_conv_states_initialized[i]:
                 # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
                 if tokens_to_remove == 0:
-                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
+                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :].contiguous()
                 # This both crops the last `tokens_to_remove`, as well as resizes the conv states to `conv_kernel_size` as we never
                 # need more for the next forward
                 else:
                     self.conv_states[i] = self.conv_states[i][
                         ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
-                    ]
+                    ].contiguous()
 
             # Reassign the recurrent states (if they exist, as recurrent state is optional)
             if tokens_to_remove != 0 and self.is_recurrent_states_initialized[i]:
@@ -1420,7 +1414,6 @@ class LinearAttentionCacheLayerMixin(ABC):
             self.cumulative_length_linear.add_(1)
 
     def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
-        # It can be None, which is valid, so checking is False
         if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
             if warnings:
                 logger.warning(
@@ -1568,14 +1561,6 @@ class LinearAttentionAndFullAttentionLayer(LinearAttentionLayer, DynamicLayer):
         if len(args) == 0 and len(kwargs) in (1, 2, 3):
             LinearAttentionLayer.lazy_initialization(self, **kwargs)
 
-    def offload(self):
-        DynamicLayer.offload(self)
-        LinearAttentionLayer.offload(self)
-
-    def prefetch(self):
-        DynamicLayer.prefetch(self)
-        LinearAttentionLayer.prefetch(self)
-
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
         DynamicLayer.reset(self)
@@ -1640,14 +1625,6 @@ class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLay
         # always called with 1, 2 or 3 kwarg(s) (cause it needs to know if it's for the conv or ssm states)
         if len(args) == 0 and len(kwargs) in (1, 2, 3):
             LinearAttentionLayer.lazy_initialization(self, **kwargs)
-
-    def offload(self):
-        StaticLayer.offload(self)
-        LinearAttentionLayer.offload(self)
-
-    def prefetch(self):
-        StaticLayer.prefetch(self)
-        LinearAttentionLayer.prefetch(self)
 
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
@@ -1789,13 +1766,10 @@ class Cache:
     the Cache of each layer.
 
     Args:
-        layers (`Optional`, *optional*):
-            A list of pre-created `CacheLayerMixin` or `LinearAttentionCacheLayerMixin`. If omitted (`None`), then `layer_class_to_replicate`
-            will be used.
-        layer_class_to_replicate (`type[CacheLayerMixin | LinearAttentionCacheLayerMixin]`, *optional*):
-            Only used if `layers` is omitted (`None`), in which case it will be used as the base class for each layer,
-            and the layers will be added lazily as soon as `update` is called with a `layer_idx` greater than the current
-            list of layers.
+        layers (`list[CacheLayerMixin | LinearAttentionCacheLayerMixin | DummyLayer]`, *optional*):
+            A list of pre-created `CacheLayerMixin` or `LinearAttentionCacheLayerMixin`.
+        layer_class_to_replicate (`type[CacheLayerMixin | LinearAttentionCacheLayerMixin] | None`, *optional*):
+            Deprecated - should not be used.
         offloading (`bool`, *optional*, defaults to `False`):
             Whether to perform offloading of the layers to `cpu`, to save GPU memory.
         offload_only_non_sliding (`bool`, *optional*, defaults to `True`):
@@ -1803,6 +1777,7 @@ class Cache:
             usually the sliding layers are small in size, so there is no need to offload them, and skipping it is faster).
     """
 
+    @deprecate_kwarg("layer_class_to_replicate", version="5.32.0")
     def __init__(
         self,
         layers: list[CacheLayerMixin | LinearAttentionCacheLayerMixin | DummyLayer] | None = None,
@@ -1850,6 +1825,9 @@ class Cache:
             not (is_dummy or is_linear or (is_sliding and only_non_sliding))
             for is_linear, is_sliding, is_dummy in zip(self.is_linear, self.is_sliding, self.is_dummy)
         ]
+        if not any(is_offloaded):
+            return
+
         try:
             # Try to find the next offloaded layer, starting at `layer_idx`
             layer_idx = layer_idx + is_offloaded[layer_idx:].index(True)
@@ -1867,7 +1845,11 @@ class Cache:
         non-sliding layer. Note that we do it on the default stream, so that we ensure all earlier
         computation in the layer's `update` methods are finished.
         """
-        if not (only_non_sliding and self.is_sliding[layer_idx]):
+        is_offloaded = [
+            not (is_dummy or is_linear or (is_sliding and only_non_sliding))
+            for is_linear, is_sliding, is_dummy in zip(self.is_linear, self.is_sliding, self.is_dummy)
+        ]
+        if is_offloaded[layer_idx]:
             self.layers[layer_idx].offload()
 
     def update(
@@ -2381,7 +2363,8 @@ class DynamicCache(Cache):
                 if config is None:
                     # If there is a sliding window tensor, use it to initialize the layer
                     if sliding_window_tensor is not None:
-                        layers.append(DynamicSlidingWindowLayer(sliding_window=sliding_window_tensor.item()))
+                        # DataParallel gathers one sliding window per replica and cat them - it's the same value so take the 1st one
+                        layers.append(DynamicSlidingWindowLayer(sliding_window=sliding_window_tensor[0].item()))
                     else:
                         layers.append(DynamicLayer())
                 # Update the layer with the data if any. Without a config, layers without data (uninitialized layers
@@ -2391,6 +2374,11 @@ class DynamicCache(Cache):
 
         # If neither of config nor ddp_data was passed, then simply lazy init a full cache of DynamicLayer
         if len(layers) == 0:
+            # TODO: raise here after deprecation cycle
+            logger.warning(
+                "Initialiazing a `DynamicCache` without `config` nor `ddp_cache_data` is deprecated and will raise an error "
+                "starting from v5.32.0. Please use `DynamicCache(config=config)` to avoid ambiguous layer construction."
+            )
             super().__init__(
                 layer_class_to_replicate=DynamicLayer,
                 offloading=offloading,
