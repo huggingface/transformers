@@ -2269,7 +2269,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
                 h for ca in manager.batch_processor.cache.cache_allocators.values() for h in ca.ledger.hash_to_block
             }
 
-        cb_config = ContinuousBatchingConfig(page_size=32, auto_switch_to_flash=False)
+        cb_config = ContinuousBatchingConfig(page_size=32, auto_switch_to_flash=False, num_blocks=_TEST_NUM_BLOCKS)
         with model.continuous_batching_context_manager(
             generation_config=model.generation_config, continuous_batching_config=cb_config
         ) as manager:
@@ -3133,7 +3133,7 @@ def _tp_reset_prefix_cache_worker(rank: int, model_id: str, attn_implementation:
     manager = model.init_continuous_batching(
         generation_config=GenerationConfig(do_sample=False, max_new_tokens=8),
         continuous_batching_config=ContinuousBatchingConfig(
-            page_size=32, auto_switch_to_flash=False, cpu_group_timeout=120
+            page_size=32, auto_switch_to_flash=False, num_blocks=_TEST_NUM_BLOCKS, cpu_group_timeout=120
         ),
     )
     manager.logit_processor.clear()
