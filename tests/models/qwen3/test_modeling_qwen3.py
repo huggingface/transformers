@@ -40,6 +40,7 @@ if is_torch_available():
     )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class Qwen3ModelTester(CausalLMModelTester):
@@ -55,7 +56,7 @@ class Qwen3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Qwen3ModelTest(CausalLMModelTest, unittest.TestCase):
+class Qwen3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3ModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79245/workflows/9490ef58-79c2-410d-8f51-e3495156cf9c/jobs/1012146

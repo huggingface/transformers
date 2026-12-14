@@ -36,6 +36,11 @@ _UNITTEST_TESTCASE_ATTRS = frozenset(dir(unittest.TestCase))
 
 
 class UnittestCompatMixin:
+    # Like `unittest.TestCase`, the bridge calls the unittest hooks `setUpClass`, `setUp`, `tearDown` and
+    # `tearDownClass` from pytest's hooks `setup_class`, `setup_method`, `teardown_method` and `teardown_class`.
+    # Migrated classes must keep using the unittest hooks: a pytest hook defined in a migrated class would replace the
+    # bridge's one (if really needed, call the bridge's one with `super()`).
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         # Collect the migrated classes even if their names don't match pytest's `python_classes` (default: `Test*`),
@@ -44,20 +49,48 @@ class UnittestCompatMixin:
         if "__test__" not in cls.__dict__:
             cls.__test__ = True
 
+    @classmethod
+    def setup_class(cls):
+        # Like `unittest`, a class marked by `@unittest.skip*` (e.g. `@require_torch_accelerator` on the class, or on
+        # one of its base classes: the mark is inherited) is skipped as a whole: all its tests are reported as skipped
+        # and `setUpClass` doesn't run.
+        if getattr(cls, "__unittest_skip__", False):
+            pytest.skip(getattr(cls, "__unittest_skip_why__", ""))
+        cls.setUpClass()
+
+    @classmethod
+    def teardown_class(cls):
+        cls.tearDownClass()
+
     def setup_method(self, method):
         # Like `unittest.TestCase`, skip before running the test if it is marked by `@unittest.skip*` (e.g.
         # `@require_torch_accelerator`). pytest only does it for `unittest.TestCase` classes. Otherwise, a decorator
         # wrapping a skipped test (e.g. `@run_test_using_subprocess`) would still run it and report it as passed.
+        # (A class-level mark is handled by `setup_class`, which pytest calls before.)
         if getattr(method, "__unittest_skip__", False):
             pytest.skip(getattr(method, "__unittest_skip_why__", ""))
         # `unittest.TestCase` attributes/hooks still used by the shared test code
         self._testMethodName = method.__name__
-        if hasattr(self, "setUp"):
-            self.setUp()
+        self.setUp()
 
     def teardown_method(self, method):
-        if hasattr(self, "tearDown"):
-            self.tearDown()
+        self.tearDown()
+
+    # No-op defaults, like `unittest.TestCase`: called when a migrated class doesn't define them, and the end of
+    # `super().setUp()` / `super().setUpClass()` / ... chains.
+    @classmethod
+    def setUpClass(cls):
+        pass
+
+    @classmethod
+    def tearDownClass(cls):
+        pass
+
+    def setUp(self):
+        pass
+
+    def tearDown(self):
+        pass
 
     def __getattr__(self, name):
         # Only called for attributes not found the usual way: `self.assertEqual`, `self.skipTest`, `self.subTest`, ...
