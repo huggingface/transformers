@@ -47,7 +47,7 @@ from transformers.testing_utils import (
     require_torchcodec,
     require_vision,
 )
-from transformers.utils import is_torch_available, is_vision_available
+from transformers.utils import is_torch_available
 from transformers.video_utils import get_video_size
 
 from .test_image_processing_common import prepare_image_inputs
@@ -61,8 +61,6 @@ from fetch_hub_objects_for_ci import url_to_local_path  # noqa: E402
 
 global_rng = random.Random()
 
-if is_vision_available():
-    pass
 
 if is_torch_available():
     import torch
@@ -522,13 +520,13 @@ class ProcessorTesterMixin:
             size_divisor=size_divisor,
             numpify=numpify,
             torchify=torchify,
-            size=size or [30, 400],
+            size=size or [400, 30],
             nested=nested,
         )
 
         # delete this branch if it doesnt break many tests
         if batch_size is None:
-            return image_inputs[0]
+            return image_inputs[0] if not nested else image_inputs[0][0]
         return image_inputs
 
     @require_vision
@@ -550,7 +548,7 @@ class ProcessorTesterMixin:
             max_resolution=max_resolution,
             num_channels=num_channels,
             return_tensors=return_tensors,
-            size=size or [30, 400],
+            size=size or [400, 30],
         )
 
     def prepare_audio_inputs(self, batch_size: int | None = None, audio_lengths: list[int] | None = None):
@@ -1933,10 +1931,10 @@ class ProcessorTesterMixin:
             batch_size=4,
             min_resolution=30,
             max_resolution=500,
-            torchify=True,
+            numpify=True,
         )
         image_sizes = [
-            image.shape[-2:] if not isinstance(image, list) else image[0].shape[-2:] for image in image_inputs
+            image.shape[:2] if not isinstance(image, list) else image[0].shape[:2] for image in image_inputs
         ]
         text = self.prepare_text_inputs(batch_size=len(image_sizes), modalities=["image"])
         inputs = processor(

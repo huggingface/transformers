@@ -54,6 +54,11 @@ class TvpImageProcessingTester(ImageProcessingTester):
         return self.num_channels, self.pad_size["height"], self.pad_size["width"]
 
     def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
+        return_tensors = "pil"
+        if numpify:
+            return_tensors = "np"
+        elif torchify:
+            return_tensors = "torch"
         return prepare_video_inputs(
             batch_size=self.batch_size,
             num_frames=self.num_frames,
@@ -61,8 +66,7 @@ class TvpImageProcessingTester(ImageProcessingTester):
             min_resolution=self.min_resolution,
             max_resolution=self.max_resolution,
             equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
+            return_tensors=return_tensors,
         )
 
 
@@ -117,8 +121,7 @@ class TvpImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # create random numpy tensors
             video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
             for video in video_inputs:
-                self.assertIsInstance(video, list)
-                self.assertIsInstance(video[0], np.ndarray)
+                self.assertIsInstance(video, np.ndarray)
 
             # For torchvision processor, convert numpy to tensor
             if backend_name == "torchvision":
@@ -167,8 +170,7 @@ class TvpImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # create random numpy tensors
             video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
             for video in video_inputs:
-                self.assertIsInstance(video, list)
-                self.assertIsInstance(video[0], np.ndarray)
+                self.assertIsInstance(video, np.ndarray)
 
             # For torchvision processor, convert numpy to tensor
             if backend_name == "torchvision":
@@ -188,7 +190,7 @@ class TvpImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
                 return_tensors="pt",
                 image_mean=(0.0, 0.0, 0.0),
                 image_std=(1.0, 1.0, 1.0),
-                input_data_format="channels_first",
+                input_data_format="channels_last",
             ).pixel_values
             self.assertListEqual(
                 list(encoded_videos.shape),
@@ -208,7 +210,7 @@ class TvpImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
                 return_tensors="pt",
                 image_mean=(0.0, 0.0, 0.0),
                 image_std=(1.0, 1.0, 1.0),
-                input_data_format="channels_first",
+                input_data_format="channels_last",
             ).pixel_values
             self.assertListEqual(
                 list(encoded_videos.shape),
@@ -230,8 +232,7 @@ class TvpImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # create random PyTorch tensors
             video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
             for video in video_inputs:
-                self.assertIsInstance(video, list)
-                self.assertIsInstance(video[0], torch.Tensor)
+                self.assertIsInstance(video, torch.Tensor)
 
             # Test not batched input
             _, expected_height, expected_width = self.image_processor_tester.expected_output_image_shape(video_inputs)

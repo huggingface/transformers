@@ -52,6 +52,11 @@ class VivitImageProcessingTester(ImageProcessingTester):
         return self.num_frames, self.num_channels, self.crop_size["height"], self.crop_size["width"]
 
     def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
+        return_tensors = "pil"
+        if numpify:
+            return_tensors = "np"
+        elif torchify:
+            return_tensors = "torch"
         return prepare_video_inputs(
             batch_size=self.batch_size,
             num_channels=self.num_channels,
@@ -59,8 +64,7 @@ class VivitImageProcessingTester(ImageProcessingTester):
             min_resolution=self.min_resolution,
             max_resolution=self.max_resolution,
             equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
+            return_tensors=return_tensors,
         )
 
 
@@ -112,8 +116,7 @@ class VivitImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         # create random numpy tensors
         video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
         for video in video_inputs:
-            self.assertIsInstance(video, list)
-            self.assertIsInstance(video[0], np.ndarray)
+            self.assertIsInstance(video, np.ndarray)
 
         # Test not batched input
         encoded_videos = image_processing(video_inputs[0], return_tensors="pt").pixel_values
@@ -143,7 +146,7 @@ class VivitImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             return_tensors="pt",
             image_mean=(0.0, 0.0, 0.0, 0.0),
             image_std=(1.0, 1.0, 1.0, 1.0),
-            input_data_format="channels_first",
+            input_data_format="channels_last",
         ).pixel_values
         expected_output_video_shape = self.image_processor_tester.expected_output_image_shape([encoded_videos[0]])
         self.assertEqual(tuple(encoded_videos.shape), (1, *expected_output_video_shape))
@@ -154,7 +157,7 @@ class VivitImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             return_tensors="pt",
             image_mean=(0.0, 0.0, 0.0, 0.0),
             image_std=(1.0, 1.0, 1.0, 1.0),
-            input_data_format="channels_first",
+            input_data_format="channels_last",
         ).pixel_values
         expected_output_video_shape = self.image_processor_tester.expected_output_image_shape(encoded_videos)
         self.assertEqual(
@@ -168,8 +171,7 @@ class VivitImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         # create random PyTorch tensors
         video_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
         for video in video_inputs:
-            self.assertIsInstance(video, list)
-            self.assertIsInstance(video[0], torch.Tensor)
+            self.assertIsInstance(video, torch.Tensor)
 
         # Test not batched input
         encoded_videos = image_processing(video_inputs[0], return_tensors="pt").pixel_values

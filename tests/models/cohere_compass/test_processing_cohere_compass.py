@@ -82,7 +82,7 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             size_divisor=size_divisor,
             numpify=numpify,
             torchify=torchify,
-            size=[56, 56],
+            size=size or [56, 56],
             nested=nested,
         )
 
@@ -104,7 +104,7 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             max_resolution=max_resolution,
             num_channels=num_channels,
             return_tensors=return_tensors,
-            size=[56, 56],
+            size=size or [56, 56],
         )
 
     def test_image_placeholder_expansion(self):
@@ -121,7 +121,7 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_multiple_images_preserve_grid_order(self):
         processor = self.get_processor()
         output = processor(
-            images=[self.prepare_images_inputs(size=size) for size in [[56, 56], [56, 112]]],
+            images=[self.prepare_images_inputs(size=size) for size in [[56, 56], [112, 56]]],
             text=(
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> "
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> describe this image"
