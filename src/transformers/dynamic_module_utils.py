@@ -356,10 +356,10 @@ def atomic_copy(source: str | Path, destination: str | Path):
         shutil.copy2(source, temporary_destination)
         # This is the atomic step
         os.replace(temporary_destination, destination)
-    except BaseException as e:
+    except BaseException:
         # On any error, remove the temporary file - on normal execution, the `replace` effectively removes it
         temporary_destination.unlink(missing_ok=True)
-        raise e
+        raise
 
 
 def get_cached_module_file(
