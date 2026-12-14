@@ -69,9 +69,9 @@ class PromptDepthAnythingConfig(DepthAnythingConfig):
 
     min_depth = AttributeError()
     silog_loss_lambda = AttributeError()
-    gradient_matching_weight = AttributeError()
-    gradient_matching_scales = AttributeError()
-    trim_fraction = AttributeError()
+    gradient_matching_loss_weight = AttributeError()
+    gradient_matching_loss_scales = AttributeError()
+    ssi_loss_trim_fraction = AttributeError()
 
 
 class PromptDepthAnythingLayer(nn.Module):

@@ -84,6 +84,40 @@ class DPTImageProcessingTest(ImageProcessingTestMixin, PostProcessSemanticSegmen
 
             self.assertEqual(list(pixel_values.shape), [1, 3, 512, 672])
 
+    def test_call_depth_maps(self):
+        images = self.image_processor_tester.prepare_image_inputs(
+            equal_resolution=True, max_resolution=30, torchify=True
+        )
+        depth_maps = torch.rand(len(images), 30, 30) + 0.1
+
+        for backend_name, image_processing_class in self.image_processing_classes.items():
+            if backend_name == "pil":
+                # Depth maps are not supported by the PIL backend
+                continue
+            image_processor = image_processing_class(**self.image_processor_dict)
+
+            # Depth maps are not resized
+            inputs = image_processor(images, depth_maps=list(depth_maps), return_tensors="pt")
+            self.assertEqual(inputs["pixel_values"].shape, (len(images), 3, 18, 18))
+            self.assertEqual(inputs["labels"].dtype, torch.float32)
+            torch.testing.assert_close(inputs["labels"], depth_maps)
+
+            # Depth maps are zero padded like the images
+            inputs = image_processor(
+                images, depth_maps=list(depth_maps), do_resize=False, do_pad=True, size_divisor=4, return_tensors="pt"
+            )
+            self.assertEqual(inputs["pixel_values"].shape, (len(images), 3, 32, 32))
+            self.assertEqual(inputs["labels"].shape, (len(images), 32, 32))
+            torch.testing.assert_close(inputs["labels"][:, 1:-1, 1:-1], depth_maps)
+            self.assertTrue((inputs["labels"][:, [0, -1], :] == 0).all())
+            self.assertTrue((inputs["labels"][:, :, [0, -1]] == 0).all())
+
+            with self.assertRaises(ValueError):
+                image_processor(images, depth_maps=list(depth_maps), do_resize=True, do_pad=True, size_divisor=4)
+
+            with self.assertRaises(ValueError):
+                image_processor(images, segmentation_maps=list(depth_maps), depth_maps=list(depth_maps))
+
     # Copied from transformers.tests.models.beit.test_image_processing_beit.BeitImageProcessingTest.test_call_segmentation_maps
     def test_call_segmentation_maps(self):
         for image_processing_class in self.image_processing_classes.values():

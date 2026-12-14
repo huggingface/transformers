@@ -47,14 +47,14 @@ class DepthAnythingConfig(PreTrainedConfig):
     silog_loss_lambda (`float`, *optional*, defaults to 0.5):
         The weight of the subtracted squared mean of the log differences in the scale-invariant log loss. `1.0`
         makes the loss fully scale-invariant, `0.0` reduces it to the RMSE of the log depths.
-    gradient_matching_weight (`float`, *optional*, defaults to 2.0):
+    gradient_matching_loss_weight (`float`, *optional*, defaults to 2.0):
         The weight of the multi-scale gradient matching term in the "relative" depth estimation loss.
-    gradient_matching_scales (`int`, *optional*, defaults to 4):
+    gradient_matching_loss_scales (`int`, *optional*, defaults to 4):
         Number of dyadic scales at which to compute the multi-scale gradient matching term in the "relative" depth
         estimation loss.
-    trim_fraction (`float`, *optional*, defaults to 0.1):
+    ssi_loss_trim_fraction (`float`, *optional*, defaults to 0.1):
         Fraction of valid pixels with the largest absolute errors to exclude per image in the "relative" depth
-        estimation loss.
+        estimation loss. This helps when training on noisy labels.
 
     Example:
 
@@ -99,9 +99,9 @@ class DepthAnythingConfig(PreTrainedConfig):
     max_depth: int | float | None = 1
     min_depth: float = 0.001
     silog_loss_lambda: float = 0.5
-    gradient_matching_weight: float = 2.0
-    gradient_matching_scales: int = 4
-    trim_fraction: float = 0.1
+    gradient_matching_loss_weight: float = 2.0
+    gradient_matching_loss_scales: int = 4
+    ssi_loss_trim_fraction: float = 0.1
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""

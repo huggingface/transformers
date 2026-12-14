@@ -402,9 +402,9 @@ class DepthAnythingForDepthEstimation(DepthAnythingPreTrainedModel):
                 max_depth=self.config.max_depth,
                 silog_lambda=self.config.silog_loss_lambda,
                 # for relative depth estimation
-                gradient_matching_weight=self.config.gradient_matching_weight,
-                gradient_matching_scales=self.config.gradient_matching_scales,
-                trim_fraction=self.config.trim_fraction,
+                gradient_matching_weight=self.config.gradient_matching_loss_weight,
+                gradient_matching_scales=self.config.gradient_matching_loss_scales,
+                trim_fraction=self.config.ssi_loss_trim_fraction,
             )
 
         return DepthEstimatorOutput(

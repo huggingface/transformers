@@ -164,6 +164,7 @@ def ForRelativeDepthEstimationLoss(
             Number of dyadic scales ($1, 2, 4, \dots$) at which to compute $L_{\text{gm}}$.
         trim_fraction (`float`, *optional*, defaults to 0.1):
             Fraction of valid pixels with the largest absolute errors to exclude per image in $L_{\text{ssi}}$.
+            This helps when training on noisy labels.
         eps (`float`, *optional*, defaults to 1e-8):
             Minimum mean absolute deviation scale below which scaling is skipped to avoid division by zero.
 
