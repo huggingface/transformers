@@ -23,6 +23,7 @@ from typing import Any, TypeVar
 import torch
 
 from ...configuration_utils import PreTrainedConfig
+from ...integrations.flash_attention import flash_supports_head_dims
 from ...utils import is_psutil_available, is_torch_xpu_available
 from ...utils.logging import get_logger, logging
 
@@ -228,6 +229,26 @@ def find_head_dim(config: PreTrainedConfig) -> int:
     if hidden_size is not None and num_attention_heads is not None:
         return hidden_size // num_attention_heads
     raise ValueError(f"head_dim or (hidden_size and num_attention_heads) could not be found in the config:\n{config}")
+
+
+def find_head_dims_unsupported_by_flash(attn_implementation: str, config: PreTrainedConfig) -> set[tuple[int, int]]:
+    """Returns the (query, value) head dims of the layers of the given config that the flash implementation cannot run.
+    Like `flash_attention_forward`, the value head dim may be padded up to the query one if the kernel does not take it.
+    """
+    unsupported_head_dims = set()
+    for layer_config in config.per_layer_config:
+        # MLA layers are checked with their expanded latents, which they fall back to when they cannot attend to latents
+        if getattr(layer_config, "kv_lora_rank", None) is not None:
+            head_dim = layer_config.qk_nope_head_dim + layer_config.qk_rope_head_dim
+        else:
+            head_dim = find_head_dim(layer_config)
+        # MLA layers and some others, like MiMo-V2-Flash's, have a different value head dim
+        v_head_dim = getattr(layer_config, "v_head_dim", None) or head_dim
+        runs_as_is = flash_supports_head_dims(attn_implementation, head_dim, v_head_dim)
+        runs_padded = head_dim > v_head_dim and flash_supports_head_dims(attn_implementation, head_dim, head_dim)
+        if not (runs_as_is or runs_padded):
+            unsupported_head_dims.add((head_dim, v_head_dim))
+    return unsupported_head_dims
 
 
 def exact_div(a: int, b: int) -> int:

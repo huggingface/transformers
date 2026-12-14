@@ -30,7 +30,7 @@ from torch import nn
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
-from ...configuration_utils import PretrainedConfig, get_head_shapes
+from ...configuration_utils import PretrainedConfig
 from ...generation.configuration_utils import ContinuousBatchingConfig, GenerationConfig
 from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
@@ -50,6 +50,7 @@ from .utils import (
     ThreadLocalCounter,
     WorkloadHints,
     drain_queue,
+    find_head_dims_unsupported_by_flash,
     get_device_and_memory_breakdown,
     logger,
     pop_peak_memory,
@@ -817,18 +818,7 @@ class ContinuousBatchingManager:
         is_paged = target_implem == "paged|eager"
         # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
         is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
-        # Its kernels take head dims up to 256: a model with larger heads (e.g. Gemma 4, whose full-attention layers have
-        # 512) is not switched either
-        head_dim = get_head_shapes(model.config.get_text_config(decoder=True))[1]
-        fits_flash = (max(head_dim) if isinstance(head_dim, list) else head_dim) <= 256
-        if (
-            not is_flash
-            and not is_paged
-            and is_half_precision
-            and fits_flash
-            and model._supports_flash_attn
-            and auto_switch_to_flash
-        ):
+        if not is_flash and not is_paged and is_half_precision and model._supports_flash_attn and auto_switch_to_flash:
             # Try to use FA3, then FA2, then give up. Both regular package or kernels is fine.
             if is_flash_attn_3_available(kernels_fallback_ok=True):
                 version = 3
@@ -837,16 +827,23 @@ class ContinuousBatchingManager:
             # TODO: add FA4 to this list
             else:
                 version = None
+            # Flash must run all layers of the model, e.g. not Gemma 4's full attention layers with head dims of 512
+            flash_implem = f"flash_attention_{version}"
+            text_config = model.config.get_text_config(decoder=True)
+            unsupported_head_dims = find_head_dims_unsupported_by_flash(flash_implem, text_config) if version else None
             # Change and warn
             msg = "Continuous batching is much better when using flash attention."
-            if version is not None:
-                target_implem = f"flash_attention_{version}"
+            if version is None or unsupported_head_dims:
+                msg = f"{msg} Consider using a flash `attn_implementation` when loading the model."
+                if unsupported_head_dims:
+                    msg = f"{msg} Tried auto-switching to flash, but the model has {unsupported_head_dims = }"
+                logger.info(msg)
+            else:
+                target_implem = flash_implem
                 logger.warning(
                     f"{msg} Switching from {original_attn_impl} to {target_implem}. If you need to use eager or sdpa, "
                     "set `auto_switch_to_flash=False` in the continuous batching config."
                 )
-            else:
-                logger.info(f"{msg} Consider using a flash `attn_implementation` when loading the model.")
 
         # If the implementation is still eager, switch to paged|eager to avoid a crash
         target_implem = "paged|eager" if target_implem == "eager" else target_implem
