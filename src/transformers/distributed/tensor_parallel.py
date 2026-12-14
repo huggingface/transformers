@@ -47,7 +47,8 @@ if is_torch_distributed_available():
     from torch.distributed.tensor import DTensor, Partial, Replicate, Shard, distribute_tensor
     from torch.distributed.tensor.placement_types import _StridedShard
 
-    from .parallel_utils import _AllReduceBackward, _AllReduceForward, _ScaleBackward
+    from .comms import comms_manager
+    from .parallel_utils import _ScaleBackward
 
 
 def verify_tp_plan(expected_keys: list[str], tp_plan: dict[str, str] | None):
@@ -184,7 +185,7 @@ class ColwiseParallel(TensorParallelLayer):
         # input-gradient contributions explicitly.
         if is_local_input and getattr(module, "_hf_quantized_needs_local_tp", False):
             process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
-            input_tensor = _AllReduceBackward.apply(input_tensor, process_group)
+            input_tensor = comms_manager.all_reduce_backward(input_tensor, process_group)
             return (input_tensor,) + args[1:], kwargs
 
         # DTensor path: handle regular training and layout redistribution.
@@ -270,7 +271,7 @@ class UnitColwiseParallel(ColwiseParallel):
             if module._unit_mesh.size(1) > 1:
                 # A replicated head only gets the gradient of the query heads on its rank (GQA): sum the replicas'.
                 # `UnitRowwiseParallel` scales them so query heads replicated on several ranks aren't counted twice.
-                local = _AllReduceBackward.apply(local, module._unit_mesh.get_group(1))
+                local = comms_manager.all_reduce_backward(local, module._unit_mesh.get_group(1))
             if self.use_local_output:
                 return local
             return DTensor.from_local(local, module._unit_mesh, output.placements, run_check=False)
@@ -362,10 +363,12 @@ class RowwiseParallel(TensorParallelLayer):
             and not output.requires_grad
         )
         if use_local_inference_path:
-            process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
-            dist.all_reduce(output, group=process_group)
-            if (bias := module._parameters.get("bias")) is not None:
+            tp_mesh = mesh if mesh.ndim == 1 else mesh["tp"]
+            # Add bias on rank 0 before reducing so deferred/coalesced all-reduces still sum 1 * bias.
+            bias = module._parameters.get("bias")
+            if bias is not None and tp_mesh.get_local_rank() == 0:
                 output = output + (bias.to_local() if isinstance(bias, DTensor) else bias)
+            output = comms_manager.all_reduce_forward(output, tp_mesh.get_group())
         else:
             # Dtensor tracks whether the result is partial, sharded, or replicated.
             if not isinstance(output, DTensor):
@@ -417,7 +420,7 @@ class UnitRowwiseParallel(RowwiseParallel):
         if not isinstance(output, DTensor):
             # Inference path: local all-reduce over this rank's unit group, then add the bias once.
             if module._unit_mesh.size(0) > 1:
-                dist.all_reduce(output, group=module._unit_mesh.get_group(0))
+                output = comms_manager.all_reduce_forward(output, module._unit_mesh.get_group(0))
             if (bias := module._parameters.get("bias")) is not None:
                 output = output + (bias.to_local() if isinstance(bias, DTensor) else bias)
             if not self.use_local_output:
@@ -556,7 +559,7 @@ class MlaKvAProjParallel(TensorParallelLayer):
             )
         rope_dim = config.qk_rope_head_dim
         pass_output, rope_output = output.split([output.shape[-1] - rope_dim, rope_dim], dim=-1)
-        rope_output = _AllReduceBackward.apply(rope_output, mesh.get_group())
+        rope_output = comms_manager.all_reduce_backward(rope_output, mesh.get_group())
         return torch.cat([pass_output, rope_output], dim=-1)
 
 
@@ -676,13 +679,13 @@ class MoeExpertsParallel(TensorParallelLayer):
         tp_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
         if isinstance(hidden_states, DTensor):
             hidden_states = hidden_states.to_local()
-        hidden_states = _AllReduceBackward.apply(hidden_states, tp_group)
+        hidden_states = comms_manager.all_reduce_backward(hidden_states, tp_group)
 
         if len(routing_args) >= 2:
             top_k_index, top_k_weights, *extra_args = routing_args
             if isinstance(top_k_weights, DTensor):
                 top_k_weights = top_k_weights.to_local()
-            top_k_weights = _AllReduceBackward.apply(top_k_weights, tp_group)
+            top_k_weights = comms_manager.all_reduce_backward(top_k_weights, tp_group)
             routing_args = [top_k_index, top_k_weights, *extra_args]
 
         return (hidden_states, *routing_args), kwargs
@@ -692,7 +695,7 @@ class MoeExpertsParallel(TensorParallelLayer):
             return None
         # each rank ran its shard of every expert: sum the partial outputs
         process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
-        return _AllReduceForward.apply(output, process_group)
+        return comms_manager.all_reduce_forward(output, process_group)
 
 
 class LocalParamsParallel(TensorParallelLayer):

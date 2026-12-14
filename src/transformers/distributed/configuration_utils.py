@@ -81,6 +81,12 @@ class DistributedConfig:
               Loading with `experts_implementation="deepgemm_megamoe"` selects it.
             - `"auto"` runs `"all_reduce"` at inference when the EP group shares one batch, and `"all_to_all"`
               otherwise.
+        tp_all_reduce_implementation (str, *optional*, defaults to `"nccl"`):
+            Fast-path inference all-reduce kernel registered on comms_manager when tp_size > 1:
+
+            - "nccl" keeps the default torch.distributed baseline, with no extra workspace memory (default).
+            - "symm_mem" uses PyTorch symmetric memory (SymmMemAllReduce) over NVLink.
+            - Any other name must be registered in ALL_REDUCE_KERNELS (via ALL_REDUCE_KERNELS.register(name, cls)).
     """
 
     tp_size: int | None = None
@@ -96,6 +102,7 @@ class DistributedConfig:
     ep_size: int | None = None
     ep_plan: dict[str, str] | None = None
     ep_implementation: str = "auto"
+    tp_all_reduce_implementation: str = "nccl"
 
     @property
     def efsdp_size(self) -> int:
