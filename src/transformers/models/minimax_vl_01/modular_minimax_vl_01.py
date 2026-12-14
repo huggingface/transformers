@@ -340,9 +340,6 @@ class MiniMaxVL01ImageProcessor(LlavaNextImageProcessor):
     ) -> BatchFeature:
         size_tuple = (size.height, size.width)
         image_sizes = [get_image_size(image, ChannelDimension.FIRST) for image in images]
-        # Stacking different dtypes would change the rounding in the resize step.
-        if len({image.dtype for image in images}) > 1:
-            disable_grouping = True
         grouped_images, grouped_images_index = group_images_by_shape(images, disable_grouping=disable_grouping)
         processed_groups = {}
         for shape, stacked_images in grouped_images.items():
