@@ -80,7 +80,7 @@ def build_glob_alternation(
 
 def resolve_leaf(name: str, component: str) -> str:
     """
-    Re-attach a variant component (`bias`, `_scale_inv`, `SCB`, ... onto canonical `name`.
+    Re-attach a quantizer variant component (`_scale_inv`, `SCB`, ...) onto canonical `name`.
     We do this before calling the conversion operations to make sure they get the final layer name
     and not just the canonical one, and after the conversion.
 
@@ -1679,11 +1679,9 @@ def get_base_model_prefix_renaming(
     prefix_dot = f"{base_model_prefix}."
     if not any(k.startswith(prefix_dot) for k in meta_model_state_dict):
         return PrefixChange(prefix_to_remove=base_model_prefix)
-    if any(k.startswith(f"{prefix_dot}{prefix_dot}") for k in meta_model_state_dict) and not any(
-        k.startswith(f"{prefix_dot}{prefix_dot}") for k, _ in state_dict
-    ):
-        return WeightRenaming(r"^(.+)", rf"{prefix_dot}\1")
     if not any(k.startswith(prefix_dot) for k, _ in state_dict):
+        if any(k.startswith(f"{prefix_dot}{prefix_dot}") for k in meta_model_state_dict):
+            return WeightRenaming(rf"^(?!{re.escape(prefix_dot)}{re.escape(prefix_dot)})(.+)", rf"{prefix_dot}\1")
         return PrefixChange(prefix_to_add=base_model_prefix)
     return None
 
@@ -1840,12 +1838,12 @@ def convert_and_load_state_dict_in_model(
           with this `model_type`
     "model.layers.0.mlp.experts.2.w1.weight_scale_inv"
           │
-          ▼  2. rpartition(".") -> canonical weight + variant (`bias` / `serialized_names`)
+          ▼  2. extract_canonical_key    -> canonical weight + quantizer variant (`serialized_names`)
     key = "model.layers.0.mlp.experts.2.w1.weight",   component = "_scale_inv"
           │
-          ▼  3. rename_source_key        (match at most 1 WeightConverter) we rename source -> target and extract which weight
+          ▼  3. apply_converters         (match at most 1 WeightConverter) we rename source -> target and extract which weight
           converter is responsible for this tensor. Because we run it on the `key` that is canonical, it matches the same converter
-          for `bias` or `scales`.
+          for quantizer companions like `scales`.
     renamed_key = "model.layers.0.mlp.experts.gate_up_proj",  pattern = ".experts.*.w1.weight"
           │
           ▼  4. spawn_materialize -> param_name_to_load[renamed_key].collected_tensors
@@ -1858,7 +1856,7 @@ def convert_and_load_state_dict_in_model(
           │     "":           {".experts.gate_up_proj": (8, 2o, i)}
           │     "_scale_inv": {".experts.gate_up_proj": (8, 2o/B, i/B)}
           │
-          ├── QuantizationOp.__call__(...) runs across components per (pattern, idx), leaving `bias` untouched
+          ├── QuantizationOp.__call__(...) runs across components per (pattern, idx)
           │     dequantize:  {"", "_scale_inv"} -> {"": dense}              (before structural ops)
           │     quantize:    {"": dense}        -> {"", "_scale_inv"}       (after structural ops)
           │     deserialize: {"", "_scale_inv"} -> {"", "_scale_inv"}       (after structural ops)
@@ -2031,7 +2029,7 @@ def revert_weight_conversion(
 ):
     """
     Mirrors `convert_and_load_state_dict_in_model` in reverse:
-    1. Splits dot-leaf variants (`bias`, `hf_quantizer.serialized_names`) into `(canonical_key, component)`.
+    1. Splits quantizer dot-leaf variants (`hf_quantizer.serialized_names`) into `(canonical_key, component)`.
     2. Matches reversed converters (`Chunk`, `SplitModulelist`, ...) first and collects into 3-level
        `collected_tensors[component][pattern]`, letting `hf_quantizer.weight_converter(..., reverse=True)` attach any
        optional `serialize` or `quantize` op.
