@@ -51,6 +51,7 @@ from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...distributed_testing_utils import run_distributed
 from ...test_processing_common import url_to_local_path
 from ...test_tensor_parallel_mixin import _test_tp_forward_impl
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -112,7 +113,7 @@ class Gemma4TextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma4TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Gemma4TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma4TextModelTester
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = Gemma4ForCausalLM if is_torch_available() else None

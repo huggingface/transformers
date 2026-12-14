@@ -37,6 +37,7 @@ from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -131,7 +132,7 @@ def prepare_img():
 
 
 @require_torch
-class PvtV2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PvtV2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = PvtV2ModelTester
 
     all_model_classes = (PvtV2Model, PvtV2ForImageClassification) if is_torch_available() else ()

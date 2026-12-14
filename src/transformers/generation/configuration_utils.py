@@ -288,6 +288,9 @@ class GenerationConfig(PushToHubMixin):
         output_logits (`bool`):
             Whether or not to return the unprocessed prediction logit scores. See `logits` under returned tensors for
             more details.
+        output_num_accepted_tokens (`bool`):
+            During assisted decoding, setting `output_num_drafted_tokens=True` will return an additional list containing the
+            number of accepted tokens from the assistant's draft in each round.
         return_dict_in_generate (`bool`):
             Whether or not to return a [`~utils.ModelOutput`], as opposed to returning exclusively the generated
             sequence. This flag must be set to `True` to return the generation cache (when `use_cache` is `True`)
@@ -448,6 +451,7 @@ class GenerationConfig(PushToHubMixin):
         self.output_hidden_states = kwargs.pop("output_hidden_states", None)
         self.output_scores = kwargs.pop("output_scores", None)
         self.output_logits = kwargs.pop("output_logits", None)
+        self.output_num_accepted_tokens = kwargs.pop("output_num_accepted_tokens", None)
         self.return_dict_in_generate = kwargs.pop("return_dict_in_generate", None)
 
         # Special tokens that can be used at generation time
