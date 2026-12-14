@@ -225,6 +225,11 @@ X_REQUEST_ID = "x-request-id"
 # Seconds to wait for a media URL sent in a request (`image_url`, `audio_url`).
 MEDIA_URL_TIMEOUT = 10.0
 
+# Hugging Face hosts are fetched without checking that they resolve to a public address. Inside Hugging Face
+# infrastructure (e.g. on Spaces) they can resolve to internal addresses while still being public, so the check would
+# block them.
+MEDIA_URL_DOMAIN_WHITELIST = ["hf.co", "huggingface.co", "*.hf.co", "*.huggingface.co"]
+
 
 class RequestIdMiddleware:
     """
@@ -1405,13 +1410,16 @@ class BaseHandler:
     def _fetch_as_base64(url: str) -> str:
         """Downloads a media URL sent in a request and returns its content as a base64 string, which the processor
         decodes like any other inline media. The URL is fetched with `safehttpx`, which only connects to public
-        addresses and checks every redirect, rather than by the processor's own loading helpers."""
+        addresses and checks every redirect, rather than by the processor's own loading helpers. Hugging Face hosts
+        (`MEDIA_URL_DOMAIN_WHITELIST`) are exempt from the public address check."""
         import httpx2
         import safehttpx
         from fastapi import HTTPException
 
         try:
-            response = safehttpx.get_sync(url, follow_redirects=True, timeout=MEDIA_URL_TIMEOUT)
+            response = safehttpx.get_sync(
+                url, domain_whitelist=MEDIA_URL_DOMAIN_WHITELIST, follow_redirects=True, timeout=MEDIA_URL_TIMEOUT
+            )
             response.raise_for_status()
         except (ValueError, httpx2.HTTPError) as e:
             raise HTTPException(status_code=400, detail=f"Could not fetch the media URL: {e}") from e

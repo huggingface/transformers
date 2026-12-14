@@ -256,6 +256,31 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 400)
         self.assertIn("failed validation", error.exception.detail)
 
+    @parameterized.expand(
+        [
+            ("https://huggingface.co/datasets/org/repo/resolve/main/img.png",),
+            ("https://cdn-lfs.hf.co/repos/img.png",),
+        ]
+    )
+    def test_hugging_face_media_url_skips_the_public_address_check(self, url):
+        import httpx2
+
+        get_processor_inputs_from_messages = BaseHandler.get_processor_inputs_from_messages
+
+        messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
+        real_client = httpx2.Client
+        local = httpx2.MockTransport(lambda request: httpx2.Response(200, content=b"image bytes"))
+        # The host resolves to an internal address, as it can inside Hugging Face infrastructure. It is fetched
+        # anyway, with a plain client, which is answered locally here.
+        resolved = [(socket.AF_INET, None, None, "", ("10.0.0.1", 443))]
+        with (
+            patch("safehttpx.socket.getaddrinfo", return_value=resolved),
+            patch("safehttpx.resolve_hostname_google", return_value=()),
+            patch("httpx2.Client", side_effect=lambda transport=None: real_client(transport=local)),
+        ):
+            result = get_processor_inputs_from_messages(messages, Modality.VLM)
+        self.assertEqual(result[0]["content"][0], {"type": "image", "base64": "aW1hZ2UgYnl0ZXM="})
+
     def test_llm_multi_turn_conversation(self):
         """Multi-turn conversation with string content should pass through as-is."""
 
