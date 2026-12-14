@@ -69,3 +69,41 @@ def get_initial_states(
         return hidden_states.new_zeros(*initial_state_shape)
     else:
         return initial_state
+
+
+def insert_states_into_packed_sequence(
+    hidden_states: torch.Tensor,
+    states: torch.Tensor,
+    cu_seq_lens: torch.Tensor,
+    state_len: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Inserts the states of each sequence before its tokens, in a stream of packed tokens.
+
+    Args:
+        hidden_states: Packed tokens of shape [num_tokens, ...]. Tokens past `cu_seq_lens[-1]` are padding: they end up
+            after the last sequence.
+        states: States of shape [batch_size, state_len, ...].
+        cu_seq_lens: Cumulative sequence lengths, shape [batch_size + 1].
+        state_len: Number of state rows inserted before each sequence.
+
+    Returns:
+        The packed stream of shape [num_tokens + batch_size * state_len, ...], the index of each token in it, and the
+        cumulative sequence lengths in it, states included.
+    """
+    num_tokens = hidden_states.shape[0]
+    batch_size = cu_seq_lens.shape[0] - 1
+    device = hidden_states.device
+    # Compute the cumulative sequence lengths after inserting the states
+    packed_cu_seq_lens = cu_seq_lens.long() + torch.arange(batch_size + 1, device=device) * state_len
+    state_positions = torch.arange(state_len, device=device)
+    token_positions = torch.arange(num_tokens, device=device)
+    # Compute the positions of the states and tokens in the packed stream. Each token is shifted by the states of the
+    # sequences that start before it, its own included.
+    state_idx = packed_cu_seq_lens[:-1, None] + state_positions
+    token_idx = token_positions + torch.searchsorted(cu_seq_lens[:-1].long(), token_positions, right=True) * state_len
+    # Gather the tokens in the packed stream, then insert the states in the rows left for them.
+    packed_to_token = token_positions.new_zeros(num_tokens + batch_size * state_len)
+    packed_to_token.index_copy_(0, token_idx, token_positions)
+    packed_states = hidden_states[packed_to_token]  # gathering is much faster than scattering here
+    packed_states.index_copy_(0, state_idx.flatten(), states.flatten(0, 1).to(hidden_states.dtype))
+    return packed_states, token_idx, packed_cu_seq_lens
