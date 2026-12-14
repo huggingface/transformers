@@ -26,6 +26,7 @@ import shutil
 import signal
 import sys
 import threading
+import uuid
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -343,6 +344,24 @@ def _compute_local_source_files_hash(
     return source_files_hash.hexdigest()[:16]
 
 
+def atomic_copy(source: str | Path, destination: str | Path):
+    """
+    This is used as an atomic copy from `source` to `destination` to avoid race conditions when several processes (such as running
+    `torchrun`) try to check if the file exist and otherwise would copy it.
+    Note that to mimic atomic copy, it basically copy to the same directory under another temporary name, then renames it atomically.
+    """
+    destination = Path(destination).absolute()
+    temporary_destination = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        shutil.copy2(source, temporary_destination)
+        # This is the atomic step
+        os.replace(temporary_destination, destination)
+    except BaseException as e:
+        # On any error, remove the temporary file - on normal execution, the `replace` effectively removes it
+        temporary_destination.unlink(missing_ok=True)
+        raise e
+
+
 def get_cached_module_file(
     pretrained_model_name_or_path: str | os.PathLike,
     module_file: str,
@@ -456,7 +475,7 @@ def get_cached_module_file(
             resolved_module_file, str(submodule_path / module_file)
         ):
             (submodule_path / module_file).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(resolved_module_file, submodule_path / module_file)
+            atomic_copy(resolved_module_file, submodule_path / module_file)
             importlib.invalidate_caches()
         for source_file in get_relative_import_files(resolved_module_file):
             try:
@@ -466,7 +485,7 @@ def get_cached_module_file(
                 continue
             if not target_path.exists() or not filecmp.cmp(source_file, str(target_path)):
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source_file, target_path)
+                atomic_copy(source_file, target_path)
                 importlib.invalidate_caches()
     else:
         # Get the commit hash
@@ -480,7 +499,7 @@ def get_cached_module_file(
         create_dynamic_module(Path(full_submodule_module_file_path).parent)
 
         if not (submodule_path / module_file).exists():
-            shutil.copyfile(resolved_module_file, submodule_path / module_file)
+            atomic_copy(resolved_module_file, submodule_path / module_file)
             importlib.invalidate_caches()
         # Make sure we also have every file with relative
         for module_needed in modules_needed:
