@@ -61,6 +61,7 @@ if is_torch_available():
         DiaEOSChannelFilterLogitsProcessor,
         DiaEOSDelayPatternLogitsProcessor,
     )
+    from transformers.modeling_utils import local_torch_dtype
     from transformers.models.unlimited_ocr.generation_unlimited_ocr import (
         UnlimitedOcrSlidingWindowNoRepeatNgramLogitsProcessor,
     )
@@ -832,6 +833,16 @@ class LogitsProcessorTest(unittest.TestCase):
         bias_dist_proc = SequenceBiasLogitsProcessor(sequence_bias=[[[0], -5.0]])
         filtered_scores = bias_dist_proc(input_ids, scores)
         self.assertListEqual(filtered_scores.tolist(), [[-5.0, 0.0, 0.0, 0.0, 0.0]])
+
+    def test_bias_dist_processor_non_default_dtype(self):
+        input_ids = torch.tensor([[1]], device=torch_device)
+        scores = torch.zeros((1, 3), dtype=torch.float32, device=torch_device)
+        processor = SequenceBiasLogitsProcessor(sequence_bias={(2,): -1.1})
+
+        with local_torch_dtype(torch.bfloat16):
+            filtered_scores = processor(input_ids, scores)
+
+        torch.testing.assert_close(filtered_scores, scores.new_tensor([[0.0, 0.0, -1.1]]))
 
     def test_bias_dist_processor_shared_last_token(self):
         # sequences of the same and of different lengths ending in the same token add up their biases, and sequences
