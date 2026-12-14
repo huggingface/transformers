@@ -269,15 +269,17 @@ def build_config(
     original: dict, tokenizer_vocab: dict[str, int], weights: dict[str, torch.Tensor]
 ) -> GradiumPhononTTSConfig:
     flow_lm = original["flow_lm"]
-    # the dtype the TTS weights are stored in (bf16; the codec's are fp32), which `dtype="auto"` loads them in
+    # the dtype the TTS weights are stored in (bf16; the codec's are fp32), which `dtype="auto"` loads them in. Some
+    # checkpoints keep the flow head in fp32 and the backbone in bf16: those load in fp32, so nothing is rounded.
     dtypes = {tensor.dtype for name, tensor in weights.items() if name.startswith("flow_lm.")}
     if len(dtypes) != 1:
-        raise ValueError(f"The TTS weights are stored in several dtypes: {dtypes}")
+        dtypes = {torch.float32}
     flow_head_config = GradiumPhononTTSFlowHeadConfig(
         hidden_size=flow_lm["flow_dim"],
         num_hidden_layers=flow_lm["flow_depth"],
         latent_dim=flow_lm["ldim"],
         condition_dim=flow_lm["d_model"],
+        flow_type=flow_lm.get("flow_type", "lsd"),
     )
     config = GradiumPhononTTSConfig(
         flow_head_config=flow_head_config,
