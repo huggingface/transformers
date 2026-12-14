@@ -42,6 +42,7 @@ from transformers import (
 from transformers.testing_utils import (
     CaptureLogger,
     is_flaky,
+    is_moe_model,
     require_accelerate,
     require_flash_attn,
     require_flash_attn_3,
@@ -131,10 +132,6 @@ if is_torch_available():
 from tests.exporters.test_export import ExportGenerateTesterMixin
 
 
-def is_moe_model(config):
-    return getattr(config, "_experts_implementation", None) is not None
-
-
 class GenerationTesterMixin(ExportGenerateTesterMixin):
     input_name = "input_ids"
     model_tester = None
@@ -198,6 +195,22 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 token_ids.append(token_index)
         return token_ids
 
+    def _get_modality_bad_words_kwargs(self, config):
+        # Avoid generating modality tokens, which can cause crashes or wrong behavior (see #51654 and #51752)
+        # Models that can't use `bad_words_ids` (e.g. HiggsAudioV2) override this to return `{}`
+        token_ids = self._get_modality_token_ids(config)
+        return {"bad_words_ids": [[token_id] for token_id in token_ids]} if token_ids else {}
+
+    @staticmethod
+    def _merge_generate_kwargs(*kwargs_dicts):
+        # Like `{**a, **b}`, but concatenates `bad_words_ids` (e.g. from `_get_logits_processor_kwargs` and
+        # `_get_modality_bad_words_kwargs`) instead of keeping only the last one
+        merged = {}
+        for kwargs in kwargs_dicts:
+            for key, value in kwargs.items():
+                merged[key] = merged[key] + value if key == "bad_words_ids" and key in merged else value
+        return merged
+
     def _get_logits_processor_kwargs(self, do_sample=False, config=None):
         logits_processor_kwargs = {
             "bad_words_ids": [[1, 0]],
@@ -212,11 +225,6 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "temperature": 0.7,
                 }
             )
-        if config is not None:
-            logits_processor_kwargs["bad_words_ids"] += [
-                [token_id] for token_id in self._get_modality_token_ids(config)
-            ]
-
         return logits_processor_kwargs
 
     def _get_beam_kwargs(self, num_return_sequences=1):
@@ -239,7 +247,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         return_dict_in_generate=False,
         use_cache=True,
     ):
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=False, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=False, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=False,
             num_beams=1,
@@ -270,7 +281,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         use_cache=True,
     ):
         set_seed(42)
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=True, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=True, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=True,
             num_beams=1,
@@ -301,7 +315,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         return_dict_in_generate=False,
         use_cache=True,
     ):
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=False, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=False, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=False,
             max_new_tokens=self.max_new_tokens,
@@ -332,7 +349,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         use_cache=True,
     ):
         set_seed(42)
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=True, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=True, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=True,
             max_new_tokens=self.max_new_tokens,
@@ -644,7 +664,9 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     max_new_tokens=self.max_new_tokens,
                     num_beams=2,
                     **inputs_dict,
-                    **self._get_logits_processor_kwargs(config=config),
+                    **self._merge_generate_kwargs(
+                        self._get_logits_processor_kwargs(config=config), self._get_modality_bad_words_kwargs(config)
+                    ),
                 )
 
     @pytest.mark.generate
@@ -720,7 +742,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             model.eval()
 
             output_ids_generate = model.generate(
-                do_sample=False, max_new_tokens=self.max_new_tokens, remove_invalid_values=True
+                do_sample=False,
+                max_new_tokens=self.max_new_tokens,
+                remove_invalid_values=True,
+                **self._get_modality_bad_words_kwargs(config),
             )
             self.assertIsNotNone(output_ids_generate)
 
@@ -789,7 +814,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "use_cache": True,
             }
-            logits_processor_kwargs = self._get_logits_processor_kwargs(config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
 
             output_greedy = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
@@ -809,7 +837,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             # some models requires larger tolerance
             if model.config.model_type in ["vibevoice_asr"]:
                 atol = rtol = 5e-3
-            elif is_moe_model(config):
+            elif is_moe_model(model):
                 atol = rtol = 1e-3
             else:
                 atol = rtol = 1e-5
@@ -827,7 +855,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 assert_similar_generate_outputs(output_assisted, output_static, atol=atol, rtol=rtol)
 
     @pytest.mark.generate
-    @is_flaky
+    @is_flaky()
     def test_prompt_lookup_decoding_matches_greedy_search(self):
         # This test ensures that the prompt lookup generation does not introduce output changes over greedy search.
         # This test is mostly a copy of test_assisted_decoding_matches_greedy_search
@@ -852,6 +880,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "blip2",  # overridden `generate()` for all BLIP models
                     "instructblip",
                     "instructblipvideo",
+                    "xlstm",  # extremely special cache mechanism, won't fix
+                    "rwkv",  # does not use cache classes, won't fix
                 ]
             ):
                 self.skipTest(reason="May fix in the future: need model-specific fixes")
@@ -889,7 +919,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "use_cache": True,
             }
-            logits_processor_kwargs = self._get_logits_processor_kwargs(config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
 
             output_greedy = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
@@ -897,7 +930,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             output_prompt_lookup = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
             # The two outputs must match and their shape must be as expected
-            if is_moe_model(config):
+            if is_moe_model(model):
                 atol = rtol = 1e-3
             else:
                 atol = rtol = 1e-5
@@ -965,7 +998,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "use_cache": True,
             }
-            logits_processor_kwargs = self._get_logits_processor_kwargs(config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
             output_assisted = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
             self._check_generate_outputs(output_assisted, config, use_cache=True)
@@ -1188,6 +1224,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "do_sample": False,
                 "max_new_tokens": 5,
                 "min_new_tokens": 5,  # generate exactly 5 tokens
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             input_ids = inputs_dict.pop("input_ids")
@@ -1257,6 +1294,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "max_new_tokens": 5,
                 "min_new_tokens": 5,  # generate exactly 5 tokens
                 "use_cache": True,
+                **self._get_modality_bad_words_kwargs(config),
             }
             outputs_from_ids = model.generate(input_ids=input_ids, **generation_kwargs, **inputs_dict)
             self.assertEqual(outputs_from_ids.sequences.shape[:2], (input_ids.shape[0], input_ids.shape[1] + 5))
@@ -1267,7 +1305,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             outputs_from_embeds = model.generate(
                 input_ids=input_ids, inputs_embeds=inputs_embeds, **generation_kwargs, **inputs_dict
             )
-            if is_moe_model(config):
+            if is_moe_model(model):
                 atol = rtol = 1e-3
             else:
                 atol = rtol = 1e-5
@@ -1319,6 +1357,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "max_new_tokens": max_new_tokens,
                 "cache_implementation": "static",
                 "return_dict_in_generate": True,  # Required to return `cache`
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             inputs_embeds = model.get_input_embeddings()(input_ids)
@@ -1403,6 +1442,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "do_sample": False,
                 "return_dict_in_generate": True,
                 "output_scores": True,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # Traditional way of generating text, with `return_dict_in_generate` to return the past key values
@@ -1452,7 +1492,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             outputs_cached.scores = full_cached_scores
 
             # The two sets of generated text and past kv should be equal to each other
-            if is_moe_model(config):
+            if is_moe_model(model):
                 atol = rtol = 1e-3
             else:
                 atol = rtol = 1e-5
@@ -1583,15 +1623,13 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             model.config.is_decoder = True
             model.generation_config.use_cache = True
 
+            # A generated modality token (e.g. `image_token_id`) is fed back as `input_ids` in the full generation, which
+            # some models embed differently, but is re-embedded as is in the continued `inputs_embeds` below.
             generation_kwargs = {
                 "return_dict_in_generate": True,
                 "do_sample": False,
+                **self._get_modality_bad_words_kwargs(config),
             }
-            # A generated modality token (e.g. `image_token_id`) is fed back as `input_ids` in the full generation, which
-            # some models embed differently, but is re-embedded as is in the continued `inputs_embeds` below.
-            # Single-token bad words don't depend on the history, so both generations stay comparable.
-            if modality_token_ids := self._get_modality_token_ids(config):
-                generation_kwargs["bad_words_ids"] = [[token_id] for token_id in modality_token_ids]
 
             # Traditional way of generating text, with `return_dict_in_generate` to return the past key values.
             inputs_embeds = model.get_input_embeddings()(input_ids)
@@ -1642,6 +1680,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "do_sample": False,
                 "use_cache": True,
                 "max_new_tokens": 10,
+                **self._get_modality_bad_words_kwargs(config),
             }
             first_outputs = model.generate(**inputs_dict, **generation_kwargs)
 
@@ -1678,6 +1717,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "do_sample": False,
                 "use_cache": True,
                 "max_new_tokens": 10,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # Passing both, pre-computed inputs and raw pixels will raise an error
@@ -1733,6 +1773,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "return_dict_in_generate": True,  # Required to return `cache`
                     "output_scores": True,
                     "use_cache": True,
+                    **self._get_modality_bad_words_kwargs(config),
                 }
 
                 static_cache_generation = model.generate(
@@ -1747,7 +1788,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
                 # Check 2: The outputs must be similar to the case with dynamic cache
                 dynamic_cache_generation = model.generate(**generation_kwargs, **inputs_dict)
-                if is_moe_model(config):
+                if is_moe_model(model):
                     # MoE routing accumulates FP noise across experts (different routing decisions
                     # at the margin between static and dynamic cache → different expert matmuls).
                     atol = rtol = 1e-3
@@ -1783,6 +1824,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "cache_config": {"backend": "quanto", "nbits": 2, "q_group_size": 8, "residual_length": 128},
                 "return_dict_in_generate": True,  # Required to return `cache`
                 "use_cache": True,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             results = model.generate(**generation_kwargs, **inputs_dict)
@@ -1853,6 +1895,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "output_scores": True,
                 "compile_config": compile_config,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # 4. get eager + dynamic cache results for future comparison
@@ -1914,7 +1957,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "See the test logs for more details."
                 )
 
-            if is_moe_model(config):
+            if is_moe_model(model):
                 atol = rtol = 1e-3
             else:
                 atol = rtol = 1e-5
@@ -1958,7 +2001,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 if not has_defined_cache_implementation:
                     model.generation_config.cache_implementation = "static"
 
-            logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=False, config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(do_sample=False, config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
             output_generate = model.generate(
                 do_sample=False,
                 num_beams=1,
@@ -2017,6 +2063,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "do_sample": False,
                 "compile_config": compile_config,
                 "cache_implementation": "static",
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # prevent cached compilation from being used in the test
@@ -2063,6 +2110,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             generation_kwargs = {
                 "max_new_tokens": 10,
                 "do_sample": False,
+                **self._get_modality_bad_words_kwargs(config),
             }
 
             # Setting logits_to_keep at 0 keeps all logits (old behavior)
@@ -2184,6 +2232,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "return_dict_in_generate": True,
                     "output_scores": True,
                     "use_cache": True,
+                    **self._get_modality_bad_words_kwargs(config),
                 }
 
                 model_eager = model_class.from_pretrained(
@@ -2366,7 +2415,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # Skip models that do not list the requested flash implementation
             valid_fa_implementations = model_class._compatible_flash_implementations
-            if valid_fa_implementations is not None and attn_implementation not in valid_fa_implementations:
+            if is_fa and valid_fa_implementations is not None and attn_implementation not in valid_fa_implementations:
                 self.skipTest(f"{model_class.__name__} only supports {valid_fa_implementations}")
 
             # can't infer if new attn mask API is supported by assume that only model with attention backend support it
@@ -2679,7 +2728,13 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     input_ids, generation_config, model_kwargs={}
                 )
 
-            out_wo_positions = model.generate(**inputs_dict, max_new_tokens=5, use_cache=True, do_sample=False)
+            generation_kwargs = {
+                "max_new_tokens": 5,
+                "use_cache": True,
+                "do_sample": False,
+                **self._get_modality_bad_words_kwargs(config),
+            }
+            out_wo_positions = model.generate(**inputs_dict, **generation_kwargs)
 
             # infer position ids from attn mask and generate again
             attention_mask = inputs_dict["attention_mask"]
@@ -2687,9 +2742,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             position_ids = position_ids.masked_fill(attention_mask == 0, 0)
             position_ids = position_ids[..., -seq_length:].view(-1, seq_length)
 
-            out_w_positions = model.generate(
-                **inputs_dict, position_ids=position_ids, max_new_tokens=5, use_cache=True, do_sample=False
-            )
+            out_w_positions = model.generate(**inputs_dict, position_ids=position_ids, **generation_kwargs)
 
             # The two sets of generated sequences must match, if generate can infer position ids correctly
             # and can continue adding new ids to the already passed position ids
@@ -2798,6 +2851,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "max_new_tokens": 5,
                     "min_new_tokens": 5,
                     "return_dict_in_generate": True,
+                    **self._get_modality_bad_words_kwargs(config),
                 }
 
                 inputs_dict["use_cache"] = True
@@ -3532,7 +3586,7 @@ class UtilsFunctionsTest(unittest.TestCase):
 global_rng = random.Random()
 
 
-# Copied from tests.test_modeling_common.ids_tensor
+# Copied from tests._helpers.ids_tensor
 def ids_tensor(shape, vocab_size, rng=None, name=None):
     #  Creates a random int32 tensor of the shape within the vocab size
     if rng is None:
@@ -3549,7 +3603,7 @@ def ids_tensor(shape, vocab_size, rng=None, name=None):
     return torch.tensor(data=values, dtype=torch.long, device=torch_device).view(shape).contiguous()
 
 
-# Copied from tests.test_modeling_common.floats_tensor
+# Copied from tests._helpers.floats_tensor
 def floats_tensor(shape, scale=1.0, rng=None, name=None):
     """Creates a random float32 tensor"""
     if rng is None:
@@ -4346,6 +4400,18 @@ class GenerationIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(len(warning_list), 0)
 
+    def test_assisted_generation_no_generation_config_deprecation_warning(self):
+        model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
+        assistant = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
+        tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/tiny-random-gpt2")
+        input_ids = tokenizer(["Hello world"], return_tensors="pt").input_ids.to(torch_device)
+
+        logger = logging.get_logger("transformers.generation.utils")
+        logger.warning_once.cache_clear()
+        with CaptureLogger(logger) as cl:
+            model.generate(input_ids, assistant_model=assistant, max_new_tokens=10, output_hidden_states=True)
+        self.assertNotIn("Passing `generation_config` together with", cl.out)
+
     def test_generated_length_assisted_generation(self):
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
         assistant = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
@@ -4489,8 +4555,10 @@ class GenerationIntegrationTests(unittest.TestCase):
             handle.remove()
 
         self.assertGreaterEqual(len(recurrent_states_to_keep), 2)
-        self.assertEqual(recurrent_states_to_keep[0], int(draft_on_prefill))
-        self.assertTrue(all(n == 1 for n in recurrent_states_to_keep[1:]))
+        # Note: when drafting 1 new token we record 2 tokens, so that we can correctly crop back to the last bonus token if
+        # the drafted token is rejected
+        self.assertEqual(recurrent_states_to_keep[0], 2 if draft_on_prefill else 0)
+        self.assertTrue(all(n == 2 for n in recurrent_states_to_keep[1:]))
 
     def test_mtp_mask_creation_uses_per_layer_config(self):
         config = AutoConfig.for_model(
@@ -5911,7 +5979,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
 
         # The two sets of generated text and past kv should be equal to each other
-        if is_moe_model(model.config):
+        if is_moe_model(model):
             atol = rtol = 1e-3
         else:
             atol = rtol = 1e-5
@@ -6133,6 +6201,34 @@ class GenerationIntegrationTests(unittest.TestCase):
             input_ids, max_new_tokens=12, do_sample=False, assistant_model=assistant_model
         )
         self.assertTrue(torch.equal(greedy, assisted))
+
+    @parameterized.expand([0, 1])
+    def test_assisted_decoding_rejection_after_heuristic_growth(self, num_accepted: int):
+        torch.manual_seed(0)
+        config = Mamba2Config(
+            vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
+        )
+        model = Mamba2ForCausalLM(config).to(torch_device).eval()
+        assistant_config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2)
+        assistant_model = LlamaForCausalLM(assistant_config).to(torch_device).eval()
+        assistant_model.generation_config.num_assistant_tokens = 2
+        assistant_model.generation_config.num_assistant_tokens_schedule = "heuristic"
+        assistant_model.generation_config.assistant_confidence_threshold = 0.0
+
+        input_ids = torch.tensor([[4, 5, 6, 7, 8, 9, 10]], device=torch_device)
+        kwargs = {
+            "max_new_tokens": 8,
+            "do_sample": False,
+            # The bias makes both models continue the prompt with 11, 12, 13 (and 14 if one candidate is accepted), so the
+            # first round accepts its 2 candidates and the schedule drafts 4 in the next one, where the models disagree after
+            # the biased tokens
+            "sequence_bias": {(token, token + 1): 100.0 for token in range(10, 13 + num_accepted)},
+            "output_logits": True,
+            "return_dict_in_generate": True,
+        }
+        greedy = model.generate(input_ids, **kwargs)
+        assisted = model.generate(input_ids, assistant_model=assistant_model, **kwargs)
+        torch.testing.assert_close(torch.stack(assisted.logits), torch.stack(greedy.logits))
 
 
 @require_torch
@@ -6410,12 +6506,12 @@ class DeferredStopCheckSupportTest(unittest.TestCase):
         is_supported = DeferredStopCheck.is_supported
         mps, cuda, cpu = torch.device("mps"), torch.device("cuda"), torch.device("cpu")
         self.assertTrue(is_supported(mps, None, False, is_assistant=False))
-        self.assertTrue(is_supported(mps, None, False, is_assistant=False, is_compiled=True))
+        self.assertTrue(is_supported(mps, None, False, is_assistant=False, will_compile=True))
         # An uncompiled CUDA forward is host-bound: deferring gains nothing there
         self.assertFalse(is_supported(cuda, None, False, is_assistant=False))
-        self.assertTrue(is_supported(cuda, None, False, is_assistant=False, is_compiled=True))
-        self.assertFalse(is_supported(cpu, None, False, is_assistant=False, is_compiled=True))
-        self.assertFalse(is_supported(cuda, None, False, is_assistant=True, is_compiled=True))
+        self.assertTrue(is_supported(cuda, None, False, is_assistant=False, will_compile=True))
+        self.assertFalse(is_supported(cpu, None, False, is_assistant=False, will_compile=True))
+        self.assertFalse(is_supported(cuda, None, False, is_assistant=True, will_compile=True))
 
 
 @require_torch_accelerator

@@ -94,6 +94,10 @@ NAMES_TO_NEVER_REPLACE = (
 )
 
 
+# Matches the URLs found in docstrings and comments
+URL_REGEX = re.compile(r"(https?://\S+)")
+
+
 def preserve_case_replace(text, patterns: dict, default_name: str):
     if text in NAMES_TO_NEVER_REPLACE:
         return text
@@ -119,7 +123,9 @@ def preserve_case_replace(text, patterns: dict, default_name: str):
 
         return new_pattern + next_char
 
-    return compiled_regex.sub(replace, text)
+    # We do not rename inside URLs: a link to the original repo, paper or blog post must keep pointing to it
+    pieces = URL_REGEX.split(text)
+    return "".join(piece if piece.startswith("http") else compiled_regex.sub(replace, piece) for piece in pieces)
 
 
 def get_cased_name(lowercase_name: str) -> str:
@@ -211,6 +217,17 @@ DOCSTRING_NODE = m.SimpleStatementLine(
             )
         )
     ]
+)
+
+# A method that only raises, e.g. `raise AttributeError("Not needed for Gemma")`, which removes the parent's method
+DELETED_METHOD_NODE = m.FunctionDef(
+    body=m.IndentedBlock(
+        body=[
+            m.SimpleStatementLine(
+                body=[m.Raise(exc=m.Call(func=m.Name(value=m.MatchIfTrue(lambda name: name.endswith("Error")))))]
+            )
+        ]
+    ),
 )
 
 
@@ -1143,9 +1160,7 @@ def replace_class_node(
             modular_node = modular_methods[name]
 
             # If we match the pattern, we should avoid inheriting the method
-            if re.match(
-                r"\ndef .*\(.*\).*:.*\n    raise.*Error\(.*", mapper.python_module.code_for_node(modular_node)
-            ):
+            if m.matches(modular_node, DELETED_METHOD_NODE):
                 continue
 
             # Compute new method docstring
