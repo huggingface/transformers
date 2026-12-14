@@ -34,8 +34,8 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 

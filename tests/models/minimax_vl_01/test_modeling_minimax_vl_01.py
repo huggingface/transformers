@@ -26,9 +26,9 @@ from transformers import (
 )
 from transformers.testing_utils import require_torch, require_torchvision, require_vision, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...test_image_processing_common import load_coco_image, load_test_image
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 

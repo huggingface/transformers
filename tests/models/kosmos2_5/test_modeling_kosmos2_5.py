@@ -39,16 +39,13 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -288,7 +285,7 @@ class Kosmos2_5ModelTester:
 
 
 @require_torch
-class Kosmos2_5ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Kosmos2_5ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Kosmos2_5Model, Kosmos2_5ForConditionalGeneration) if is_torch_available() else ()
     all_generative_model_classes = (Kosmos2_5ForConditionalGeneration,) if is_torch_available() else ()
     pipeline_model_mapping = (
@@ -371,6 +368,13 @@ class Kosmos2_5ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
 
     @unittest.skip("KOSMOS-2.5 doesn't support padding")
     def test_sdpa_padding_matches_padding_free_with_position_ids(self):
+        pass
+
+    @unittest.skip(
+        "KOSMOS-2.5 position ids start at `padding_idx + 1` and skip padding tokens, so the 0-based `position_ids` "
+        "passed by this test don't match the ones computed in `generate`"
+    )
+    def test_flash_attention_2_continue_generate_with_position_ids(self):
         pass
 
     @parameterized.expand([("random",), ("same",)])
@@ -517,7 +521,7 @@ class Kosmos2_5ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
         )
 
     @pytest.mark.generate
-    @is_flaky
+    @is_flaky()
     def test_cached_decode_matches_cacheless(self):
         super().test_cached_decode_matches_cacheless()
 

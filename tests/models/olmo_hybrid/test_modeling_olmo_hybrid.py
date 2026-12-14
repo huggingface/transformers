@@ -25,8 +25,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import ids_tensor
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -55,7 +56,7 @@ class OlmoHybridModelTester(CausalLMModelTester):
 
 
 @require_torch
-class OlmoHybridModelTest(CausalLMModelTest, unittest.TestCase):
+class OlmoHybridModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = OlmoHybridModelTester
     rotary_embedding_layer = OlmoHybridRotaryEmbedding if is_torch_available() else None
 
