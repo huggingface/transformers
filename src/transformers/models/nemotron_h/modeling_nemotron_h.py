@@ -38,7 +38,11 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
-from ...integrations.packed_linear_attention import supports_packed_inference_conv1d
+from ...integrations.packed_linear_attention import (
+    gated_norm_forward,
+    supports_packed_inference_conv1d,
+    supports_packed_inference_ssd_scan,
+)
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
@@ -409,6 +413,7 @@ def mamba2_chunk_scan(
 
 
 @use_kernel_forward_from_hub("mamba2_scan_forward")
+@supports_packed_inference_ssd_scan
 def mamba2_scan_forward(
     module: nn.Module,
     hidden_states: torch.Tensor,
@@ -734,7 +739,7 @@ class NemotronHMamba2Mixer(nn.Module):
         scan_output = mamba2_scan_forward(self, hidden_states, B, C, dt, cache, **kwargs)
 
         # 4. Gated norm and final linear projection
-        scan_output = self.norm(scan_output, gate)
+        scan_output = gated_norm_forward(self.norm, scan_output, gate, **kwargs)
         contextualized_states = self.out_proj(scan_output.to(dtype))
         return contextualized_states
 
