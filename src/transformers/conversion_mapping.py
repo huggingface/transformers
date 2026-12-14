@@ -1408,7 +1408,7 @@ def _build_checkpoint_conversion_mapping():
         "shieldgemma2": [PrefixChange(prefix_to_add="model", model_prefix="model")],
         "timm_wrapper": [PrefixChange(prefix_to_add="timm_model")],
         "pi0": [
-            PrefixChange(prefix_to_remove="model"),
+            WeightRenaming(source_patterns=r"^model\.(?!vlm\.|dit\.)", target_patterns=""),
             WeightRenaming(
                 source_patterns=r"(?<!embed_action_time\.)state_proj", target_patterns="embed_action_time.state_proj"
             ),
