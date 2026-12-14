@@ -550,7 +550,7 @@ class ProcessorTesterMixin:
             max_resolution=max_resolution,
             num_channels=num_channels,
             return_tensors=return_tensors,
-            size=size,
+            size=size or [30, 400],
         )
 
     def prepare_audio_inputs(self, batch_size: int | None = None, audio_lengths: list[int] | None = None):
