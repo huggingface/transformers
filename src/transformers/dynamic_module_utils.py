@@ -346,9 +346,9 @@ def _compute_local_source_files_hash(
 
 def atomic_copy(source: str | Path, destination: str | Path):
     """
-    This is used as an atomic copy from `source` to `destination` to avoid race conditions when several processes (such as running
-    `torchrun`) try to check if the file exist and otherwise would copy it.
-    Note that to mimic atomic copy, it basically copy to the same directory under another temporary name, then renames it atomically.
+    Copy `source` to `destination` atomically. This is used to avoid race conditions when several processes (such as running
+    `torchrun`) try to concurrently check if the file exist and otherwise would copy it.
+    Note that to mimic atomic copy, it basically copy to the same directory under a temporary name, then rename it atomically.
     """
     destination = Path(destination).absolute()
     temporary_destination = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
