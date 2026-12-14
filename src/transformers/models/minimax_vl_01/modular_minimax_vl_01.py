@@ -201,8 +201,6 @@ class MiniMaxVL01Config(LlavaNextConfig):
         if self.text_config is None:
             # SubConfigSpec passes nested defaults through by reference.
             self.text_config = deepcopy(self.sub_configs_defaults["text_config"].init_kwargs)
-        elif isinstance(self.text_config, PreTrainedConfig) and self.text_config.model_type == "minimax":
-            self.text_config = MiniMaxVL01TextConfig(**self.text_config.to_dict())
 
         PreTrainedConfig.__post_init__(self, **kwargs)
 
