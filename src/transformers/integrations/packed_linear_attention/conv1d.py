@@ -57,9 +57,15 @@ def packed_causal_conv1d_forward(
             write_index=kwargs.get("write_index"),
             activation=activation,
         )
-    # Otherwise, use the decode path
+    # Otherwise, use the decode path. [scratch] On CUDA with a paged cache, one Triton kernel reads and writes the
+    # states in place
     else:
-        out = conv1d_and_update_decode(
+        decode_conv = conv1d_and_update_decode
+        if hidden_states.is_cuda and conv_state is not None and kwargs.get("read_index") is not None:
+            from ._triton_decode import conv1d_decode_inplace
+
+            decode_conv = conv1d_decode_inplace
+        out = decode_conv(
             hidden_states[0],
             conv1d.weight.squeeze(1),
             conv1d.bias,

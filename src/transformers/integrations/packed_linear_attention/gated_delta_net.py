@@ -77,6 +77,14 @@ def packed_gated_delta_rule_forward(
             output_final_state=recurrent_state is not None,
             use_qk_l2norm_in_kernel=True,
         )
+    # [scratch] Decode on CUDA with a cache: one Triton kernel reads and writes the states in place
+    elif recurrent_state is not None and query.is_cuda:
+        from ._triton_decode import gated_delta_rule_decode_inplace
+
+        out = gated_delta_rule_decode_inplace(
+            query[0], key[0], value[0], g[0], beta[0], recurrent_state, read_index, write_index
+        )
+        return out[None]
     # Otherwise, use the decode path, which takes each token as a sequence of its own
     else:
         out, final_state = gated_delta_rule_decode(
