@@ -679,10 +679,8 @@ class RoCBertTokenizer(PreTrainedTokenizer):
         if return_token_type_ids:
             encoded_inputs["token_type_ids"] = token_type_ids
         if return_special_tokens_mask:
-            if add_special_tokens:
-                encoded_inputs["special_tokens_mask"] = self.get_special_tokens_mask(ids, pair_ids)
-            else:
-                encoded_inputs["special_tokens_mask"] = [0] * len(sequence)
+            mask = self.get_special_tokens_mask(ids, pair_ids) if add_special_tokens else None
+            encoded_inputs["special_tokens_mask"] = self._merge_special_tokens_mask(sequence, mask)
 
         # Check lengths
         self._eventual_warn_about_too_long_sequence(encoded_inputs["input_ids"], max_length, verbose)

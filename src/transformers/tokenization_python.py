@@ -1011,47 +1011,53 @@ class PythonBackend(PreTrainedTokenizerBase):
                 token_ids_0=token_ids_0, token_ids_1=token_ids_1, already_has_special_tokens=True
             )
 
+        special_ids = self._get_non_unk_special_ids()
+        mask_0 = self._merge_special_tokens_mask(token_ids_0, special_ids=special_ids)
+        mask_1 = (
+            self._merge_special_tokens_mask(token_ids_1, special_ids=special_ids) if token_ids_1 is not None else None
+        )
+
         if self.special_tokens_pattern == "cls_sep":
             # [CLS] seq0 [SEP] or [CLS] seq0 [SEP] seq1 [SEP]
-            if token_ids_1 is None:
-                return [1] + ([0] * len(token_ids_0)) + [1]
-            return [1] + ([0] * len(token_ids_0)) + [1] + ([0] * len(token_ids_1)) + [1]
+            if mask_1 is None:
+                return [1] + mask_0 + [1]
+            return [1] + mask_0 + [1] + mask_1 + [1]
 
         elif self.special_tokens_pattern == "eos":
             # seq0 [EOS] or seq0 [EOS] seq1 [EOS]
-            if token_ids_1 is None:
-                return ([0] * len(token_ids_0)) + [1]
-            return ([0] * len(token_ids_0)) + [1] + ([0] * len(token_ids_1)) + [1]
+            if mask_1 is None:
+                return mask_0 + [1]
+            return mask_0 + [1] + mask_1 + [1]
 
         elif self.special_tokens_pattern == "bos":
             # [BOS] seq0 or [BOS] seq0 [BOS] seq1
-            if token_ids_1 is None:
-                return [1] + ([0] * len(token_ids_0))
-            return [1] + ([0] * len(token_ids_0)) + [1] + ([0] * len(token_ids_1))
+            if mask_1 is None:
+                return [1] + mask_0
+            return [1] + mask_0 + [1] + mask_1
 
         elif self.special_tokens_pattern == "bos_eos":
             # [BOS] seq0 [EOS] or [BOS] seq0 [EOS] seq1 [EOS]
-            if token_ids_1 is None:
-                return [1] + ([0] * len(token_ids_0)) + [1]
-            return [1] + ([0] * len(token_ids_0)) + [1] + ([0] * len(token_ids_1)) + [1]
+            if mask_1 is None:
+                return [1] + mask_0 + [1]
+            return [1] + mask_0 + [1] + mask_1 + [1]
 
         elif self.special_tokens_pattern == "cls_double_sep":
             # [CLS] seq0 [SEP] or [CLS] seq0 [SEP] [SEP] seq1 [SEP]
-            if token_ids_1 is None:
-                return [1] + ([0] * len(token_ids_0)) + [1]
-            return [1] + ([0] * len(token_ids_0)) + [1, 1] + ([0] * len(token_ids_1)) + [1]
+            if mask_1 is None:
+                return [1] + mask_0 + [1]
+            return [1] + mask_0 + [1, 1] + mask_1 + [1]
 
         elif self.special_tokens_pattern == "prefix_suffix":
             prefix_len = len(getattr(self, "prefix_tokens", []))
             suffix_len = len(getattr(self, "suffix_tokens", []))
-            mask = [1] * prefix_len + ([0] * len(token_ids_0))
-            if token_ids_1 is not None:
-                mask += [0] * len(token_ids_1)
+            mask = [1] * prefix_len + mask_0
+            if mask_1 is not None:
+                mask += mask_1
             mask += [1] * suffix_len
             return mask
 
         else:
-            return [0] * ((len(token_ids_1) if token_ids_1 else 0) + len(token_ids_0))
+            return mask_0 + (mask_1 if mask_1 is not None else [])
 
     @overload
     def convert_ids_to_tokens(self, ids: int, skip_special_tokens: bool = False) -> str: ...
@@ -1209,9 +1215,8 @@ class PythonBackend(PreTrainedTokenizerBase):
         if return_token_type_ids:
             encoded_inputs["token_type_ids"] = token_type_ids
         if return_special_tokens_mask:
-            encoded_inputs["special_tokens_mask"] = (
-                self.get_special_tokens_mask(ids, pair_ids) if add_special_tokens else [0] * len(sequence)
-            )
+            mask = self.get_special_tokens_mask(ids, pair_ids) if add_special_tokens else None
+            encoded_inputs["special_tokens_mask"] = self._merge_special_tokens_mask(sequence, mask)
         if return_overflowing_tokens and not return_tensors and overflowing_tokens:
             encoded_inputs["overflowing_tokens"] = overflowing_tokens
             encoded_inputs["num_truncated_tokens"] = total_len - max_length if max_length else 0

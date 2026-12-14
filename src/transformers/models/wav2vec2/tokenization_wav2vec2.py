@@ -237,6 +237,13 @@ class Wav2Vec2CTCTokenizer(PreTrainedTokenizer):
     def word_delimiter_token_id(self, value):
         self._word_delimiter_token = self.convert_tokens_to_ids(value)
 
+    def _get_non_unk_special_ids(self) -> set[int]:
+        # `word_delimiter_token` replaces spaces during CTC tokenization, so it is content rather than a special token.
+        special_ids = super()._get_non_unk_special_ids()
+        if self._word_delimiter_token is not None and self.word_delimiter_token_id is not None:
+            special_ids.discard(int(self.word_delimiter_token_id))
+        return special_ids
+
     @property
     def vocab_size(self) -> int:
         return len(self.decoder)

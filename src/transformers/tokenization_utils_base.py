@@ -1436,6 +1436,54 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         """
         return self.convert_tokens_to_ids(self.all_special_tokens)
 
+    def _get_non_unk_special_ids(self) -> set[int]:
+        """
+        Return the set of special token IDs excluding `unk_token_id`, so OOV tokens mapped to `unk_token` are not
+        treated as special tokens in `special_tokens_mask`.
+        """
+        unk_id = self.unk_token_id
+        special_tokens = [
+            str(self._special_tokens_map[attr])
+            for attr in self.SPECIAL_TOKENS_ATTRIBUTES
+            if attr != "unk_token" and self._special_tokens_map.get(attr) is not None
+        ]
+        special_tokens.extend(str(token) for token in self._extra_special_tokens)
+
+        special_ids: set[int] = set()
+        if special_tokens:
+            converted_ids = self.convert_tokens_to_ids(special_tokens)
+            if isinstance(converted_ids, list):
+                for tid in converted_ids:
+                    if tid is not None:
+                        special_ids.add(int(tid))
+
+        try:
+            added_tokens_decoder = self.added_tokens_decoder
+        except NotImplementedError:
+            added_tokens_decoder = {}
+        for idx, token in added_tokens_decoder.items():
+            if token.special:
+                special_ids.add(int(idx))
+
+        if unk_id is not None:
+            special_ids.discard(int(unk_id))
+        return special_ids
+
+    def _merge_special_tokens_mask(
+        self,
+        token_ids: Sequence[int],
+        mask: Sequence[int] | None = None,
+        special_ids: set[int] | None = None,
+    ) -> list[int]:
+        """
+        Combine an existing `special_tokens_mask` with membership in `_get_non_unk_special_ids()`.
+        """
+        if special_ids is None:
+            special_ids = self._get_non_unk_special_ids()
+        if mask is None:
+            return [1 if int(tid) in special_ids else 0 for tid in token_ids]
+        return [1 if m or int(tid) in special_ids else 0 for tid, m in zip(token_ids, mask)]
+
     def _set_model_specific_special_tokens(self, special_tokens: dict[str, str | AddedToken]):
         """
         Adds new model-specific special tokens (e.g., for multimodal models).
