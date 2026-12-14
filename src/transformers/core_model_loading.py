@@ -1150,7 +1150,7 @@ class WeightTransform:
         kwargs = {}
         if hasattr(self, "operations"):
             kwargs["operations"] = [op.reverse_op for op in self.operations[::-1]]
-        return self.copy(self._original_target_patterns, self._original_source_patterns, **kwargs)
+        return self.copy(self._original_target_patterns.copy(), self._original_source_patterns.copy(), **kwargs)
 
     def copy(self, source_patterns, target_patterns, **kwargs) -> WeightTransform:
         """A transform of the same type and scope, with new patterns and e.g. new `operations`."""
@@ -1913,29 +1913,32 @@ def convert_and_load_state_dict_in_model(
         key = apply_renamings(original_key, renamings)
 
         # 2. Match explicit converter on `key` first (e.g. `.in_proj_bias`); else split dot-leaf variant
-        renamed_key, source_pattern = rename_source_key(key, [], converters, base_model_prefix, meta_model_state_dict)
+        renamed_key, source_pattern = apply_converters(key, converters)
         component = ""
         if source_pattern is None:
             canonical_key, component = extract_canonical_key(key, variants)
-            # 3. Match at most one WeightConverter + adjust `base_model_prefix`
-            renamed_key, source_pattern = rename_source_key(
-                canonical_key, [], converters, base_model_prefix, meta_model_state_dict
-            )
+            renamed_key, source_pattern = apply_converters(canonical_key, converters)
+            if source_pattern is None and key.rpartition(".")[2] not in quantizer_variants:
+                renamed_key, component = key, ""
 
-        # Resolve the component param (e.g. `.bias`, `gate_up_proj_scale`, `gate_up_proj_blocks`)
+        # 3. Resolve leaf variant and adjust `base_model_prefix` once against `meta_model_state_dict`
         resolved = resolve_leaf(renamed_key, component)
-        if base_model_prefix is not None and resolved not in meta_model_state_dict:
+        if (
+            base_model_prefix is not None
+            and resolved not in meta_model_state_dict
+            and renamed_key not in meta_model_state_dict
+        ):
             prefix_dot = f"{base_model_prefix}."
-            if renamed_key.startswith(prefix_dot) and resolved[len(prefix_dot) :] in meta_model_state_dict:
+            if renamed_key.startswith(prefix_dot) and (
+                resolved[len(prefix_dot) :] in meta_model_state_dict
+                or renamed_key[len(prefix_dot) :] in meta_model_state_dict
+            ):
                 renamed_key, resolved = renamed_key[len(prefix_dot) :], resolved[len(prefix_dot) :]
-            elif f"{prefix_dot}{resolved}" in meta_model_state_dict:
+            elif (
+                f"{prefix_dot}{resolved}" in meta_model_state_dict
+                or f"{prefix_dot}{renamed_key}" in meta_model_state_dict
+            ):
                 renamed_key, resolved = f"{prefix_dot}{renamed_key}", f"{prefix_dot}{resolved}"
-
-        # TODO: nuke this as we don't really care empty placeholder as weight should not really happen
-        # Keep unmatched `bias` on its own key (unless a quantizer like SINQ explicitly bundles `bias`)
-        # so a renamed bias (e.g. `fusion_mapping`) never creates an empty placeholder at `.weight`.
-        if source_pattern is None and component == "bias" and "bias" not in quantizer_variants:
-            renamed_key, component = resolved, ""
 
         meta_key = resolved if resolved in meta_model_state_dict else renamed_key
 
@@ -1945,16 +1948,18 @@ def convert_and_load_state_dict_in_model(
             if renamed_key not in param_name_to_load:
                 if source_pattern is not None:
                     converter = deepcopy(pattern_to_converter[source_pattern])
-                    pattern_key = source_pattern
                 else:
                     converter = WeightConverter(renamed_key, renamed_key, [])
-                    pattern_key = renamed_key
-                converter = hf_quantizer.weight_converter(converter, model, renamed_key)
+                if has_new_quantizer:
+                    converter = hf_quantizer.weight_converter(converter, model, renamed_key)
                 param_name_to_load[renamed_key] = converter
 
             mapping = param_name_to_load[renamed_key]
+            pattern_key = source_pattern if source_pattern is not None else renamed_key
 
-            needs_quantization = False if (has_new_quantizer or hf_quantizer is None) else hf_quantizer.param_needs_quantization(model, meta_key)
+            needs_quantization = has_on_the_fly_quantization and hf_quantizer.param_needs_quantization(
+                model, meta_key, converter=mapping
+            )
             _dtype = dtype
             if dtype_plan and (matched := dtype_policy_alt.search(meta_key)):
                 _dtype = dtype_plan[dtype_policy_by_group_name[matched.lastgroup]]
@@ -2014,6 +2019,8 @@ def convert_and_load_state_dict_in_model(
     finally:
         if thread_pool is not None:
             thread_pool.shutdown(wait=False, cancel_futures=True)
+
+    model._weight_conversions = [conversion for conversion in weight_mapping if conversion.was_used()]
     return loading_info, disk_offload_index
 
 
@@ -2034,22 +2041,26 @@ def revert_weight_conversion(
     if hf_quantizer is None:
         hf_quantizer = getattr(model, "hf_quantizer", None)
 
-    from .conversion_mapping import get_model_conversion_mapping
+    weight_conversions = getattr(model, "_weight_conversions", None)
+    if weight_conversions is None:
+        from .conversion_mapping import get_model_conversion_mapping
 
-    weight_conversions = get_model_conversion_mapping(model, add_legacy=False)
-    weight_conversions = [x.reverse_transform() for x in weight_conversions if not isinstance(x, PrefixChange)]
-    weight_conversions = weight_conversions if len(weight_conversions) > 0 else []
+        weight_conversions = [
+            x for x in get_model_conversion_mapping(model, add_legacy=False) if not isinstance(x, PrefixChange)
+        ]
 
     has_new_quantizer = hf_quantizer is not None and hasattr(hf_quantizer, "weight_converter")
-    if weight_conversions is None and not has_new_quantizer:
+    if not weight_conversions and not has_new_quantizer:
         return state_dict
 
+    weight_conversions = [x.reverse_transform() for x in reversed(weight_conversions)]
+
     variants = {"weight": "weight", "bias": "weight"}
-    if getattr(model, "hf_quantizer", None) is not None:
+    if has_new_quantizer:
         variants.update(getattr(hf_quantizer, "serialized_names", {}))
 
-    renamings = [entry for entry in weight_conversions() if isinstance(entry, WeightRenaming)]
-    converters = [entry for entry in weight_conversions() if isinstance(entry, WeightConverter)]
+    renamings = [entry for entry in weight_conversions if isinstance(entry, WeightRenaming)]
+    converters = [entry for entry in weight_conversions if isinstance(entry, WeightConverter)]
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
     conversion_mapping: dict[str, WeightRenaming | WeightConverter] = {}
@@ -2066,7 +2077,8 @@ def revert_weight_conversion(
         if source_pattern is not None:
             if renamed_key not in conversion_mapping:
                 conv = deepcopy(pattern_to_converter[source_pattern])
-                conv = hf_quantizer.weight_converter(conv, model, original_key, reverse=True)
+                if has_new_quantizer:
+                    conv = hf_quantizer.weight_converter(conv, model, original_key, reverse=True)
                 conversion_mapping[renamed_key] = conv
             conversion_mapping[renamed_key].add_tensor(source_pattern, component, tensor)
         elif has_new_quantizer:

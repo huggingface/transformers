@@ -222,11 +222,13 @@ class HfQuantizer(ABC):
         """adjust max_memory argument for infer_auto_device_map() if extra memory is needed for quantization"""
         return max_memory
 
-    def param_needs_quantization(self, model: "PreTrainedModel", param_name: str, **kwargs) -> bool:
+    def param_needs_quantization(
+        self, model: "PreTrainedModel", param_name: str, converter=None, **kwargs
+    ) -> bool:
         """
         Check whether a given param needs to be quantized.
         """
-        return False
+        return any(getattr(op, "is_quantization_op", False) for op in getattr(converter, "operations", ()))
 
     def validate_environment(self, *args, **kwargs):
         """
@@ -472,10 +474,6 @@ class HfQuantizer(ABC):
                     all_sources, targets, operations=[dequantize(self)] + converter.operations
                 )
         return updated + self.get_weight_conversions()
-
-    def weight_converter(self, converter, model, renamed_key):
-        # TODO: all quantizer will implement this, but for now it does nothing
-        return converter
 
 
 class SequentialLlama4TextExperts(ModuleList):
