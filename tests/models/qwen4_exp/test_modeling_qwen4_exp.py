@@ -25,6 +25,7 @@ from transformers.testing_utils import require_kernels, require_torch, require_t
 
 from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -84,7 +85,7 @@ class Qwen4ExpTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
+class Qwen4ExpTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen4ExpTextModelTester
     model_split_percents = [0.5, 0.8, 0.9]
     # QSA indexer parameters are trained through a separate objective rather than the causal-LM loss.
