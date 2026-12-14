@@ -1039,6 +1039,12 @@ class ModelRunner:
                     f"Failed to warm up: no blocks allocated for {num_requests = }, {num_q_tokens = }, {past_length = }."
                 )
                 return 0.0
+            # [scratch] A real decode batch holds no more requests than the cache: a partial one is sized from the
+            # requests it holds, as before #51900, so no decode graph is captured for sizes no real batch pads to
+            # (Granite-4.0-H-Small on an H100 holds 108 requests, and warmed buckets up to 1,024)
+            if not is_varlen_batch and len(batch.requests) < num_requests:
+                batch.num_q_tokens = len(batch) * num_q_tokens
+                batch.max_kv_read = 0 if use_block_table else len(batch) * past_length
             if use_block_table and _CB_MTP_BT:
                 for fs in batch.requests:
                     fs.state.mtp_has_draft = True  # gap3-mtp prototype: the decode graphs verify a draft

@@ -90,13 +90,12 @@ def _gated_delta_rule_decode_kernel(
     stride_q_n, stride_q_h, stride_k_n, stride_k_h, stride_v_n, stride_v_h, stride_g_n, stride_b_n, stride_slot,
     H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
 ):  # fmt: skip
-    """One program per (block of BV value columns, sequence and value head). The state tile [K, BV] of the sequence's
+    """One program per (block of BV value columns, value head, sequence). The state tile [K, BV] of the sequence's
     head is read at its read row, decayed, corrected by the delta rule and written at its write row. Queries and keys
     are L2-normalized in the kernel, as fla's `use_qk_l2norm_in_kernel`."""
     i_v = tl.program_id(0)
-    i_nh = tl.program_id(1)
-    i_n = i_nh // HV
-    i_hv = i_nh % HV
+    i_hv = tl.program_id(1)
+    i_n = tl.program_id(2)
     i_h = i_hv // (HV // H)
     o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -151,7 +150,8 @@ def gated_delta_rule_decode_inplace(
     # Bandwidth bound: 2.9 TB/s on an H100 for 128 sequences of Qwen3-Next-80B-A3B (fp32 states), 4% above 32 / 4 warps
     # Head dims below the block (16 on tiny test models) are masked
     block_v = min(64, triton.next_power_of_2(head_v))
-    grid = (triton.cdiv(head_v, block_v), num_sequences * num_v_heads)
+    # Heads and sequences on their own grid axes: on one axis, 2,048 sequences of 32 heads overflow its 65,535 programs
+    grid = (triton.cdiv(head_v, block_v), num_v_heads, num_sequences)
     _gated_delta_rule_decode_kernel[grid](
         query, key, value, g, beta, recurrent_state, read_index, write_index, out, head_k**-0.5,
         query.stride(0), query.stride(1), key.stride(0), key.stride(1), value.stride(0), value.stride(1),
@@ -168,13 +168,12 @@ def _ssd_decode_kernel(
     stride_x_n, stride_x_h, stride_b_n, stride_b_g, stride_c_n, stride_c_g, stride_dt_n, stride_slot,
     H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BP: tl.constexpr, BN: tl.constexpr,
 ):  # fmt: skip
-    """One program per (block of BP rows of the head dim, sequence and head). The state tile [BP, N] of the sequence's
+    """One program per (block of BP rows of the head dim, head, sequence). The state tile [BP, N] of the sequence's
     head is read at its read row, decayed, added dt * x B^T and written at its write row; the output is the tile times
     C. The Mamba2 step, as fla's GDN-2 recurrent kernel runs it with no erase gate."""
     i_p = tl.program_id(0)
-    i_nh = tl.program_id(1)
-    i_n = i_nh // H
-    i_h = i_nh % H
+    i_h = tl.program_id(1)
+    i_n = tl.program_id(2)
     i_g = i_h // (H // G)
     o_p = i_p * BP + tl.arange(0, BP)
     o_s = tl.arange(0, BN)
@@ -223,7 +222,9 @@ def ssd_decode_inplace(
         raise ValueError("The inputs of the SSD decode kernel must be contiguous in their last dim")
     out = torch.empty(num_sequences, num_heads, head_dim, dtype=x.dtype, device=x.device)
     block_p = min(16, triton.next_power_of_2(head_dim))
-    grid = (triton.cdiv(head_dim, block_p), num_sequences * num_heads)
+    # Heads and sequences on their own grid axes: on one axis, 512 sequences of Granite-4.0-H-Small's 128 heads overflow
+    # its 65,535 programs
+    grid = (triton.cdiv(head_dim, block_p), num_heads, num_sequences)
     _ssd_decode_kernel[grid](
         x, B, C, dt, log_decay, recurrent_state, read_index, write_index, out,
         x.stride(0), x.stride(1), B.stride(0), B.stride(1), C.stride(0), C.stride(1), dt.stride(0),
