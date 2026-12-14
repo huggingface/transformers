@@ -795,6 +795,29 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         pool.allocate_sector(0)
         self.assertEqual(cache.count_storable_requests([blocks_needed(4), blocks_needed(4)]), 2)
 
+    def test_reserve_cpu_blocks_with_fully_free_sector(self) -> None:
+        """Checks that reserving CPU blocks returns None, instead of raising, when the CPU pool is too small. The pool
+        has two sectors of 4 blocks. Allocator "a" owns one that is fully free, and allocator "b" owns one with no
+        free block left. To give "b" a new sector, the reservation releases the sector of "a", which also removes its
+        4 blocks from the free blocks of "a". These blocks must not still be counted for "a"."""
+        allocators = {
+            "a": SimpleNamespace(index=0, blocks_per_sector=4),
+            "b": SimpleNamespace(index=1, blocks_per_sector=4),
+        }
+        cpu_pool = CachePool(num_sectors=2, num_allocators=2, num_reserved_sectors=0)
+        for allocator in allocators.values():
+            cpu_pool.set_blocks_per_sector(allocator.index, allocator.blocks_per_sector)
+            cpu_pool.allocate_sector(allocator.index)
+        cpu_pool.get_free_blocks(allocators["b"].index, 4)
+
+        # Build a bare offloading manager exposing only what the reservation reads
+        manager = OffloadingManager.__new__(OffloadingManager)
+        manager.cache = SimpleNamespace(cache_allocators=allocators)
+        manager._cpu_pool = cpu_pool
+
+        # 4 blocks of "a" and 1 block of "b" need two sectors, and only one sector can be released
+        self.assertIsNone(manager._reserve_cpu_blocks({"a": 4, "b": 1}))
+
     @parameterized.expand(
         [
             # (block_size, sliding_window, block_table, query_lengths)
