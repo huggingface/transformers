@@ -80,7 +80,6 @@ from transformers.testing_utils import (
     require_deterministic_for_xpu,
     require_flash_attn,
     require_flash_attn_3,
-    require_flash_linear_attention,
     require_torch_accelerator,
     require_torch_gpu,
     require_torch_multi_accelerator,
@@ -1842,11 +1841,11 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             )
 
     @parameterized.expand([(False, False), (False, True), (True, True)])
-    @require_flash_linear_attention
     @slow
     def test_continuous_batching_linear_attention_parity(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
-        """A hybrid model with linear attention layers keeps its conv and recurrent states in the paged cache. With
-        CUDA graphs requested, the varlen graphs are turned off for its linear attention layers."""
+        """Checks that continuous batching matches `generate` on a hybrid model with linear attention layers, which
+        keep their conv and recurrent states in the paged cache. With CUDA graphs requested, only decode batches use
+        them."""
         continuous_batching_config = ContinuousBatchingConfig(
             use_cuda_graph=use_cuda_graph, use_async_batching=use_async_batching
         )

@@ -36,8 +36,8 @@ from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
 from ..logits_process import LogitsProcessorList
-from .cache import PagedAttentionCache, hook_cached_tensor_meta
-from .cache_allocators import SLIDING_ATTENTION
+from .cache import PagedAttentionCache, group_layers_by_attn_type, hook_cached_tensor_meta
+from .cache_allocators import LINEAR_ATTENTION, SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .distributed import DistributedHelper
 from .initialization import resolve_continuous_batching_config
@@ -1040,6 +1040,15 @@ class ContinuousBatchingManager:
         Returns:
             str | None: The request ID if the process is a TP driver, None otherwise.
         """
+        # TODO: allow forking with linear attention. A request waiting for its fork goes in the batch with no token, so
+        # linear layers take their decode path with more sequences than tokens. Keep such requests out of the batch.
+        if self.num_return_sequences > 1:
+            if LINEAR_ATTENTION in group_layers_by_attn_type(self.model.config.get_text_config()):
+                raise NotImplementedError(
+                    "Continuous batching does not support `num_return_sequences > 1` for models with linear attention "
+                    "layers yet."
+                )
+
         # If this process is not a TP driver, request submission is a no-op
         if not self.is_tp_driver:
             return None
