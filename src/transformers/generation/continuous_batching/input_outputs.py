@@ -140,6 +140,10 @@ class ContinuousBatchingIOs:
         self.config = config
         self.model_dtype = model_dtype
         self.max_requests_per_batch = continuous_batching_config.max_requests_per_batch
+        # The linear attention groups read and write one state per sequence, on the block table path too
+        self.linear_groups = [
+            i for i, ca in enumerate(cache.cache_allocators.values()) if isinstance(ca, LinearAttentionCacheAllocator)
+        ]
         self.return_logprobs = continuous_batching_config.return_logprobs
         # Setup input-related accumulators
         self.current_batch = ScheduledBatch([], False, 0, 0)
@@ -280,6 +284,15 @@ class ContinuousBatchingIOs:
             # Only transfer the block table if the batch uses it
             if self.current_batch.use_block_table:
                 other.block_table.copy_(self.block_table, non_blocking=non_blocking)
+                # The linear attention groups do not read the block table but their indices, one per sequence
+                for i in self.linear_groups:
+                    for storage, other_storage in (
+                        (self.write_index_storage, other.write_index_storage),
+                        (self.read_index_storage, other.read_index_storage),
+                    ):
+                        other_storage[i, : self.max_requests_per_batch].copy_(
+                            storage[i, : self.max_requests_per_batch], non_blocking=non_blocking
+                        )
             # Otherwise, we transfer the write indices (and read indices if the batch uses any cache reads)
             else:
                 other.write_index_storage.copy_(self.write_index_storage, non_blocking=non_blocking)
@@ -332,6 +345,11 @@ class ContinuousBatchingIOs:
         # If this is not a full reset, and we are going to use the block table, we only reset it
         elif self.current_batch.use_block_table:
             self.numpy_block_table[:, :b_size] = -1
+            # The linear attention groups read and write their states at one index per sequence
+            allocators = list(self.cache.cache_allocators.values())
+            for i in self.linear_groups:
+                self.write_index_storage[i, :b_size].fill_(allocators[i].write_trash_index)
+                self.read_index_storage[i, :b_size].fill_(allocators[i].read_trash_index)
         # Otherwise, the read and write indices are the ones used, so we reset them
         else:
             self._reset_read_and_write_indices(q_len, kv_len)
@@ -413,6 +431,7 @@ class ContinuousBatchingIOs:
         # Linear attention layers always read their states
         no_read = self.current_batch.max_kv_read == 0 and not self.cache._has_linear_layers
         read_index = None if no_read else [[] for _ in range(num_attn_types)]
+        allocators = list(self.cache.cache_allocators.values())
 
         # Go through all the requests in the batch
         for i, future_state in enumerate(batch.requests):
@@ -441,6 +460,11 @@ class ContinuousBatchingIOs:
             # write the cache itself
             if self.current_batch.use_block_table:
                 self.cache.fill_block_table(state.request_id, past_length, query_length, self.numpy_block_table[:, i])
+                # The linear attention groups do not read the block table: they get one read and write index each
+                for group in self.linear_groups:
+                    allocator = allocators[group]
+                    read_index[group].extend(allocator.get_read_indices(state.request_id, past_length, query_length))
+                    write_index[group].extend(allocator.get_write_indices(state.request_id, past_length, query_length))
             else:
                 self.cache.extend_read_and_write_indices(
                     state.request_id, past_length, query_length, read_index, write_index
@@ -516,6 +540,12 @@ class ContinuousBatchingIOs:
             b_size = self._get_num_sequences()
             tensor_view = torch.from_numpy(self.numpy_block_table[:, :b_size])
             self.block_table[:, :b_size].copy_(tensor_view)
+        # With the block table, the linear attention groups still need their indices
+        if self.current_batch.use_block_table:
+            to_index_tensor = partial(torch.tensor, dtype=torch.int64, device=self.device)
+            for i in self.linear_groups:
+                self.write_index_storage[i, : len(write_index[i])] = to_index_tensor(write_index[i])
+                self.read_index_storage[i, : len(read_index[i])] = to_index_tensor(read_index[i])
 
     def _get_num_sequences(self) -> int:
         """Get the number of sequences for the current batch, accounting for padding if there is any."""
