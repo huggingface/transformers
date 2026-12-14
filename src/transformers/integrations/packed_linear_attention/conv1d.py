@@ -19,7 +19,7 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation.continuous_batching import PagedAttentionCache
-from .utils import get_initial_states
+from .utils import get_initial_states, insert_states_into_packed_sequence
 
 
 def packed_causal_conv1d_forward(
@@ -100,80 +100,47 @@ def conv1d_and_update_varlen(
     Returns:
         The output of shape [conv_dim, num_tokens], in the dtype of `hidden_states`.
     """
-    conv_dim, num_tokens = hidden_states.shape
+    conv_dim = hidden_states.shape[0]
     kernel_size = weight.shape[-1]
     state_len = kernel_size - 1
     batch_size = cu_seq_lens_q.shape[0] - 1
 
     dtype, device = hidden_states.dtype, hidden_states.device
 
-    # Use the conv states channels-last: [..., state_len, conv_dim]
-    conv_state = conv_state.transpose(1, 2) if conv_state is not None else None
     # Retrieve the initial states to use
-    old_states_shape = (batch_size, state_len, conv_dim)
+    old_states_shape = (batch_size, conv_dim, state_len)
     old_states = get_initial_states(hidden_states, conv_state, old_states_shape, read_index)
 
-    # Use token-major tensors, and fp32 weights (which means the conv will be accumulated in fp32).
-    hidden_states = hidden_states.transpose(0, 1)  # [num_tokens, conv_dim]
+    # Insert the initial states before each sequence in a token-major packed stream, so that every token has a valid
+    # convolution window: [num_rows, conv_dim]
+    packed_states, token_idx, packed_cu_seq_lens = insert_states_into_packed_sequence(
+        hidden_states.transpose(0, 1), old_states.transpose(1, 2), cu_seq_lens_q, state_len=state_len
+    )
+
+    # If there is a cache, write the new states: the last state_len rows of each sequence in the packed stream. They
+    # are written in the layout of the cache, because otherwise torch.compile would copy the whole cache.
+    if conv_state is not None and write_index is not None:
+        state_positions = torch.arange(state_len, device=device)
+        new_states = packed_states[packed_cu_seq_lens[1:, None] - state_len + state_positions]
+        conv_state.index_copy_(0, write_index.long(), new_states.transpose(1, 2).to(conv_state.dtype))
+
+    # Convolve the whole packed stream in fp32. Row i of the output is the conv of the packed rows i to i + state_len.
+    packed_states = packed_states.float()
     weight = weight.transpose(0, 1).float()  # [kernel_size, conv_dim]
-    bias = bias.float() if bias is not None else None
-
-    # First part: convolve the whole packed stream as if it were one sequence. The output is only correct for tokens
-    # that have at least "state_len" tokens in their sequence before them. The output buffer has an extra sink row
-    # where we can write discarded results.
-    sink_row = num_tokens
-    output_with_sink = torch.empty((num_tokens + 1, conv_dim), dtype=torch.float32, device=device)
-    output = output_with_sink[:num_tokens]
-
+    num_rows = packed_states.shape[0]
     # Initialize the output with the last (token * weight) product, plus bias if there is one
     if bias is not None:
-        torch.addcmul(bias, hidden_states, weight[-1], out=output)
+        output = torch.addcmul(bias.float(), packed_states[state_len:], weight[-1])
     else:
-        torch.mul(hidden_states, weight[-1], out=output)
+        output = packed_states[state_len:] * weight[-1]
     # Add the remaining (token * weight) products one by one, from right to left
     for i in range(1, kernel_size):
-        output[i:].addcmul_(hidden_states[:-i], weight[-(i + 1)])
-
-    # Second part: for the first tokens (i.e. the ones with less than "state_len" tokens in their sequence before them)
-    # compute the correct output. For these tokens, the output depends on the old state, so we form a concatenated
-    # tensor of (old state ++ first state_len tokens) with shape [batch_size, 2 * state_len, conv_dim] to convolve.
-    seq_starts = cu_seq_lens_q[:-1, None]  # [batch_size, 1]
-    seq_lengths = cu_seq_lens_q[1:, None] - seq_starts  # [batch_size, 1]
-    state_positions = torch.arange(state_len, device=device)  # [state_len]
-    first_token_indexes = (seq_starts + state_positions).clamp_(max=num_tokens - 1)  # [batch_size, state_len]
-    valid_outputs = state_positions < seq_lengths
-    first_output_idx = torch.where(valid_outputs, first_token_indexes, sink_row)
-
-    window = torch.cat([old_states, hidden_states[first_token_indexes].to(old_states.dtype)], dim=1)
-
-    # Same as before, init the output with the last (token * weight), then add the rest one by one from right to left
-    if bias is not None:
-        first_tokens_outputs = torch.addcmul(bias, window[:, state_len:], weight[-1])
-    else:
-        first_tokens_outputs = window[:, state_len:] * weight[-1]
-    for i in range(1, kernel_size):
-        first_tokens_outputs.addcmul_(window[:, state_len - i : -i], weight[-(i + 1)])
-
-    # Overwrite the wrong outputs. Rows past the end of sequences shorter than state_len go to the sink row
-    output_with_sink.index_copy_(0, first_output_idx.flatten(), first_tokens_outputs.flatten(0, 1))
+        output.addcmul_(packed_states[state_len - i : num_rows - i], weight[-(i + 1)])
+    # Only keep the outputs of the input tokens
+    output = output[token_idx - state_len]
 
     # Apply the activation if needed
     output = ACT2FN[activation](output) if activation is not None else output
-
-    # If there is a cache, write the new states: the last state_len inputs of (old state ++ new tokens)
-    if conv_state is not None and write_index is not None:
-        # Position of each new state row in its sequence, negative when it comes from the old state. Both gathers clamp
-        # their indices, and the out-of-range rows are discarded by the torch.where.
-        new_state_positions = seq_lengths - state_len + state_positions  # [batch_size, state_len]
-        is_new_token = (new_state_positions >= 0)[..., None]  # [batch_size, state_len, 1]
-        new_token_idx = (seq_starts + new_state_positions).clamp_(min=0)
-        old_state_idx = (state_len + new_state_positions).clamp_(max=state_len - 1)
-        batch_idx = torch.arange(batch_size, device=device)[:, None]  # [batch_size, 1]
-
-        from_new_tokens = hidden_states[new_token_idx].to(old_states.dtype)
-        from_old_state = old_states[batch_idx, old_state_idx]
-        new_states = torch.where(is_new_token, from_new_tokens, from_old_state)
-        conv_state.index_copy_(0, write_index.long(), new_states.to(conv_state.dtype))
 
     return output.transpose(0, 1).to(dtype)
 
