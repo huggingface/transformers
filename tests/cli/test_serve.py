@@ -1448,6 +1448,37 @@ class TestGenerateRunnerShapeBucketing(unittest.TestCase):
         _, patched_explicit = _prepare_bucketed_generate_args(model, inputs, {"generation_config": explicit_gen_cfg})
         self.assertEqual(patched_explicit["generation_config"].max_cache_len, 1234)
 
+    def test_static_cache_bucketing_falls_back_to_model_generation_config(self):
+        import torch
+
+        inputs = {"input_ids": torch.ones((1, 200), dtype=torch.long)}
+
+        # Checkpoints defining cache_implementation on model.generation_config still get bucketed.
+        for cache_impl in ("static", "offloaded_static"):
+            with self.subTest(cache_implementation=cache_impl):
+                model = self._make_model(max_pos=65536, pad_token_id=0)
+                model.generation_config = SimpleNamespace(
+                    pad_token_id=0,
+                    cache_implementation=cache_impl,
+                    max_cache_len=None,
+                    max_new_tokens=3000,
+                )
+                prepared, patched = _prepare_bucketed_generate_args(model, inputs, {})
+                self.assertEqual(prepared["input_ids"].shape, (1, 256))
+                self.assertEqual(patched["max_cache_len"], 4096)
+
+        # Explicit model.generation_config.max_cache_len is preserved and not overwritten.
+        model_explicit = self._make_model(max_pos=65536, pad_token_id=0)
+        model_explicit.generation_config = SimpleNamespace(
+            pad_token_id=0,
+            cache_implementation="static",
+            max_cache_len=8192,
+        )
+        _, patched_explicit = _prepare_bucketed_generate_args(
+            model_explicit, inputs, {"cache_implementation": "static", "max_new_tokens": 64}
+        )
+        self.assertNotIn("max_cache_len", patched_explicit)
+
     def test_noop_when_inputs_embeds_position_ids_or_missing_pad_token_id(self):
         import torch
 

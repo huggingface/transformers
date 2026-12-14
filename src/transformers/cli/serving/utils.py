@@ -923,7 +923,13 @@ def _prepare_bucketed_generate_args(
     text_cfg = _get_text_config(model)
     max_pos = getattr(text_cfg, "max_position_embeddings", None) if text_cfg is not None else None
     gen_config = patched_kwargs.get("generation_config")
-    max_new = int(patched_kwargs.get("max_new_tokens") or getattr(gen_config, "max_new_tokens", None) or 1024)
+    model_gen_config = getattr(model, "generation_config", None)
+    max_new = int(
+        patched_kwargs.get("max_new_tokens")
+        or getattr(gen_config, "max_new_tokens", None)
+        or getattr(model_gen_config, "max_new_tokens", None)
+        or 1024
+    )
     prefill_cap = max(orig_input_len, max_pos - max_new) if isinstance(max_pos, int) and max_pos > 0 else None
 
     if input_ids.ndim == 2 and "inputs_embeds" not in prepared and "position_ids" not in prepared:
@@ -940,11 +946,20 @@ def _prepare_bucketed_generate_args(
                     prepared[key] = _left_pad_sequence_tensor(value, pad_len, 0)
 
     effective_input_len = int(prepared["input_ids"].shape[-1])
-    cache_impl = patched_kwargs.get("cache_implementation") or getattr(gen_config, "cache_implementation", None)
-    has_max_cache_len = (
-        patched_kwargs.get("max_cache_len") is not None or getattr(gen_config, "max_cache_len", None) is not None
+    cache_impl = (
+        patched_kwargs.get("cache_implementation")
+        or getattr(gen_config, "cache_implementation", None)
+        or getattr(model_gen_config, "cache_implementation", None)
     )
-    if cache_impl == "static" and not has_max_cache_len:
+    has_max_cache_len = any(
+        not isinstance(value, bool) and isinstance(value, int)
+        for value in (
+            patched_kwargs.get("max_cache_len"),
+            getattr(gen_config, "max_cache_len", None),
+            getattr(model_gen_config, "max_cache_len", None),
+        )
+    )
+    if cache_impl in ("static", "offloaded_static") and not has_max_cache_len:
         bucketed_cache = _bucket_length(effective_input_len + max_new, _STATIC_CACHE_BUCKETS, max_pos)
         if gen_config is not None:
             gen_config_copy = copy.copy(gen_config)
