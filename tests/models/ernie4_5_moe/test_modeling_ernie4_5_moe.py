@@ -40,6 +40,7 @@ if is_torch_available():
     )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class Ernie4_5_MoeModelTester(CausalLMModelTester):
@@ -48,7 +49,7 @@ class Ernie4_5_MoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Ernie4_5_MoeModelTest(CausalLMModelTest, unittest.TestCase):
+class Ernie4_5_MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Ernie4_5_MoeModelTester
 
     @is_flaky(max_attempts=2)

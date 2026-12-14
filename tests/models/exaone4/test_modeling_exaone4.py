@@ -36,6 +36,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 # Fraction of each accelerator's memory `device_map="auto"` may fill; the rest is headroom for activations.
@@ -65,7 +66,7 @@ class Exaone4ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Exaone4ModelTest(CausalLMModelTest, unittest.TestCase):
+class Exaone4ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Exaone4ModelTester
     model_split_percents = [0.5, 0.6]
 

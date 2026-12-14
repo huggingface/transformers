@@ -22,6 +22,7 @@ from transformers.testing_utils import require_torch, require_torch_accelerator,
 from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...generation.test_utils import assert_similar_generate_outputs
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -165,7 +166,7 @@ class BloomModelTester(CausalLMModelTester):
 
 
 @require_torch
-class BloomModelTest(CausalLMModelTest, unittest.TestCase):
+class BloomModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = BloomModelTester
     test_missing_keys = False
 
