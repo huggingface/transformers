@@ -13,13 +13,15 @@
 # limitations under the License.
 """Packed-sequence version of the depthwise causal conv1d used in linear attention models."""
 
+from collections.abc import Callable
+
 import torch
 from torch import nn
 
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation.continuous_batching import PagedAttentionCache
-from .utils import get_initial_states, insert_states_into_packed_sequence
+from .utils import P, R, get_initial_states, insert_states_into_packed_sequence, supports_packed_inference
 
 
 def packed_causal_conv1d_forward(
@@ -194,3 +196,9 @@ def conv1d_and_update_decode(
     out = ACT2FN[activation](out) if activation is not None else out
 
     return out.transpose(0, 1).to(hidden_states.dtype)
+
+
+def supports_packed_inference_conv1d(func: Callable[P, R]) -> Callable[P, R]:
+    """Decorator for `causal_conv1d_forward`. In eval mode, if `cu_seq_lens_q` is in the kwargs, the call is re-routed
+    to `packed_causal_conv1d_forward`. Otherwise, the decorated function is called as is."""
+    return supports_packed_inference(packed_causal_conv1d_forward)(func)

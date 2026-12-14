@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .conv1d import packed_causal_conv1d_forward
-from .utils import supports_packed_inference
+from .conv1d import supports_packed_inference_conv1d
 
 
-__all__ = ["supports_packed_inference", "packed_causal_conv1d_forward"]
+__all__ = ["supports_packed_inference_conv1d"]
