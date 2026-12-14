@@ -25,6 +25,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -43,7 +44,7 @@ class GraniteMoeSWAModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GraniteMoeSWAModelTest(CausalLMModelTest, unittest.TestCase):
+class GraniteMoeSWAModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = GraniteMoeSWAModelTester
 
 

@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -45,7 +46,7 @@ class HyperCLOVAXModelTester(CausalLMModelTester):
 
 
 @require_torch
-class HyperCLOVAXModelTest(CausalLMModelTest, unittest.TestCase):
+class HyperCLOVAXModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = HyperCLOVAXModelTester
 
     # Same as Granite — avoids edge cases with the causal_mask buffer during CPU offload

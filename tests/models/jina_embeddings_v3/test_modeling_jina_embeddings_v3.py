@@ -29,6 +29,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -208,7 +209,7 @@ class JinaEmbeddingsV3ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class JinaEmbeddingsV3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class JinaEmbeddingsV3ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = JinaEmbeddingsV3ModelTester
 
     all_model_classes = (

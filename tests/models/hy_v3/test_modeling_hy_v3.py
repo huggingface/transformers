@@ -33,6 +33,7 @@ if is_torch_available():
     from transformers.models.hy_v3.modeling_hy_v3 import HYV3ForCausalLM, HYV3Model
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class HYV3ModelTester(CausalLMModelTester):
@@ -41,7 +42,7 @@ class HYV3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class HYV3ModelTest(CausalLMModelTest, unittest.TestCase):
+class HYV3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = HYV3ModelTester
     model_split_percents = [0.5, 0.8, 0.9]
 
