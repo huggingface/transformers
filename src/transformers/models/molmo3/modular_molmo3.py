@@ -25,7 +25,6 @@ from torch.nn import functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_utils import BatchFeature
@@ -58,6 +57,7 @@ from ...utils import (
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import no_inherit_decorator
 from ...utils.import_utils import requires
+from ...utils.output_capturing import select_hidden_states
 from ...video_utils import VideoInput, VideoMetadata, get_video_size, make_batched_videos
 from ..llama.modeling_llama import LlamaDecoderLayer
 from ..molmo2.configuration_molmo2 import (
@@ -543,8 +543,8 @@ class Molmo3PatchPositionEmbedding(nn.Module):
             config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
         )
 
-    def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
-        cos, sin = self.rotary_emb(self.proj.weight, position_ids, layer_type=self.rope_layer_type)
+    def forward(self, patch_features: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        cos, sin = self.rotary_emb(patch_features, position_ids, layer_type=self.rope_layer_type)
         # The tables repeat each frequency twice, keep one copy and interleave sin and cos
         half = cos.shape[-1] // 2
         embedding = torch.stack([sin[..., :half], cos[..., :half]], -1).flatten(-2)
@@ -1153,7 +1153,9 @@ class Molmo3Model(Molmo2Model):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [layer + 1 if layer >= 0 else layer for layer in self.config.adapter_config.vision_feature_layer]
+    )
     @auto_docstring(
         custom_intro="Obtains pooled image features from the vision tower and the adapter: the `pooler_output` is a "
         "tuple with one `(num_image_tokens, hidden_size)` tensor per image."
@@ -1181,7 +1183,7 @@ class Molmo3Model(Molmo2Model):
         )
 
         # Difference from Molmo2: position embeddings are added before pooling
-        position_embeddings = self.patch_position_embedding(image_position_ids.clamp(min=0))
+        position_embeddings = self.patch_position_embedding(patch_features, image_position_ids.clamp(min=0))
         patch_features = patch_features + position_embeddings.to(patch_features.dtype)
         split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
         # As in Molmo2, the pooling indices of each image index its own patches

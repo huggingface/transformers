@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from .axk2 import *
     from .aya_vision import *
     from .bailing_hybrid import *
+    from .bailing_moe import *
     from .bamba import *
     from .bark import *
     from .bart import *
@@ -52,6 +53,8 @@ if TYPE_CHECKING:
     from .bert_generation import *
     from .bert_japanese import *
     from .bertweet import *
+    from .bienenelfe1 import *
+    from .bienenelfe1_1 import *
     from .big_bird import *
     from .bigbird_pegasus import *
     from .biogpt import *
@@ -83,6 +86,7 @@ if TYPE_CHECKING:
     from .cohere2_moe import *
     from .cohere2_vision import *
     from .cohere_asr import *
+    from .cohere_asr_v2 import *
     from .cohere_compass import *
     from .colmodernvbert import *
     from .colpali import *
@@ -114,6 +118,7 @@ if TYPE_CHECKING:
     from .deepseek_v32 import *
     from .deepseek_vl import *
     from .deepseek_vl_hybrid import *
+    from .deepseek_vl_v2 import *
     from .deformable_detr import *
     from .deimv2 import *
     from .deit import *
@@ -406,6 +411,7 @@ if TYPE_CHECKING:
     from .persimmon import *
     from .phi import *
     from .phi3 import *
+    from .phi3_v import *
     from .phi4_multimodal import *
     from .phimoe import *
     from .phobert import *

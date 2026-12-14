@@ -27,8 +27,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import ids_tensor
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -80,7 +81,7 @@ class KimiLinearModelTester(CausalLMModelTester):
 
 
 @require_torch
-class KimiLinearModelTest(CausalLMModelTest, unittest.TestCase):
+class KimiLinearModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = KimiLinearModelTester
     model_tester: KimiLinearModelTester
 
