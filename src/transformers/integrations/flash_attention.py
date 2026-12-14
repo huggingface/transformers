@@ -2,6 +2,7 @@ from functools import lru_cache
 
 import torch
 
+from ..configuration_utils import PreTrainedConfig
 from ..modeling_flash_attention_utils import _flash_attention_forward, flash_attn_supports_top_left_mask
 from ..utils import logging
 from ..utils.generic import is_flash_attention_requested
@@ -33,34 +34,53 @@ def get_target_dtype(query: torch.Tensor, module: torch.nn.Module) -> torch.dtyp
 def flash_supports_head_dims(attn_implementation: str, head_dim: int, v_head_dim: int) -> bool:
     """Returns True if the flash version takes these query and value head dims on the current hardware, mirroring the
     head dim checks of its kernels in half precision."""
-    # The kernels of all versions take head dims that are multiples of 8
-    if head_dim % 8 or v_head_dim % 8:
-        return False
     same_head_dims = head_dim == v_head_dim
     major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+    # FA3 and FA4 need multiples of 8, FA2 pads to them
+    multiple_of_8 = head_dim % 8 == 0 and v_head_dim % 8 == 0
 
-    # FA3 takes head dims up to 256. Only Hopper takes a different value head dim, for DeepSeek-like shapes (query in
-    # (128, 192], value in (96, 128]) and MLA latents (query up to 64, value up to 512)
     if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=3):
         if same_head_dims:
-            return head_dim <= 256
+            return multiple_of_8 and head_dim <= 256
         is_deepseek_shape = 128 < head_dim <= 192 and 96 < v_head_dim <= 128
         is_latent_shape = head_dim <= 64 and v_head_dim <= 512
-        return major == 9 and (is_deepseek_shape or is_latent_shape)
+        return multiple_of_8 and major == 9 and (is_deepseek_shape or is_latent_shape)
 
-    # FA4 checks head dims on Hopper and Blackwell. Hopper takes any head dims up to 256. Blackwell takes head dims up
-    # to 128, DeepSeek's (192, 128), and has a dedicated kernel for (256, 256)
     if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
         if major == 9:
-            return head_dim <= 256 and v_head_dim <= 256
+            return multiple_of_8 and head_dim <= 256 and v_head_dim <= 256
         if major in (10, 11):
             is_standard_shape = head_dim <= 128 and v_head_dim <= 128
-            is_odd_shape = (head_dim, v_head_dim) in ((192, 128), (256, 256))
-            return is_standard_shape or is_odd_shape
+            is_dedicated_shape = (head_dim, v_head_dim) in ((192, 128), (256, 256))
+            return multiple_of_8 and (is_standard_shape or is_dedicated_shape)
 
-    # Other versions, like FA2, take head dims up to 256 and require the same head dims. FA4 does not check head dims on
-    # other GPUs, so it gets the same rule
+    # FA2, and FA4 on the GPUs it does not check
     return same_head_dims and head_dim <= 256
+
+
+def find_head_dims_unsupported_by_flash(attn_implementation: str, config: PreTrainedConfig) -> set[tuple[int, int]]:
+    """Returns the (query, value) head dims of the layers of the given config that the flash implementation cannot run.
+    Like `flash_attention_forward`, the value head dim may be padded up to the query one if the kernel does not take it.
+    """
+    unsupported_head_dims = set()
+    for layer_config in config.per_layer_config if config.is_heterogeneous else [config]:
+        hidden_size = getattr(layer_config, "hidden_size", None)
+        num_attention_heads = getattr(layer_config, "num_attention_heads", None)
+        # MLA layers fall back to their expanded latents when they cannot attend to the latents
+        if getattr(layer_config, "kv_lora_rank", None) is not None:
+            head_dim = layer_config.qk_nope_head_dim + layer_config.qk_rope_head_dim
+        elif getattr(layer_config, "head_dim", None) is not None:
+            head_dim = layer_config.head_dim
+        elif isinstance(hidden_size, int) and isinstance(num_attention_heads, int):
+            head_dim = hidden_size // num_attention_heads
+        else:  # no head dim to check, e.g. on a convolutional config
+            continue
+        v_head_dim = getattr(layer_config, "v_head_dim", None) or head_dim
+        runs_as_is = flash_supports_head_dims(attn_implementation, head_dim, v_head_dim)
+        runs_padded = head_dim > v_head_dim and flash_supports_head_dims(attn_implementation, head_dim, head_dim)
+        if not (runs_as_is or runs_padded):
+            unsupported_head_dims.add((head_dim, v_head_dim))
+    return unsupported_head_dims
 
 
 def flash_attention_forward(

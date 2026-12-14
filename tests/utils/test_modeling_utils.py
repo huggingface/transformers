@@ -46,6 +46,7 @@ from transformers import (
     CLIPTextModelWithProjection,
     DistributedConfig,
     DynamicCache,
+    Gemma4TextConfig,
     GPT2Config,
     GPT2LMHeadModel,
     LlavaConfig,
@@ -76,6 +77,7 @@ from transformers.testing_utils import (
     hub_retry,
     is_staging_test,
     require_accelerate,
+    require_flash_attn,
     require_kernels,
     require_non_hpu,
     require_rocm,
@@ -3758,6 +3760,45 @@ class TestAttentionImplementation(unittest.TestCase):
             model.set_attn_implementation("sdpa")
             expected_logits = model(input_ids).logits
         torch.testing.assert_close(logits, expected_logits, atol=2e-2, rtol=2e-2)
+
+    def test_find_head_dims_unsupported_by_flash(self):
+        from transformers.integrations.flash_attention import find_head_dims_unsupported_by_flash
+
+        # Like released Gemma 4 checkpoints, whose full-attention layers have a head dim of 512 (the config default)
+        config = Gemma4TextConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=32,
+            layer_types=["sliding_attention", "full_attention"],
+            vocab_size_per_layer_input=128,
+            hidden_size_per_layer_input=16,
+        )
+        self.assertEqual(find_head_dims_unsupported_by_flash("flash_attention_2", config), {(512, 512)})
+
+        # FA2 pads a head dim of 36 to 40, FA3 does not take it
+        config = MistralConfig(hidden_size=72, num_attention_heads=2, head_dim=36)
+        self.assertEqual(find_head_dims_unsupported_by_flash("flash_attention_2", config), set())
+        self.assertEqual(find_head_dims_unsupported_by_flash("flash_attention_3", config), {(36, 36)})
+
+    @require_flash_attn
+    @require_torch_accelerator
+    def test_warning_flash_unsupported_head_dims(self):
+        config = MistralConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            head_dim=512,
+        )
+        logger = logging.get_logger("transformers.modeling_utils")
+        with LoggingLevel(logging.WARNING), CaptureLogger(logger) as cl:
+            AutoModel.from_config(config, attn_implementation="flash_attention_2", dtype=torch.bfloat16)
+        self.assertIn("head dims [(512, 512)] of MistralModel", cl.out)
 
     def test_flash_upad_input_keeps_all_queries_for_cross_attention(self):
         # Encoder-decoder cross-attention with fewer queries than (right-padded) keys: the key mask says nothing

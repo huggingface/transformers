@@ -76,7 +76,7 @@ from .integrations.accelerate import (
 from .integrations.deepspeed import _load_state_dict_into_zero3_model, prevent_arange_dtype_change
 from .integrations.eager_paged import eager_paged_attention_forward
 from .integrations.finegrained_fp8 import ALL_FP8_EXPERTS_FUNCTIONS
-from .integrations.flash_attention import flash_attention_forward
+from .integrations.flash_attention import find_head_dims_unsupported_by_flash, flash_attention_forward
 from .integrations.flex_attention import flex_attention_forward
 from .integrations.hub_kernels import _kernels_enabled, allow_all_hub_kernels, is_kernel, kernelize
 from .integrations.moe import ALL_EXPERTS_FUNCTIONS
@@ -1837,6 +1837,17 @@ class PreTrainedModel(
             # preload flash attention here to allow compile with fullgraph
             if is_flash_attention_requested(requested_attention_implementation=applicable_attn_implementation):
                 lazy_import_flash_attention(applicable_attn_implementation)
+
+        # Flash kernels error out on head dims they do not take: warn at load rather than fail at the first forward
+        if is_flash_attention_requested(requested_attention_implementation=applicable_attn_implementation):
+            text_config = self.config.get_text_config(decoder=True)
+            unsupported_head_dims = find_head_dims_unsupported_by_flash(applicable_attn_implementation, text_config)
+            if unsupported_head_dims:
+                logger.warning_once(
+                    f"{applicable_attn_implementation} does not take the (query, value) head dims "
+                    f"{sorted(unsupported_head_dims)} of {self.__class__.__name__} on this hardware, so its forward "
+                    'may fail. In that case, load the model with `attn_implementation="sdpa"`.'
+                )
 
         return applicable_attn_implementation
 
