@@ -41,6 +41,7 @@ from ...test_modeling_common import (
     _test_eager_matches_sdpa_inference,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -404,7 +405,7 @@ class OwlViTModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class OwlViTModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class OwlViTModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = OwlViTModelTester
 
     all_model_classes = (OwlViTModel,) if is_torch_available() else ()

@@ -34,6 +34,7 @@ if is_torch_available():
     from transformers.models.zaya.modeling_zaya import ZayaCCAProjection
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class ZayaModelTester(CausalLMModelTester):
@@ -50,7 +51,7 @@ class ZayaModelTester(CausalLMModelTester):
 
 
 @require_torch
-class ZayaModelTest(CausalLMModelTest, unittest.TestCase):
+class ZayaModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = ZayaModelTester
 
     def _get_conv_state_shape(self, batch_size: int, config):

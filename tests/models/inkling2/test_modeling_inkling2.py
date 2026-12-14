@@ -49,6 +49,7 @@ from ...test_modeling_common import (
     _test_eager_matches_batched_and_grouped_inference,
 )
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -85,7 +86,7 @@ class Inkling2TextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Inkling2TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Inkling2TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Inkling2TextModelTester
 
     def _get_conv_state_shape(self, batch_size: int, config):
