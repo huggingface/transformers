@@ -18,15 +18,8 @@ import numpy as np
 
 from transformers import MistralContrastiveProcessor
 from transformers.testing_utils import require_tokenizers, require_torch, require_vision
-from transformers.utils import is_tokenizers_available
 
 from ...test_processing_common import ProcessorTesterMixin
-
-
-if is_tokenizers_available():
-    from tokenizers import Tokenizer, models, pre_tokenizers, processors
-
-    from transformers import TokenizersBackend
 
 
 @require_vision
@@ -35,21 +28,7 @@ if is_tokenizers_available():
 class MistralContrastiveProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = MistralContrastiveProcessor
     videos_input_name = "pixel_values_videos"
-
-    @classmethod
-    def _setup_tokenizer(cls):
-        # A tiny word-level tokenizer that, like the Tekken tokenizer of the checkpoint, appends EOS to every text
-        vocab = {"<unk>": 0, "<s>": 1, "</s>": 2, "<pad>": 3}
-        for word in "lower newer upper a photo of cat dog the image video sample text".split():
-            vocab[word] = len(vocab)
-        backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
-        backend.pre_tokenizer = pre_tokenizers.Whitespace()
-        backend.post_processor = processors.TemplateProcessing(
-            single="<s> $A </s>", pair="<s> $A </s> $B </s>", special_tokens=[("<s>", 1), ("</s>", 2)]
-        )
-        return TokenizersBackend(
-            tokenizer_object=backend, bos_token="<s>", eos_token="</s>", unk_token="<unk>", pad_token="<pad>"
-        )
+    model_id = "mistralai/mistral-multimodal-embed-1B"
 
     def test_text_is_padded_and_ends_with_eos(self):
         processor = self.get_processor()
