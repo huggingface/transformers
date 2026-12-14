@@ -124,7 +124,7 @@ _deps = [
     "transformers-mlinter==0.1.7",
     "ty==0.0.20",
     "sacremoses",
-    "safehttpx>=0.3.0",
+    "safehttpx>=0.2.2",
     "safetensors>=0.8.0",
     "sagemaker>=2.31.0",
     "schedulefree>=1.2.6",
