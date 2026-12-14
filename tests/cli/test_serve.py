@@ -207,10 +207,54 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
                 ],
             }
         ]
-        result = get_processor_inputs_from_messages(messages, Modality.VLM)
+        # The URL is downloaded with safehttpx and handed to the processor as base64.
+        response = MagicMock(content=b"image bytes")
+        with patch("safehttpx.get_sync", return_value=response) as get_sync:
+            result = get_processor_inputs_from_messages(messages, Modality.VLM)
+        get_sync.assert_called_once()
+        self.assertEqual(get_sync.call_args.args, ("https://example.com/img.png",))
         self.assertEqual(len(result[0]["content"]), 2)
         self.assertEqual(result[0]["content"][0]["type"], "text")
-        self.assertEqual(result[0]["content"][1], {"type": "image", "url": "https://example.com/img.png"})
+        self.assertEqual(result[0]["content"][1], {"type": "image", "base64": "aW1hZ2UgYnl0ZXM="})
+
+    def test_inline_image_is_not_fetched(self):
+        get_processor_inputs_from_messages = BaseHandler.get_processor_inputs_from_messages
+
+        data_uri = "data:image/png;base64,aW1hZ2UgYnl0ZXM="
+        messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_uri}}]}]
+        with patch("safehttpx.get_sync") as get_sync:
+            result = get_processor_inputs_from_messages(messages, Modality.VLM)
+        get_sync.assert_not_called()
+        self.assertEqual(result[0]["content"][0], {"type": "image", "url": data_uri})
+
+    def test_multimodal_audio_url_is_fetched(self):
+        get_processor_inputs_from_messages = BaseHandler.get_processor_inputs_from_messages
+
+        messages = [
+            {"role": "user", "content": [{"type": "audio_url", "audio_url": {"url": "https://example.com/a.wav"}}]}
+        ]
+        with patch("safehttpx.get_sync", return_value=MagicMock(content=b"audio bytes")):
+            result = get_processor_inputs_from_messages(messages, Modality.MULTIMODAL)
+        self.assertEqual(result[0]["content"][0], {"type": "audio", "url": "YXVkaW8gYnl0ZXM="})
+
+    @parameterized.expand(
+        [
+            ("http://127.0.0.1:8000/img.png",),
+            ("http://localhost/img.png",),
+            ("http://169.254.169.254/latest/meta-data/",),
+            ("http://10.0.0.1/img.png",),
+        ]
+    )
+    def test_media_url_on_a_non_public_address_is_rejected(self, url):
+        from fastapi import HTTPException
+
+        get_processor_inputs_from_messages = BaseHandler.get_processor_inputs_from_messages
+
+        messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
+        with self.assertRaises(HTTPException) as error:
+            get_processor_inputs_from_messages(messages, Modality.VLM)
+        self.assertEqual(error.exception.status_code, 400)
+        self.assertIn("failed validation", error.exception.detail)
 
     def test_llm_multi_turn_conversation(self):
         """Multi-turn conversation with string content should pass through as-is."""

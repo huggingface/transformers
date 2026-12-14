@@ -124,6 +124,7 @@ _deps = [
     "transformers-mlinter==0.1.7",
     "ty==0.0.20",
     "sacremoses",
+    "safehttpx>=0.3.0",
     "safetensors>=0.8.0",
     "sagemaker>=2.31.0",
     "schedulefree>=1.2.6",
@@ -192,7 +193,9 @@ if PYTHON_MINOR_VERSION < 14:
     extras["ray"] = deps_list("ray[tune]")
     extras["integrations"] += extras["ray"]
 extras["codecarbon"] = deps_list("codecarbon")
-extras["serving"] = deps_list("openai", "pydantic", "uvicorn", "fastapi", "starlette", "rich") + extras["torch"]
+extras["serving"] = (
+    deps_list("openai", "pydantic", "uvicorn", "fastapi", "starlette", "rich", "safehttpx") + extras["torch"]
+)
 extras["num2words"] = deps_list("num2words")
 extras["benchmark"] = deps_list("optimum-benchmark")
 extras["ja"] = deps_list("fugashi", "ipadic", "unidic_lite", "unidic", "rhoknp")

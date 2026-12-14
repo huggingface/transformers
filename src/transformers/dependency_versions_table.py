@@ -54,6 +54,7 @@ deps = {
     "transformers-mlinter": "transformers-mlinter==0.1.7",
     "ty": "ty==0.0.20",
     "sacremoses": "sacremoses",
+    "safehttpx": "safehttpx>=0.3.0",
     "safetensors": "safetensors>=0.8.0",
     "sagemaker": "sagemaker>=2.31.0",
     "schedulefree": "schedulefree>=1.2.6",
