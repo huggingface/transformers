@@ -24,7 +24,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
-from ...integrations.packed_linear_attention import packed_gated_delta_rule_forward, supports_packed_eval
+from ...integrations.packed_linear_attention import supports_packed_inference_gated_delta_rule
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
@@ -362,7 +362,7 @@ def torch_recurrent_gated_delta_rule(
     return core_attn_out, last_recurrent_state
 
 
-@supports_packed_eval(packed_gated_delta_rule_forward)
+@supports_packed_inference_gated_delta_rule
 def gated_delta_rule_forward(
     query: torch.Tensor,
     key: torch.Tensor,

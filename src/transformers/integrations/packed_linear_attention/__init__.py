@@ -12,16 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .conv1d import packed_causal_conv1d_forward
-from .gated_delta_rule import packed_gated_delta_rule_forward
-from .ssd import gated_norm_forward, packed_ssd_scan_forward
-from .utils import supports_packed_eval
+from typing import TYPE_CHECKING
+
+from .conv1d import supports_packed_inference_conv1d
+from .ssd import gated_norm_forward, supports_packed_inference_ssd_scan
+
+
+if TYPE_CHECKING:
+    from .gated_delta_net import supports_packed_inference_gated_delta_rule
 
 
 __all__ = [
     "gated_norm_forward",
-    "supports_packed_eval",
-    "packed_causal_conv1d_forward",
-    "packed_gated_delta_rule_forward",
-    "packed_ssd_scan_forward",
+    "supports_packed_inference_conv1d",
+    "supports_packed_inference_gated_delta_rule",
+    "supports_packed_inference_ssd_scan",
 ]
+
+
+def __getattr__(name: str):
+    # The gated delta rule module imports `flash-linear-attention` when it loads, and that package registers its own
+    # Mamba models in the Auto classes. So it is only loaded by the models that use it, not by those that only need
+    # the conv1d.
+    if name == "supports_packed_inference_gated_delta_rule":
+        from .gated_delta_net import supports_packed_inference_gated_delta_rule
+
+        return supports_packed_inference_gated_delta_rule
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

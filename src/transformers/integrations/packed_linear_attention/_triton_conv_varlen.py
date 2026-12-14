@@ -13,8 +13,8 @@
 # limitations under the License.
 """[scratch] Triton kernels for the varlen steps of the packed conv1d: the depthwise causal convolution of packed
 sequences, each continuing from its conv state, then the next states written in place in the paged cache. They replace
-the compiled torch version and its gathers of the window (the umbrella's kernels from 4eeb886079, reading and writing
-the states in place)."""
+the torch version, a dozen full-size kernels and the gathers of the states (the umbrella's kernels from 4eeb886079,
+reading and writing the states in place)."""
 
 import torch
 import triton

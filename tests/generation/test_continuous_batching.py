@@ -1956,17 +1956,35 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             )
 
     @parameterized.expand([(False, False), (False, True), (True, True)])
-    @require_flash_linear_attention
     @slow
     def test_continuous_batching_linear_attention_parity(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
-        """A hybrid model with linear attention layers keeps its conv and recurrent states in the paged cache. With
-        CUDA graphs requested, the varlen graphs are turned off for its linear attention layers."""
+        """Checks that continuous batching matches `generate` on a hybrid model with linear attention layers, which
+        keep their conv and recurrent states in the paged cache. With CUDA graphs requested, only decode batches use
+        them."""
         continuous_batching_config = ContinuousBatchingConfig(
             use_cuda_graph=use_cuda_graph, use_async_batching=use_async_batching
         )
         self._test_continuous_batching_parity(
             model_id="hf-tiny-v2/tiny-random-Qwen3_5ForCausalLM",
             continuous_batching_config=continuous_batching_config,
+            attn_implementation="sdpa",
+        )
+
+    @parameterized.expand(
+        [
+            ("qwen3_next", "hf-tiny-v2/tiny-random-Qwen3NextForCausalLM"),
+            ("granitemoehybrid", "hf-tiny-v2/tiny-random-GraniteMoeHybridForCausalLM"),
+        ]
+    )
+    @require_flash_linear_attention
+    @require_torch_accelerator
+    @slow
+    def test_continuous_batching_linear_attention_models_parity(self, _: str, model_id: str) -> None:
+        """Checks that continuous batching matches `generate` on hybrid models whose linear attention layers take the
+        packed path: the gated delta rule of Qwen3-Next and the Mamba2 scan of Granite-4.0-H."""
+        self._test_continuous_batching_parity(
+            model_id=model_id,
+            continuous_batching_config=ContinuousBatchingConfig(use_cuda_graph=True, use_async_batching=True),
             attn_implementation="sdpa",
         )
 

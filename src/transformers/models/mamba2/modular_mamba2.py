@@ -24,7 +24,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
-from ...integrations.packed_linear_attention import gated_norm_forward, packed_ssd_scan_forward, supports_packed_eval
+from ...integrations.packed_linear_attention import gated_norm_forward, supports_packed_inference_ssd_scan
 from ...masking_utils import create_recurrent_attention_mask
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -284,7 +284,7 @@ def mamba2_chunk_scan(
 
 
 @use_kernel_forward_from_hub("mamba2_scan_forward")
-@supports_packed_eval(packed_ssd_scan_forward)
+@supports_packed_inference_ssd_scan
 def mamba2_scan_forward(
     module: nn.Module,
     hidden_states: torch.Tensor,

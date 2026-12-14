@@ -13,6 +13,8 @@
 # limitations under the License.
 """Packed-sequence version of the selective scan of Mamba2 layers (state space duality, SSD)."""
 
+from collections.abc import Callable
+
 import torch
 from packaging import version
 from torch import nn
@@ -21,6 +23,7 @@ from torch.nn import functional as F
 from ...cache_utils import Cache
 from ...generation.continuous_batching import PagedAttentionCache
 from ...utils import is_flash_linear_attention_available
+from .utils import P, R, supports_packed_inference
 
 
 def packed_ssd_scan_forward(
@@ -195,3 +198,9 @@ def paged_ssd_decode(
         num_accepted_tokens=torch.full_like(write_index, 2),
     )
     return y[:, 0]
+
+
+def supports_packed_inference_ssd_scan(func: Callable[P, R]) -> Callable[P, R]:
+    """Decorator for `mamba2_scan_forward`. In eval mode, if `cu_seq_lens_q` is in the kwargs, the call is re-routed
+    to `packed_ssd_scan_forward`. Otherwise, the decorated function is called as is."""
+    return supports_packed_inference(packed_ssd_scan_forward)(func)
