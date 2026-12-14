@@ -87,13 +87,16 @@ pipeline("decision", model="vllm-sr/d3")(request)  # or perplexity-ai/pplx-decid
 [JEV](https://huggingface.co/autotrust/JEV-9B#training-details) uses KL divergence over the active options and adds
 half the ranked probability score for ordered Score questions.
 Use [`JevProcessor`] to render a request and build a batch. For JEV, each batch contains one rendered prompt.
-The targets for the `refund` question are ordered as null, false, and true.
+Start each target with zero for the null option, followed by the probabilities in the order the options appear.
+For yes/no questions, the checkpoint sets this order in `config.noul_options`.
 
 ```python
 refund_request = {"state": request["state"], "questions": {"refund": request["questions"]["refund"]}}
 
 model.train()
-batch = decision_processor(refund_request, targets=[[0.0, 0.1, 0.9]])
+probabilities = {"true": 0.9, "false": 0.1}
+target = [0.0] + [probabilities[option] for option in config.noul_options]
+batch = decision_processor(refund_request, targets=[target])
 outputs = model(**batch.to(model.device))
 outputs.loss.backward()
 ```
@@ -109,11 +112,15 @@ different numbers of questions correctly. The standard `Trainer` averages the mi
 
 [[autodoc]] JevConfig
 
+## DecisionProcessor
+
+[[autodoc]] DecisionProcessor
+    - __call__
+    - render
+
 ## JevProcessor
 
 [[autodoc]] JevProcessor
-    - __call__
-    - render
     - prepare_batch
 
 ## JevForDecision
