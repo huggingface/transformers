@@ -549,6 +549,26 @@ class TestKernelUtilities(TestCasePlus):
         self.assertIs(model.norm.forward, hooked_forward)
         self.assertIs(model.norm._old_forward, kernel_forward)
 
+    def test_deferred_kernelization_preserves_local_files_only(self):
+        from transformers import LlamaConfig, LlamaModel
+
+        config = LlamaConfig(
+            hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2, vocab_size=32
+        )
+        with TemporaryDirectory() as tmpdir, patch.object(hub_kernels_pkg, "_kernels_kernelize"):
+            LlamaModel(config).save_pretrained(tmpdir)
+            model = LlamaModel.from_pretrained(tmpdir, use_kernels=False, local_files_only=True)
+            self.assertTrue(model._kernels_local_files_only)
+
+            model.set_use_kernels(True)
+            self.assertTrue(model._kernels_local_files_only)
+
+            model.set_use_kernels(True, local_files_only=False)
+            self.assertFalse(model._kernels_local_files_only)
+
+            model.set_use_kernels(True)
+            self.assertFalse(model._kernels_local_files_only)
+
     def test_lazy_load_kernel_success_and_cache(self):
         sentinel = types.ModuleType("sentinel_kernel_module")
 
@@ -965,6 +985,7 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             self.model,
             _use_kernels=False,
             _kernels_mode=None,
+            _kernels_local_files_only=False,
             create=True,
         )
         state_patch.start()
