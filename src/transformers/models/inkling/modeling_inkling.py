@@ -49,11 +49,23 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
+from ...utils import (
+    TransformersKwargs,
+    auto_docstring,
+    can_return_tuple,
+    is_scipy_available,
+    logging,
+    requires_backends,
+    torch_compilable_check,
+)
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_inkling import InklingAudioConfig, InklingConfig, InklingTextConfig, InklingVisionConfig
+
+
+if is_scipy_available():
+    from scipy.optimize import linear_sum_assignment
 
 
 logger = logging.get_logger(__name__)
@@ -999,8 +1011,6 @@ def plan_out_scales(
     if n_layers >= scales.shape[0]:
         idxs = torch.argmin(cost_matrix, dim=1)
     else:
-        from scipy.optimize import linear_sum_assignment
-
         _, idxs_np = linear_sum_assignment(cost_matrix.cpu().numpy())
         idxs = torch.tensor(idxs_np, device=device)
         # idxs = torch.softmax(-cost_matrix * 10, dim=1).argmax(dim=1)
@@ -1015,6 +1025,7 @@ class InklingVisionModel(InklingPreTrainedModel):
     config: InklingVisionConfig
 
     def __init__(self, config: InklingVisionConfig):
+        requires_backends(self, ["scipy"])
         super().__init__(config)
         self.scales = plan_out_scales(
             config.temporal_patch_size,

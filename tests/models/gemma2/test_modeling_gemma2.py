@@ -39,6 +39,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -55,7 +56,7 @@ class Gemma2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma2ModelTest(CausalLMModelTest, unittest.TestCase):
+class Gemma2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = Gemma2ModelTester
 

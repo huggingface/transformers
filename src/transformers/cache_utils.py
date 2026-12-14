@@ -16,6 +16,7 @@ from .utils import (
     is_torchdynamo_compiling,
     logging,
 )
+from .utils.deprecation import deprecate_kwarg
 
 
 if is_hqq_available():
@@ -1765,13 +1766,10 @@ class Cache:
     the Cache of each layer.
 
     Args:
-        layers (`Optional`, *optional*):
-            A list of pre-created `CacheLayerMixin` or `LinearAttentionCacheLayerMixin`. If omitted (`None`), then `layer_class_to_replicate`
-            will be used.
-        layer_class_to_replicate (`type[CacheLayerMixin | LinearAttentionCacheLayerMixin]`, *optional*):
-            Only used if `layers` is omitted (`None`), in which case it will be used as the base class for each layer,
-            and the layers will be added lazily as soon as `update` is called with a `layer_idx` greater than the current
-            list of layers.
+        layers (`list[CacheLayerMixin | LinearAttentionCacheLayerMixin | DummyLayer]`, *optional*):
+            A list of pre-created `CacheLayerMixin` or `LinearAttentionCacheLayerMixin`.
+        layer_class_to_replicate (`type[CacheLayerMixin | LinearAttentionCacheLayerMixin] | None`, *optional*):
+            Deprecated - should not be used.
         offloading (`bool`, *optional*, defaults to `False`):
             Whether to perform offloading of the layers to `cpu`, to save GPU memory.
         offload_only_non_sliding (`bool`, *optional*, defaults to `True`):
@@ -1779,6 +1777,7 @@ class Cache:
             usually the sliding layers are small in size, so there is no need to offload them, and skipping it is faster).
     """
 
+    @deprecate_kwarg("layer_class_to_replicate", version="5.32.0")
     def __init__(
         self,
         layers: list[CacheLayerMixin | LinearAttentionCacheLayerMixin | DummyLayer] | None = None,
@@ -2375,6 +2374,11 @@ class DynamicCache(Cache):
 
         # If neither of config nor ddp_data was passed, then simply lazy init a full cache of DynamicLayer
         if len(layers) == 0:
+            # TODO: raise here after deprecation cycle
+            logger.warning(
+                "Initialiazing a `DynamicCache` without `config` nor `ddp_cache_data` is deprecated and will raise an error "
+                "starting from v5.32.0. Please use `DynamicCache(config=config)` to avoid ambiguous layer construction."
+            )
             super().__init__(
                 layer_class_to_replicate=DynamicLayer,
                 offloading=offloading,

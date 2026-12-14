@@ -20,6 +20,7 @@ from transformers.testing_utils import require_torch, require_torch_accelerator_
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -59,7 +60,7 @@ class Bienenelfe1_1ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Bienenelfe1_1ModelTest(CausalLMModelTest, unittest.TestCase):
+class Bienenelfe1_1ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Bienenelfe1_1ModelTester
     # The indexer groups queries by their first visible key (`Bienenelfe1_1Indexer.query_groups`): data-dependent control flow
     test_torch_exportable = False

@@ -334,6 +334,8 @@ class OffloadingManager:
         needed. Returns None when the pool cannot fit them."""
         if self._cpu_pool is None:
             return None
+        # Release fully free sectors before counting free blocks: releasing them later removes blocks already counted
+        self._cpu_pool.try_to_free_sectors()
         sectors_needed = {}
         for name, num_blocks in block_counts.items():
             allocator = self.cache.cache_allocators[name]
@@ -341,9 +343,7 @@ class OffloadingManager:
             if missing_blocks > 0:
                 sectors_needed[name] = ceil(missing_blocks / allocator.blocks_per_sector)
         if self._cpu_pool.num_free_sectors < sum(sectors_needed.values()):
-            self._cpu_pool.try_to_free_sectors()
-            if self._cpu_pool.num_free_sectors < sum(sectors_needed.values()):
-                return None
+            return None
         for name, num_sectors in sectors_needed.items():
             for _ in range(num_sectors):
                 self._cpu_pool.allocate_sector(self.cache.cache_allocators[name].index)

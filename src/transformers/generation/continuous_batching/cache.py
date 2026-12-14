@@ -239,6 +239,8 @@ class PagedAttentionCache:
         self.allow_block_sharing = continuous_batching_config.allow_block_sharing
         allocators_can_share = all(ca.use_block_sharing for ca in self.cache_allocators.values())
         self.use_prefix_sharing = allocators_can_share and self.allow_block_sharing
+        # Root of every hash chain. Bumping it makes the blocks hashed before unreachable to new prefix matches
+        self.hash_root = 0
 
         # Cache release, see `release_memory`: the host copy is allocated at the first release and kept afterwards
         self._host_copy: torch.Tensor | None = None  # where the cache waits while it is released, see release_memory
@@ -501,7 +503,7 @@ class PagedAttentionCache:
     def _prefix_page_hashes(self, token_ids: list[int], num_pages: int) -> list[int]:
         allocator = next(iter(self.cache_allocators.values()))
         tokens_per_page = allocator.tokens_per_page
-        current_hash, hashes = allocator.ledger.epoch or None, []
+        current_hash, hashes = self.hash_root, []
         for b in range(num_pages):
             current_hash = compute_block_hash(current_hash, token_ids[b * tokens_per_page : (b + 1) * tokens_per_page])
             hashes.append(current_hash)
@@ -565,7 +567,7 @@ class PagedAttentionCache:
         prefix_len = 2**32 - 1  # ~inf
         all_matched_blocks = {}
         for name, allocator in self.cache_allocators.items():
-            matched_blocks = allocator.match_prefix_blocks(prompt_ids)
+            matched_blocks = allocator.match_prefix_blocks(prompt_ids, self.hash_root)
             # Stop if there was no prefill match
             if not matched_blocks:
                 prefix_len = 0
@@ -603,8 +605,8 @@ class PagedAttentionCache:
         if not self.allow_block_sharing or not complete_blocks or state.status == RequestStatus.FINISHED:
             return
         token_ids = state.initial_tokens + state.generated_tokens
-        for name, new_complete_blocks in complete_blocks.items():
-            self.cache_allocators[name].mark_complete_blocks(state.request_id, token_ids, new_complete_blocks)
+        for name, num_blocks in complete_blocks.items():
+            self.cache_allocators[name].mark_complete_blocks(state.request_id, token_ids, num_blocks, state._hash_root)
         self.clear_pending_prefix(state.request_id)  # its pages are registered now
 
     def evict_cached_blocks(self) -> bool:
@@ -620,12 +622,11 @@ class PagedAttentionCache:
         return evicted_any
 
     def reset_prefix_cache(self) -> None:
-        """Makes the keys and values computed so far unreachable to prefix matching, typically because the weights
-        changed. Blocks kept only for prefix sharing go back to the pool. Blocks of requests in flight stay with their
-        requests, but new requests never match them, since their hash chains start from a new root."""
+        """Resets the prefix cache by evicting cached blocks (those with no requests in flight) and changing the hash
+        root, so existing blocks can never match the prefixes of new requests. This method is typically called because
+        the weights of the model changed."""
         self.evict_cached_blocks()
-        for allocator in self.cache_allocators.values():
-            allocator.ledger.epoch += 1
+        self.hash_root += 1
 
     def extend_read_and_write_indices(
         self,
