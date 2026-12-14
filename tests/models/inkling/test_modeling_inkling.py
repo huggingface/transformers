@@ -136,6 +136,24 @@ class InklingTextModelTests(CausalLMModelTest, unittest.TestCase):
             logits = model(input_ids, attention_mask=attention_mask).logits
         self.assertTrue(torch.isfinite(logits).all())
 
+    def test_transition_scores_with_unpadded_vocabulary(self):
+        config = self.model_tester.get_config()
+        config.unpadded_vocab_size = config.vocab_size - 1
+        model = InklingForCausalLM(config).to(torch_device).eval()
+        input_ids = torch.tensor([[1, 3], [1, 4]], device=torch_device)
+        output = model.generate(
+            input_ids, max_new_tokens=1, do_sample=False, output_scores=True, return_dict_in_generate=True
+        )
+
+        scores = output.scores[0]
+        self.assertEqual(scores.shape[-1], config.unpadded_vocab_size)
+        for normalize in (False, True):
+            with self.subTest(normalize=normalize):
+                expected = scores.log_softmax(dim=-1) if normalize else scores
+                expected = expected.gather(1, output.sequences[:, -1:])
+                actual = model.compute_transition_scores(output.sequences, output.scores, normalize_logits=normalize)
+                torch.testing.assert_close(actual, expected)
+
     def test_generate_static_cache_matches_dynamic_cache(self):
         """
         Verify that greedy generation with `cache_implementation="static"` succeeds and matches
