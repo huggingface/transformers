@@ -405,7 +405,8 @@ class ContinuousBatchingIOs:
         logits_indices = []
         cumulative_seqlens_k = {layer_type: [0] for layer_type in self.cumulative_seqlens_k.keys()}
         write_index = [[] for _ in range(num_attn_types)]
-        no_read = self.max_kv_read == 0 and not self.cache._has_linear_layers  # linear layers always read the states
+        # Linear attention layers always read their states
+        no_read = self.current_batch.max_kv_read == 0 and not self.cache._has_linear_layers
         read_index = None if no_read else [[] for _ in range(num_attn_types)]
 
         # Go through all the requests in the batch
