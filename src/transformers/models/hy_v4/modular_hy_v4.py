@@ -38,7 +38,12 @@ from ..deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4HyperHead,
     DeepseekV4UnweightedRMSNorm,
 )
-from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer, prepare_indexer_keys, select_indexer_tokens
+from ..deepseek_v32.modeling_deepseek_v32 import (
+    DeepseekV32Indexer,
+    DeepseekV32IndexerSelector,
+    prepare_indexer_keys,
+    select_indexer_tokens,
+)
 from ..glm4_moe_lite.modeling_glm4_moe_lite import (
     Glm4MoeLiteForCausalLM,
     Glm4MoeLiteMLP,
@@ -67,9 +72,6 @@ class HYV4Config(PreTrainedConfig):
         sparse MoE layers.
     index_topk (`int`, *optional*, defaults to 2048):
         Maximum number of key positions selected by each DSA query.
-    index_chunk_size (`int`, *optional*):
-        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
-        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         Hidden dimension of each DSA indexer head.
     index_n_heads (`int`, *optional*, defaults to 16):
@@ -154,7 +156,6 @@ class HYV4Config(PreTrainedConfig):
     mlp_layer_types: list[str] | None = None
     layer_types: list[str] | None = None
     index_topk: int = 2048
-    index_chunk_size: int | None = None
     index_head_dim: int = 128
     index_n_heads: int = 16
     indexer_types: list[str] | None = None
@@ -206,11 +207,40 @@ class HYV4RotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
+class HYV4IndexerSelector(DeepseekV32IndexerSelector):
+    def __init__(self, config: HYV4Config):
+        super().__init__(config)
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False, dtype=torch.float32)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores)
+
+        # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
+        # Apply softmax scale later
+        weights = (
+            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+            * (self.n_heads**-0.5)
+            * self.softmax_scale
+        )
+        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Convert selection back to its token indices
+        return select_indexer_tokens(index_scores, attention_mask, self.index_topk, **kwargs)
+
+
 class HYV4Indexer(DeepseekV32Indexer):
     def __init__(self, config: HYV4Config, layer_idx: int):
         super().__init__(config, layer_idx)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=config.rms_norm_eps, dtype=torch.float32)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False, dtype=torch.float32)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -246,29 +276,7 @@ class HYV4Indexer(DeepseekV32Indexer):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Apply softmax scale later
-        weights = (
-            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-            * (self.n_heads**-0.5)
-            * self.softmax_scale
-        )
-
-        # Score and select a chunk of queries at a time
-        chunk_size = self.index_chunk_size or seq_len
-        indices = []
-        for start in range(0, seq_len, chunk_size):
-            chunk = slice(start, min(start + chunk_size, seq_len))
-            # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk].float(), k.float())
-            scores = F.relu(scores)
-
-            # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
-            index_scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
-
-            # Convert selection back to its token indices
-            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_len + chunk.stop]
-            indices.append(select_indexer_tokens(index_scores, chunk_mask, self.index_topk, **kwargs))
-        return torch.cat(indices, dim=1)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class HYV4Attention(GlmMoeDsaAttention):

@@ -38,7 +38,6 @@ from ..deepseek_v32.modeling_deepseek_v32 import (
     DeepseekV32Indexer,
     eager_attention_forward,
     prepare_indexer_keys,
-    select_indexer_tokens,
 )
 from ..glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 from ..glm_moe_dsa.modeling_glm_moe_dsa import (
@@ -67,9 +66,6 @@ class MistralLarge4TextConfig(GlmMoeDsaConfig):
         MLP type pattern for each layer (`"dense"` or `"sparse"`). Defaults to 1 dense + rest sparse.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of top tokens selected by the indexer for sparse attention.
-    index_chunk_size (`int`, *optional*):
-        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
-        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         Head dimension for the indexer projections (DSA).
     index_n_heads (`int`, *optional*, defaults to 32):
@@ -135,7 +131,6 @@ class MistralLarge4TextConfig(GlmMoeDsaConfig):
     bos_token_id: int | None = 1
     eos_token_id: int | list[int] | None = 2
     index_topk: int = 2048
-    index_chunk_size: int | None = None
     index_head_dim: int = 128
     index_n_heads: int = 32
     first_k_dense_replace: int = 1
@@ -385,24 +380,7 @@ class MistralLarge4TextIndexer(DeepseekV32Indexer):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-        weights = weights * self.n_heads**-0.5
-
-        # Score and select a chunk of queries at a time
-        chunk_size = self.index_chunk_size or seq_len
-        indices = []
-        for start in range(0, seq_len, chunk_size):
-            chunk = slice(start, min(start + chunk_size, seq_len))
-
-            # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk].float(), k.float())
-            scores = F.relu(scores * self.softmax_scale)
-            scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
-
-            # Convert selection back to its token indices
-            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_len + chunk.stop]
-            indices.append(select_indexer_tokens(scores, chunk_mask, self.index_topk, **kwargs))
-        return torch.cat(indices, dim=1)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class MistralLarge4TextAttention(GlmMoeDsaAttention):

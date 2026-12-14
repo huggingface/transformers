@@ -24,7 +24,7 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
-from ...integrations import use_kernelized_func
+from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
@@ -120,9 +120,6 @@ class Qwen4ExpTextConfig(Qwen3_5MoeTextConfig):
         Dimension of every QSA indexer query and key head.
     indexer_budget (`int`, *optional*):
         Maximum number of tokens selected from complete compressed blocks for each query.
-    indexer_chunk_size (`int`, *optional*):
-        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
-        sequence. Defaults to all the queries at once.
     indexer_compress_ratio (`int`, *optional*):
         Number of consecutive token keys averaged into one QSA index block.
     output_gate_type (`str`, *optional*):
@@ -169,7 +166,6 @@ class Qwen4ExpTextConfig(Qwen3_5MoeTextConfig):
     indexer_kv_heads: int | None = None
     indexer_head_dim: int | None = None
     indexer_budget: int | None = None
-    indexer_chunk_size: int | None = None
     indexer_compress_ratio: int | None = None
     num_experts_per_tok: int = 10
     num_experts: int = 512
@@ -384,6 +380,37 @@ def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
         return q_rotated
 
 
+@use_kernel_forward_from_hub("Qwen4ExpTextIndexerSelector")
+class Qwen4ExpTextIndexerSelector(nn.Module):
+    """
+    Scores the compressed key blocks against each query and selects the top blocks, expanded into tokens.
+
+    Scoring and selection share one layer so that a Hub kernel can replace both together, e.g. to score and select
+    a chunk of queries at a time instead of materializing the full `[B, S, H, T]` scores.
+    """
+
+    def __init__(self, config: Qwen4ExpTextConfig):
+        super().__init__()
+        self.index_head_dim = config.indexer_head_dim
+        self.token_budget = config.indexer_budget
+        self.compress_ratio = config.indexer_compress_ratio
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
+
+        return select_compression_indices(
+            scores, attention_mask, self.token_budget, group_size=self.compress_ratio, **kwargs
+        )
+
+
 class Qwen4ExpTextQSAIndexer(nn.Module):
     """Select QSA token indices from compressed key blocks."""
 
@@ -393,8 +420,6 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self.index_n_heads = config.indexer_n_heads
         self.index_kv_heads = config.indexer_kv_heads
         self.index_head_dim = config.indexer_head_dim
-        self.token_budget = config.indexer_budget
-        self.index_chunk_size = config.indexer_chunk_size
         self.compress_ratio = config.indexer_compress_ratio
         self.index_qk_proj = nn.Linear(
             config.hidden_size,
@@ -403,6 +428,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         )
         self.q_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
         self.k_layernorm = Qwen4ExpTextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
+        self.selector = Qwen4ExpTextIndexerSelector(config)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -448,21 +474,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score and select a chunk of queries at a time
-        chunk_size = self.index_chunk_size or seq_length
-        indices = []
-        for start in range(0, seq_length, chunk_size):
-            chunk = slice(start, min(start + chunk_size, seq_length))
-
-            # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk].float(), k.float())
-            scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
-
-            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_length + chunk.stop]
-            indices.append(
-                select_compression_indices(scores, chunk_mask, self.token_budget, group_size=group_size, **kwargs)
-            )
-        return torch.cat(indices, dim=1)
+        return self.selector(q, k, attention_mask, **kwargs)
 
 
 class Qwen4ExpTextAttention(Qwen3_5Attention):

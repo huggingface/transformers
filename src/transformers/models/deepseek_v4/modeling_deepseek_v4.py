@@ -27,7 +27,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
-from ...integrations import use_experts_implementation
+from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import build_selection_mask, create_compression_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
@@ -153,37 +153,6 @@ class DeepseekV4GroupedLinear(nn.Linear):
         return y.reshape(*input_shape, self.n_groups, -1)
 
 
-class DeepseekV4IndexerScorer(nn.Module):
-    """Score compressed indexer keys against each query.
-
-    The scoring logic computes:
-        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(q[b,s,h,:] · k[b,t,:]) * softmax_scale)
-
-    Each head has a learned query-dependent weight, scaled by the inverse square root of the number of heads.
-    Scores are reduced over the heads to produce a single score per query and compressed entry.
-    """
-
-    def __init__(self, config: DeepseekV4Config):
-        super().__init__()
-        self.softmax_scale = config.index_head_dim**-0.5
-        self.weights_scaling = config.index_n_heads**-0.5
-        self.weights_proj = nn.Linear(config.hidden_size, config.index_n_heads, bias=False)
-
-    def forward(self, q: torch.Tensor, compressed_kv: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        # q: [B, S, H, D], compressed_kv: [B, T, D]
-        scores = torch.einsum("bshd,btd->bsht", q.float(), compressed_kv.float())  # [B, S, H, T]
-        scores = F.relu(scores) * self.softmax_scale
-        weights = self.weights_proj(hidden_states).float() * self.weights_scaling  # [B, S, H]
-        return (scores * weights.unsqueeze(-1)).sum(dim=2)  # [B, S, T]
-
-
-def rotate_half(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., 0::2]
-    x2 = x[..., 1::2]
-    return torch.stack((-x2, x1), dim=-1).flatten(-2)
-
-
 def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
     """Select the highest-scoring entries, returning -1 for masked selections."""
     k = min(budget, scores.shape[-1])
@@ -194,6 +163,87 @@ def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool =
         top_scores, indices = scores.topk(k, dim=-1)
 
     return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
+def select_compression_indices(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Select causal groups, excluding incomplete groups.
+    The budget counts compressed entries rather than individual tokens, as attention
+    is performed directly over the compressed KV states.
+
+    Example with group_size=2 and budget=1:
+        Tokens:             [A, B, C, D, E]
+        Cumulative mask:    [0, 1, 2, 3, 4, 5]
+        Complete groups:    [AB, CD]
+        Incomplete group:   [E0]
+        Selected group:     1 [CD]
+        Final selection:    [1]
+
+    Unavailable selections are represented by -1.
+    """
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # Only complete groups are visible
+    complete_groups = query_counts // group_size
+
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    scores = scores.masked_fill(candidates >= complete_groups, float("-inf"))
+
+    return select_topk_indices(scores, budget)
+
+
+@use_kernel_forward_from_hub("DeepseekV4IndexerSelector")
+class DeepseekV4IndexerSelector(nn.Module):
+    """Score compressed indexer keys against each query and select the top-k entries.
+
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(q[b,s,h,:] · k[b,t,:]) * softmax_scale)
+
+    Each head has a learned query-dependent weight, scaled by the inverse square root of the number of heads.
+    Scores are reduced over the heads to produce a single score per query and compressed entry. Scoring and
+    selection share one layer so that a Hub kernel can replace both together, e.g. to score and select a chunk of
+    queries at a time instead of materializing the full `[B, S, H, T]` scores.
+    """
+
+    def __init__(self, config: DeepseekV4Config):
+        super().__init__()
+        self.compress_rate = config.compress_rates["compressed_sparse_attention"]
+        self.index_topk = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_scaling = config.index_n_heads**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, config.index_n_heads, bias=False)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        compressed_kv: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # q: [B, S, H, D], compressed_kv: [B, T, D]
+        scores = torch.einsum("bshd,btd->bsht", q.float(), compressed_kv.float())  # [B, S, H, T]
+        scores = F.relu(scores) * self.softmax_scale
+        weights = self.weights_proj(hidden_states).float() * self.weights_scaling  # [B, S, H]
+        scores = (scores * weights.unsqueeze(-1)).sum(dim=2)  # [B, S, T]
+        return select_compression_indices(
+            scores, attention_mask, self.index_topk, group_size=self.compress_rate, **kwargs
+        )
+
+
+def rotate_half(x):
+    """Rotates half the hidden dims of the input."""
+    x1 = x[..., 0::2]
+    x2 = x[..., 1::2]
+    return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
 
 def apply_rotary_pos_emb(
@@ -292,41 +342,6 @@ def prepare_compression_groups(
     return groups[:, :-1], tail
 
 
-def select_compression_indices(
-    scores: torch.Tensor,
-    attention_mask: torch.Tensor,
-    budget: int,
-    group_size: int,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Select causal groups, excluding incomplete groups.
-    The budget counts compressed entries rather than individual tokens, as attention
-    is performed directly over the compressed KV states.
-
-    Example with group_size=2 and budget=1:
-        Tokens:             [A, B, C, D, E]
-        Cumulative mask:    [0, 1, 2, 3, 4, 5]
-        Complete groups:    [AB, CD]
-        Incomplete group:   [E0]
-        Selected group:     1 [CD]
-        Final selection:    [1]
-
-    Unavailable selections are represented by -1.
-    """
-    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
-    increments = counts.diff(dim=1)
-    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
-
-    # Only complete groups are visible
-    complete_groups = query_counts // group_size
-
-    candidates = torch.arange(scores.shape[-1], device=scores.device)
-    scores = scores.masked_fill(candidates >= complete_groups, float("-inf"))
-
-    return select_topk_indices(scores, budget)
-
-
 def compress_kv(
     kv: torch.Tensor,
     gate: torch.Tensor,
@@ -395,14 +410,13 @@ class DeepseekV4Indexer(nn.Module):
         self.num_heads = config.index_n_heads
         self.head_dim = config.index_head_dim
         self.index_topk = config.index_topk
-        self.index_chunk_size = config.index_chunk_size
         self.kv_proj = nn.Linear(config.hidden_size, 2 * self.head_dim, bias=False)
         self.gate_proj = nn.Linear(config.hidden_size, 2 * self.head_dim, bias=False)
         self.position_bias = nn.Parameter(torch.empty(self.compress_rate, 2 * self.head_dim, dtype=torch.float32))
         self.kv_norm = DeepseekV4RMSNorm(self.head_dim, eps=config.rms_norm_eps).to(dtype=torch.float32)
         self.q_b_proj = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
         self.rotary_emb = DeepseekV4RotaryEmbedding(config)
-        self.scorer = DeepseekV4IndexerScorer(config)
+        self.selector = DeepseekV4IndexerSelector(config)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -445,19 +459,7 @@ class DeepseekV4Indexer(nn.Module):
         q = self.q_b_proj(q_residual).view(batch, seq_length, self.num_heads, self.head_dim)
         q = apply_rotary_pos_emb(q, cos, sin, unsqueeze_dim=2)
 
-        # Score and select a chunk of queries at a time
-        chunk_size = self.index_chunk_size or seq_length
-        indices = []
-        for start in range(0, seq_length, chunk_size):
-            chunk = slice(start, min(start + chunk_size, seq_length))
-            scores = self.scorer(q[:, chunk], kv, hidden_states[:, chunk])
-            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_length + chunk.stop]
-            indices.append(
-                select_compression_indices(
-                    scores, chunk_mask, self.index_topk, group_size=self.compress_rate, **kwargs
-                )
-            )
-        return torch.cat(indices, dim=1)
+        return self.selector(q, kv, hidden_states, attention_mask, **kwargs)
 
 
 class DeepseekV4Compressor(nn.Module):
@@ -1032,7 +1034,7 @@ class DeepseekV4PreTrainedModel(PreTrainedModel):
         "self_attn.compressor.gate_proj",
         "self_attn.compressor.indexer.kv_proj",
         "self_attn.compressor.indexer.gate_proj",
-        "self_attn.compressor.indexer.scorer.weights_proj",
+        "self_attn.compressor.indexer.selector.weights_proj",
     ]
     _keys_to_ignore_on_load_unexpected = [r"(^|\.)mtp\..*"]
 

@@ -72,7 +72,12 @@ from ..exaone4_5.modeling_exaone4_5 import Exaone4_5_Model
 from ..glm46v.modeling_glm46v import Glm46VForConditionalGeneration
 from ..glm46v.processing_glm46v import Glm46VProcessor
 from ..glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
-from ..glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaAttention, GlmMoeDsaDecoderLayer, GlmMoeDsaIndexer
+from ..glm_moe_dsa.modeling_glm_moe_dsa import (
+    GlmMoeDsaAttention,
+    GlmMoeDsaDecoderLayer,
+    GlmMoeDsaIndexer,
+    GlmMoeDsaIndexerSelector,
+)
 from ..glm_ocr.configuration_glm_ocr import GlmOcrVisionConfig
 from ..glm_ocr.modeling_glm_ocr import (
     GlmOcrVisionBlock,
@@ -105,9 +110,6 @@ class Glm5NextTextConfig(GlmMoeDsaConfig):
         Per-layer feed-forward schedule. Values are `"dense"` or `"sparse"`.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of sparse-attention positions selected by the DSA indexer.
-    index_chunk_size (`int`, *optional*):
-        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
-        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         DSA indexer projection head dimension.
     index_n_heads (`int`, *optional*, defaults to 32):
@@ -890,12 +892,12 @@ def select_compression_indices(
     Finally, we pad unavailable token selections with -1 to keep uniform shapes.
     """
     attention_mask = torch.atleast_2d(attention_mask)
-    increments = attention_mask.diff(dim=1)[..., None]
-    counts = attention_mask[:, 1:, None].masked_fill(increments == 0, 0)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
 
     # A jump in the counts marks a new packed sequence
-    sequence_starts = torch.where(increments > 1, counts - 1, 0).cummax(dim=1)[0][:, -scores.shape[-2] :]
-    query_counts = counts[:, -scores.shape[-2] :]
+    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
     first_group = sequence_starts // group_size
 
     # Only complete groups are visible
@@ -928,14 +930,54 @@ def select_compression_indices(
     )
 
 
+class Glm5NextTextIndexerSelector(GlmMoeDsaIndexerSelector):
+    """
+    Scores the compressed indexer keys against each query and selects the top-k groups, expanded into tokens.
+
+    The scoring logic computes:
+        index_score[b,s,g] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,g,:])))
+    """
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.index_kpool = config.index_kpool
+        self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores * self.softmax_scale)
+
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        return select_compression_indices(
+            scores,
+            attention_mask,
+            self.index_topk,
+            group_size=self.index_kpool,
+            # The tail is not scored but directly taken if true or just dropped if false
+            include_tail=self.index_kpool_always_select_tail,
+            **kwargs,
+        )
+
+
 class Glm5NextTextIndexer(GlmMoeDsaIndexer):
     """GLM DSA indexer with learned key-pool compression."""
 
     def __init__(self, config, layer_idx: int):
         super().__init__(config, layer_idx)
+        self.selector = Glm5NextTextIndexerSelector(config)
 
         self.index_kpool = config.index_kpool
-        self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
         self.index_kpool_compress_ape = nn.Parameter(torch.zeros(self.index_kpool, self.head_dim))
         self.index_kpool_compress_gate = nn.Parameter(torch.zeros(self.head_dim, self.hidden_size))
 
@@ -996,33 +1038,7 @@ class Glm5NextTextIndexer(GlmMoeDsaIndexer):
                 k, self.layer_idx, attention_mask, seq_len, group_size=group_size, tail=tail, groups=groups
             )
 
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-        weights = weights * self.n_heads**-0.5
-
-        # Score and select a chunk of queries at a time
-        chunk_size = self.index_chunk_size or seq_len
-        indices = []
-        for start in range(0, seq_len, chunk_size):
-            chunk = slice(start, min(start + chunk_size, seq_len))
-
-            # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk].float(), k.float())
-            scores = F.relu(scores * self.softmax_scale)
-            scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
-
-            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_len + chunk.stop]
-            indices.append(
-                select_compression_indices(
-                    scores,
-                    chunk_mask,
-                    self.index_topk,
-                    group_size=group_size,
-                    # The tail is not scored but directly taken if true or just dropped if false
-                    include_tail=self.index_kpool_always_select_tail,
-                    **kwargs,
-                )
-            )
-        return torch.cat(indices, dim=1)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class Glm5NextTextAttention(GlmMoeDsaAttention):

@@ -31,6 +31,7 @@ from huggingface_hub.dataclasses import strict
 
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
+from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -64,9 +65,6 @@ class DeepseekV32Config(Glm4MoeLiteConfig):
         MLP type pattern for each layer (`"dense"` or `"sparse"`). Defaults to 3 dense + rest sparse.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of top tokens selected by the indexer for sparse attention.
-    index_chunk_size (`int`, *optional*):
-        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
-        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         Head dimension for the indexer projections (DSA).
     index_n_heads (`int`, *optional*, defaults to 64):
@@ -135,7 +133,6 @@ class DeepseekV32Config(Glm4MoeLiteConfig):
     attention_bias: bool = False
     attention_dropout: float | int = 0.0
     index_topk: int = 2048
-    index_chunk_size: int | None = None
     index_head_dim: int = 128
     index_n_heads: int = 64
     mlp_bias: bool = False
@@ -251,12 +248,12 @@ def select_indexer_tokens(
     Finally, we pad unavailable token selections with -1 to keep uniform shapes.
     """
     attention_mask = torch.atleast_2d(attention_mask)
-    increments = attention_mask.diff(dim=1)[..., None]
-    counts = attention_mask[:, 1:, None].masked_fill(increments == 0, 0)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
 
     # A jump in the counts marks a new packed sequence
-    first_token = torch.where(increments > 1, counts - 1, 0).cummax(dim=1)[0][:, -scores.shape[-2] :]
-    query_counts = counts[:, -scores.shape[-2] :]
+    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
 
     # Only causal tokens belonging to the current sequence are visible
     candidates = torch.arange(scores.shape[-1], device=scores.device)
@@ -274,6 +271,45 @@ def select_indexer_tokens(
         - 1  # boundary
         + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
     )
+
+
+@use_kernel_forward_from_hub("DeepseekV32IndexerSelector")
+class DeepseekV32IndexerSelector(nn.Module):
+    """
+    Scores the indexer keys against each query and selects the top-k tokens.
+
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
+
+    Scoring and selection share one layer so that a Hub kernel can replace both together, e.g. to score and select
+    a chunk of queries at a time instead of materializing the full `[B, S, H, T]` scores.
+    """
+
+    def __init__(self, config: "DeepseekV32Config"):
+        super().__init__()
+        self.n_heads: int = config.index_n_heads
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores * self.softmax_scale)
+
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Convert selection back to its token indices
+        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
 
 
 class DeepseekV32Indexer(nn.Module):
@@ -299,14 +335,12 @@ class DeepseekV32Indexer(nn.Module):
         self.head_dim: int = config.index_head_dim
         self.qk_rope_head_dim: int = config.qk_rope_head_dim
         self.index_topk: int = config.index_topk
-        self.index_chunk_size: int | None = config.index_chunk_size
         self.q_lora_rank: int = config.q_lora_rank
 
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
-        self.softmax_scale = self.head_dim**-0.5
+        self.selector = DeepseekV32IndexerSelector(config)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -362,24 +396,7 @@ class DeepseekV32Indexer(nn.Module):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-        weights = weights * self.n_heads**-0.5
-
-        # Score and select a chunk of queries at a time
-        chunk_size = self.index_chunk_size or seq_len
-        indices = []
-        for start in range(0, seq_len, chunk_size):
-            chunk = slice(start, min(start + chunk_size, seq_len))
-
-            # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk].float(), k.float())
-            scores = F.relu(scores * self.softmax_scale)
-            scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
-
-            # Convert selection back to its token indices
-            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_len + chunk.stop]
-            indices.append(select_indexer_tokens(scores, chunk_mask, self.index_topk, **kwargs))
-        return torch.cat(indices, dim=1)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class DeepseekV32Attention(AXK1Attention):
@@ -468,7 +485,7 @@ class DeepseekV32DecoderLayer(Glm4MoeLiteDecoderLayer):
 
 
 class DeepseekV32PreTrainedModel(DeepseekV3PreTrainedModel):
-    _keep_in_fp32_modules = ["indexer.weights_proj"]
+    _keep_in_fp32_modules = ["indexer.selector.weights_proj"]
     _keep_in_fp32_modules_strict = ["e_score_correction_bias", "gate.weight"]
     _keys_to_ignore_on_load_unexpected = [r"model\.layers\.61.*"]
     _supports_flash_attn = False  # flash-mla kernels need a bit more work in the way we enable them!

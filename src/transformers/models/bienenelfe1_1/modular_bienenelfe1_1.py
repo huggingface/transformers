@@ -20,6 +20,7 @@ from torch import nn
 
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...configuration_utils import PreTrainedConfig
+from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import (
     build_attention_mask_from_topk,
     build_selection_mask,
@@ -62,9 +63,6 @@ class Bienenelfe1_1Config(Bienenelfe1Config):
         indexed-attention layers must set it explicitly. The entries of sliding-attention layers must be their own index.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of keys each query of a sparse layer selects from its pool, besides the sink and local tokens.
-    index_chunk_size (`int`, *optional*):
-        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
-        sequence. Defaults to all the queries at once.
     index_pool_size (`int`, *optional*, defaults to 16384):
         Number of keys in an indexer's pool. Queries that see no more keys than this select from all of them.
     index_compression (`int`, *optional*, defaults to 16):
@@ -105,7 +103,6 @@ class Bienenelfe1_1Config(Bienenelfe1Config):
     index_layers: list[int] | None = None
     kv_source_layers: list[int] | None = None
     index_topk: int = 2048
-    index_chunk_size: int | None = None
     index_pool_size: int = 16384
     index_compression: int = 16
     index_num_heads: int = 12
@@ -266,6 +263,7 @@ def nvfp4_fake_quantize(hidden_states: torch.Tensor) -> torch.Tensor:
     return (rounded.copysign(scaled) * scale).flatten(-2).to(hidden_states.dtype)
 
 
+@use_kernel_forward_from_hub("Bienenelfe1_1Indexer")
 class Bienenelfe1_1Indexer(nn.Module):
     """
     Two-stage sparse attention indexer that first selects a pool of candidate keys by scoring compressed key groups,
@@ -288,7 +286,6 @@ class Bienenelfe1_1Indexer(nn.Module):
         self.num_local_tokens = config.index_num_local_tokens
         self.num_sink_tokens = config.index_num_sink_tokens
         self.head_weight = config.head_dim**-0.5 / config.index_num_heads
-        self.index_chunk_size = config.index_chunk_size
 
     @torch.no_grad()
     def forward(
@@ -317,59 +314,45 @@ class Bienenelfe1_1Indexer(nn.Module):
         k = key_states[:, 0]
         k = k.gather(1, (start + positions).clamp_max(kv_length - 1).unsqueeze(-1).expand_as(k))
 
-        builds_pool = self.is_pool_source and kv_length > self.pool_size
-        if builds_pool:
+        if self.is_pool_source and kv_length > self.pool_size:
             # Mean compression
             groups = nn.functional.pad(k.float(), (0, 0, 0, (-kv_length) % group_size))
             summaries = nvfp4_fake_quantize(groups.unflatten(1, (-1, group_size)).mean(dim=2))
-            blocks = torch.arange(summaries.shape[1], device=k.device)
-        k = nvfp4_fake_quantize(k).float()
 
-        # Score and select a chunk of queries at a time
-        chunk_size = self.index_chunk_size or seq_length
-        indices, pools = [], []
-        for start in range(0, seq_length, chunk_size):
-            chunk = slice(start, min(start + chunk_size, seq_length))
-            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_length + chunk.stop]
-            chunk_lengths = lengths[:, chunk]
-
-            if builds_pool:
-                # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-                scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk], summaries)
-                scores = scores.relu().sum(dim=-2) * self.head_weight
-
-                # Incomplete groups compete with a zero score
-                scores = scores.masked_fill(blocks >= chunk_lengths // group_size, 0)
-
-                pool_indices = select_compression_indices(
-                    scores,
-                    chunk_mask,
-                    self.pool_size // group_size,
-                    group_size=group_size,
-                    return_groups=True,
-                    **kwargs,
-                )
-                pools.append(build_selection_mask(pool_indices, summaries.shape[1]))
-
-            # Score individual keys: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk], k)
+            # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+            scores = torch.einsum("bqhd,bkd->bqhk", q, summaries)
             scores = scores.relu().sum(dim=-2) * self.head_weight
 
-            # Restrict selection to the pool, except for short contexts
-            chunk_pool = pools[-1] if builds_pool else None if index_pool is None else index_pool[:, chunk]
-            if chunk_pool is not None:
-                pool = chunk_pool.repeat_interleave(group_size, dim=-1)[..., :kv_length]
-                scores = scores.masked_fill(~pool & (chunk_lengths > budget), float("-inf"))
+            # Incomplete groups compete with a zero score
+            blocks = torch.arange(summaries.shape[1], device=k.device)
+            scores = scores.masked_fill(blocks >= lengths // group_size, 0)
 
-            # Always select sink and local tokens
-            mandatory = (positions < self.num_sink_tokens) | (positions >= chunk_lengths - self.num_local_tokens)
-            scores = scores.masked_fill(mandatory, float("inf"))
+            pool_indices = select_compression_indices(
+                scores,
+                attention_mask,
+                self.pool_size // group_size,
+                group_size=group_size,
+                return_groups=True,
+                **kwargs,
+            )
+            index_pool = build_selection_mask(pool_indices, summaries.shape[1])
 
-            indices.append(select_compression_indices(scores, chunk_mask, budget, **kwargs))
+        # Score individual keys: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        k = nvfp4_fake_quantize(k).float()
+        scores = torch.einsum("bqhd,bkd->bqhk", q, k)
+        scores = scores.relu().sum(dim=-2) * self.head_weight
 
-        if builds_pool:
-            index_pool = torch.cat(pools, dim=1)
-        return torch.cat(indices, dim=1), index_pool
+        # Restrict selection to the pool, except for short contexts
+        if index_pool is not None:
+            pool = index_pool.repeat_interleave(group_size, dim=-1)[..., :kv_length]
+            scores = scores.masked_fill(~pool & (lengths > budget), float("-inf"))
+
+        # Always select sink and local tokens
+        mandatory = (positions < self.num_sink_tokens) | (positions >= lengths - self.num_local_tokens)
+        scores = scores.masked_fill(mandatory, float("inf"))
+
+        indices = select_compression_indices(scores, attention_mask, budget, **kwargs)
+        return indices, index_pool
 
 
 class Bienenelfe1_1Attention(nn.Module):

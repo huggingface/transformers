@@ -62,6 +62,108 @@ from ...vision_utils import get_vision_attention_seqlens
 from .configuration_hy_v4_vl import HYV4VLConfig, HYV4VLTextConfig, HYV4VLVisionConfig
 
 
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
+def select_indexer_tokens(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Select causal tokens, accounting for padding and packed sequence boundaries.
+
+    The budget counts tokens, and selected valid-token ranks are converted into physical KV indices.
+
+    Example with budget=2:
+        Tokens:                     [PAD, A, B, PAD, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
+        Selected tokens:            [C, D]
+        Valid-token ranks in mask:  [2, 3]
+        Physical indices:           [4, 5]
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+    """
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump in the counts marks a new packed sequence
+    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+
+    # Only causal tokens belonging to the current sequence are visible
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    invalid = (candidates < first_token) | (candidates >= query_counts)
+    scores = scores.masked_fill(invalid, float("-inf"))
+
+    indices = select_topk_indices(scores, budget)
+
+    if indices.shape[-1] < budget:
+        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
+@use_kernel_forward_from_hub("HYV4VLIndexerSelector")
+class HYV4VLIndexerSelector(nn.Module):
+    """
+    Scores the indexer keys against each query and selects the top-k tokens.
+
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
+
+    Scoring and selection share one layer so that a Hub kernel can replace both together, e.g. to score and select
+    a chunk of queries at a time instead of materializing the full `[B, S, H, T]` scores.
+    """
+
+    def __init__(self, config: HYV4VLConfig):
+        super().__init__()
+        self.n_heads: int = config.index_n_heads
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False, dtype=torch.float32)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores)
+
+        # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
+        # Apply softmax scale later
+        weights = (
+            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+            * (self.n_heads**-0.5)
+            * self.softmax_scale
+        )
+        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Convert selection back to its token indices
+        return select_indexer_tokens(index_scores, attention_mask, self.index_topk, **kwargs)
+
+
 def prepare_indexer_keys(
     keys: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -103,64 +205,6 @@ def prepare_indexer_keys(
     )
 
     return compacted
-
-
-def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
-    """Select the highest-scoring entries, returning -1 for masked selections."""
-    k = min(budget, scores.shape[-1])
-    if deterministic:
-        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
-        top_scores, indices = top_scores[..., :k], indices[..., :k]
-    else:
-        top_scores, indices = scores.topk(k, dim=-1)
-
-    return indices.masked_fill(top_scores == float("-inf"), -1)
-
-
-def select_indexer_tokens(
-    scores: torch.Tensor,
-    attention_mask: torch.Tensor,
-    budget: int,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Select causal tokens, accounting for padding and packed sequence boundaries.
-
-    The budget counts tokens, and selected valid-token ranks are converted into physical KV indices.
-
-    Example with budget=2:
-        Tokens:                     [PAD, A, B, PAD, C, D, E]
-        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
-        Selected tokens:            [C, D]
-        Valid-token ranks in mask:  [2, 3]
-        Physical indices:           [4, 5]
-
-    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
-    """
-    attention_mask = torch.atleast_2d(attention_mask)
-    increments = attention_mask.diff(dim=1)[..., None]
-    counts = attention_mask[:, 1:, None].masked_fill(increments == 0, 0)
-
-    # A jump in the counts marks a new packed sequence
-    first_token = torch.where(increments > 1, counts - 1, 0).cummax(dim=1)[0][:, -scores.shape[-2] :]
-    query_counts = counts[:, -scores.shape[-2] :]
-
-    # Only causal tokens belonging to the current sequence are visible
-    candidates = torch.arange(scores.shape[-1], device=scores.device)
-    invalid = (candidates < first_token) | (candidates >= query_counts)
-    scores = scores.masked_fill(invalid, float("-inf"))
-
-    indices = select_topk_indices(scores, budget)
-
-    if indices.shape[-1] < budget:
-        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
-
-    # Convert ranks into KV indices
-    return (
-        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
-        - 1  # boundary
-        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
-    )
 
 
 def apply_rotary_pos_emb_interleave(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
@@ -225,14 +269,12 @@ class HYV4VLIndexer(nn.Module):
         self.head_dim: int = config.index_head_dim
         self.qk_rope_head_dim: int = config.qk_rope_head_dim
         self.index_topk: int = config.index_topk
-        self.index_chunk_size: int | None = config.index_chunk_size
         self.q_lora_rank: int = config.q_lora_rank
 
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=config.rms_norm_eps, dtype=torch.float32)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False, dtype=torch.float32)
-        self.softmax_scale = self.head_dim**-0.5
+        self.selector = HYV4VLIndexerSelector(config)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -291,29 +333,7 @@ class HYV4VLIndexer(nn.Module):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Apply softmax scale later
-        weights = (
-            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-            * (self.n_heads**-0.5)
-            * self.softmax_scale
-        )
-
-        # Score and select a chunk of queries at a time
-        chunk_size = self.index_chunk_size or seq_len
-        indices = []
-        for start in range(0, seq_len, chunk_size):
-            chunk = slice(start, min(start + chunk_size, seq_len))
-            # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-            scores = torch.einsum("bqhd,bkd->bqhk", q[:, chunk].float(), k.float())
-            scores = F.relu(scores)
-
-            # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
-            index_scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
-
-            # Convert selection back to its token indices
-            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_len + chunk.stop]
-            indices.append(select_indexer_tokens(index_scores, chunk_mask, self.index_topk, **kwargs))
-        return torch.cat(indices, dim=1)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
