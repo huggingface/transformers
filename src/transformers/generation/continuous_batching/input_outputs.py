@@ -1137,13 +1137,8 @@ class ContinuousBatchingIOs:
         if self.attention_mask is not None and LINEAR_ATTENTION in self.cache.cache_allocators:
             kwargs["attention_mask"][LINEAR_ATTENTION] = None
 
-        # The masking utils expect a single tensor if the model has only one layer type. Indexed attention models take a
-        # dict, otherwise they build the indexer mask themselves
-        if (
-            len(self.cache.cache_allocators) == 1
-            and self.attention_mask is not None
-            and INDEXED_ATTENTION not in self.cache.cache_allocators
-        ):
+        # The masking utils expect a single tensor if the model has only one layer type
+        if len(self.cache.cache_allocators) == 1 and self.attention_mask is not None:
             kwargs["attention_mask"] = kwargs["attention_mask"].popitem()[1]  # type: ignore
         # Otherwise, the model indexes the dict by layer type, and linear attention layers take no mask
         elif self.attention_mask is not None and self.cache._has_linear_layers:

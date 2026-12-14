@@ -697,7 +697,7 @@ class PagedAttentionCache:
         """Updates the indexer key cache of an indexed attention layer, at the indices of its last `update`, and returns
         the complete indexer keys. The keys are not compressed (a group size of 1), so the attention mask and the query
         length are not needed."""
-        indexer_key_states = self.layer_to_allocator[layer_idx].update_indexer(states[0], layer_idx)
+        indexer_key_states = self.layer_to_allocator[layer_idx].update_indexer(states[0], layer_idx)  # type: ignore
         return indexer_key_states.unsqueeze(0)
 
     def release_memory(self) -> int:
@@ -908,7 +908,7 @@ class HookedDummyCache:
     def update_compressed_states(
         self, states: torch.Tensor, layer_idx: int, attention_mask: torch.Tensor | None, query_length: int
     ) -> torch.Tensor:
-        """The indexer keys of indexed attention layers: the cache allocator sizes them from the config."""
+        """The indexer keys of indexed attention layers, which their cache allocator sizes from the config."""
         return states
 
     # ___________________________________________ Update for linear layers ___________________________________________ #
