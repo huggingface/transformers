@@ -330,6 +330,26 @@ class ProcessorMixinAudioTokenizerTest(unittest.TestCase):
                     tmpdirname, device_map="cpu", audio_tokenizer_kwargs={"device_map": "auto"}
                 )
 
+    def test_audio_tokenizer_kwargs_only_conflict_with_kwargs_it_receives(self):
+        """
+        No conflict is raised for keys the audio tokenizer does not receive from the shared kwargs: the defaults
+        `from_pretrained` fills in (`cache_dir=None`, `local_files_only=False`, ...) and `revision`, which locates the
+        processor files and is not forwarded.
+        """
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            self.save_processor(tmpdirname)
+            with mock.patch.object(
+                DummyAudioTokenizer, "from_pretrained", wraps=DummyAudioTokenizer.from_pretrained
+            ) as from_pretrained:
+                AudioTokenizerProcessor.from_pretrained(
+                    tmpdirname,
+                    revision="main",
+                    audio_tokenizer_kwargs={"local_files_only": True, "revision": "main"},
+                )
+
+        self.assertTrue(from_pretrained.call_args.kwargs["local_files_only"])
+        self.assertEqual(from_pretrained.call_args.kwargs["revision"], "main")
+
     def test_audio_tokenizer_instance_is_used_as_is(self):
         """
         A loaded `audio_tokenizer` is used as is: the pointed audio tokenizer is not loaded, and the instance is not forwarded to the other sub-processors.
@@ -372,11 +392,11 @@ class ProcessorMixinAudioTokenizerTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             self.save_processor(tmpdirname)
-            with self.assertRaisesRegex(ValueError, "has no audio tokenizer"):
+            with self.assertRaisesRegex(ValueError, "takes none"):
                 DummyProcessor.from_pretrained(
                     tmpdirname, audio_tokenizer=DummyAudioTokenizer(DummyAudioTokenizerConfig())
                 )
-            with self.assertRaisesRegex(ValueError, "has no audio tokenizer"):
+            with self.assertRaisesRegex(ValueError, "takes none"):
                 DummyProcessor.from_pretrained(tmpdirname, audio_tokenizer_kwargs={"output_hidden_states": True})
 
     def test_audio_tokenizer_loaded_once_by_from_pretrained_only(self):

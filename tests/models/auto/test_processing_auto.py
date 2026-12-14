@@ -726,6 +726,12 @@ class AutoFeatureExtractorTest(unittest.TestCase):
             self.assertIsInstance(loaded_processor.image_processor, LlavaOnevisionImageProcessorPil)
             self.assertIsInstance(loaded_processor.video_processor, LlavaOnevisionVideoProcessor)
 
+            # The defaults `from_pretrained` fills in (`cache_dir=None`, `force_download=False`, ...) do not conflict
+            loaded_processor = AutoProcessor.from_pretrained(
+                tmp_dir, image_processor_kwargs={"backend": "pil", "force_download": True}
+            )
+            self.assertIsInstance(loaded_processor.image_processor, LlavaOnevisionImageProcessorPil)
+
             # One way only: a key given both flat and nested is refused rather than resolved
             with self.assertRaisesRegex(
                 ValueError, r"\['backend'\] either as shared kwargs or in `image_processor_kwargs`"
