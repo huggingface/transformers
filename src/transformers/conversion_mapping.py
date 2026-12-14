@@ -437,7 +437,9 @@ def _build_checkpoint_conversion_mapping():
             ),
             WeightRenaming(source_patterns=r"model\.llm\.", target_patterns=r"model."),
             WeightRenaming(source_patterns=r"embed\.weight", target_patterns=r"embed_tokens.weight"),
-            WeightRenaming(source_patterns=r"(?<!embed_tokens\.)embed_norm\.", target_patterns=r"embed_tokens.embed_norm."),
+            WeightRenaming(
+                source_patterns=r"(?<!embed_tokens\.)embed_norm\.", target_patterns=r"embed_tokens.embed_norm."
+            ),
             WeightConverter(
                 source_patterns=r"mlp\.experts\.w13_weight",
                 target_patterns=r"mlp.experts.gate_up_proj",
@@ -477,7 +479,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(source_patterns=r"(convolution|sconv)\.weight(?!_)", target_patterns=r"\1.conv1d.weight"),
             WeightRenaming(source_patterns=r"(convolution|sconv)\.static_w", target_patterns=r"\1.static_weight"),
             WeightRenaming(
-                source_patterns=r"(convolution|sconv)\.weight_proj(?!\.weight)", target_patterns=r"\1.weight_proj.weight"
+                source_patterns=r"(convolution|sconv)\.weight_proj(?!\.weight)",
+                target_patterns=r"\1.weight_proj.weight",
             ),
             WeightRenaming(source_patterns=r"mlp_norm", target_patterns=r"post_attention_layernorm"),
             WeightRenaming(source_patterns=r"attn_norm", target_patterns=r"input_layernorm"),
@@ -1143,7 +1146,8 @@ def _build_checkpoint_conversion_mapping():
             ),
             WeightRenaming(source_patterns=r"x_norm\.", target_patterns="grounding.norm."),
             WeightRenaming(
-                source_patterns=r"(?<!grounding\.image_encoder\.)(subpatch_conv|mask_affinity)\.", target_patterns=r"grounding.image_encoder.\1."
+                source_patterns=r"(?<!grounding\.image_encoder\.)(subpatch_conv|mask_affinity)\.",
+                target_patterns=r"grounding.image_encoder.\1.",
             ),
             WeightRenaming(
                 source_patterns=r"patch_k\.", target_patterns="grounding.image_encoder.pooled_patch_k_proj."
@@ -1405,13 +1409,20 @@ def _build_checkpoint_conversion_mapping():
         "timm_wrapper": [PrefixChange(prefix_to_add="timm_model")],
         "pi0": [
             PrefixChange(prefix_to_remove="model"),
-            WeightRenaming(source_patterns=r"(?<!embed_action_time\.)state_proj", target_patterns="embed_action_time.state_proj"),
-            WeightRenaming(source_patterns=r"(?<!embed_action_time\.)action_in_proj", target_patterns="embed_action_time.action_in_proj"),
             WeightRenaming(
-                source_patterns=r"(?<!embed_action_time\.)action_time_mlp_in", target_patterns="embed_action_time.action_time_mlp_in"
+                source_patterns=r"(?<!embed_action_time\.)state_proj", target_patterns="embed_action_time.state_proj"
             ),
             WeightRenaming(
-                source_patterns=r"(?<!embed_action_time\.)action_time_mlp_out", target_patterns="embed_action_time.action_time_mlp_out"
+                source_patterns=r"(?<!embed_action_time\.)action_in_proj",
+                target_patterns="embed_action_time.action_in_proj",
+            ),
+            WeightRenaming(
+                source_patterns=r"(?<!embed_action_time\.)action_time_mlp_in",
+                target_patterns="embed_action_time.action_time_mlp_in",
+            ),
+            WeightRenaming(
+                source_patterns=r"(?<!embed_action_time\.)action_time_mlp_out",
+                target_patterns="embed_action_time.action_time_mlp_out",
             ),
             WeightRenaming(source_patterns=r"^time_mlp_(in|out)", target_patterns=r"embed_action_time.time_mlp_\1"),
             WeightRenaming(source_patterns=r"^paligemma_with_expert.paligemma.model", target_patterns="model.vlm"),
@@ -1820,7 +1831,10 @@ def _build_checkpoint_conversion_mapping():
             ),
         ],
         "RfDetrForObjectDetection": [
-            WeightRenaming(source_patterns=r"^(?!model\.)", target_patterns="model."),
+            WeightRenaming(
+                source_patterns=r"^(?=backbone\.|decoder\.|enc_out|query_feat\.|reference_point_embed\.|refpoint_embed\.|transformer\.)",
+                target_patterns="model.",
+            ),
         ],
         "RfDetrForInstanceSegmentation": [
             WeightRenaming(

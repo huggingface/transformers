@@ -1668,6 +1668,22 @@ def apply_renamings(source_key: str, weight_renamings: list[WeightRenaming]) -> 
     return renamed_key
 
 
+def get_base_model_prefix_renaming(
+    base_model_prefix: str | None,
+    state_dict: list[tuple[str, Any]],
+    meta_model_state_dict: dict[str, Any],
+) -> PrefixChange | None:
+    """Return a `PrefixChange` to align `base_model_prefix` when loading BaseModel <-> ForXxx."""
+    if not base_model_prefix:
+        return None
+    prefix_dot = f"{base_model_prefix}."
+    if not any(k.startswith(prefix_dot) for k in meta_model_state_dict):
+        return PrefixChange(prefix_to_remove=base_model_prefix)
+    if not any(k.startswith(prefix_dot) for k, _ in state_dict):
+        return PrefixChange(prefix_to_add=base_model_prefix)
+    return None
+
+
 def apply_converters(source_key: str, weight_converters: list[WeightConverter]) -> tuple[str, str | None]:
     """Rename `source_key` by applying at most 1 transform in `weight_converters`. If there is a match, then the pattern
     producing this match is also returned, else None."""
@@ -1902,16 +1918,18 @@ def convert_and_load_state_dict_in_model(
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
+    prefix_renaming = get_base_model_prefix_renaming(base_model_prefix, state_dict, meta_model_state_dict)
     has_new_quantizer = hf_quantizer is not None and hasattr(hf_quantizer, "weight_converter")
 
     # Known leaf -> canonical leaf (`weight`, `bias`, plus quantizer `serialized_names`)
     quantizer_variants = getattr(hf_quantizer, "serialized_names", {}) if has_new_quantizer else {}
     variants = {"weight": "weight", "bias": "weight", **quantizer_variants}
-    prefix_dot = f"{base_model_prefix}." if base_model_prefix else None
 
     for original_key, tensor in state_dict:
-        # 1. Model renamings first
+        # 1. Model renamings, then align `base_model_prefix` if needed
         key = apply_renamings(original_key, renamings)
+        if prefix_renaming is not None and key not in meta_model_state_dict:
+            key, _ = prefix_renaming.rename_source_key(key)
 
         # 2. Match explicit converter on `key` first (e.g. `.in_proj_bias`); else split dot-leaf variant
         renamed_key, source_pattern = apply_converters(key, converters)
@@ -1922,20 +1940,8 @@ def convert_and_load_state_dict_in_model(
             if source_pattern is None and key.rpartition(".")[2] not in quantizer_variants:
                 renamed_key, component = key, ""
 
-        # 3. Resolve leaf variant and adjust `base_model_prefix` once against `meta_model_state_dict`
+        # 3. Resolve concrete leaf param (e.g. `.bias`, `gate_up_proj_scale`, `gate_up_proj_blocks`)
         resolved = resolve_leaf(renamed_key, component)
-        if prefix_dot and resolved not in meta_model_state_dict and renamed_key not in meta_model_state_dict:
-            if renamed_key.startswith(prefix_dot) and (
-                resolved.removeprefix(prefix_dot) in meta_model_state_dict
-                or renamed_key.removeprefix(prefix_dot) in meta_model_state_dict
-            ):
-                renamed_key, resolved = renamed_key.removeprefix(prefix_dot), resolved.removeprefix(prefix_dot)
-            elif (
-                f"{prefix_dot}{resolved}" in meta_model_state_dict
-                or f"{prefix_dot}{renamed_key}" in meta_model_state_dict
-            ):
-                renamed_key, resolved = f"{prefix_dot}{renamed_key}", f"{prefix_dot}{resolved}"
-
         meta_key = resolved if resolved in meta_model_state_dict else renamed_key
 
         # 4. Collect into 3-level converter (`component -> pattern -> list`)
