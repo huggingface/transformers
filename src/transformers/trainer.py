@@ -124,6 +124,7 @@ from .trainer_utils import (
     EvalPrediction,
     HPSearchBackend,
     HubStrategy,
+    PadRemainderCollator,
     PredictionOutput,
     RemoveColumnsCollator,
     SaveStrategy,
@@ -1036,6 +1037,20 @@ class Trainer:
         else:
             data_collator = self._get_collator_with_removed_columns(self.data_collator, description=description)
 
+        if (
+            is_training
+            and isinstance(dataset, torch.utils.data.IterableDataset)
+            and not self.args.dataloader_drop_last
+            and self.accelerator.num_processes > 1
+            and self.accelerator.split_batches
+            and self.accelerator.dispatch_batches is not False
+        ):
+            data_collator = PadRemainderCollator(
+                data_collator=data_collator,
+                num_processes=self.accelerator.num_processes,
+                batch_size=batch_size,
+            )
+
         dataloader_params = {
             "batch_size": batch_size,
             "collate_fn": data_collator,
@@ -1045,6 +1060,7 @@ class Trainer:
             "multiprocessing_context": self.args.dataloader_multiprocessing_context,
             "prefetch_factor": self.args.dataloader_prefetch_factor,
             "in_order": self.args.dataloader_in_order,
+            "drop_last": self.args.dataloader_drop_last,
         }
 
         sampler = None
@@ -1053,11 +1069,11 @@ class Trainer:
             if isinstance(sampler, BatchRebalanceSampler):
                 # Pass as `batch_sampler`; it is mutually exclusive with `batch_size`/`sampler`/`drop_last`.
                 dataloader_params.pop("batch_size", None)
+                dataloader_params.pop("drop_last", None)
                 dataloader_params["batch_sampler"] = sampler
             else:
                 if sampler is not None:
                     dataloader_params["sampler"] = sampler
-                dataloader_params["drop_last"] = self.args.dataloader_drop_last
             if is_training:
                 dataloader_params["worker_init_fn"] = partial(
                     seed_worker, num_workers=self.args.dataloader_num_workers, rank=self.args.process_index
