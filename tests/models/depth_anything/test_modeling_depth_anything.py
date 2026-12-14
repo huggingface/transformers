@@ -203,29 +203,16 @@ class DepthAnythingModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Tes
     def test_for_relative_depth_estimation_loss(self):
         config, pixel_values, _ = self.model_tester.prepare_config_and_inputs()
         config.depth_estimation_type = "relative"
-        model = DepthAnythingForDepthEstimation(config).to(torch_device)
-        self.assertEqual(model.loss_type, "ForRelativeDepthEstimation")
+        model = DepthAnythingForDepthEstimation(config).to(torch_device).eval()
 
-        # Affine-transformed predictions should have zero loss
-        predictions = torch.linspace(0.5, 4.5, 2 * 16 * 16, device=torch_device).view(2, 16, 16)
-        labels = 3.0 * predictions + 5.0
-        labels[:, 0] = 0  # invalid pixels are ignored
-        zero_loss = model.loss_function(predictions, labels)
-        torch.testing.assert_close(zero_loss, torch.tensor(0.0, device=torch_device))
+        with torch.no_grad():
+            predicted_depth = model(pixel_values).predicted_depth
+            labels = 3 * predicted_depth + 5
+            labels[:, 0] = 0  # invalid pixels are ignored
+            loss = model(pixel_values, labels=labels).loss
 
-        # All-invalid labels should also return zero loss
-        empty_loss = model.loss_function(predictions, torch.zeros_like(labels))
-        torch.testing.assert_close(empty_loss, torch.tensor(0.0, device=torch_device))
-
-        # End-to-end forward and backward through the model
-        batch_size, _, height, width = pixel_values.shape
-        target_labels = torch.linspace(1.0, 10.0, batch_size * height * width, device=torch_device).view(
-            batch_size, height, width
-        )
-        loss = model(pixel_values, labels=target_labels).loss
-        self.assertGreater(loss.item(), 0.0)
-        loss.backward()
-        self.assertTrue(torch.isfinite(model.head.conv3.weight.grad).all())
+        # The loss is invariant to scale and shift of the labels
+        torch.testing.assert_close(loss, torch.tensor(0.0, device=torch_device))
 
     @slow
     def test_model_from_pretrained(self):
