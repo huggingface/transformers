@@ -63,7 +63,7 @@ def prepare_video(num_frames, num_channels, width=10, height=10, return_tensors=
 
     return video
 
-
+# TODO: use only `size` arg as a dict to control size and delete `max/min_resolution/equal_resolution`
 def prepare_video_inputs(
     batch_size,
     num_frames,
