@@ -104,6 +104,12 @@ _DEFAULT_USER_MESSAGES = [
     "Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?",
     "Toulouse has twice as many sheep as Charleston. Charleston has 4 times as many sheep as Seattle. How many sheep do Toulouse, Charleston, and Seattle have together if Seattle has 20 sheep?",
 ]  # fmt: skip
+# Number of cache blocks for tests that do not test the cache sizing. A fixed number skips the sizing probe and keeps
+# the cache, and everything that grows with it (attention masks, warmup reads), the same size on every GPU. 32 blocks of
+# 256 tokens hold the requests of every test with room to spare.
+_TEST_NUM_BLOCKS = 32
+# With eager attention in float32, a batch of 8192 tokens peaks at 16.8 GB, so we use a little less to fit the A100
+_TEST_MAX_BATCH_TOKENS = 1024
 
 
 # Helper functions
@@ -1428,6 +1434,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         dtype = "auto" if is_fa else torch.float32
         # Disable auto-switch to flash: if requested by the test, we keep SDPA or eager
         continuous_batching_config.auto_switch_to_flash = False
+        # Use a small fixed cache, unless the test sizes it itself
+        if continuous_batching_config.num_blocks is None:
+            continuous_batching_config.num_blocks = _TEST_NUM_BLOCKS
 
         # Prepare inputs
         paged_attn_implem = "paged|eager" if attn_implementation == "eager" else attn_implementation
@@ -1524,8 +1533,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             allow_block_sharing=allow_block_sharing,
             use_cuda_graph=use_cuda_graph,
             default_compile_level=0,
-            # With eager attention in float32, the sizing probe peaks at 16.8 GB at 8192 tokens (306 MB at 1024)
-            max_batch_tokens=1024,
+            max_batch_tokens=_TEST_MAX_BATCH_TOKENS,
         )
         self._test_continuous_batching_parity(
             model_id=model_id,
@@ -1544,8 +1552,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         continuous_batching_config = ContinuousBatchingConfig(
             use_cuda_graph=use_cuda_graph,
             default_compile_level=1,
-            # With eager attention in float32, the sizing probe peaks at 16.8 GB at 8192 tokens (306 MB at 1024)
-            max_batch_tokens=1024,
+            max_batch_tokens=_TEST_MAX_BATCH_TOKENS,
         )
         # Flash runs in bf16, where compile and padding can flip near-tied greedy picks: upcast the lm_head
         self._test_continuous_batching_parity(
@@ -1611,10 +1618,8 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     )
     @slow
     def test_continuous_batching_diverse_models(self, model_id: str, use_cuda_graph: bool, use_compile: bool) -> None:
-        # With the default `max_memory_percent` (0.9), the paged cache leaves too little memory for the warmup and the
-        # CUDA graph capture of gemma-2 on a 24GB GPU (A10)
         continuous_batching_config = ContinuousBatchingConfig(
-            use_cuda_graph=use_cuda_graph, default_compile_level=1 if use_compile else 0, max_memory_percent=0.7
+            use_cuda_graph=use_cuda_graph, default_compile_level=1 if use_compile else 0
         )
         self._test_continuous_batching_parity(
             model_id=model_id,
@@ -1823,6 +1828,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             use_async_batching=use_async_batching,
             return_logprobs=True,
             auto_switch_to_flash=False,
+            num_blocks=_TEST_NUM_BLOCKS,
         )
         cb_outputs = model.generate_batch(
             inputs=input_ids, generation_config=gen_config, continuous_batching_config=continuous_batching_config
@@ -2204,7 +2210,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             use_cuda_graph=use_cuda_graph,
             use_async_batching=use_async_batching,
             auto_switch_to_flash=False,
-            max_memory_percent=0.3,  # the cache is copied to host memory, keep it small
+            num_blocks=_TEST_NUM_BLOCKS,  # the cache is copied to host memory, keep it small
         )
 
         def generate(release: bool) -> list[list[int]]:
@@ -2558,6 +2564,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             return_logprobs=True,
             q_padding_lower_bound=16,  # allows for exact comparison between CB and regular generation
             auto_switch_to_flash=False,
+            num_blocks=_TEST_NUM_BLOCKS,
         )
         manager = model.init_continuous_batching(
             generation_config=generation_config,
