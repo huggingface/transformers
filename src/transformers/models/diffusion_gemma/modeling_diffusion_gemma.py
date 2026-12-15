@@ -464,7 +464,7 @@ class DiffusionGemmaDecoderTextAttention(nn.Module):
         anything in-place in contrast to `cache.update`, the tensors are concatenated and returned
         """
         cache_layer = cache.layers[self.layer_idx]
-        if not cache.is_compileable:
+        if not cache.is_compileable or cache.is_sliding:
             keys = torch.cat([cache_layer.keys, key_states], dim=-2)
             values = torch.cat([cache_layer.values, value_states], dim=-2)
         else:
@@ -1387,13 +1387,6 @@ class DiffusionGemmaDecoderModel(DiffusionGemmaPreTrainedModel):
 
             kv_length, kv_offset = cache.get_mask_sizes(q_length, layer_idx)
             kv_length += additional_kv_length  # Add current canvas length
-
-            # StaticSlidingLayers cannot go beyond sliding window, even with `additional_kv_length`!
-            if layer_pattern == "sliding_attention" and cache.is_compileable:
-                layer_idx = cache.is_sliding.index(True)
-                sliding_layer = cache.layers[layer_idx]
-                if kv_length >= sliding_layer.get_max_length() + additional_kv_length:
-                    kv_length = sliding_layer.get_max_length() + additional_kv_length
 
             mask_interface = ALL_MASK_ATTENTION_FUNCTIONS[config._attn_implementation]
             attention_mask = mask_interface(

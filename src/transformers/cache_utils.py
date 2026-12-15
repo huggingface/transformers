@@ -664,9 +664,8 @@ class StaticSlidingWindowLayer(StaticLayer):
             self.keys[:, :, :-1, :].copy_(self.keys[:, :, 1:, :])
             self.values[:, :, :-1, :].copy_(self.values[:, :, 1:, :])
             # Assign the next token to the right
-            cache_position = torch.tensor([-1], dtype=int, device=self.device)
-            self.keys.index_copy_(2, cache_position, key_states)
-            self.values.index_copy_(2, cache_position, value_states)
+            self.keys[:, :, -1:, :].copy_(key_states)
+            self.values[:, :, -1:, :].copy_(key_states)
             return self.keys, self.values
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
@@ -1614,10 +1613,6 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
 
     def get_seq_length(self) -> int:
         return StaticSlidingWindowLayer.get_seq_length(self)
-
-    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
-        compile_config = LinearAttentionLayer.restrict_compile_config(self, compile_config, warnings)
-        return StaticSlidingWindowLayer.restrict_compile_config(self, compile_config, warnings)
 
 
 class DummyLayer:
