@@ -16,14 +16,13 @@
 import collections
 import os
 
-from transformers.utils import is_rjieba_available, requires_backends
+from ....tokenization_python import PreTrainedTokenizer
+from ....utils import is_rjieba_available, logging
+from ....utils.import_utils import requires
 
 
 if is_rjieba_available():
     import rjieba
-
-from ....tokenization_python import PreTrainedTokenizer
-from ....utils import logging
 
 
 logger = logging.get_logger(__name__)
@@ -103,6 +102,7 @@ class CpmAntTokenizer(PreTrainedTokenizer):
     model_input_names = ["input_ids", "attention_mask"]
     add_prefix_space = False
 
+    @requires(backends=("rjieba",))
     def __init__(
         self,
         vocab_file,
@@ -117,7 +117,6 @@ class CpmAntTokenizer(PreTrainedTokenizer):
         padding_side="left",
         **kwargs,
     ):
-        requires_backends(self, ["rjieba"])
         self.bod_token = bod_token
         self.eod_token = eod_token
         self.encoder = load_vocab(vocab_file)
