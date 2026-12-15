@@ -144,7 +144,8 @@ processor = AutoProcessor.from_pretrained(
 )
 ```
 
-An audio tokenizer is a model stored in another repository: `processor_config.json` only points to it. It gets the Hub access kwargs (`cache_dir`, `token`, ...), but not `revision` or `subfolder`, which locate the processor's own files. Pass its placement and options in `audio_tokenizer_kwargs`: as shared kwargs, `device_map` or `dtype` would also reach the tokenizer.
+> [!WARNING]
+> An audio tokenizer is a model stored in another repository: `processor_config.json` only points to it. It gets the Hub access kwargs (`cache_dir`, `token`, ...), but not `revision` or `subfolder`, which locate the processor's own files. Pass its placement and options in `audio_tokenizer_kwargs`: as shared kwargs, `device_map` or `dtype` would also reach the tokenizer.
 
 ```py
 import torch
