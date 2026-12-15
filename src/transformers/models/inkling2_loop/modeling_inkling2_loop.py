@@ -38,6 +38,7 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
+from ...integrations.packed_linear_attention import supports_packed_inference_conv1d
 from ...masking_utils import (
     create_causal_mask,
     create_recurrent_attention_mask,
@@ -330,6 +331,7 @@ def causal_conv1d_fn(
 
 
 @use_kernel_forward_from_hub("causal_conv1d_forward")
+@supports_packed_inference_conv1d
 def causal_conv1d_forward(
     conv1d: nn.Conv1d,
     hidden_states: torch.Tensor,

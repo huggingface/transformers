@@ -16,7 +16,6 @@ import hashlib
 from abc import ABC, abstractmethod
 from array import array
 
-import numpy as np
 import torch
 
 from ..utils import exact_div
@@ -192,8 +191,8 @@ class CacheAllocator(ABC):
         """Initializes the cache allocator after the cache tensor is registered. It consitutes the second part of the
         initialization. Afterwards, the cache allocator is ready to be used."""
         # Cache dimensions attributes
-        self.num_pages = exact_div(non_trash_bytes, self.bytes_per_page)
-        self.num_blocks = exact_div(self.num_pages, self.pages_per_block)
+        self.num_blocks = exact_div(non_trash_bytes, self.bytes_per_block)
+        self.num_pages = self.num_blocks * self.pages_per_block
         self.blocks_per_sector = exact_div(bytes_per_sector, self.bytes_per_block)
         # Cache is a static tensor with shape [num_pages * tokens_per_page, ...]
         self.cache_tensor = cache_tensor
@@ -347,7 +346,9 @@ class CacheAllocator(ABC):
         """Returns the physical indices for writing to the cache."""
 
     @abstractmethod
-    def fill_block_table(self, request_id: str, past_length: int, query_length: int, block_table: np.ndarray) -> None:
+    def fill_block_table(
+        self, request_id: str, past_length: int, query_length: int, block_table: torch.Tensor
+    ) -> None:
         """Fills the block table for a given request_id, past_length and query_length."""
 
     # ________________________________________________ RUNTIME UPDATE ________________________________________________ #

@@ -167,7 +167,12 @@ def prepare_indexer_keys(
         - Unused slots are retained to keep uniform shapes across the batch.
           They will be filtered out later on in `select_indexer_tokens`.
         - Packed sequences may introduce additional slots at sequence boundaries.
+        - With `cu_seq_lens_k`, the keys are already packed without padding and are kept as they are, see
+          `select_indexer_tokens`.
     """
+    if kwargs.get("cu_seq_lens_k") is not None:
+        return keys
+
     batch_size, seq_length, dim = keys.shape
 
     # Packed masks reserve additional capacity in their negative prefix
@@ -220,7 +225,28 @@ def select_indexer_tokens(
         Physical indices:           [4, 5]
 
     Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+
+    With `cu_seq_lens_q` and `cu_seq_lens_k`, the sequences are packed and the keys of each sequence end with its
+    queries, as under continuous batching where each sequence also reads its past keys from the cache. The counts
+    cannot describe this layout, so the selected indices are key positions.
+
+    Example:
+        Keys:          [A0, A1, A2, B0, B1]    cu_seq_lens_k: [0, 3, 5]
+        Queries:       [A2, B0, B1]            cu_seq_lens_q: [0, 1, 3]
+        Visible keys:  A2 -> [0, 1, 2], B0 -> [3], B1 -> [3, 4]
     """
+    if (cu_seq_lens_k := kwargs.get("cu_seq_lens_k")) is not None:
+        cu_seq_lens_q = kwargs["cu_seq_lens_q"]
+        queries = torch.arange(scores.shape[-2], device=scores.device, dtype=cu_seq_lens_q.dtype)
+        # Padding queries past the last sequence are counted in it
+        sequences = torch.searchsorted(cu_seq_lens_q[1:-1], queries, right=True)
+        first_key = cu_seq_lens_k[sequences, None]
+        last_key = (queries + cu_seq_lens_k[sequences + 1] - cu_seq_lens_q[sequences + 1])[:, None]
+        candidates = torch.arange(scores.shape[-1], device=scores.device)
+        scores = scores.masked_fill((candidates < first_key) | (candidates > last_key), float("-inf"))
+        indices = select_topk_indices(scores, budget)
+        return F.pad(indices, (0, budget - indices.shape[-1]), value=-1).int()
+
     attention_mask = torch.atleast_2d(attention_mask)
     counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
     increments = counts.diff(dim=1)

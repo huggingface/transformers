@@ -314,6 +314,10 @@ if is_kernels_available():
                 ):  # some don't have any explicit kernels flags (e.g. `MultiScaleDeformableAttention`)
                     devices[device] = {mode | Mode.TORCH_COMPILE: repo for mode, repo in kernels.items()}
 
+        # [scratch] PROTO_NO_HUB=rotary_pos_emb,...: leave these to the eager/compiled code
+        for name in filter(None, os.environ.get("PROTO_NO_HUB", "").split(",")):
+            _KERNEL_MAPPING.pop(name, None)
+
         return _KERNEL_MAPPING
 
     def get_kernel_mapping_transformers() -> dict:
@@ -379,6 +383,7 @@ _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
     "deep-gemm": {"repo_id": "kernels-community/deep-gemm", "version": 2},
     "sonic-moe": {"repo_id": "kernels-community/sonic-moe", "version": 4},
     "nvfp4": {"repo_id": "kernels-community/nvfp4-gemm", "version": 1},
+    "mamba-ssm": {"repo_id": "kernels-community/mamba-ssm", "version": 5},
     "megablocks": {"repo_id": "kernels-community/megablocks", "version": 1},
 }
 
@@ -633,6 +638,8 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
         is_new_implementation = implementation is not torch_function
         supported_devices = _PACKAGE_SUPPORTED_DEVICES.get(package) if is_new_implementation else None
         unsupported_kwargs = _PACKAGE_NOT_SUPPORTED_KWARGS.get(package, ()) if is_new_implementation else ()
+        # A torch function that takes `cu_seqlens` keeps packed sequences apart itself
+        torch_function_takes_cu_seqlens = "cu_seqlens" in inspect.signature(torch_function).parameters
 
         @functools.wraps(torch_function)
         def wrapped(*args, **kwargs):
@@ -647,8 +654,10 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
             unsupported_args = any(kwargs.get(name, default) != default for name, default in unsupported_kwargs)
             unsupported_new_implementation = unsupported_device or unsupported_args
 
-            if (not is_new_implementation or unsupported_new_implementation) and (
-                kwargs.get("cu_seqlens") is not None or kwargs.get("seq_idx") is not None
+            if (
+                (not is_new_implementation or unsupported_new_implementation)
+                and not torch_function_takes_cu_seqlens
+                and (kwargs.get("cu_seqlens") is not None or kwargs.get("seq_idx") is not None)
             ):
                 distribution = _PACKAGE_TO_DISTRIBUTION.get(package, package)
                 raise ValueError(

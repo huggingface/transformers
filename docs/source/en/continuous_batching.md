@@ -367,7 +367,7 @@ The block table relies on the `flash_attn_with_kvcache` kernel, which is availab
 
 For any other combination, or when the kernel can't be imported, varlen and decode batches both gather their KV through indices. It logs a warning only when you set `max_blocks_per_request` explicitly.
 
-Full attention supports kernel block tables, but sliding attention does not. If the model has any sliding attention layers, including hybrid models that also use full attention, initialization forces `max_blocks_per_request` to `0`, and a nonzero value you set is overridden. The manager then logs that the block table is not available because some of the model's attention types do not support kernel block tables.
+Full attention supports kernel block tables, but sliding and linear attention do not. If the model has any sliding or linear attention layers, including hybrid models that also use full attention, initialization forces `max_blocks_per_request` to `0`, and a nonzero value you set is overridden. The manager then logs that the block table is not available because some of the model's attention types do not support kernel block tables.
 
 ### CPU offloading
 
@@ -496,6 +496,21 @@ model = AutoModelForCausalLM.from_pretrained(
 ```
 
 [Prefix caching](#prefix-caching) and the [block table](#block-table) are disabled whenever sliding attention is present, including hybrid models that also have full attention layers.
+
+## Linear attention
+
+Qwen3.5, Qwen3.5-MoE, Qwen3-Next and Granite-4.0-H, which mix full attention and linear attention layers, work with continuous batching. Other models with linear attention layers aren't supported yet. The gated delta net layers of Qwen3.5 and Qwen3-Next, and the Mamba2 layers of Granite-4.0-H, keep fixed-size states per request instead of a KV cache, which `LinearAttentionCacheAllocator` stores in a single block per request. The Mamba2 layers need the [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) package.
+
+```py
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen3.5-4B",
+    attn_implementation="flash_attention_2",
+    device_map="auto",
+    dtype=torch.bfloat16,
+)
+```
+
+These states can't be shared between requests, so [prefix caching](#prefix-caching) and the [block table](#block-table) are disabled. Varlen [CUDA graphs](#cuda-graphs) are turned off as well, because the linear attention kernel reads the sequence lengths on the host, but decode batches still use CUDA graphs.
 
 ## Next steps
 
