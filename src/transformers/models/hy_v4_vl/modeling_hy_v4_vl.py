@@ -1435,7 +1435,6 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
             dtype=input_ids.dtype,
             device=input_ids.device,
         )
-        # One grid per frame, whether the placeholders are contiguous or separated by timestamps.
         if video_grid_thw is not None:
             video_grid_thw = video_grid_thw.cpu()
             self._check_video_layout(input_ids, video_grid_thw)
@@ -1478,7 +1477,7 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
                     )
                     llm_pos_ids_list.append(vision_position_ids)
                     # Key difference: the next token starts after the last frame's block, including the newline column
-                    current_pos = vision_position_ids.max() + 1
+                    current_pos = vision_position_ids.max().item() + 1
                     start_idx += vision_position_ids.shape[1]
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
@@ -1691,17 +1690,15 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
         )
 
     def _check_video_layout(self, input_ids, grid, features=None):
-        # Packed features follow placeholder order. Validate whole clips before splitting them into frames.
-        ids = input_ids.cpu()
-        mask = ids == self.config.video_token_id
+        mask = (input_ids == self.config.video_token_id).cpu()
         positions = mask.nonzero()
-        if grid is None:
-            sizes = [len(clip) for clip in features.pooler_output]
-        else:
+        feature_sizes = [len(clip) for clip in features.pooler_output] if features is not None else None
+        sizes = feature_sizes
+        if grid is not None:
             merge = self.config.vision_config.spatial_merge_size
             grid = grid.tolist()
             sizes = [t * (h // merge) * (w // merge + 1) for t, h, w in grid]
-        if len(positions) != sum(sizes) or any(size <= 0 for size in sizes):
+        if len(positions) != sum(sizes) or any(size <= 0 for size in sizes) or feature_sizes not in (None, sizes):
             raise ValueError("Video placeholders do not match the video features.")
         for i, clip in enumerate(positions.split(sizes)):
             if clip[0, 0] != clip[-1, 0]:
@@ -1709,18 +1706,16 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
             if grid is not None and (clip[:, 1].view(grid[i][0], -1).diff(dim=1) != 1).any():
                 raise ValueError(f"Video {i} has an incomplete frame.")
 
-        # Each delimited span must match one grid, even when mixed with bare placeholders.
         spans = set(itertools.pairwise(itertools.accumulate(sizes, initial=0)))
         counts = mask.flatten().cumsum(0).view_as(mask)
-        starts, ends = ids == self.config.video_start_token_id, ids == self.config.video_end_token_id
-        for row, markers in enumerate(starts | ends):
-            bounds = markers.nonzero().flatten().tolist()
-            if grid is not None and len(bounds) % 2:
-                raise ValueError("Video delimiters must be paired.")
-            for start, end in zip(bounds[::2], bounds[1::2]):
-                span = (counts[row, start].item(), counts[row, end].item())
-                if not (starts[row, start] and ends[row, end] and span in spans):
-                    raise ValueError("Video placeholders cross video boundaries.")
+        starts, ends = input_ids == self.config.video_start_token_id, input_ids == self.config.video_end_token_id
+        bounds = (starts | ends).nonzero().tolist()
+        if grid is not None and len(bounds) % 2:
+            raise ValueError("Video delimiters must be paired.")
+        for (row, start), (other, end) in zip(bounds[::2], bounds[1::2]):
+            span = counts[row, start].item(), counts[other, end].item()
+            if row != other or not starts[row, start] or not ends[other, end] or span not in spans:
+                raise ValueError("Video placeholders cross video boundaries.")
 
 
 @auto_docstring
@@ -1899,12 +1894,15 @@ class HYV4VLForConditionalGeneration(HYV4VLPreTrainedModel, GenerationMixin):
 
     def _prepare_model_inputs(self, inputs, bos_token_id, model_kwargs):
         inputs, name, kwargs = super()._prepare_model_inputs(inputs, bos_token_id, model_kwargs)
-        # Explicit positions bypass get_rope_index. Check the full prompt before chunking can split a frame.
+        # Explicit positions bypass get_rope_index. Validate the uncached prompt before chunking.
         if name == "input_ids" and kwargs.get("position_ids") is not None:
             grid = kwargs.get("video_grid_thw")
             features = (kwargs.get("mm_encoder_outputs") or {}).get("video")
             if grid is not None or features is not None:
-                self.model._check_video_layout(inputs, grid, features)
+                cache, mask = kwargs.get("cache"), kwargs.get("attention_mask")
+                full_prompt = mask is None or mask.shape[1] == inputs.shape[1]
+                start = cache.get_seq_length() if cache is not None and full_prompt else 0
+                self.model._check_video_layout(inputs[:, start:], grid, features)
         return inputs, name, kwargs
 
 

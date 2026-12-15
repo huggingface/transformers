@@ -194,6 +194,16 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
         self.assertEqual(logits.shape, (*inputs["input_ids"].shape, config.text_config.vocab_size))
         self.assertTrue(torch.isfinite(logits).all())
 
+        if image_grid is None:
+            ids = inputs["input_ids"].repeat(1, 2)
+            positions, _ = model.model.get_rope_index(**inputs)
+            positions = torch.cat([positions, positions + positions.max() + 1], dim=-1)
+            media = {key: inputs[key] for key in ("pixel_values_videos", "video_grid_thw")}
+            for video in (media, {"mm_encoder_outputs": {"video": model.get_video_features(**media)}}):
+                cache = model(**inputs, use_cache=True).cache
+                output = model.generate(ids, position_ids=positions, cache=cache, max_new_tokens=1, **video)
+                torch.testing.assert_close(output[:, :-1], ids)
+
     def test_rope_index_with_newline_and_video_frames(self):
         """Each frame is a `(H, W + 1)` block, all three axes start after the previous block."""
         model = HYV4VLModel(self.model_tester.get_config()).to(torch_device)
@@ -210,7 +220,6 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
         torch.testing.assert_close(positions, expected)
         torch.testing.assert_close(deltas, torch.tensor([[-10]], device=torch_device))
 
-        # A text token between the two frames advances the second frame by one on all axes.
         for key in ("input_ids", "attention_mask", "mm_token_type_ids"):
             tokens = inputs[key]
             inputs[key] = torch.cat([tokens[:, :18], tokens[:, -1:], tokens[:, 18:]], dim=1)
@@ -218,7 +227,6 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
         torch.testing.assert_close(split_positions[:, :, 19:], expected[:, :, 18:] + 1)
         torch.testing.assert_close(split_deltas, deltas)
 
-        # Splitting the clip across samples preserves the total token count but is invalid.
         ids = torch.full((2, 6), model.config.video_token_id, device=torch_device)
         with self.assertRaisesRegex(ValueError, "batch boundary"):
             model.get_rope_index(ids, torch.full_like(ids, 2), video_grid_thw=inputs["video_grid_thw"])

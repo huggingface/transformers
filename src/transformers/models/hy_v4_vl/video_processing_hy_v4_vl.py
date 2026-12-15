@@ -53,7 +53,7 @@ class HYV4VLVideoProcessorInitKwargs(VideosKwargs, total=False):
     max_image_size (`dict[str, int]`, *optional*):
         Per-frame pixel-area limit, specified by the `longest_edge` key.
     add_video_timestamps (`bool`, *optional*, defaults to `True`):
-        Whether to prefix each temporal patch in the prompt with its midpoint timestamp in seconds.
+        Prefix each frame with its midpoint in seconds. `False` omits only the timestamp, not the frame delimiters.
     """
 
     patch_size: int
@@ -339,9 +339,8 @@ class HYV4VLVideoProcessor(BaseVideoProcessor):
 
         return num_patches, grid_t, grid_h, grid_w
 
-    def _decode_and_sample_videos(self, videos, **kwargs):
-        videos, metadata = super()._decode_and_sample_videos(videos, **kwargs)
-        # Temporal padding can hide a missing or extra index, so check the sampled frames before patchification.
+    def _decode_and_sample_videos(self, videos, *args, **kwargs):
+        videos, metadata = super()._decode_and_sample_videos(videos, *args, **kwargs)
         metadata = list(metadata)
         for i, (video, meta) in enumerate(zip(videos, metadata)):
             if meta.frames_indices is not None and len(meta.frames_indices) != len(video):

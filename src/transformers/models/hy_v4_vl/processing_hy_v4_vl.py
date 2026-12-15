@@ -21,9 +21,6 @@ from ...processing_utils import MultiModalData, ProcessorMixin
 from ...utils import auto_docstring, logging
 
 
-logger = logging.get_logger(__name__)
-
-
 @auto_docstring
 class HYV4VLProcessor(ProcessorMixin):
     return_mm_token_type_ids = True
@@ -56,12 +53,11 @@ class HYV4VLProcessor(ProcessorMixin):
         if not kwargs.get("add_video_timestamps", self.video_processor.add_video_timestamps):
             return frame * grid_t
 
-        metadata = video_inputs["video_metadata"][video_idx]
+        meta = video_inputs["video_metadata"][video_idx]
         patch_size = kwargs.get("temporal_patch_size") or self.video_processor.temporal_patch_size
-        valid_fps = metadata.fps is not None and metadata.fps > 0
-        times = metadata.timestamps if valid_fps and metadata.frames_indices is not None else []
+        times = meta.timestamps if meta.fps is not None and meta.fps > 0 and meta.frames_indices is not None else []
         if not times or (len(times) + patch_size - 1) // patch_size != grid_t:
-            logger.warning_once("Missing or inconsistent video timing. Using temporal patch indices as timestamps.")
+            logging.get_logger(__name__).warning_once("Invalid video timing. Using temporal patch indices.")
             timestamps = range(grid_t)
         else:
             times.extend([times[-1]] * (-len(times) % patch_size))
@@ -133,8 +129,7 @@ class HYV4VLProcessor(ProcessorMixin):
 
     def _process_videos(self, videos, **kwargs):
         kwargs["return_metadata"] = True
-        processed, replacements = super()._process_videos(videos, **kwargs)
-        return processed, replacements
+        return super()._process_videos(videos, **kwargs)
 
 
 __all__ = ["HYV4VLProcessor"]
