@@ -319,13 +319,6 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
         forward_params = {}
         postprocess_params = {}
 
-        if self.type == "seq2seq_cohere_asr_v2":
-            if chunk_length_s:
-                logger.warning_once("Cohere ASR v2 uses its processor to chunk long audio. Ignoring `chunk_length_s`.")
-            if stride_length_s:
-                raise ValueError("Cohere ASR v2 does not support `stride_length_s`.")
-            chunk_length_s = stride_length_s = None
-
         # Preprocess params
         if chunk_length_s is not None:
             if self.type in ["seq2seq", "seq2seq_whisper"] and not ignore_warning:
