@@ -51,7 +51,6 @@ def packed_gated_delta_rule_forward(
 
     # If some prompts have more than one token, use the varlen path. It is not grapheable.
     if max_length_q != 1:
-
         # Since the varlen path is not grapheable, we can remove the padding sequences here
         cu_seq_lens_q_cpu = cu_seq_lens_q_cpu if cu_seq_lens_q_cpu is not None else cu_seq_lens_q.cpu()
         num_real_sequences = int((cu_seq_lens_q_cpu[:-1] < cu_seq_lens_q_cpu[-1]).sum())
@@ -360,8 +359,8 @@ def gated_delta_rule_decode(
     output = output[:, None].to(dtype)
 
     if output_final_state:
-        states = states.view(-1, k_head_dim, v_head_dim)
-        states.baddbmm_(key.reshape(-1, k_head_dim, 1), delta.view(-1, 1, v_head_dim))
+        # Updates the states in place, without reshaping, because they are already in the correct shape
+        states.view(-1, k_head_dim, v_head_dim).baddbmm_(key.reshape(-1, k_head_dim, 1), delta.view(-1, 1, v_head_dim))
     else:
         states = None
 
