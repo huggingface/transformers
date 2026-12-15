@@ -525,6 +525,16 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
     return mapping[kernel_name]
 
 
+def _kernel_device_from_map(device_map: dict) -> str:
+    for device in device_map.values():
+        if device == "disk":
+            continue
+        device_type = get_device_type(device)
+        if device_type != "cpu":
+            return device_type
+    return "cpu"
+
+
 # NOTE: Add suppressed layers here if they are dynamically added like gguf kernel layers or handled by other engines like vLLM
 @suppress_kernels_logging(
     layers={
@@ -554,11 +564,12 @@ def kernelize(
 
     used_mode = model.kernels_mode if mode is None else mode
     used_kernel_config = model.kernel_config if kernel_config is None else kernel_config
-    # Offloaded parameters may be on "meta", so we infer accelerate's actual executed device from the device map
     if device_map is not None:
-        # Cache for future (re-)kernelizations
-        model._kernels_device = torch.device(next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu"))
-    used_device = get_device_type(getattr(model, "_kernels_device", None) or model.device)
+        used_device = _kernel_device_from_map(device_map)
+    else:
+        used_device = get_device_type(model.device)
+        if used_device == "meta" and getattr(model, "hf_device_map", None):
+            used_device = _kernel_device_from_map(model.hf_device_map)
 
     with keep_accelerate_hooks(model):
         if used_kernel_config is not None:

@@ -3878,6 +3878,8 @@ class PreTrainedModel(
     ):
         """
         Set whether or not to use the `kernels` library to kernelize some layers of the model.
+        After moving the model to another device, call `model.set_use_kernels(True)` to refresh the kernel selection.
+
         Args:
             use_kernels (`bool`):
                 Whether or not to use the `kernels` library to kernelize some layers of the model.
@@ -3887,7 +3889,7 @@ class PreTrainedModel(
                 The mode that should be applied during `kernelize`. Optional, defaults to either training or inference mode
                 based on the internal `training` flag.
             device_map (`dict`, *optional*):
-                The resolved device map used to infer and cache the execution device when parameters are offloaded.
+                The resolved device map used to infer the execution device during model loading.
             local_files_only (`bool`, *optional*, defaults to `False`):
                 Whether or not to fall back to the PyTorch implementation, as in offline mode, if the kernels can't
                 be loaded.

@@ -521,6 +521,30 @@ class TestKernelUtilities(TestCasePlus):
         for s in invalid:
             self.assertFalse(is_kernel(s))
 
+    def test_kernelize_uses_current_device_after_move(self):
+        model = torch.nn.Module()
+        model.kernel_config = None
+        model.device = torch.device("cpu")
+
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize") as kernelize:
+            hub_kernels_pkg.kernelize(model, mode=Mode.INFERENCE, device_map={"": "cpu"})
+            self.assertEqual(kernelize.call_args.kwargs["device"], "cpu")
+
+            model.device = MagicMock(type="cuda")
+            hub_kernels_pkg.kernelize(model, mode=Mode.INFERENCE)
+            self.assertEqual(kernelize.call_args.kwargs["device"], get_device_type("cuda"))
+
+    def test_kernelize_uses_device_map_for_offloaded_model(self):
+        model = torch.nn.Module()
+        model.kernel_config = None
+        model.device = torch.device("meta")
+        model.hf_device_map = {"embed_tokens": "cpu", "layers": "cuda:0"}
+
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize") as kernelize:
+            hub_kernels_pkg.kernelize(model, mode=Mode.INFERENCE)
+
+        self.assertEqual(kernelize.call_args.kwargs["device"], get_device_type("cuda"))
+
     @require_accelerate
     def test_kernelize_keeps_accelerate_hooks(self):
         from accelerate.hooks import ModelHook, add_hook_to_module
