@@ -456,6 +456,7 @@ print(transcription)
 
 [[autodoc]] VibeVoiceAsrModel
     - forward
+    - get_audio_embeds
 
 ## VibeVoiceAsrForConditionalGeneration
 

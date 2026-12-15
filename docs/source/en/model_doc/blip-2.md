@@ -93,6 +93,7 @@ If you're interested in submitting a resource to be included here, please feel f
     - forward
     - get_text_features
     - get_image_features
+    - get_image_embeds
     - get_qformer_features
 
 ## Blip2ForConditionalGeneration

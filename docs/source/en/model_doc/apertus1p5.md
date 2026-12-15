@@ -117,6 +117,8 @@ print(processor.decode(generated[0, inputs["input_ids"].shape[1] :], skip_specia
 
 [[autodoc]] Apertus1p5Model
     - forward
+    - get_image_embeds
+    - get_audio_embeds
 
 ## Apertus1p5ForConditionalGeneration
 

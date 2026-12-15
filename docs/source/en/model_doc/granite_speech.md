@@ -167,6 +167,7 @@ for i, transcription in enumerate(transcriptions):
 
 [[autodoc]] GraniteSpeechModel
     - forward
+    - get_audio_embeds
 
 ## GraniteSpeechForConditionalGeneration
 

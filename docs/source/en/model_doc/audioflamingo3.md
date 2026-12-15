@@ -459,6 +459,7 @@ are forwarded, so you can tweak padding or tensor formats just like when calling
 
 [[autodoc]] AudioFlamingo3Model
     - forward
+    - get_audio_embeds
 
 ## AudioFlamingo3ForConditionalGeneration
 
