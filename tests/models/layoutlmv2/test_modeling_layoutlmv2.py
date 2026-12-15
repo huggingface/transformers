@@ -30,6 +30,7 @@ from ..._helpers import ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -268,7 +269,7 @@ class LayoutLMv2ModelTester:
 @require_non_xpu
 @require_torch
 @require_detectron2
-class LayoutLMv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class LayoutLMv2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     test_mismatched_shapes = False
 
     all_model_classes = (

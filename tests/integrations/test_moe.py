@@ -214,6 +214,18 @@ class AutoExpertsTest(unittest.TestCase):
         with patch("transformers.integrations.moe.is_cuda_stream_capturing", return_value=True):
             self.assertEqual(self.best("cuda", num_tokens=4, dtype=torch.float32), "batched_mm")
 
+    def test_missing_memory_properties_runs_grouped_mm(self):
+        # torch < 2.10 exposes neither the memory clock nor the bus width
+        for device_type in ("cuda", "rocm"):
+            with (
+                self.subTest(device_type=device_type),
+                patch("transformers.integrations.moe.get_device_type", return_value=device_type),
+                patch("torch.cuda.get_device_properties", return_value=types.SimpleNamespace()),
+                patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+                torch.no_grad(),
+            ):
+                self.assertEqual(self.best("meta", num_tokens=1), "grouped_mm")
+
     def test_xpu_decode_runs_batched_mm(self):
         # XPU reports its memory clock in MHz: read as kHz, the bandwidth would be 1000x too low to ever copy experts
         properties = types.SimpleNamespace(memory_clock_rate=2375, memory_bus_width=192)

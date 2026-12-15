@@ -23,6 +23,7 @@ from ..._helpers import ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -270,7 +271,7 @@ class BrosModelTester:
 
 
 @require_torch
-class BrosModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class BrosModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     test_mismatched_shapes = False
 
     all_model_classes = (

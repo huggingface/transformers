@@ -350,7 +350,8 @@ class AssistedCandidateGenerator(CandidateGenerator):
 
     @property
     def num_drafting_tokens(self):
-        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
+        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration. Note that with a
+        `num_assistant_tokens_schedule`, this value can dynamically evolve during drafted generation."""
         return self.num_assistant_tokens
 
 
@@ -1435,7 +1436,8 @@ class MTPCandidateGenerator(CandidateGenerator):
 
         # Create the mtp cache and allow it to keep its past before we crop it
         self.mtp_cache = MtpCache(config=main_model.config.get_mtp_config())
-        self.mtp_cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens)
+        # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token
+        self.mtp_cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens + 1)
 
         # Save those to know how to decode mtp tokens
         self.do_sample = generation_config.do_sample
@@ -1589,7 +1591,8 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
 
         # Prepare a cache for the assistant, and activate the past recording
         self.cache = DFlashCache(config=self.assistant_model.config)
-        self.cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens)
+        # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token
+        self.cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens + 1)
 
         # Save those to allow logits manipulations
         self.do_sample = generation_config.do_sample
