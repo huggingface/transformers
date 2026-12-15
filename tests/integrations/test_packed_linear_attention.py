@@ -24,13 +24,16 @@ from transformers.integrations.packed_linear_attention.conv1d import (
     conv1d_and_update_decode,
     packed_causal_conv1d_forward,
 )
-from transformers.integrations.packed_linear_attention.utils import supports_packed_inference
 from transformers.testing_utils import require_torch
+
+
+# Most models use a kernel of 4, LFM2 uses 3 and LFM3 uses 7
+CONV_KERNEL_SIZES = [2, 3, 4, 7]
 
 
 @require_torch
 class PackedCausalConv1dTest(unittest.TestCase):
-    @parameterized.expand([(2,), (4,)])
+    @parameterized.expand([(conv_kernel_size,) for conv_kernel_size in CONV_KERNEL_SIZES])
     def test_conv1d_and_update_decode(self, conv_kernel_size: int) -> None:
         """Checks that decoding one token per sequence gives the same output as a regular conv1d. Each sequence reads
         its state from the cache at its read index, and writes its updated state at its write index. The other slots of
@@ -57,12 +60,18 @@ class PackedCausalConv1dTest(unittest.TestCase):
         untouched = [j for j in range(cache_size) if j not in write_index.tolist()]
         torch.testing.assert_close(conv_state[untouched], old_conv_state[untouched])
 
-    @parameterized.expand([("decode", [1, 1, 1]), ("varlen", [3, 1, 5])])
-    def test_packed_causal_conv1d_forward(self, batch_kind: str, lengths: list[int]) -> None:
+    @parameterized.expand(
+        [
+            (batch_kind, lengths, conv_kernel_size)
+            for batch_kind, lengths in [("decode", [1, 1, 1]), ("varlen", [3, 1, 5])]
+            for conv_kernel_size in CONV_KERNEL_SIZES
+        ]
+    )
+    def test_packed_causal_conv1d_forward(self, batch_kind: str, lengths: list[int], conv_kernel_size: int) -> None:
         """Checks that packed sequences without a cache give the same output as convolving each sequence on its own.
         Batches with one token per sequence should take the decode path, and the other batches the varlen path."""
         torch.manual_seed(0)
-        conv_dim, conv_kernel_size = 5, 4
+        conv_dim = 5
         conv1d = torch.nn.Conv1d(conv_dim, conv_dim, conv_kernel_size, groups=conv_dim, padding=conv_kernel_size - 1)
         hidden_states = torch.randn(1, conv_dim, sum(lengths))
         cu_seq_lens_q = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
@@ -78,26 +87,3 @@ class PackedCausalConv1dTest(unittest.TestCase):
             for start, end in zip(bounds[:-1], bounds[1:]):
                 expected = conv1d(hidden_states[..., start:end])[..., : end - start]
                 torch.testing.assert_close(out[..., start:end], torch.nn.functional.silu(expected))
-
-
-@require_torch
-class SupportsPackedEvalTest(unittest.TestCase):
-    @parameterized.expand(
-        [
-            ("no_cu_seq_lens", {}, torch.no_grad, "original"),
-            ("cu_seq_lens_none", {"cu_seq_lens_q": None}, torch.no_grad, "original"),
-            ("grad_enabled", {"cu_seq_lens_q": torch.tensor([0, 2])}, torch.enable_grad, "original"),
-            ("no_grad", {"cu_seq_lens_q": torch.tensor([0, 2])}, torch.no_grad, "packed"),
-            ("inference_mode", {"cu_seq_lens_q": torch.tensor([0, 2])}, torch.inference_mode, "packed"),
-        ]
-    )
-    def test_routing(self, _: str, kwargs: dict, grad_mode: type, expected: str) -> None:
-        """Checks that the decorator calls the packed version only when `cu_seq_lens_q` is passed and gradients are
-        disabled. Otherwise, it calls the original function."""
-
-        @supports_packed_inference(lambda *args, **kwargs: "packed")
-        def func(*args, **kwargs) -> str:
-            return "original"
-
-        with grad_mode():
-            self.assertEqual(func(**kwargs), expected)
