@@ -21,7 +21,6 @@ from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
 from .... import initialization as init
 from ....activations import ACT2FN
-from ....masking_utils import create_bidirectional_mask
 from ....modeling_layers import GradientCheckpointingLayer
 from ....modeling_outputs import (
     BaseModelOutputWithCrossAttentions,
@@ -53,7 +52,7 @@ def load_cuda_kernels():
     global mra_cuda_kernel
     if not is_kernels_available():
         raise ImportError("kernels is not installed, please install it with `pip install kernels`")
-    from ...integrations.hub_kernels import get_kernel
+    from ....integrations.hub_kernels import get_kernel
 
     mra_cuda_kernel = get_kernel("kernels-community/mra", version=1)
 
@@ -567,7 +566,10 @@ class MraSelfAttention(nn.Module):
         )
 
         # revert changes made by float mask
-        attention_mask = 1.0 + attention_mask / 10000.0
+        if attention_mask.ndim == 4 and attention_mask.is_floating_point():
+            # (B, 1, Q, K) additive -> (B, K) with 1 = real-token, 0 = pad
+            attention_mask = (attention_mask[:, 0, -1, :] == 0).int()
+
         attention_mask = (
             attention_mask.squeeze()
             .repeat(1, self.num_attention_heads, 1)
@@ -780,7 +782,6 @@ class MraPreTrainedModel(PreTrainedModel):
     base_model_prefix = "mra"
     supports_gradient_checkpointing = True
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -793,7 +794,7 @@ class MraPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class MraModel(MraPreTrainedModel):
-    def __init__(self, config):
+    def __init__(self, config: MraConfig):
         super().__init__(config)
         self.config = config
 
@@ -857,14 +858,6 @@ class MraModel(MraPreTrainedModel):
             inputs_embeds=inputs_embeds,
         )
 
-        attention_mask = create_bidirectional_mask(
-            config=self.config,
-            inputs_embeds=embedding_output[:, 0:1, :],  # Force q_len == 1
-            attention_mask=attention_mask,
-            # Always materialize the mask; the encoder below consumes it as a tensor.
-            allow_is_bidirectional_skip=False,
-        )
-
         encoder_outputs = self.encoder(
             embedding_output,
             attention_mask=attention_mask,
@@ -891,7 +884,7 @@ class MraForMaskedLM(MraPreTrainedModel):
         "cls.predictions.decoder.weight": "mra.embeddings.word_embeddings.weight",
     }
 
-    def __init__(self, config):
+    def __init__(self, config: MraConfig):
         super().__init__(config)
 
         self.mra = MraModel(config)
@@ -980,7 +973,7 @@ class MraClassificationHead(nn.Module):
     """
 )
 class MraForSequenceClassification(MraPreTrainedModel):
-    def __init__(self, config):
+    def __init__(self, config: MraConfig):
         super().__init__(config)
         self.num_labels = config.num_labels
         self.mra = MraModel(config)
@@ -1053,7 +1046,7 @@ class MraForSequenceClassification(MraPreTrainedModel):
 
 @auto_docstring
 class MraForMultipleChoice(MraPreTrainedModel):
-    def __init__(self, config):
+    def __init__(self, config: MraConfig):
         super().__init__(config)
 
         self.mra = MraModel(config)
@@ -1097,7 +1090,7 @@ class MraForMultipleChoice(MraPreTrainedModel):
             config.max_position_embeddings - 1]`.
 
             [What are position IDs?](../glossary#position-ids)
-        inputs_embeds (`torch.FloatTensor` of shape `(batch_size, num_choices, sequence_length, hidden_size)`, *optional*):
+        inputs_embeds (`torch.Tensor` of shape `(batch_size, num_choices, sequence_length, hidden_size)`, *optional*):
             Optionally, instead of passing `input_ids` you can choose to directly pass an embedded representation. This
             is useful if you want more control over how to convert *input_ids* indices into associated vectors than the
             model's internal embedding lookup matrix.
@@ -1152,7 +1145,7 @@ class MraForMultipleChoice(MraPreTrainedModel):
 
 @auto_docstring
 class MraForTokenClassification(MraPreTrainedModel):
-    def __init__(self, config):
+    def __init__(self, config: MraConfig):
         super().__init__(config)
         self.num_labels = config.num_labels
 
@@ -1221,7 +1214,7 @@ class MraForTokenClassification(MraPreTrainedModel):
 
 @auto_docstring
 class MraForQuestionAnswering(MraPreTrainedModel):
-    def __init__(self, config):
+    def __init__(self, config: MraConfig):
         super().__init__(config)
 
         config.num_labels = 2

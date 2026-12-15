@@ -15,8 +15,6 @@
 
 import unittest
 
-import pytest
-
 from transformers import is_torch_available
 from transformers.testing_utils import (
     Expectations,
@@ -27,6 +25,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -45,13 +44,8 @@ class GraniteSWAModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GraniteSWAModelTest(CausalLMModelTest, unittest.TestCase):
+class GraniteSWAModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = GraniteSWAModelTester
-
-    @pytest.mark.generate
-    @unittest.skip("GraniteSWA does not support QuantizedCache as it uses sliding_attention layers")
-    def test_generate_with_quant_cache(self):
-        pass
 
 
 @slow

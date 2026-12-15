@@ -24,11 +24,11 @@ from ....image_utils import (
     SizeDict,
 )
 from ....processing_utils import ImagesKwargs, Unpack
-from ....utils import TensorType, auto_docstring, logging, requires_backends
+from ....utils import TensorType, auto_docstring, logging
 
 
 if TYPE_CHECKING:
-    from ...modeling_outputs import DepthEstimatorOutput
+    from ....modeling_outputs import DepthEstimatorOutput
 
 import torch
 from torchvision.transforms.v2 import functional as tvF
@@ -132,7 +132,6 @@ class GLPNImageProcessor(TorchvisionBackend):
         Convert raw model outputs to final depth predictions.
         Only supports PyTorch.
         """
-        requires_backends(self, "torch")
         predicted_depth = outputs.predicted_depth
         if target_sizes is not None and len(predicted_depth) != len(target_sizes):
             raise ValueError(

@@ -21,8 +21,9 @@ from transformers.models.lightglue.configuration_lightglue import LightGlueConfi
 from transformers.testing_utils import get_device_properties, require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -133,7 +134,9 @@ class LightGlueModelTest(ModelTesterMixin, unittest.TestCase):
 
     def setUp(self):
         self.model_tester = LightGlueModelTester(self)
-        self.config_tester = ConfigTester(self, config_class=LightGlueConfig, has_text_modality=False, hidden_size=32)
+        self.config_tester = ConfigTester(
+            self, config_class=LightGlueConfig, has_text_modality=False, desciptor_dim=32
+        )
 
     def test_config(self):
         self.config_tester.create_and_test_config_to_json_string()

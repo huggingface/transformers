@@ -30,6 +30,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -52,12 +53,12 @@ if is_torch_available():
         def forward(
             self,
             input_ids: torch.LongTensor = None,
-        ) -> torch.FloatTensor:
+        ) -> torch.Tensor:
             return self.model.forward(
                 input_ids=input_ids,
                 use_cache=True,
                 return_dict=True,
-                past_key_values=self.cache,
+                cache=self.cache,
             ).logits
 
         @torch.no_grad()
@@ -92,8 +93,7 @@ class PhimoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class PhimoeModelTest(CausalLMModelTest, unittest.TestCase):
-    test_all_params_have_gradient = False
+class PhimoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = PhimoeModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79292/workflows/fa2ba644-8953-44a6-8f67-ccd69ca6a476/jobs/1012905

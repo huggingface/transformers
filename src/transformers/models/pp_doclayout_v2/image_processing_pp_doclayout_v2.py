@@ -96,7 +96,7 @@ class PPDocLayoutV2ImageProcessor(TorchvisionBackend):
         and determines the order sequences by ranking the votes derived from the scores.
 
         Args:
-            order_logits (`torch.FloatTensor` of shape `(batch_size, num_queries, num_queries)`):
+            order_logits (`torch.Tensor` of shape `(batch_size, num_queries, num_queries)`):
                 Stacked order logits.
 
         Returns:
@@ -118,9 +118,6 @@ class PPDocLayoutV2ImageProcessor(TorchvisionBackend):
         order_seq.scatter_(1, order_pointers, ranks)
 
         return order_seq
-
-    def extract_custom_vertices(self):
-        raise AttributeError("Not needed for PPDocLayoutV2")
 
     def post_process_object_detection(
         self,

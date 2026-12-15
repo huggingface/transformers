@@ -34,16 +34,28 @@ from transformers.testing_utils import (
     HfDoctestModule,
     HfDocTestParser,
     get_cpu_ram_total_gib,
+    install_ci_source_deps_tracker,
     is_torch_available,
     patch_psutil_cpu_memory,
     patch_testing_methods_to_collect_info,
     patch_torch_compile_force_graph,
+    record_ci_source_deps_by_file,
+    record_ci_source_deps_chains,
+    scan_preloaded_test_module_deps,
+    scoped_non_kernels_class,
+    set_ci_collecting_file,
+    set_ci_deps_phase,
+    write_ci_module_graph,
 )
 from transformers.utils import enable_tf32
 from transformers.utils.network_logging import register_network_debug_plugin
 
 
 _ci_fallback_cache_dir = None
+# Repos that already fell back to `_ci_fallback_cache_dir` in this process. Later lookups for
+# them must go to the tmp cache first: their files are not in the read-only shared cache, so
+# e.g. a `local_files_only=True` reload would otherwise fail to find them.
+_ci_fallback_repo_ids = set()
 # Directory holding one append-only file per process recording the repo/file id for every
 # call retried through the read-only cache fallback. A directory (rather than an in-memory
 # list) is used so the count survives `pytest-xdist`: tests run in worker subprocesses, but
@@ -122,8 +134,28 @@ def _with_tmpdir_cache_fallback(fn):
     `HF_XET_CACHE` is still redirected too, as a belt-and-suspenders measure.
     """
 
+    def call_with_fallback_cache(args, kwargs):
+        import huggingface_hub.constants as hf_constants
+
+        with (
+            mock.patch.object(hf_constants, "HF_HUB_DISABLE_XET", True),
+            mock.patch.dict(os.environ, {"HF_HUB_DISABLE_XET": "1"}),
+            mock.patch.object(hf_constants, "HF_XET_CACHE", _ci_fallback_cache_dir),
+            mock.patch.dict(os.environ, {"HF_XET_CACHE": _ci_fallback_cache_dir}),
+        ):
+            return fn(*args, **{**kwargs, "cache_dir": _ci_fallback_cache_dir})
+
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        # `cached_files` names it `path_or_repo_id`; `hf_hub_download` names it `repo_id`.
+        repo_id = str(kwargs.get("path_or_repo_id") or kwargs.get("repo_id") or (args[0] if args else "?"))
+        if repo_id in _ci_fallback_repo_ids and kwargs.get("cache_dir") is None:
+            try:
+                return call_with_fallback_cache(args, kwargs)
+            except (OSError, RuntimeError):
+                # The repo may be split across both caches (only some files were new); fall
+                # through to the shared cache, which retries via the tmp dir again on EROFS.
+                pass
         try:
             return fn(*args, **kwargs)
         except (OSError, RuntimeError) as e:
@@ -132,9 +164,8 @@ def _with_tmpdir_cache_fallback(fn):
             global _ci_fallback_cache_dir
             if _ci_fallback_cache_dir is None:
                 _ci_fallback_cache_dir = tempfile.mkdtemp(prefix="ci_fallback_tmpdir_cache_dir_")
-            # `cached_files` names it `path_or_repo_id`; `hf_hub_download` names it `repo_id`.
-            repo_id = kwargs.get("path_or_repo_id") or kwargs.get("repo_id") or (args[0] if args else "?")
-            _record_fallback_event(str(repo_id))
+            _ci_fallback_repo_ids.add(repo_id)
+            _record_fallback_event(repo_id)
             # Emit a marker as well; captured per-test by pytest, but the guaranteed-visible
             # count is reported in `pytest_terminal_summary` at the end of the run.
             print(
@@ -143,16 +174,28 @@ def _with_tmpdir_cache_fallback(fn):
                 file=sys.stderr,
                 flush=True,
             )
-            import huggingface_hub.constants as hf_constants
+            return call_with_fallback_cache(args, kwargs)
 
-            with (
-                mock.patch.object(hf_constants, "HF_HUB_DISABLE_XET", True),
-                mock.patch.dict(os.environ, {"HF_HUB_DISABLE_XET": "1"}),
-                mock.patch.object(hf_constants, "HF_XET_CACHE", _ci_fallback_cache_dir),
-                mock.patch.dict(os.environ, {"HF_XET_CACHE": _ci_fallback_cache_dir}),
-            ):
-                return fn(*args, **{**kwargs, "cache_dir": _ci_fallback_cache_dir})
+    return wrapper
 
+
+def _with_fallback_cache_revision(resolve_revision):
+    """Decorator for `HfApi.resolve_revision` that resolves repos which already fell back
+    against `_ci_fallback_cache_dir`.
+
+    `from_pretrained` resolves the revision once before downloading anything. Offline (e.g.
+    `local_files_only=True`), it reads `refs/<revision>` from the cache, and the read-only shared
+    cache may point to an older commit than the one the fallback downloaded into the tmp cache,
+    so the tmp cache lookups would then miss.
+    """
+
+    @functools.wraps(resolve_revision)
+    def wrapper(self, repo_id, *args, **kwargs):
+        if repo_id in _ci_fallback_repo_ids and kwargs.get("cache_dir") is None:
+            kwargs = {**kwargs, "cache_dir": _ci_fallback_cache_dir}
+        return resolve_revision(self, repo_id, *args, **kwargs)
+
+    wrapper._ci_fallback_wrapped = True
     return wrapper
 
 
@@ -214,19 +257,28 @@ sys.path.insert(1, git_repo_path)
 warnings.simplefilter(action="ignore", category=FutureWarning)
 
 
-def pytest_configure(config):
-    # Shared directory for the read-only cache fallback events. The controller creates it and
-    # exports the path; xdist workers (spawned later) inherit the env var and write into the
-    # same directory, so `pytest_terminal_summary` on the controller can aggregate all of them.
+def install_ci_cache_fallback():
+    """Install the read-only cache fallback (`_with_tmpdir_cache_fallback`) in the current process.
+
+    Called by `pytest_configure`, and by every process a test starts that does not run this conftest, e.g. the
+    ranks of `run_distributed` (`tests/distributed_testing_utils.py`): without it, their downloads of a repo missing
+    from the read-only shared cache fail with EROFS.
+    """
+    # processes started by a test inherit the events directory exported by `pytest_configure`
     global _ci_fallback_events_dir
-    _ci_fallback_events_dir = os.environ.get("CI_FALLBACK_EVENTS_DIR")
     if _ci_fallback_events_dir is None:
-        _ci_fallback_events_dir = tempfile.mkdtemp(prefix="ci_fallback_events_")
-        os.environ["CI_FALLBACK_EVENTS_DIR"] = _ci_fallback_events_dir
+        _ci_fallback_events_dir = os.environ.get("CI_FALLBACK_EVENTS_DIR")
 
     import transformers.utils.hub as _hub
 
     _hub.cached_files = _with_tmpdir_cache_fallback(_hub.cached_files)
+
+    # `transformers.utils.hub.resolve_revision` is imported by name in many modules, but all of
+    # them go through `HfApi.resolve_revision`, so patch the method once.
+    from huggingface_hub import HfApi
+
+    if not getattr(HfApi.resolve_revision, "_ci_fallback_wrapped", False):
+        HfApi.resolve_revision = _with_fallback_cache_revision(HfApi.resolve_revision)
 
     # `cached_files` is transformers' entry point, but libraries such as PEFT call
     # `huggingface_hub.hf_hub_download` directly (e.g. PeftConfig.from_pretrained fetching
@@ -278,6 +330,19 @@ def pytest_configure(config):
             _wrapped_snapshot_download._ci_fallback_wrapped = True
             _snapshot_download_mod.snapshot_download = _wrapped_snapshot_download
 
+
+def pytest_configure(config):
+    # Shared directory for the read-only cache fallback events. The controller creates it and
+    # exports the path; xdist workers (spawned later) inherit the env var and write into the
+    # same directory, so `pytest_terminal_summary` on the controller can aggregate all of them.
+    global _ci_fallback_events_dir
+    _ci_fallback_events_dir = os.environ.get("CI_FALLBACK_EVENTS_DIR")
+    if _ci_fallback_events_dir is None:
+        _ci_fallback_events_dir = tempfile.mkdtemp(prefix="ci_fallback_events_")
+        os.environ["CI_FALLBACK_EVENTS_DIR"] = _ci_fallback_events_dir
+
+    install_ci_cache_fallback()
+
     config.addinivalue_line("markers", "slow: mark test as slow")
     config.addinivalue_line("markers", "is_pipeline_test: mark test to run only when pipelines are tested")
     config.addinivalue_line("markers", "is_staging_test: mark test to run only in the staging environment")
@@ -300,6 +365,13 @@ def pytest_configure(config):
 
     os.environ["DISABLE_SAFETENSORS_CONVERSION"] = "true"
     register_network_debug_plugin(config)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pycollect_makeitem(collector, name, obj):
+    # Disable any kernels usage on integration tests
+    if isinstance(obj, type) and "integration" in name.lower():
+        scoped_non_kernels_class(obj)
 
 
 def pytest_collection_modifyitems(items):
@@ -342,10 +414,49 @@ def pytest_terminal_summary(terminalreporter):
         pytest_terminal_summary_main(terminalreporter, id=make_reports)
 
 
+def pytest_sessionstart(session):
+    install_ci_source_deps_tracker()
+
+
+def pytest_collection(session):
+    set_ci_deps_phase("collection")
+
+
+def pytest_collectstart(collector):
+    if isinstance(collector, pytest.Module):
+        # collector.nodeid is already repo-relative (e.g. "tests/models/clip/test_processing_clip.py")
+        set_ci_collecting_file(collector.nodeid)
+        # If the module was pre-loaded as a side-effect of another test file's module-level
+        # import (e.g. test_modeling_auto imports test_modeling_bert at the top level), its
+        # body already ran under a different collecting_file context. Scan its __dict__ now
+        # that the correct context is set, so we still capture its transformers deps.
+        scan_preloaded_test_module_deps(collector.nodeid)
+
+
+def pytest_collection_finish(session):
+    set_ci_deps_phase("post_collection")
+    set_ci_collecting_file(None)
+
+
+def pytest_runtest_setup(item):
+    set_ci_deps_phase("setup", item.nodeid)
+
+
+def pytest_runtest_call(item):
+    set_ci_deps_phase("test", item.nodeid)
+
+
+def pytest_runtest_teardown(item):
+    set_ci_deps_phase("teardown", item.nodeid)
+
+
 def pytest_sessionfinish(session, exitstatus):
     # If no tests are collected, pytest exists with code 5, which makes the CI fail.
     if exitstatus == 5:
         session.exitstatus = 0
+    record_ci_source_deps_by_file()
+    record_ci_source_deps_chains()
+    write_ci_module_graph()
 
 
 # Doctest custom flag to ignore output.
@@ -382,6 +493,9 @@ if is_torch_available():
     # The flag below controls whether to allow TF32 on cuDNN. This flag defaults to True.
     # We set it to `False` for CI. See https://github.com/pytorch/pytorch/issues/157274#issuecomment-3090791615
     enable_tf32(False)
+
+    # some backends (e.g. TPU) ignore `fp32_precision` and default to reduced-precision matmuls
+    torch.set_float32_matmul_precision("highest")
 
     # This is necessary to make several `test_batching_equivalence` pass (within the tolerance `1e-5`)
     if hasattr(torch.backends.cudnn, "conv") and hasattr(torch.backends.cudnn.conv, "fp32_precision"):

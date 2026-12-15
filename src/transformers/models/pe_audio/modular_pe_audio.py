@@ -24,7 +24,7 @@ from ...masking_utils import create_bidirectional_mask
 from ...modeling_outputs import BaseModelOutputWithPooling, MaskedLMOutput
 from ...utils import ModelOutput, auto_docstring, can_return_tuple
 from ...utils.generic import merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from ..auto import AutoModel
 from ..dac.modeling_dac import DacEncoder, DacEncoderBlock, Snake1d
 from ..pe_audio_video.modeling_pe_audio_video import (
@@ -78,7 +78,6 @@ class PeAudioPreTrainedModel(PeAudioVideoPreTrainedModel):
     base_model_prefix = "audio_model"
     _no_split_modules = ["PeAudioEncoderLayer", "TimmWrapperForImageClassification"]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, nn.Conv1d):
@@ -100,16 +99,16 @@ class PeAudioPreTrainedModel(PeAudioVideoPreTrainedModel):
 @dataclass
 class PeAudioEncoderOutput(BaseModelOutputWithPooling):
     r"""
-    codec_features (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
+    codec_features (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
         Features extracted from the codec encoder, used as intermediate representations before the main encoder
         processing.
-    output_mask (`tuple(torch.FloatTensor)`, *optional*):
-        Tuple of `torch.FloatTensor` masks corresponding to the encoder outputs, used to avoid performing attention
+    output_mask (`tuple(torch.Tensor)`, *optional*):
+        Tuple of `torch.Tensor` masks corresponding to the encoder outputs, used to avoid performing attention
         on padded regions.
     """
 
-    codec_features: torch.FloatTensor | None = None
-    output_mask: tuple[torch.FloatTensor] | None = None
+    codec_features: torch.Tensor | None = None
+    output_mask: tuple[torch.Tensor] | None = None
 
 
 # TODO: add the capture of codec features?
@@ -178,14 +177,14 @@ class PeAudioEncoder(PeAudioVideoEncoder):
 @dataclass
 class PeAudioOutput(ModelOutput):
     r"""
-    loss (`torch.FloatTensor` of shape `(1,)`, *optional*):
+    loss (`torch.Tensor` of shape `(1,)`, *optional*):
         Contrastive loss computed between audio and text representations.
-    logits_audio_text (`torch.FloatTensor` of shape `(batch_size, batch_size)`, *optional*):
+    logits_audio_text (`torch.Tensor` of shape `(batch_size, batch_size)`, *optional*):
         Similarity logits between audio and text embeddings. [`PeAudioFrameLevelModel`] returns per-frame logits of
         shape `(batch_size, batch_size, sequence_length)` instead.
-    text_audio_embeds (`torch.FloatTensor` of shape `(batch_size, hidden_size)`, *optional*):
+    text_audio_embeds (`torch.Tensor` of shape `(batch_size, hidden_size)`, *optional*):
         Text embeddings projected to the audio-text space.
-    audio_embeds (`torch.FloatTensor` of shape `(batch_size, hidden_size)`, *optional*):
+    audio_embeds (`torch.Tensor` of shape `(batch_size, hidden_size)`, *optional*):
         Audio embeddings projected to the audio-text space. [`PeAudioFrameLevelModel`] returns per-frame embeddings of
         shape `(batch_size, sequence_length, hidden_size)` instead.
     text_outputs (`BaseModelOutputWithPooling`, *optional*):
@@ -194,10 +193,10 @@ class PeAudioOutput(ModelOutput):
         Model outputs for the audio encoder, including last hidden state and pooled output.
     """
 
-    loss: torch.FloatTensor | None = None
-    logits_audio_text: torch.FloatTensor | None = None
-    text_audio_embeds: torch.FloatTensor | None = None
-    audio_embeds: torch.FloatTensor | None = None
+    loss: torch.Tensor | None = None
+    logits_audio_text: torch.Tensor | None = None
+    text_audio_embeds: torch.Tensor | None = None
+    audio_embeds: torch.Tensor | None = None
     text_outputs: BaseModelOutputWithPooling = None
     audio_outputs: BaseModelOutputWithPooling = None
 
@@ -241,6 +240,7 @@ class PeAudioModel(PeAudioPreTrainedModel):
         return self.audio_head(audio_embeds)
 
     @can_return_tuple
+    @select_hidden_states(lambda self: -1)
     @auto_docstring
     def forward(
         self,
@@ -264,7 +264,6 @@ class PeAudioModel(PeAudioPreTrainedModel):
             input_values=input_values, padding_mask=padding_mask, **kwargs
         )
 
-        kwargs["output_hidden_states"] = True
         text_outputs: MaskedLMOutput = self.text_model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
 
         audio_embeds = audio_outputs.pooler_output
@@ -308,6 +307,7 @@ class PeAudioFrameLevelModel(PeAudioModel):
         return audio_embeds
 
     @can_return_tuple
+    @select_hidden_states(lambda self: -1)
     @auto_docstring
     def forward(
         self,
@@ -330,7 +330,6 @@ class PeAudioFrameLevelModel(PeAudioModel):
         audio_outputs: BaseModelOutputWithPooling = self.audio_encoder(
             input_values=input_values, padding_mask=padding_mask, **kwargs
         )
-        kwargs["output_hidden_states"] = True
         text_outputs: MaskedLMOutput = self.text_model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
 
         audio_embeds = audio_outputs.last_hidden_state

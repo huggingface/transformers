@@ -20,9 +20,7 @@ rendered properly in your Markdown viewer.
 
 <Tip warning={true}>
 
-This model is in maintenance mode only, we don't accept any new PRs changing its code.
-If you run into any issues running this model, please reinstall the last version that supported this model: v5.17.0.
-You can do so by running the following command: `pip install -U transformers==5.17.0`.
+This model is in maintenance mode. If you run into an issue, you can use Transformers v5.27.1 with `pip install transformers==5.27.1`.
 
 </Tip>
 
@@ -63,14 +61,6 @@ The example below uses [bitsandbytes](../quantization/bitsandbytes) to only quan
 
 ```python
 # pip install bitsandbytes
-
-<Tip warning={true}>
-
-This model is in maintenance mode only, we don't accept any new PRs changing its code.
-If you run into any issues running this model, please reinstall the last version that supported this model: v5.17.0.
-You can do so by running the following command: `pip install -U transformers==5.17.0`.
-
-</Tip>
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, BitsAndBytesConfig
 
 

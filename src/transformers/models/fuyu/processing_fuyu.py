@@ -31,6 +31,7 @@ from ...processing_utils import (
 )
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
 from ...utils import auto_docstring, is_torch_available, logging, requires_backends
+from ...utils.deprecation import deprecate_attr
 from ...utils.import_utils import requires
 
 
@@ -51,15 +52,6 @@ TOKEN_BBOX_CLOSE_STRING = "<0x01>"  # </bbox>
 TOKEN_POINT_OPEN_STRING = "<0x02>"  # <point>
 TOKEN_POINT_CLOSE_STRING = "<0x03>"  # </point>
 BEGINNING_OF_ANSWER_STRING = "<0x04>"  # <boa>
-
-
-class FuyuProcessorKwargs(ProcessingKwargs, total=False):
-    _defaults = {
-        "text_kwargs": {
-            "add_special_tokens": True,
-            "padding": False,
-        },
-    }
 
 
 # Simplified assuming self.crop_top = self.padding_top = 0
@@ -202,8 +194,6 @@ def construct_full_unpacked_stream(
 @requires(backends=("vision",))
 @auto_docstring
 class FuyuProcessor(ProcessorMixin):
-    valid_processor_kwargs = FuyuProcessorKwargs
-
     @classmethod
     def _load_tokenizer_from_pretrained(
         cls, sub_processor_type, pretrained_model_name_or_path, subfolder="", **kwargs
@@ -240,9 +230,14 @@ class FuyuProcessor(ProcessorMixin):
         self,
         images: ImageInput | None = None,
         text: str | list[str] | TextInput | PreTokenizedInput | None = None,
-        **kwargs: Unpack[FuyuProcessorKwargs],
+        return_legacy_image_output: bool = True,
+        **kwargs: Unpack[ProcessingKwargs],
     ) -> "BatchFeature":
         r"""
+        return_legacy_image_output (`bool`, *optional*, defaults to `True`):
+            Whether to return image inputs in legacy format or not. Note that legacy format is
+            deprecated and will be removed in v5.23.
+
         Returns:
             [`FuyuBatchEncoding`]: A [`FuyuBatchEncoding`] with the following fields:
 
@@ -254,7 +249,6 @@ class FuyuProcessor(ProcessorMixin):
         requires_backends(self, ["torch"])
 
         merged_kwargs = self._merge_kwargs(
-            FuyuProcessorKwargs,
             tokenizer_init_kwargs=self.tokenizer.init_kwargs,
             **kwargs,
         )
@@ -278,14 +272,19 @@ class FuyuProcessor(ProcessorMixin):
         processed_images = {}
         images_replacements = []
         if images is not None and hasattr(self, "image_processor"):
-            processed_images, images_replacements = self._process_images(images, **merged_kwargs["images_kwargs"])
+            processed_images, images_replacements = self._process_images(
+                images, return_legacy_image_output=return_legacy_image_output, **merged_kwargs["images_kwargs"]
+            )
 
         text_inputs = {}
         return_tensors = merged_kwargs["text_kwargs"].get("return_tensors", None)
         if text is not None:
-            return_mm_token_type_ids = merged_kwargs["text_kwargs"].pop("return_mm_token_type_ids", False)
+            # text_kwargs has priority for backwards compatibility
+            return_mm_token_type_ids = merged_kwargs["text_kwargs"].pop(
+                "return_mm_token_type_ids", merged_kwargs["return_mm_token_type_ids"]
+            )
             return_text_replacement_offsets = merged_kwargs["text_kwargs"].pop(
-                "return_text_replacement_offsets", False
+                "return_text_replacement_offsets", merged_kwargs["return_text_replacement_offsets"]
             )
 
             # if there is an image associated with text, process location tags
@@ -392,7 +391,7 @@ class FuyuProcessor(ProcessorMixin):
         if text is None and images is None:
             raise ValueError("You must provide either `text` or `images`.")
 
-    def _process_images(self, images: ImageInput, **kwargs):
+    def _process_images(self, images: ImageInput, return_legacy_image_output: bool = True, **kwargs):
         processed_images = self.image_processor(images, **kwargs)
 
         batch_image_patches = []
@@ -424,7 +423,14 @@ class FuyuProcessor(ProcessorMixin):
             )
             image_replacements.append(replacement_text)
 
-        processed_images["image_patches"] = torch.cat(batch_image_patches, dim=0)
+        if return_legacy_image_output:
+            processed_images["image_patches"] = torch.cat(batch_image_patches, dim=0)
+            logger.warning_once(
+                "returning `image_patches` is deprecated, and we'll be returning `pixel_values` from v5.23. "
+                "Please pass `return_legacy_image_output=False` to get `pixel_values` in inputs."
+            )
+        else:
+            processed_images["pixel_values"] = torch.cat(batch_image_patches, dim=0)
         return processed_images, image_replacements
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
@@ -455,8 +461,13 @@ class FuyuProcessor(ProcessorMixin):
 
         vision_data = {}
         if image_sizes is not None:
-            size = kwargs.get("size") or self.image_processor.size
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["images_kwargs"]
+            )
+            size = images_kwargs["size"]
             padded_height, padded_width = size["height"], size["width"]
+            patch_size = self.image_processor.patch_size
+            patch_height, patch_width = patch_size.height, patch_size.width
 
             num_image_tokens = []
             num_image_patches = [1] * len(image_sizes)
@@ -468,18 +479,11 @@ class FuyuProcessor(ProcessorMixin):
                 image_unpadded_h = min(int(image_size[0] * optimal_scale_factor), image_size[0])
                 image_unpadded_w = min(int(image_size[1] * optimal_scale_factor), image_size[1])
 
-                # We can use torch here because Fuyu processor has hard dependency on torch. NOTE: Fuyu can't do multi-image
-                # thus the below (1, 1, 1) is hardcoded. Same as when calling the processor
-                model_image_input = self.image_processor.preprocess_with_tokenizer_info(
-                    image_input=torch.zeros(1, 1, 3, padded_height, padded_width),
-                    image_present=torch.ones(1, 1, 1),
-                    image_unpadded_h=torch.tensor([[image_unpadded_h]]),
-                    image_unpadded_w=torch.tensor([[image_unpadded_w]]),
-                    image_placeholder_id=0,  # dummy ids, we can be sure `id=0` is never out-of-range
-                    image_newline_id=0,
-                    variable_sized=True,
+                new_h = min(padded_height, math.ceil(image_unpadded_h / patch_height) * patch_height)
+                new_w = min(padded_width, math.ceil(image_unpadded_w / patch_width) * patch_width)
+                num_image_tokens.append(
+                    self.image_processor.get_num_patches(image_height=new_h, image_width=new_w, patch_size=patch_size)
                 )
-                num_image_tokens.append(model_image_input["image_input_ids"][0][0].shape[-1])
             vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
         return MultiModalData(**vision_data)
 
@@ -627,5 +631,7 @@ class FuyuProcessor(ProcessorMixin):
         tokenizer_input_names = self.tokenizer.model_input_names
         return list(tokenizer_input_names + ["image_patches"])
 
+
+__getattr__ = deprecate_attr(__name__, rename={"FuyuProcessorKwargs": (ProcessingKwargs, "5.29.0")})
 
 __all__ = ["FuyuProcessor"]
