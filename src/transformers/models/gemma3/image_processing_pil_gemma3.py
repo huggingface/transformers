@@ -75,7 +75,12 @@ class Gemma3ImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[Gemma3ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB and, by default, resizes them to 224x224 with bilinear resampling, rescales by `1/255`,
+        and normalizes each channel with mean and standard deviation `0.5`, returning a `BatchFeature`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Gemma3ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

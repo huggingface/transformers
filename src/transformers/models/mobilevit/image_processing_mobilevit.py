@@ -78,7 +78,12 @@ class MobileViTImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[MobileVitImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images so the shortest edge is 224, center crops to 256x256, rescales by `1/255`, and flips the channel
+        order, applying the same geometric transforms to optional segmentation maps.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

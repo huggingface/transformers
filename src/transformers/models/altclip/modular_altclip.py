@@ -382,6 +382,14 @@ class AltRobertaModel(AltCLIPPreTrainedModel):
 
 
 class AltCLIPTextModel(AltCLIPPreTrainedModel):
+    """
+    AltCLIPTextModel is a model class for processing text inputs in the AltCLIP architecture.
+
+    Args:
+        config (`AltCLIPTextConfig`):
+            The configuration object that defines the parameters of the AltCLIP text model.
+    """
+
     config: AltCLIPTextConfig
     input_modalities = ("text",)
     _input_embed_layer = "word_embeddings"

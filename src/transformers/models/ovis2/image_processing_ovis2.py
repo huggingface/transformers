@@ -167,7 +167,13 @@ class Ovis2ImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[Ovis2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, optionally cropping each into up to 12 patches of 384x384 on a grid covering at least
+        90% of the image, prepending a thumbnail when there is more than one patch. Resizes to 384x384, rescales by
+        `1/255`, normalizes, and returns `pixel_values` with per-image `grids`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Ovis2ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

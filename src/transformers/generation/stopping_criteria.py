@@ -52,7 +52,13 @@ class StoppingCriteria(ABC):
     output_scores=True` to `generate`.
     """
 
-    @add_start_docstrings(STOPPING_CRITERIA_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Raises `NotImplementedError` when called; a subclass must implement the check on the generated token ids and scores
+    and return a boolean tensor indicating whether generation should stop.
+""",
+        STOPPING_CRITERIA_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: tuple[torch.Tensor] | None, **kwargs) -> torch.BoolTensor:
         raise NotImplementedError("StoppingCriteria needs to be subclassed")
 
@@ -73,7 +79,14 @@ class MaxLengthCriteria(StoppingCriteria):
         self.max_length = max_length
         self.max_position_embeddings = max_position_embeddings
 
-    @add_start_docstrings(STOPPING_CRITERIA_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Checks whether the sequence length of `input_ids` has reached `max_length`, returning a boolean tensor with
+    `input_ids.shape[0]` entries all set to that result, and logs a one-time warning if generation has passed
+    `max_position_embeddings`.
+""",
+        STOPPING_CRITERIA_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: tuple[torch.Tensor] | None, **kwargs) -> torch.BoolTensor:
         cur_len = input_ids.shape[1]
         is_done = cur_len >= self.max_length
@@ -103,7 +116,13 @@ class MaxTimeCriteria(StoppingCriteria):
         self.max_time = max_time
         self.initial_timestamp = time.time() if initial_timestamp is None else initial_timestamp
 
-    @add_start_docstrings(STOPPING_CRITERIA_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Compares the elapsed time since `initial_timestamp` against `max_time`, and returns a boolean tensor with one entry
+    per sequence in `input_ids`, all filled with that single result, on the device of `input_ids`.
+""",
+        STOPPING_CRITERIA_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: tuple[torch.Tensor] | None, **kwargs) -> torch.BoolTensor:
         is_done = time.time() - self.initial_timestamp > self.max_time
         return torch.full((input_ids.shape[0],), is_done, device=input_ids.device, dtype=torch.bool)
@@ -483,7 +502,14 @@ class StopStringCriteria(StoppingCriteria):
 
         return gather_vec, max_valid_positions, max_valid_end_lens
 
-    @add_start_docstrings(STOPPING_CRITERIA_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Checks the last `maximum_token_len` tokens of each generated sequence for stop strings, matching tokens to string
+    positions from the end of the sequence backwards, and returns a boolean per sample that is True when any stop
+    string is fully matched.
+""",
+        STOPPING_CRITERIA_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: tuple[torch.Tensor] | None, **kwargs) -> torch.Tensor:
         self.embedding_vec = self.embedding_vec.to(input_ids.device)
         self.target_lens = self.target_lens.to(input_ids.device)
@@ -566,6 +592,9 @@ class EosTokenCriteria(StoppingCriteria):
         self, input_ids: torch.LongTensor, scores: tuple[torch.Tensor] | None, new_token_length: int = 1, **kwargs
     ) -> torch.BoolTensor:
         r"""
+        Call this function to check if the most recently generated tokens match any of the specified end-of-sequence
+        token IDs, returning a boolean tensor indicating whether generation should stop for each batch item.
+
         Args:
             input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
                 Indices of input sequence tokens in the vocabulary.
@@ -619,7 +648,21 @@ class ConfidenceCriteria(StoppingCriteria):
 
 
 class StoppingCriteriaList(list):
-    @add_start_docstrings(STOPPING_CRITERIA_INPUTS_DOCSTRING)
+    """
+    A list of stopping criteria used to determine when text generation should stop.
+
+    Args:
+        iterable (`Iterable`, *optional*, defaults to `()`):
+            An iterable of StoppingCriteria objects that are checked sequentially during generation.
+    """
+
+    @add_start_docstrings(
+        r"""
+    Starts with a `False` flag for each sequence in the batch, ORs in the boolean output of each stopping criterion in
+    the list applied to the same inputs, and returns the resulting tensor marking which sequences should stop.
+""",
+        STOPPING_CRITERIA_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: tuple[torch.Tensor] | None, **kwargs) -> torch.BoolTensor:
         is_done = torch.full((input_ids.shape[0],), False, device=input_ids.device, dtype=torch.bool)
         for criteria in self:

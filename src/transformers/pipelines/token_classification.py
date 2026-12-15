@@ -406,7 +406,33 @@ class TokenClassificationPipeline(ChunkPipeline):
         word_ids: list[int | None] | None = None,
         word_to_chars_map: list[tuple[int, int]] | None = None,
     ) -> list[dict]:
-        """Fuse various numpy arrays into dicts with all the information needed for aggregation"""
+        """Fuse various numpy arrays into dicts with all the information needed for aggregation
+
+        Args:
+            sentence (`str`):
+                The original input text string used to extract word references from token offsets.
+            input_ids (`np.ndarray`):
+                A numpy array of token IDs corresponding to the tokens in the sentence.
+            scores (`np.ndarray`):
+                A numpy array of prediction scores for each token.
+            offset_mapping (`list[tuple[int, int]] | None`):
+                An optional list of tuples indicating the start and end character positions for each token in the
+                original sentence.
+            special_tokens_mask (`np.ndarray`):
+                A numpy array boolean mask identifying which tokens are special tokens that should be ignored.
+            aggregation_strategy (`AggregationStrategy`):
+                The strategy to use for fusing tokens, such as 'simple', 'first', 'average', or 'max'.
+            word_ids (`list[int]`, *optional*):
+                An optional list mapping token indices to their corresponding word indices if the input was pre-
+                tokenized.
+            word_to_chars_map (`list[tuple[int, int]]`, *optional*):
+                An optional list of tuples mapping word indices to their start and end character positions in the
+                original sentence.
+
+        Returns:
+            `list[dict]`: A list of dictionaries where each dictionary contains the token word, scores, start and end
+            indices, index, and a flag indicating if it is a subword.
+        """
         pre_entities = []
         for idx, token_scores in enumerate(scores):
             # Filter special_tokens
@@ -525,6 +551,17 @@ class TokenClassificationPipeline(ChunkPipeline):
 
         Example: micro|soft| com|pany| B-ENT I-NAME I-ENT I-ENT will be rewritten with first strategy as microsoft|
         company| B-ENT I-ENT
+
+        Args:
+            entities (`list[dict]`):
+                A list of dictionaries containing token-level entity predictions, where each dictionary includes
+                information such as the predicted label and whether the token is a subword.
+            aggregation_strategy (`AggregationStrategy`):
+                An enumeration value specifying how to handle tokens that disagree within the same word boundary.
+
+        Returns:
+            `list[dict]`: A list of dictionaries representing aggregated word-level entities with consistent labels
+            across their constituent tokens.
         """
         if aggregation_strategy in {
             AggregationStrategy.NONE,
@@ -553,6 +590,10 @@ class TokenClassificationPipeline(ChunkPipeline):
 
         Args:
             entities (`dict`): The entities predicted by the pipeline.
+
+        Returns:
+            `dict`: A dictionary containing the grouped entity's group name, average score, combined word string, and
+            start and end positions in the original text.
         """
         # Get the first entity in the entity group
         entity = entities[0]["entity"].split("-", 1)[-1]
@@ -588,6 +629,10 @@ class TokenClassificationPipeline(ChunkPipeline):
 
         Args:
             entities (`dict`): The entities predicted by the pipeline.
+
+        Returns:
+            `list[dict]`: A list of dictionaries representing grouped entities, where each dictionary contains
+            information about a single entity.
         """
 
         entity_groups = []

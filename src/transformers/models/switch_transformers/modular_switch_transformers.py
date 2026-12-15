@@ -125,6 +125,11 @@ class SwitchTransformersTop1Router(nn.Module):
     routed to their choice of expert until the expert's expert_capacity is reached. **There is no guarantee that each
     token is processed by an expert**, or that each expert receives at least one token.
 
+
+    Args:
+        config (`SwitchTransformersConfig`):
+            A configuration object containing parameters such as the number of experts, expert capacity, and noise
+            settings for the router.
     """
 
     def __init__(self, config: SwitchTransformersConfig):
@@ -208,12 +213,32 @@ class SwitchTransformersExperts(nn.ModuleDict):
 
 
 class SwitchTransformersSparseMLP(nn.Module):  # inherit from mixtral
+    """
+    SwitchTransformersSparseMLP is a module that implements a sparse mixture of experts layer for Switch Transformers
+    models.
+
+    Args:
+        config (`SwitchTransformersConfig`):
+            The configuration object containing the parameters for the router and experts.
+    """
+
     def __init__(self, config: SwitchTransformersConfig):
         super().__init__()
         self.router = SwitchTransformersTop1Router(config)
         self.experts = SwitchTransformersExperts(config)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """
+        Call this function to process hidden states through a sparse mixture of experts by routing tokens and applying
+        expert transformations.
+
+        Args:
+            hidden_states (`torch.Tensor`):
+                The input tensor containing the hidden states with shape (batch_size, sequence_length, hidden_dim).
+
+        Returns:
+            `torch.Tensor`: The transformed hidden states after passing through the router and selected experts.
+        """
         batch_size, sequence_length, hidden_dim = hidden_states.shape
         # Route on the unflattened hidden states so that expert capacity is accounted per sequence
         selected_experts, routing_weights, _ = self.router(hidden_states)
@@ -778,6 +803,15 @@ class SwitchTransformersForConditionalGeneration(SwitchTransformersPreTrainedMod
 
 
 class SwitchTransformersEncoderModel(SwitchTransformersPreTrainedModel):
+    """
+    SwitchTransformersEncoderModel is a model class that implements an encoder-only configuration for the Switch
+    Transformers architecture.
+
+    Args:
+        config (`SwitchTransformersConfig`):
+            The config object that configures this model via the parent class.
+    """
+
     _tied_weights_keys = {
         "encoder.embed_tokens.weight": "shared.weight",
     }

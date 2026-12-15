@@ -64,7 +64,13 @@ class Nemotron3DiarizationProcessor(ProcessorMixin):
             )
         self.streaming_mode = streaming_mode
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Runs the audio through the feature extractor, centering the analysis windows for the first chunk of a stream
+        and for offline audio. In streaming mode, trims `input_features` and `attention_mask` to the frames of the
+        chunk and adds `num_lookahead_frames` to every chunk but the last.
+        """
+    )
     def __call__(
         self,
         audio: AudioInput,

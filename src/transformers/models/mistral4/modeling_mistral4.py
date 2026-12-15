@@ -540,6 +540,14 @@ class Mistral4DecoderLayer(GradientCheckpointingLayer):
 
 
 class Mistral4PreTrainedModel(PreTrainedModel):
+    """
+    Mistral4PreTrainedModel is the base model class for the Mistral-4 architecture.
+
+    Args:
+        config (`Mistral4Config`):
+            The configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     config: Mistral4Config
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -722,10 +730,26 @@ class Mistral4ForCausalLM(Mistral4PreTrainedModel, GenerationMixin):
 
 
 class Mistral4ForSequenceClassification(GenericForSequenceClassification, Mistral4PreTrainedModel):
+    """
+    Mistral4ForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use when initializing the model.
+    """
+
     pass
 
 
 class Mistral4ForTokenClassification(GenericForTokenClassification, Mistral4PreTrainedModel):
+    """
+    Mistral4ForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use when initializing the model.
+    """
+
     pass
 
 

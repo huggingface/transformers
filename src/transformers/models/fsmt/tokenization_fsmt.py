@@ -429,6 +429,19 @@ class FSMTTokenizer(PreTrainedTokenizer):
         return ([0] * len(token_ids_0)) + [1]
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Saves the source vocabulary, target vocabulary, and BPE merges file to a specified directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary files will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix to add before the filename of each saved vocabulary file.
+
+        Returns:
+            `tuple[str]`: A tuple containing the paths to the saved source vocabulary file, target vocabulary file, and
+            merges file.
+        """
         if not os.path.isdir(save_directory):
             logger.error(f"Vocabulary path ({save_directory}) should be a directory")
             return

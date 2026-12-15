@@ -76,7 +76,13 @@ class SamImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[SamImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes the longest edge to 1024, rescales by `1/255`, normalizes with mean `[0.485,
+        0.456, 0.406]` and std `[0.229, 0.224, 0.225]`, and pads to a 1024x1024 square, preprocessing any segmentation
+        maps alongside the images.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

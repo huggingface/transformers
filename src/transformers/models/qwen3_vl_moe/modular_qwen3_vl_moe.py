@@ -239,6 +239,14 @@ class Qwen3VLMoeVisionBlock(Qwen3VLVisionBlock):
 
 
 class Qwen3VLMoeVisionModel(Qwen3VLVisionModel):
+    """
+    The Qwen3VLMoeVisionModel class is the vision encoder model for the Qwen3VL architecture.
+
+    Args:
+        config (`Qwen3VLMoeVisionConfig`):
+            A configuration object of type `Qwen3VLMoeVisionConfig` that defines the model's hyperparameters.
+    """
+
     _can_record_outputs = {
         "router_logits": OutputRecorder(Qwen3VLMoeTextTopKRouter, layer_name="mlp.gate", index=0),
         "hidden_states": Qwen3VLMoeVisionBlock,
@@ -449,6 +457,15 @@ class Qwen3VLMoeModel(Qwen3VLModel):
 
 
 class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
+    """
+    Qwen3VLMoeForConditionalGeneration is a model class for conditional generation using the Qwen3-VL architecture with
+    Mixture of Experts.
+
+    Args:
+        config (`Qwen3VLMoeConfig`):
+            The configuration object specifying the model's parameters, passed as an instance of `Qwen3VLMoeConfig`.
+    """
+
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,

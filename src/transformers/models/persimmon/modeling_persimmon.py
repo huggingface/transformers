@@ -445,6 +445,14 @@ class PersimmonModel(PersimmonPreTrainedModel):
 
 
 class PersimmonForCausalLM(PersimmonPreTrainedModel, GenerationMixin):
+    """
+    PersimmonForCausalLM is a model class for causal language modeling using the Persimmon architecture.
+
+    Args:
+        config (`PersimmonConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
     # Copied from transformers.models.llama.modeling_llama.LlamaForCausalLM.__init__ with LLAMA->PERSIMMON,Llama->Persimmon
@@ -516,10 +524,28 @@ class PersimmonForCausalLM(PersimmonPreTrainedModel, GenerationMixin):
         )
 
 
-class PersimmonForSequenceClassification(GenericForSequenceClassification, PersimmonPreTrainedModel): ...
+class PersimmonForSequenceClassification(GenericForSequenceClassification, PersimmonPreTrainedModel):
+    """
+    PersimmonForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's architecture and parameters.
+    """
+
+    ...
 
 
-class PersimmonForTokenClassification(GenericForTokenClassification, PersimmonPreTrainedModel): ...
+class PersimmonForTokenClassification(GenericForTokenClassification, PersimmonPreTrainedModel):
+    """
+    A model for token classification using the Persimmon architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
+    ...
 
 
 __all__ = [

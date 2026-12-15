@@ -98,6 +98,12 @@ class Wav2Vec2PhonemeCTCTokenizer(PreTrainedTokenizer):
 
         **kwargs
             Additional keyword arguments passed along to [`PreTrainedTokenizer`]
+        phone_delimiter_token (`str`, *optional*, defaults to `" "`):
+            The token used to separate phonemes in the output. It is retrieved from model-specific special tokens if
+            provided, otherwise defaults to None.
+        word_delimiter_token (`str`, *optional*):
+            The token used to separate words in the output. It is retrieved from model-specific special tokens if
+            provided, otherwise defaults to None.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -250,6 +256,20 @@ class Wav2Vec2PhonemeCTCTokenizer(PreTrainedTokenizer):
         return tokens
 
     def phonemize(self, text: str, phonemizer_lang: str | None = None) -> str:
+        """
+        Converts the input text into a sequence of phonemes using the configured phonemizer backend.
+
+        Args:
+            text (`str`):
+                The input string to be converted into phonemes.
+            phonemizer_lang (`str`, *optional*):
+                An optional language code; if provided and different from the tokenizer's current setting, it
+                initializes the phonemizer backend for that language.
+
+        Returns:
+            `str`: A string containing the phonemized text with phones separated by the configured delimiter and words
+            separated by spaces.
+        """
         if phonemizer_lang is not None and phonemizer_lang != self.phonemizer_lang:
             self.init_backend(phonemizer_lang)
         elif self._phonemizer_backend is None:

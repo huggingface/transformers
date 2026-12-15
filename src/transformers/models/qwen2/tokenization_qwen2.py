@@ -34,6 +34,27 @@ PRETOKENIZE_REGEX = r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p
 
 
 class Qwen2Tokenizer(TokenizersBackend):
+    """
+    Qwen2Tokenizer is a tokenizer class for the Qwen2 model that uses byte-level BPE encoding.
+
+    Args:
+        vocab (`str | dict[str, int]`, *optional*):
+            A string path to a vocabulary file or a dictionary mapping tokens to IDs, used to define the token
+            vocabulary.
+        merges (`str | list[str]`, *optional*):
+            A string path to a merges file or a list of merge rules used to define the byte-level pair merging process.
+        unk_token (`str`, *optional*, defaults to `"<|endoftext|>"`):
+            The special token representing unknown words during tokenization.
+        bos_token (`Any`, *optional*):
+            The special token placed at the beginning of input sequences, defaulting to None if not provided.
+        eos_token (`str`, *optional*, defaults to `"<|endoftext|>"`):
+            The special token marking the end of an input sequence.
+        pad_token (`str`, *optional*, defaults to `"<|endoftext|>"`):
+            The special token used to pad sequences to a uniform length.
+        add_prefix_space (`Any`, *optional*):
+            A boolean flag indicating whether to add a space prefix before each token during pre-tokenization.
+    """
+
     vocab_files_names = VOCAB_FILES_NAMES
     model_input_names = ["input_ids", "attention_mask"]
     model = BPE

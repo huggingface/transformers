@@ -297,7 +297,13 @@ class OneFormerImageProcessor(TorchvisionBackend):
         if self.class_info_file:
             self.metadata = prepare_metadata(load_metadata(self.repo_path, self.class_info_file))
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image so the shortest edge is 800 and the longest edge at most 1333, rescales by `1/255`,
+        normalizes with ImageNet mean and std, and converts to RGB by default, while also handling segmentation maps
+        and passing task inputs and instance-ID mappings along.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

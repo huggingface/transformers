@@ -262,6 +262,14 @@ class CohereAsrFeatureExtractor(SequenceFeatureExtractor):
 
                 Whether or not to return the number of frames of the input raw_speech.
                 These num_frames can be used by the model to compute word level timestamps.
+            padding (`str | None`, *optional*, defaults to `"longest"`):
+                The data format to use when padding the sequences, such as 'longest' or 'max_length'.
+            max_length (`int`, *optional*):
+                The maximum length of the returned sequences after padding or truncation.
+
+        Returns:
+            `BatchFeature`: A BatchFeature object containing the extracted input features, an attention mask, and audio
+            chunk indices.
         """
         if sampling_rate is not None:
             if sampling_rate != self.sampling_rate:

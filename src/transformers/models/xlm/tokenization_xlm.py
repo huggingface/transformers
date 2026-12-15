@@ -528,6 +528,18 @@ class XLMTokenizer(PreTrainedTokenizer):
         return [1] + ([0] * len(token_ids_0)) + [1]
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Save the vocabulary and merge files to a directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary files should be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix for the filename of the vocabulary files.
+
+        Returns:
+            `tuple[str]`: A tuple containing the paths to the saved vocabulary file and merge file.
+        """
         if not os.path.isdir(save_directory):
             logger.error(f"Vocabulary path ({save_directory}) should be a directory")
             return

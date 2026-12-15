@@ -176,6 +176,9 @@ class UdopTokenizer(TokenizersBackend):
             Whether or not to only label the first subword, in case word labels are provided.
         extra_special_tokens (`list[str]`, *optional*, defaults to `["<s>NOTUSED", "</s>NOTUSED"]`):
             Extra special tokens used by the tokenizer.
+        vocab (`str | list[tuple[str, float]]`, *optional*):
+            The vocabulary to use for tokenization. It can be a string path to a vocab file, a list of tuples
+            containing tokens and their frequencies, or None to use default tokens.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -1030,6 +1033,15 @@ class UdopTokenizer(TokenizersBackend):
         """
         Save the tokenizer vocabulary files. For TokenizersBackend, the tokenizer.json file is saved
         by the base class. This method returns an empty tuple since we only use tokenizer.json.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary files will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix for the names of the saved files.
+
+        Returns:
+            `tuple[str]`: An empty tuple, as this method does not return any values.
         """
         # The base class handles saving tokenizer.json in _save_pretrained
         # We don't need to save vocab_file since we only use tokenizer.json

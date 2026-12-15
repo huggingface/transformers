@@ -541,6 +541,15 @@ class GPTNeoXForSequenceClassification(GPTNeoXPreTrainedModel):
 
 
 class GPTNeoXForTokenClassification(GPTNeoXPreTrainedModel):
+    """
+    GPTNeoXForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`GPTNeoXConfig`):
+            The configuration object containing all necessary parameters to initialize the model, including the number
+            of labels and hidden size.
+    """
+
     def __init__(self, config: GPTNeoXConfig):
         super().__init__(config)
         self.num_labels = config.num_labels

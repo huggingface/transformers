@@ -80,7 +80,13 @@ class NemotronAsrStreamingProcessor(ProcessorMixin):
         self.blank_token_id = tokenizer.convert_tokens_to_ids(blank_token)
         super().__init__(feature_extractor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Extracts audio features with `center=True` for the first or offline chunk and `center=False` for subsequent
+        streaming chunks. Tokenizes any text into `labels`, prepends the blank token to that text and re-tokenizes it
+        into `decoder_input_ids`, and adds `num_lookahead_tokens` to the output.
+        """
+    )
     def __call__(
         self,
         audio: AudioInput,
@@ -167,6 +173,18 @@ class NemotronAsrStreamingProcessor(ProcessorMixin):
         """
         Forward arguments to [`~PreTrainedTokenizer.decode`] and post-process the token-level timestamps (if
         `durations` are provided) as in the NeMo library.
+
+        Args:
+            durations (`Tensor`, *optional*):
+                An optional tensor of audio frame durations used to compute precise start and end times for each
+                decoded token. If provided, the method calculates timestamps by taking the cumulative sum of durations
+                and filtering out padding or blank tokens before refining them using the feature extractor's hop length
+                and subsampling factor.
+
+        Returns:
+            `tuple[list[str], list[list[dict]]]`: A tuple containing the list of decoded text strings and, if
+            `durations` was provided, a corresponding list of lists where each inner list contains dictionaries mapping
+            decoded tokens to their refined start and end timestamps.
         """
         # RNN-T keeps repeated tokens (each is a separate emission), so consecutive identical tokens are not merged.
         kwargs.setdefault("group_tokens", False)

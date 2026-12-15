@@ -98,7 +98,13 @@ class Cosmos3EdgeImageProcessorPil(PilBackend):
     valid_kwargs = Cosmos3EdgeImageProcessorKwargs
     model_input_names = ["pixel_values", "image_grid_thw"]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image bicubically so its pixel count stays between 12544 and 11760000 by default, rescales by
+        `1/255`, normalizes with the default mean and std, and patchifies it into 14x14 patches, returning
+        `pixel_values` concatenated along the sequence dimension and `image_grid_thw` grids.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Cosmos3EdgeImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

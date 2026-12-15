@@ -63,7 +63,13 @@ class PPFormulaNetImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[PPFormulaNetImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Removes the margins around each image's content, resizes so its shortest edge is 672 while keeping the aspect
+        ratio, thumbnails it to fit within 896x672, pads to 896x672, then rescales by `1/255` and normalizes with
+        ImageNet mean and std, returning the result as `pixel_values`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[PPFormulaNetImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

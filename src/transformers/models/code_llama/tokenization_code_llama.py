@@ -236,6 +236,16 @@ class CodeLlamaTokenizer(TokenizersBackend):
 
         If `reset` is set to `True`, the `normalizer` and `post_processor` are reset to their "normal" behaviour, which
         is to add a prefix space for the normalizer, and add a `bos_token` to the input text for the `post_processor`.
+
+        Args:
+            reset (`bool`):
+                If True, resets the normalizer and post_processor to their normal behavior (adding prefix space and
+                bos_token). If False, configures them for infilling.
+            suffix_first (`bool`, *optional*, defaults to `False`):
+                If True, uses the format '<PRE> <SUF>{suf} <MID> {pre}'. If False, uses '<PRE> {pre} <SUF>{suf} <MID>'.
+            add_special_tokens (`bool`, *optional*, defaults to `True`):
+                If True, adds special tokens (bos_token, eos_token, prefix_token, suffix_token, middle_token) to the
+                infilling format.
         """
         if reset:
             self._tokenizer.normalizer = normalizers.Sequence(

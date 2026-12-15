@@ -253,6 +253,14 @@ class ApertusForCausalLM(LlamaForCausalLM):
 
 
 class ApertusForTokenClassification(LlamaForTokenClassification):
+    """
+    ApertusForTokenClassification is a model for token classification.
+
+    Args:
+        config (`Config`):
+            The configuration object to use when initializing the model.
+    """
+
     pass
 
 

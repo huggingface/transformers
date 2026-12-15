@@ -91,6 +91,12 @@ class Lfm2VlProcessor(ProcessorMixin):
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] | None = None,
         **kwargs: Unpack[ProcessingKwargs],
     ):
+        r"""
+        images (`ImageInput`, *optional*):
+            Optional images to process, which will be converted to image tokens and integrated with the text input.
+        text (`TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput]`, *optional*):
+            Optional text input that may contain image tokens to match the provided images, or pre-tokenized text.
+        """
         images, text, *_ = self.prepare_inputs_layout(images=images, text=text, **kwargs)
         self.validate_inputs(images=images, text=text, **kwargs)
 

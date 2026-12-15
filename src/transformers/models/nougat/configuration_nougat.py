@@ -57,6 +57,13 @@ class NougatConfig(PreTrainedConfig):
         Instantiate a [`VisionEncoderDecoderConfig`] (or a derived class) from a pre-trained encoder model
         configuration and decoder model configuration.
 
+        Args:
+            encoder_config (`PreTrainedConfig`):
+                The configuration object of the encoder model to use.
+            decoder_config (`PreTrainedConfig`):
+                The configuration object of the decoder model, which is modified to set `is_decoder` and
+                `add_cross_attention` to True.
+
         Returns:
             [`VisionEncoderDecoderConfig`]: An instance of a configuration object
         """

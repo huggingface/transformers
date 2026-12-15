@@ -351,7 +351,13 @@ class MllamaImageProcessor(TorchvisionBackend):
         super()._validate_preprocess_kwargs(**kwargs)
         _validate_mllama_preprocess_arguments(self.do_resize, self.size, self.do_pad, self.max_image_tiles)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes each to fit up to 4 224x224 tiles, pads it to fill the canvas, splits it into
+        tiles, rescales by `1/255` and normalizes with mean and std 0.5, then pads batches to a common tile count and
+        returns `pixel_values`, `aspect_ratio_ids`, `aspect_ratio_mask` and `num_tiles`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[MllamaImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

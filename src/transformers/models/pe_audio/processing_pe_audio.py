@@ -15,6 +15,10 @@ from ...processing_utils import ProcessorMixin
 
 
 class PeAudioProcessor(ProcessorMixin):
+    """
+    A processor class for the PE Audio model that manages feature extraction and tokenization.
+    """
+
     attributes = ["feature_extractor", "tokenizer"]
     feature_extractor_class = "PeAudioFeatureExtractor"
     tokenizer_class = "AutoTokenizer"

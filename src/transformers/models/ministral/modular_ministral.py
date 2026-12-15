@@ -180,14 +180,39 @@ class MinistralForCausalLM(Qwen2ForCausalLM):
 
 
 class MinistralForSequenceClassification(Qwen2ForSequenceClassification):
+    """
+    MinistralForSequenceClassification is a model class for sequence classification tasks using the Ministral
+    architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's parameters and architecture details.
+    """
+
     pass
 
 
 class MinistralForTokenClassification(Qwen2ForTokenClassification):
+    """
+    MinistralForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use in combination with the model.
+    """
+
     pass
 
 
 class MinistralForQuestionAnswering(Qwen2ForQuestionAnswering):
+    """
+    A model for question answering using the Ministral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's parameters and behavior.
+    """
+
     pass
 
 

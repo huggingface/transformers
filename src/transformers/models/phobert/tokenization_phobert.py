@@ -289,7 +289,16 @@ class PhobertTokenizer(PreTrainedTokenizer):
         return self.decoder.get(index, self.unk_token)
 
     def convert_tokens_to_string(self, tokens):
-        """Converts a sequence of tokens (string) in a single string."""
+        """Converts a sequence of tokens (string) in a single string.
+
+        Args:
+            tokens (`list[str]`):
+                A list of token strings to be converted into a single string.
+
+        Returns:
+            `str`: A single string formed by joining the tokens with spaces, removing the '@@ ' marker, and stripping
+            whitespace.
+        """
         out_string = " ".join(tokens).replace("@@ ", "").strip()
         return out_string
 
@@ -325,6 +334,12 @@ class PhobertTokenizer(PreTrainedTokenizer):
     def add_from_file(self, f):
         """
         Loads a pre-existing dictionary from a text file and adds its symbols to this instance.
+
+        Args:
+            f (`str | TextIO`):
+                The input can be either a string representing the path to a text file or an open file object containing
+                lines in the format '<token> <cnt>'. If a string is provided, it attempts to open and read the file
+                with UTF-8 encoding before processing the lines.
         """
         if isinstance(f, str):
             try:

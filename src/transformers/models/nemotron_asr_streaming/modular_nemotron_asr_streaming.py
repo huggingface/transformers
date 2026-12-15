@@ -1012,6 +1012,20 @@ class NemotronAsrStreamingRNNTOutput(ParakeetRNNTOutput):
     padding_cache (`NemotronAsrStreamingEncoderCausalConvPaddingCache`, *optional*):
         Updated unified streaming conv cache (subsampling Conv2d + conformer depthwise Conv1d), returned when
         encoding audio with `use_cache=True`. Pass it to the next chunk's forward.
+
+    Args:
+        loss (`torch.Tensor`, *optional*):
+            The computed loss tensor, which is `None` if no loss was calculated during the forward pass.
+        logits (`torch.Tensor`, *optional*):
+            The predicted token logits tensor, which is `None` if the model was not configured to return logits.
+        decoder_cache (`NemotronAsrStreamingRNNTDecoderCache`, *optional*):
+            An optional cache object for the decoder used to maintain state across streaming steps.
+        encoder_cache (`Cache`, *optional*):
+            An optional updated encoder attention K/V sliding-window cache returned when encoding audio with caching
+            enabled.
+        padding_cache (`NemotronAsrStreamingEncoderCausalConvPaddingCache`, *optional*):
+            An optional updated unified streaming conv cache containing subsampling Conv2d and conformer depthwise
+            Conv1d states returned when encoding audio with caching enabled.
     """
 
     encoder_cache: Cache | None = None

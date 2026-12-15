@@ -217,6 +217,10 @@ class SpeechT5FeatureExtractor(SequenceFeatureExtractor):
             sampling_rate (`int`, *optional*):
                 The sampling rate at which the `audio` or `audio_target` input was sampled. It is strongly recommended
                 to pass `sampling_rate` at the forward call to prevent silent errors.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the processed input values, attention masks, and
+            optionally decoder attention masks and labels.
         """
         if audio is None and audio_target is None:
             raise ValueError("You must provide either `audio` or `audio_target` values.")

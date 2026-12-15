@@ -225,7 +225,13 @@ class FuyuProcessor(ProcessorMixin):
     def image_token_ids(self) -> list[int]:
         return [self.image_newline_id, self.image_token_id]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Prepends the image token to each text and appends the beginning-of-answer string, patchifies each image into
+        fixed-size patches, and expands the image placeholders in the text to match. Left-pads the tokenized batch and
+        returns `input_ids`, `image_patches` and `attention_mask`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

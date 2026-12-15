@@ -1893,6 +1893,9 @@ class PerceiverBasicDecoder(PerceiverAbstractDecoder):
             Whether to project the output of the cross-attention layer to a target dimension.
         position_encoding_only (`bool`, *optional*, defaults to `False`):
             Whether to only use this class to define output queries.
+        subsampled_index_dims (`int`, *optional*):
+            An optional integer specifying the number of dimensions for subsampled indices, which defaults to the value
+            of `output_index_dims` if not provided.
     """
 
     def __init__(
@@ -2091,7 +2094,22 @@ class PerceiverClassificationDecoder(PerceiverAbstractDecoder):
 
 
 class PerceiverOpticalFlowDecoder(PerceiverAbstractDecoder):
-    """Cross-attention based optical flow decoder."""
+    """Cross-attention based optical flow decoder.
+
+    Args:
+        config (`Any`):
+            The configuration object containing hyperparameters for the Perceiver model, passed as an argument to
+            initialize the underlying decoder.
+        output_image_shape (`Any`):
+            A list or tuple specifying the spatial dimensions of the output image grid used to reshape the predicted
+            flow vectors.
+        output_num_channels (`Any`, *optional*, defaults to 2):
+            An integer indicating the number of channels in the output tensor, typically representing horizontal and
+            vertical flow components.
+        rescale_factor (`Any`, *optional*, defaults to 100.0):
+            A float value used to scale down the raw logits produced by the decoder before reshaping them into the
+            final flow predictions.
+    """
 
     def __init__(self, config, output_image_shape, output_num_channels=2, rescale_factor=100.0, **decoder_kwargs):
         super().__init__()

@@ -163,6 +163,10 @@ class Wav2Vec2FeatureExtractor(SequenceFeatureExtractor):
                 The sampling rate at which the `raw_speech` input was sampled. It is strongly recommended to pass
                 `sampling_rate` at the forward call to prevent silent errors.
             padding_value (`float`, *optional*, defaults to 0.0):
+
+        Returns:
+            `BatchFeature`: A BatchFeature dictionary containing the processed input_values and optionally an
+            attention_mask, with inputs normalized and converted to the requested tensor type.
         """
 
         if sampling_rate is not None:

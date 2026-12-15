@@ -402,10 +402,27 @@ class GptOssForCausalLM(MixtralForCausalLM):
 
 
 class GptOssForSequenceClassification(MixtralForSequenceClassification):
+    """
+    GptOssForSequenceClassification is a model class for sequence classification tasks using the GPT-OSS architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model, such as hidden size
+            and number of labels.
+    """
+
     pass
 
 
 class GptOssForTokenClassification(MixtralForTokenClassification):
+    """
+    GptOssForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use when initializing the model.
+    """
+
     pass
 
 

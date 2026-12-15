@@ -99,7 +99,13 @@ class SamProcessor(ProcessorMixin):
         super().__init__(image_processor)
         self.target_size = self.image_processor.size["longest_edge"]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes images and optional segmentation maps with the image processor, rescales prompt points and boxes from
+        original image coordinates to the processor's `target_size`, and pads ragged point and label batches to a
+        common shape before returning a `BatchEncoding`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

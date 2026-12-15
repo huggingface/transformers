@@ -61,7 +61,16 @@ class DecisionConfig:
             raise ValueError(f"noul_options must order 'true' and 'false', got {self.noul_options!r}.")
 
     def get_logits_processor(self, question_type: str):
-        """The [`LogitsProcessorList`] applied to the option scores of a question of type `question_type`."""
+        """The [`LogitsProcessorList`] applied to the option scores of a question of type `question_type`.
+
+        Args:
+            question_type (`str`):
+                The string identifier for the type of question to retrieve the processor configuration for.
+
+        Returns:
+            `LogitsProcessorList`: A `LogitsProcessorList` containing a single `TemperatureLogitsWarper` instance set
+            to the temperature value associated with the given question type, defaulting to 1.0 if not specified.
+        """
         from ..generation import LogitsProcessorList, TemperatureLogitsWarper
 
         return LogitsProcessorList([TemperatureLogitsWarper(float(self.temperature.get(question_type, 1.0)))])
@@ -76,7 +85,18 @@ class DecisionConfig:
         return self._logits_processors
 
     def prepare_inputs(self, request, processor) -> list[tuple[dict, list]]:
-        """The tokenized `(inputs, questions)` of each prompt of `request`, see [`~decision.prepare_inputs`]."""
+        """The tokenized `(inputs, questions)` of each prompt of `request`, see [`~decision.prepare_inputs`].
+
+        Args:
+            request (`object`):
+                The input request containing the data to be processed into prompts.
+            processor (`object`):
+                The tokenizer or processor object used to tokenize the input text.
+
+        Returns:
+            `list[tuple[dict, list]]`: A list of tuples where each tuple contains a dictionary of inputs and a list of
+            questions corresponding to each prompt.
+        """
         from .template_utils import prepare_inputs
 
         return prepare_inputs(self, request, processor)

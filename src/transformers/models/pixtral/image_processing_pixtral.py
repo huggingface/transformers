@@ -115,7 +115,13 @@ class PixtralImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[PixtralImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them with bicubic interpolation so the longest edge is 1024 pixels, rescales by
+        `1/255`, normalizes with the default `image_mean` and `image_std`, and pads to a multiple of the 16x16 patch
+        size.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[PixtralImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

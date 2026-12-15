@@ -132,7 +132,13 @@ class NemotronH_Omni_Reasoning_V3ImageProcessor(TorchvisionBackend):
         kwargs.pop("_downsample_factor", None)
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, rescales by `1/255`, and normalizes with CLIP mean and std. Splits each image into
+        16x16 patches and returns every patch concatenated in `pixel_values` alongside each image's patch-grid size in
+        `image_grid_hw`.
+        """
+    )
     def preprocess(self, images, **kwargs: Unpack[NemotronH_Omni_Reasoning_V3ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

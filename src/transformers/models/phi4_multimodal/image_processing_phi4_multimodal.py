@@ -57,7 +57,13 @@ class Phi4MultimodalImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[Phi4MultimodalImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts each image to RGB, splits it into up to `dynamic_hd` (default 36) 448x448 crops on a grid matching its
+        aspect ratio, rescales by `1/255`, normalizes with mean and std 0.5, and prepends a 448x448 global thumbnail.
+        Returns the crops with an attention mask, image sizes, and token counts.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Phi4MultimodalImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

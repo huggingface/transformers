@@ -693,7 +693,13 @@ class ConditionalDetrImageProcessorPil(PilBackend):
 
         return image, pixel_mask, annotation
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image so its shortest edge is 800 pixels without exceeding 1333 on the longest edge, rescales
+        pixel values by `1/255`, normalizes with mean `[0.485, 0.456, 0.406]` and std `[0.229, 0.224, 0.225]`, and pads
+        images, adjusting any annotations to match the padding.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

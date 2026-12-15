@@ -442,6 +442,14 @@ class DeepseekV2ForCausalLM(LlamaForCausalLM):
 
 
 class DeepseekV2ForSequenceClassification(LlamaForSequenceClassification):
+    """
+    A model for sequence classification tasks using the DeepseekV2 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

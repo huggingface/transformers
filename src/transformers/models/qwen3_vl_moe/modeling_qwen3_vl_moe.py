@@ -669,8 +669,17 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
 
 
 class Qwen3VLMoeVisionModel(Qwen3VLMoePreTrainedModel):
+    """
+    The Qwen3VLMoeVisionModel class is the vision encoder model for the Qwen3VL architecture.
+
+    Args:
+        config (`Qwen3VLMoeVisionConfig`):
+            A configuration object of type `Qwen3VLMoeVisionConfig` that defines the model's hyperparameters.
+    """
+
     config: Qwen3VLMoeVisionConfig
     input_modalities = ("image", "video")
+
     _can_record_outputs = {
         "router_logits": OutputRecorder(Qwen3VLMoeTextTopKRouter, layer_name="mlp.gate", index=0),
         "hidden_states": Qwen3VLMoeVisionBlock,
@@ -722,6 +731,10 @@ class Qwen3VLMoeVisionModel(Qwen3VLMoePreTrainedModel):
         self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
     ) -> tuple | BaseModelOutputWithDeepstackFeatures:
         """
+        Call this function to process visual inputs by embedding patches, applying positional and rotary embeddings,
+        running transformer blocks with optional deepstack feature extraction, and returning a tuple containing the
+        final hidden states, pooled output, and intermediate deepstack features.
+
         Args:
             hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
                 The final hidden states of the model.
@@ -1434,9 +1447,18 @@ def load_balancing_loss_func(
 
 
 class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMixin):
+    """
+    Qwen3VLMoeForConditionalGeneration is a model class for conditional generation using the Qwen3-VL architecture with
+    Mixture of Experts.
+
+    Args:
+        config (`Qwen3VLMoeConfig`):
+            The configuration object specifying the model's parameters, passed as an instance of `Qwen3VLMoeConfig`.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     def __init__(self, config: Qwen3VLMoeConfig):

@@ -2407,22 +2407,44 @@ MODEL_FOR_POSE_ESTIMATION_MAPPING = _LazyAutoMapping(CONFIG_MAPPING_NAMES, MODEL
 
 
 class AutoModelForMaskGeneration(_BaseAutoModelClass):
+    """
+    AutoModelForMaskGeneration is an auto model class for loading pre-trained mask generation models.
+    """
+
     _model_mapping = MODEL_FOR_MASK_GENERATION_MAPPING
 
 
 class AutoModelForKeypointDetection(_BaseAutoModelClass):
+    """
+    AutoModelForKeypointDetection is a class that automatically selects and loads the appropriate model for keypoint
+    detection tasks.
+    """
+
     _model_mapping = MODEL_FOR_KEYPOINT_DETECTION_MAPPING
 
 
 class AutoModelForKeypointMatching(_BaseAutoModelClass):
+    """
+    AutoModelForKeypointMatching is a class that serves as an auto-model factory for loading pretrained models designed
+    for keypoint matching tasks.
+    """
+
     _model_mapping = MODEL_FOR_KEYPOINT_MATCHING_MAPPING
 
 
 class AutoModelForTextEncoding(_BaseAutoModelClass):
+    """
+    A factory class for loading pre-trained text encoding models.
+    """
+
     _model_mapping = MODEL_FOR_TEXT_ENCODING_MAPPING
 
 
 class AutoModelForImageToImage(_BaseAutoModelClass):
+    """
+    AutoModelForImageToImage is a class that serves as an auto model factory for image-to-image tasks.
+    """
+
     _model_mapping = MODEL_FOR_IMAGE_TO_IMAGE_MAPPING
 
 
@@ -2725,14 +2747,26 @@ class AutoModelForAudioXVector(_BaseAutoModelClass):
 
 
 class AutoModelForTextToSpectrogram(_BaseAutoModelClass):
+    """
+    A factory class for loading pre-trained text-to-spectrogram models.
+    """
+
     _model_mapping = MODEL_FOR_TEXT_TO_SPECTROGRAM_MAPPING
 
 
 class AutoModelForTextToWaveform(_BaseAutoModelClass):
+    """
+    A class for automatically loading text-to-waveform models
+    """
+
     _model_mapping = MODEL_FOR_TEXT_TO_WAVEFORM_MAPPING
 
 
 class AutoBackbone(_BaseAutoBackboneClass):
+    """
+    AutoBackbone is a class that provides a simple way to load backbone models.
+    """
+
     _model_mapping = MODEL_FOR_BACKBONE_MAPPING
 
 

@@ -665,6 +665,14 @@ class OwlViTTextTransformer(OwlViTPreTrainedModel):
 
 
 class OwlViTTextModel(OwlViTPreTrainedModel):
+    """
+    OwlViTTextModel is a pre-trained text model for the OwlViT architecture.
+
+    Args:
+        config (`OwlViTTextConfig`):
+            The configuration object that defines the parameters of the model.
+    """
+
     config: OwlViTTextConfig
     input_modalities = ("text",)
 
@@ -760,6 +768,14 @@ class OwlViTVisionTransformer(OwlViTPreTrainedModel):
 
 
 class OwlViTVisionModel(OwlViTPreTrainedModel):
+    """
+    A model class that implements the vision backbone for OwlViT.
+
+    Args:
+        config (`OwlViTVisionConfig`):
+            An instance of `OwlViTVisionConfig` containing the configuration parameters for the model.
+    """
+
     config: OwlViTVisionConfig
     main_input_name = "pixel_values"
     input_modalities = ("image",)
@@ -1051,6 +1067,14 @@ class OwlViTClassPredictionHead(nn.Module):
 
 
 class OwlViTForObjectDetection(OwlViTPreTrainedModel):
+    """
+    OwlViTForObjectDetection is a model class for object detection using the OwlViT architecture.
+
+    Args:
+        config (`OwlViTConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     config: OwlViTConfig
 
     def __init__(self, config: OwlViTConfig):

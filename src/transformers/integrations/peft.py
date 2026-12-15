@@ -153,6 +153,12 @@ class PeftAdapterMixin:
             adapter_kwargs (`dict[str, Any]`, *optional*):
                 Additional keyword arguments passed along to the `from_pretrained` method of the adapter config and
                 `find_adapter_config_file` method.
+            local_files_only (`bool`, *optional*, defaults to `False`):
+                If set to `True`, prevents the function from attempting to download any files from the remote Hub,
+                relying solely on locally cached data.
+
+        Returns:
+            `LoadStateDictInfo`: A `LoadStateDictInfo` object containing information about the loading process.
         """
         from peft import PeftType
 
@@ -514,6 +520,10 @@ class PeftAdapterMixin:
 
         For previous PEFT versions (that does not support multi-adapter inference), `module.active_adapter` will return
         a single string.
+
+        Returns:
+            `list[str]`: A list of strings containing the names of the active adapters, or a single-element list if
+            only one adapter is active.
         """
         check_peft_version(min_version=MIN_PEFT_VERSION)
 
@@ -548,6 +558,9 @@ class PeftAdapterMixin:
                 The state dictionary of the model. Will default to `self.state_dict()`, but can be used if special
                 precautions need to be taken when recovering the state dictionary of a model (like when using model
                 parallelism).
+
+        Returns:
+            `dict`: A dictionary containing the state dict of the specified adapter with only its weight tensors.
         """
         check_peft_version(min_version=MIN_PEFT_VERSION)
 

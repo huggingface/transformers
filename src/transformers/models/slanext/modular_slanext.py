@@ -185,6 +185,16 @@ class SLANeXtVisionEncoder(GotOcr2VisionEncoder):
 
 
 class SLANeXtBackbone(SLANeXtPreTrainedModel):
+    """
+    SLANeXtBackbone is a backbone model class that processes visual inputs through an encoder and a convolutional
+    layer.
+
+    Args:
+        config (`dict`, *optional*):
+            An optional dictionary or configuration object containing the vision configuration and channel settings for
+            the model.
+    """
+
     def __init__(
         self,
         config: dict | None = None,
@@ -209,6 +219,16 @@ class SLANeXtBackbone(SLANeXtPreTrainedModel):
 
 
 class SLANeXtSLAHead(SLANeXtPreTrainedModel):
+    """
+    SLANeXtSLAHead is a head module for the SLANeXt model that performs structure prediction using an attention-based
+    GRU cell and an MLP generator.
+
+    Args:
+        config (`dict`, *optional*):
+            The configuration object containing parameters such as hidden size, output channels, and maximum text
+            length required to initialize the attention cell and generator.
+    """
+
     _can_record_outputs = {
         "attentions": SLANeXtAttentionGRUCell,
     }

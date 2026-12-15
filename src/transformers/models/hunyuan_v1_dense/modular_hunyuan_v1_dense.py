@@ -174,6 +174,16 @@ class HunYuanDenseV1ForCausalLM(LlamaForCausalLM):
 
 
 class HunYuanDenseV1ForSequenceClassification(LlamaForSequenceClassification):
+    """
+    HunYuanDenseV1ForSequenceClassification is a model class for sequence classification tasks using the HunYuan Dense
+    V1 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's architecture and hyperparameters, passed as an instance
+            of PretrainedConfig or a dictionary containing its parameters.
+    """
+
     pass
 
 

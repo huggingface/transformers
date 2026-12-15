@@ -97,6 +97,8 @@ class CpmAntTokenizer(PreTrainedTokenizer):
             The line token.
         space_token (`str`, *optional*, defaults to `"</_>"`):
             The space token.
+        padding_side (`str`, *optional*, defaults to `"left"`):
+            The side on which the model pads sequences, either 'left' or 'right'.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES

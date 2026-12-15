@@ -261,7 +261,12 @@ class FlavaImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[FlavaImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image to 224x224 with bicubic resampling, center crops it to 224x224, rescales the pixels by
+        `1/255`, and normalizes them with FLAVA's image mean and standard deviation, by default.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[FlavaImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

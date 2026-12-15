@@ -316,6 +316,9 @@ class Emu3ImageProcessor(BaseImageProcessor):
         **kwargs,
     ):
         """
+        Preprocess an image or batch of images by resizing, rescaling, normalizing, converting to RGB, and padding them
+        for batching.
+
         Args:
             images (`ImageInput`):
                 Image to preprocess. Expects a single or batch of images with pixel values ranging from 0 to 255. If
@@ -361,6 +364,10 @@ class Emu3ImageProcessor(BaseImageProcessor):
                 - `"channels_last"` or `ChannelDimension.LAST`: image in (height, width, num_channels) format.
                 - `"none"` or `ChannelDimension.NONE`: image in (height, width) format.
 
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the processed pixel values and their corresponding image
+            sizes.
         """
         do_resize = do_resize if do_resize is not None else self.do_resize
         size = size if size is not None else self.size

@@ -470,6 +470,15 @@ class SegformerMLP(nn.Module):
 
 
 class SegformerDecodeHead(nn.Module):
+    """
+    SegformerDecodeHead is a decoder head module for the Segformer model.
+
+    Args:
+        config (`object`):
+            The configuration object containing parameters such as hidden sizes, number of encoder blocks, and label
+            counts required to initialize the linear projections and convolutional layers.
+    """
+
     def __init__(self, config):
         super().__init__()
         # linear layers which will unify the channel dimension of each of the encoder blocks to the same config.decoder_hidden_size
@@ -494,6 +503,18 @@ class SegformerDecodeHead(nn.Module):
         self.config = config
 
     def forward(self, encoder_hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+        """
+        Call this function to process encoder hidden states through linear projections, upsampling, and fusion layers
+        to generate classification logits.
+
+        Args:
+            encoder_hidden_states (`torch.Tensor`):
+                A tensor containing the hidden states from each encoder stage that will be projected, upsampled, and
+                fused.
+
+        Returns:
+            `torch.Tensor`: The output logits tensor with shape (batch_size, num_labels, height/4, width/4).
+        """
         batch_size = encoder_hidden_states[-1].shape[0]
 
         all_hidden_states = ()

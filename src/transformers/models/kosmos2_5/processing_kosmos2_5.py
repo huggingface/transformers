@@ -51,7 +51,13 @@ class Kosmos2_5Processor(ProcessorMixin):
         self.num_image_tokens = num_image_tokens
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes the images with the image processor, dropping `rows` and `cols`. Prepends a prompt of `bos_token`,
+        `image_start_token`, `num_image_tokens` image tokens, and `image_end_token` to each text, tokenizes it, and
+        adds an `image_embeds_position_mask` flagging the image token positions.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

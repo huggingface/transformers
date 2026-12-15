@@ -205,6 +205,10 @@ class SpeechEncoderDecoderModel(PreTrainedModel, GenerationMixin):
 
                 Behaves differently depending on whether a `config` is provided or automatically loaded.
 
+        Returns:
+            `PreTrainedModel`: A SpeechEncoderDecoderModel instance with the encoder and decoder initialized from the
+            provided pretrained checkpoints.
+
         Example:
 
         ```python
@@ -218,7 +222,8 @@ class SpeechEncoderDecoderModel(PreTrainedModel, GenerationMixin):
         >>> model.save_pretrained("./wav2vec2bert")
         >>> # load fine-tuned model
         >>> model = SpeechEncoderDecoderModel.from_pretrained("./wav2vec2bert")
-        ```"""
+        ```
+        """
 
         kwargs_encoder = {
             argument[len("encoder_") :]: value for argument, value in kwargs.items() if argument.startswith("encoder_")

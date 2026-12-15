@@ -315,7 +315,13 @@ class OneFormerImageProcessorPil(PilBackend):
         if self.class_info_file:
             self.metadata = prepare_metadata(load_metadata(self.repo_path, self.class_info_file))
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them so the shortest edge is 800 and the longest edge at most 1333 with
+        bilinear sampling, rescales by `1/255`, and normalizes with ImageNet mean and std by default, returning a
+        `BatchFeature` that also includes any task inputs and segmentation maps.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

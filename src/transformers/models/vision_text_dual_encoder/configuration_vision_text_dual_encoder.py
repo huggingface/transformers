@@ -67,6 +67,14 @@ class VisionTextDualEncoderConfig(PreTrainedConfig):
         Instantiate a [`VisionTextDualEncoderConfig`] (or a derived class) from text model configuration and vision
         model configuration.
 
+        Args:
+            vision_config (`PreTrainedConfig`):
+                A PreTrainedConfig instance representing the vision model configuration that will be converted to a
+                dictionary.
+            text_config (`PreTrainedConfig`):
+                A PreTrainedConfig instance representing the text model configuration that will be converted to a
+                dictionary.
+
         Returns:
             [`VisionTextDualEncoderConfig`]: An instance of a configuration object
         """

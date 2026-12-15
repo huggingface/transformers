@@ -350,7 +350,13 @@ class VitPoseImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[VitPoseImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Warps each bounding box region of the input images to 256x192 with an affine transform (rotation 0) by default,
+        rescales pixel values by `1/255`, normalizes with mean `[0.485, 0.456, 0.406]` and std `[0.229, 0.224, 0.225]`,
+        and returns one transformed image per box as `pixel_values`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

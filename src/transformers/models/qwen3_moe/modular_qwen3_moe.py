@@ -174,14 +174,38 @@ class Qwen3MoeForCausalLM(MixtralForCausalLM):
 
 
 class Qwen3MoeForSequenceClassification(LlamaForSequenceClassification):
+    """
+    A model for sequence classification tasks using the Qwen3Moe architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class Qwen3MoeForTokenClassification(LlamaForTokenClassification):
+    """
+    A model for token classification using the Qwen3Moe architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class Qwen3MoeForQuestionAnswering(LlamaForQuestionAnswering):
+    """
+    A model for question answering using the Qwen3Moe architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's parameters and architecture details.
+    """
+
     pass
 
 

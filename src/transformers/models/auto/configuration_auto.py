@@ -358,6 +358,11 @@ class AutoConfig:
                 values. Behavior concerning key/value pairs whose keys are *not* configuration attributes is controlled
                 by the `return_unused_kwargs` keyword parameter.
 
+        Returns:
+            `PreTrainedConfig | Tuple[PreTrainedConfig, dict]`: A configuration object corresponding to the loaded
+            model, or a tuple containing the configuration and unused keyword arguments if `return_unused_kwargs` is
+            set to True.
+
         Examples:
 
         ```python
@@ -462,6 +467,9 @@ class AutoConfig:
         Args:
             model_type (`str`): The model type like "bert" or "gpt".
             config ([`PreTrainedConfig`]): The config to register.
+            exist_ok (`bool`, *optional*, defaults to `False`):
+                If `False`, raises an error when trying to register a model type that is already present in the
+                mapping. If `True`, overwrites the existing entry without raising an error.
         """
         if issubclass(config, PreTrainedConfig) and config.model_type != model_type:
             raise ValueError(

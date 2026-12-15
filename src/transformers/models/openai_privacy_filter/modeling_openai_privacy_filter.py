@@ -483,7 +483,16 @@ class OpenAIPrivacyFilterModel(OpenAIPrivacyFilterPreTrainedModel):
         return MoEModelOutput(last_hidden_state=hidden_states)
 
 
-class OpenAIPrivacyFilterForTokenClassification(GenericForTokenClassification, OpenAIPrivacyFilterPreTrainedModel): ...
+class OpenAIPrivacyFilterForTokenClassification(GenericForTokenClassification, OpenAIPrivacyFilterPreTrainedModel):
+    """
+    OpenAIPrivacyFilterForTokenClassification is a model class for token classification with privacy filtering.
+
+    Args:
+        config (`Config`):
+            The configuration object to use for initializing the model.
+    """
+
+    ...
 
 
 __all__ = [

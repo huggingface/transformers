@@ -479,6 +479,14 @@ class UVDocPreTrainedModel(PPOCRV5ServerDetPreTrainedModel):
 
 
 class UVDocBridge(UVDocPreTrainedModel):
+    """
+    UVDocBridge is a model class that implements a bridge between stages using a list of UVDocBridgeBlock modules.
+
+    Args:
+        config (`UVDocConfig`):
+            The configuration object for the model.
+    """
+
     def __init__(self, config: UVDocConfig):
         super().__init__(config)
         self.bridge = nn.ModuleList([])

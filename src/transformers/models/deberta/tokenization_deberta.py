@@ -88,6 +88,12 @@ class DebertaTokenizer(TokenizersBackend):
         add_prefix_space (`bool`, *optional*, defaults to `False`):
             Whether or not to add an initial space to the input. This allows to treat the leading word just as any
             other word. (Deberta tokenizer detect beginning of words by the preceding space).
+        vocab (`str | dict[str, int]`, *optional*):
+            Path to the vocabulary file or a dictionary mapping tokens to IDs. If not provided, default special tokens
+            are initialized.
+        merges (`str | list[str]`, *optional*):
+            Path to the merges file or a list of merge rules used for byte-pair encoding. If not provided, an empty
+            list is used.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES

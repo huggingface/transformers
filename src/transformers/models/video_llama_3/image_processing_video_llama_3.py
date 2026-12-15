@@ -137,7 +137,13 @@ class VideoLlama3ImageProcessor(TorchvisionBackend):
             size = SizeDict(**size_dict)
         return super()._standardize_kwargs(size=size, **kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them bicubically so each side is a multiple of `patch_size * merge_size`,
+        clamping total pixels between 3136 and 1003520, rescales by `1/255`, normalizes, and cuts them into 14x14
+        patches, returning `pixel_values` and `[1, grid_h, grid_w]` grids in `image_grid_thw`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

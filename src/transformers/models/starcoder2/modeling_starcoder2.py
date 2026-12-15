@@ -341,6 +341,28 @@ class Starcoder2Model(Starcoder2PreTrainedModel):
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPast:
+        """
+        Call this function to run the forward pass of the Starcoder2 model on input data.
+
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                The sequence of token IDs to be processed, or `None` if `inputs_embeds` is provided instead.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional tensor indicating which tokens in the input are valid.
+            position_ids (`torch.LongTensor`, *optional*):
+                An optional tensor specifying the position indices for each token in the input sequence.
+            cache (`Cache`, *optional*):
+                An optional cache object to store key and value states for efficient inference with past keys and
+                values.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Pre-computed embeddings for the input sequence, used as an alternative to `input_ids`.
+            use_cache (`bool`, *optional*):
+                A boolean flag indicating whether to use the cache during the forward pass.
+
+        Returns:
+            `tuple | BaseModelOutputWithPast`: A tuple or `BaseModelOutputWithPast` object containing the last hidden
+            state and optionally the cache.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -465,11 +487,24 @@ class Starcoder2ForCausalLM(Starcoder2PreTrainedModel, GenerationMixin):
 
 
 class Starcoder2ForSequenceClassification(GenericForSequenceClassification, Starcoder2PreTrainedModel):
-    pass
+    """
+    Starcoder2ForSequenceClassification is a model class for sequence classification tasks using the Starcoder2
+    architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's parameters and architecture details.
+    """
 
 
 class Starcoder2ForTokenClassification(GenericForTokenClassification, Starcoder2PreTrainedModel):
-    pass
+    """
+    Starcoder2ForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use when initializing the model.
+    """
 
 
 __all__ = [

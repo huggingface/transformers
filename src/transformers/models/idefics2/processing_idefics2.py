@@ -87,7 +87,13 @@ class Idefics2Processor(ProcessorMixin):
             prompt_images.append(images)
         return prompt_images
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Expands each image token in the text into a fake-token-delimited sequence of `image_seq_len` image tokens
+        (repeated 5 times when `do_image_splitting` is on), tokenizes the prompts, then loads any image URLs, runs the
+        image processor on the images, and returns everything as a `BatchFeature`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | list[ImageInput] | list[list[ImageInput]] = None,

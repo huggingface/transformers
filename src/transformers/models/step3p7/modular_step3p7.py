@@ -598,7 +598,13 @@ class Step3p7ImageProcessor(TorchvisionBackend):
             ]
         return result
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Slices each image into local patches with a sliding window that adapts to its aspect ratio, scaling images
+        larger than 3024 down first, alongside a 728x728 global view. Rescales by `1/255` and normalizes by default,
+        returning the 504x504 patches, per-image patch counts, and newline masks.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Step3p7ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

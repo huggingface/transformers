@@ -863,6 +863,14 @@ class PaddleOCRVisionEncoder(nn.Module):
 
 
 class PaddleOCRVisionTransformer(PaddleOCRVLPreTrainedModel):
+    """
+    PaddleOCRVisionTransformer is a transformer model class for processing images.
+
+    Args:
+        config (`PaddleOCRVisionConfig`):
+            The configuration object that defines the model's architecture and parameters.
+    """
+
     config: PaddleOCRVisionConfig
     main_input_name = "pixel_values"
     input_modalities = ("image",)
@@ -892,6 +900,9 @@ class PaddleOCRVisionTransformer(PaddleOCRVLPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         """
+        Call this function to embed input images, pass them through the vision encoder with optional attention and grid
+        masks, apply a final layer normalization, and return the resulting hidden states.
+
         Args:
             pixel_values (`torch.Tensor` of shape `(batch_size, sequence_length, patch_size * patch_size * image_channels)`):
                 The tensors corresponding to the input images.
@@ -899,6 +910,10 @@ class PaddleOCRVisionTransformer(PaddleOCRVLPreTrainedModel):
                 The attention_mask used in forward function shape [batch_size X sequence_length] if not None.
             grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
                 The temporal, height and width of feature shape of each image in LLM.
+
+        Returns:
+            `BaseModelOutputWithPooling`: A `BaseModelOutputWithPooling` object containing the normalized last hidden
+            state and a `None` pooler output.
         """
         hidden_states = self.embeddings(pixel_values, grid_thw=grid_thw, **kwargs)
         encoder_outputs: BaseModelOutput = self.encoder(
@@ -918,6 +933,14 @@ class PaddleOCRVisionTransformer(PaddleOCRVLPreTrainedModel):
 
 
 class PaddleOCRVisionModel(PaddleOCRVLPreTrainedModel):
+    """
+    PaddleOCRVisionModel is a model class for processing images using the PaddleOCR vision transformer.
+
+    Args:
+        config (`PaddleOCRVisionConfig`):
+            The configuration object that defines the parameters of the model.
+    """
+
     config: PaddleOCRVisionConfig
     main_input_name = "pixel_values"
     input_modalities = ("image",)
@@ -937,11 +960,17 @@ class PaddleOCRVisionModel(PaddleOCRVLPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         """
+        Call the forward method of PaddleOCRVisionModel to process input images and return the vision model's output.
+
         Args:
             pixel_values (`torch.Tensor` of shape `(batch_size, sequence_length, image_channels, patch_size, patch_size)`):
                 The tensors corresponding to the input images.
             grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
                 The temporal, height and width of feature shape of each image in LLM.
+
+        Returns:
+            `tuple | BaseModelOutputWithPooling`: A tuple or BaseModelOutputWithPooling containing the output from the
+            underlying vision model.
         """
         return self.vision_model(pixel_values=pixel_values, grid_thw=grid_thw, **kwargs)
 
@@ -1143,6 +1172,21 @@ class PaddleOCRVLModel(PaddleOCRVLPreTrainedModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                `torch.LongTensor` containing the sequence of input token indices, which is used to identify
+                placeholder tokens if `inputs_embeds` is not provided.
+            inputs_embeds (`torch.Tensor`):
+                `torch.Tensor` containing the input embeddings, which is used to identify placeholder tokens if
+                `input_ids` is None.
+            image_features (`torch.Tensor`):
+                `torch.Tensor` containing the extracted features from images or videos, whose total element count is
+                compared against the number of detected placeholder tokens.
+
+        Returns:
+            `torch.Tensor`: A boolean tensor indicating which positions in the input correspond to image placeholder
+            tokens, with an additional dimension appended for broadcasting compatibility.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(
@@ -1270,8 +1314,18 @@ class PaddleOCRVLModel(PaddleOCRVLPreTrainedModel):
 
 
 class PaddleOCRVLForConditionalGeneration(PaddleOCRVLPreTrainedModel, GenerationMixin):
+    """
+    PaddleOCRVLForConditionalGeneration is a model class for conditional generation using the PaddleOCR-VL
+    architecture.
+
+    Args:
+        config (`PaddleOCRVLConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
+
     _keys_to_ignore_on_load_unexpected = ["packing_position_embedding", "vision_model.head"]
 
     def __init__(self, config: PaddleOCRVLConfig):

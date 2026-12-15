@@ -1182,6 +1182,14 @@ class NemotronHPreTrainedModel(PreTrainedModel):
 
 
 class NemotronHModel(NemotronHPreTrainedModel):
+    """
+    NemotronHModel is the model class for Nemotron H architecture.
+
+    Args:
+        config (`NemotronHConfig`):
+            The configuration object that defines the model's hyperparameters.
+    """
+
     def __init__(self, config: NemotronHConfig):
         super().__init__(config)
 
@@ -1211,6 +1219,32 @@ class NemotronHModel(NemotronHPreTrainedModel):
         attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MoeModelOutputWithPast:
+        """
+        Call this function to run the forward pass of the NemotronHModel, processing input embeddings through
+        transformer layers and returning the final hidden states.
+
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                The sequence of token indices to be embedded and processed by the model.
+            inputs_embeds (`torch.LongTensor`, *optional*):
+                Pre-computed embeddings for the input tokens; exactly one of `input_ids` or `inputs_embeds` must be
+                provided.
+            position_ids (`torch.LongTensor`, *optional*):
+                Indices mapping positions in the input sequence to their corresponding embedding positions, used when
+                not automatically generated from the cache.
+            cache (`Cache`, *optional*):
+                A dynamic cache object storing past key values to avoid recomputing them during autoregressive
+                generation.
+            use_cache (`bool`, *optional*):
+                A boolean flag indicating whether to use the cache for storing past key values during the forward pass.
+            attention_mask (`torch.Tensor`, *optional*):
+                A tensor or dictionary specifying which tokens should receive attention, potentially pre-computed for
+                different block types.
+
+        Returns:
+            `tuple | MoeModelOutputWithPast`: An instance of MoeModelOutputWithPast containing the last_hidden_state
+            and an optional cache if use_cache is enabled.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):  # ^ is python for xor
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 

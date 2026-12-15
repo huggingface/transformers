@@ -186,6 +186,15 @@ class ParakeetFeatureExtractor(SequenceFeatureExtractor):
 
                 Whether or not to return the number of frames of the input raw_speech.
                 These num_frames can be used by the model to compute word level timestamps.
+            padding (`str | None`, *optional*, defaults to `"longest"`):
+                Specifies the padding strategy to use when processing sequences, with 'longest' being the default
+                option that pads all sequences in a batch to match the length of the longest sequence.
+            max_length (`int`, *optional*):
+                Defines the maximum length to which input sequences will be truncated or padded.
+
+        Returns:
+            `BatchFeature`: A BatchFeature object containing the processed `input_features` tensor and an
+            `attention_mask` indicating valid timesteps.
         """
         if sampling_rate is not None:
             if sampling_rate != self.sampling_rate:

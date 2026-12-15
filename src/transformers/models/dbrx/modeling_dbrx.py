@@ -611,6 +611,14 @@ def load_balancing_loss_func(
 
 
 class DbrxForCausalLM(DbrxPreTrainedModel, GenerationMixin):
+    """
+    DbrxForCausalLM is a causal language model implementation based on the Dbrx architecture.
+
+    Args:
+        config (`DbrxConfig`):
+            The configuration object containing all necessary parameters to initialize the model.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "transformer.wte.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}

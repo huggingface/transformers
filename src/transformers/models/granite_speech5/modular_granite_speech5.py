@@ -455,6 +455,23 @@ class GraniteSpeech5ForCTC(ParakeetForCTC):
         compile_config ([`~generation.CompileConfig`], *optional*):
             If provided, `torch.compile` will be applied to the forward calls in the decoding loop.
 
+        Args:
+            input_features (`torch.Tensor`):
+                The input audio features, typically a tensor of shape `(batch_size, feature_dim, sequence_length)`.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional tensor indicating which tokens in the input are valid and should be attended to.
+            return_dict_in_generate (`bool`, *optional*, defaults to `False`):
+                A boolean flag that determines whether the output is returned as a dictionary containing sequences,
+                logits, attentions, and hidden states, or simply as a tensor of predicted token IDs.
+            compile_config (`CompileConfig`, *optional*):
+                An optional configuration object for `torch.compile` that, if provided, applies compilation to the
+                forward calls within the decoding loop.
+
+        Returns:
+            `GraniteSpeech5CTCGenerateOutput | torch.LongTensor`: Either a `GraniteSpeech5CTCGenerateOutput` object
+            containing the generated sequences and intermediate outputs if `return_dict_in_generate` is true, or a
+            tensor of predicted token IDs otherwise.
+
         Example:
 
         ```python

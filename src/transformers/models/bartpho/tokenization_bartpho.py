@@ -242,7 +242,12 @@ class BartphoTokenizer(SentencePieceBackend):
         return len(self.fairseq_ids_to_tokens)
 
     def get_vocab(self):
-        """Override to use fairseq vocabulary"""
+        """Override to use fairseq vocabulary
+
+        Returns:
+            `dict[str, int]`: A dictionary mapping token strings to their corresponding integer IDs, combining the
+            fairseq vocabulary and any added tokens.
+        """
         vocab = dict(self.fairseq_tokens_to_ids)
         if hasattr(self, "_added_tokens_encoder"):
             for token, idx in self._added_tokens_encoder.items():

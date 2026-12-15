@@ -1055,6 +1055,16 @@ class IdeficsModel(IdeficsPreTrainedModel):
 
 
 class IdeficsForVisionText2Text(IdeficsPreTrainedModel, GenerationMixin):
+    """
+    IdeficsForVisionText2Text is a model class for performing vision-to-text generation tasks.
+
+    Args:
+        config (`IdeficsConfig`):
+            The configuration object that defines the model's architecture and hyperparameters.
+        vision_model (`Any`, *optional*):
+            An optional pre-initialized vision model to use instead of creating a new one.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
     def __init__(self, config: IdeficsConfig, vision_model=None):

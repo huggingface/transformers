@@ -105,7 +105,13 @@ class SamHQProcessor(ProcessorMixin):
             raise ValueError("image_processor.size is not set")
         self.target_size = self.image_processor.size["longest_edge"]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes the images and any segmentation maps with the image processor, rescales `input_points` and
+        `input_boxes` from original to processed image coordinates, pads ragged points and labels to a common shape,
+        and returns them as tensors together with the image encoding in a `BatchFeature`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

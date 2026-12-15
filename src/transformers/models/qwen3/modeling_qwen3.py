@@ -497,14 +497,34 @@ class Qwen3ForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
 
 
 class Qwen3ForSequenceClassification(GenericForSequenceClassification, Qwen3PreTrainedModel):
-    pass
+    """
+    A model for sequence classification tasks using the Qwen3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 class Qwen3ForTokenClassification(GenericForTokenClassification, Qwen3PreTrainedModel):
-    pass
+    """
+    Qwen3ForTokenClassification is a model class for token classification tasks using the Qwen3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 class Qwen3ForQuestionAnswering(GenericForQuestionAnswering, Qwen3PreTrainedModel):
+    """
+    A model for question answering using the Qwen3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     base_model_prefix = "transformer"  # For BC, where `transformer` was used instead of `model`
 
 

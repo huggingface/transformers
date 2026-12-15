@@ -26,7 +26,39 @@ VOCAB_FILES_NAMES = {"vocab_file": "spiece.model", "tokenizer_file": "tokenizer.
 
 
 class CpmTokenizerFast(PreTrainedTokenizerFast):
-    """Runs pre-tokenization with Jieba-RS segmentation tool. It is used in CPM models."""
+    """Runs pre-tokenization with Jieba-RS segmentation tool. It is used in CPM models.
+
+    Args:
+        vocab_file (`str`, *optional*):
+            SentencePiece file that contains the vocabulary necessary to instantiate a tokenizer.
+        tokenizer_file (`str`, *optional*):
+            Path to the tokenizer file used for loading the tokenizer.
+        do_lower_case (`bool`, *optional*, defaults to `False`):
+            Whether to lowercase the input when tokenizing.
+        remove_space (`bool`, *optional*, defaults to `True`):
+            Whether to strip the text when tokenizing by removing excess spaces before and after the string.
+        keep_accents (`bool`, *optional*, defaults to `False`):
+            Whether to keep accents when tokenizing.
+        bos_token (`str`, *optional*, defaults to `"<s>"`):
+            The beginning of sequence token that was used during pretraining and can be used as a sequence classifier
+            token.
+        eos_token (`str`, *optional*, defaults to `"</s>"`):
+            The end of sequence token.
+        unk_token (`str`, *optional*, defaults to `"<unk>"`):
+            The unknown token that is used when a token is not in the vocabulary.
+        sep_token (`str`, *optional*, defaults to `"<sep>"`):
+            The separator token used when building a sequence from multiple sequences and as the last token of a
+            sequence built with special tokens.
+        pad_token (`str`, *optional*, defaults to `"<pad>"`):
+            The token used for padding when batching sequences of different lengths.
+        cls_token (`str`, *optional*, defaults to `"<cls>"`):
+            The classifier token used when doing sequence classification and is the first token of the sequence when
+            built with special tokens.
+        mask_token (`str`, *optional*, defaults to `"<mask>"`):
+            The token used for masking values when training with masked language modeling.
+        additional_special_tokens (`list[str]`, *optional*, defaults to `['<eop>', '<eod>']`):
+            Additional special tokens used by the tokenizer.
+    """
 
     def __init__(
         self,

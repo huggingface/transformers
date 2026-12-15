@@ -47,7 +47,13 @@ class Blip2Processor(ProcessorMixin):
 
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Subtracts `num_query_tokens` from any `max_length`, then tokenizes the text and, when images are also provided,
+        prepends `num_query_tokens` image tokens before each sequence's BOS token. Processes the images with the image
+        processor and returns the encodings in a single batch encoding.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

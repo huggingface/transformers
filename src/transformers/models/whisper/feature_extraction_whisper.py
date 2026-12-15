@@ -62,6 +62,10 @@ class WhisperFeatureExtractor(SequenceFeatureExtractor):
             Dithering has similar effect as `spectrogram(mel_floor=...)`. It reduces
             the high log_mel_fbank values for signals with hard-zero sections,
             when VAD cutoff is present in the signal.
+        return_attention_mask (`bool`, *optional*, defaults to `False`):
+            Whether to return the attention mask. If left to the default, will return the attention mask according to
+            the specific feature_extractor's default. For Whisper models, this should always be passed for batched
+            inference to avoid subtle bugs.
     """
 
     model_input_names = ["input_features"]
@@ -261,6 +265,11 @@ class WhisperFeatureExtractor(SequenceFeatureExtractor):
                 Specifies the device for computation of the log-mel spectrogram of audio signals in the
                 `_torch_extract_fbank_features` method. (e.g., "cpu", "cuda")
             **kwargs: Not supported by WhisperFeatureExtractor.__call__() and ignored.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the extracted log-mel spectrogram features under the key
+            `input_features`, optionally including a rescaled attention mask if requested, and converted to the
+            specified tensor type if provided.
         """
         if sampling_rate is not None:
             if sampling_rate != self.sampling_rate:

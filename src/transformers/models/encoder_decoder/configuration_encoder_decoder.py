@@ -79,6 +79,13 @@ class EncoderDecoderConfig(PreTrainedConfig):
         Instantiate a [`EncoderDecoderConfig`] (or a derived class) from a pre-trained encoder model configuration and
         decoder model configuration.
 
+        Args:
+            encoder_config (`PreTrainedConfig`):
+                The configuration object for the encoder model.
+            decoder_config (`PreTrainedConfig`):
+                The configuration object for the decoder model, which is modified to set `is_decoder` and
+                `add_cross_attention` to True.
+
         Returns:
             [`EncoderDecoderConfig`]: An instance of a configuration object
         """

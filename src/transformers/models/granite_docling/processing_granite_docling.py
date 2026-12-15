@@ -66,7 +66,13 @@ class GraniteDoclingProcessor(ProcessorMixin):
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
         super().__init__(image_processor, tokenizer, chat_template=chat_template, **kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes the images with the image processor, replaces each image placeholder in the text with its expansion
+        of fake image tokens, tokenizes the result, and merges the text and image inputs into a single `BatchFeature`,
+        optionally adding `mm_token_type_ids` marking the image spans.
+        """
+    )
     def __call__(self, images=None, text=None, **kwargs: Unpack[GraniteDoclingProcessorKwargs]) -> BatchFeature:
         r"""
         Returns:

@@ -1397,6 +1397,9 @@ class ClvpModelForConditionalGeneration(ClvpPreTrainedModel, GenerationMixin):
                 [What are attention masks?](../glossary#attention-mask)
             generation_config (`GenerationConfig`, *optional*):
                 generation config to control the generation of speech_ids if they are not provided.
+            input_features (`torch.Tensor`, *optional*):
+                Audio input features passed to the conditioning encoder. Can be used in place of `input_ids` when
+                `speech_ids` is not provided.
 
         Returns:
             `torch.Tensor` of shape `(batch_size, output_dim)`:
@@ -1608,6 +1611,10 @@ class ClvpModelForConditionalGeneration(ClvpPreTrainedModel, GenerationMixin):
                 This does not affect generation quality so please don't consider using it since it is less efficient.
             output_hidden_states (`bool`, *optional*):
                 Whether or not to return the hidden states of decoder model, text encoder and speech encoder models.
+            input_features (`torch.Tensor`, *optional*):
+                Audio features passed to the conditioning encoder, which are used in conjunction with `input_ids` to
+                generate speech tokens. If provided, these features take precedence over raw audio inputs for the
+                generation process.
 
         Returns:
             `ClvpOutput` or tuple: A `ClvpOutput` (if `return_dict_in_generate=True` or when

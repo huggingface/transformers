@@ -614,6 +614,17 @@ class LlavaOnevision15Model(LlavaOnevision15PreTrainedModel):
 
 @auto_docstring
 class LlavaOnevision15ForConditionalGeneration(LlavaOnevision15PreTrainedModel, GenerationMixin):
+    # Reference: fix gemma3 grad acc #37208
+    """
+    LlavaOnevision15ForConditionalGeneration is a multimodal causal language model class designed for conditional generation
+    tasks using Qwen2.5-VL.
+
+    Args:
+        config (`LlavaOnevision15Config`):
+            The configuration object specifying the model's architecture and parameters, passed to the parent
+            initializer and used to construct the underlying vision-language model and linear head.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

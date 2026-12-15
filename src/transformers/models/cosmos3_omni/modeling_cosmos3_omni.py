@@ -497,9 +497,18 @@ class Cosmos3OmniModel(Cosmos3OmniPreTrainedModel):
 
 
 class Cosmos3OmniForConditionalGeneration(Cosmos3OmniPreTrainedModel, GenerationMixin):
+    """
+    Cosmos3OmniForConditionalGeneration is a model for conditional generation that supports multimodal inputs including
+    images and videos.
+
+    Args:
+        config (`Cosmos3OmniConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     def __init__(self, config: Cosmos3OmniConfig):

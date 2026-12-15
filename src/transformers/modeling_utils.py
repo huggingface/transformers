@@ -1088,6 +1088,11 @@ class PreTrainedModel(
         - **main_input_name** (`str`) -- The name of the principal input to the model (often `input_ids` for NLP
           models, `pixel_values` for vision models and `input_values` for speech models).
         - **can_record_outputs** (dict):
+
+    Args:
+        config (`PreTrainedConfig`):
+            An instance of `PreTrainedConfig` containing the model's configuration. If not an instance of
+            `PreTrainedConfig`, a `TypeError` is raised.
     """
 
     # General model properties
@@ -1345,6 +1350,15 @@ class PreTrainedModel(
         """
         Potentially dequantize the model in case it has been quantized by a quantization method that support
         dequantization.
+
+        Args:
+            dtype (`Optional[torch.dtype]`, *optional*):
+                The data type to use for the dequantized model weights. If not provided, the default dtype of the
+                quantizer is used.
+
+        Returns:
+            `PreTrainedModel`: The dequantized model instance with its weights converted to the specified or default
+            data type.
         """
         hf_quantizer = getattr(self, "hf_quantizer", None)
 
@@ -2081,6 +2095,10 @@ class PreTrainedModel(
         Return the experts implementation of this model and its submodels, as a `dict` in the form accepted by
         `set_experts_implementation` (`""` for this model, and one entry per sub_config). This is the counterpart of
         `set_experts_implementation`, e.g. to snapshot the current implementation and later restore it.
+
+        Returns:
+            `dict[str, str | None]`: A dictionary mapping the main model configuration key to its current experts
+            implementation and each sub-config key to its respective experts implementation, or `None` if not set.
         """
         experts_implementation = {"": self.config._experts_implementation}
         for subconfig_key in self.config.sub_configs:
@@ -2215,6 +2233,16 @@ class PreTrainedModel(
         By default the function returns model's text encoder if any, and otherwise returns `self`.
 
         Possible `modality` values are "image", "video" and "audio".
+
+        Args:
+            modality (`str`, *optional*):
+                An optional string specifying the modality to search for (e.g., "image", "video", or "audio"), which
+                determines the set of possible attribute names to check; if not provided, the method looks for text
+                encoders.
+
+        Returns:
+            `nn.Module`: The found encoder module corresponding to the requested modality, or the model instance itself
+            if no specific encoder is located.
         """
         # NOTE: new models need to use existing names for layers if possible, so this list doesn't grow infinitely
         if modality in ["image", "video"]:
@@ -2243,6 +2271,13 @@ class PreTrainedModel(
     def set_encoder(self, encoder, modality: str | None = None):
         """
         Symmetric setter. Mirrors the lookup logic used in `get_encoder`.
+
+        Args:
+            encoder (`Any`):
+                The encoder object to assign to the model's attributes based on the modality.
+            modality (`str`, *optional*):
+                The modality string ('image', 'video', 'audio', or None) that determines which attribute name to use
+                for storing the encoder.
         """
 
         # NOTE: new models need to use existing names for layers if possible, so this list doesn't grow infinitely
@@ -2276,6 +2311,10 @@ class PreTrainedModel(
         2. `self.base_model`                  (many wrappers store the decoder here)
         3. `self.base_model.get_decoder()`    (nested wrappers)
         4. fallback: raise for the few exotic models that need a bespoke rule
+
+        Returns:
+            `nn.Module`: The decoder module if found via attribute lookup or delegation, otherwise returns `self` if
+            the model is considered a base transformer without a separate decoder.
         """
         possible_module_names = ["language_model", "text_model", "decoder", "text_decoder"]
         for name in possible_module_names:
@@ -2292,6 +2331,12 @@ class PreTrainedModel(
     def set_decoder(self, decoder):
         """
         Symmetric setter. Mirrors the lookup logic used in `get_decoder`.
+
+        Args:
+            decoder (`object`):
+                The decoder module instance to assign to the model. The method attempts to set this as an attribute
+                named `language_model`, `text_model`, or `decoder` on the current instance, and if none exist, it
+                delegates the assignment to `base_model` or sets it directly as `model`.
         """
 
         possible_module_names = ["language_model", "text_model", "decoder"]
@@ -2476,6 +2521,15 @@ class PreTrainedModel(
         }
         ```
         i.e. all the parameters matching the regex and modules patterns in `_tied_weights_keys`
+
+        Args:
+            all_submodels (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to recursively check and expand tied weights for all submodels in
+                addition to the current model.
+
+        Returns:
+            `dict`: A dictionary where keys are full parameter names matching regex patterns or module paths in
+            `_tied_weights_keys` and values are the corresponding source parameter names they should be tied to.
         """
         if all_submodels:
             expanded_tied_weights = {}
@@ -2552,6 +2606,14 @@ class PreTrainedModel(
         Note that during `from_pretrained`, tying is *symmetric*: if the mapping says "tie target -> source" but
         `source` is missing in the checkpoint while `target` exists, we *swap* source and target so we can still
         tie everything to the parameter that actually exists.
+
+        Args:
+            missing_keys (`set[str]`, *optional*):
+                A set of parameter names that are missing from the loaded checkpoint, used to handle cases where tied
+                weight pairs have asymmetric availability.
+            recompute_mapping (`bool`, *optional*, defaults to `True`):
+                A boolean flag indicating whether to re-evaluate all internal submodels and their configurations to
+                determine which parameters need to be tied.
         """
         # In this case, the keys stored in `all_tied_weights_keys` are already correct
         if not recompute_mapping:
@@ -3205,6 +3267,10 @@ class PreTrainedModel(
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **kwargs):
         """
         Deprecated alias of [`~PreTrainedModel.activation_checkpointing_enable`], will be removed in v6.
+
+        Args:
+            gradient_checkpointing_kwargs (`dict | None`, *optional*):
+                Optional keyword arguments passed to the activation checkpointing enable function.
         """
         warnings.warn(
             "`gradient_checkpointing_enable` is deprecated and will be removed in v6. Use "
@@ -3699,6 +3765,10 @@ class PreTrainedModel(
                 Whether to return the size of the buffer tensors in the computation of the memory footprint. Buffers
                 are tensors that do not require gradients and not registered as parameters. E.g. mean and std in batch
                 norm layers. Please see: https://discuss.pytorch.org/t/what-pytorch-means-by-buffers/120266/2
+
+        Returns:
+            `int`: The total memory footprint of the model expressed in bytes, which includes the size of all
+            parameters and, if specified, all buffers.
         """
         mem = sum(param.nelement() * param.element_size() for param in self.parameters())
         if return_buffers:
@@ -4205,6 +4275,10 @@ class PreTrainedModel(
         use this method in a firewalled environment.
 
         </Tip>
+
+        Returns:
+            `SpecificPreTrainedModelType`: An instance of the pretrained model class that has been loaded from the
+            specified configuration and weights.
 
         Examples:
 
@@ -4763,6 +4837,12 @@ class PreTrainedModel(
     def warn_if_padding_and_no_attention_mask(self, input_ids, attention_mask):
         """
         Shows a one-time warning if the input_ids appear to contain padding and no attention mask was given.
+
+        Args:
+            input_ids (`Any`):
+                The tensor of input token IDs to check for padding tokens.
+            attention_mask (`Any`):
+                The optional tensor indicating which tokens are actual content versus padding.
         """
 
         # Skip the check during tracing.
@@ -4914,7 +4994,16 @@ class PreTrainedModel(
         """Return a `torch.compile`'d version of `self.__call__`. This is useful to dynamically choose between
         non-compiled/compiled `forward` during inference, especially to switch between prefill (where we don't
         want to use compiled version to avoid recomputing the graph with new shapes) and iterative decoding
-        (where we want the speed-ups of compiled version with static shapes)."""
+        (where we want the speed-ups of compiled version with static shapes).
+
+        Args:
+            compile_config (`CompileConfig | None`):
+                An optional `CompileConfig` object that specifies the settings for compiling the model; if not
+                provided, the method uses a default configuration.
+
+        Returns:
+            `Callable`: A callable representing the compiled version of the model's forward pass.
+        """
         # Only reset it if not present or different from previous config
         compile_config = compile_config or self._default_compile_config()
         default_config = getattr(self.generation_config, "compile_config", None) or self._default_compile_config()
@@ -5051,7 +5140,13 @@ class PreTrainedModel(
         """Adds the `_is_hf_initialized` flag on parameters that will be tied, in order to avoid initializing them
         later as they will be tied (overwritten) anyway.
         This is very important as most embeddings are tied, and they are huge params (vocabularies are often 256k), so
-        running inits on them is very costly."""
+        running inits on them is very costly.
+
+        Args:
+            loading_info (`object`):
+                An object containing information about the loading process, including a set of missing keys that may be
+                updated to exclude already initialized tied weights.
+        """
         for tied_param in getattr(self, "all_tied_weights_keys", {}).keys():
             param = self.get_parameter(tied_param)
             setattr(param, "_is_hf_initialized", True)
@@ -5080,6 +5175,14 @@ class PreTrainedModel(
         Return the parameter or buffer given by `target` if it exists, otherwise throw an error. This combines
         `get_parameter()` and `get_buffer()` in a single handy function. If the target is an `_extra_state` attribute,
         it will return the extra state provided by the module. Note that it only work if `target` is a leaf of the model.
+
+        Args:
+            target (`str`):
+                The string name of the parameter, buffer, or extra state to retrieve from the model.
+
+        Returns:
+            `torch.Tensor`: The requested parameter, buffer, or extra state object if found, otherwise raises an
+            AttributeError.
         """
         try:
             return self.get_parameter(target)
@@ -5103,7 +5206,20 @@ class PreTrainedModel(
         self, recurse: bool = True, remove_duplicate: bool = True
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Similar to `named_buffers`, but only yield non-persistent ones. It is handy as it's not perfectly straightforward
-        to know if they are persistent or not"""
+        to know if they are persistent or not
+
+        Args:
+            recurse (`bool`, *optional*, defaults to `True`):
+                A boolean indicating whether to yield buffers from all submodules or only those directly attached to
+                the current module.
+            remove_duplicate (`bool`, *optional*, defaults to `True`):
+                A boolean indicating whether to remove duplicate buffer names that may arise when iterating over
+                submodules.
+
+        Returns:
+            `Iterator[tuple[str, torch.Tensor]]`: An iterator yielding tuples containing the buffer name and the
+            corresponding tensor for each non-persistent buffer found.
+        """
         for name, tensor in self.named_buffers(recurse=recurse, remove_duplicate=remove_duplicate):
             # We have to grab the parent here, as the attribute `_non_persistent_buffers_set` is on the immediate
             # parent only
@@ -5129,13 +5245,21 @@ class PreTrainedModel(
     @classmethod
     def is_remote_code(cls) -> bool:
         """Return whether the current model is custom code, i.e. code loaded from the hub, or class that we just registered
-        via `register_for_auto_class`."""
+        via `register_for_auto_class`.
+
+        Returns:
+            `bool`: A boolean indicating if the model uses remote code.
+        """
         return cls._auto_class is not None
 
     @classmethod
     def is_custom_code(cls) -> bool:
         """Return whether the current model is custom code, i.e. either code loaded from the hub, or defined in any user-specific
-        module/session."""
+        module/session.
+
+        Returns:
+            `bool`: A boolean value indicating whether the model is custom code.
+        """
         return cls.is_remote_code() or not cls.__module__.startswith("transformers.")
 
 

@@ -116,6 +116,9 @@ class PocketTTSFeatureExtractor(SequenceFeatureExtractor):
         **kwargs,
     ) -> BatchFeature:
         """
+        Call the feature extractor to process audio waveforms, apply optional padding and end-on-pause logic, and
+        return a batched tensor.
+
         Args:
             audio (`np.ndarray`, `torch.Tensor`, `list[np.ndarray]`, `list[torch.Tensor]`):
                 The mono waveform or batch of mono waveforms of the voice prompts.
@@ -128,6 +131,15 @@ class PocketTTSFeatureExtractor(SequenceFeatureExtractor):
                 Padding strategy of the batch, see [`~SequenceFeatureExtractor.pad`].
             pad_to_multiple_of (`int`, *optional*):
                 Pad the batch to a multiple of this value. Defaults to `self.pad_to_multiple_of`.
+            max_length (`int`, *optional*):
+                The maximum length of the input values after padding.
+            return_attention_mask (`bool | None`, *optional*, defaults to `True`):
+                Whether to return the attention mask as part of the output.
+            return_tensors (`str | None`, *optional*, defaults to `"pt"`):
+                The type of tensors to return in the output.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` containing the processed audio inputs and optionally an attention mask.
         """
         pad_to_multiple_of = self.pad_to_multiple_of if pad_to_multiple_of is None else pad_to_multiple_of
         end_on_pause = self.end_on_pause if end_on_pause is None else end_on_pause

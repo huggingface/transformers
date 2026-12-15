@@ -91,7 +91,13 @@ class JanusProcessor(ProcessorMixin):
 
         super().__init__(image_processor, tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Prepends the default system prompt to each text sample in `"text"` generation mode when
+        `use_default_system_prompt` is set, and appends `image_start_token` in `"image"` mode. Tokenizes the text and
+        processes the images into a `BatchFeature` with `input_ids`, `attention_mask`, and `pixel_values`.
+        """
+    )
     def __call__(
         self,
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] = None,

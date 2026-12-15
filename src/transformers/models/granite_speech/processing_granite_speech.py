@@ -46,7 +46,12 @@ class GraniteSpeechProcessor(ProcessorMixin):
         self.audio_token = tokenizer.audio_token if hasattr(tokenizer, "audio_token") else audio_token
         super().__init__(audio_processor, tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Wraps a single text string into a list, defaults the audio processing device to `"cpu"`, then tokenizes the
+        text and processes the audio with the audio processor, returning everything as a `BatchFeature`.
+        """
+    )
     def __call__(
         self,
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput],

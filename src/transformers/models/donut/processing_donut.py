@@ -39,6 +39,13 @@ class DonutProcessor(ProcessorMixin):
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] | None = None,
         **kwargs: Unpack[ProcessingKwargs],
     ):
+        r"""
+        images (`ImageInput`, *optional*):
+            The input images to be processed, which can be a single image or a batch of images.
+        text (`TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput]`, *optional*):
+            The input text, which can be a string, a list of strings, pre-tokenized inputs, or a list of pre-tokenized
+            inputs.
+        """
         if images is not None and text is not None:
             kwargs.setdefault("add_special_tokens", False)
 

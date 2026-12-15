@@ -242,10 +242,26 @@ class Qwen3_5MoePreTrainedModel(Qwen3NextPreTrainedModel):
 
 
 class Qwen3_5MoeVisionModel(Qwen3_5VisionModel):
+    """
+    The Qwen3_5MoeVisionModel class is the main model architecture for processing visual inputs.
+
+    Args:
+        config (`Qwen3_5MoeVisionConfig`):
+            A configuration object of type `Qwen3_5MoeVisionConfig` that defines the model's hyperparameters.
+    """
+
     pass
 
 
 class Qwen3_5MoeTextModel(Qwen3_5TextModel):
+    """
+    Qwen3_5MoeTextModel is a model class for the Qwen3.5 MoE text architecture.
+
+    Args:
+        config (`Qwen3_5MoeTextConfig`):
+            The configuration object that defines the model's architecture and hyperparameters.
+    """
+
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
@@ -408,6 +424,16 @@ class Qwen3_5MoeForCausalLM(Qwen3NextForCausalLM):
 
 
 class Qwen3_5MoeForConditionalGeneration(Qwen3VLMoeForConditionalGeneration):
+    """
+    Qwen3_5MoeForConditionalGeneration is a model class for conditional generation using the Qwen3.5 Mixture of Experts
+    architecture.
+
+    Args:
+        config (`Qwen3_5MoeConfig`):
+            A `Qwen3_5MoeConfig` instance that provides the configuration parameters required to initialize the model's
+            language model and linear layers.
+    """
+
     input_modalities = ("image", "video", "text")
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

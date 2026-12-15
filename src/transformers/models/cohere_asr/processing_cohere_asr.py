@@ -83,16 +83,20 @@ class CohereAsrProcessor(ProcessorMixin):
         **kwargs: Unpack[ProcessingKwargs],
     ):
         r"""
+        audio (`AudioInput`):
+            The audio input to be processed, which is passed to the underlying feature extractor for conversion into
+            audio features.
         language (`str`):
-            Language code (e.g. `"en"`, `"es"`, `"fr"`) used to build the decoder prompt. The processor
-            constructs the full decoder prompt and returns `decoder_input_ids` alongside the audio features.
-        punctuation (`bool`, defaults to `True`):
-            Whether to enable punctuation in the decoder prompt.
+            A string representing the language code (e.g., 'en', 'es') used to construct the decoder prompt tokens.
+        text (`TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput]`, *optional*):
+            Optional text input that can be a single string, a list of strings, pre-tokenized input, or a list of pre-
+            tokenized inputs; if provided, it is passed to the tokenizer along with the audio.
+        punctuation (`bool`, *optional*, defaults to `True`):
+            A boolean indicating whether to include punctuation tokens in the generated decoder prompt, defaulting to
+            True.
         sampling_rate (`int`, *optional*):
-            The sampling rate of the input audio in Hz. This should match the sampling rate expected by the feature
-            extractor (defaults to 16000 Hz). If provided, it will be validated against the processor's expected
-            sampling rate, and an error will be raised if they don't match. If not provided, a warning will be
-            issued and the default sampling rate will be assumed.
+            An optional integer specifying the sampling rate of the input audio in Hz, which must match the feature
+            extractor's expected sampling rate.
         """
         if sampling_rate != self.feature_extractor.sampling_rate:
             raise ValueError(

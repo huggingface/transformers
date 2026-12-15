@@ -63,6 +63,10 @@ class VitsTokenizer(PreTrainedTokenizer):
             Whether to convert the input text into phonemes.
         is_uroman (`bool`, *optional*, defaults to `False`):
             Whether the `uroman` Romanizer needs to be applied to the input text prior to tokenizing.
+        pad_token (`str`, *optional*, defaults to `"<pad>"`):
+            The special token used to pad sequences to a uniform length, defaulting to `<pad>`.
+        unk_token (`str`, *optional*, defaults to `"<unk>"`):
+            The special token representing unknown tokens when converting text to IDs, defaulting to `<unk>`.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -230,6 +234,19 @@ class VitsTokenizer(PreTrainedTokenizer):
         return self.decoder.get(index)
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str] | None:
+        """
+        Save the vocabulary to a directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix for the filename of the vocabulary file.
+
+        Returns:
+            `tuple[str] | None`: A tuple containing the path to the saved vocabulary file, or `None` if the provided
+            directory does not exist.
+        """
         if not os.path.isdir(save_directory):
             logger.error(f"Vocabulary path ({save_directory}) should be a directory")
             return

@@ -84,6 +84,18 @@ class BertJapaneseTokenizer(PreTrainedTokenizer):
             Dictionary passed to the `SudachiTokenizer` constructor.
         jumanpp_kwargs (`dict`, *optional*):
             Dictionary passed to the `JumanppTokenizer` constructor.
+        never_split (`str | None`, *optional*):
+            Tokens that should never be split during tokenization.
+        unk_token (`str`, *optional*, defaults to `"[UNK]"`):
+            The unknown token used when a token is not found in the vocabulary.
+        sep_token (`str`, *optional*, defaults to `"[SEP]"`):
+            The separator token used to separate segments in the input.
+        pad_token (`str`, *optional*, defaults to `"[PAD]"`):
+            The padding token used to pad sequences to the same length.
+        cls_token (`str`, *optional*, defaults to `"[CLS]"`):
+            The classification token used at the beginning of sequences.
+        mask_token (`str`, *optional*, defaults to `"[MASK]"`):
+            The mask token used to mask tokens during training.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -254,7 +266,15 @@ class BertJapaneseTokenizer(PreTrainedTokenizer):
         return self.ids_to_tokens.get(index, self.unk_token)
 
     def convert_tokens_to_string(self, tokens):
-        """Converts a sequence of tokens (string) in a single string."""
+        """Converts a sequence of tokens (string) in a single string.
+
+        Args:
+            tokens (`List[str]`):
+                A list of token strings to be converted back into a single text string.
+
+        Returns:
+            `str`: The reconstructed string from the provided tokens.
+        """
         if self.subword_tokenizer_type == "sentencepiece":
             return self.subword_tokenizer.sp_model.decode(tokens)
         out_string = " ".join(tokens).replace(" ##", "").strip()

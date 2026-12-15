@@ -74,9 +74,8 @@ class IdeficsImageProcessorPil(PilBackend):
         **kwargs: Unpack[IdeficsImageProcessorKwargs],
     ):
         r"""
-        transform (`Callable`, *optional*, defaults to `None`):
-            A custom transform function that accepts a single image can be passed for training. If `None`,
-            inference-mode transforms are applied.
+        images (`ImageInput`):
+            The input images to be processed, which can be a single image or a batch of images.
         """
         transform = kwargs.pop("transform", None)
         if transform is not None:

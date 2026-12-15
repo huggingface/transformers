@@ -446,6 +446,15 @@ class BlipEncoder(nn.Module):
 
 
 class BlipVisionModel(BlipPreTrainedModel):
+    """
+    BlipVisionModel is a model class that implements the vision encoder for BLIP.
+
+    Args:
+        config (`BlipVisionConfig`):
+            A configuration object of type `BlipVisionConfig` used to initialize the model's architecture and
+            parameters.
+    """
+
     main_input_name = "pixel_values"
     input_modalities = ("image",)
     config: BlipVisionConfig

@@ -94,6 +94,10 @@ class DiaFeatureExtractor(SequenceFeatureExtractor):
             sampling_rate (`int`, *optional*):
                 The sampling rate at which the `audio` input was sampled. It is strongly recommended to pass
                 `sampling_rate` at the forward call to prevent silent errors.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the processed audio data under the key `input_values`,
+            along with a `padding_mask` and optionally converted tensors if requested.
         """
         if sampling_rate is not None:
             if sampling_rate != self.sampling_rate:

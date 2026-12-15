@@ -197,7 +197,16 @@ class DeepseekVLModel(DeepseekVLPreTrainedModel):
 
 
 class DeepseekVLForConditionalGeneration(DeepseekVLPreTrainedModel, GenerationMixin):
+    """
+    DeepseekVLForConditionalGeneration is a model class for conditional generation using the Deepseek VL architecture.
+
+    Args:
+        config (`DeepseekVLConfig`):
+            The configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
+
     output_modalities = ("text",)
     _can_compile_fullgraph = True
     _tp_plan = {"lm_head": "colwise_gather_output"}

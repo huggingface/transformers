@@ -315,6 +315,11 @@ class LiquidCodecISTFTCache:
         fade_out = tail_envelope / (tail_envelope + head_envelope)    tail: previous chunk's last 960 samples (cache)
         fade_in  = head_envelope / (tail_envelope + head_envelope)    head: new chunk's first 960 samples
         emitted  = overlap_samples * fade_out + head * fade_in
+
+    Args:
+        config (`LiquidCodecDecoderConfig`):
+            A `LiquidCodecDecoderConfig` object containing parameters like `n_fft`, `hop_length`, and
+            `upsampling_factor` used to calculate the cache's overlap and padding sizes.
     """
 
     def __init__(self, config: LiquidCodecDecoderConfig):
@@ -364,6 +369,14 @@ class LiquidCodecISTFTCache:
         """
         Crossfades the cached samples with the start of a chunk, then caches its last ones. Returns the samples no
         later chunk overlaps.
+
+        Args:
+            audio (`torch.Tensor`):
+                The input audio tensor representing a new chunk to be processed.
+
+        Returns:
+            `torch.Tensor`: The processed audio tensor with the initial overlap replaced by a crossfade and the final
+            overlap removed.
         """
         if self.is_initialized:
             start = audio[:, : self.num_overlap_samples] * self.fade_in + self.overlap_samples * self.fade_out
@@ -377,7 +390,12 @@ class LiquidCodecISTFTCache:
         return audio[:, : -self.num_overlap_samples]
 
     def flush(self) -> "LiquidCodecDecoderOutput":
-        """Ends the stream: last samples, up to the padding, then resets the cache."""
+        """Ends the stream: last samples, up to the padding, then resets the cache.
+
+        Returns:
+            `LiquidCodecDecoderOutput`: A `LiquidCodecDecoderOutput` object containing the audio values corresponding
+            to the last cached samples up to the padding length.
+        """
         if not self.is_initialized:
             raise ValueError("Nothing to flush: no chunk was decoded since the cache was created or last flushed.")
 

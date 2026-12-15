@@ -853,11 +853,21 @@ class GreedyLR:
             print("Scheduler reset to initial state.")
 
     def get_last_lr(self) -> list[float]:
-        """Return last computed learning rate by current scheduler."""
+        """Return last computed learning rate by current scheduler.
+
+        Returns:
+            `list[float]`: A list containing the last learning rate values for each parameter group in the optimizer.
+        """
         return self._last_lr
 
     def state_dict(self) -> dict[str, Any]:
-        """Return the state of the scheduler as a dictionary."""
+        """Return the state of the scheduler as a dictionary.
+
+        Returns:
+            `dict[str, Any]`: A dictionary containing the current state of the scheduler, including hyperparameters
+            like `factor` and `patience`, internal counters such as `cooldown_counter` and `warmup_counter`, tracking
+            variables like `best` and `num_bad_epochs`, and lists for learning rates.
+        """
         state = {
             "factor": self.factor,
             "min_lrs": self.min_lrs,
@@ -890,7 +900,13 @@ class GreedyLR:
         return state
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        """Load state from a dictionary."""
+        """Load state from a dictionary.
+
+        Args:
+            state_dict (`dict[str, Any]`):
+                A dictionary containing the state to be loaded. If keys are missing, the current attribute values are
+                retained.
+        """
         self.factor = state_dict.get("factor", self.factor)
         self.min_lrs = state_dict.get("min_lrs", self.min_lrs)
         self.max_lrs = state_dict.get("max_lrs", self.max_lrs)
@@ -981,6 +997,9 @@ def get_scheduler(
         scheduler_specific_kwargs (`dict`, *optional*):
             Extra parameters for schedulers such as cosine with restarts. Mismatched scheduler types and scheduler
             parameters will cause the scheduler function to raise a TypeError.
+
+    Returns:
+        `Scheduler`: A scheduler object ready to be used for updating learning rates during training.
     """
     name = SchedulerType(name)
     schedule_func = TYPE_TO_SCHEDULER_FUNCTION[name]
@@ -1207,6 +1226,9 @@ class Adafactor(Optimizer):
         Arguments:
             closure (callable, optional): A closure that reevaluates the model
                 and returns the loss.
+
+        Returns:
+            `Optional[float]`: The loss value returned by the closure function if one was provided, otherwise None.
         """
         loss = None
         if closure is not None:

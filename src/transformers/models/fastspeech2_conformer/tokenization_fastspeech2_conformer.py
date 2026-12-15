@@ -130,6 +130,17 @@ class FastSpeech2ConformerTokenizer(PreTrainedTokenizer):
 
     # Override since phonemes cannot be converted back to strings
     def decode(self, token_ids, **kwargs):
+        """
+        Decode a sequence of token IDs by converting them to tokens, issuing a warning that reliable string conversion
+        is not possible.
+
+        Args:
+            token_ids (`List[int]`):
+                A list or array of token IDs to be converted into their corresponding token strings.
+
+        Returns:
+            `List[str]`: The list of token strings corresponding to the provided token IDs.
+        """
         logger.warning(
             "Phonemes cannot be reliably converted to a string due to the one-many mapping, converting to tokens instead."
         )
@@ -149,6 +160,8 @@ class FastSpeech2ConformerTokenizer(PreTrainedTokenizer):
         Args:
             save_directory (`str`):
                 The directory in which to save the vocabulary.
+            filename_prefix (`str`, *optional*):
+                An optional prefix to add to the vocabulary filename before the extension.
 
         Returns:
             `Tuple(str)`: Paths to the files saved.

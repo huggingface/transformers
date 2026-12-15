@@ -88,6 +88,8 @@ class VoxtralEncoder(Qwen2AudioEncoder):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
+        Call this function to pass mel features through the Voxtral encoder and obtain the encoded hidden states.
+
         Args:
             input_features (`torch.LongTensor` of shape `(batch_size, feature_size, sequence_length)`):
                 Float values of mel features extracted from the raw speech waveform. Raw speech waveform can be
@@ -98,6 +100,10 @@ class VoxtralEncoder(Qwen2AudioEncoder):
             attention_mask (`torch.Tensor`)`, *optional*):
                 Voxtral does not support masking of the `input_features`, this argument is preserved for compatibility,
                 but it is not used. By default the silence in the input log mel spectrogram are ignored.
+
+        Returns:
+            `tuple | BaseModelOutputWithPooling`: A `BaseModelOutputWithPooling` object containing the last hidden
+            state after passing through the encoder layers and layer normalization.
         """
         expected_seq_length = self.config.max_source_positions * self.conv1.stride[0] * self.conv2.stride[0]
         if input_features.shape[-1] != expected_seq_length:
@@ -281,6 +287,12 @@ class VoxtralForConditionalGeneration(VoxtralPreTrainedModel, GenerationMixin):
         self.post_init()
 
     def get_audio_features(self, *args, **kwargs):
+        """
+        Call this method to extract audio features from the underlying Voxtral model.
+
+        Returns:
+            `Any`: The return value is whatever `self.model.get_audio_features` returns.
+        """
         return self.model.get_audio_features(*args, **kwargs)
 
     @can_return_tuple

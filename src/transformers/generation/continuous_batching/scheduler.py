@@ -25,6 +25,15 @@ class Scheduler(ABC):
     Abstract base class for scheduling requests in the continuous batch processor. Schedulers manage the lifecycle of
     requests from when they are added to the waiting queue to when they are scheduled for processing. Different
     schedulers implement different strategies for prioritizing and batching requests.
+
+    Args:
+        cache (`PagedAttentionCache`):
+            A PagedAttentionCache instance used to manage KV cache blocks and handle memory allocation for requests.
+        safety_margin (`float`):
+            A float between 0.0 and 1.0 representing the minimum percentage of free blocks required before stopping new
+            prefill requests.
+        max_requests_per_batch (`int`):
+            An integer specifying the maximum number of requests allowed in a single batch.
     """
 
     def __init__(self, cache: PagedAttentionCache, safety_margin: float, max_requests_per_batch: int):
@@ -55,8 +64,14 @@ class Scheduler(ABC):
         # Active requests that failed cache allocation in the last scheduled batch w/ the length that was denied
         self.starved_requests: list[tuple[RequestState, int]] = []
 
-    def add_waiting_request(self, state: RequestState) -> None:
-        """Adds a request to the waiting list."""
+    def add_waiting_request(self, state: RequestState):
+        """Adds a request to the waiting list.
+
+        Args:
+            state (`RequestState`):
+                The `RequestState` object representing the request to be added, which contains the request's identifier
+                and other relevant state information.
+        """
         self.waiting_requests[state.request_id] = state
         self.waiting_requests_order.append(state.request_id)
 
@@ -65,32 +80,72 @@ class Scheduler(ABC):
         """Schedules requests for the next batch based on available token and cache budgets. This method selects which
         requests should be processed in the current batch, considering the budgets and the scheduler's prioritization
         rules. The token_budget is the maximum number of tokens that can be processed in a batch, and the cache_budget
-        is the maximum number of KV cache entries that can be read in a batch. Returns a ScheduledBatch object."""
+        is the maximum number of KV cache entries that can be read in a batch.
+        Returns the list of scheduled requests in their "FutureRequestState" form, a boolean indicating if the batch
+        uses the block table, the total number of query tokens and the maximum number of kv tokens read.
+
+        Args:
+            token_budget (`int`):
+                The maximum number of tokens that can be processed in a batch.
+            cache_budget (`int`):
+                The maximum number of KV cache entries that can be read in a batch.
+
+        Returns:
+            `tuple[list[FutureRequestState] | None, bool, int, int]`: A tuple containing the list of scheduled requests
+            in their FutureRequestState form, a boolean indicating if the batch uses the block table, the total number
+            of query tokens, and the maximum number of kv tokens read.
+        """
 
     def has_pending_requests(self) -> bool:
-        """Checks if there are requests ready to be processed."""
+        """Checks if there are requests ready to be processed.
+
+        Returns:
+            `bool`: A boolean indicating whether there are active or waiting requests.
+        """
         return bool(len(self.active_requests) or len(self.waiting_requests))
 
     def finish_request(self, request_id: str) -> None:
         """Completes processing of a request and frees its allocated cache blocks. This method is called
         when a request has finished generation or encountered an error.
+
+        Args:
+            request_id (`str`):
+                The identifier of the request that has finished generation or encountered an error.
         """
         self.cache.free_blocks(request_id)
         self.active_requests.pop(request_id, None)
 
     def get_active_request_static_outputs(self, request_id: str) -> list[int]:
-        """Gets generated tokens for an active request."""
+        """Gets generated tokens for an active request.
+
+        Args:
+            request_id (`str`):
+                The identifier of the request to look up in the scheduler's active requests dictionary.
+
+        Returns:
+            `list[int]`: A list of integers representing the generated tokens if the request is active, or an empty
+            list otherwise.
+        """
         if request_id in self.active_requests:
             return self.active_requests[request_id].generated_tokens
         return []
 
     def set_request_cancellation(self, request_id: str):
-        """Marks a request for cancellation."""
+        """Marks a request for cancellation.
+
+        Args:
+            request_id (`str`):
+                The unique identifier of the request that should be marked for cancellation.
+        """
         with self._cancellation_lock:
             self._requests_to_cancel.add(request_id)
 
     def clear_cancelled_requests(self) -> list[RequestState]:
-        """Remove all cancelled requests from active and waiting queues."""
+        """Remove all cancelled requests from active and waiting queues.
+
+        Returns:
+            `list[RequestState]`: A list of `RequestState` objects corresponding to the requests that were removed.
+        """
         cancelled_states = []
         with self._cancellation_lock:
             for request_id in self._requests_to_cancel:
@@ -107,7 +162,16 @@ class Scheduler(ABC):
         return cancelled_states
 
     def request_is_cancelled(self, request_id: str) -> bool:
-        """Checks if a request has been cancelled or removed."""
+        """Checks if a request has been cancelled or removed.
+
+        Args:
+            request_id (`str`):
+                The unique identifier of the request to check.
+
+        Returns:
+            `bool`: A boolean indicating whether the request is cancelled or has been removed from the scheduler's
+            queues.
+        """
         return request_id in self._requests_to_cancel or (
             request_id not in self.active_requests and request_id not in self.waiting_requests
         )

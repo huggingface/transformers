@@ -106,6 +106,13 @@ class Wav2Vec2ProcessorWithLM(ProcessorMixin):
         self.decoder = decoder
 
     def save_pretrained(self, save_directory):
+        """
+        Saves the processor and its language model decoder to a directory.
+
+        Args:
+            save_directory (`str or os.PathLike`):
+                The path to the directory where the processor and decoder will be saved.
+        """
         super().save_pretrained(save_directory)
         self.decoder.save_to_dir(save_directory)
 
@@ -138,6 +145,10 @@ class Wav2Vec2ProcessorWithLM(ProcessorMixin):
             **kwargs
                 Additional keyword arguments passed along to both [`SequenceFeatureExtractor`] and
                 [`PreTrainedTokenizer`]
+
+        Returns:
+            `Wav2Vec2ProcessorWithLM`: An instance of `Wav2Vec2ProcessorWithLM` initialized with the loaded feature
+            extractor, tokenizer, and language model decoder.
         """
         if not (is_pyctcdecode_available() and is_kenlm_available()):
             raise ImportError(
@@ -248,6 +259,10 @@ class Wav2Vec2ProcessorWithLM(ProcessorMixin):
         [`~Wav2Vec2ProcessorWithLM.as_target_processor`] this method forwards all its arguments to
         Wav2Vec2CTCTokenizer's [`~Wav2Vec2CTCTokenizer.pad`]. Please refer to the docstring of the above two methods
         for more information.
+
+        Returns:
+            `Union[Dict, List]`: Returns the padded input features, padded labels, or a combined dictionary with labels
+            attached to input features.
         """
         input_features = kwargs.pop("input_features", None)
         labels = kwargs.pop("labels", None)

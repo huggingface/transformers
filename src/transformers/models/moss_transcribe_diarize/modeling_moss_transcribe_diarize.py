@@ -520,6 +520,18 @@ class MossTranscribeDiarizeForConditionalGeneration(MossTranscribeDiarizePreTrai
         self.post_init()
 
     def get_audio_features(self, input_features, input_features_mask, **kwargs):
+        """
+        Get the audio features from the Whisper encoder.
+
+        Args:
+            input_features (`torch.Tensor`):
+                The input audio features to process.
+            input_features_mask (`torch.Tensor`):
+                A mask to avoid performing attention on padding feature indices.
+
+        Returns:
+            `torch.Tensor`: The extracted audio features.
+        """
         return self.model.get_audio_features(input_features, input_features_mask, **kwargs)
 
     @can_return_tuple

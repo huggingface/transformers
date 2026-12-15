@@ -377,6 +377,8 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         problem_type (`str`, *optional*):
             Problem type for `XxxForSequenceClassification` models. Can be one of `"regression"`,
             `"single_label_classification"` or `"multi_label_classification"`.
+        transformers_version (`str`, *optional*):
+            The version of the transformers library used to create this configuration.
 
         > PyTorch specific parameters
 
@@ -870,6 +872,9 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
                 The values in kwargs of any keys which are configuration attributes will be used to override the loaded
                 values. Behavior concerning key/value pairs whose keys are *not* configuration attributes is controlled
                 by the `return_unused_kwargs` keyword parameter.
+            local_files_only (`bool`, *optional*, defaults to `False`):
+                If set to `True`, the method will only look for the requested files in the local cache and not attempt
+                to download them from remote repositories.
 
         Returns:
             [`PreTrainedConfig`]: The configuration object instantiated from this pretrained model.
@@ -893,7 +898,8 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         )
         assert config.output_attentions == True
         assert unused_kwargs == {"foo": False}
-        ```"""
+        ```
+        """
         kwargs["cache_dir"] = cache_dir
         kwargs["force_download"] = force_download
         kwargs["local_files_only"] = local_files_only
@@ -1414,6 +1420,11 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         Checks whether the passed dictionary and its nested dicts have a *dtype* key and if it's not None,
         converts torch.dtype to a string of just the type. For example, `torch.float32` get converted into *"float32"*
         string, which can then be stored in the json format.
+
+        Args:
+            d (`dict[str, Any]`):
+                A dictionary that may contain `dtype` keys with `torch.dtype` values or nested dictionaries, which will
+                be modified in place to store string representations of the dtypes.
         """
         if d.get("dtype") is not None:
             if isinstance(d["dtype"], dict):
@@ -1479,13 +1490,23 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
     @classmethod
     def is_remote_code(cls) -> bool:
         """Return whether the current config is custom code, i.e. code loaded from the hub, or class that we just
-        registered via `register_for_auto_class`."""
+        registered via `register_for_auto_class`.
+
+        Returns:
+            `bool`: A boolean value that is `True` if the class has a non-`None` `_auto_class` attribute, and `False`
+            otherwise.
+        """
         return cls._auto_class is not None
 
     @classmethod
     def is_custom_code(cls) -> bool:
         """Return whether the current config is custom code, i.e. either code loaded from the hub, or defined in any
-        user-specific module/session."""
+        user-specific module/session.
+
+        Returns:
+            `bool`: A boolean value that is `True` if the configuration was loaded from the hub or defined in a user-
+            specific module, and `False` otherwise.
+        """
         return cls.is_remote_code() or not cls.__module__.startswith("transformers.")
 
     @classmethod
@@ -1496,6 +1517,10 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         an empty dict, thus saving all keys in `self.__dict__`. For newer config, it will
         return keys that have defaults declared as a fields, rather than in `__post_init__`,
         which filters out only these specific fields from serialized json file.
+
+        Returns:
+            `dict`: A dictionary mapping field names to their default values, which is used to save a diff-dict and
+            filter serialized JSON files.
         """
         default_config_fields = {}
         for f in fields(cls):
@@ -1550,6 +1575,10 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
                 If set to `True`, then only search for decoder config names.
             encoder (`Optional[bool]`, *optional*):
                 If set to `True`, then only search for encoder config names.
+
+        Returns:
+            `PreTrainedConfig`: The text configuration instance relevant to the specified encoder or decoder, or the
+            original config if no specific text section exists.
         """
         return_both = decoder == encoder  # both unset or both set -> search all possible names
 
@@ -1616,6 +1645,10 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         the same classes as the main model, we need to overwrite index-specific properties of the config such as `layer_types`
         or `mtp_layer_types` to create the correct mtp layers and avoid indexing issues in the layers (because MTP layers restart
         the indexing of layers at 0).
+
+        Returns:
+            `PreTrainedConfig`: A deep copy of the text configuration with index-specific properties like `layer_types`
+            and `num_hidden_layers` modified to correctly define the MTP model layers.
         """
         # Start from the text config
         text_config = copy.deepcopy(self.get_text_config(decoder=True))

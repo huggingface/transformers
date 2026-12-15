@@ -174,6 +174,12 @@ class NllbMoeTop2Router(nn.Module):
 
     The router combining weights are also returned to make sure that the states that are not updated will be masked.
 
+
+    Args:
+        config (`NllbMoeConfig`):
+            Configuration object of type `NllbMoeConfig` that provides settings for the router including number of
+            experts, expert capacity, router bias, padding token handling, router dtype, second expert policy,
+            normalization behavior, batch prioritized routing, and evaluation capacity token fraction.
     """
 
     def __init__(self, config: NllbMoeConfig):
@@ -214,6 +220,20 @@ class NllbMoeTop2Router(nn.Module):
         """
         Computes the `dispatch_mask` and the `dispatch_weights` for each experts. The masks are adapted to the expert
         capacity.
+
+        Args:
+            router_logits (`torch.Tensor`):
+                The input tensor of shape (batch_size, sequence_length, num_experts) containing raw router logits used
+                to compute probabilities.
+            input_dtype (`torch.dtype`, *optional*, defaults to `torch.float32`):
+                The target data type to cast the computed router probabilities to, defaulting to float32.
+            padding_mask (`torch.LongTensor`, *optional*):
+                An optional boolean tensor indicating which tokens are padding; if provided and padding tokens should
+                be ignored, they are masked out from routing.
+
+        Returns:
+            `tuple`: A tuple containing the top_1_mask tensor indicating the selected first expert for each token and
+            the router_probs tensor containing the combined dispatch weights for all experts.
         """
         nb_tokens = router_logits.shape[0]
         # Apply Softmax and cast back to the original `dtype`
@@ -298,6 +318,9 @@ class NllbMoeTop2Router(nn.Module):
         Args:
             hidden_states (`torch.Tensor`):
                 (batch_size, sequence_length, hidden_dim) from which router probabilities are computed.
+            padding_mask (`torch.LongTensor`, *optional*):
+                An optional tensor indicating padding tokens to be ignored during routing if
+                `router_ignore_padding_tokens` is False.
         Returns:
             top_1_mask (`torch.Tensor` of shape (batch_size, sequence_length)):
                 Index tensor of shape [batch_size, sequence_length] corresponding to the expert selected for each token
@@ -369,6 +392,12 @@ class NllbMoeExperts(nn.ModuleDict):
 class NllbMoeSparseMLP(nn.Module):
     r"""
     Implementation of the NLLB-MoE sparse MLP module.
+
+    Args:
+        config (`NllbMoeConfig`):
+            The configuration object for the NLLB-MoE model that provides settings such as the number of experts.
+        ffn_dim (`int`):
+            The dimensionality of the feed-forward network hidden states.
     """
 
     def __init__(self, config: NllbMoeConfig, ffn_dim: int):
@@ -378,6 +407,19 @@ class NllbMoeSparseMLP(nn.Module):
         self.experts = NllbMoeExperts(config, ffn_dim)
 
     def forward(self, hidden_states: torch.Tensor, padding_mask: torch.Tensor | None = None):
+        """
+        Call this function to process input hidden states through the MoE router and expert layers.
+
+        Args:
+            hidden_states (`torch.Tensor`):
+                The input tensor containing hidden states with shape (batch_size, sequence_length, hidden_dim).
+            padding_mask (`torch.Tensor`, *optional*):
+                An optional tensor indicating padding positions for the batch.
+
+        Returns:
+            `torch.Tensor`: The processed hidden states reshaped back to the original dimensions after passing through
+            the sparse MLP module.
+        """
         batch_size, sequence_length, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         top_1_mask, router_probs, _ = self.router(hidden_states, padding_mask)

@@ -98,7 +98,13 @@ class Sam3Processor(ProcessorMixin):
         self.point_pad_value = point_pad_value
         self.target_size = target_size if target_size is not None else self.image_processor.size["height"]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Runs the image processor on images and optional segmentation maps, tokenizes text prompts (defaulting to
+        `"visual"` when boxes are given) with padding to length 32, and pads boxes and labels to a common shape,
+        normalizes box coordinates by original image size, and converts `xyxy` boxes to `cxcywh`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

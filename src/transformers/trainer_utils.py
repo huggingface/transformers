@@ -155,6 +155,13 @@ def enable_full_determinism(seed: int, warn_only: bool = False):
     """
     Helper function for reproducible behavior during distributed training. See
     https://pytorch.org/docs/stable/notes/randomness.html for pytorch
+
+    Args:
+        seed (`int`):
+            The integer seed value used to initialize random number generators for reproducibility.
+        warn_only (`bool`, *optional*, defaults to `False`):
+            A boolean flag that, when true, causes PyTorch to warn instead of raising an error if deterministic
+            algorithms are not available.
     """
     # set seed first
     set_seed(seed)
@@ -387,6 +394,10 @@ def rotate_checkpoints(
 
 
 class IntervalStrategy(ExplicitEnum):
+    """
+    An enumeration defining strategies for determining when to save checkpoints based on training intervals.
+    """
+
     NO = "no"
     STEPS = "steps"
     EPOCH = "epoch"

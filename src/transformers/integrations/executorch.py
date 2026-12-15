@@ -450,6 +450,19 @@ class TorchExportableModuleWithStaticCache(torch.nn.Module):
     Note:
         This class is specifically designed to support export process using `torch.export`
         in a way that ensures the model can be further lowered and run efficiently in `ExecuTorch`.
+
+    Args:
+        model (`PreTrainedModel`):
+            The pretrained model to wrap, which must have caching enabled and use a 'static' caching implementation.
+        batch_size (`int`, *optional*):
+            The batch size of the model; if not provided, it is retrieved from the generation config or a ValueError is
+            raised.
+        max_cache_len (`int`, *optional*):
+            The maximum cache length for generation; if not provided, it is retrieved from the generation config or a
+            ValueError is raised.
+        device (`torch.device`, *optional*):
+            The device to use for the cache; if not provided, it is retrieved from the generation config or defaults to
+            the model's device without raising an error.
     """
 
     def __init__(

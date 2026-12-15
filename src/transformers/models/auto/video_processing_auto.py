@@ -360,6 +360,10 @@ class AutoVideoProcessor:
 
         </Tip>
 
+        Returns:
+            `VideoProcessor`: An instantiated video processor object configured according to the provided parameters
+            and loaded configuration.
+
         Examples:
 
         ```python
@@ -370,7 +374,8 @@ class AutoVideoProcessor:
 
         >>> # If video processor files are in a directory (e.g. video processor was saved using *save_pretrained('./test/saved_model/')*)
         >>> # video_processor = AutoVideoProcessor.from_pretrained("./test/saved_model/")
-        ```"""
+        ```
+        """
         config_dict = kwargs.pop("processor_config", None)
         backend = kwargs.pop("backend", "torchvision")
         trust_remote_code = kwargs.pop("trust_remote_code", None)

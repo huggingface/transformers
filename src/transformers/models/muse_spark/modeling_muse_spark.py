@@ -1526,7 +1526,15 @@ class MuseSparkModel(MuseSparkPreTrainedModel):
 
 @auto_docstring
 class MuseSparkForConditionalGeneration(MuseSparkPreTrainedModel, GenerationMixin):
-    # Reference: fix gemma3 grad acc #37208
+    """
+    MuseSparkForConditionalGeneration is a model class for conditional generation using the GLM-4V architecture.
+
+    Args:
+        config (`MuseSparkConfig`):
+            The configuration object specifying the model parameters, passed to the parent initializer and used to
+            construct the language model and linear head.
+    """
+
     accepts_loss_kwargs = False
     input_modalities = ("image", "video", "text")
 

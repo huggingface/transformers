@@ -58,7 +58,13 @@ class OneFormerProcessor(ProcessorMixin):
         token_inputs = torch.cat(token_inputs, dim=0)
         return token_inputs
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes the images with the image processor, padding each batch up to its largest image and adding a pixel
+        mask by default, turns each task string into a `"the task is {task}"` prompt, and tokenizes prompts and any
+        text queries to fixed lengths, zeroing out padded positions.
+        """
+    )
     def __call__(self, images=None, task_inputs=None, segmentation_maps=None, **kwargs):
         r"""
         task_inputs (`str` or `list[str]`, *required*):

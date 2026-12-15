@@ -20,6 +20,15 @@ VOCAB_FILES_NAMES = {"vocab_file": "vocab.txt", "tokenizer_file": "tokenizer.jso
 
 
 class DistilBertTokenizer(BertTokenizer):
+    """
+    DistilBertTokenizer is a class that constructs a DistilBERT tokenizer backed by HuggingFace's tokenizers library.
+
+    Args:
+        do_lower_case (`bool`, *optional*, defaults to `True`):
+            This boolean parameter, which defaults to True, determines whether the input should be lowercased during
+            tokenization.
+    """
+
     model_input_names = ["input_ids", "attention_mask"]
 
     def __init__(self, *args, do_lower_case: bool = True, **kwargs):

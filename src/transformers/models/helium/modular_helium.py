@@ -118,10 +118,26 @@ class HeliumForCausalLM(GemmaForCausalLM):
 
 
 class HeliumForSequenceClassification(GemmaForSequenceClassification):
+    """
+    A model for sequence classification using a Helium pre-trained model.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing the model parameters.
+    """
+
     pass
 
 
 class HeliumForTokenClassification(GemmaForTokenClassification):
+    """
+    A model for token classification using the Helium architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

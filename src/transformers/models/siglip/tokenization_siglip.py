@@ -333,6 +333,18 @@ class SiglipTokenizer(SentencePieceBackend):
         return out_string.strip()
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Saves the vocabulary of the tokenizer to a directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix for the filename of the vocabulary file.
+
+        Returns:
+            `tuple[str]`: A tuple containing the path to the saved vocabulary file.
+        """
         if not os.path.isdir(save_directory):
             logger.error(f"Vocabulary path ({save_directory}) should be a directory")
             return

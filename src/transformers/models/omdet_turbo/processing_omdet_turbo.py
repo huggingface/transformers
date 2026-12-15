@@ -187,7 +187,13 @@ class OmDetTurboProcessor(ProcessorMixin):
     def __init__(self, image_processor, tokenizer):
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Splits comma-separated `text` into per-image class lists, builds a `"Detect {classes}."` task per image when
+        `task` is not given, and returns image features with tokenized tasks (`tasks_*`), tokenized class names
+        (`classes_*`), and a `classes_structure` tensor of per-image class counts.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

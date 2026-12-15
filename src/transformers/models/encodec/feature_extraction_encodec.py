@@ -118,6 +118,10 @@ class EncodecFeatureExtractor(SequenceFeatureExtractor):
             sampling_rate (`int`, *optional*):
                 The sampling rate at which the `audio` input was sampled. It is strongly recommended to pass
                 `sampling_rate` at the forward call to prevent silent errors.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the processed and padded audio features under the key
+            `input_values`, along with an optional `padding_mask` if padding was applied.
         """
         if sampling_rate is not None:
             if sampling_rate != self.sampling_rate:

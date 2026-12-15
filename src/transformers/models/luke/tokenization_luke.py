@@ -226,6 +226,19 @@ class LukeTokenizer(TokenizersBackend):
         add_prefix_space (`bool`, *optional*, defaults to `False`):
             Whether or not to add an initial space to the input. This allows to treat the leading word just as any
             other word. (LUKE tokenizer detect beginning of words by the preceding space).
+        entity_vocab (`str | dict | list`, *optional*):
+            A dictionary or file path containing the vocabulary for entity tokens. If not provided, a minimal
+            vocabulary with required special tokens is created.
+        entity_unk_token (`str`, *optional*, defaults to `"[UNK]"`):
+            The special token used to represent an unknown entity span in the word token sequence.
+        entity_pad_token (`str`, *optional*, defaults to `"[PAD]"`):
+            The special token used to pad entity sequences when they are shorter than the maximum length.
+        entity_mask_token (`str`, *optional*, defaults to `"[MASK]"`):
+            The special token used to mask values during training, representing an entity span that the model should
+            predict.
+        entity_mask2_token (`str`, *optional*, defaults to `"[MASK2]"`):
+            The second special token used for masking, typically employed in pair classification tasks to distinguish
+            between two entities.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES

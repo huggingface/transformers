@@ -74,6 +74,10 @@ logger = logging.get_logger(__name__)
 
 
 class VideoProcessorMixin(BaseImageProcessor):
+    """
+    A mixin class providing common functionality for video processors in the Hugging Face Transformers library.
+    """
+
     default_to_square = True
     rescale_factor = 1 / 255
     return_metadata = False
@@ -84,6 +88,16 @@ class VideoProcessorMixin(BaseImageProcessor):
         super().__init__(**kwargs)
 
     def __call__(self, videos, **kwargs) -> BatchFeature:
+        """
+        Call the processor to preprocess a batch of videos.
+
+        Args:
+            videos (`Any`):
+                The input videos to be processed.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` containing the preprocessed video data.
+        """
         return self.preprocess(videos, **kwargs)
 
     def _prepare_input_videos(self, *args, **kwargs):
@@ -95,7 +109,13 @@ class VideoProcessorMixin(BaseImageProcessor):
     def _decode_and_sample_videos(self, *args, **kwargs):
         raise NotImplementedError
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Decodes each video, sampling frames at `fps=2` (4 to 768) by default, converts to RGB, resizes to between
+        131072 and 786432 pixels, rescales by `1/255`, normalizes with mean and std 0.5, and patchifies into 16x16
+        patches of 2 frames, returning `pixel_values_videos` and `video_grid_thw`.
+        """
+    )
     def preprocess(self, videos: VideoInput, **kwargs: Unpack[VideosKwargs]) -> BatchFeature:
         validate_kwargs(
             captured_kwargs=kwargs.keys(),
@@ -196,6 +216,9 @@ class VideoProcessorMixin(BaseImageProcessor):
                 The values in kwargs of any keys which are video processor attributes will be used to override the
                 loaded values. Behavior concerning key/value pairs whose keys are *not* video processor attributes is
                 controlled by the `return_unused_kwargs` keyword parameter.
+            local_files_only (`bool`, *optional*, defaults to `False`):
+                If `True`, the method will not try to download any files and will only use local cached versions of the
+                video processor files.
 
         Returns:
             A video processor of type [`~video_processing_utils.ImagVideoProcessorBase`].
@@ -221,7 +244,8 @@ class VideoProcessorMixin(BaseImageProcessor):
         )
         assert video_processor.do_normalize is False
         assert unused_kwargs == {"foo": False}
-        ```"""
+        ```
+        """
         kwargs["cache_dir"] = cache_dir
         kwargs["force_download"] = force_download
         kwargs["local_files_only"] = local_files_only
@@ -255,6 +279,9 @@ class VideoProcessorMixin(BaseImageProcessor):
                 namespace).
             kwargs (`dict[str, Any]`, *optional*):
                 Additional key word arguments passed along to the [`~utils.PushToHubMixin.push_to_hub`] method.
+
+        Returns:
+            `List[str]`: A list containing the path to the saved video processor file.
         """
         if os.path.isfile(save_directory):
             raise AssertionError(f"Provided path ({save_directory}) should be a directory, not a file")
@@ -559,6 +586,17 @@ class VideoProcessorMixin(BaseImageProcessor):
 
         If a single url is passed, the return value will be a single object. If a list is passed a list of objects is
         returned.
+
+        Args:
+            video_url_or_urls (`str | list[str] | list[list[str]]`):
+                A single URL string or a list of URL strings (or a nested list) representing the video(s) to be
+                decoded.
+            sample_indices_fn (`callable | None`, *optional*):
+                An optional function that takes a video tensor and returns indices for sampling specific frames.
+
+        Returns:
+            `np.array | list[np.array]`: A single NumPy array if a single URL is provided, or a list of NumPy arrays if
+            a list of URLs is provided.
         """
         backend = "torchcodec"
         if not is_torchcodec_usable(decode="video"):
@@ -582,6 +620,11 @@ class VideoProcessorMixin(BaseImageProcessor):
 
 @requires(backends=("vision", "torchvision"))
 class BaseVideoProcessor(VideoProcessorMixin, TorchvisionBackend):
+    """
+    BaseVideoProcessor is a base class for video processing that provides utilities for converting, sampling, decoding,
+    and preprocessing video inputs.
+    """
+
     def convert_to_rgb(
         self,
         video: "torch.Tensor",

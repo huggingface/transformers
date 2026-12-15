@@ -69,6 +69,37 @@ def whitespace_tokenize(text):
 class RoCBertTokenizer(PreTrainedTokenizer):
     r"""
     Args:
+        vocab_file (`str`):
+            The path to the file containing the vocabulary used for tokenization.
+        word_shape_file (`str`):
+            The path to the file containing mapping information from words to their shapes.
+        word_pronunciation_file (`str`):
+            The path to the file containing mapping information from words to their pronunciations.
+        do_lower_case (`bool`, *optional*, defaults to `True`):
+            A boolean flag indicating whether to lowercase the input text during tokenization, defaulting to True.
+        do_basic_tokenize (`bool`, *optional*, defaults to `True`):
+            A boolean flag indicating whether to perform basic tokenization before applying WordPiece, defaulting to
+            True.
+        never_split (`Iterable`, *optional*):
+            An optional iterable of tokens that will never be split during the tokenization process.
+        unk_token (`str`, *optional*, defaults to `"[UNK]"`):
+            The string representing the unknown token assigned to inputs not found in the vocabulary, defaulting to
+            '[UNK]'.
+        sep_token (`str`, *optional*, defaults to `"[SEP]"`):
+            The string representing the separator token used when building sequences from multiple inputs, defaulting
+            to '[SEP]'.
+        pad_token (`str`, *optional*, defaults to `"[PAD]"`):
+            The string representing the token used for padding sequences to uniform lengths, defaulting to '[PAD]'.
+        cls_token (`str`, *optional*, defaults to `"[CLS]"`):
+            The string representing the classifier token placed at the beginning of a sequence, defaulting to '[CLS]'.
+        mask_token (`str`, *optional*, defaults to `"[MASK]"`):
+            The string representing the token used for masking values during masked language modeling training,
+            defaulting to '[MASK]'.
+        tokenize_chinese_chars (`bool`, *optional*, defaults to `True`):
+            A boolean flag indicating whether to tokenize Chinese characters, defaulting to True.
+        strip_accents (`bool`, *optional*):
+            An optional boolean flag indicating whether to strip accents from characters, determined by the value of
+            do_lower_case if not specified.
     Construct a RoCBert tokenizer. Based on WordPiece. This tokenizer inherits from [`PreTrainedTokenizer`] which
     contains most of the main methods. Users should refer to this superclass for more information regarding those
     methods.
@@ -1015,6 +1046,12 @@ class RoCBertTokenizer(PreTrainedTokenizer):
                 List of IDs to which the special tokens will be added.
             token_ids_1 (`List[int]`, *optional*):
                 Optional second list of IDs for sequence pairs.
+            cls_token_id (`int`, *optional*):
+                The ID of the classifier token to add at the beginning of the sequence, or `None` to use the
+                tokenizer's default value.
+            sep_token_id (`int`, *optional*):
+                The ID of the separator token to add after the first sequence and at the end of a pair, or `None` to
+                use the tokenizer's default value.
 
         Returns:
             `List[int]`: List of [input IDs](../glossary#input-ids) with the appropriate special tokens.
@@ -1054,6 +1091,19 @@ class RoCBertTokenizer(PreTrainedTokenizer):
         return [1] + ([0] * len(token_ids_0)) + [1]
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str, str, str]:
+        """
+        Saves the vocabulary, word shape information, and word pronunciation data to a specified directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary files will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix to add before each filename.
+
+        Returns:
+            `tuple[str, str, str]`: A tuple containing the paths to the saved vocabulary file, word shape file, and
+            word pronunciation file.
+        """
         index = 0
         if os.path.isdir(save_directory):
             vocab_file = os.path.join(

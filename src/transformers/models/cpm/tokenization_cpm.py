@@ -32,7 +32,37 @@ VOCAB_FILES_NAMES = {"vocab_file": "spiece.model"}
 
 @requires(backends=("sentencepiece",))
 class CpmTokenizer(PreTrainedTokenizer):
-    """Runs pre-tokenization with Jieba-RS segmentation tool. It is used in CPM models."""
+    """Runs pre-tokenization with Jieba-RS segmentation tool. It is used in CPM models.
+
+    Args:
+        vocab_file (`str`):
+            The path to the SentencePiece vocabulary file (typically with a .spm extension) containing the necessary
+            vocabulary.
+        do_lower_case (`bool`, *optional*, defaults to `False`):
+            A boolean flag indicating whether to lowercase the input text during tokenization.
+        remove_space (`bool`, *optional*, defaults to `True`):
+            A boolean flag indicating whether to strip excess spaces from the text before tokenization.
+        keep_accents (`bool`, *optional*, defaults to `False`):
+            A boolean flag indicating whether to preserve accents in the characters during preprocessing.
+        bos_token (`str`, *optional*, defaults to `"<s>"`):
+            The string representing the beginning of sequence token used during pretraining.
+        eos_token (`str`, *optional*, defaults to `"</s>"`):
+            The string representing the end of sequence token.
+        unk_token (`str`, *optional*, defaults to `"<unk>"`):
+            The string representing the unknown token assigned to words not found in the vocabulary.
+        sep_token (`str`, *optional*, defaults to `"<sep>"`):
+            The string representing the separator token used when building sequences from multiple inputs.
+        pad_token (`str`, *optional*, defaults to `"<pad>"`):
+            The string representing the padding token used to align sequences of different lengths.
+        cls_token (`str`, *optional*, defaults to `"<cls>"`):
+            The string representing the classifier token used for whole-sequence classification tasks.
+        mask_token (`str`, *optional*, defaults to `"<mask>"`):
+            The string representing the token used for masking values during masked language modeling training.
+        additional_special_tokens (`list[str]`, *optional*, defaults to `['<eop>', '<eod>']`):
+            A list of additional special tokens to be added to the tokenizer's vocabulary.
+        sp_model_kwargs (`dict[str, Any]`, *optional*):
+            An optional dictionary containing keyword arguments to pass to the SentencePiece processor initialization.
+    """
 
     vocab_files_names = VOCAB_FILES_NAMES
 
@@ -223,7 +253,16 @@ class CpmTokenizer(PreTrainedTokenizer):
         return self.sp_model.IdToPiece(index)
 
     def convert_tokens_to_string(self, tokens):
-        """Converts a sequence of tokens (strings for sub-words) in a single string."""
+        """Converts a sequence of tokens (strings for sub-words) in a single string.
+
+        Args:
+            tokens (`List[str]`):
+                A list of token strings that need to be joined into a single text string.
+
+        Returns:
+            `str`: The reconstructed text string formed by joining the tokens and replacing special underline
+            characters with spaces.
+        """
         out_string = "".join(tokens).replace(SPIECE_UNDERLINE, " ").strip()
         return out_string
 

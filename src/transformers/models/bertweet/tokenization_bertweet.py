@@ -230,6 +230,13 @@ class BertweetTokenizer(PreTrainedTokenizer):
     def normalizeTweet(self, tweet):
         """
         Normalize a raw Tweet
+
+        Args:
+            tweet (`str`):
+                The raw tweet string to be normalized.
+
+        Returns:
+            `str`: A normalized version of the input tweet as a single string with words separated by spaces.
         """
         for punct in self.special_puncts:
             tweet = tweet.replace(punct, self.special_puncts[punct])
@@ -264,6 +271,15 @@ class BertweetTokenizer(PreTrainedTokenizer):
     def normalizeToken(self, token):
         """
         Normalize tokens in a Tweet
+
+        Args:
+            token (`str`):
+                The input token string to be normalized according to specific rules for mentions, URLs, and single-
+                character tokens.
+
+        Returns:
+            `str`: A normalized string representing the processed token, such as '@USER', 'HTTPURL', or the original
+            token if no transformation applies.
         """
         lowercased_token = token.lower()
         if token.startswith("@"):
@@ -289,7 +305,16 @@ class BertweetTokenizer(PreTrainedTokenizer):
         return self.decoder.get(index, self.unk_token)
 
     def convert_tokens_to_string(self, tokens):
-        """Converts a sequence of tokens (string) in a single string."""
+        """Converts a sequence of tokens (string) in a single string.
+
+        Args:
+            tokens (`List[str]`):
+                A list of token strings that need to be converted back into a single text string.
+
+        Returns:
+            `str`: The reconstructed string formed by joining the input tokens, with `@@ ` markers removed and
+            surrounding whitespace stripped.
+        """
         out_string = " ".join(tokens).replace("@@ ", "").strip()
         return out_string
 
@@ -302,6 +327,16 @@ class BertweetTokenizer(PreTrainedTokenizer):
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str, ...]:
         """
         Save the vocabulary and merges files to a directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary and merges files will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix to add before the filenames of the saved vocabulary and merges files.
+
+        Returns:
+            `tuple[str, ...]`: A tuple containing the paths to the saved vocabulary file and merges file, or an empty
+            tuple if the save directory is not valid.
         """
         if not os.path.isdir(save_directory):
             logger.error(f"Vocabulary path ({save_directory}) should be a directory")
@@ -332,6 +367,10 @@ class BertweetTokenizer(PreTrainedTokenizer):
     def add_from_file(self, f):
         """
         Loads a pre-existing dictionary from a text file and adds its symbols to this instance.
+
+        Args:
+            f (`str or file object`):
+                A file path string or a file object containing the vocabulary dictionary in '<token> <cnt>' format.
         """
         if isinstance(f, str):
             try:

@@ -210,6 +210,11 @@ class SeamlessM4TFeatureExtractor(SequenceFeatureExtractor):
             kwargs (*optional*):
                 Remaining dictionary of keyword arguments that will be passed to the tokenizer or the feature
                 extractor.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` dictionary containing the processed `input_features` and optionally an
+            `attention_mask`, where the features have been extracted, normalized, padded, and reshaped according to the
+            model's stride requirements.
         """
         if sampling_rate is not None:
             if sampling_rate != self.sampling_rate:

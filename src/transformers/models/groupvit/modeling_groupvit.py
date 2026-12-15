@@ -932,6 +932,14 @@ class GroupViTTextTransformer(GroupViTPreTrainedModel):
 
 
 class GroupViTTextModel(GroupViTPreTrainedModel):
+    """
+    GroupViTTextModel is a model class for the text encoder of GroupViT.
+
+    Args:
+        config (`GroupViTTextConfig`):
+            The configuration object that defines the parameters of the model.
+    """
+
     config: GroupViTTextConfig
     input_modalities = ("text",)
 
@@ -1032,6 +1040,14 @@ class GroupViTVisionTransformer(nn.Module):
 
 
 class GroupViTVisionModel(GroupViTPreTrainedModel):
+    """
+    GroupViTVisionModel is a model class that inherits from GroupViTPreTrainedModel and contains a vision transformer.
+
+    Args:
+        config (`GroupViTVisionConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     config: GroupViTVisionConfig
     main_input_name = "pixel_values"
     input_modalities = ("image",)

@@ -499,11 +499,23 @@ class Glm4ForCausalLM(Glm4PreTrainedModel, GenerationMixin):
 
 
 class Glm4ForSequenceClassification(GenericForSequenceClassification, Glm4PreTrainedModel):
-    pass
+    """
+    Glm4ForSequenceClassification is a model class for sequence classification tasks using the GLM-4 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 class Glm4ForTokenClassification(GenericForTokenClassification, Glm4PreTrainedModel):
-    pass
+    """
+    Glm4ForTokenClassification is a model class for token classification tasks using the GLM-4 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 __all__ = [

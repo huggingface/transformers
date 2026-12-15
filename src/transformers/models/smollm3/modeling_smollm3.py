@@ -501,14 +501,34 @@ class SmolLM3ForCausalLM(SmolLM3PreTrainedModel, GenerationMixin):
 
 
 class SmolLM3ForSequenceClassification(GenericForSequenceClassification, SmolLM3PreTrainedModel):
-    pass
+    """
+    SmolLM3ForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing the model parameters and settings.
+    """
 
 
 class SmolLM3ForTokenClassification(GenericForTokenClassification, SmolLM3PreTrainedModel):
-    pass
+    """
+    SmolLM3ForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use for initializing the model.
+    """
 
 
 class SmolLM3ForQuestionAnswering(GenericForQuestionAnswering, SmolLM3PreTrainedModel):
+    """
+    A model for question answering using the SmolLM3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     base_model_prefix = "transformer"  # For BC, where `transformer` was used instead of `model`
 
 

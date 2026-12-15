@@ -258,7 +258,13 @@ class Nemotron3_5TranscribeProcessor(ProcessorMixin):
         self.subsampling_factor = subsampling_factor
         super().__init__(feature_extractor, tokenizer, alignment_tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes the text, replacing its audio placeholders with audio tokens, and extracts audio features with the
+        audio processor, returning PyTorch tensors only. With `output_labels=True`, builds `labels` from `input_ids` by
+        setting audio positions and padding to `-100`.
+        """
+    )
     def __call__(
         self,
         text: TextInput | list[TextInput],

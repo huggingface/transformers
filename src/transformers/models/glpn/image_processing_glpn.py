@@ -67,7 +67,12 @@ class GLPNImageProcessor(TorchvisionBackend):
         kwargs.pop("do_resize", None)
         return super()._validate_preprocess_kwargs(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image so its height and width are divisible by `size_divisor` (32 by default) using bilinear
+        interpolation, then rescales the pixel values by `1/255` and returns them as a `BatchFeature`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[GLPNImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

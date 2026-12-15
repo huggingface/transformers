@@ -1394,6 +1394,14 @@ class RfDetrSegmentationMLPBlock(nn.Module):
 class RfDetrForInstanceSegmentation(RfDetrPreTrainedModel):
     # When using clones, all layers > 0 will be clones, but layer 0 *is* required
     # We can't initialize the model on meta device as some weights are modified during the initialization
+    """
+    RfDetrForInstanceSegmentation is a model class for performing instance segmentation using the RF-DETR architecture.
+
+    Args:
+        config (`RfDetrConfig`):
+            The configuration object containing all necessary parameters to initialize the model.
+    """
+
     _no_split_modules = None
 
     def __init__(self, config: RfDetrConfig):

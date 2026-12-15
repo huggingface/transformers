@@ -26,7 +26,13 @@ class Wav2Vec2Processor(ProcessorMixin):
     def __init__(self, feature_extractor, tokenizer):
         super().__init__(feature_extractor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Extracts features from the audio with the feature extractor and tokenizes the text with the tokenizer; when
+        both are given, the tokenized `input_ids` are stored as `labels` in the audio features, otherwise only the
+        audio features or the text encodings are returned.
+        """
+    )
     def __call__(
         self,
         audio: AudioInput | None = None,

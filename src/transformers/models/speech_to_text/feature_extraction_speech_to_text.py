@@ -233,6 +233,10 @@ class Speech2TextFeatureExtractor(SequenceFeatureExtractor):
                 `sampling_rate` at the forward call to prevent silent errors.
             padding_value (`float`, *optional*, defaults to 0.0):
                 The value that is used to fill the padding values / vectors.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the extracted and normalized input features along with
+            an attention mask if requested.
         """
 
         if sampling_rate is not None:

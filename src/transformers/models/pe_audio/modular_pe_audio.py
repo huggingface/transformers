@@ -207,6 +207,15 @@ class PeAudioOutput(ModelOutput):
 
 
 class PeAudioModel(PeAudioPreTrainedModel):
+    """
+    The PeAudioModel class is a pre-trained model architecture combining text and audio encoders for contrastive
+    learning.
+
+    Args:
+        config (`PeAudioConfig`):
+            A configuration object containing the settings for both the text and audio components of the model.
+    """
+
     def __init__(self, config: PeAudioConfig):
         super().__init__(config)
         self.text_model = AutoModel.from_config(config.text_config)
@@ -296,6 +305,14 @@ class PeAudioModel(PeAudioPreTrainedModel):
 # 1. Model: (n_audio, n_text)
 # 2. Frame-level: (n_audio, n_text, n_frames)
 class PeAudioFrameLevelModel(PeAudioModel):
+    """
+    PeAudioFrameLevelModel is a model class that processes audio inputs at the frame level.
+
+    Args:
+        config (`PeAudioConfig`):
+            A configuration object containing all necessary parameters to initialize the model.
+    """
+
     def get_audio_embeds(self, input_values, padding_mask=None):
         audio_outputs: BaseModelOutputWithPooling = self.audio_encoder(
             input_values=input_values,

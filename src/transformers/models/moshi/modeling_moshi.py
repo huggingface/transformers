@@ -1648,6 +1648,10 @@ class MoshiForConditionalGeneration(MoshiPreTrainedModel, GenerationMixin):
                 Number of tokens to generate for each sample. More tokens means longer audio samples, at the expense of
                 longer inference (since more audio tokens need to be generated per sample).
 
+        Returns:
+            `MoshiUnconditionalInput`: A `MoshiUnconditionalInput` object containing tensors for input IDs, user audio
+            codes, Moshi audio codes, and an attention mask.
+
         Example:
         ```python
         >>> from transformers import MoshiForConditionalGeneration
@@ -1657,7 +1661,8 @@ class MoshiForConditionalGeneration(MoshiPreTrainedModel, GenerationMixin):
         >>> # get the unconditional (or 'null') inputs for the model
         >>> unconditional_inputs = model.get_unconditional_inputs(num_samples=1)
         >>> audio_samples = model.generate(**unconditional_inputs, max_new_tokens=256)
-        ```"""
+        ```
+        """
 
         input_ids = torch.ones((num_samples, 1), device=self.device, dtype=torch.int64) * self.config.vocab_size
         user_audio_codes = (

@@ -67,7 +67,13 @@ class DonutImageProcessorPil(PilBackend):
             kwargs["size"] = size
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Reverses a tuple/list `size` to `(height, width)` order, then by default resizes each image so its shortest
+        edge is 1920, thumbnails it to fit within 2560x1920, zero-pads it to that size, rescales by `1/255`, and
+        normalizes with mean and std `0.5`, returning the images as `pixel_values`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

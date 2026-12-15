@@ -204,6 +204,17 @@ class EdgeTamVisionModel(Sam2VisionModel):
         pixel_values: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | EdgeTamVisionEncoderOutput:
+        """
+        Forward the vision model from EdgeTAM through its backbone and neck to produce encoder outputs.
+
+        Args:
+            pixel_values (`torch.Tensor`, *optional*):
+                The input pixel values tensor, which must be specified as this method raises an error if it is None.
+
+        Returns:
+            `tuple | EdgeTamVisionEncoderOutput`: An `EdgeTamVisionEncoderOutput` object containing the last hidden
+            state, FPN hidden states, FPN position encoding, and all backbone hidden states.
+        """
         if pixel_values is None:
             raise ValueError("You have to specify pixel_values")
 

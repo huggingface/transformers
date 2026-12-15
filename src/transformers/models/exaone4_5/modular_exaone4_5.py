@@ -203,6 +203,14 @@ class Exaone4_5_PreTrainedModel(Exaone4PreTrainedModel):
 
 
 class Exaone4_5_VisionModel(Exaone4_5_PreTrainedModel, Qwen2_5_VisionTransformerPretrainedModel):
+    """
+    Exaone4_5_VisionModel is a model class for the Exaone 4.5 Vision architecture.
+
+    Args:
+        config (`Exaone4_5_VisionConfig`):
+            The configuration object that defines the model's parameters.
+    """
+
     config: Exaone4_5_VisionConfig
 
     def __init__(self, config: Exaone4_5_VisionConfig, *inputs, **kwargs):

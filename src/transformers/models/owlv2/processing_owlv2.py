@@ -68,7 +68,13 @@ class Owlv2Processor(ProcessorMixin):
     def __init__(self, image_processor, tokenizer, **kwargs):
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes text queries, padding nested lists with spaces to the batch's maximum query count and concatenating
+        the encodings into `input_ids` and `attention_mask`; processes `images` and `query_images` into `pixel_values`
+        and `query_pixel_values`, with query images overriding any text prompt.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

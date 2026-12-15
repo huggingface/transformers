@@ -549,6 +549,10 @@ class EncodecModel(EncodecPreTrainedModel):
                 The target bandwidth. Must be one of `config.target_bandwidths`. If `None`, uses the smallest possible
                 bandwidth. bandwidth is represented as a thousandth of what it is, e.g. 6kbps bandwidth is represented
                 as bandwidth == 6.0
+            return_dict (`bool`, *optional*):
+                If set to `True`, the method returns an `EncodecEncoderOutput` object; if set to `False`, it returns a
+                tuple containing the encoded frames, scales, and the last frame pad length. If not specified, the value
+                from `self.config.return_dict` is used.
 
         Returns:
             EncodecEncoderOutput dict or a tuple containing:
@@ -683,6 +687,10 @@ class EncodecModel(EncodecPreTrainedModel):
             last_frame_pad_length (`int`, *optional*):
                 Integer representing the length of the padding in the last frame, which is removed during decoding.
 
+
+        Returns:
+            `tuple[torch.Tensor, torch.Tensor] | EncodecDecoderOutput`: A tuple containing the decoded audio waveform
+            or an `EncodecDecoderOutput` object if `return_dict` is True.
         """
         return_dict = return_dict if return_dict is not None else self.config.return_dict
 

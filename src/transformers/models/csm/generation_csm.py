@@ -406,6 +406,9 @@ class CsmGenerationMixin(GenerationMixin):
             kwargs (`dict[str, Any]`, *optional*):
                 Ad hoc parametrization of `generation_config` and/or additional model-specific kwargs that will be
                 forwarded to the `forward` function of the model. Depth decoder specific kwargs should be prefixed with *depth_decoder_*.
+            input_ids (`torch.Tensor`, *optional*):
+                The sequence used as a prompt for the backbone model. If provided, it should be a tensor of shape
+                (batch_size, seq_length).
 
         Return:
             [`CsmGenerateOutput`] or `torch.LongTensor` or `list[torch.Tensor]`: A [`CsmGenerateOutput`]

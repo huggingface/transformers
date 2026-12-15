@@ -144,6 +144,22 @@ class MarkupLMTokenizer(TokenizersBackend):
         add_prefix_space (`bool`, *optional*, defaults to `False`):
             Whether or not to add an initial space to the input. This allows to treat the leading word just as any
             other word. (RoBERTa tokenizer detect beginning of words by the preceding space).
+        tags_dict (`dict`):
+            A dictionary mapping tag names to their corresponding IDs used for representing XML/HTML tags in the token
+            sequence.
+        max_depth (`int`, *optional*, defaults to 50):
+            The maximum depth of the XPath tag sequence to retain, with deeper levels being truncated or padded.
+        max_width (`int`, *optional*, defaults to 1000):
+            The maximum width (subscript value) allowed for XPath subscripts, with larger values being capped at this
+            limit.
+        pad_width (`int`, *optional*, defaults to 1001):
+            The integer ID used to pad the XPath subscript sequences when they are shorter than max_depth.
+        pad_token_label (`int`, *optional*, defaults to -100):
+            The label ID assigned to padding tokens during training, typically used for masked language modeling tasks.
+        only_label_first_subword (`bool`, *optional*, defaults to `True`):
+            A boolean flag indicating whether only the first subword of a token should receive a label during training.
+        trim_offsets (`bool`, *optional*, defaults to `False`):
+            A boolean parameter controlling whether offset mappings are trimmed during the tokenization process.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -254,6 +270,15 @@ class MarkupLMTokenizer(TokenizersBackend):
         """
         Given the xpath expression of one particular node (like "/html/body/div/li[1]/div/span[2]"), return a list of
         tag IDs and corresponding subscripts, taking into account max depth.
+
+        Args:
+            xpath (`str`):
+                The input XPath expression string representing a node path, such as '/html/body/div'.
+
+        Returns:
+            `tuple[list[int], list[int]]`: A tuple containing two lists: the first is a list of tag IDs derived from
+            the XPath units, and the second is a list of corresponding subscripts, both padded with specific values to
+            reach `max_depth`.
         """
         xpath_tags_list = []
         xpath_subs_list = []
@@ -549,6 +574,24 @@ class MarkupLMTokenizer(TokenizersBackend):
             text_pair (`list[str]` or `list[int]`, *optional*):
                 Optional second sequence to be encoded. This can be a list of strings (words of a single example) or a
                 list of list of strings (words of a batch of examples).
+            xpaths (`list[list[int]]`, *optional*):
+                A list of lists of integers representing XPath tags for the input sequences.
+            node_labels (`list[int]`, *optional*):
+                A list of integers representing labels for nodes in the input sequences.
+            return_token_type_ids (`bool`, *optional*):
+                Whether to return token type IDs in the output.
+            return_attention_mask (`bool`, *optional*):
+                Whether to return an attention mask in the output.
+            return_overflowing_tokens (`bool`, *optional*, defaults to `False`):
+                Whether to return overflowing tokens when truncation is applied.
+            return_special_tokens_mask (`bool`, *optional*, defaults to `False`):
+                Whether to return a mask indicating special tokens in the output.
+            return_offsets_mapping (`bool`, *optional*, defaults to `False`):
+                Whether to return offset mappings for token positions.
+            return_length (`bool`, *optional*, defaults to `False`):
+                Whether to return the length of the encoded sequences.
+            verbose (`bool`, *optional*, defaults to `True`):
+                Whether to print verbose information during encoding.
         """
 
         # Backward compatibility for 'truncation_strategy', 'pad_to_max_length'
@@ -998,6 +1041,18 @@ class MarkupLMTokenizer(TokenizersBackend):
         return len(cls + token_ids_0 + sep + token_ids_1 + sep) * [0]
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Save the vocabulary of the tokenizer to a directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary files should be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix for the names of the saved files.
+
+        Returns:
+            `tuple[str]`: A tuple containing the paths to the files that were saved.
+        """
         files = self._tokenizer.model.save(save_directory, name=filename_prefix)
         return tuple(files)
 

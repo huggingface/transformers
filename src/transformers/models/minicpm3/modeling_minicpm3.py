@@ -574,7 +574,13 @@ class MiniCPM3ForCausalLM(MiniCPM3PreTrainedModel, GenerationMixin):
 
 
 class MiniCPM3ForSequenceClassification(GenericForSequenceClassification, MiniCPM3PreTrainedModel):
-    pass
+    """
+    MiniCPM3ForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's architecture and parameters.
+    """
 
 
 __all__ = ["MiniCPM3PreTrainedModel", "MiniCPM3Model", "MiniCPM3ForCausalLM", "MiniCPM3ForSequenceClassification"]

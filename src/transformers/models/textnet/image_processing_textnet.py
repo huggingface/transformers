@@ -62,7 +62,13 @@ class TextNetImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[TextNetImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB and, by default, resizes them so the shortest edge is 640 pixels (bilinear, dimensions
+        kept divisible by 32), rescales pixel values by `1/255`, and normalizes with mean `[0.485, 0.456, 0.406]` and
+        std `[0.229, 0.224, 0.225]`, returning a `BatchFeature`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[TextNetImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

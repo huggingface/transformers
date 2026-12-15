@@ -386,7 +386,13 @@ class Sam2ImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[Sam2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them to `{'height': 1024, 'width': 1024}` with bilinear interpolation, rescales
+        by `1/255`, and normalizes with mean `[0.485, 0.456, 0.406]` and std `[0.229, 0.224, 0.225]` by default,
+        applying the same steps to any segmentation maps.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

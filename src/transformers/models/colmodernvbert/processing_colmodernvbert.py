@@ -111,7 +111,13 @@ class ColModernVBertProcessor(ProcessorMixin):
         self.query_prefix = query_prefix or ""
         self.query_augmentation_token = self.end_of_utterance_token
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes the images with the image processor, replaces each image placeholder in the text with its expansion
+        of fake image tokens, tokenizes the result, and merges the text and image inputs into a single `BatchFeature`,
+        optionally adding `mm_token_type_ids` marking the image spans.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | list[ImageInput] | list[list[ImageInput]] = None,

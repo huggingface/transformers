@@ -566,6 +566,14 @@ class PeVideoEncoder(PeVideoPreTrainedModel):
 
 
 class PeVideoModel(PeVideoPreTrainedModel):
+    """
+    PeVideoModel is a model class for processing text and video inputs.
+
+    Args:
+        config (`PeVideoConfig`):
+            The configuration object containing settings for both the text and video components of the model.
+    """
+
     main_input_name = "input_ids"
 
     def __init__(self, config: PeVideoConfig):

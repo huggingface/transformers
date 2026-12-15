@@ -497,6 +497,14 @@ class BeamForCausalLM(DeepseekV3ForCausalLM):
 
 
 class BeamForTokenClassification(GenericForTokenClassification, BeamPreTrainedModel):
+    """
+    BeamForTokenClassification is a model class for token classification using beam search.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

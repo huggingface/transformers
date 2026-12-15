@@ -85,6 +85,10 @@ class FuyuModel(FuyuPreTrainedModel):
                 indices in image_patch_input_indices for that batch element.
             image_patch_input_indices (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
                 Tensor of indices of the image patches in the input_ids tensor.
+
+        Returns:
+            `torch.Tensor`: The modified word embeddings tensor with the continuous image embeddings inserted at the
+            specified locations.
         """
         if not (word_embeddings.shape[0] == len(continuous_embeddings)):
             raise ValueError(
@@ -128,6 +132,18 @@ class FuyuModel(FuyuPreTrainedModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The tensor of token IDs for the input sequence, which may contain special image placeholder tokens.
+            inputs_embeds (`torch.Tensor`):
+                The tensor of input embeddings corresponding to the input sequence, used if `input_ids` is not
+                provided.
+            image_features (`torch.Tensor`):
+                The tensor containing the extracted features from the vision encoder.
+
+        Returns:
+            `torch.Tensor`: A boolean mask indicating which positions in the input correspond to image placeholders.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(

@@ -206,6 +206,16 @@ class LasrFeatureExtractor(SequenceFeatureExtractor):
 
                 Whether or not to return the number of frames of the input raw_speech.
                 These num_frames can be used by the model to compute word level timestamps.
+            padding (`str | None`, *optional*, defaults to `"longest"`):
+                Specifies the padding strategy to use when preparing the input sequences, with 'longest' being the
+                default option.
+            max_length (`int`, *optional*):
+                Defines the maximum length of the output sequences; if provided, inputs longer than this value will be
+                truncated.
+
+        Returns:
+            `BatchFeature`: A BatchFeature object containing the computed log-mel spectrogram features as
+            input_features and an optional attention_mask if requested.
         """
         if sampling_rate is not None:
             if sampling_rate != self.sampling_rate:

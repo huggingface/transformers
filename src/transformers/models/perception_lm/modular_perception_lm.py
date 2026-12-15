@@ -156,6 +156,24 @@ class PerceptionLMModel(LlavaModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                A tensor of input token IDs used to identify image and video placeholder tokens, or `None` if
+                `inputs_embeds` is provided instead.
+            inputs_embeds (`torch.Tensor`):
+                A tensor of input embeddings used to identify image and video placeholder tokens when `input_ids` is
+                not provided.
+            image_features (`torch.Tensor`, *optional*):
+                An optional tensor containing the processed features for images that must match the count of identified
+                image placeholder tokens.
+            video_features (`torch.Tensor`, *optional*):
+                An optional tensor containing the processed features for videos that must match the count of identified
+                video placeholder tokens.
+
+        Returns:
+            `tuple`: A tuple containing a boolean mask for image placeholders and a boolean mask for video
+            placeholders.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(

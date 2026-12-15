@@ -395,6 +395,16 @@ class EntropyBoundSampler:
     def initialize_canvas(self, batch_size: int, device: torch.device) -> torch.LongTensor:
         """
         Initializes and returns a new canvas of `canvas_length` tokens with random values from the vocabulary.
+
+        Args:
+            batch_size (`int`):
+                The number of samples to generate for the canvas.
+            device (`torch.device`):
+                The device on which to create the tensor.
+
+        Returns:
+            `torch.LongTensor`: A LongTensor containing `batch_size` sequences of length `canvas_length` with random
+            integer values between 0 and `vocab_size - 1`.
         """
         canvas_ids = torch.randint(
             low=0,

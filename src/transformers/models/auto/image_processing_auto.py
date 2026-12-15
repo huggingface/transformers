@@ -609,6 +609,10 @@ class AutoImageProcessor:
 
         </Tip>
 
+        Returns:
+            `ImageProcessor`: An instantiated image processor object selected based on the model type or pattern
+            matching.
+
         Examples:
 
         ```python
@@ -619,7 +623,8 @@ class AutoImageProcessor:
 
         >>> # If image processor files are in a directory (e.g. image processor was saved using *save_pretrained('./test/saved_model/')*)
         >>> # image_processor = AutoImageProcessor.from_pretrained("./test/saved_model/")
-        ```"""
+        ```
+        """
         config_dict = kwargs.pop("processor_config", None)
         use_fast = kwargs.pop("use_fast", None)
         backend_kwarg = kwargs.pop("backend", None)

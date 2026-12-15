@@ -331,7 +331,11 @@ class _BaseAutoModelClass:
 
         </Tip>
 
-        ```"""
+        ```
+
+        Returns:
+            `PreTrainedModel`: An instance of the loaded model class.
+        """
         trust_remote_code = kwargs.get("trust_remote_code")
 
         hub_kwargs = {

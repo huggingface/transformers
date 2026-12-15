@@ -1081,7 +1081,13 @@ class ZambaForCausalLM(ZambaPreTrainedModel, GenerationMixin):
 
 
 class ZambaForSequenceClassification(GenericForSequenceClassification, ZambaPreTrainedModel):
-    pass
+    """
+    ZambaForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use when initializing the model.
+    """
 
 
 __all__ = ["ZambaForCausalLM", "ZambaForSequenceClassification", "ZambaModel", "ZambaPreTrainedModel"]

@@ -431,9 +431,17 @@ class Glm46VModel(Glm46VPreTrainedModel):
 
 
 class Glm46VForConditionalGeneration(Glm46VPreTrainedModel, GenerationMixin):
+    """
+    A model for conditional generation that processes text, images, and videos.
+
+    Args:
+        config (`Glm46VConfig`):
+            An instance of `Glm46VConfig` containing the configuration parameters for the model.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     def __init__(self, config: Glm46VConfig):

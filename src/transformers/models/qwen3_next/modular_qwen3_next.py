@@ -710,6 +710,14 @@ class Qwen3NextPreTrainedModel(PreTrainedModel):
 
 
 class Qwen3NextModel(Qwen3NextPreTrainedModel):
+    """
+    The Qwen3NextModel class is the main model architecture for the Qwen3Next language model.
+
+    Args:
+        config (`Qwen3NextConfig`):
+            A configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     def __init__(self, config: Qwen3NextConfig):
         super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
@@ -836,14 +844,39 @@ class Qwen3NextForCausalLM(MixtralForCausalLM):
 
 
 class Qwen3NextForSequenceClassification(LlamaForSequenceClassification):
+    """
+    Qwen3NextForSequenceClassification is a model class for sequence classification tasks using the Qwen3Next
+    architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class Qwen3NextForTokenClassification(LlamaForTokenClassification):
+    """
+    Qwen3NextForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing the model parameters and settings.
+    """
+
     pass
 
 
 class Qwen3NextForQuestionAnswering(LlamaForQuestionAnswering):
+    """
+    A model class for question answering tasks using the Qwen3Next architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

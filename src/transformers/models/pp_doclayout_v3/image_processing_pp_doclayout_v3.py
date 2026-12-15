@@ -38,6 +38,10 @@ if is_cv2_available():
 
 @auto_docstring
 class PPDocLayoutV3ImageProcessor(TorchvisionBackend):
+    """
+    A processor for Vision Transformer models that resizes, rescales, and normalizes images.
+    """
+
     resample = PILImageResampling.BICUBIC
     image_mean = [0, 0, 0]
     image_std = [1, 1, 1]

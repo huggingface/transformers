@@ -18,6 +18,10 @@ from ...image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD, PILIma
 
 
 class ViTImageProcessorPil(PilBackend):
+    """
+    ViTImageProcessorPil is an image processor class for Vision Transformer models that uses PIL as the backend.
+    """
+
     resample = PILImageResampling.BILINEAR
     image_mean = IMAGENET_STANDARD_MEAN
     image_std = IMAGENET_STANDARD_STD

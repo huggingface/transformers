@@ -921,6 +921,10 @@ class Trainer:
         training if necessary) otherwise.
 
         Subclass and override this method if you want to inject some custom behavior.
+
+        Returns:
+            `DataLoader`: A `torch.utils.data.DataLoader` configured for training, which uses no sampler if the dataset
+            lacks a length and a random sampler otherwise.
         """
         if self.train_dataset is None:
             raise ValueError("Trainer: training requires a train_dataset.")
@@ -945,6 +949,9 @@ class Trainer:
                 The training dataloader to skip batches from.
             num_batches (`int`):
                 The number of batches to skip.
+
+        Returns:
+            `DataLoader`: A dataloader configured to skip the specified number of initial batches.
         """
         return skip_first_batches(dataloader, num_batches)
 
@@ -957,6 +964,10 @@ class Trainer:
         Args:
             eval_dataset (`str` or `torch.utils.data.Dataset`, *optional*):
                 If a `str`, will use `self.eval_dataset[eval_dataset]` as the evaluation dataset. If a `Dataset`, will override `self.eval_dataset`. If it is a [`~datasets.Dataset`], columns not accepted by the `model.forward()` method are automatically removed.
+
+        Returns:
+            `DataLoader`: A PyTorch DataLoader containing the evaluation dataset ready for use in the training or
+            evaluation loop.
         """
         if eval_dataset is None and self.eval_dataset is None:
             raise ValueError("Trainer: evaluation requires an eval_dataset.")
@@ -997,6 +1008,10 @@ class Trainer:
             test_dataset (`torch.utils.data.Dataset`, *optional*):
                 The test dataset to use. If it is a [`~datasets.Dataset`], columns not accepted by the
                 `model.forward()` method are automatically removed.
+
+        Returns:
+            `DataLoader`: A `torch.utils.data.DataLoader` object containing the test dataset prepared with the
+            evaluation batch size and sampler.
         """
         return self._get_dataloader(
             dataset=test_dataset,
@@ -1009,6 +1024,13 @@ class Trainer:
         """
         Helper to get number of samples in a [`~torch.utils.data.DataLoader`] by accessing its dataset. When
         dataloader.dataset does not exist or has no length, estimates as best it can
+
+        Args:
+            dataloader (`DataLoader`):
+                A PyTorch DataLoader object to count examples from.
+
+        Returns:
+            `int`: An integer representing the estimated number of examples in the dataloader.
         """
         try:
             dataset = dataloader.dataset
@@ -1267,6 +1289,10 @@ class Trainer:
         We provide a reasonable default that works well. If you want to use something else, you can pass a tuple in the
         Trainer's init through `optimizers`, or subclass and override this method (or `create_optimizer` and/or
         `create_scheduler`) in a subclass.
+
+        Args:
+            num_training_steps (`int`):
+                The total number of training steps to use when creating the learning rate scheduler.
         """
         self.create_optimizer()
         self.create_scheduler(num_training_steps=num_training_steps)
@@ -1277,6 +1303,11 @@ class Trainer:
 
         We provide a reasonable default that works well. If you want to use something else, you can pass a tuple in the
         Trainer's init through `optimizers`, or subclass and override this method in a subclass.
+
+        Args:
+            model (`torch.nn.Module`, *optional*):
+                An optional model to use for creating the optimizer; if not provided, the method uses `self.model`
+                instead.
 
         Returns:
             `torch.optim.Optimizer`: The optimizer instance.
@@ -1368,6 +1399,9 @@ class Trainer:
 
         Args:
             num_training_steps (int): The number of training steps to do.
+            optimizer (`torch.optim.Optimizer`, *optional*):
+                The optimizer to use for the scheduler. If not provided, the method uses the optimizer stored in
+                `self.optimizer`, potentially unwrapping it if SageMaker mixed precision is enabled.
 
         Returns:
             `torch.optim.lr_scheduler.LRScheduler`: The learning rate scheduler instance.
@@ -1427,6 +1461,13 @@ class Trainer:
         This function filters out parameters in two ways:
         1. By layer type (instances of layers specified in ALL_LAYERNORM_LAYERS)
         2. By parameter name patterns (containing 'bias', or variation of 'norm')
+
+        Args:
+            model (`nn.Module`):
+                The model to get parameter names from.
+
+        Returns:
+            `list[str]`: A list of parameter names that will have weight decay applied.
         """
         forbidden_name_patterns = [r"bias", r"layernorm", r"rmsnorm", r"(?:^|\.)norm(?:$|\.)", r"_norm(?:$|\.)"]
         decay_parameters = get_parameter_names(model, [nn.LayerNorm], forbidden_name_patterns)
@@ -2108,6 +2149,9 @@ class Trainer:
 
                 The dictionary will be unpacked before being fed to the model. Most models expect the targets under the
                 argument `labels`. Check your model's documentation for all accepted arguments.
+            num_items_in_batch (`torch.Tensor | int`, *optional*):
+                The number of items in the entire accumulated batch, used to normalize the loss if gradient
+                accumulation is enabled. This value can be an integer, a tensor, or None.
 
         Return:
             `torch.Tensor`: The tensor with training loss on this batch.
@@ -2260,6 +2304,10 @@ class Trainer:
     def compute_loss_context_manager(self) -> contextlib.ExitStack:
         """
         A helper wrapper to group together context managers.
+
+        Returns:
+            `contextlib.ExitStack`: A `contextlib.ExitStack` instance that manages the autocast context and potentially
+            other context managers.
         """
         ctx_stack = contextlib.ExitStack()
 
@@ -2273,6 +2321,14 @@ class Trainer:
         """
         A helper wrapper that creates an appropriate context manager for `autocast` while feeding it the desired
         arguments, depending on the situation. We rely on accelerate for autocast, hence we do nothing here.
+
+        Args:
+            cache_enabled (`bool | None`, *optional*, defaults to `True`):
+                A boolean flag indicating whether to cache the autocast state, defaulting to `True` if not provided.
+
+        Returns:
+            `contextlib.AbstractContextManager`: A context manager object used to manage the autocast behavior during
+            the execution of a code block.
         """
         return contextlib.nullcontext()
 
@@ -2332,6 +2388,18 @@ class Trainer:
     ) -> tuple[list, torch.Tensor | int | None]:
         """
         Collects a specified number of batches from the epoch iterator and optionally counts the number of items in the batches to properly scale the loss.
+
+        Args:
+            epoch_iterator (`Iterator`):
+                An iterator that yields training batches, from which samples are collected.
+            num_batches (`int`):
+                The maximum number of batches to collect from the iterator.
+            device (`torch.device`):
+                The target device used to determine the number of items in the batch.
+
+        Returns:
+            `tuple[list, torch.Tensor | int | None]`: A tuple containing a list of collected batch samples and the
+            total number of items in those batches or None if not applicable.
         """
         batch_samples = []
 
@@ -2545,6 +2613,19 @@ class Trainer:
         - `total_train_batch_size`
         - `steps_in_epoch` (total batches per epoch)
         - `max_steps`
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments that define parameters like `max_steps`, `num_train_epochs`, and
+                `gradient_accumulation_steps` used to calculate training metrics.
+            dataloader (`DataLoader`):
+                The data loader whose length is inspected to determine the number of examples and update steps per
+                epoch if it has a defined length.
+
+        Returns:
+            `tuple[int, int, int, int, int, int | None, int]`: A tuple containing the number of training epochs, update
+            steps per epoch, number of examples, total training samples, total training batch size, steps in an epoch,
+            and maximum steps.
         """
         # Case 1: we rely on `args.max_steps` first
         max_steps = args.max_steps
@@ -2616,13 +2697,27 @@ class Trainer:
         - SP (Sequence Parallelism): Sequences split using ALST/Ulysses (DeepSpeed)
 
         All dimensions are separate and multiplicative: world_size = dp_size * tp_size * cp_size * sp_size
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments object containing configuration like `world_size` and
+                `gradient_accumulation_steps`.
+
+        Returns:
+            `int`: The total training batch size accounting for all parallelism dimensions including data, tensor,
+            context, and sequence parallelism.
         """
 
         dp_world_size = args.world_size // self.get_tp_size() // self.get_cp_size() // self.get_sp_size()
         return self._train_batch_size * args.gradient_accumulation_steps * dp_world_size
 
     def get_sp_size(self) -> int:
-        """Get the sequence parallel size"""
+        """Get the sequence parallel size
+
+        Returns:
+            `int`: The sequence parallel size, which is derived from the accelerator's parallelism configuration if
+            available, otherwise defaults to 1.
+        """
         if getattr(self.accelerator, "parallelism_config", None) is None:
             return 1
         else:
@@ -2630,7 +2725,12 @@ class Trainer:
             return pc.sp_size
 
     def get_cp_size(self) -> int:
-        """Get the context parallel size"""
+        """Get the context parallel size
+
+        Returns:
+            `int`: The context parallel size, which is retrieved from the accelerator's parallelism configuration if
+            available, otherwise defaults to 1.
+        """
         if getattr(self.accelerator, "parallelism_config", None) is None:
             return 1
         else:
@@ -2638,7 +2738,11 @@ class Trainer:
             return pc.cp_size
 
     def get_tp_size(self) -> int:
-        """Get the tensor parallel size from either the model or DeepSpeed config."""
+        """Get the tensor parallel size from either the model or DeepSpeed config.
+
+        Returns:
+            `int`: The integer representing the tensor parallel size.
+        """
 
         # 1. Check model.tp_size first
         if (model_tp := getattr(self.model, "_tp_size", None)) is not None:
@@ -2961,6 +3065,23 @@ class Trainer:
         Prediction/evaluation loop, shared by `Trainer.evaluate()` and `Trainer.predict()`.
 
         Works both with or without labels.
+
+        Args:
+            dataloader (`DataLoader`):
+                The `DataLoader` containing the dataset to iterate over for evaluation or prediction.
+            description (`str`):
+                A string describing the current run, such as 'Evaluation' or 'Prediction', used for logging purposes.
+            prediction_loss_only (`bool`, *optional*):
+                If set to `True`, only the loss is returned; if `None`, it defaults to the value in
+                `self.args.prediction_loss_only`.
+            ignore_keys (`list[str]`, *optional*):
+                A list of keys to ignore when computing metrics or gathering outputs, defaulting to `None`.
+            metric_key_prefix (`str`, *optional*, defaults to `"eval"`):
+                The prefix string added to all metric names in the returned dictionary, defaulting to 'eval'.
+
+        Returns:
+            `EvalLoopOutput`: An `EvalLoopOutput` object containing the gathered predictions, labels, computed metrics,
+            and the total number of samples processed.
         """
         args = self.args
 
@@ -3211,6 +3332,10 @@ class Trainer:
             - label_ids (`np.ndarray`, *optional*): The labels (if the dataset contained some).
             - metrics (`dict[str, float]`, *optional*): The potential dictionary of metrics (if the dataset contained
               labels).
+
+        Returns:
+            `PredictionOutput`: A namedtuple containing the predictions as a numpy array, optional label_ids as a numpy
+            array if the dataset contained labels, and an optional dictionary of metrics.
         """
         # memory metrics - must set up as early as possible
         self._memory_tracker.start()
@@ -4135,6 +4260,11 @@ class Trainer:
         Will save the model, so you can reload it using `from_pretrained()`.
 
         Will only save from the main process.
+
+        Args:
+            output_dir (`str`, *optional*):
+                The directory where the model will be saved. If not provided, defaults to the value of
+                `self.args.output_dir`.
         """
 
         if output_dir is None:
@@ -4637,7 +4767,16 @@ class Trainer:
         return best_run
 
     def call_model_init(self, trial: "optuna.Trial | dict[str, Any] | None" = None) -> nn.Module:
-        """Invoke `model_init` to get a fresh model instance, optionally conditioned on a hyperparameter trial."""
+        """Invoke `model_init` to get a fresh model instance, optionally conditioned on a hyperparameter trial.
+
+        Args:
+            trial (`optuna.Trial | dict[str, Any]`, *optional*):
+                An optional argument representing an Optuna trial or a dictionary of hyperparameters, passed to
+                `model_init` if it expects one argument.
+
+        Returns:
+            `nn.Module`: The newly instantiated model returned by `model_init`.
+        """
         model_init_argcount = number_of_arguments(self.model_init)
         if model_init_argcount == 0:
             model = self.model_init()
@@ -4789,6 +4928,10 @@ class Trainer:
         """
         Whether or not this process is the local (e.g., on one machine if training in a distributed fashion on several
         machines) main process.
+
+        Returns:
+            `bool`: A boolean indicating whether the current process is the local main process on a single machine when
+            training in a distributed fashion across multiple machines.
         """
         return self.args.local_process_index == 0
 
@@ -4796,6 +4939,10 @@ class Trainer:
         """
         Whether or not this process is the global main process (when training in a distributed fashion on several
         machines, this is only going to be `True` for one process).
+
+        Returns:
+            `bool`: A boolean indicating whether the current process is the global main process, which is true only for
+            one process when training in a distributed fashion across several machines.
         """
         # Special case for SageMaker ModelParallel since there process_index is dp_process_index, not the global
         # process index.

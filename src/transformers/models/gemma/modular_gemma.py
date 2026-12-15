@@ -262,10 +262,26 @@ class GemmaForCausalLM(LlamaForCausalLM):
 
 
 class GemmaForSequenceClassification(LlamaForSequenceClassification):
+    """
+    GemmaForSequenceClassification is a model class for sequence classification tasks using the Gemma architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object specifying the model parameters and task details.
+    """
+
     pass
 
 
 class GemmaForTokenClassification(LlamaForTokenClassification):
+    """
+    A model for token classification using the Gemma architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

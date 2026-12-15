@@ -67,6 +67,13 @@ class RemBertTokenizer(TokenizersBackend):
         mask_token (`str`, *optional*, defaults to `"[MASK]"`):
             The token used for masking values. This is the token used when training this model with masked language
             modeling. This is the token which the model will try to predict.
+        vocab (`str | list[tuple[str, float]]`, *optional*):
+            The vocabulary to use for tokenization, which can be a string path to a file or a list of tuples containing
+            tokens and their probabilities. If not provided, the tokenizer initializes with default special tokens
+            assigned zero probability.
+        add_prefix_space (`bool`, *optional*, defaults to `True`):
+            A boolean flag that determines whether a space is added before each token during preprocessing when
+            building sequences.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES

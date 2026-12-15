@@ -91,6 +91,12 @@ class Speech2TextTokenizer(PreTrainedTokenizer):
 
         **kwargs
             Additional keyword arguments passed along to [`PreTrainedTokenizer`]
+        lang_codes (`list[str]`, *optional*):
+            A list of language codes used to define the target languages for the tokenizer, which enables setting up
+            special tokens for those languages.
+        additional_special_tokens (`list[str] | None`, *optional*):
+            Additional special tokens to be added to the tokenizer's vocabulary, which are combined with language-
+            specific tokens if `lang_codes` is provided.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -204,7 +210,19 @@ class Speech2TextTokenizer(PreTrainedTokenizer):
         return out_string.strip()
 
     def build_inputs_with_special_tokens(self, token_ids_0, token_ids_1=None) -> list[int]:
-        """Build model inputs from a sequence by appending eos_token_id."""
+        """Build model inputs from a sequence by appending eos_token_id.
+
+        Args:
+            token_ids_0 (`list[int]`):
+                A list of integer token IDs representing the input sequence.
+            token_ids_1 (`list[int] | None`, *optional*):
+                An optional second list of integer token IDs for sequence pairs, which are currently ignored in favor
+                of single-sequence logic.
+
+        Returns:
+            `list[int]`: A list of integers containing the prefix tokens, the input token IDs, and the end-of-sequence
+            token ID.
+        """
         if token_ids_1 is None:
             return self.prefix_tokens + token_ids_0 + [self.eos_token_id]
         # We don't expect to process pairs, but leave the pair logic for API consistency
@@ -255,6 +273,19 @@ class Speech2TextTokenizer(PreTrainedTokenizer):
         self.sp_model = load_spm(self.spm_file, self.sp_model_kwargs)
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Saves the tokenizer's vocabulary and SentencePiece model to a directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary files will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix to add before the filename of the saved files.
+
+        Returns:
+            `tuple[str]`: A tuple containing the paths to the saved vocabulary file and the saved SentencePiece model
+            file as strings.
+        """
         save_dir = Path(save_directory)
         assert save_dir.is_dir(), f"{save_directory} should be a directory"
         vocab_save_path = save_dir / (

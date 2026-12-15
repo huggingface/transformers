@@ -49,6 +49,9 @@ class GemmaTokenizer(TokenizersBackend):
             Whether or not to add an `eos_token` at the end of sequences.
         vocab (`str` or `dict[str, int]`, optional):
             Custom vocabulary dict. If not provided, a minimal vocabulary is created using the special tokens.
+        merges (`str | list[str]`, *optional*):
+            A string or list of strings containing the merge rules for the Byte Pair Encoding model. If not provided,
+            an empty list is used.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES

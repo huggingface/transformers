@@ -336,7 +336,13 @@ class MossTranscribeDiarizeProcessor(VibeVoiceAsrProcessor):
             r"\[(?P<start>[^\[\]]+)\]\[S(?P<speaker>\d+)\](?P<content>.*?)\[(?P<end>[^\[\]]+)\]", re.DOTALL
         )
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes the text and extracts the audio features into a `BatchFeature` of PyTorch tensors, requiring
+        `return_tensors='pt'`. When `output_labels=True`, also adds `labels` copied from `input_ids` with the audio and
+        padding tokens set to `-100`.
+        """
+    )
     def __call__(
         self,
         text: TextInput | list[TextInput],

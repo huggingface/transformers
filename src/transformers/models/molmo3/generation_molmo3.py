@@ -254,6 +254,22 @@ class Molmo3GroundingLogitsProcessor(LogitsProcessor):
         self.grounding_state = grounding_state
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        """
+        Call this function to constrain the logits for the next token based on the grounding state and the sequence of
+        tokens generated so far.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The tensor containing the input token IDs from the previous generation step, used to determine which
+                constraints apply.
+            scores (`torch.FloatTensor`):
+                The tensor containing the unmodified logits scores for the next token position that will be modified by
+                applying grounding constraints.
+
+        Returns:
+            `torch.FloatTensor`: A tensor containing the modified logits scores with specific tokens masked out or
+            adjusted according to the grounding rules.
+        """
         state = self.grounding_state
         if state.last_input_ids is None:
             return scores
@@ -295,6 +311,11 @@ class Molmo3GenerationMixin(GenerationMixin):
         With images or videos, the grounding head keeps a state per sequence across the decoding steps, so beam
         search, `num_return_sequences > 1`, assisted decoding and decoding without cache are not supported, and
         `inputs_embeds` must come with their `input_ids`.
+
+        Returns:
+            `Molmo3GenerateOutput`: A `Molmo3GenerateOutput` object containing the generated sequences and a list of
+            `Molmo3GroundingOutput` objects per sequence if images or videos were used, otherwise the standard
+            generation output.
         """
         has_images = kwargs.get("pixel_values") is not None or kwargs.get("mm_encoder_outputs") is not None
         input_ids = kwargs.get("input_ids", kwargs.get("inputs", args[0] if args else None))

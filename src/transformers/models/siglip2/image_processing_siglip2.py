@@ -133,7 +133,13 @@ class Siglip2ImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[Siglip2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image so it fits within at most 256 16x16 patches by default, rescales by `1/255`, normalizes with
+        mean and std 0.5, and splits it into flattened 16x16 patches, returning `pixel_values`, `pixel_attention_mask`,
+        and `spatial_shapes`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Siglip2ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

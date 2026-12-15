@@ -77,6 +77,15 @@ class NllbTokenizer(TokenizersBackend):
             The language to use as target language for translation.
         legacy_behaviour (`bool`, *optional*, defaults to `False`):
             Whether to use legacy behaviour (suffix pattern) or new behaviour (prefix pattern).
+        vocab (`str | dict[str, int]`, *optional*):
+            Path to the vocabulary file or a dictionary mapping tokens to IDs.
+        merges (`str | list[str]`, *optional*):
+            Path to the merges file or a list of merge rules for byte-pair encoding.
+        additional_special_tokens (`list`, *optional*):
+            A list of additional special tokens to add to the tokenizer, which takes precedence over
+            extra_special_tokens if both are provided.
+        extra_special_tokens (`list`, *optional*):
+            Deprecated parameter that is handled as additional_special_tokens when provided.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -268,6 +277,10 @@ class NllbTokenizer(TokenizersBackend):
         """Reset the special tokens to the source lang setting.
         - In legacy mode: No prefix and suffix=[eos, src_lang_code].
         - In default mode: Prefix=[src_lang_code], suffix = [eos]
+
+        Args:
+            src_lang (`str`):
+                The source language code used to update the prefix and suffix tokens for translation tasks.
         """
         self.cur_lang_code = self.convert_tokens_to_ids(src_lang)
         lang_code_token = src_lang
@@ -293,6 +306,10 @@ class NllbTokenizer(TokenizersBackend):
         """Reset the special tokens to the target lang setting.
         - In legacy mode: No prefix and suffix=[eos, tgt_lang_code].
         - In default mode: Prefix=[tgt_lang_code], suffix = [eos]
+
+        Args:
+            lang (`str`):
+                The language code string used to configure the prefix and suffix tokens for target language documents.
         """
         self.cur_lang_code = self.convert_tokens_to_ids(lang)
         lang_code_token = lang

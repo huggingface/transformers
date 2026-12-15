@@ -335,6 +335,24 @@ class LlavaNextVideoModel(LlavaNextModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                A tensor of long integers representing the input token IDs, used to identify placeholder tokens if
+                `inputs_embeds` is not provided.
+            inputs_embeds (`torch.Tensor`):
+                A tensor of embeddings corresponding to the input tokens, used to identify placeholder tokens if
+                `input_ids` is not provided.
+            image_features (`torch.Tensor`, *optional*):
+                An optional tensor containing image features that must match the count of image placeholder tokens
+                identified in the input.
+            video_features (`torch.Tensor`, *optional*):
+                An optional tensor containing video features that must match the count of video placeholder tokens
+                identified in the input.
+
+        Returns:
+            `tuple`: A tuple containing two boolean masks: one indicating the positions of image placeholder tokens and
+            another indicating the positions of video placeholder tokens within the input sequence.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(

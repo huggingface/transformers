@@ -192,14 +192,39 @@ class DiffLlamaForCausalLM(GemmaForCausalLM):
 
 
 class DiffLlamaForSequenceClassification(LlamaForSequenceClassification):
+    """
+    DiffLlamaForSequenceClassification is a model class for sequence classification tasks using the DiffLlama
+    architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class DiffLlamaForQuestionAnswering(LlamaForQuestionAnswering):
+    """
+    A model for question answering using the DiffLlama architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use in combination with the model.
+    """
+
     pass
 
 
 class DiffLlamaForTokenClassification(LlamaForTokenClassification):
+    """
+    A model for token classification using the DiffLlama architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

@@ -2047,6 +2047,15 @@ class SeamlessM4TVariancePredictor(nn.Module):
 
 
 class SeamlessM4THifiGan(nn.Module):
+    """
+    SeamlessM4THifiGan is a neural network module that converts log-mel spectrograms into speech waveforms.
+
+    Args:
+        config (`SeamlessM4TConfig`):
+            A configuration object containing parameters such as embedding dimensions, upsample rates, and kernel sizes
+            used to initialize the model's layers.
+    """
+
     def __init__(self, config: SeamlessM4TConfig):
         super().__init__()
         model_in_dim = config.unit_embed_dim + config.lang_embed_dim + config.spkr_embed_dim
@@ -2092,6 +2101,11 @@ class SeamlessM4THifiGan(nn.Module):
                 Tensor containing the log-mel spectrograms. Can be batched and of shape `(batch_size, sequence_length,
                 model_in_dim)`, or un-batched and of shape `(sequence_length, model_in_dim)`. Note that `model_in_dim`
                 is the sum of `config.unit_embed_dim`, `config.lang_embed_dim` and `config.spkr_embed_dim`.
+            inputs_embeds (`torch.Tensor`):
+                A tensor containing the log-mel spectrograms, which can be batched with shape `(batch_size,
+                sequence_length, model_in_dim)` or un-batched with shape `(sequence_length, model_in_dim)`. The
+                `model_in_dim` is the sum of `config.unit_embed_dim`, `config.lang_embed_dim`, and
+                `config.spkr_embed_dim`.
 
         Returns:
             `torch.Tensor`: Tensor containing the speech waveform. If the input spectrogram is batched, will be of
@@ -2203,6 +2217,9 @@ class SeamlessM4TCodeHifiGan(SeamlessM4TPreTrainedModel):
         self, input_ids: torch.LongTensor, spkr_id: torch.Tensor, lang_id: torch.Tensor, **kwargs
     ) -> tuple[torch.Tensor]:
         """
+        Call this function to generate audio waveforms and their corresponding lengths from input token IDs, speaker
+        ID, and language ID.
+
         Args:
             input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
                 Indices of input sequence tokens in the vocabulary.
@@ -2213,6 +2230,13 @@ class SeamlessM4TCodeHifiGan(SeamlessM4TPreTrainedModel):
                 The id of the speaker used for speech synthesis. Must be lower than `config.vocoder_num_spkrs`.
             tgt_lang (`str`, *optional*):
                 The language id to use as target language for translation.
+            lang_id (`torch.Tensor`):
+                The language ID tensor used for speech synthesis, which is embedded and concatenated with the hidden
+                states before passing them to the HiFi-GAN vocoder.
+
+        Returns:
+            `tuple[torch.Tensor]`: A tuple containing the generated audio waveform tensor and a tensor of output
+            lengths.
         """
         hidden_states = self.unit_embedding(input_ids).transpose(1, 2)
         spkr = self.speaker_embedding(spkr_id).transpose(1, 2)

@@ -600,6 +600,14 @@ class Sam2PreTrainedModel(PreTrainedModel):
 
 
 class Sam2HieraDetModel(Sam2PreTrainedModel):
+    """
+    Sam2HieraDetModel is a model class for the SAM2 Hiera detection architecture.
+
+    Args:
+        config (`Sam2HieraDetConfig`):
+            The configuration object that defines the model's hyperparameters and structure.
+    """
+
     config: Sam2HieraDetConfig
     main_input_name = "pixel_values"
     _can_record_outputs = {
@@ -649,6 +657,18 @@ class Sam2HieraDetModel(Sam2PreTrainedModel):
         pixel_values: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Sam2HieraDetModelOutput:
+        """
+        Call this function to process input pixel values through the patch embedding and transformer blocks of the
+        model.
+
+        Args:
+            pixel_values (`torch.Tensor`, *optional*):
+                The input image tensor representing the pixel values to be processed by the model.
+
+        Returns:
+            `tuple | Sam2HieraDetModelOutput`: A Sam2HieraDetModelOutput object containing the final hidden state and
+            any intermediate hidden states collected at stage boundaries.
+        """
         if pixel_values is None:
             raise ValueError("You have to specify pixel_values")
 
@@ -701,6 +721,17 @@ class Sam2VisionModel(Sam2PreTrainedModel):
         pixel_values: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Sam2VisionEncoderOutput:
+        """
+        Call this function to run the vision model forward pass on input pixel values.
+
+        Args:
+            pixel_values (`torch.Tensor`, *optional*):
+                The image pixel values to process, which must be provided as a tensor.
+
+        Returns:
+            `tuple | Sam2VisionEncoderOutput`: A Sam2VisionEncoderOutput object containing the last hidden state, FPN
+            hidden states, FPN position encoding, all backbone hidden states, and attentions.
+        """
         if pixel_values is None:
             raise ValueError("You have to specify pixel_values")
 

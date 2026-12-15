@@ -89,7 +89,13 @@ class VibeVoiceProcessor(ProcessorMixin):
     def replace_audio_token(self, audio_inputs: dict, audio_idx: int) -> str:
         return self.audio_token * self._num_audio_tokens[audio_idx]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes text with audio placeholders replaced by audio tokens, extracts features from the audio, and returns
+        PyTorch tensors only. With `output_labels=True`, adds `labels` masking padding and audio diffusion tokens to
+        `-100`, plus an `acoustic_loss_mask` that is `True` at audio token positions.
+        """
+    )
     def __call__(
         self,
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput],

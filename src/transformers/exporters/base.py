@@ -59,7 +59,14 @@ EXPORT_SCHEMA_VERSION = 1
 
 @dataclass
 class ExportedComponent:
-    """One exported graph: the backend's program, and what the exporter recorded about it."""
+    """One exported graph: the backend's program, and what the exporter recorded about it.
+
+    Args:
+        program (`Any`):
+            The backend's program that was exported, stored as an arbitrary type.
+        metadata (`ExportMetadata`):
+            The recorded metadata about the exported component, of type ExportMetadata.
+    """
 
     program: Any
     metadata: ExportMetadata
@@ -78,6 +85,17 @@ class ExportedModel(PushToHubMixin):
     >>> outputs = ExportedModel.from_pretrained("exported", device="cuda")(**inputs)
     >>> outputs.last_hidden_state
     ```
+
+    Args:
+        components (`dict[str, ExportedComponent]`):
+            A dictionary mapping component names to their exported components, where each component holds a program and
+            metadata from tracing.
+        export_format (`ExportFormat | str`):
+            The format of the export (e.g., ONNX, OpenVINO), specified as an ExportFormat enum or a string.
+        config (`PreTrainedConfig`, *optional*):
+            The model configuration used when tracing, or None if not provided.
+        generation_config (`GenerationConfig`, *optional*):
+            The generation configuration used when tracing, or None if not provided.
     """
 
     def __init__(
@@ -108,7 +126,11 @@ class ExportedModel(PushToHubMixin):
 
     @property
     def program(self):
-        """The backend's own program, for a single-graph export."""
+        """The backend's own program, for a single-graph export.
+
+        Returns:
+            `Any`: The backend's own program for a single-graph export, retrieved from the model's components.
+        """
         return self.components[self._single_component()].program
 
     @property
@@ -131,7 +153,16 @@ class ExportedModel(PushToHubMixin):
     def to(self, device=None, **runner_kwargs) -> ExportedModel:
         """Load the programs on their backend's runtime, on `device` (the backend's default when `None`).
         `runner_kwargs` go to the backend's runner: `providers` and `session_options` for ONNX Runtime, `config`
-        (compile properties) and `torch_threads` (split the CPU with torch work around the model) for OpenVINO."""
+        (compile properties) and `torch_threads` (split the CPU with torch work around the model) for OpenVINO.
+
+        Args:
+            device (`str | torch.device`, *optional*):
+                The target device where the programs should be loaded; if not provided, the backend's default device is
+                used.
+
+        Returns:
+            `ExportedModel`: The same `ExportedModel` instance with its programs now loaded on the specified device.
+        """
         from .auto import get_runner_class
 
         runner_class = get_runner_class(self.export_format)
@@ -144,7 +175,19 @@ class ExportedModel(PushToHubMixin):
     def __call__(self, share_inputs: bool = True, share_outputs: bool = False, **kwargs) -> Any:
         """Run a single-graph export, returning what the source model returns. Kwargs the export was not traced with
         are dropped, so a processor's whole output can be passed. `share_inputs` and `share_outputs` go to the runner
-        (see [`ModelRunner.__call__`]): with `share_outputs`, the outputs are valid until the next call."""
+        (see [`ModelRunner.__call__`]): with `share_outputs`, the outputs are valid until the next call.
+
+        Args:
+            share_inputs (`bool`, *optional*, defaults to `True`):
+                A boolean flag passed to the runner that controls how input tensors are shared across calls.
+            share_outputs (`bool`, *optional*, defaults to `False`):
+                A boolean flag passed to the runner that determines if the returned outputs remain valid until the next
+                call.
+
+        Returns:
+            `Any`: The output produced by the source model, matching what the original model would return for the given
+            inputs.
+        """
         name = self._single_component()
         runner = self.runners[name]
         traced_kwargs = runner.metadata.kwargs
@@ -260,6 +303,9 @@ class ExportedModel(PushToHubMixin):
             runner_kwargs (*optional*):
                 The backend's runner options, as for [`~ExportedModel.to`]: `providers` and `session_options` for
                 ONNX Runtime, `config` and `torch_threads` for OpenVINO.
+
+        Returns:
+            `ExportedModel`: An `ExportedModel` instance with its programs loaded on the backend's runtime.
         """
         from .auto import EXPORT_BACKENDS, get_exporter_class, get_runner_class
 
@@ -396,19 +442,46 @@ class HfExporter(ABC):
     @classmethod
     @abstractmethod
     def save_program(cls, program: Any, path: str | Path) -> None:
-        """Write one program returned by [`~HfExporter.export_program`] to `path`, in the backend's file format."""
+        """Write one program returned by [`~HfExporter.export_program`] to `path`, in the backend's file format.
+
+        Args:
+            program (`Any`):
+                The backend-specific program object returned by [`~HfExporter.export_program`], which contains the
+                traced computation graph and associated metadata.
+            path (`str | Path`):
+                The destination file path where the program will be saved, provided as either a string or a `Path`
+                object.
+        """
 
     @classmethod
     @abstractmethod
     def load_program(cls, path: str | Path) -> Any:
         """Read back a program written by [`~HfExporter.save_program`]. It can differ from what
         [`~HfExporter.export_program`] returned: a runtime `Program` for ExecuTorch, whose `ExecutorchProgramManager`
-        can't be rebuilt from the file."""
+        can't be rebuilt from the file.
+
+        Args:
+            path (`str | Path`):
+                The file path to the program written by [`~HfExporter.save_program`].
+
+        Returns:
+            `Any`: The loaded program object, which may differ from the original export output depending on the backend
+            format.
+        """
 
     @classmethod
     def program_files(cls, filename: str) -> list[str]:
         """The files [`~HfExporter.save_program`] writes for a program saved as `filename`: the file itself, plus
-        any the format keeps beside it (weights, external data)."""
+        any the format keeps beside it (weights, external data).
+
+        Args:
+            filename (`str`):
+                The name of the primary file representing the saved program.
+
+        Returns:
+            `list[str]`: A list containing the primary filename and any additional files (such as weights or external
+            data) required by the format.
+        """
         return [filename]
 
     def _export_component(self, model, sample_inputs, config: ExportConfigMixin | dict[str, Any]) -> ExportedComponent:
@@ -430,6 +503,16 @@ class HfExporter(ABC):
         Export the model as one graph.
 
         Takes the same **forward** kwargs as [`~HfExporter.export_program`].
+
+        Args:
+            model (`PreTrainedModel`):
+                The `PreTrainedModel` instance to be exported, which must support forward passes with the given inputs.
+            sample_inputs (`MutableMapping[str, torch.Tensor | Cache]`):
+                A mapping of input names to tensors or cache objects representing the forward kwargs passed to the
+                model during tracing.
+            config (`ExportConfigMixin | dict[str, Any]`):
+                Backend-specific configuration either as an `ExportConfigMixin` instance or a dictionary that will be
+                converted to one.
 
         Returns:
             [`ExportedModel`]: A single `"model"` component; the backend's program is `.program`, and

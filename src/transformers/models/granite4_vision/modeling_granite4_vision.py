@@ -782,6 +782,23 @@ class Granite4VisionModel(Granite4VisionPreTrainedModel):
         Reshape, unpad and then pack each image_feature into a single image_features tensor containing all visual vectors.
 
         Overrides the parent to apply downsample_rate to height/width calculations.
+
+        Args:
+            image_features (`Any`):
+                A list of tensors containing the raw image features to be processed and packed together.
+            image_sizes (`Any`):
+                A tensor specifying the actual height and width dimensions for each corresponding image in the input
+                list.
+            vision_feature_select_strategy (`Any`):
+                A string indicating the strategy used to select vision features, which influences shape validation
+                logic.
+            image_newline (`Any`, *optional*):
+                An optional parameter representing a newline token vector that can be concatenated to the image
+                features.
+
+        Returns:
+            `List[torch.Tensor]`: A list of tensors where each tensor contains the reshaped, unpadded, and packed
+            visual vectors for the corresponding input image.
         """
         new_image_features = []
         for image_idx, image_feature in enumerate(image_features):
@@ -931,6 +948,19 @@ class Granite4VisionModel(Granite4VisionPreTrainedModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The input token IDs tensor. If provided, it is used to identify placeholder tokens by comparing them
+                against the configured image token ID.
+            inputs_embeds (`torch.Tensor`):
+                The input embeddings tensor. This is used if `input_ids` is not provided to generate a mask based on
+                the embedding corresponding to the image token ID.
+            image_features (`torch.Tensor`):
+                The tensor containing the multimodal image features extracted from the vision tower.
+
+        Returns:
+            `torch.Tensor`: A boolean mask indicating which positions in the input correspond to image placeholders.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(

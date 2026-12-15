@@ -375,10 +375,26 @@ class Qwen4ForConditionalGeneration(Qwen3_5ForConditionalGeneration):
 
 
 class Qwen4TextForSequenceClassification(Qwen3_5TextForSequenceClassification):
+    """
+    Qwen4TextForSequenceClassification is a model class for sequence classification using Qwen4Text.
+
+    Args:
+        config (`Qwen4TextConfig`):
+            The configuration object that defines the model architecture and parameters.
+    """
+
     pass
 
 
 class Qwen4ForSequenceClassification(Qwen3_5ForSequenceClassification):
+    """
+    Qwen4ForSequenceClassification is a model class for sequence classification tasks using the Qwen4 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     input_modalities = ("image", "video", "text")
 
 

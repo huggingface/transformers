@@ -462,11 +462,23 @@ class PhiForCausalLM(PhiPreTrainedModel, GenerationMixin):
 
 
 class PhiForSequenceClassification(GenericForSequenceClassification, PhiPreTrainedModel):
-    pass
+    """
+    A model for sequence classification tasks using the Phi architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 class PhiForTokenClassification(GenericForTokenClassification, PhiPreTrainedModel):
-    pass
+    """
+    PhiForTokenClassification is a model class for token classification using the Phi architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 __all__ = [

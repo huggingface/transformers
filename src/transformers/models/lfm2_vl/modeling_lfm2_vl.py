@@ -346,6 +346,46 @@ class Lfm2VlForConditionalGeneration(Lfm2VlPreTrainedModel, GenerationMixin):
             config.vocab_size]` or -100 (see `input_ids` docstring). Tokens with indices set to `-100` are ignored
             (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
 
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                The tokenized input sequence as a tensor of shape (batch_size, sequence_length), or None if using pre-
+                computed embeddings.
+            pixel_values (`torch.Tensor`, *optional*):
+                The input image tensors as a tensor of shape (batch_size, channels, height, width), or None if no
+                images are provided.
+            spatial_shapes (`torch.Tensor`, *optional*):
+                The spatial shapes of the input images as a tensor of shape (batch_size, 2), or None if not required.
+            pixel_attention_mask (`torch.Tensor`, *optional*):
+                The pixel attention mask for the input images as a tensor of shape (batch_size, height, width), or None
+                if not needed.
+            attention_mask (`torch.Tensor`, *optional*):
+                The attention mask for the input token sequence as a tensor, or None if the default behavior is used.
+            position_ids (`torch.LongTensor`, *optional*):
+                The position indices for the input sequence as a tensor of type LongTensor, or None if default
+                positions are assumed.
+            cache (`Cache`, *optional*):
+                The cache object containing past key values for efficient autoregressive generation, replacing the
+                deprecated `past_key_values` argument.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Pre-computed input embeddings as a tensor, which can be used instead of providing raw `input_ids`.
+            labels (`torch.LongTensor`, *optional*):
+                The target labels for computing the masked language modeling loss as a tensor of shape (batch_size,
+                sequence_length), where -100 indicates tokens to ignore.
+            use_cache (`bool`, *optional*):
+                A boolean flag indicating whether to use the cache during generation, or None to rely on the default
+                setting.
+            logits_to_keep (`int | torch.Tensor`, *optional*, defaults to 0):
+                An integer or tensor specifying how many logits to retain from the output, useful for memory
+                optimization during generation.
+            mm_encoder_outputs (`dict[str, BaseModelOutputWithPooling]`, *optional*):
+                A dictionary containing outputs from the multimodal encoder, or None if the internal model handles this
+                automatically.
+
+        Returns:
+            `tuple | Lfm2VlCausalLMOutputWithPast`: An instance of Lfm2VlCausalLMOutputWithPast containing the computed
+            loss, logits, cache, hidden states, attentions, and image outputs, or a tuple if configured to return
+            multiple values.
+
         Example:
 
         ```python
@@ -387,7 +427,8 @@ class Lfm2VlForConditionalGeneration(Lfm2VlPreTrainedModel, GenerationMixin):
         >>> outputs = model.generate(**inputs, max_new_tokens=45)
         >>> processor.batch_decode(outputs, skip_special_tokens=True)[0]
         'This image depicts a vibrant street scene in what appears to be a Chinatown or similar cultural area. The focal point is a large red stop sign with white lettering, mounted on a pole.'
-        ```"""
+        ```
+        """
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,

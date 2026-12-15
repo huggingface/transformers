@@ -383,6 +383,9 @@ class NougatTokenizer(TokenizersBackend):
 
         merges (`str` or `list`, *optional*):
             Custom merges list. If not provided, merges are loaded from merges_file.
+        errors (`str`, *optional*, defaults to `"replace"`):
+            The error handling scheme to use when encoding sequences that contain tokens not in the vocabulary. The
+            default value is `replace`.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES

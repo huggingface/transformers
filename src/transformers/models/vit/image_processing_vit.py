@@ -18,6 +18,10 @@ from ...image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD, PILIma
 
 
 class ViTImageProcessor(TorchvisionBackend):
+    """
+    A processor for Vision Transformer models that resizes, rescales, and normalizes images.
+    """
+
     resample = PILImageResampling.BILINEAR
     image_mean = IMAGENET_STANDARD_MEAN
     image_std = IMAGENET_STANDARD_STD

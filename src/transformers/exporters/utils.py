@@ -528,6 +528,17 @@ def prepare_for_export(
     - Pre-computes data-dependent vision/audio kwargs registered via
       `@register_export_input_preparer` and writes them into `inputs`.
     - Casts input tensors to match the model's `dtype` / `device`.
+
+    Args:
+        model (`PreTrainedModel | torch.nn.Module`):
+            The pretrained model or torch.nn.Module instance that will be configured for export.
+        inputs (`MutableMapping[str, Any]`):
+            A mutable mapping containing the model inputs, which will be mutated in place to remove unsupported keys
+            and cast tensors.
+
+    Returns:
+        `tuple[PreTrainedModel | torch.nn.Module, MutableMapping[str, Any], dict[str, Any]]`: A tuple containing the
+        modified model, the modified inputs, and a dictionary of output flags extracted from the inputs.
     """
     # Strip label inputs — loss computation is not supported during export.
     for label_key in ("labels", "future_values"):
@@ -932,6 +943,18 @@ def decompose_prefill_decode(
     (ordinary decoding) and many (continuation-from-past, or a plain prefill when the cache is empty). Otherwise `decode` is the
     classic single-token decode.
 
+    Args:
+        model (`PreTrainedModel`):
+            The PreTrainedModel instance whose forward passes will be captured during generation.
+        inputs (`dict[str, Any]`):
+            A dictionary of input tensors passed to model.generate().
+        generation_config (`Any`, *optional*):
+            An optional configuration object forwarded to generate(); if None, the model's own generation config is
+            used.
+        multi_token_decode (`bool`, *optional*, defaults to `False`):
+            A boolean flag; when True, merges two consecutive decode steps into a single multi-token decode to keep the
+            query-sequence axis symbolic.
+
     Returns:
         `dict[str, tuple[torch.nn.Module, dict]]`:
         `{"prefill": (model, prefill_inputs), "decode": (model, decode_inputs)}`.
@@ -1031,6 +1054,13 @@ def is_multimodal(model: PreTrainedModel | torch.nn.Module) -> bool:
 
     A non-`PreTrainedModel` (e.g. a bare `nn.Module`) has no canonical `get_encoder`/`get_decoder`
     accessors and is trivially not multi-modal, so it short-circuits to `False`.
+
+    Args:
+        model (`PreTrainedModel | torch.nn.Module`):
+            The model to check, which can be either a PreTrainedModel or a torch.nn.Module.
+
+    Returns:
+        `bool`: True if the model is a PreTrainedModel with multimodal encoders and a language model, otherwise False.
     """
     return isinstance(model, PreTrainedModel) and bool(_find_multimodal_submodules(model))
 
@@ -1046,6 +1076,12 @@ def decompose_multimodal(model: PreTrainedModel, inputs: dict[str, Any]) -> dict
     independent export. The token-merge step (e.g. `masked_scatter` for multi-modal models)
     is intentionally left outside the exported graphs — it is the caller's responsibility
     to assemble `inputs_embeds` from the encoder outputs before running the decoder.
+
+    Args:
+        model (`PreTrainedModel`):
+            The `PreTrainedModel` instance containing the multi-modal submodules to be decomposed.
+        inputs (`dict[str, Any]`):
+            A dictionary of keyword arguments passed to the model's forward method.
 
     Returns:
         `dict[str, tuple[torch.nn.Module, dict]]`: One `name: (module, inputs)`

@@ -205,6 +205,19 @@ class MLukeTokenizer(TokenizersBackend):
 
             - `alpha`: Smoothing parameter for unigram sampling, and dropout probability of merge operations for
               BPE-dropout.
+        entity_unk_token (`str`, *optional*, defaults to `"[UNK]"`):
+            The special token used to represent an unknown entity in the vocabulary.
+        entity_pad_token (`str`, *optional*, defaults to `"[PAD]"`):
+            The special token used to pad entity sequences when batching.
+        entity_mask_token (`str`, *optional*, defaults to `"[MASK]"`):
+            The special token used to mask values during masked language modeling training for entities.
+        entity_mask2_token (`str`, *optional*, defaults to `"[MASK2]"`):
+            A second special token used for masking, distinct from the primary entity mask token.
+        vocab (`str | dict | list`, *optional*):
+            Path to the vocabulary file or a dictionary/list of tokens and scores to build the tokenizer's vocabulary.
+        entity_vocab (`str | dict | list`, *optional*):
+            Path to the entity vocabulary file or a dictionary/list of entity tokens and IDs to configure entity-
+            specific tokens.
 
     Attributes:
         sp_model (`SentencePieceProcessor`):
@@ -1703,6 +1716,16 @@ class MLukeTokenizer(TokenizersBackend):
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
         """
         Save only the entity vocabulary file. The tokenizer.json is saved by the parent TokenizersBackend.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary file should be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix for the filename of the vocabulary file.
+
+        Returns:
+            `tuple[str]`: A tuple containing the path to the saved entity vocabulary file, or an empty tuple if the
+            save directory is invalid.
         """
         if not os.path.isdir(save_directory):
             logger.error(f"Vocabulary path ({save_directory}) should be a directory")

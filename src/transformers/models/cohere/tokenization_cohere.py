@@ -103,6 +103,16 @@ class CohereTokenizer(TokenizersBackend):
             Custom vocabulary dictionary. If not provided, vocabulary is loaded from vocab_file.
         merges (`str` or `list[str]`, *optional*):
             Custom merges list. If not provided, merges are loaded from `merges_file`.
+        errors (`str`, *optional*, defaults to `"replace"`):
+            The error handling strategy for decoding errors, defaulting to 'replace'.
+        pad_token (`str`, *optional*, defaults to `"<PAD>"`):
+            The padding token used when sequences are padded to the maximum length.
+        cls_token (`str`, *optional*, defaults to `"<CLS>"`):
+            The classification token used for sequence classification tasks.
+        sep_token (`str`, *optional*, defaults to `"<SEP>"`):
+            The separator token used to separate segments within a sequence.
+        mask_token (`str`, *optional*, defaults to `"<MASK_TOKEN>"`):
+            The mask token used to represent masked positions in the input sequence.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES

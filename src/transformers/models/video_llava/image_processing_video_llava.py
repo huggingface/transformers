@@ -247,6 +247,13 @@ class VideoLlavaImageProcessor(BaseImageProcessor):
                 - `"channels_first"` or `ChannelDimension.FIRST`: image in (num_channels, height, width) format.
                 - `"channels_last"` or `ChannelDimension.LAST`: image in (height, width, num_channels) format.
                 - `"none"` or `ChannelDimension.NONE`: image in (height, width) format.
+            return_legacy_image_output (`bool`, *optional*, defaults to `True`):
+                If set to `True`, returns a dictionary containing the key `pixel_values_images` instead of
+                `pixel_values`. If set to `False`, returns a dictionary with the key `pixel_values`.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the preprocessed images under either the
+            `pixel_values_images` or `pixel_values` key depending on the value of `return_legacy_image_output`.
         """
         do_resize = do_resize if do_resize is not None else self.do_resize
         size = size if size is not None else self.size

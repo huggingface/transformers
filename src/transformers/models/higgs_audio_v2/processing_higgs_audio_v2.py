@@ -130,6 +130,24 @@ class HiggsAudioV2Processor(ProcessorMixin):
         output_labels: bool | None = False,
         **kwargs: Unpack[ProcessingKwargs],
     ):
+        """
+        Call the Higgs Audio processor to tokenize text and audio inputs, validate their alignment, and return a
+        batched feature dictionary.
+
+        Args:
+            text (`TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput]`, *optional*):
+                The input text to be tokenized, which can be a single string, a list of strings, or `None` if no text
+                is provided.
+            audio (`AudioInput`, *optional*):
+                The input audio data to be processed, which can be a single audio object, a list of audio objects, or
+                `None` if no audio is provided.
+            output_labels (`bool | None`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to generate label tensors for training by masking special tokens.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing tokenized text, optional audio input IDs and masks, and
+            optionally label tensors.
+        """
         output_kwargs = self._merge_kwargs(
             tokenizer_init_kwargs=self.tokenizer.init_kwargs,
             **kwargs,
@@ -281,6 +299,17 @@ class HiggsAudioV2Processor(ProcessorMixin):
         return audios
 
     def decode(self, audio_input_ids):
+        """
+        Decode the audio input IDs for a single sample into its corresponding text representation.
+
+        Args:
+            audio_input_ids (`torch.Tensor`):
+                The audio input IDs tensor containing the encoded audio data to be decoded, which must have exactly one
+                sample along the first dimension.
+
+        Returns:
+            `str`: The decoded text string corresponding to the provided audio input IDs.
+        """
         if audio_input_ids.shape[0] != 1:
             raise ValueError(
                 f"Expecting a single output to be decoded but received {audio_input_ids.shape[0]} samples instead."

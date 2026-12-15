@@ -69,6 +69,29 @@ class PeAudioFeatureExtractor(SequenceFeatureExtractor):
         return_tensors: str | TensorType | None = None,
         sampling_rate: int | None = None,
     ) -> BatchFeature:
+        """
+        Call the PeAudioFeatureExtractor to extract features from raw audio inputs.
+
+        Args:
+            raw_audio (`np.ndarray | list[float] | list[np.ndarray] | list[list[float]] | str | list[str]`):
+                The input audio data, which can be a single waveform, a list of waveforms, file paths, or batched
+                arrays.
+            padding (`bool | str | PaddingStrategy`, *optional*):
+                A boolean, string, or PaddingStrategy indicating whether to pad the inputs to a uniform length.
+            truncation (`bool | None`, *optional*, defaults to `False`):
+                A boolean indicating whether to truncate inputs that exceed the maximum length.
+            max_length (`int`, *optional*):
+                The maximum length to use for padding or truncating the audio inputs.
+            return_tensors (`str | TensorType`, *optional*):
+                The type of tensor to return, such as 'pt' for PyTorch or 'tf' for TensorFlow.
+            sampling_rate (`int`, *optional*):
+                The sampling rate of the input audio, used to validate compatibility with the extractor's
+                configuration.
+
+        Returns:
+            `BatchFeature`: A BatchFeature dictionary containing the processed and padded audio inputs ready for model
+            inference.
+        """
         from_file = False
         if isinstance(raw_audio, str):
             raw_audio = [raw_audio]

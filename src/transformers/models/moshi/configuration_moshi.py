@@ -203,6 +203,11 @@ class MoshiConfig(PreTrainedConfig):
         r"""
         Instantiate a [`MoshiConfig`] (or a derived class) from an audio encoder configuration.
 
+        Args:
+            audio_encoder_config (`PreTrainedConfig`):
+                A PreTrainedConfig object representing the audio encoder, which is converted to a dictionary before
+                being passed to the class initializer.
+
         Returns:
             [`MoshiConfig`]: An instance of a configuration object
         """

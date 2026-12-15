@@ -91,7 +91,13 @@ class TvpImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[TvpImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Preprocesses video frames by resizing so the longest edge is 448 with bilinear interpolation, center-cropping
+        to 448x448, rescaling by `1/255`, padding to 448x448, normalizing with mean and std of 0.5 per channel, and
+        flipping the channel order.
+        """
+    )
     def preprocess(
         self,
         videos: ImageInput | list[ImageInput] | list[list[ImageInput]],

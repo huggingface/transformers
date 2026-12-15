@@ -50,7 +50,13 @@ class NeoMMEProcessor(ProcessorMixin):
         self.image_token_id = tokenizer.image_token_id
         super().__init__(image_processor, tokenizer, chat_template=chat_template, **kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes text and processes images into `pixel_values`, and when a retrieval task is set, verifies each non-
+        padded sequence keeps its leading task token and all query mask tokens. Image inputs also get two-axis
+        `position_ids` covering text positions and image grid rows/columns.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,
@@ -58,16 +64,6 @@ class NeoMMEProcessor(ProcessorMixin):
         **kwargs: Unpack[ProcessingKwargs],
     ) -> BatchFeature:
         r"""
-        Tokenize text or process images. Depending on the downstream task, inputs must first be formatted with
-        [`~NeoMMEProcessor.apply_chat_template`].
-
-        - Text inputs are tokenized as provided. For masked language modeling, prepend the document token
-          (`tokenizer.document_token`) manually. For retrieval, use [`~NeoMMEProcessor.apply_chat_template`]
-          instead.
-        - Image inputs always receive the complete document-page token formatting (the `<doc>` prefix followed
-          by the `<img>` patch grid with `<row>` markers). For retrieval, use
-          `apply_chat_template(..., task="document")` instead.
-
         Returns:
             A [`BatchFeature`] with `input_ids` and `attention_mask`. Image inputs also return `position_ids`,
             and `pixel_values`.
@@ -145,6 +141,23 @@ class NeoMMEProcessor(ProcessorMixin):
 
         When `tokenize=True`, image content must include an image, URL, path, or base64 value. Pass processing
         options such as `max_length` or `max_side` through `processor_kwargs`.
+
+        Args:
+            conversation (`list[dict[str, str]] | list[list[dict[str, str]]]`):
+                A list of dictionaries or nested lists containing role and content keys that define the chat history to
+                be formatted.
+            chat_template (`str`, *optional*):
+                An optional string specifying a custom template to use instead of the one stored in the processor.
+            task (`Literal[query, document]`, *optional*):
+                An optional literal string indicating whether the task is 'query' or 'document', which determines the
+                specific formatting applied.
+            processor_kwargs (`dict`, *optional*):
+                An optional dictionary of additional keyword arguments passed to the underlying processing logic, such
+                as length constraints.
+
+        Returns:
+            `str | BatchFeature`: The result of applying the chat template, which may be a formatted string or a
+            batched feature object depending on the `tokenize` argument.
         """
         if kwargs.get("return_assistant_tokens_mask"):
             raise ValueError("NeoMME retrieval templates do not support `return_assistant_tokens_mask`.")

@@ -352,6 +352,15 @@ class BarkPreTrainedModel(PreTrainedModel):
 
 # GPT2-like autoregressive model
 class BarkCausalModel(BarkPreTrainedModel, GenerationMixin):
+    """
+    BarkCausalModel is a causal language model class designed for the Bark audio generation architecture.
+
+    Args:
+        config (`BarkSubModelConfig`):
+            The configuration object that defines the model's hyperparameters such as vocabulary sizes, hidden
+            dimensions, and number of layers.
+    """
+
     config: BarkSubModelConfig
     output_modalities = ("audio",)
 

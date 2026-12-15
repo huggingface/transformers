@@ -270,7 +270,12 @@ class EomtImageProcessor(TorchvisionBackend):
         padded_images = torch.nn.functional.pad(images, padding, mode="constant", value=0.0)
         return padded_images
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images and any segmentation maps to 640x640 by default, rescales pixel values by `1/255`, and
+        normalizes with mean `[0.485, 0.456, 0.406]` and std `[0.229, 0.224, 0.225]`, returning a `BatchFeature`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,
@@ -585,7 +590,33 @@ class EomtImageProcessor(TorchvisionBackend):
         stuff_classes: list[int] | None = None,
         size: dict[str, int] | None = None,
     ):
-        """Post-processes model outputs into final panoptic segmentation prediction."""
+        """Post-processes model outputs into final panoptic segmentation prediction.
+
+        Args:
+            outputs (`Any`):
+                The model outputs containing `masks_queries_logits` and `class_queries_logits` tensors used to derive
+                the segmentation results.
+            target_sizes (`list[tuple[int, int]]`):
+                A list of tuples specifying the original height and width for each image in the batch to resize the
+                masks accordingly.
+            threshold (`float`, *optional*, defaults to 0.8):
+                A float value representing the minimum score threshold to keep an object instance during post-
+                processing.
+            mask_threshold (`float`, *optional*, defaults to 0.5):
+                A float value used to binarize mask probabilities when computing distinct segments.
+            overlap_mask_area_threshold (`float`, *optional*, defaults to 0.8):
+                A float value defining the minimum overlap area ratio required to merge overlapping segments.
+            stuff_classes (`list[int]`, *optional*):
+                An optional list of class indices that represent 'stuff' classes, which are treated differently from
+                object classes.
+            size (`dict[str, int]`, *optional*):
+                An optional dictionary specifying the target size for resizing; if not provided, the processor's
+                default size is used.
+
+        Returns:
+            `list[dict]`: A list of dictionaries where each dictionary contains a `segmentation` tensor and a
+            `segments_info` list describing the detected objects or stuff regions.
+        """
 
         size = size if size is not None else self.size
 
@@ -640,7 +671,24 @@ class EomtImageProcessor(TorchvisionBackend):
         threshold: float = 0.8,
         size: dict[str, int] | None = None,
     ):
-        """Post-processes model outputs into Instance Segmentation Predictions."""
+        """Post-processes model outputs into Instance Segmentation Predictions.
+
+        Args:
+            outputs (`Any`):
+                The model outputs containing `masks_queries_logits` and `class_queries_logits` tensors used to compute
+                predictions.
+            target_sizes (`list[tuple[int, int]]`):
+                A list of tuples representing the original height and width for each image in the batch.
+            threshold (`float`, *optional*, defaults to 0.8):
+                A float value used as a score threshold; instances with scores below this value are ignored.
+            size (`dict[str, int]`, *optional*):
+                An optional dictionary specifying the target size for interpolation; if not provided, the processor's
+                default size is used.
+
+        Returns:
+            `list[dict]`: A list of dictionaries where each dictionary contains a `segmentation` tensor and a
+            `segments_info` list describing detected instances.
+        """
 
         size = size if size is not None else self.size
 

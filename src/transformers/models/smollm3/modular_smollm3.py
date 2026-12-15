@@ -208,14 +208,38 @@ class SmolLM3ForCausalLM(LlamaForCausalLM):
 
 
 class SmolLM3ForSequenceClassification(LlamaForSequenceClassification):
+    """
+    SmolLM3ForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing the model parameters and settings.
+    """
+
     pass
 
 
 class SmolLM3ForTokenClassification(LlamaForTokenClassification):
+    """
+    SmolLM3ForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     pass
 
 
 class SmolLM3ForQuestionAnswering(LlamaForQuestionAnswering):
+    """
+    A model for question answering using the SmolLM3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

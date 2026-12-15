@@ -25,7 +25,13 @@ class LayoutLMv2Processor(ProcessorMixin):
     def __init__(self, image_processor=None, tokenizer=None, **kwargs):
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Applies the image processor to the images (running OCR when `apply_ocr` is enabled) and the tokenizer to the
+        text or OCR words along with their bounding boxes and word labels, then adds the pixel values to the encoding
+        as `image`, mapping each overflowing sample back to its original image.
+        """
+    )
     def __call__(
         self,
         images,

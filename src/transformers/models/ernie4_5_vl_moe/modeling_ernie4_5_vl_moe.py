@@ -961,6 +961,16 @@ class Ernie4_5_VLMoeVisionMLP(nn.Module):
 
 
 class Ernie4_5_VLMoeVariableResolutionResamplerModel(nn.Module):
+    """
+    Ernie4_5_VLMoeVariableResolutionResamplerModel is a neural network module that resamples vision features to align
+    with text dimensions.
+
+    Args:
+        config (`Ernie4_5_VLMoeConfig`):
+            An instance of Ernie4_5_VLMoeConfig that provides configuration values for the model's input and output
+            dimensions, spatial merge size, and temporal merge size.
+    """
+
     def __init__(self, config: Ernie4_5_VLMoeConfig):
         super().__init__()
         self.config = config
@@ -1047,6 +1057,20 @@ class Ernie4_5_VLMoeVariableResolutionResamplerModel(nn.Module):
     def forward(self, hidden_states, grid_thw):
         # image spatial
         # reshape imitates convolution via linear projection
+        """
+        Call this function to process hidden states through spatial and temporal linear projections, followed by a
+        final MLP and normalization.
+
+        Args:
+            hidden_states (`Any`):
+                The input tensor containing the hidden states to be processed.
+            grid_thw (`Any`):
+                A tensor defining the grid structure (time, height, width) used for temporal slicing operations.
+
+        Returns:
+            `torch.Tensor`: The processed hidden states after passing through the spatial linear layer, temporal
+            slicing, temporal linear layer, final MLP, and normalization.
+        """
         hidden_states = hidden_states.reshape([-1, hidden_states.shape[-1] * (self.spatial_merge_size**2)])
         hidden_states = self.spatial_linear(hidden_states)
 
@@ -1524,9 +1548,18 @@ def load_balancing_loss_func(
 
 
 class Ernie4_5_VLMoeForConditionalGeneration(Ernie4_5_VLMoePreTrainedModel, GenerationMixin):
+    """
+    Ernie4_5_VLMoeForConditionalGeneration is a model class for conditional generation using the Ernie 4.5 V Mixture of
+    Experts architecture.
+
+    Args:
+        config (`Ernie4_5_VLMoeConfig`):
+            The configuration object that defines the model's parameters and architecture.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     def __init__(self, config: Ernie4_5_VLMoeConfig):

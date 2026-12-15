@@ -550,6 +550,15 @@ class OlmoHybridPreTrainedModel(Qwen3NextPreTrainedModel):
 
 
 class OlmoHybridModel(Qwen3NextModel):
+    """
+    OlmoHybridModel is a model class that implements the hybrid attention mechanism for the Olmo architecture.
+
+    Args:
+        config (`OlmoHybridConfig`):
+            The configuration object containing all necessary parameters to initialize the model's embedding, layers,
+            and normalization components.
+    """
+
     def __init__(self, config: OlmoHybridConfig):
         super().__init__(config)
         self.layers = nn.ModuleList(
@@ -582,6 +591,29 @@ class OlmoHybridModel(Qwen3NextModel):
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPast:
+        """
+        Call this function to run the forward pass of the `OlmoHybridModel`, which processes input embeddings through a
+        mixture of linear attention and standard attention layers.
+
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                The sequence of token IDs to be processed, or `None` if `inputs_embeds` is provided instead.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional tensor indicating which tokens are masked for attention calculations.
+            position_ids (`torch.LongTensor`, *optional*):
+                Optional positions for each token in the sequence; if not provided, they are generated based on the
+                current cache state.
+            cache (`Cache`, *optional*):
+                An optional cache object to store key and value states for efficient inference with past keys/values.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Pre-computed input embeddings to use instead of looking up tokens from `input_ids`.
+            use_cache (`bool`, *optional*):
+                A boolean flag indicating whether to enable caching of key and value states during the forward pass.
+
+        Returns:
+            `BaseModelOutputWithPast`: A `BaseModelOutputWithPast` object containing the final hidden states and an
+            optional cache of key and value states.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 

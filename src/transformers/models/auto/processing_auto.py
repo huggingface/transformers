@@ -197,6 +197,9 @@ class AutoProcessor:
 
         </Tip>
 
+        Returns:
+            `Processor instance`: An instantiated processor class object configured for the specified pretrained model.
+
         Examples:
 
         ```python
@@ -207,7 +210,8 @@ class AutoProcessor:
 
         >>> # If processor files are in a directory (e.g. processor was saved using *save_pretrained('./test/saved_model/')*)
         >>> # processor = AutoProcessor.from_pretrained("./test/saved_model/")
-        ```"""
+        ```
+        """
         config = kwargs.pop("config", None)
         trust_remote_code = kwargs.pop("trust_remote_code", None)
         kwargs["_from_auto"] = True
@@ -393,6 +397,9 @@ class AutoProcessor:
             config_class ([`PreTrainedConfig`]):
                 The configuration corresponding to the model to register.
             processor_class ([`ProcessorMixin`]): The processor to register.
+            exist_ok (`bool`, *optional*, defaults to `False`):
+                If `False`, raises an error when trying to register a processor that is already registered for the
+                given config class. If `True`, overwrites the existing registration without raising an error.
         """
         PROCESSOR_MAPPING.register(config_class, processor_class, exist_ok=exist_ok)
 

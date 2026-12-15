@@ -77,6 +77,13 @@ class SpeechEncoderDecoderConfig(PreTrainedConfig):
         Instantiate a [`SpeechEncoderDecoderConfig`] (or a derived class) from a pre-trained encoder model
         configuration and decoder model configuration.
 
+        Args:
+            encoder_config (`PreTrainedConfig`):
+                The configuration object of the pre-trained encoder model.
+            decoder_config (`PreTrainedConfig`):
+                The configuration object of the pre-trained decoder model, which is modified to set `is_decoder` and
+                `add_cross_attention` to True.
+
         Returns:
             [`SpeechEncoderDecoderConfig`]: An instance of a configuration object
         """

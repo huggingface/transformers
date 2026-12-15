@@ -256,6 +256,10 @@ class Gemma4AudioFeatureExtractor(SequenceFeatureExtractor):
                 The type of tensors to return (e.g., NumPy, or Torch).
             return_attention_mask (`bool`, *optional*, defaults to `True`):
                 Whether to return the attention mask for the generated MEL spectrograms.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` containing the generated MEL spectrograms and their corresponding
+            attention masks.
         """
 
         is_batched_numpy = isinstance(raw_speech, np.ndarray) and len(raw_speech.shape) > 1

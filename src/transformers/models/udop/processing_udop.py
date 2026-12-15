@@ -70,7 +70,13 @@ class UdopProcessor(ProcessorMixin):
     def __init__(self, image_processor, tokenizer):
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Feeds images through the image processor (OCR-extracting words and boxes if `apply_ocr` is on), then tokenizes
+        text with word-level boxes normalized to [0, 1000], using OCR words as text or text pair, and returns image
+        features with the encodings; with `text_target`, tokenizes targets only.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

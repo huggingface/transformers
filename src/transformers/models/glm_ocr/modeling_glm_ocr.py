@@ -558,6 +558,14 @@ class GlmOcrVisionRotaryEmbedding(nn.Module):
 
 
 class GlmOcrVisionModel(GlmOcrPreTrainedModel):
+    """
+    GlmOcrVisionModel is a model class for the GLM-Ocr vision architecture.
+
+    Args:
+        config (`GlmOcrVisionConfig`):
+            The configuration object that defines the model's hyperparameters and dimensions.
+    """
+
     config: GlmOcrVisionConfig
     input_modalities = ("image", "video")
     _no_split_modules = ["GlmOcrVisionBlock"]
@@ -1174,9 +1182,18 @@ class GlmOcrModel(GlmOcrPreTrainedModel):
 
 
 class GlmOcrForConditionalGeneration(GlmOcrPreTrainedModel, GenerationMixin):
+    """
+    GlmOcrForConditionalGeneration is a model for conditional generation using the GLM OCR architecture.
+
+    Args:
+        config (`GlmOcrConfig`):
+            A `GlmOcrConfig` instance that provides the configuration parameters for the model, including hidden size
+            and vocabulary size.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     def __init__(self, config: GlmOcrConfig):

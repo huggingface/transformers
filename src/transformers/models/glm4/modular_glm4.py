@@ -114,10 +114,26 @@ class Glm4ForCausalLM(GlmForCausalLM):
 
 
 class Glm4ForSequenceClassification(GlmForSequenceClassification):
+    """
+    Glm4ForSequenceClassification is a model class for sequence classification tasks using the GLM-4 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class Glm4ForTokenClassification(GlmForTokenClassification):
+    """
+    Glm4ForTokenClassification is a model class for token classification tasks using the GLM-4 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

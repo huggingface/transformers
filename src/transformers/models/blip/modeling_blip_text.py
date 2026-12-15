@@ -467,6 +467,13 @@ class BlipTextModel(BlipTextPreTrainedModel):
     all you need](https://huggingface.co/papers/1706.03762) by Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit,
     Llion Jones, Aidan N. Gomez, Lukasz Kaiser and Illia Polosukhin. argument and `is_decoder` set to `True`; an
     `encoder_hidden_states` is then expected as an input to the forward pass.
+
+    Args:
+        config ([`BlipTextConfig`]):
+            Model configuration class with all the parameters of the model. Set `is_decoder=True` to use the model as
+            a decoder.
+        add_pooling_layer (`bool`, *optional*, defaults to `True`):
+            If set to `True`, a pooling layer is added to the model; otherwise, it remains `None`.
     """
 
     def __init__(self, config: BlipTextConfig, add_pooling_layer=True):
@@ -519,6 +526,35 @@ class BlipTextModel(BlipTextPreTrainedModel):
         use_cache (`bool`, *optional*):
             If set to `True`, `cache` key value states are returned and can be used to speed up decoding (see
             `cache`).
+
+        Args:
+            input_ids (`torch.Tensor`, *optional*):
+                Optional tensor of token indices to be processed by the model's input embeddings layer.
+            attention_mask (`torch.Tensor`, *optional*):
+                Optional tensor indicating which tokens are masked (0) or active (1) for attention calculations.
+            position_ids (`torch.Tensor`, *optional*):
+                Optional tensor specifying the position of each token in the sequence for positional encoding.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Optional tensor of pre-computed input embeddings as an alternative to `input_ids`.
+            encoder_embeds (`torch.Tensor`, *optional*):
+                Optional tensor of pre-computed encoder embeddings to bypass the standard embedding layer.
+            encoder_hidden_states (`torch.Tensor`, *optional*):
+                Optional tensor containing hidden states from a previous encoder, used for cross-attention when the
+                model acts as a decoder.
+            encoder_attention_mask (`torch.Tensor`, *optional*):
+                Optional mask applied to the encoder inputs to control attention during cross-attention operations.
+            cache (`Cache`, *optional*):
+                Optional cache object storing precomputed key and value states to accelerate decoding processes.
+            use_cache (`bool`, *optional*):
+                Boolean flag indicating whether to return and utilize cached key-value states for faster subsequent
+                decoding steps.
+            is_decoder (`bool | None`, *optional*, defaults to `False`):
+                Boolean flag determining if the model should operate in decoder mode, enabling causal masking and
+                cross-attention.
+
+        Returns:
+            `BaseModelOutputWithPoolingAndCrossAttentions`: A `BaseModelOutputWithPoolingAndCrossAttentions` object
+            containing the last hidden state, pooled output, cache, hidden states, attentions, and cross-attentions.
         """
         if not is_decoder:
             use_cache = False
@@ -584,6 +620,15 @@ class BlipTextModel(BlipTextPreTrainedModel):
 
 # Adapted from https://github.com/salesforce/BLIP/blob/main/models/med.py#L811
 class BlipTextLMHeadModel(BlipTextPreTrainedModel, GenerationMixin):
+    """
+    BlipTextLMHeadModel is a model class that combines a BERT encoder with a language modeling head for text
+    generation.
+
+    Args:
+        config (`BlipTextConfig`):
+            A configuration object of type `BlipTextConfig` used to initialize the model's architecture and parameters.
+    """
+
     _tied_weights_keys = {
         "cls.predictions.decoder.bias": "cls.predictions.bias",
         "cls.predictions.decoder.weight": "bert.embeddings.word_embeddings.weight",
@@ -651,6 +696,44 @@ class BlipTextLMHeadModel(BlipTextPreTrainedModel, GenerationMixin):
         use_cache (`bool`, *optional*):
             If set to `True`, `cache` key value states are returned and can be used to speed up decoding (see
             `cache`).
+
+        Args:
+            input_ids (`torch.Tensor`, *optional*):
+                Optional tensor of input token indices. If `inputs_embeds` is provided, this argument is ignored.
+            attention_mask (`torch.Tensor`, *optional*):
+                Optional tensor indicating which tokens are attention targets, where 1 means not masked and 0 means
+                masked.
+            position_ids (`torch.Tensor`, *optional*):
+                Optional tensor specifying the position index for each token in the sequence.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Optional tensor of pre-computed embeddings to use instead of looking up embeddings from `input_ids`.
+            encoder_hidden_states (`torch.Tensor`, *optional*):
+                Optional tensor containing hidden states from an encoder used for cross-attention if the model is
+                configured as a decoder.
+            encoder_attention_mask (`torch.Tensor`, *optional*):
+                Optional mask for the encoder input to avoid performing attention on padding token indices during
+                cross-attention.
+            labels (`torch.Tensor`, *optional*):
+                Optional tensor of labels for computing the left-to-right language modeling loss; tokens with -100 are
+                ignored.
+            cache (`Cache`, *optional*):
+                Optional cache object containing precomputed key and value hidden states to speed up decoding.
+            use_cache (`bool`, *optional*):
+                Optional boolean flag to enable or disable caching of key and value states for faster decoding.
+            return_logits (`bool | None`, *optional*, defaults to `False`):
+                Optional boolean flag; if True, returns only the prediction scores without wrapping them in a loss
+                output object.
+            is_decoder (`bool | None`, *optional*, defaults to `True`):
+                Optional boolean flag indicating whether the model should be treated as a decoder, defaulting to True.
+            reduction (`str | None`, *optional*, defaults to `"mean"`):
+                Optional string specifying how to reduce the loss values across the batch, defaulting to 'mean'.
+            logits_to_keep (`int | torch.Tensor`, *optional*, defaults to 0):
+                Optional integer or tensor specifying the number of last logits to keep after slicing, defaulting to 0.
+
+        Returns:
+            `CausalLMOutputWithCrossAttentions`: An instance of `CausalLMOutputWithCrossAttentions` containing the loss
+            (if labels are provided), logits, cache, hidden states, attentions, and cross-attentions, or just the
+            logits if `return_logits` is True.
         """
         # `shift_labels` holds targets that the caller has already aligned with the logits (sequence/context
         # parallel training shifts before sharding), so pop it here rather than letting it reach the encoder.

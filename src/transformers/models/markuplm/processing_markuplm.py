@@ -28,7 +28,13 @@ class MarkupLMProcessor(ProcessorMixin):
     def __init__(self, feature_extractor, tokenizer):
         super().__init__(feature_extractor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Parses each HTML string into nodes and xpaths when `parse_html=True`, otherwise uses the provided nodes and
+        xpaths, then tokenizes the nodes (paired with a question as the first sequence when one is given) along with
+        their xpaths and node labels.
+        """
+    )
     def __call__(
         self,
         html_strings=None,

@@ -352,7 +352,13 @@ class VitPoseImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[VitPoseImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Crops a 256x192 patch around each bounding box via an affine transform by default (center and scale derived
+        with a `200.0` factor), yielding one image per box, then rescales by `1/255` and normalizes with mean `[0.485,
+        0.456, 0.406]` and std `[0.229, 0.224, 0.225]`, returned as `pixel_values`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

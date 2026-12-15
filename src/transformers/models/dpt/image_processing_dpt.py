@@ -132,7 +132,12 @@ class DPTImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[DPTImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images and any segmentation maps to 224x224 with bicubic interpolation, rescales pixel values by
+        `1/255`, and normalizes with mean and std `[0.5, 0.5, 0.5]`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

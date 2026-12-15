@@ -197,6 +197,10 @@ class WhisperTokenizer(TokenizersBackend):
             fine-tuning, with `"transcribe"` for speech recognition and `"translate"` for speech translation.
         predict_timestamps (`bool`, *optional*, defaults to `False`):
             Whether to omit the `<|notimestamps|>` token at the start of the sequence.
+        vocab (`str | dict[str, int]`, *optional*):
+            Path to the vocabulary file or a dictionary mapping tokens to IDs.
+        merges (`str | list`, *optional*):
+            Path to the merges file or a list of merge rules for the byte-pair encoding.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -539,6 +543,13 @@ class WhisperTokenizer(TokenizersBackend):
         """
         Normalize a given string using the `EnglishTextNormalizer` class, which performs commons transformation on
         english text.
+
+        Args:
+            text (`str`):
+                The input string that will be normalized using the configured English spelling normalizer.
+
+        Returns:
+            `str`: The normalized version of the input string.
         """
         normalizer = EnglishTextNormalizer(self.english_spelling_normalizer)
         return normalizer(text)
@@ -548,11 +559,33 @@ class WhisperTokenizer(TokenizersBackend):
         """
         Normalize a given string using the `BasicTextNormalizer` class, which performs commons transformation on
         multilingual text.
+
+        Args:
+            text (`str`):
+                The input string that will be normalized by the `BasicTextNormalizer` instance.
+            remove_diacritics (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether diacritics should be removed from the text during normalization.
+
+        Returns:
+            `str`: The normalized version of the input string after applying the specified transformations.
         """
         normalizer = BasicTextNormalizer(remove_diacritics=remove_diacritics)
         return normalizer(text)
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Saves the vocabulary, merges, and optional normalizer files to a directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary files will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix to add before the filenames of the saved files.
+
+        Returns:
+            `tuple[str]`: A tuple containing the paths to the saved vocab file, merge file, and normalizer file (if
+            applicable).
+        """
         if not os.path.isdir(save_directory):
             logger.error(f"Vocabulary path ({save_directory}) should be a directory")
             return

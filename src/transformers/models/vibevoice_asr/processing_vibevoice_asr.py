@@ -84,7 +84,13 @@ class VibeVoiceAsrProcessor(ProcessorMixin):
         self.audio_duration_token = audio_duration_token
         super().__init__(feature_extractor, tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Replaces each audio duration placeholder in the text with the matching audio's duration in seconds, then
+        tokenizes the text and extracts audio features into PyTorch tensors (`return_tensors='pt'` is required).
+        Optionally builds labels from `input_ids` with audio and padding tokens set to `-100`.
+        """
+    )
     def __call__(
         self,
         text: TextInput | list[TextInput],
@@ -243,6 +249,10 @@ class VibeVoiceAsrProcessor(ProcessorMixin):
                 - `"transcription_only"`: Return a list of extracted transcription strings.
 
                 `skip_special_tokens` is automatically enforced (hard-set) to `True` for `"parsed"` and `"transcription_only"`.
+
+        Returns:
+            `list`: A list of raw decoded strings, a list of lists of parsed speaker dictionaries with timestamps, or a
+            list of extracted transcription strings depending on the `return_format` argument.
         """
         return_types = ["raw", "parsed", "transcription_only"]
         if return_format not in return_types:

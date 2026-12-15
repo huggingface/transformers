@@ -158,6 +158,14 @@ def _get_feat_extract_output_lengths(input_lengths, n_window=50):
 
 
 class Qwen3OmniMoePreTrainedModelForConditionalGeneration(Qwen3OmniMoePreTrainedModel):
+    """
+    A pre-trained model for conditional generation supporting image, video, audio, and text modalities.
+
+    Args:
+        config (`PreTrainedConfig`):
+            The configuration object containing all necessary parameters to initialize the model.
+    """
+
     input_modalities = ("image", "video", "audio", "text")
 
     def get_llm_pos_ids_for_vision(
@@ -198,6 +206,9 @@ class Qwen3OmniMoePreTrainedModelForConditionalGeneration(Qwen3OmniMoePreTrained
                                 token index values.
             t_ntoken_per_chunk (`int`): Number of tokens per chunk (used as the chunk size threshold).
             remove_index (`int`) An index id to subtract from `token_indices` before chunking
+            tokens_per_chunk (`int`):
+                An integer representing the number of tokens per chunk, which serves as the threshold for determining
+                chunk boundaries.
 
         Returns:
             `list[tuple[int, int]]`: A list of tuples, each representing the start (inclusive)
@@ -1124,8 +1135,17 @@ class Qwen3OmniMoeVisionPatchEmbed(nn.Module):
 
 
 class Qwen3OmniMoeVisionEncoder(Qwen3OmniMoePreTrainedModel):
+    """
+    The Qwen3OmniMoeVisionEncoder class is the vision encoder model for the Qwen3VL architecture.
+
+    Args:
+        config (`Qwen3OmniMoeVisionConfig`):
+            A configuration object of type `Qwen3OmniMoeVisionConfig` that defines the model's hyperparameters.
+    """
+
     config: Qwen3OmniMoeVisionEncoderConfig
     input_modalities = ("image", "video")
+
     _can_record_outputs = {
         "router_logits": OutputRecorder(Qwen3OmniMoeTextTopKRouter, layer_name="mlp.gate", index=0),
         "hidden_states": Qwen3OmniMoeVisionBlock,
@@ -1177,6 +1197,10 @@ class Qwen3OmniMoeVisionEncoder(Qwen3OmniMoePreTrainedModel):
         self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
     ) -> tuple | BaseModelOutputWithDeepstackFeatures:
         """
+        Call this function to process visual inputs by embedding patches, applying positional and rotary embeddings,
+        running transformer blocks with optional deepstack feature extraction, and returning a tuple containing the
+        final hidden states, pooled output, and intermediate deepstack features.
+
         Args:
             hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
                 The final hidden states of the model.
@@ -2146,6 +2170,15 @@ def load_balancing_loss_func(
 class Qwen3OmniMoeThinkerForConditionalGeneration(
     Qwen3OmniMoePreTrainedModelForConditionalGeneration, GenerationMixin
 ):
+    """
+    Qwen3OmniMoeThinkerForConditionalGeneration is a multimodal model for conditional generation that supports text,
+    image, video, and audio inputs.
+
+    Args:
+        config (`Qwen3OmniMoeThinkerConfig`):
+            The configuration object of the model.
+    """
+
     config: Qwen3OmniMoeThinkerConfig
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
@@ -3849,6 +3882,17 @@ class Qwen3OmniMoeCode2WavDecoderResidualUnit(nn.Module):
 
 
 class Qwen3OmniMoeCode2WavDecoderBlock(Qwen3OmniMoePreTrainedModel):
+    """
+    A decoder block component for the Qwen3OmniMoe model that processes hidden states through upsampling and residual
+    units.
+
+    Args:
+        config (`Qwen3OmniMoeCode2WavConfig`):
+            The configuration object containing dimensions and upsample rates for the decoder layers.
+        layer_idx (`Any`):
+            The integer index of the current layer, used to calculate input and output dimensions.
+    """
+
     config: Qwen3OmniMoeCode2WavConfig
 
     def __init__(self, config: Qwen3OmniMoeCode2WavConfig, layer_idx):
@@ -3876,6 +3920,15 @@ class Qwen3OmniMoeCode2WavDecoderBlock(Qwen3OmniMoePreTrainedModel):
 
 
 class Qwen3OmniMoeCode2Wav(Qwen3OmniMoePreTrainedModel):
+    """
+    Qwen3OmniMoeCode2Wav is a model class that decodes discrete audio codes into waveform signals.
+
+    Args:
+        config (`Qwen3OmniMoeCode2WavConfig`):
+            A configuration object of type Qwen3OmniMoeCode2WavConfig that defines the model's architecture and
+            hyperparameters.
+    """
+
     input_modalities = ("audio",)
     config: Qwen3OmniMoeCode2WavConfig
 
@@ -3940,6 +3993,14 @@ class Qwen3OmniMoeCode2Wav(Qwen3OmniMoePreTrainedModel):
 
 
 class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, GenerationMixin):
+    """
+    A model for conditional generation supporting text and audio modalities.
+
+    Args:
+        config (`Qwen3OmniMoeConfig`):
+            The configuration object containing settings for the thinker, talker, and code2wav components.
+    """
+
     config: Qwen3OmniMoeConfig
     output_modalities = ("text", "audio")
 

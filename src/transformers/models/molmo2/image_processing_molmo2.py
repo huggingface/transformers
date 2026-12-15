@@ -350,7 +350,12 @@ class Molmo2ImageProcessor(TorchvisionBackend):
         # per image so the batch can later be restored to the original image order.
         return image_grid.expand(num_images, -1), patches, pooling_indices.unsqueeze(0).expand(num_images, -1, -1)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them to 378x378 with bilinear interpolation, rescales pixel values by `1/255`,
+        and normalizes them with mean and standard deviation of `0.5` per channel.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

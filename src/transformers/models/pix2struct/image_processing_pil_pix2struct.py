@@ -315,7 +315,12 @@ class Pix2StructImageProcessorPil(PilBackend):
         # Convert back to numpy
         return result.numpy()
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, renders the optional header text when `is_vqa` is `True`, and splits each image into up
+        to `2048` patches of height `16` and width `16`, with normalization on by default.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

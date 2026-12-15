@@ -245,10 +245,26 @@ class PhiForCausalLM(LlamaForCausalLM):
 
 
 class PhiForSequenceClassification(LlamaForSequenceClassification):
+    """
+    A model for sequence classification tasks using the Phi architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class PhiForTokenClassification(LlamaForTokenClassification):
+    """
+    PhiForTokenClassification is a model class for token classification using the Phi architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

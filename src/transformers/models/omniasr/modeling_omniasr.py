@@ -557,6 +557,12 @@ class OmniASRForConditionalGeneration(OmniASRPreTrainedModel, GenerationMixin):
         self.post_init()
 
     def get_audio_features(self, *args, **kwargs):
+        """
+        Call this method to extract audio features from the underlying OmniASR model.
+
+        Returns:
+            `Any`: The return value is whatever `self.model.get_audio_features` returns.
+        """
         return self.model.get_audio_features(*args, **kwargs)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")

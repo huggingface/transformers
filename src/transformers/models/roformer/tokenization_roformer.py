@@ -33,6 +33,27 @@ class RoFormerTokenizer(PreTrainedTokenizerFast):
     This tokenizer inherits from [`PreTrainedTokenizerFast`] which contains most of the main methods. Users should
     refer to this superclass for more information regarding those methods.
 
+    Args:
+        vocab (`dict[str, int]`, *optional*):
+            An optional dictionary mapping tokens to their integer IDs, which is used to initialize the vocabulary of
+            the tokenizer.
+        do_lower_case (`bool`, *optional*, defaults to `True`):
+            A boolean flag indicating whether to convert input text to lowercase before tokenization.
+        unk_token (`str`, *optional*, defaults to `"[UNK]"`):
+            The special token representing unknown words that are not present in the vocabulary.
+        sep_token (`str`, *optional*, defaults to `"[SEP]"`):
+            The special token used to separate sequences in pair inputs.
+        pad_token (`str`, *optional*, defaults to `"[PAD]"`):
+            The special token used to pad sequences to a uniform length.
+        cls_token (`str`, *optional*, defaults to `"[CLS]"`):
+            The special token placed at the beginning of a sequence for classification tasks.
+        mask_token (`str`, *optional*, defaults to `"[MASK]"`):
+            The special token used to mask tokens during pre-training or evaluation.
+        tokenize_chinese_chars (`bool`, *optional*, defaults to `True`):
+            A boolean flag indicating whether to add spaces around Chinese characters to facilitate segmentation.
+        strip_accents (`Any`, *optional*):
+            An optional parameter passed to the normalizer to control whether accents are stripped from characters.
+
     Example:
 
     ```python
@@ -136,6 +157,16 @@ class RoFormerTokenizer(PreTrainedTokenizerFast):
 
         The first sequence and associated special tokens are mapped to 0, while the second sequence (if provided) and
         its trailing separator are mapped to 1.
+
+        Args:
+            token_ids_0 (`list[int]`):
+                A list of integer token IDs representing the first sequence in the pair.
+            token_ids_1 (`list[int]`, *optional*):
+                An optional list of integer token IDs representing the second sequence in the pair.
+
+        Returns:
+            `list[int]`: A list of integers where each element is either 0 or 1, indicating the token type for each
+            position in the combined sequences.
         """
         sep = [self.sep_token_id]
         cls = [self.cls_token_id]

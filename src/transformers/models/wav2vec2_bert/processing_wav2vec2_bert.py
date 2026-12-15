@@ -26,7 +26,13 @@ class Wav2Vec2BertProcessor(ProcessorMixin):
     def __init__(self, feature_extractor, tokenizer):
         super().__init__(feature_extractor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Extracts features from the audio with the feature extractor and tokenizes the text with the tokenizer. Returns
+        a `BatchEncoding` with `input_features` for audio alone or `input_ids` for text alone, and when both are given,
+        adds the token ids as `labels` to the audio features.
+        """
+    )
     def __call__(
         self,
         audio: AudioInput | None = None,
@@ -68,6 +74,16 @@ class Wav2Vec2BertProcessor(ProcessorMixin):
         If `input_features` is not `None`, this method forwards the `input_features` and `kwargs` arguments to SeamlessM4TFeatureExtractor's [`~SeamlessM4TFeatureExtractor.pad`] to pad the input features.
         If `labels` is not `None`, this method forwards the `labels` and `kwargs` arguments to PreTrainedTokenizer's [`~PreTrainedTokenizer.pad`] to pad the label(s).
         Please refer to the docstring of the above two methods for more information.
+
+        Args:
+            input_features (`AudioInput`, *optional*):
+                The audio input features to be padded. If not provided, only the labels will be padded.
+            labels (`TextInput`, *optional*):
+                The text labels (token IDs) to be padded. If not provided, only the input features will be padded.
+
+        Returns:
+            `BatchEncoding`: A dictionary containing the padded `input_features` and/or `labels`, with `labels` stored
+            under the key `input_ids` if both are present.
         """
         if input_features is None and labels is None:
             raise ValueError("You need to specify either an `input_features` or `labels` input to pad.")

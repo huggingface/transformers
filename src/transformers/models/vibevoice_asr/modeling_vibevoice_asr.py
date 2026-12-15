@@ -429,6 +429,12 @@ class VibeVoiceAsrForConditionalGeneration(VibeVoiceAsrPreTrainedModel, Generati
         self.post_init()
 
     def get_audio_features(self, *args, **kwargs):
+        """
+        Call the underlying model's method to retrieve audio features.
+
+        Returns:
+            `torch.Tensor`: The audio features returned by the underlying model.
+        """
         return self.model.get_audio_features(*args, **kwargs)
 
     @can_return_tuple

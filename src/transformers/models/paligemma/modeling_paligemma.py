@@ -136,6 +136,20 @@ class PaliGemmaModel(PaliGemmaPreTrainedModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The tokenized input text sequence, which may contain special image placeholder tokens identified by
+                `config.image_token_id`.
+            inputs_embeds (`torch.Tensor`):
+                The embedded representation of the input sequence, used as an alternative to `input_ids` if they are
+                not provided.
+            image_features (`torch.Tensor`):
+                The tensor containing the extracted multimodal features from the vision tower that must match the count
+                of image placeholders.
+
+        Returns:
+            `torch.Tensor`: A boolean mask indicating which positions in the input correspond to image placeholders.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(

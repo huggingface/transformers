@@ -933,6 +933,14 @@ class T5Gemma2Model(T5Gemma2PreTrainedModel):
 
 
 class T5Gemma2ForConditionalGeneration(T5Gemma2PreTrainedModel, GenerationMixin):
+    """
+    T5Gemma2ForConditionalGeneration is a model class for conditional generation using the T5Gemma2 architecture.
+
+    Args:
+        config (`T5Gemma2Config`):
+            The configuration object that defines the model's parameters and architecture.
+    """
+
     _tied_weights_keys = {
         "lm_head.out_proj.weight": "model.encoder.text_model.embed_tokens.weight",
     }

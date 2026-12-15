@@ -41,6 +41,31 @@ class MBartTokenizer(TokenizersBackend):
     The tokenization method is `<tokens> <eos> <language code>` for source language documents, and `<language code>
     <tokens> <eos>` for target language documents.
 
+    Args:
+        vocab (`str | dict | list`, *optional*):
+            The vocabulary to use for tokenization, which can be a string path, a dictionary, or a list of token-
+            frequency pairs.
+        bos_token (`str | AddedToken`, *optional*, defaults to `"<s>"`):
+            The beginning-of-sequence token used to mark the start of input sequences.
+        eos_token (`str | AddedToken`, *optional*, defaults to `"</s>"`):
+            The end-of-sequence token used to mark the end of input sequences.
+        sep_token (`str | AddedToken`, *optional*, defaults to `"</s>"`):
+            The separator token used to distinguish between different parts of the input.
+        cls_token (`str | AddedToken`, *optional*, defaults to `"<s>"`):
+            The classification token used for model outputs.
+        unk_token (`str | AddedToken`, *optional*, defaults to `"<unk>"`):
+            The unknown token used to represent words not found in the vocabulary.
+        pad_token (`str | AddedToken`, *optional*, defaults to `"<pad>"`):
+            The padding token used to align sequences of varying lengths.
+        mask_token (`str | AddedToken`, *optional*, defaults to `"<mask>"`):
+            The mask token used for training models to predict missing tokens.
+        src_lang (`Any`, *optional*):
+            The source language code to set as the default for tokenization when processing text.
+        tgt_lang (`Any`, *optional*):
+            The target language code to set for translation tasks, if applicable.
+        additional_special_tokens (`Any`, *optional*):
+            A list of additional special tokens to include in the tokenizer's vocabulary beyond the standard set.
+
     Examples:
 
     ```python
@@ -52,7 +77,8 @@ class MBartTokenizer(TokenizersBackend):
     >>> example_english_phrase = " UN Chief Says There Is No Military Solution in Syria"
     >>> expected_translation_romanian = "Şeful ONU declară că nu există o soluţie militară în Siria"
     >>> inputs = tokenizer(example_english_phrase, text_target=expected_translation_romanian, return_tensors="pt")
-    ```"""
+    ```
+    """
 
     vocab_files_names = VOCAB_FILES_NAMES
     model_input_names = ["input_ids", "attention_mask"]
@@ -182,7 +208,13 @@ class MBartTokenizer(TokenizersBackend):
         return self.set_tgt_lang_special_tokens(self.tgt_lang)
 
     def set_src_lang_special_tokens(self, src_lang) -> None:
-        """Reset the special tokens to the source lang setting. No prefix and suffix=[eos, src_lang_code]."""
+        """Reset the special tokens to the source lang setting. No prefix and suffix=[eos, src_lang_code].
+
+        Args:
+            src_lang (`str`):
+                The source language code used to set the current language ID and define the suffix tokens as the end-
+                of-sequence token followed by this language code.
+        """
         self.cur_lang_code = self.convert_tokens_to_ids(src_lang)
         self.prefix_tokens = []
         self.suffix_tokens = [self.eos_token_id, self.cur_lang_code]
@@ -197,7 +229,12 @@ class MBartTokenizer(TokenizersBackend):
         )
 
     def set_tgt_lang_special_tokens(self, lang: str) -> None:
-        """Reset the special tokens to the target language setting. No prefix and suffix=[eos, tgt_lang_code]."""
+        """Reset the special tokens to the target language setting. No prefix and suffix=[eos, tgt_lang_code].
+
+        Args:
+            lang (`str`):
+                The string representing the target language code to be used for tokenization.
+        """
         self.cur_lang_code = self.convert_tokens_to_ids(lang)
         self.prefix_tokens = []
         self.suffix_tokens = [self.eos_token_id, self.cur_lang_code]

@@ -301,6 +301,15 @@ class WeatherNext2FeatureExtractor(WeatherNext2ChannelLayoutMixin, FeatureExtrac
         `year_progress_*` is a single number per time; `day_progress_*` varies with longitude, since
         it encodes local solar time. They are computed on the CPU, in float64 where it matters (not every
         accelerator has float64), and are moved to the state's device by the callers.
+
+        Args:
+            seconds_since_epoch (`torch.Tensor`):
+                A tensor containing the number of seconds elapsed since the Unix epoch, which is converted to a CPU-
+                based integer64 tensor before processing.
+
+        Returns:
+            `dict[str, torch.Tensor]`: A dictionary mapping the keys `year_progress_sin`, `year_progress_cos`,
+            `day_progress_sin`, and `day_progress_cos` to their corresponding computed tensors.
         """
         seconds_since_epoch = torch.as_tensor(seconds_since_epoch).to("cpu", torch.int64)
         year = get_year_progress(seconds_since_epoch) * (2 * math.pi)
@@ -595,6 +604,10 @@ class WeatherNext2FeatureExtractor(WeatherNext2ChannelLayoutMixin, FeatureExtrac
                 Valid time of `forecast`, which is the same value that was passed to `__call__` to produce it. The
                 appended frame is stamped with it, so advancing the clock before calling this puts the physical
                 fields and the clock variables a step out of sync.
+
+        Returns:
+            `dict[str, torch.Tensor]`: A dictionary containing the updated state tensors for all input variables, where
+            static variables are kept unchanged and dynamic variables are shifted forward in time.
         """
         state = self._to_tensors(state)
         forecast = self._to_tensors(forecast)

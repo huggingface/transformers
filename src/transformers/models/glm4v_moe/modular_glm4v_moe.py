@@ -405,6 +405,16 @@ class Glm4vMoeModel(Glm4vModel):
 
 
 class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
+    """
+    Glm4vMoeForConditionalGeneration is a multimodal model for conditional generation that combines text, images, and
+    videos.
+
+    Args:
+        config (`Glm4vMoeConfig`):
+            A `Glm4vMoeConfig` instance containing the configuration parameters for the model, including settings for
+            the language model, number of experts, and expert tokens per token.
+    """
+
     def __init__(self, config: Glm4vMoeConfig):
         super().__init__(config)
         self.num_experts = config.text_config.num_local_experts

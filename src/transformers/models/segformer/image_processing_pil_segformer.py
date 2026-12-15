@@ -73,7 +73,12 @@ class SegformerImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[SegformerImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images and any segmentation maps to 224x224 with bicubic resampling, rescales pixel values by `1/255`,
+        and normalizes with a mean and standard deviation of 0.5.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

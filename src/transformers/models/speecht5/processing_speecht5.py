@@ -87,6 +87,10 @@ class SpeechT5Processor(ProcessorMixin):
         - `input_values` and text `labels`
 
         Please refer to the docstring of the above two methods for more information.
+
+        Returns:
+            `dict`: A dictionary containing the padded `input_values` or `input_ids`, optional `labels`, and an
+            optional `decoder_attention_mask` if present in the targets.
         """
         input_values = kwargs.pop("input_values", None)
         input_ids = kwargs.pop("input_ids", None)

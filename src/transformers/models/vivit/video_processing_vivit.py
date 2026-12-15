@@ -46,7 +46,13 @@ class VivitVideoProcessor(BaseVideoProcessor):
             images = self.normalize(images.float(), image_mean, image_std)
         return images
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts each video's frames to RGB and, by default, resizes the shortest edge to 256, center-crops to 224x224,
+        rescales by `1/127.5`, and normalizes with mean and std of 0.5, returning the tensors under the `pixel_values`
+        key instead of `pixel_values_videos`.
+        """
+    )
     def preprocess(self, videos: VideoInput, **kwargs: Unpack[VideosKwargs]) -> BatchFeature:
         batch = super().preprocess(videos, **kwargs)
         batch["pixel_values"] = batch.pop("pixel_values_videos")

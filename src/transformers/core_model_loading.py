@@ -115,7 +115,15 @@ class _IdentityOp(ConversionOps):
 
 class Chunk(ConversionOps):
     """Split a tensor along `dim` into equally sized chunks. Additionally, `num_shards_attribute` is a config field to read
-    to know how many tensors to chunk into. Useful when concatenating an arbitrary number of tensors."""
+    to know how many tensors to chunk into. Useful when concatenating an arbitrary number of tensors.
+
+    Args:
+        dim (`int`, *optional*, defaults to 0):
+            The integer dimension along which to split the input tensor, defaulting to 0 if not provided.
+        num_shards_attribute (`str`, *optional*):
+            An optional string specifying the name of a config field that determines the number of shards; if None, the
+            number of shards is derived from the length of `target_patterns`.
+    """
 
     def __init__(self, dim: int = 0, num_shards_attribute: str | None = None):
         self.dim = dim
@@ -186,7 +194,15 @@ class Split(ConversionOps):
 
 class Concatenate(ConversionOps):
     """Concatenate tensors along `dim`. Additionally, if concatenating an aribitrary number of tensors, `num_shards_attribute` is
-    a config field to read to know how many tensors to recreate when using the opposite Ops."""
+    a config field to read to know how many tensors to recreate when using the opposite Ops.
+
+    Args:
+        dim (`int`, *optional*, defaults to 0):
+            The dimension along which to concatenate the tensors, defaulting to 0.
+        num_shards_attribute (`str`, *optional*):
+            A configuration field name used to determine how many tensors to recreate when applying the reverse
+            operation.
+    """
 
     def __init__(self, dim: int = 0, num_shards_attribute: str | None = None):
         self.dim = dim
@@ -261,6 +277,10 @@ class MergeModulelist(ConversionOps):
     Merge a list of tensors into a single tensor along the first dimension.
     We explicitly define this because for EP or TP you want to make sure you know what you are doing!
 
+
+    Args:
+        dim (`int`, *optional*, defaults to 0):
+            The dimension along which to stack the input tensors, defaulting to 0.
     """
 
     def __init__(self, dim: int = 0):
@@ -308,7 +328,12 @@ class MergeModulelist(ConversionOps):
 
 
 class SplitModulelist(ConversionOps):
-    """Inverse of `MergeModulelist` using explicit split sizes per group."""
+    """Inverse of `MergeModulelist` using explicit split sizes per group.
+
+    Args:
+        dim (`int`, *optional*, defaults to 0):
+            The dimension along which to split the input tensors, defaulting to 0.
+    """
 
     def __init__(self, dim: int = 0):
         self.dim = dim
@@ -522,6 +547,17 @@ class UnfuseWeightNorm(ConversionOps):
 class PermuteForRope(ConversionOps):
     """
     Applies the permutation required to convert complex RoPE weights to the split sin/cos format.
+
+    Args:
+        subconfig_key (`str`, *optional*):
+            An optional string key used to access a subconfiguration within the model config object if needed during
+            permutation.
+        permute_layer_names (`list[str]`, *optional*):
+            An optional list of strings specifying layer names that should trigger the permutation operation; if None,
+            all layers are processed.
+        inverse (`bool`, *optional*, defaults to `False`):
+            A boolean flag indicating whether to apply the inverse permutation, which swaps the head and dimension
+            ordering compared to the standard conversion.
     """
 
     def __init__(
@@ -597,6 +633,14 @@ class VisionFuseAndPermuteForRope(ConversionOps):
     Same as calling `PermuteForRope() + Concatenate()` but lets us call `Permute` only on a subset of chunked tensors.
 
     NOTE: this conversion applies only to a vision backbone in multimodal models, because it checks `config.vision_config`
+
+    Args:
+        dim (`int`, *optional*, defaults to 0):
+            The dimension along which to concatenate the tensors, defaulting to 0.
+        permute_layer_names (`list[str]`, *optional*):
+            An optional list of names identifying the layers that require the permutation operation.
+        inverse (`bool`, *optional*, defaults to `True`):
+            A boolean flag indicating whether to apply the inverse permutation, defaulting to True.
     """
 
     def __init__(self, dim: int = 0, permute_layer_names: list[str] | None = None, inverse: bool = True):
@@ -651,6 +695,14 @@ class VisionUnfuseAndPermuteForRope(ConversionOps):
     Same as calling `Chunk() + PermuteForRope()` but lets us call `Permute` only on a subset of chunked tensors.
 
     NOTE: this conversion applies only to a vision backbone in multimodal models, because it checks `config.vision_config`
+
+    Args:
+        dim (`int`, *optional*, defaults to 0):
+            The dimension along which the chunking operation is applied, defaulting to 0.
+        permute_layer_names (`list[str]`, *optional*):
+            An optional list of names identifying the layers that should be permuted.
+        inverse (`bool`, *optional*, defaults to `False`):
+            A boolean flag indicating whether to apply the inverse permutation.
     """
 
     def __init__(self, dim: int = 0, permute_layer_names: list[str] | None = None, inverse: bool = False):
@@ -1429,6 +1481,20 @@ class LayerPairCollapse(WeightRenaming):
 
 
 class WeightConverter(WeightTransform):
+    """
+    WeightConverter is a class that defines operations to convert weights between different patterns.
+
+    Args:
+        source_patterns (`str | list[str]`):
+            A string or list of strings specifying the source weight patterns to match.
+        target_patterns (`str | list[str]`):
+            A string or list of strings specifying the target weight patterns to match.
+        operations (`list[ConversionOps]`):
+            A list of ConversionOps objects defining the conversion steps to apply.
+        force_cpu (`bool`, *optional*, defaults to `False`):
+            A boolean flag indicating whether the conversion should be forced to run on the CPU.
+    """
+
     __slots__ = ("operations", "force_cpu")
 
     def __init__(

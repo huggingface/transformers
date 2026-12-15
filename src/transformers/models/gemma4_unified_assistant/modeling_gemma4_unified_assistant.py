@@ -216,6 +216,19 @@ class Gemma4UnifiedAssistantForCausalLM(Gemma4UnifiedAssistantPreTrainedModel, G
             - SWA interprets the window as forward-looking (future) when `q_idx=1` and `kv>=1`
                 - We switch from a future to a past perspective by flipping on the kv axis
                 - To account for position invariant padding, we also flip the base attention mask before initial creation
+
+        Args:
+            inputs_embeds (`torch.Tensor`):
+                The input embeddings tensor used to compute the attention masks.
+            attention_mask (`dict[str, torch.Tensor] | None`):
+                An optional dictionary or tensor representing the attention mask for valid tokens.
+            shared_kv_states (`dict[str, tuple[torch.Tensor, torch.Tensor]]`):
+                A dictionary containing the computed KV values from the main model that act as past cache for the
+                assistant.
+
+        Returns:
+            `dict`: A dictionary containing two keys, `full_attention` and `sliding_attention`, each mapping to a
+            tensor representing the respective attention mask.
         """
         config = self.config.get_text_config()
         # (bsz, num_heads, seq_len, head_dim) -> (bsz, seq_len, head_dim)

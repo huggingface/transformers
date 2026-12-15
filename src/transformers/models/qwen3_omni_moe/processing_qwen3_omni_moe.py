@@ -161,7 +161,13 @@ class Qwen3OmniMoeProcessor(OmniModalProcessorMixin):
         self.audio_bos_token = self.tokenizer.audio_bos_token
         self.audio_eos_token = self.tokenizer.audio_eos_token
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes text, images, videos, and audio into a `BatchFeature`: each modality goes through its processor, text
+        placeholders are replaced with modality tokens, and the text is tokenized. With `load_audio_from_video`, each
+        video's audio track is extracted and processed with the video.
+        """
+    )
     def __call__(
         self,
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] = None,

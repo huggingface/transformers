@@ -323,6 +323,18 @@ class Nemotron3_5AsrProcessor(ProcessorMixin):
         """
         Forward arguments to [`~PreTrainedTokenizer.decode`] and post-process the token-level timestamps (if
         `durations` are provided) as in the NeMo library.
+
+        Args:
+            durations (`Tensor`, *optional*):
+                An optional tensor of audio frame durations used to compute precise start and end times for each
+                decoded token. If provided, the method calculates timestamps by taking the cumulative sum of durations
+                and filtering out padding or blank tokens before refining them using the feature extractor's hop length
+                and subsampling factor.
+
+        Returns:
+            `tuple[list[str], list[list[dict]]]`: A tuple containing the list of decoded text strings and, if
+            `durations` was provided, a corresponding list of lists where each inner list contains dictionaries mapping
+            decoded tokens to their refined start and end timestamps.
         """
         # RNN-T keeps repeated tokens (each is a separate emission), so consecutive identical tokens are not merged.
         kwargs.setdefault("group_tokens", False)

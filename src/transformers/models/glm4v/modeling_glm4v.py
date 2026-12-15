@@ -687,6 +687,15 @@ class Glm4vPreTrainedModel(PreTrainedModel):
 
 
 class Glm4vVisionModel(Glm4vPreTrainedModel):
+    """
+    Glm4vVisionModel is a model class for processing vision inputs.
+
+    Args:
+        config (`Glm4vVisionConfig`):
+            A configuration object of type `Glm4vVisionConfig` that defines the model's architecture and
+            hyperparameters.
+    """
+
     config: Glm4vVisionConfig
     input_modalities = ("image", "video")
     _no_split_modules = ["Glm4vVisionBlock"]
@@ -1254,9 +1263,18 @@ class Glm4vModel(Glm4vPreTrainedModel):
 
 
 class Glm4vForConditionalGeneration(Glm4vPreTrainedModel, GenerationMixin):
+    """
+    Glm4vForConditionalGeneration is a model class for conditional generation using the GLM-4V architecture.
+
+    Args:
+        config (`Glm4vConfig`):
+            The configuration object specifying the model parameters, passed to the parent initializer and used to
+            construct the language model and linear head.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     def __init__(self, config: Glm4vConfig):

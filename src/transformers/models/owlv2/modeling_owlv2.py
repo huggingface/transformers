@@ -607,6 +607,14 @@ class Owlv2TextTransformer(Owlv2PreTrainedModel):
 
 # Copied from transformers.models.owlvit.modeling_owlvit.OwlViTTextModel with google/owlvit-base-patch32->google/owlv2-base-patch16, OWLVIT->OWLV2,OwlViT->Owlv2
 class Owlv2TextModel(Owlv2PreTrainedModel):
+    """
+    Owlv2TextModel is a pre-trained text model for the Owlv2 architecture.
+
+    Args:
+        config (`Owlv2TextConfig`):
+            The configuration object that defines the parameters of the model.
+    """
+
     config: Owlv2TextConfig
     input_modalities = ("text",)
 
@@ -704,6 +712,14 @@ class Owlv2VisionTransformer(Owlv2PreTrainedModel):
 
 # Copied from transformers.models.owlvit.modeling_owlvit.OwlViTVisionModel with OWLVIT->OWLV2,OwlViT->Owlv2,google/owlvit-base-patch32->google/owlv2-base-patch16
 class Owlv2VisionModel(Owlv2PreTrainedModel):
+    """
+    A model class that implements the vision backbone for Owlv2.
+
+    Args:
+        config (`Owlv2VisionConfig`):
+            An instance of `Owlv2VisionConfig` containing the configuration parameters for the model.
+    """
+
     config: Owlv2VisionConfig
     main_input_name = "pixel_values"
     input_modalities = ("image",)

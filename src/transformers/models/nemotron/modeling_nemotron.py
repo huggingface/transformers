@@ -515,14 +515,40 @@ class NemotronForCausalLM(NemotronPreTrainedModel, GenerationMixin):
         )
 
 
-class NemotronForSequenceClassification(GenericForSequenceClassification, NemotronPreTrainedModel): ...
+class NemotronForSequenceClassification(GenericForSequenceClassification, NemotronPreTrainedModel):
+    """
+    NemotronForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing the model parameters and settings.
+    """
+
+    ...
 
 
 class NemotronForQuestionAnswering(GenericForQuestionAnswering, NemotronPreTrainedModel):
+    """
+    NemotronForQuestionAnswering is a model class for question answering tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model architecture and parameters.
+    """
+
     base_model_prefix = "transformer"
 
 
-class NemotronForTokenClassification(GenericForTokenClassification, NemotronPreTrainedModel): ...
+class NemotronForTokenClassification(GenericForTokenClassification, NemotronPreTrainedModel):
+    """
+    NemotronForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing the model parameters and settings.
+    """
+
+    ...
 
 
 __all__ = [

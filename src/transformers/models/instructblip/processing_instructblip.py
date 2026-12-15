@@ -49,7 +49,13 @@ class InstructBlipProcessor(ProcessorMixin):
 
         super().__init__(image_processor, tokenizer, qformer_tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes text with both the Q-Former tokenizer (kept as `qformer_input_ids` and `qformer_attention_mask`) and
+        the main tokenizer, prepending `num_query_tokens` image tokens to each text sample when images are given, and
+        processes images with the image processor.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

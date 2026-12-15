@@ -397,6 +397,14 @@ class GlmImageVQVAE(ChameleonVQVAE):
 
 
 class GlmImageVisionModel(Glm4vVisionModel):
+    """
+    GlmImageVisionModel is a model class for the GLM image vision architecture.
+
+    Args:
+        config (`GlmImageVisionConfig`):
+            The configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     config: GlmImageVisionConfig
     main_input_name = "pixel_values"
     input_modalities = ("image",)
@@ -851,6 +859,15 @@ class GlmImageModel(Glm4vModel):
 
 
 class GlmImageForConditionalGeneration(GlmImagePreTrainedModel, GenerationMixin):
+    """
+    A model for generating conditional text from images using the GLM architecture.
+
+    Args:
+        config (`GlmImageConfig`):
+            An instance of `GlmImageConfig` that is passed to the parent class and used to initialize the model's
+            components.
+    """
+
     _tied_weights_keys = {}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     # Reference: fix gemma3 grad acc #37208
@@ -903,6 +920,34 @@ class GlmImageForConditionalGeneration(GlmImagePreTrainedModel, GenerationMixin)
         images_per_sample (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
             Number of images (including target grids) for each sample in the batch.
 
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                `torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*:
+            attention_mask (`torch.Tensor`, *optional*):
+                `torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*:
+            position_ids (`torch.LongTensor`, *optional*):
+                `torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*:
+            cache (`Cache`, *optional*):
+                `Cache` object, *optional*:
+            inputs_embeds (`torch.Tensor`, *optional*):
+                `torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*:
+            labels (`torch.LongTensor`, *optional*):
+                `torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*:
+            pixel_values (`torch.Tensor`, *optional*):
+                `torch.Tensor` of shape `(batch_size, num_channels, height, width)`, *optional*:
+            image_grid_thw (`torch.LongTensor`, *optional*):
+                `torch.LongTensor` of shape `(batch_size, num_images, 3)`, *optional*:
+            images_per_sample (`torch.LongTensor`, *optional*):
+                `torch.LongTensor` of shape `(batch_size,)`, *optional*:
+            logits_to_keep (`int | torch.Tensor`, *optional*, defaults to 0):
+                `int` or `torch.Tensor`, default is 0:
+            mm_encoder_outputs (`dict[str, BaseModelOutputWithPooling]`, *optional*):
+                `dict[str, BaseModelOutputWithPooling]` or `None`, *optional*:
+
+        Returns:
+            `tuple | MultimodalCausalLMOutputWithPast`: A `MultimodalCausalLMOutputWithPast` object containing the
+            computed loss (if labels are provided), logits, cache, hidden states, attentions, and image outputs.
+
         Example:
 
         ```python
@@ -934,7 +979,8 @@ class GlmImageForConditionalGeneration(GlmImagePreTrainedModel, GenerationMixin)
         >>> generate_ids = model.generate(inputs.input_ids, max_length=30)
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "The image shows a street scene with a red stop sign in the foreground. In the background, there is a large red gate with Chinese characters ..."
-        ```"""
+        ```
+        """
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,

@@ -313,6 +313,9 @@ def torch_distributed_zero_first(local_rank: int):
 
     Args:
         local_rank (`int`): The rank of the local process.
+
+    Returns:
+        `contextmanager`: A context manager object that yields control to the caller's code block when entered.
     """
     if local_rank not in [-1, 0]:
         dist.barrier()
@@ -1296,6 +1299,9 @@ def save_state(self):
 def get_num_trainable_parameters(self) -> int:
     """
     Get the number of trainable parameters.
+
+    Returns:
+        `int`: The number of trainable parameters as an integer.
     """
     return sum(p.numel() for p in self.model.parameters() if p.requires_grad)
 
@@ -1304,6 +1310,9 @@ def get_num_trainable_parameters(self) -> int:
 def get_learning_rates(self) -> list[float]:
     """
     Returns the learning rate of each parameter from self.optimizer.
+
+    Returns:
+        `list[float]`: A list containing the learning rate for each parameter group in the optimizer.
     """
     if self.optimizer is None:
         raise ValueError("Trainer optimizer is None, please make sure you have setup the optimizer before.")
@@ -1318,6 +1327,10 @@ def get_optimizer_group(self, param: str | torch.nn.parameter.Parameter | None =
     Args:
         param (`str` or `torch.nn.parameter.Parameter`, *optional*):
             The parameter for which optimizer group needs to be returned.
+
+    Returns:
+        `dict | list[list]`: A single optimizer group dictionary if a specific parameter is found, otherwise a list of
+        lists where each inner list contains the parameters for one optimizer group.
     """
     if self.optimizer is None:
         raise ValueError("Trainer optimizer is None, please make sure you have setup the optimizer before.")

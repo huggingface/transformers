@@ -71,7 +71,13 @@ class LlavaOnevisionImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[LlavaOnevisionImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Splits each single image into 384x384 patches at the best resolution from `image_grid_pinpoints`, plus a
+        384x384 resize of the whole image, and pads multi-image samples to square instead. All are converted to RGB,
+        rescaled by `1/255`, normalized, then the batch padded to a common tile count.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[LlavaOnevisionImageProcessorKwargs]) -> BatchFeature:
         if isinstance(images, (tuple, list)) and isinstance(images[0], (tuple, list)):
             # if the first element is a list, we assume that all elements are lists

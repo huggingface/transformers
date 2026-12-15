@@ -71,7 +71,13 @@ class LlavaNextImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[LlavaNextImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Splits each image into 224x224 patches at the `image_grid_pinpoints` resolution that best matches its aspect
+        ratio, prepends a 224x224 thumbnail of the whole image, rescales by `1/255` and normalizes them, and pads a
+        batch to the same number of patches, returning `pixel_values` and `image_sizes`.
+        """
+    )
     def preprocess(
         self, images: ImageInput | list[ImageInput], *args, **kwargs: Unpack[LlavaNextImageProcessorKwargs]
     ) -> BatchFeature:

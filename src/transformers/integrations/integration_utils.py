@@ -727,6 +727,17 @@ class WandbCallback(TrainerCallback):
             parameters.
         - **WANDB_PROJECT** (`str`, *optional*, defaults to `"huggingface"`):
             Set this to a custom string to store results in a different project.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments containing configuration details such as `run_name`, `output_dir`, and
+                `save_steps` used to initialize the wandb run and determine logging behavior.
+            state (`TrainingState`):
+                The training state object providing information like `is_world_process_zero`, `trial_name`, and
+                `logging_steps` to control when and how metrics are logged.
+            model (`PreTrainedModel`):
+                The PyTorch model being trained, which is inspected for its configuration, number of parameters, and
+                architecture to log initial metadata.
         """
         if self._wandb is None:
             return
@@ -972,6 +983,17 @@ class TrackioCallback(TrainerCallback):
 
         To customize the setup you can also set `project`, `trackio_space_id`, `trackio_bucket_id`,
         `trackio_static_space_id`, and `hub_private_repo` in [`TrainingArguments`].
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments object containing configuration values like `project`, `run_name`, and
+                `trackio_space_id` used to initialize the Trackio session.
+            state (`object`):
+                The training state object that provides access to process information such as whether the current
+                process is the world process zero.
+            model (`object`):
+                The model instance being trained, which may contain a `config` or `peft_config` attribute whose
+                contents are merged into the Trackio configuration.
         """
         if state.is_world_process_zero:
             combined_dict = {**args.to_dict()}
@@ -1168,6 +1190,17 @@ class CometCallback(TrainerCallback):
 
         For a number of configurable items in the environment, see
         [here](https://www.comet.com/docs/v2/guides/experiment-management/configure-sdk/#explore-comet-configuration-options).
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments object containing configuration details like the run name, which is used to set
+                the experiment name.
+            state (`TrainingState`):
+                The state object that provides information about the current training step, epoch, and whether
+                hyperparameter search is active.
+            model (`PreTrainedModel`):
+                The model instance whose configuration and PEFT settings are extracted and logged as parameters to the
+                experiment.
         """
         self._initialized = True
         log_assets = os.getenv("COMET_LOG_ASSETS", "FALSE").upper()
@@ -1263,6 +1296,11 @@ class CometCallback(TrainerCallback):
 class AzureMLCallback(TrainerCallback):
     """
     A [`TrainerCallback`] that sends the logs to [AzureML](https://pypi.org/project/azureml-sdk/).
+
+    Args:
+        azureml_run (`Run or None`, *optional*):
+            An optional AzureML run object. If not provided, the callback attempts to retrieve the current run context
+            during initialization on the main process.
     """
 
     def __init__(self, azureml_run=None):
@@ -1333,6 +1371,17 @@ class MLflowCallback(TrainerCallback):
             Whether to flatten the parameters dictionary before logging.
         - **MLFLOW_MAX_LOG_PARAMS** (`int`, *optional*):
             Set the maximum number of parameters to log in the run.
+
+        Args:
+            args (`object`):
+                The `TrainingArguments` object containing the training configuration, from which parameters are
+                extracted for logging.
+            state (`object`):
+                The `TrainingState` object representing the current state of the training process, used to check if
+                this is the main process.
+            model (`object`):
+                The model instance being trained, checked for a `config` attribute to include its configuration in the
+                logged parameters.
         """
         self._log_artifacts = os.getenv("HF_MLFLOW_LOG_ARTIFACTS", "FALSE").upper() in ENV_VARS_TRUE_VALUES
         self._nested_run = os.getenv("MLFLOW_NESTED_RUN", "FALSE").upper() in ENV_VARS_TRUE_VALUES
@@ -2205,6 +2254,15 @@ class DVCLiveCallback(TrainerCallback):
             Whether to use `dvclive.Live.log_artifact()` to log checkpoints created by [`Trainer`]. If set to `True` or
             *1*, the final checkpoint is logged at the end of training. If set to `all`, the entire
             [`TrainingArguments`]'s `output_dir` is logged at each checkpoint.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments containing configuration details that are converted to a dictionary and logged
+                as parameters.
+            state (`object`):
+                The training state object used to determine if the current process is the main one for logging.
+            model (`PreTrainedModel`):
+                The model being trained, which is accepted but not explicitly used in this specific setup logic.
         """
         from dvclive import Live
 
@@ -2321,6 +2379,17 @@ class SwanLabCallback(TrainerCallback):
         - **SWANLAB_RESUME** (`str`, *optional*, defaults to `None`):
             Resume mode (`"must"`, `"allow"`, `"never"`). Defaults to `"allow"` when `resume_from_checkpoint` is used.
 
+
+        Args:
+            args (`object`):
+                The `TrainingArguments` object containing configuration parameters such as `run_name` and
+                `resume_from_checkpoint` that are merged into the experiment config.
+            state (`object`):
+                The `TrainingState` object providing information about the training process, including whether this is
+                the world process zero and the trial name.
+            model (`object`):
+                The PyTorch model being trained, which is inspected to extract configuration details and the number of
+                parameters for the SwanLab config.
         """
         self._initialized = True
 

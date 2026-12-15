@@ -55,7 +55,12 @@ class Swin2SRImageProcessor(TorchvisionBackend):
             kwargs.setdefault("size_divisor", pad_size)
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Rescales the pixel values of an image or batch of images by `1/255` by default and pads them so their height
+        and width are divisible by `size_divisor` (8 by default), returning the processed images as a `BatchFeature`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

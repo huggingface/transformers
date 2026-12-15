@@ -433,6 +433,40 @@ class DiaGenerationMixin(GenerationMixin):
         **kwargs,
     ) -> GenerateOutput | torch.LongTensor:
         # We expect the initial input ids to be the complete mask (delayed input)
+        """
+        Calling this function generates text sequences from the provided inputs using the Dia model's conditional
+        generation logic.
+
+        Args:
+            inputs (`torch.Tensor`, *optional*):
+                The initial input tensors, which are expected to be the complete mask representing delayed audio
+                inputs.
+            generation_config (`GenerationConfig`, *optional*):
+                An optional configuration object defining parameters for the generation process.
+            logits_processor (`LogitsProcessorList`, *optional*):
+                An optional list of processors that modify logits during generation.
+            stopping_criteria (`StoppingCriteriaList`, *optional*):
+                An optional list of criteria that determine when generation should stop.
+            prefix_allowed_tokens_fn (`Callable[[int, torch.Tensor], list[int]]`, *optional*):
+                An optional callable that returns a list of allowed token IDs for each position in the sequence.
+            synced_gpus (`bool`, *optional*):
+                An optional boolean flag indicating whether multiple GPUs are synchronized during generation.
+            assistant_model (`PreTrainedModel`, *optional*):
+                An optional assistant model used for beam search or other advanced generation strategies.
+            streamer (`BaseStreamer`, *optional*):
+                An optional streamer object for streaming generated tokens in real-time.
+            negative_prompt_ids (`torch.Tensor`, *optional*):
+                Optional tensor containing negative prompt IDs to guide the generation away from certain outputs.
+            negative_prompt_attention_mask (`torch.Tensor`, *optional*):
+                Optional attention mask corresponding to the negative prompt IDs.
+            custom_generate (`str`, *optional*):
+                An optional string specifying a custom generation strategy.
+
+        Returns:
+            `GenerateOutput | torch.LongTensor`: A GenerateOutput object containing the generated sequences reshaped
+            into three dimensions (batch size, number of channels, sequence length) with the delay mask applied, or the
+            raw tensor of generated sequences if return_dict_in_generate is False.
+        """
         delay_mask = kwargs.get("decoder_input_ids")
         if delay_mask is not None:
             delay_mask = delay_mask.clone()

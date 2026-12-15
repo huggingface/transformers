@@ -681,6 +681,14 @@ class Qwen3OmniMoePreTrainedModel(Qwen2_5OmniPreTrainedModel, PreTrainedModel):
 
 
 class Qwen3OmniMoePreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedModelForConditionalGeneration):
+    """
+    A pre-trained model for conditional generation supporting image, video, audio, and text modalities.
+
+    Args:
+        config (`PreTrainedConfig`):
+            The configuration object containing all necessary parameters to initialize the model.
+    """
+
     def get_llm_pos_ids_for_vision(
         self,
         start_idx: int,
@@ -1349,6 +1357,15 @@ class Qwen3OmniMoeThinkerModel(Qwen2_5OmniThinkerModel):
 
 
 class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen2_5OmniThinkerForConditionalGeneration):
+    """
+    Qwen3OmniMoeThinkerForConditionalGeneration is a multimodal model for conditional generation that supports text,
+    image, video, and audio inputs.
+
+    Args:
+        config (`Qwen3OmniMoeThinkerConfig`):
+            The configuration object of the model.
+    """
+
     def __init__(self, config: Qwen3OmniMoeThinkerConfig):
         super().__init__(config)
         self.num_experts = config.text_config.num_experts
@@ -2271,6 +2288,17 @@ class Qwen3OmniMoeCode2WavDecoderResidualUnit(nn.Module):
 
 
 class Qwen3OmniMoeCode2WavDecoderBlock(Qwen3OmniMoePreTrainedModel):
+    """
+    A decoder block component for the Qwen3OmniMoe model that processes hidden states through upsampling and residual
+    units.
+
+    Args:
+        config (`Qwen3OmniMoeCode2WavConfig`):
+            The configuration object containing dimensions and upsample rates for the decoder layers.
+        layer_idx (`Any`):
+            The integer index of the current layer, used to calculate input and output dimensions.
+    """
+
     config: Qwen3OmniMoeCode2WavConfig
 
     def __init__(self, config: Qwen3OmniMoeCode2WavConfig, layer_idx):
@@ -2298,6 +2326,15 @@ class Qwen3OmniMoeCode2WavDecoderBlock(Qwen3OmniMoePreTrainedModel):
 
 
 class Qwen3OmniMoeCode2Wav(Qwen3OmniMoePreTrainedModel):
+    """
+    Qwen3OmniMoeCode2Wav is a model class that decodes discrete audio codes into waveform signals.
+
+    Args:
+        config (`Qwen3OmniMoeCode2WavConfig`):
+            A configuration object of type Qwen3OmniMoeCode2WavConfig that defines the model's architecture and
+            hyperparameters.
+    """
+
     input_modalities = ("audio",)
     config: Qwen3OmniMoeCode2WavConfig
 
@@ -2362,6 +2399,14 @@ class Qwen3OmniMoeCode2Wav(Qwen3OmniMoePreTrainedModel):
 
 
 class Qwen3OmniMoeForConditionalGeneration(Qwen3OmniMoePreTrainedModel, GenerationMixin):
+    """
+    A model for conditional generation supporting text and audio modalities.
+
+    Args:
+        config (`Qwen3OmniMoeConfig`):
+            The configuration object containing settings for the thinker, talker, and code2wav components.
+    """
+
     config: Qwen3OmniMoeConfig
     output_modalities = ("text", "audio")
 

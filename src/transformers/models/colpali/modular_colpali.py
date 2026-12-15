@@ -68,7 +68,14 @@ class ColPaliProcessor(PaliGemmaProcessor):
         """
         return self.tokenizer.pad_token
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes text queries or preprocesses images, never both at once, prefixing each query with the BOS token and
+        `query_prefix` and appending a suffix (ten `query_augmentation_token`s by default), extending any `max_length`
+        by `image_seq_length`, and for images builds `labels` by setting `input_ids` to `-100` wherever
+        `token_type_ids` is 0.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

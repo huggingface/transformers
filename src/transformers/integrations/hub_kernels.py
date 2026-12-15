@@ -548,7 +548,19 @@ def kernelize(
     kernel_config: "KernelConfig | None" = None,
     device_map: dict | None = None,
 ):
-    """Temporarily register hidden kernel wrappers so `kernelize` can discover and replace them."""
+    """Temporarily register hidden kernel wrappers so `kernelize` can discover and replace them.
+
+    Args:
+        model (`PreTrainedModel`):
+            The pre-trained model instance that will have its kernels temporarily enabled.
+        mode (`Mode`, *optional*):
+            An optional mode string or object that overrides the model's current kernel mode if provided.
+        kernel_config (`KernelConfig`, *optional*):
+            An optional configuration object for kernels that overrides the model's current kernel config if provided.
+        device_map (`dict`, *optional*):
+            An optional dictionary mapping layers to devices, used to infer the actual executed device for offloaded
+            parameters.
+    """
     if not is_kernels_available():
         raise ImportError(_MISSING_KERNELS_MESSAGE)
     _ensure_kernels_enabled()

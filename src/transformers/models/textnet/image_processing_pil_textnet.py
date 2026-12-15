@@ -63,7 +63,13 @@ class TextNetImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[TextNetImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Preprocesses an image or batch of images: by default converts to RGB, resizes so the shortest edge is 640 and
+        both dimensions are multiples of 32, rescales by `1/255`, and normalizes with ImageNet mean `[0.485, 0.456,
+        0.406]` and std `[0.229, 0.224, 0.225]`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[TextNetImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

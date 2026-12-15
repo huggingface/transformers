@@ -135,6 +135,16 @@ class SLANetMLP(nn.Module):
 
 
 class SLANetSLAHead(SLANetPreTrainedModel):
+    """
+    SLANetSLAHead is a head module for the SLANet model that generates structure predictions using an attention-based
+    GRU cell and an MLP generator.
+
+    Args:
+        config (`dict`, *optional*):
+            The configuration object containing parameters such as hidden size, output channels, and maximum text
+            length required to initialize the attention cell and generator layers.
+    """
+
     _can_record_outputs = {
         "attentions": SLANetAttentionGRUCell,
     }
@@ -425,6 +435,14 @@ class SLANetCSPPAN(nn.Module):
 
 
 class SLANetBackbone(SLANetPreTrainedModel):
+    """
+    SLANetBackbone is a backbone model for the SLANet architecture.
+
+    Args:
+        config (`SLANetConfig`):
+            The configuration object that defines the model's parameters.
+    """
+
     def __init__(self, config: SLANetConfig):
         super().__init__(config)
         self.vision_backbone = load_backbone(config)

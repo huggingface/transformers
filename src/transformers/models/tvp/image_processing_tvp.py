@@ -69,7 +69,13 @@ class TvpImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[TvpImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Applies the default pipeline to each frame: resizes so the longest edge is 448 with bilinear interpolation,
+        center-crops to 448x448, rescales by `1/255`, flips the channel order, normalizes with mean and standard
+        deviation `0.5`, and pads to 448x448, returning a `BatchFeature`.
+        """
+    )
     def preprocess(
         self,
         videos: ImageInput | list[ImageInput] | list[list[ImageInput]],

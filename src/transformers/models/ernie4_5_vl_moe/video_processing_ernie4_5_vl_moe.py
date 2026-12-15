@@ -572,7 +572,13 @@ class Ernie4_5_VLMoeVideoProcessor(BaseVideoProcessor):
             tensor_type=return_tensors,
         )
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Samples 16-180 frames, draws a timestamp on each frame by default, and duplicates the last frame if the count
+        is odd. Resizes frames to multiples of `patch_size * merge_size`, rescales by `1/255`, normalizes, and returns
+        `pixel_values_videos` (flattened patches) and `video_grid_thw` (grid dims).
+        """
+    )
     def preprocess(
         self,
         videos: VideoInput,

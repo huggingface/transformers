@@ -118,7 +118,13 @@ class PI0Processor(ProcessorMixin):
 
         super().__init__(image_processor, tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Builds one prompt per sample with `image_seq_length` image tokens per camera image followed by the text,
+        tokenizes it, normalizes `state` and `actions` with the dataset mean and standard deviation, and pads each
+        sample's camera images to the same count with a `pixel_attention_mask`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | list[ImageInput] | list[list[ImageInput]] | None,
@@ -425,6 +431,25 @@ class PI0Model(PI0PreTrainedModel):
         self.vlm.set_input_embeddings(value)
 
     def embed_prefix(self, input_ids, pixel_values, pixel_attention_mask, attention_mask=None):
+        """
+        This method embeds image prefixes by extracting features from the VLM and merging them with text embeddings
+        based on special image tokens.
+
+        Args:
+            input_ids (`Any`):
+                The input token IDs where special image tokens are identified to trigger embedding replacement.
+            pixel_values (`Any`):
+                The raw pixel values of the images used to generate visual features via the VLM.
+            pixel_attention_mask (`Any`):
+                A mask indicating valid positions in the pixel values tensor, used to align camera slots with image
+                tokens.
+            attention_mask (`Any`, *optional*):
+                An optional attention mask for the input sequence.
+
+        Returns:
+            `torch.Tensor`: A tensor containing merged embeddings where special image tokens are replaced with
+            corresponding image feature embeddings while other tokens retain their original text embeddings.
+        """
         batch_size, max_num_cameras = pixel_attention_mask.shape
         pixel_values = pixel_values.flatten(0, 1)
         image_features = self.vlm.get_image_features(pixel_values).pooler_output
@@ -641,7 +666,29 @@ class PI0ForConditionalGeneration(PI0PreTrainedModel):
         num_steps: int | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """Run flow matching inference to generate actions."""
+        """Run flow matching inference to generate actions.
+
+        Args:
+            state (`torch.Tensor`):
+                The current robot state, passed as a torch.Tensor.
+            input_ids (`torch.LongTensor`):
+                The input token IDs for the VLM prefix, provided as a LongTensor.
+            pixel_values (`torch.Tensor`):
+                The pixel values of the input image, provided as a torch.Tensor.
+            noise (`torch.Tensor`, *optional*):
+                Optional random noise at the current timestep; if not provided, it is sampled from a normal
+                distribution with mean 0 and standard deviation 1.
+            attention_mask (`torch.Tensor`, *optional*):
+                Optional attention mask indicating valid positions in the input sequence.
+            pixel_attention_mask (`torch.BoolTensor`, *optional*):
+                Optional boolean tensor indicating padded positions in the input image.
+            num_steps (`int`, *optional*):
+                Optional number of denoising steps to perform; if not provided, the value from the model configuration
+                is used.
+
+        Returns:
+            `torch.Tensor`: The final denoised noise tensor representing the generated actions.
+        """
 
         num_steps = num_steps or self.config.num_inference_steps
         batch_size = input_ids.shape[0]

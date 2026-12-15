@@ -253,10 +253,26 @@ class Phi3ForCausalLM(MistralForCausalLM):
 
 
 class Phi3ForSequenceClassification(MistralForSequenceClassification):
+    """
+    A model for sequence classification tasks using the Phi3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's parameters and architecture details.
+    """
+
     pass
 
 
 class Phi3ForTokenClassification(MistralForTokenClassification):
+    """
+    Phi3ForTokenClassification is a model class for token classification using the Phi3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     pass
 
 

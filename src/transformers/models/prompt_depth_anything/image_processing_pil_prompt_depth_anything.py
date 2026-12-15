@@ -119,7 +119,13 @@ class PromptDepthAnythingImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[PromptDepthAnythingImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images to 384x384 by default, rescales by `1/255`, and normalizes with mean and std 0.5; any prompt
+        depth is instead just scaled to meters (`0.001` by default), given a channel dimension, and cast to float32,
+        returned as `prompt_depth` alongside `pixel_values`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

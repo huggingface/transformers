@@ -673,6 +673,9 @@ class ModelOutput(OrderedDict, metaclass=_BCCacheNameMeta):
     def to_tuple(self) -> tuple:
         """
         Convert self to a tuple containing all the attributes/keys that are not `None`.
+
+        Returns:
+            `tuple`: A tuple containing all the values from the object's keys that are not `None`.
         """
         return tuple(self[k] for k in self.keys())
 
@@ -1288,6 +1291,15 @@ class GeneralInterface(MutableMapping):
 
     @classmethod
     def register(cls, key: str, value: Callable):
+        """
+        Register a callable under the given key in the class-wide global mapping.
+
+        Args:
+            key (`str`):
+                The string key under which to store the callable.
+            value (`Callable`):
+                The callable object to register.
+        """
         cls._global_mapping.update({key: value})
 
     def valid_keys(self) -> list[str]:

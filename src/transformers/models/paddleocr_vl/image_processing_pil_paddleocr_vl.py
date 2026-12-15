@@ -203,7 +203,14 @@ class PaddleOCRVLImageProcessorPil(PilBackend):
         )
         return flatten_patches, grid_h, grid_w
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes each with bicubic interpolation so its pixel count stays between 3136 and
+        1003520 and its sides are multiples of `patch_size * merge_size`, rescales by `1/255`, normalizes with the
+        default mean and std, and splits it into patches of `patch_size` (14 by default), returning `pixel_values` and
+        `image_grid_thw`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

@@ -38,7 +38,13 @@ class VideoMAEVideoProcessor(BaseVideoProcessor):
     do_sample_frames = False  # Set to False for backward compatibility with image processor workflows.
     model_input_names = ["pixel_values"]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts each video's frames to RGB, resizes them so the shortest edge is 224 pixels with bilinear
+        interpolation, center-crops to 224x224, rescales by `1/255`, and normalizes with mean and standard deviation of
+        0.5 per channel, returning the frames under the `pixel_values` key.
+        """
+    )
     def preprocess(self, videos: VideoInput, **kwargs: Unpack[VideosKwargs]) -> BatchFeature:
         batch = super().preprocess(videos, **kwargs)
         batch["pixel_values"] = batch.pop("pixel_values_videos")

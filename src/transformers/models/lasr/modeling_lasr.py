@@ -678,6 +678,24 @@ class LasrForCTC(LasrPreTrainedModel, GenerationMixin):
         **kwargs: Unpack[TransformersKwargs],
     ) -> LasrCTCGenerateOutput | torch.LongTensor:
         r"""
+        Args:
+            input_features (`torch.Tensor`):
+                The audio input features to be processed by the model, provided as a PyTorch tensor.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional tensor indicating which parts of the input are valid, used to mask padding tokens in the
+                output.
+            return_dict_in_generate (`bool`, *optional*, defaults to `False`):
+                A boolean flag that determines whether the method returns a `LasrCTCGenerateOutput` object or just the
+                generated sequences tensor.
+            compile_config (`CompileConfig`, *optional*):
+                An optional configuration object for compiling the model call, which can improve performance if
+                provided.
+
+        Returns:
+            `LasrCTCGenerateOutput | torch.LongTensor`: Either a `LasrCTCGenerateOutput` object containing the
+            generated sequences and intermediate outputs if `return_dict_in_generate` is true, or a tensor of generated
+            token IDs otherwise.
+
         Example:
 
         ```python

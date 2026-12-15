@@ -115,6 +115,9 @@ class SequenceFeatureExtractor(FeatureExtractionMixin):
 
                 - `'pt'`: Return PyTorch `torch.Tensor` objects.
                 - `'np'`: Return Numpy `np.ndarray` objects.
+
+        Returns:
+            `BatchFeature`: A [`BatchFeature`] containing the padded inputs and optionally an attention mask.
         """
         # If we have a list of dicts, let's convert it in a dict of lists
         # We do this to allow using this method as a collate_fn function in PyTorch Dataloader

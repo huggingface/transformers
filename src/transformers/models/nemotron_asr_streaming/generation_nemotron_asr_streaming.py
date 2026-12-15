@@ -213,6 +213,21 @@ class NemotronAsrStreamingGenerationMixin(ParakeetRNNTGenerationMixin):
     @deprecate_kwarg("past_key_values", "6.0.0", new_name="cache")
     @deprecate_kwarg("cache_params", "6.0.0", new_name="cache")
     def generate(self, inputs=None, generation_config=None, **kwargs):
+        """
+        Generate transcriptions for audio input using a Nemotron Asr Streaming RNN-T model, supporting both offline
+        full-spectrogram inputs and streaming mel chunk generators.
+
+        Args:
+            inputs (`Union[torch.Tensor, GeneratorType]`, *optional*):
+                The audio features to process; if this is a generator of mel chunks, the method enables streaming mode
+                where chunks are encoded incrementally as the decoder consumes them.
+            generation_config (`GenerationConfig`, *optional*):
+                Configuration settings for the generation process, such as maximum length or stopping criteria.
+
+        Returns:
+            `NemotronAsrStreamingGenerateOutput`: A `NemotronAsrStreamingGenerateOutput` object containing the
+            generated token sequences and their corresponding per-step durations.
+        """
         input_features = kwargs.get("input_features", inputs)
         self._streaming = isinstance(input_features, GeneratorType)
         if self._streaming:

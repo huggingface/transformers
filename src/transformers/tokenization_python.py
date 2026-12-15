@@ -1152,6 +1152,40 @@ class PythonBackend(PreTrainedTokenizerBase):
         Args:
             ids: Tokenized input ids of the first sequence.
             pair_ids: Tokenized input ids of the second sequence (optional).
+            add_special_tokens (`bool`, *optional*, defaults to `True`):
+                Indicates whether to add special tokens at the beginning and end of the sequences.
+            padding (`bool | str | PaddingStrategy`, *optional*, defaults to `False`):
+                Specifies whether to pad the input sequences and how to handle the padding strategy.
+            truncation (`bool | str | TruncationStrategy`, *optional*, defaults to `False`):
+                Specifies whether to truncate the input sequences and how to handle the truncation strategy.
+            max_length (`int`, *optional*):
+                The maximum length of the returned list(s) of token IDs.
+            stride (`int`, *optional*, defaults to 0):
+                The number of tokens to skip when truncating sequences that are too long.
+            pad_to_multiple_of (`int`, *optional*):
+                If set, pads the sequence to a multiple of this value.
+            padding_side (`str`, *optional*):
+                Defines which side of the sequence should be padded (e.g., 'left' or 'right').
+            return_tensors (`str | TensorType`, *optional*):
+                Determines the type of tensors to return for the output.
+            return_token_type_ids (`bool`, *optional*):
+                Indicates whether to return the `token_type_ids` in the output.
+            return_attention_mask (`bool`, *optional*):
+                Indicates whether to return the `attention_mask` in the output.
+            return_overflowing_tokens (`bool`, *optional*, defaults to `False`):
+                Indicates whether to return overflowing tokens when truncation is applied.
+            return_special_tokens_mask (`bool`, *optional*, defaults to `False`):
+                Indicates whether to return the `special_tokens_mask` in the output.
+            return_length (`bool`, *optional*, defaults to `False`):
+                Indicates whether to return the length of the input sequence in the output.
+            verbose (`bool`, *optional*, defaults to `True`):
+                Controls whether to print warnings about sequence lengths.
+            prepend_batch_axis (`bool`, *optional*, defaults to `False`):
+                Indicates whether to prepend a batch axis to the returned tensors.
+
+        Returns:
+            `BatchEncoding`: A BatchEncoding object containing the processed input sequences along with optional
+            metadata like attention masks and token type IDs.
         """
         # Get padding/truncation strategies
         padding_strategy, truncation_strategy, max_length, _ = self._get_padding_truncation_strategies(
@@ -1243,7 +1277,26 @@ class PythonBackend(PreTrainedTokenizerBase):
         truncation_strategy: str | TruncationStrategy = "longest_first",
         stride: int = 0,
     ) -> tuple[list[int], list[int], list[int]]:
-        """Truncates sequences according to the specified strategy."""
+        """Truncates sequences according to the specified strategy.
+
+        Args:
+            ids (`list[int]`):
+                The list of token IDs for the first sequence to be potentially truncated.
+            pair_ids (`list[int]`, *optional*):
+                An optional list of token IDs for a second sequence in a pair, which may also be truncated depending on
+                the strategy.
+            num_tokens_to_remove (`int`, *optional*, defaults to 0):
+                The number of tokens to remove from the sequence(s) if truncation is needed.
+            truncation_strategy (`str | TruncationStrategy`, *optional*, defaults to `"longest_first"`):
+                The strategy to use for truncation, such as removing tokens from the longest sequence first or only
+                from the second sequence.
+            stride (`int`, *optional*, defaults to 0):
+                The maximum length of the stride used when calculating how many tokens to keep during truncation.
+
+        Returns:
+            `tuple[list[int], list[int], list[int]]`: A tuple containing the truncated first sequence, the truncated
+            second sequence (or None), and a list of the overflowing tokens that were removed.
+        """
         if num_tokens_to_remove <= 0:
             return ids, pair_ids, []
 

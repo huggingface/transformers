@@ -1467,6 +1467,14 @@ class Zamba2ForCausalLM(Zamba2PreTrainedModel, GenerationMixin):
 
 
 class Zamba2ForSequenceClassification(GenericForSequenceClassification, Zamba2PreTrainedModel):
+    """
+    A model for sequence classification with a Zamba2 encoder.
+
+    Args:
+        config (`PretrainedConfig`):
+            Model configuration object with all parameters necessary for the model.
+    """
+
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")

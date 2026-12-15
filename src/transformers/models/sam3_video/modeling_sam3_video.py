@@ -216,6 +216,14 @@ class Sam3VideoInferenceSession:
         """
         Add a text prompt to the session and return its unique ID.
         If the prompt already exists, returns the existing ID.
+
+        Args:
+            prompt_text (`str`):
+                The text string representing the prompt to be added.
+
+        Returns:
+            `int`: The unique integer ID assigned to the prompt, or an existing ID if the prompt text is already
+            present in the session.
         """
         for prompt_id, text in self.prompts.items():
             if text == prompt_text:
@@ -227,7 +235,15 @@ class Sam3VideoInferenceSession:
 
     # Object management
     def obj_id_to_idx(self, obj_id: int) -> int:
-        """Map object ID to index, creating new entry if needed."""
+        """Map object ID to index, creating new entry if needed.
+
+        Args:
+            obj_id (`int`):
+                The unique identifier for an object in the session.
+
+        Returns:
+            `int`: The internal integer index corresponding to the provided object ID.
+        """
         if obj_id not in self._obj_id_to_idx:
             obj_idx = len(self._obj_id_to_idx)
             self._obj_id_to_idx[obj_id] = obj_idx
@@ -245,21 +261,49 @@ class Sam3VideoInferenceSession:
 
     # Video Inference specific functions
     def obj_idx_to_id(self, obj_idx: int) -> int:
-        """Map model-side object index to client-side object id."""
+        """Map model-side object index to client-side object id.
+
+        Args:
+            obj_idx (`int`):
+                The model-side object index to map.
+
+        Returns:
+            `int`: The client-side object ID associated with the given model-side object index.
+        """
         return self._obj_idx_to_id[obj_idx]
 
     def get_obj_num(self) -> int:
-        """Get the total number of unique object ids received so far in this session."""
+        """Get the total number of unique object ids received so far in this session.
+
+        Returns:
+            `int`: The total number of unique object IDs received so far in this session.
+        """
         return len(self._obj_idx_to_id)
 
     def add_mask_inputs(self, obj_idx: int, frame_idx: int, inputs: torch.Tensor):
-        """Add mask inputs with automatic device placement."""
+        """Add mask inputs with automatic device placement.
+
+        Args:
+            obj_idx (`int`):
+                The index of the object in the session's internal mapping.
+            frame_idx (`int`):
+                The index of the video frame where the mask inputs apply.
+            inputs (`torch.Tensor`):
+                A tensor containing the mask inputs to be stored.
+        """
         self.mask_inputs_per_obj[obj_idx][frame_idx] = inputs.to(
             self.inference_device, dtype=self.dtype, non_blocking=True
         )
 
     def remove_mask_inputs(self, obj_idx: int, frame_idx: int):
-        """Remove mask inputs."""
+        """Remove mask inputs.
+
+        Args:
+            obj_idx (`int`):
+                The index of the object whose mask inputs are to be removed.
+            frame_idx (`int`):
+                The index of the frame from which the mask inputs are to be removed.
+        """
         self.mask_inputs_per_obj[obj_idx].pop(frame_idx, None)
 
     def remove_object(self, obj_id: int, strict: bool = False):
@@ -369,6 +413,10 @@ class Sam3VideoInferenceSession:
             frame_idx (int): The index of the frame.
             output_key (str): The key of the output.
             is_conditioning_frame (bool): Whether the output is for a conditioning frame.
+
+        Returns:
+            `torch.Tensor | None`: The requested output value as a tensor moved to the inference device, or None if the
+            output does not exist.
         """
         storage_key = "cond_frame_outputs" if is_conditioning_frame else "non_cond_frame_outputs"
         out = self.output_dict_per_obj[obj_idx][storage_key].get(frame_idx, None)
@@ -382,7 +430,19 @@ class Sam3VideoInferenceSession:
 
     # Video frame management
     def add_new_frame(self, pixel_values: torch.Tensor, frame_idx: int | None = None) -> int:
-        """Add new frame with automatic device placement."""
+        """Add new frame with automatic device placement.
+
+        Args:
+            pixel_values (`torch.Tensor`):
+                The pixel values of the new frame, which are moved to the video storage device and converted to the
+                specified dtype before being stored.
+            frame_idx (`int`, *optional*):
+                The index of the frame to add; if not provided, it defaults to the current number of frames processed
+                so far.
+
+        Returns:
+            `int`: The integer index of the added frame.
+        """
         pixel_values = pixel_values.to(self.video_storage_device, dtype=self.dtype, non_blocking=True)
         if pixel_values.dim() == 4:
             pixel_values = pixel_values.squeeze(0)
@@ -398,7 +458,15 @@ class Sam3VideoInferenceSession:
         return frame_idx
 
     def get_frame(self, frame_idx: int) -> torch.Tensor:
-        """Get frame from video."""
+        """Get frame from video.
+
+        Args:
+            frame_idx (`int`):
+                The index of the frame to retrieve from the `processed_frames` dictionary.
+
+        Returns:
+            `torch.Tensor`: The requested frame tensor moved to the inference device.
+        """
         return self.processed_frames[frame_idx].to(self.inference_device, non_blocking=True)
 
     def reset_tracking_data(self):

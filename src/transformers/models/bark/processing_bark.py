@@ -73,6 +73,13 @@ class BarkProcessor(ProcessorMixin):
             **kwargs
                 Additional keyword arguments passed along to both
                 [`~tokenization_utils_base.PreTrainedTokenizer.from_pretrained`].
+            pretrained_processor_name_or_path (`str` or `os.PathLike`):
+                The identifier or path to the pretrained processor, which can be a model ID on huggingface.co or a
+                local directory path containing a saved processor.
+
+        Returns:
+            `BarkProcessor`: A `BarkProcessor` instance initialized with the specified tokenizer and optional speaker
+            embeddings.
         """
         token = kwargs.get("token")
         # Resolve the revision once, so that the speaker embeddings and the tokenizer come from the same repo state.
@@ -293,7 +300,13 @@ class BarkProcessor(ProcessorMixin):
                 for voice_preset in unavailable_keys:
                     del self.speaker_embeddings[voice_preset]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Loads the `semantic_prompt`, `coarse_prompt` and `fine_prompt` arrays of a voice preset given as a preset name
+        or `.npz` file, and converts it to a `BatchFeature`. Tokenizes the text padded to `max_length` (256 by default)
+        and adds the preset under `"history_prompt"` to the `BatchEncoding`.
+        """
+    )
     def __call__(
         self,
         text=None,

@@ -852,6 +852,17 @@ class WhisperModel(WhisperPreTrainedModel):
         """
         Masks extracted features along time axis and/or along feature axis according to
         [SpecAugment](https://huggingface.co/papers/1904.08779).
+
+        Args:
+            input_features (`torch.Tensor`):
+                The extracted audio features tensor of shape (batch_size, hidden_size, sequence_length) that will be
+                masked.
+            attention_mask (`torch.LongTensor`, *optional*):
+                An optional tensor indicating which tokens are attended to, used to guide the generation of time-axis
+                mask indices.
+
+        Returns:
+            `torch.Tensor`: The modified input features tensor with zeroed-out values at the masked positions.
         """
 
         # `config.apply_spec_augment` can set masking to False

@@ -156,7 +156,16 @@ class GPTNeoXJapaneseTokenizer(PreTrainedTokenizer):
         return self.subword_tokenizer.convert_id_to_token(index)
 
     def convert_tokens_to_string(self, tokens):
-        """Converts a sequence of tokens (string) in a single string."""
+        """Converts a sequence of tokens (string) in a single string.
+
+        Args:
+            tokens (`List[str]`):
+                A list of token strings that need to be joined together to form the final output.
+
+        Returns:
+            `str`: The concatenated string formed by joining all tokens and stripping any leading or trailing
+            whitespace.
+        """
         out_string = "".join(tokens).strip()
         return out_string
 

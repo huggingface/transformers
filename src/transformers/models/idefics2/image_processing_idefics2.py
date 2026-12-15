@@ -106,7 +106,13 @@ class Idefics2ImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[Idefics2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them keeping the aspect ratio so the shortest edge is 378 pixels and the
+        longest at most 980, rescales by `1/255`, normalizes with mean and std 0.5, and pads the images in a batch to a
+        common size.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Idefics2ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

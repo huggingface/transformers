@@ -389,7 +389,16 @@ class PhimoeForCausalLM(MixtralForCausalLM):
         return model_inputs
 
 
-class PhimoeForSequenceClassification(GenericForSequenceClassification, PhimoePreTrainedModel): ...
+class PhimoeForSequenceClassification(GenericForSequenceClassification, PhimoePreTrainedModel):
+    """
+    A model for sequence classification using the Phimoe architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
+    ...
 
 
 __all__ = [

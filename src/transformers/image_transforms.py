@@ -407,6 +407,10 @@ def normalize(
             The channel dimension format of the output image. If unset, will use the inferred format from the input.
         input_data_format (`ChannelDimension`, *optional*):
             The channel dimension format of the input image. If unset, will use the inferred format from the input.
+
+    Returns:
+        `np.ndarray`: The normalized image as a numpy array with the same shape as the input but potentially adjusted
+        dtype and channel dimension order.
     """
     if not isinstance(image, np.ndarray):
         raise TypeError("image must be a numpy array")
@@ -558,6 +562,15 @@ def center_to_corners_format(bboxes_center: TensorType) -> TensorType:
         (center_x, center_y, width, height)
     corners format: contains the coordinates for the top-left and bottom-right corners of the box
         (top_left_x, top_left_y, bottom_right_x, bottom_right_y)
+
+    Args:
+        bboxes_center (`TensorType`):
+            A tensor or numpy array containing bounding boxes in center format, where each box is defined by the center
+            coordinates and width and height dimensions.
+
+    Returns:
+        `TensorType`: A tensor or numpy array containing the converted bounding boxes in corners format, defined by the
+        top-left and bottom-right corner coordinates.
     """
     # Function is used during model forward pass, so we use torch if relevant, without converting to numpy
     if is_torch_tensor(bboxes_center):
@@ -601,6 +614,15 @@ def corners_to_center_format(bboxes_corners: TensorType) -> TensorType:
         (top_left_x, top_left_y, bottom_right_x, bottom_right_y)
     center format: contains the coordinate for the center of the box and its the width, height dimensions
         (center_x, center_y, width, height)
+
+    Args:
+        bboxes_corners (`TensorType`):
+            A tensor or numpy array containing bounding box coordinates in corners format, where each entry represents
+            the top-left and bottom-right corners of a box.
+
+    Returns:
+        `TensorType`: A tensor or numpy array containing the same bounding boxes converted to center format with center
+        coordinates and width and height dimensions.
     """
     # Inverse function accepts different input types so implemented here too
     if is_torch_tensor(bboxes_corners):
@@ -632,6 +654,14 @@ def safe_squeeze(
 def rgb_to_id(color):
     """
     Converts RGB color to unique ID.
+
+    Args:
+        color (`Union[np.ndarray, Tuple[int, int, int]]`):
+            The input color to convert, which can be either a NumPy array with shape (3,) or (H, W, 3) containing uint8
+            values, or a tuple/list of three integers.
+
+    Returns:
+        `int`: A single integer representing the unique ID derived from the RGB components.
     """
     if isinstance(color, np.ndarray) and len(color.shape) == 3:
         if color.dtype == np.uint8:
@@ -643,6 +673,16 @@ def rgb_to_id(color):
 def id_to_rgb(id_map):
     """
     Converts unique ID to RGB color.
+
+    Args:
+        id_map (`Union[int, np.ndarray]`):
+            The input can be either a single integer ID or a NumPy array of IDs, where each element is converted to an
+            RGB triplet by taking modulo 256 for each channel.
+
+    Returns:
+        `Union[List[int], np.ndarray]`: A list of three integers representing the red, green, and blue components if
+        the input is a single ID, or a NumPy array with the original shape plus a new dimension of size 3 containing
+        the RGB values if the input is an array.
     """
     if isinstance(id_map, np.ndarray):
         id_map_copy = id_map.copy()

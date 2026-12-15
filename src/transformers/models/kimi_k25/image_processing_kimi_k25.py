@@ -113,7 +113,13 @@ class Kimi_K25ImageProcessor(TorchvisionBackend):
                 )
         super()._validate_preprocess_kwargs(size=size, **kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them with bicubic interpolation so dimensions fit patch size `14` and merge
+        size `2`, capped at 512 pixels per side and 16384 patches, rescales by `1/255`, normalizes with mean/std `0.5`,
+        splits into patches, and returns `pixel_values` and `image_grid_thw`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,
@@ -126,7 +132,18 @@ class Kimi_K25ImageProcessor(TorchvisionBackend):
         images: "torch.Tensor",
         patch_size: int,
     ) -> tuple["torch.Tensor", int, int]:
-        """Patchifies each image into flat layout of shape (`seq_len`, `patch_dim`) so we can concat dynamically shaped pixels."""
+        """Patchifies each image into flat layout of shape (`seq_len`, `patch_dim`) so we can concat dynamically shaped pixels.
+
+        Args:
+            images (`torch.Tensor`):
+                A PyTorch tensor containing the input images with shape (batch_size, channels, height, width).
+            patch_size (`int`):
+                The size of each patch along the height and width dimensions.
+
+        Returns:
+            `tuple[torch.Tensor, int, int]`: A tuple containing the flattened patches tensor, the grid height, and the
+            grid width.
+        """
         # Override: final layout is a 4D image instead of flattened 2D seq
         batch_size, channel, resized_height, resized_width = images.shape
         grid_h, grid_w = resized_height // patch_size, resized_width // patch_size

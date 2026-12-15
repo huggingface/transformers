@@ -198,6 +198,10 @@ class VisionEncoderDecoderModel(PreTrainedModel, GenerationMixin):
 
                 Behaves differently depending on whether a `config` is provided or automatically loaded.
 
+        Returns:
+            `PreTrainedModel`: A VisionEncoderDecoderModel instance initialized with the specified pretrained encoder
+            and decoder models.
+
         Example:
 
         ```python
@@ -211,7 +215,8 @@ class VisionEncoderDecoderModel(PreTrainedModel, GenerationMixin):
         >>> model.save_pretrained("./vit-bert")
         >>> # load fine-tuned model
         >>> model = VisionEncoderDecoderModel.from_pretrained("./vit-bert")
-        ```"""
+        ```
+        """
 
         kwargs_encoder = {
             argument[len("encoder_") :]: value for argument, value in kwargs.items() if argument.startswith("encoder_")

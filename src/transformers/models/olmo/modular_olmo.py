@@ -184,6 +184,14 @@ class OlmoForCausalLM(LlamaForCausalLM):
 
 
 class OlmoForSequenceClassification(LlamaForSequenceClassification):
+    """
+    A sequence classification model for the Olmo architecture
+
+    Args:
+        config (`PretrainedConfig`):
+            The model configuration object that defines the model architecture and parameters
+    """
+
     pass
 
 

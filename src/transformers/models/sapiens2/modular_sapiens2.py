@@ -541,7 +541,13 @@ class Sapiens2ImageProcessor(BeitImageProcessor):
     def __init__(self, **kwargs: Unpack[Sapiens2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images to 1024x768 bilinearly, rescales by `1/255`, and normalizes with ImageNet mean and std,
+        transforming `segmentation_maps` to match; when `boxes` are given, each person region is affine-warped to that
+        size, and `keypoints` yield ground-truth heatmaps and visibility weights.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

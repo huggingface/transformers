@@ -134,6 +134,14 @@ class RagConfig(PreTrainedConfig):
         Instantiate a [`EncoderDecoderConfig`] (or a derived class) from a pre-trained encoder model configuration and
         decoder model configuration.
 
+        Args:
+            question_encoder_config (`PreTrainedConfig`):
+                A pre-trained configuration object for the question encoder backbone that will be converted to a
+                dictionary.
+            generator_config (`PreTrainedConfig`):
+                A pre-trained configuration object for the answer generator backbone that will be converted to a
+                dictionary.
+
         Returns:
             [`EncoderDecoderConfig`]: An instance of a configuration object
         """

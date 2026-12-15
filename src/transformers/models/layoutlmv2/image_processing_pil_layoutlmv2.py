@@ -131,7 +131,12 @@ class LayoutLMv2ImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[LayoutLMv2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Runs Tesseract OCR on each image by default to extract `words` and bounding boxes, resizes each image to
+        224x224 with bilinear resampling, and returns `pixel_values` along with the OCR `words` and `boxes`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[LayoutLMv2ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

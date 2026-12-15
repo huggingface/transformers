@@ -485,7 +485,13 @@ class Olmo2ForCausalLM(Olmo2PreTrainedModel, GenerationMixin):
 
 
 class Olmo2ForSequenceClassification(GenericForSequenceClassification, Olmo2PreTrainedModel):
-    pass
+    """
+    A model for sequence classification tasks using the Olmo2 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 __all__ = ["Olmo2ForCausalLM", "Olmo2ForSequenceClassification", "Olmo2Model", "Olmo2PreTrainedModel"]

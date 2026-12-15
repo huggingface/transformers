@@ -85,6 +85,10 @@ class Seq2SeqTrainingArguments(TrainingArguments):
         """
         Serializes this instance while replace `Enum` by their values and `GenerationConfig` by dictionaries (for JSON
         serialization support). It obfuscates the token values by removing their value.
+
+        Returns:
+            `dict`: A dictionary containing the serialized arguments with `GenerationConfig` instances converted to
+            dictionaries.
         """
         # filter out fields that are defined as field(init=False)
         d = super().to_dict()
