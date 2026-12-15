@@ -219,14 +219,14 @@ class ModelSequenceParallel(SequenceParallelLayer):
 
     def transform_inputs_pre_forward(self, module: nn.Module, args: tuple, kwargs: dict, sp_mesh: DeviceMesh):
         # 1) Reject a cache (past tokens are not sharded) and bind positional inputs by name.
-        if kwargs.get("past_key_values") is not None:
-            raise ValueError(
-                "Sequence parallelism only supports training: `past_key_values` are not allowed. Run the model on "
-                "full sequences without a cache, or disable sequence parallelism."
-            )
-        kwargs["use_cache"] = False
         if args:
             kwargs, args = {**inspect.signature(module.forward).bind_partial(*args).arguments, **kwargs}, ()
+        if kwargs.get("cache") is not None or kwargs.get("past_key_values") is not None:
+            raise ValueError(
+                "Sequence parallelism only supports training: `cache` / `past_key_values` are not allowed. Run the "
+                "model on full sequences without a cache, or disable sequence parallelism."
+            )
+        kwargs["use_cache"] = False
 
         # 2) Pad the full sequence before the model builds masks and splits it across ranks.
         tokens = kwargs["inputs_embeds"] if kwargs.get("input_ids") is None else kwargs["input_ids"]
