@@ -1,0 +1,44 @@
+name: Copy a Docker Hub image to cr.hf.co
+description: >-
+  Last step of the image build jobs: copies the image the job just pushed to Docker Hub (`huggingface/<name>:<tag>`) to
+  the Hugging Face container registry (`cr.hf.co/transformers-community/<name>:<tag>`). `hf-containers copy` streams
+  registry to registry (no local image or containerd image store needed) and skips the layers cr.hf.co already has.
+  The container repository must exist (a push to a missing one fails with `NAME_UNKNOWN`): create it once at
+  https://huggingface.co/new-container, public, in `transformers-community`. The job must already be logged in to Docker
+  Hub (`hf-containers` reads the Docker config).
+
+inputs:
+  name:
+    description: The image name, the same on Docker Hub (under `huggingface/`) and on cr.hf.co (e.g. `transformers-quality`).
+    required: true
+  tag:
+    description: The tag to copy.
+    required: false
+    default: latest
+  hf-token:
+    description: A Hugging Face token with write access to the `transformers-community` org.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+      with:
+        python-version: "3.12"
+
+    # `hf-containers` is the CLI that `hf extensions install hf-containers` adds as `hf containers`, installed here at a
+    # pinned commit (`hf extensions install` takes no version).
+    - name: Install hf-containers
+      shell: bash
+      run: |
+        python -m pip install --no-cache-dir "huggingface_hub==2.6.0" \
+          "hf-containers @ git+https://github.com/huggingface/hf-containers@818b0238339e944d84d99b5a897a5c9853b0d7d4"  # version 1.1.0 in its pyproject.toml (no PyPI release, no git tag)
+
+    - name: Copy huggingface/${{ inputs.name }}:${{ inputs.tag }} to cr.hf.co
+      shell: bash
+      env:
+        HF_TOKEN: ${{ inputs.hf-token }}
+        SRC: huggingface/${{ inputs.name }}:${{ inputs.tag }}
+        DST: cr.hf.co/transformers-community/${{ inputs.name }}:${{ inputs.tag }}
+      run: hf-containers copy "$SRC" "$DST"

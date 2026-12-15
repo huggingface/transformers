@@ -28,11 +28,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -194,7 +196,7 @@ class PLBartModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PLBartModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PLBartModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = PLBartModelTester
 
     all_model_classes = (
@@ -488,7 +490,11 @@ class PLBartStandaloneDecoderModelTester(ModelTesterConfigMixin):
         if self.use_labels:
             lm_labels = ids_tensor([self.batch_size, self.decoder_seq_length], self.vocab_size)
 
-        config = PLBartConfig(
+        config = self.get_config()
+        return (config, input_ids, attention_mask, lm_labels)
+
+    def get_config(self):
+        return PLBartConfig(
             vocab_size=self.vocab_size,
             d_model=self.d_model,
             decoder_layers=self.decoder_layers,
@@ -504,8 +510,6 @@ class PLBartStandaloneDecoderModelTester(ModelTesterConfigMixin):
             max_position_embeddings=self.max_position_embeddings,
             is_encoder_decoder=self.is_encoder_decoder,
         )
-
-        return (config, input_ids, attention_mask, lm_labels)
 
     def create_and_check_decoder_model_past(
         self,

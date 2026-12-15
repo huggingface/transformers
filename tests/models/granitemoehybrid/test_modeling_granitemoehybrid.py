@@ -61,15 +61,9 @@ class GraniteMoeHybridModelTester(BambaModelTester):
     small_config_overrides = {
         "use_cache": False,
         "shared_intermediate_size": 174,
-        "layer_types": ["linear_attention", "full_attention"],
-    }
-
-    def _update_layer_configs(self):
-        super()._update_layer_configs()
         # GraniteMoeHybrid uses layer_types instead of attn_layer_indices
-        self.layer_types = ["mamba"] * self.num_hidden_layers
-        for idx in self.attn_layer_indices:
-            self.layer_types[idx] = "attention"
+        "layer_types": ["attention", "mamba", "mamba", "mamba"],
+    }
 
     def get_config(self):
         return super().get_config(

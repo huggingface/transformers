@@ -1263,7 +1263,7 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         if ct_qconfig is None:
             return False
         for group in ct_qconfig.config_groups.values():
-            weights = group.weights
+            weights = group.weights  # ty: ignore
             if weights is not None and weights.type == "float" and weights.num_bits == 8:
                 return True
         return False
