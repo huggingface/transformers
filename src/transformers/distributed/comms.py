@@ -140,8 +140,8 @@ class CommsManager:
     ) -> None:
         """Register a fast kernel for op_name (scoped to process_group, or every group if None).
 
-        Returning None from fn falls back to torch.distributed. When owner is given, a weakref.finalize hook
-        unregisters fn and runs teardown as soon as owner is garbage-collected (and also at interpreter exit).
+        Returning None falls back to torch.distributed. When owner is given, the kernel is unregistered and torn down
+        automatically when owner is garbage-collected (or on interpreter exit).
         """
         group_name = process_group.group_name if process_group is not None else None
         key = (op_name, group_name)
@@ -149,27 +149,22 @@ class CommsManager:
         if process_group is not None:
             self._process_groups_by_name[group_name] = process_group
 
-        self._teardowns = [t for t in self._teardowns if getattr(t, "alive", True)]
         if owner is not None:
-
-            def _cleanup(kernels=self._fast_kernels, key=key, fn=fn, teardown=teardown):
-                entries = kernels.get(key)
-                if entries is not None:
-                    try:
-                        entries.remove(fn)
-                    except ValueError:
-                        pass
-                    if not entries:
-                        kernels.pop(key, None)
-                if teardown is not None:
-                    teardown()
-
-            self._teardowns.append(weakref.finalize(owner, _cleanup))
+            self._teardowns.append(weakref.finalize(owner, self._unregister, key, fn, teardown))
         elif teardown is not None and teardown not in self._teardowns:
             self._teardowns.append(teardown)
 
+    def _unregister(self, key: tuple[str, str | None], fn: Callable, teardown: Callable[[], None] | None) -> None:
+        entries = self._fast_kernels.get(key)
+        if entries and fn in entries:
+            entries.remove(fn)
+            if not entries:
+                del self._fast_kernels[key]
+        if teardown is not None:
+            teardown()
+
     def destroy(self) -> None:
-        for teardown in list(self._teardowns):
+        for teardown in self._teardowns:
             teardown()
         self._fast_kernels.clear()
         self._teardowns.clear()
