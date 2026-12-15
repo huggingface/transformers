@@ -277,6 +277,21 @@ class AffineKernelVsReferenceTest(unittest.TestCase):
         self.assertEqual(deq.dtype, torch.bfloat16)
         self.assertEqual(deq.shape, weight.shape)
 
+    def test_dequantize_on_mps_without_kernel_uses_reference(self):
+        """`dequantize=True` on MPS must not need the kernel: Hub kernels off, offline or no build for this torch."""
+        from transformers.integrations import metal_quantization
+
+        weight = (torch.randn(64, 256) * 0.05).to(torch.bfloat16)
+        packed, scales, biases = (t.to("mps") for t in metal_quantization._affine_quantize_tensor(weight, 64, 4))
+        with (
+            patch.object(metal_quantization, "_METAL_KERNEL", None),
+            patch.object(metal_quantization, "lazy_load_kernel", return_value=None),
+        ):
+            deq = metal_quantization.affine_dequantize(packed, scales, biases, group_size=64, bits=4)
+        ref = metal_quantization._affine_dequantize_tensor(packed.cpu(), scales.cpu(), biases.cpu(), 64, 4)
+        self.assertEqual(deq.device.type, "mps")
+        self.assertTrue(torch.equal(deq.cpu(), ref))
+
 
 @require_torch
 class MetalLinearTest(unittest.TestCase):

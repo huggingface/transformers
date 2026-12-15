@@ -217,7 +217,12 @@ def affine_quantize(weight: torch.Tensor, group_size: int, bits: int):
 def affine_dequantize(w_packed: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor, group_size: int, bits: int):
     """``mx.dequantize`` on MPS, the torch reference elsewhere. Returns ``scales``' dtype."""
     if w_packed.device.type == "mps":
-        return load_metal_kernel().dequantize(w_packed, scales, biases, group_size=group_size, bits=bits)
+        try:
+            kernel = load_metal_kernel()
+        except ImportError:  # Hub kernels off, offline or no build: `dequantize=True` must not need the kernel
+            pass
+        else:
+            return kernel.dequantize(w_packed, scales, biases, group_size=group_size, bits=bits)
     return _affine_dequantize_tensor(w_packed, scales, biases, group_size, bits)
 
 
