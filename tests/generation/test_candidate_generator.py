@@ -4,6 +4,7 @@ import weakref
 from unittest.mock import MagicMock
 
 import torch
+from parameterized import parameterized
 
 from transformers import (
     AutoConfig,
@@ -343,44 +344,48 @@ class TestUniversalSpeculativeDecoding(unittest.TestCase):
         # Assert that the outputs match
         cls.assertEqual(usd_text, vanilla_text)
 
-    def test_assistant_cache_rollback_with_different_tokenizers(self):
+    @parameterized.expand([False, True])
+    def test_assistant_cache_rollback_with_different_tokenizers(self, do_sample: bool):
         """
         With different tokenizers (UAD with greedy decoding, USD with sampling), the assistant cache keeps at most the
         common prefix of the previous draft and the new assistant input, counted in assistant tokens, and the output
         matches greedy decoding.
         """
-        target = AutoModelForCausalLM.from_pretrained(self.target_name).to(torch_device)
+        model = AutoModelForCausalLM.from_pretrained(self.target_name).to(torch_device)
         inputs = self.target_tokenizer("Hugging Face is an open-source company", return_tensors="pt").to(torch_device)
-        expected = target.generate(**inputs, max_new_tokens=30, do_sample=False)
+        expected = model.generate(**inputs, max_new_tokens=30, do_sample=False)
 
-        for generation_kwargs in ({"do_sample": False}, {"do_sample": True, "top_k": 1}):
-            with self.subTest(**generation_kwargs):
-                # USD prunes the assistant's LM head in place, and keeps its translator per pair of tokenizers
-                assistant_model = AutoModelForCausalLM.from_pretrained(self.assistant_name).to(torch_device)
-                assistant_tokenizer = AutoTokenizer.from_pretrained(self.assistant_name)
-                assistant_generate = assistant_model.generate
-                drafts = []
+        generation_kwargs = {"do_sample": do_sample}
+        if do_sample:
+            generation_kwargs["top_k"] = 1
 
-                def generate(*args, **kwargs):
-                    cache, input_ids = kwargs.get("cache"), kwargs["input_ids"]
-                    if cache is not None:
-                        # The cache holds all the ids of the previous draft but the last one
-                        cached_ids = drafts[-1][0, :-1]
-                        length = min(cached_ids.shape[-1], input_ids.shape[-1] - 1)
-                        num_common = int((cached_ids[:length] == input_ids[0, :length]).long().cumprod(-1).sum())
-                        self.assertLessEqual(cache.get_seq_length(), num_common)
-                    output = assistant_generate(*args, **kwargs)
-                    drafts.append(output.sequences)
-                    return output
+        # USD prunes the assistant's LM head in place, and keeps its translator per pair of tokenizers
+        assistant_model = AutoModelForCausalLM.from_pretrained(self.assistant_name).to(torch_device)
+        assistant_tokenizer = AutoTokenizer.from_pretrained(self.assistant_name)
 
-                assistant_model.generate = generate
-                output = target.generate(
-                    **inputs,
-                    max_new_tokens=30,
-                    assistant_model=assistant_model,
-                    tokenizer=self.target_tokenizer,
-                    assistant_tokenizer=assistant_tokenizer,
-                    **generation_kwargs,
-                )
-                self.assertGreater(len(drafts), 1)
-                self.assertTrue(torch.equal(output, expected))
+        assistant_generate = assistant_model.generate
+        drafts = []
+
+        def new_generate(*args, **kwargs):
+            cache, input_ids = kwargs.get("cache"), kwargs["input_ids"]
+            if cache is not None:
+                # The cache holds all the ids of the previous draft but the last one
+                cached_ids = drafts[-1][0, :-1]
+                length = min(cached_ids.shape[-1], input_ids.shape[-1] - 1)
+                num_common = int((cached_ids[:length] == input_ids[0, :length]).long().cumprod(-1).sum())
+                self.assertLessEqual(cache.get_seq_length(), num_common)
+            output = assistant_generate(*args, **kwargs)
+            drafts.append(output.sequences)
+            return output
+
+        assistant_model.generate = new_generate
+        output = model.generate(
+            **inputs,
+            max_new_tokens=30,
+            assistant_model=assistant_model,
+            tokenizer=self.target_tokenizer,
+            assistant_tokenizer=assistant_tokenizer,
+            **generation_kwargs,
+        )
+        self.assertGreater(len(drafts), 1)
+        self.assertTrue(torch.equal(output, expected))
