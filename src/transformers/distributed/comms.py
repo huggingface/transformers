@@ -136,36 +136,30 @@ class CommsManager:
         *,
         process_group=None,
         teardown: Callable[[], None] | None = None,
-        owner: object | None = None,
-    ) -> None:
-        """Register a fast kernel for op_name (scoped to process_group, or every group if None).
-
-        Returning None falls back to torch.distributed. When owner is given, the kernel is unregistered and torn down
-        automatically when owner is garbage-collected (or on interpreter exit).
-        """
+    ) -> Callable[[], None]:
+        """Register a fast kernel for op_name (scoped to process_group, or every group if None); returns a release callback."""
         group_name = process_group.group_name if process_group is not None else None
         key = (op_name, group_name)
         self._fast_kernels[key].append(fn)
         if process_group is not None:
             self._process_groups_by_name[group_name] = process_group
 
-        if owner is not None:
-            self._teardowns.append(weakref.finalize(owner, self._unregister, key, fn, teardown))
-        elif teardown is not None and teardown not in self._teardowns:
-            self._teardowns.append(teardown)
-
-    def _unregister(self, key: tuple[str, str | None], fn: Callable, teardown: Callable[[], None] | None) -> None:
-        entries = self._fast_kernels.get(key)
-        if entries and fn in entries:
-            entries.remove(fn)
-            if not entries:
+        def release() -> None:
+            if release not in self._teardowns:
+                return
+            self._teardowns.remove(release)
+            self._fast_kernels[key].remove(fn)
+            if not self._fast_kernels[key]:
                 del self._fast_kernels[key]
-        if teardown is not None:
-            teardown()
+            if teardown is not None:
+                teardown()
+
+        self._teardowns.append(release)
+        return release
 
     def destroy(self) -> None:
-        for teardown in self._teardowns:
-            teardown()
+        for release in list(self._teardowns):
+            release()
         self._fast_kernels.clear()
         self._teardowns.clear()
         self._deferred_groups.clear()
@@ -204,13 +198,10 @@ class CommsManager:
         # 2. Fast TP all-reduce kernel: still accelerates dense TP layers like o_proj / down_proj.
         kernel = _build_all_reduce_kernel(distributed_config.tp_all_reduce_implementation, tp_group, model=model)
         if kernel is not None:
-            self.register(
-                "all_reduce_forward",
-                kernel,
-                process_group=tp_group,
-                teardown=getattr(kernel, "destroy", None),
-                owner=model,
+            release = self.register(
+                "all_reduce_forward", kernel, process_group=tp_group, teardown=getattr(kernel, "destroy", None)
             )
+            weakref.finalize(model, release)
 
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
         """True when module linearly sums hooked EP experts and TP shared_experts with no outer hook."""

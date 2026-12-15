@@ -362,44 +362,53 @@ class TestCommsManager(TestCasePlus):
         style.install_forward(emb, mesh=SimpleNamespace(), config=SimpleNamespace(), mesh_manager=SimpleNamespace())
         self.assertTrue(getattr(emb.forward, "_torchdynamo_disable", False))
 
-    def test_register_owner_finalizer_cleanup(self):
-        """owner= unregisters and tears down the kernel on owner GC, and stays idempotent with destroy()."""
+    def test_register_release_and_model_gc_cleanup(self):
+        """register() returns an idempotent release() handle, and configure() ties it to model GC."""
         mgr = CommsManager()
         pg = SimpleNamespace(group_name="tp_0")
 
-        # 1. Owner GC unregisters and tears down once; subsequent destroy() does not double-run teardown.
+        # 1. Explicit release() unregisters and tears down once; repeat release() / destroy() are no-ops.
         teardown_calls = [0]
-        owner = nn.Linear(4, 4)
-        mgr.register(
+        release = mgr.register(
             "all_reduce_forward",
             lambda t, _pg: t,
             process_group=pg,
             teardown=lambda: teardown_calls.__setitem__(0, teardown_calls[0] + 1),
-            owner=owner,
         )
         self.assertEqual(len(mgr._get_fast_kernels("all_reduce_forward", pg)), 1)
-        del owner
+        release()
+        release()
+        mgr.destroy()
+        self.assertEqual(teardown_calls[0], 1)
+        self.assertEqual(mgr._get_fast_kernels("all_reduce_forward", pg), ())
+
+        # 2. configure() releases the kernel automatically when model is garbage-collected.
+        teardown_calls = [0]
+
+        class FakeKernel:
+            def __init__(self, _pg, *, model):
+                pass
+
+            def destroy(self):
+                teardown_calls[0] += 1
+
+        mesh_mgr = SimpleNamespace(get_mesh=lambda _name: SimpleNamespace(get_group=lambda: pg))
+        model = nn.Linear(4, 4)
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.cuda.is_available", return_value=True),
+            patch(
+                "transformers.integrations.hub_kernels.get_kernel",
+                return_value=SimpleNamespace(AllReduceKernel=FakeKernel),
+            ),
+        ):
+            mgr.configure(model, mesh_mgr, DistributedConfig(tp_size=2, tp_all_reduce_implementation="org/my-ar"))
+        self.assertEqual(len(mgr._get_fast_kernels("all_reduce_forward", pg)), 1)
+        del model
         gc.collect()
         self.assertEqual(teardown_calls[0], 1)
         self.assertEqual(mgr._get_fast_kernels("all_reduce_forward", pg), ())
-        mgr.destroy()
-        self.assertEqual(teardown_calls[0], 1)
-
-        # 2. Explicit destroy() tears down once; later owner GC does not double-run teardown.
-        teardown_calls = [0]
-        owner2 = nn.Linear(4, 4)
-        mgr.register(
-            "all_reduce_forward",
-            lambda t, _pg: t,
-            process_group=pg,
-            teardown=lambda: teardown_calls.__setitem__(0, teardown_calls[0] + 1),
-            owner=owner2,
-        )
-        mgr.destroy()
-        self.assertEqual(teardown_calls[0], 1)
-        del owner2
-        gc.collect()
-        self.assertEqual(teardown_calls[0], 1)
+        self.assertEqual(mgr._teardowns, [])
 
     @require_torch_multi_gpu
     def test_symm_mem_and_deepseek_v2_end_to_end(self):
