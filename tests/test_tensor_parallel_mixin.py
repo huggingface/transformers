@@ -23,6 +23,7 @@ from transformers.distributed.configuration_utils import DistributedConfig
 from transformers.distributed.parallel_utils import _get_parameter_plan
 from transformers.testing_utils import (
     SINGLE_PROCESS_DEVICES,
+    _run_slow_tests,
     is_tensor_parallel_test,
     is_torch_available,
     torch_device,
@@ -47,8 +48,8 @@ if is_torch_available():
 # Constants
 # =============================================================================
 
-# Set to None to run distributed TP tests for every model with a plan.
-# Representative MoE and dense model types covered by distributed TP tests.
+# Representative MoE and dense model types covered by distributed TP tests. With RUN_SLOW (the nightly CPU job), every
+# model with a plan runs them. Set to None to do the same without RUN_SLOW.
 TP_DISTRIBUTED_TEST_MODEL_TYPES = {
     # Dense
     "qwen3",
@@ -403,11 +404,13 @@ class TensorParallelTesterMixin(ABC):
     def _skip_if_tp_distributed_not_enabled(self):
         """Skip expensive distributed TP tests for models outside the allowlist."""
         config = self.model_tester.get_config()
-        if TP_DISTRIBUTED_TEST_MODEL_TYPES is not None and config.model_type not in TP_DISTRIBUTED_TEST_MODEL_TYPES:
+        if _run_slow_tests or TP_DISTRIBUTED_TEST_MODEL_TYPES is None:
+            return
+        if config.model_type not in TP_DISTRIBUTED_TEST_MODEL_TYPES:
             self.skipTest(
                 f"Tensor parallel distributed tests are not enabled for model_type={config.model_type!r} "
                 f"(enabled: {sorted(TP_DISTRIBUTED_TEST_MODEL_TYPES)}). "
-                "Set TP_DISTRIBUTED_TEST_MODEL_TYPES = None to run all tests."
+                "Set RUN_SLOW=1 to run all tests."
             )
 
     def _skip_if_single_process_device(self):
