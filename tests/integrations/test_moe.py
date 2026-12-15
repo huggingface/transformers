@@ -176,24 +176,30 @@ class GroupedMmFallbackCompileTest(unittest.TestCase):
     @require_torch_gpu
     @require_torch_bf16
     @unittest.skipUnless(hasattr(torch.Tag, "cudagraph_unsafe"), "needs torch.Tag.cudagraph_unsafe")
-    def test_forward_reduce_overhead_bf16(self):
-        # In bf16, compiled `grouped_mm` used torch's kernel, which syncs with the host on GPUs without a native one
+    def test_forward_backward_reduce_overhead_bf16(self):
+        # In bf16, compiled `grouped_mm` calls torch's op, which syncs with the host on GPUs without a native kernel
         torch._dynamo.reset()
         experts = make_experts(num_experts=NUM_EXPERTS, hidden=8, inter=16, is_expert_parallel=False)
-        experts.gate_up_proj = experts.gate_up_proj.to(torch.bfloat16)
-        experts.down_proj = experts.down_proj.to(torch.bfloat16)
-        hidden_states = self.hidden_states.detach().to(torch.bfloat16)
+        experts.gate_up_proj = experts.gate_up_proj.to(torch.bfloat16).requires_grad_()
+        experts.down_proj = experts.down_proj.to(torch.bfloat16).requires_grad_()
+        hidden_states = self.hidden_states.detach().to(torch.bfloat16).requires_grad_()
         top_k_weights = self.top_k_weights.to(torch.bfloat16)
+        tensors = [hidden_states, experts.gate_up_proj, experts.down_proj]
+
+        def run(fn, top_k_index):
+            for tensor in tensors:
+                tensor.grad = None
+            output = fn(experts, hidden_states, top_k_index, top_k_weights)
+            output.float().square().sum().backward()
+            return [output.detach().clone()] + [tensor.grad.clone() for tensor in tensors]
 
         routings = [self.top_k_index, self.top_k_index.flip(-1), (self.top_k_index + 1) % NUM_EXPERTS]
-        # Compiled in bf16, the output differs from eager by rounding, but CUDA graphs must not change it
+        # Compiled in bf16, the results differ from eager by rounding, but CUDA graphs must not change them
         compiled = torch.compile(grouped_mm_experts_forward)
         with_graphs = torch.compile(grouped_mm_experts_forward, mode="reduce-overhead")
-        with torch.no_grad():
-            for top_k_index in routings * 2:
-                args = (experts, hidden_states, top_k_index, top_k_weights)
-                expected = compiled(*args).clone()
-                torch.testing.assert_close(with_graphs(*args).clone(), expected)
+        for top_k_index in routings * 2:
+            expected = run(compiled, top_k_index)
+            torch.testing.assert_close(run(with_graphs, top_k_index), expected)
 
 
 @require_torch
