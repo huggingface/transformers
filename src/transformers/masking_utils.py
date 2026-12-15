@@ -214,7 +214,22 @@ def add_offsets_to_mask_function(mask_function: Callable, q_offset: int, kv_offs
     """
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
-        return mask_function(batch_idx, head_idx, q_idx + q_offset, kv_idx + kv_offset)
+        return kv_idx + kv_offset >= 0 & mask_function(
+            batch_idx, head_idx, q_idx + q_offset, (kv_idx + kv_offset).clamp(min=0)
+        )
+
+    return inner_mask
+
+
+def restrict_negative_kv_positions(mask_function: Callable) -> Callable:
+    """
+    This function makes sure negative kv positions are not taking part in the attention.
+    """
+
+    def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
+        # Note that torch comparison does not short-circuit, so we need to clamp the other branch to avoid crashing even though
+        # the final result will always be False if kv_idx < 0
+        return kv_idx >= 0 & mask_function(batch_idx, head_idx, q_idx, kv_idx.clamp(min=0))
 
     return inner_mask
 
@@ -529,6 +544,9 @@ def sdpa_mask(
     head_arange = torch.arange(1, device=device)
     q_arange = torch.arange(q_length, device=device) + q_offset
     kv_arange = torch.arange(kv_length, device=device) + kv_offset
+
+    # We may have negative positions due to negative kv offset - they should not take part in the attention no matter what
+    mask_function = restrict_negative_kv_positions(mask_function)
 
     # Actual mask creation
     # Option 1: Fast non-vmap mask creation (default)
