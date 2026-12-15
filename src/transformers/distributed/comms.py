@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import atexit
 import weakref
 from collections import defaultdict
 from collections.abc import Callable
@@ -343,7 +342,6 @@ class CommsManager:
 
 
 comms_manager = CommsManager()
-atexit.register(comms_manager.destroy)
 
 
 if is_torch_available():
