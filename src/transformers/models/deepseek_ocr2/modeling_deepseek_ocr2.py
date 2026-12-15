@@ -1538,9 +1538,6 @@ class DeepseekOcr2ForConditionalGeneration(DeepseekOcr2PreTrainedModel, Multimod
     def get_output_embeddings(self) -> nn.Module:
         return self.lm_head
 
-    def pack_image_features(self):
-        raise NotImplementedError("DeepseekOcr2 does not use pack_image_features")
-
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
