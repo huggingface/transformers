@@ -32,6 +32,10 @@ from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Moe
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
 
 
+# The functional collectives `all_reduce` traces to, in either schema (overload packet or default overload).
+_FUNCOL_AR_TARGETS = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
+
+
 @contextlib.contextmanager
 def _count_all_reduces(mgr: CommsManager = comms_manager):
     calls = [0]
@@ -51,23 +55,6 @@ def _count_all_reduces(mgr: CommsManager = comms_manager):
 # ---------------------------------------------------------------------------
 # Distributed workers (top-level functions required by multiprocessing.spawn)
 # ---------------------------------------------------------------------------
-
-
-def _worker_compiled_collectives_autograd(rank):
-    pg = dist.group.WORLD
-    expected_sum = float(sum(range(1, dist.get_world_size() + 1)))
-    mgr = CommsManager()
-
-    # Forward + backward collectives trace cleanly under torch.compile(fullgraph=True).
-    compiled = torch.compile(
-        lambda x: mgr.all_reduce_forward(mgr.all_reduce_backward(x, pg) * float(rank + 1), pg),
-        fullgraph=True,
-    )
-    x = torch.ones((2, 4), requires_grad=True)
-    y = compiled(x)
-    y.sum().backward()
-    torch.testing.assert_close(y, torch.full_like(y, expected_sum))
-    torch.testing.assert_close(x.grad, torch.full_like(x, expected_sum))
 
 
 def _worker_moe_coalescing_bias_and_compile(rank):
@@ -102,23 +89,35 @@ def _worker_moe_coalescing_bias_and_compile(rank):
         comms_manager._install_moe_coalescing(moe, tp_mesh.get_group(), ep_mesh.get_group())
 
         # Coalesced MoE compiles to 1 all_reduce node while keeping exact 1x bias and sigmoid gating.
-        ar_targets = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
         ar_node_counts = []
         compiled = torch.compile(
             moe,
-            backend=lambda gm, _: (ar_node_counts.append(sum(n.target in ar_targets for n in gm.graph.nodes)), gm)[1],
+            backend=lambda gm, _: (
+                ar_node_counts.append(sum(n.target in _FUNCOL_AR_TARGETS for n in gm.graph.nodes)),
+                gm,
+            )[1],
             fullgraph=True,
         )
         torch.testing.assert_close(compiled(x), ref_out, atol=1e-5, rtol=1e-5)
         assert ar_node_counts == [1]
 
 
-_FUNCOL_AR_TARGETS = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
-
-
-def _worker_fast_kernel_compile_fallback_and_scoping(rank):
+def _worker_compiled_collectives_and_fast_kernel(rank):
     pg, other_pg = dist.group.WORLD, dist.new_group([0, 1])
     expected = float(sum(range(1, dist.get_world_size() + 1)))
+
+    # 1. Forward + backward collectives trace cleanly under torch.compile(fullgraph=True) with exact gradients.
+    mgr = CommsManager()
+    compiled_autograd = torch.compile(
+        lambda x: mgr.all_reduce_forward(mgr.all_reduce_backward(x, pg) * float(rank + 1), pg),
+        fullgraph=True,
+    )
+    x = torch.ones((2, 4), requires_grad=True)
+    y = compiled_autograd(x)
+    y.sum().backward()
+    torch.testing.assert_close(y, torch.full_like(y, expected))
+    torch.testing.assert_close(x.grad, torch.full_like(x, expected))
+
     hits, destroyed = 0, False
 
     def fake_kernel(tensor, process_group):
@@ -137,7 +136,7 @@ def _worker_fast_kernel_compile_fallback_and_scoping(rank):
     comms_manager.destroy()
     comms_manager.register("all_reduce_forward", fake_kernel, process_group=pg, teardown=teardown)
     try:
-        # 1. Under torch.compile, small tensors hit the kernel and large ones fall back to torch.distributed.
+        # 2. Under torch.compile, small tensors hit the kernel and large ones fall back to torch.distributed.
         compiled = torch.compile(lambda t: comms_manager.all_reduce_forward(t, pg), fullgraph=True)
         with torch.no_grad():
             small = torch.full((2, 4), float(rank + 1))  # 32B -> fast kernel
@@ -147,7 +146,7 @@ def _worker_fast_kernel_compile_fallback_and_scoping(rank):
             torch.testing.assert_close(compiled(large), torch.full_like(large, expected))
             assert hits == 1
 
-        # 2. Another ProcessGroup skips the kernel and compiles to native functional all_reduce.
+        # 3. Another ProcessGroup skips the kernel and compiles to native functional all_reduce.
         seen_targets = []
 
         def record_graph(gm, _):
@@ -166,7 +165,7 @@ def _worker_fast_kernel_compile_fallback_and_scoping(rank):
         assert any(t in _FUNCOL_AR_TARGETS for t in seen_targets)
         assert torch.ops.transformers.fast_all_reduce.default not in seen_targets
 
-        # 3. Training tensors bypass the fast kernel so autograd stays exact.
+        # 4. Training tensors bypass the fast kernel so autograd stays exact.
         x_train = small.clone().requires_grad_(True)
         y_train = comms_manager.all_reduce_forward(x_train, pg)
         y_train.sum().backward()
@@ -178,34 +177,35 @@ def _worker_fast_kernel_compile_fallback_and_scoping(rank):
     assert destroyed and not comms_manager._fast_kernels
 
 
-def _worker_symm_mem_kernel(rank):
+def _worker_symm_mem_and_deepseek_v2_end_to_end(rank, model_dir):
     torch.cuda.set_device(rank)
     pg, dev = dist.group.WORLD, torch.device(f"cuda:{rank}")
-    expected_sum = float(sum(range(1, dist.get_world_size() + 1)))
+    world_size = dist.get_world_size()
+    expected_sum = float(sum(range(1, world_size + 1)))
+    input_ids = torch.arange(8, device=dev).unsqueeze(0)
 
     def make_tensor(shape, **kwargs):
         return torch.full(shape, float(rank + 1), dtype=torch.bfloat16, device=dev, **kwargs)
 
+    def load(dtype=torch.float32, **dist_kwargs):
+        cfg = DistributedConfig(tp_size=world_size, ep_size=world_size, **dist_kwargs)
+        return DeepseekV2ForCausalLM.from_pretrained(
+            model_dir, distributed_config=cfg, dtype=dtype, attn_implementation="eager"
+        )
+
+    # 1. SymmMemAllReduce: torch.compile(fullgraph=True) via transformers::fast_all_reduce, where
+    #    small aligned -> SymmMem, > 64 KiB or unaligned 2-byte -> NCCL fallback.
     comms_manager.destroy()
     symm = SymmMemAllReduce(pg, max_bytes=64 * 1024, device=dev)
     comms_manager.register("all_reduce_forward", symm, process_group=pg, teardown=symm.destroy)
     try:
-        # 1. torch.compile(fullgraph=True) via transformers::fast_all_reduce:
-        #    small aligned -> SymmMem, > 64 KiB or unaligned 2-byte -> NCCL fallback.
         compiled = torch.compile(lambda t: comms_manager.all_reduce_forward(t, pg), fullgraph=True)
         with torch.no_grad():
             for shape in ((4, 1024), (64, 1024), (1,)):
-                x = make_tensor(shape)
-                torch.testing.assert_close(compiled(x), torch.full_like(x, expected_sum))
+                tensor = make_tensor(shape)
+                torch.testing.assert_close(compiled(tensor), torch.full_like(tensor, expected_sum))
 
-        # 2. Training tensors bypass SymmMem so autograd stays exact.
-        x_train = make_tensor((4, 1024), requires_grad=True)
-        y_train = comms_manager.all_reduce_forward(x_train, pg)
-        y_train.sum().backward()
-        torch.testing.assert_close(y_train, torch.full_like(y_train, expected_sum))
-        torch.testing.assert_close(x_train.grad, torch.ones_like(x_train))
-
-        # 3. SymmMem captures and replays cleanly inside a CUDA graph.
+        # SymmMem captures and replays cleanly inside a CUDA graph.
         static_in = make_tensor((4, 1024))
         static_out = torch.empty_like(static_in)
         with torch.no_grad():
@@ -222,18 +222,6 @@ def _worker_symm_mem_kernel(rank):
         comms_manager.destroy()
     assert symm._buffer is None and not comms_manager._fast_kernels
 
-
-def _worker_deepseek_v2_end_to_end(rank, model_dir):
-    torch.cuda.set_device(rank)
-    world_size, dev = dist.get_world_size(), torch.device(f"cuda:{rank}")
-    input_ids = torch.arange(8, device=dev).unsqueeze(0)
-
-    def load(dtype=torch.float32, **dist_kwargs):
-        cfg = DistributedConfig(tp_size=world_size, ep_size=world_size, **dist_kwargs)
-        return DeepseekV2ForCausalLM.from_pretrained(
-            model_dir, distributed_config=cfg, dtype=dtype, attn_implementation="eager"
-        )
-
     with torch.no_grad():
         ref_model = DeepseekV2ForCausalLM.from_pretrained(
             model_dir, dtype=torch.float32, attn_implementation="eager"
@@ -241,17 +229,12 @@ def _worker_deepseek_v2_end_to_end(rank, model_dir):
         ref_fp32 = ref_model(input_ids).logits
         ref_bf16 = ref_model.to(torch.bfloat16)(input_ids).logits
 
-        # 1. Default TP=EP=2: MoE coalescing reduces 2 layers from 6 -> 4 all-reduces with exact logits.
+        # 2. Default TP=EP=2: MoE coalescing reduces 2 layers from 6 -> 4 all-reduces with exact logits.
         with _count_all_reduces() as calls:
             model = load()
             assert all(layer.mlp.forward.__name__ == "wrapped_forward" for layer in model.model.layers)
             torch.testing.assert_close(model(input_ids).logits, ref_fp32, atol=1e-4, rtol=1e-4)
             assert calls[0] == 4
-
-        # 2. ep_implementation="all_to_all": routed output is already full, so coalescing is skipped.
-        model = load(ep_implementation="all_to_all")
-        assert all(layer.mlp.forward.__name__ != "wrapped_forward" for layer in model.model.layers)
-        torch.testing.assert_close(model(input_ids).logits, ref_fp32, atol=1e-4, rtol=1e-4)
 
         # 3. tp_all_reduce_implementation="symm_mem": configure() wires SymmMemAllReduce automatically.
         comms_manager.destroy()
@@ -273,12 +256,8 @@ def _worker_deepseek_v2_end_to_end(rank, model_dir):
 
 
 class TestCommsManager(TestCasePlus):
-    def test_compiled_collectives_autograd(self):
-        """Forward and backward collectives trace under torch.compile(fullgraph=True) with exact gradients."""
-        run_distributed(world_size=2, backend="gloo")(_worker_compiled_collectives_autograd)()
-
     def test_moe_coalescing_guards(self):
-        """Coalescing skips blocks with post-combine norms (e.g. post_mlp_layernorm) and deepgemm_megamoe."""
+        """Coalescing skips post-combine norms (e.g. post_mlp_layernorm), deepgemm_megamoe, and "all_to_all" EP."""
         mgr = CommsManager()
         tiny_cfg = DeepseekV2ModelTester(None).get_config()
         mesh_mgr = SimpleNamespace(get_mesh=lambda _name: SimpleNamespace(get_group=lambda: object()))
@@ -291,22 +270,27 @@ class TestCommsManager(TestCasePlus):
         self.assertFalse(mgr._is_coalescable_moe(moe))
         del moe.post_mlp_layernorm
 
-        # MegaMoE runs all_gather (full output) under ep_implementation="auto", so configure() skips coalescing.
-        moe.get_experts_implementation = lambda: {"": "deepgemm_megamoe"}
         with (
             patch("torch.distributed.is_initialized", return_value=True),
             patch("torch.distributed.get_process_group_ranks", return_value=[0, 1]),
         ):
+            # ep_implementation="all_to_all" returns the full routed output, so there is no all_reduce to coalesce.
+            mgr.configure(moe, mesh_mgr, DistributedConfig(tp_size=2, ep_size=2, ep_implementation="all_to_all"))
+            self.assertNotIn("forward", moe.__dict__)
+
+            # MegaMoE runs all_gather (full output) under ep_implementation="auto", so configure() skips coalescing.
+            moe.get_experts_implementation = lambda: {"": "deepgemm_megamoe"}
             mgr.configure(moe, mesh_mgr, DistributedConfig(tp_size=2, ep_size=2, ep_implementation="auto"))
-        self.assertNotIn("forward", moe.__dict__)
+            self.assertNotIn("forward", moe.__dict__)
 
     def test_moe_coalescing_bias_and_compile(self):
         """Coalescing compiles to 1 all_reduce node while keeping exact 1x rank-0 bias and sigmoid gating."""
         run_distributed(world_size=2, backend="gloo")(_worker_moe_coalescing_bias_and_compile)()
 
-    def test_fast_kernel_compile_fallback_and_scoping(self):
-        """Fast kernels compile with size fallback, are scoped per group, bypass training, and tear down on destroy."""
-        run_distributed(world_size=2, backend="gloo")(_worker_fast_kernel_compile_fallback_and_scoping)()
+    def test_compiled_collectives_and_fast_kernel(self):
+        """Collectives trace under torch.compile with exact grads; fast kernels fall back by size, scope per group,
+        bypass training, and tear down on destroy."""
+        run_distributed(world_size=2, backend="gloo")(_worker_compiled_collectives_and_fast_kernel)()
 
     def test_configure_loads_hub_all_reduce_kernel(self):
         """configure() resolves Hub repo specs, registers the kernel on the TP group, and tears it down."""
@@ -353,14 +337,10 @@ class TestCommsManager(TestCasePlus):
                 configure("not-a-repo")
 
     @require_torch_multi_gpu
-    def test_symm_mem_kernel(self):
-        """SymmMemAllReduce compiles with size/alignment fallback, bypasses training, captures CUDA graphs, and tears down."""
-        run_distributed(world_size=2, backend="nccl")(_worker_symm_mem_kernel)()
-
-    @require_torch_multi_gpu
-    def test_deepseek_v2_end_to_end(self):
-        """DeepseekV2ForCausalLM(TP=EP=2): coalescing (6 -> 4 ARs), all_to_all skip, and symm_mem wiring."""
+    def test_symm_mem_and_deepseek_v2_end_to_end(self):
+        """SymmMemAllReduce compiles with size/alignment fallback, captures CUDA graphs, and tears down; then
+        DeepseekV2ForCausalLM(TP=EP=2) coalesces 6 -> 4 all-reduces and auto-wires symm_mem."""
         torch.manual_seed(42)
         with tempfile.TemporaryDirectory() as tmpdir:
             DeepseekV2ForCausalLM(DeepseekV2ModelTester(None).get_config()).save_pretrained(tmpdir)
-            run_distributed(world_size=2, backend="nccl")(_worker_deepseek_v2_end_to_end)(tmpdir)
+            run_distributed(world_size=2, backend="nccl")(_worker_symm_mem_and_deepseek_v2_end_to_end)(tmpdir)
