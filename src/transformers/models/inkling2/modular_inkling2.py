@@ -1156,8 +1156,8 @@ class Inkling2VisionEmbeddings(nn.Module):
             mode="bilinear",
             align_corners=False,
             spatial_merge_size=merge,
-            kwargs=kwargs,
             num_patches=patch_embeddings.shape[0],
+            kwargs=kwargs,
         )
         interp_indices = interp_indices.to(pixel_values.device, non_blocking=True)
         interp_weights = interp_weights.to(pixel_values.device, non_blocking=True)

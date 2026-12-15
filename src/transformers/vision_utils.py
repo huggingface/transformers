@@ -235,8 +235,9 @@ def get_vision_interpolation_indices_and_weights(
     align_corners: bool = False,
     spatial_merge_size: int = 1,
     padding: str = "border",
-    kwargs: dict | None = None,
     num_patches: int | None = None,
+    *,
+    kwargs: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-patch gather indices/weights that resample a square learned `(num_grid_per_side,
     num_grid_per_side)` position-embedding table to each image's `(h, w)` grid, or pop
@@ -256,9 +257,9 @@ def get_vision_interpolation_indices_and_weights(
         mode: `"bilinear"` or `"bicubic"`.
         align_corners: matches the corresponding `F.interpolate` flag.
         spatial_merge_size: merge block size; `1` keeps raster patch order.
+        num_patches: optional total `sum(t * h * w)`.
         kwargs: optional caller kwargs — if it contains both `"interp_indices"` and `"interp_weights"`
             they are popped and returned.
-        num_patches: optional total `sum(t * h * w)`.
 
     Returns:
         `indices`: `(total_thw, n_taps)` long — gather indices into the flattened pos_embed table.
