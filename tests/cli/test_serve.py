@@ -993,13 +993,13 @@ class TestAppRoutes(unittest.TestCase):
             api_key="my-key",
         )
 
-        async def get(path, **kwargs):
+        async def get(path, headers=None):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
-                return await c.get(path, **kwargs)
+                return await c.get(path, headers=headers)
 
-        self.assertEqual(asyncio.run(get("/v1/models")).status_code, 401)
-        self.assertEqual(asyncio.run(get("/v1/models", headers={"Authorization": "Bearer other"})).status_code, 401)
-        self.assertEqual(asyncio.run(get("/v1/models", headers={"Authorization": "Bearer my-key"})).status_code, 200)
+        for key, status in [(None, 401), ("other", 401), ("my-key", 200)]:
+            headers = {"Authorization": f"Bearer {key}"} if key else None
+            self.assertEqual(asyncio.run(get("/v1/models", headers)).status_code, status)
         self.assertEqual(asyncio.run(get("/health")).status_code, 200)
 
 

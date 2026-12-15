@@ -15,7 +15,6 @@
 FastAPI app factory.
 """
 
-import secrets
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -36,7 +35,7 @@ if TYPE_CHECKING:
     from .transcription import TranscriptionHandler
 
 from .model_manager import ModelManager
-from .utils import CancelOnDisconnect, EngineDeadError, RequestIdMiddleware
+from .utils import ApiKeyMiddleware, CancelOnDisconnect, EngineDeadError, RequestIdMiddleware
 
 
 logger = logging.get_logger(__name__)
@@ -83,6 +82,10 @@ def build_server(
     async def _engine_dead_handler(_request: Request, exc: EngineDeadError):
         return JSONResponse({"error": str(exc)}, status_code=503)
 
+    # Before CORS, so that CORS wraps it and a 401 still carries the CORS headers a browser needs to read it
+    if api_key:
+        app.add_middleware(ApiKeyMiddleware, api_key=api_key)
+
     if enable_cors:
         app.add_middleware(
             CORSMiddleware,
@@ -94,18 +97,6 @@ def build_server(
         logger.warning_once("CORS allow origin is set to `*`. Not recommended for production.")
 
     # ---- Middleware ----
-
-    if api_key:
-
-        @app.middleware("http")
-        async def api_key_middleware(request: Request, call_next):
-            """Reject requests without the API key, except health checks and CORS preflights."""
-            if request.method == "OPTIONS" or request.url.path == "/health":
-                return await call_next(request)
-            authorization = request.headers.get("Authorization", "")
-            if not secrets.compare_digest(authorization.encode(), f"Bearer {api_key}".encode()):
-                return JSONResponse({"error": "Invalid or missing API key."}, status_code=401)
-            return await call_next(request)
 
     app.add_middleware(RequestIdMiddleware)
     app.add_middleware(CancelOnDisconnect)
