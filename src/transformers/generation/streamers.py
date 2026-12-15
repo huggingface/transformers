@@ -98,8 +98,13 @@ class TextStreamer(BaseStreamer):
         # on the next line
         if text.endswith("\n"):
             printable_text = text[self.print_len :]
-            self.token_cache = self.token_cache[-1:]
-            self.print_len = len(self.tokenizer.decode(self.token_cache[-1], **self.decode_kwargs))
+            last_token_text = self.tokenizer.decode(self.token_cache[-1], **self.decode_kwargs)
+            # A skipped special token can follow the newline. Keep the context in that case.
+            if last_token_text.endswith("\n"):
+                self.token_cache = self.token_cache[-1:]
+                self.print_len = len(last_token_text)
+            else:
+                self.print_len = len(text)
         # If the last token is a CJK character, we print the characters.
         elif len(text) > 0 and self._is_chinese_char(ord(text[-1])):
             printable_text = text[self.print_len :]

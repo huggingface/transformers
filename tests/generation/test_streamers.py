@@ -185,13 +185,26 @@ class StreamerTester(unittest.TestCase):
         input_ids = tokenizer.encode(text, add_special_tokens=False)
         self.assertEqual(tokenizer.decode(input_ids), text)
 
-        for skip_special_tokens in (False, True):
-            streamer = TextIteratorStreamer(tokenizer, skip_special_tokens=skip_special_tokens)
-            for token_id in input_ids:
-                streamer.put(torch.tensor([token_id]))
-            streamer.end()
+        token_batches = [[token_id] for token_id in input_ids]
+        after_newline = input_ids.index(tokenizer.convert_tokens_to_ids("\n")) + 1
+        for skip_special_tokens, batches in (
+            (False, token_batches),
+            (True, token_batches),
+            (True, token_batches[:after_newline] + [[tokenizer.eos_token_id]] + token_batches[after_newline:]),
+            (
+                True,
+                token_batches[: after_newline - 1]
+                + [[input_ids[after_newline - 1], tokenizer.eos_token_id]]
+                + token_batches[after_newline:],
+            ),
+        ):
+            with self.subTest(skip_special_tokens=skip_special_tokens, batches=batches):
+                streamer = TextIteratorStreamer(tokenizer, skip_special_tokens=skip_special_tokens)
+                for batch in batches:
+                    streamer.put(torch.tensor(batch))
+                streamer.end()
 
-            self.assertEqual("".join(streamer), text)
+                self.assertEqual("".join(streamer), text)
 
 
 @require_torch
