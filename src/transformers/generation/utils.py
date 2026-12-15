@@ -1236,7 +1236,6 @@ class GenerationMixin(ContinuousMixin):
         """Expands tensors from [batch_size, ...] to [batch_size * expand_size, ...]"""
         # Do not call torch.repeat_interleave if expand_size is 1 because it clones
         # the input tensor and thus requires more memory although no change is applied
-        print(f"EXPAND: {expand_size}")
         if expand_size == 1:
             return input_ids, model_kwargs
 
