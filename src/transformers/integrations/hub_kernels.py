@@ -554,10 +554,9 @@ def kernelize(
 
     used_mode = model.kernels_mode if mode is None else mode
     used_kernel_config = model.kernel_config if kernel_config is None else kernel_config
-    # Accelerate's device map can be stale after model.to().
-    if device_map is None and get_device_type(model.device) == "meta":
-        device_map = getattr(model, "hf_device_map", None)
+    # Offloaded parameters may be on "meta", so infer the execution device from the device map.
     device = None
+    device_map = device_map or getattr(model, "hf_device_map", None)
     if device_map is not None:
         device = torch.device(next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu"))
     used_device = get_device_type(device or model.device)

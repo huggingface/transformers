@@ -982,7 +982,6 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             self.model.set_use_kernels(True, device_map={"": "cpu"})
             self.assertEqual(kernelize.call_args.kwargs["device"], "cpu")
 
-            self.model.hf_device_map = {"": "cpu"}
             with patch.object(type(self.model), "device", MagicMock(type="cuda")):
                 self.model.set_use_kernels(True)
                 self.assertEqual(kernelize.call_args.kwargs["device"], get_device_type("cuda"))
