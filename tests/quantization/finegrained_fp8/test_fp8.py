@@ -224,45 +224,6 @@ class FP8QuantizerTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(output_tokens, self.EXPECTED_DEQUANTIZED_OUTPUT)
         del dequantized_model
 
-    def test_plan_narrows_pre_quantized_checkpoint(self):
-        """
-        Loading a pre-quantized fp8 checkpoint with a plan that narrows the saved config:
-        matched modules stay fp8, unmatched modules get dequantized (no missing-key warnings).
-        """
-        from transformers.integrations import FP8Linear
-
-        # Keep only the first layer's self-attention in fp8; everything else dequantizes
-        plan = {
-            "model.layers.0.self_attn": FineGrainedFP8Config(),
-        }
-        model, loading_info = AutoModelForCausalLM.from_pretrained(
-            self.quantized_model_name,
-            device_map=self.device_map,
-            quantization_config=plan,
-            output_loading_info=True,
-        )
-
-        # First layer attention: still in fp8 with its scale loaded
-        q_proj = model.model.layers[0].self_attn.q_proj
-        self.assertIsInstance(q_proj, FP8Linear)
-        self.assertEqual(q_proj.weight.dtype, torch.float8_e4m3fn)
-
-        # Second layer attention: dequantized back to a plain Linear
-        q_proj_l1 = model.model.layers[1].self_attn.q_proj
-        self.assertIsInstance(q_proj_l1, torch.nn.Linear)
-        self.assertNotIsInstance(q_proj_l1, FP8Linear)
-        self.assertNotEqual(q_proj_l1.weight.dtype, torch.float8_e4m3fn)
-
-        # No missing keys — the unmatched `weight_scale_inv` names were consumed during dequantization
-        self.assertFalse(any(loading_info.values()), f"Unexpected missing/unexpected keys: {loading_info}")
-
-        # Inference works
-        input_ids = self.tokenizer(self.input_text, return_tensors="pt").to(self.device_map)
-        output = model.generate(**input_ids, max_new_tokens=self.max_new_tokens, do_sample=False)
-        output_tokens = self.tokenizer.decode(output[0], skip_special_tokens=True)
-        self.assertIn(output_tokens, self.EXPECTED_OUTPUTS)
-        del model
-
     def test_dequantize_when_no_accelerator(self):
         """
         Simple test that checks if the dequantized model is working properly when no accelerator is available
@@ -669,7 +630,10 @@ class FP8Ue8m0LoadingTest(unittest.TestCase):
     @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
     def test_float32_scale_container_loads_as_ue8m0(self):
         # dsv4-flash-base ships power-of-two ue8m0 scales as float32 under `.scale`; they must load as e8m0
+        from safetensors.torch import load_file, save_file
+
         from transformers import MixtralConfig, MixtralForCausalLM
+        from transformers.integrations.finegrained_fp8 import Fp8Deserialize
 
         config = MixtralConfig(
             vocab_size=64, hidden_size=128, intermediate_size=128, num_hidden_layers=1, num_attention_heads=4,
@@ -678,24 +642,29 @@ class FP8Ue8m0LoadingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             MixtralForCausalLM(config).save_pretrained(f"{tmp}/bf16")
             quantized = AutoModelForCausalLM.from_pretrained(
-                f"{tmp}/bf16",
-                quantization_config=FineGrainedFP8Config(scale_fmt="ue8m0", prequantize=False),
-                device_map="cpu",
-            )  # this is supposed to do OF quantization, scales should not be missing.
-            expected = {k: v.float() for k, v in quantized.state_dict().items() if k.endswith("scale_inv")}
-            # TODO: assert the shape will help debug later on
-            quantized.save_pretrained(f"{tmp}/fp8")
-            # The quantization config IS saved.
-            loaded = AutoModelForCausalLM.from_pretrained(
-                f"{tmp}/fp8",
-                device_map="cpu",
-                quantization_config=FineGrainedFP8Config(scale_fmt="ue8m0", prequantize=False),
+                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(scale_fmt="ue8m0"), device_map="cpu"
             )
+            expected = {k: v.float() for k, v in quantized.state_dict().items() if k.endswith("scale_inv")}
+            quantized.save_pretrained(f"{tmp}/fp8")
+            path = f"{tmp}/fp8/model.safetensors"
+            state_dict = {
+                k.replace("proj.weight_scale_inv", "proj.scale"): v.float() if k.endswith("scale_inv") else v
+                for k, v in load_file(path).items()
+            }
+            save_file(state_dict, path, metadata={"format": "pt"})
+
+            loaded = AutoModelForCausalLM.from_pretrained(f"{tmp}/fp8", device_map="cpu")
         scales = {k: v for k, v in loaded.state_dict().items() if k.endswith("scale_inv")}
         self.assertEqual(scales.keys(), expected.keys())
         for name, scale in scales.items():
             self.assertEqual(scale.dtype, torch.float8_e8m0fnu, name)
             torch.testing.assert_close(scale.float(), expected[name], rtol=0, atol=0)
+
+        # uint8-packed ue8m0 scales and 4D ModelOpt scales unpack without touching `model`
+        op = Fp8Deserialize(FineGrainedFP8HfQuantizer(FineGrainedFP8Config(scale_fmt="ue8m0")))
+        out = op.convert({"_scale_inv": torch.full((2, 1, 2, 1), 127, dtype=torch.uint8)})["_scale_inv"]
+        self.assertEqual((out.dtype, out.shape), (torch.float8_e8m0fnu, (2, 2)))
+        torch.testing.assert_close(out.float(), torch.ones(2, 2))
 
 
 class FP8ModulesToNotConvertTest(unittest.TestCase):

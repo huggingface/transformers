@@ -755,14 +755,13 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"vision_tower.patch_embed.pos_emb.weight",
                 target_patterns="model.vision_tower.patch_embed.pos_emb.position_embeddings",
             ),
-            # Unfuse qkv and apply rope permutation. `.weight` is spelled out: a bare-word source only matches a key
-            # ending on it (`(?<![^.])wqkv$`), not `wqkv.weight`
+            # Unfuse qkv and apply rope permutation
             WeightConverter(
-                source_patterns=[r"wqkv.weight"],
+                source_patterns=[r"wqkv"],
                 target_patterns=[
-                    r"attn.q_proj.weight",
-                    r"attn.k_proj.weight",
-                    r"attn.v_proj.weight",
+                    r"attn.q_proj",
+                    r"attn.k_proj",
+                    r"attn.v_proj",
                 ],
                 operations=[
                     Chunk(dim=0),
@@ -2498,11 +2497,10 @@ def _build_checkpoint_conversion_mapping():
     mapping["bailing_moe"] += [
         WeightRenaming(r"^model\.word_embeddings\.", "model.embed_tokens."),
         WeightRenaming(r"\.attention\.", ".self_attn."),
-        # GQA, so the fused rows `[q|k|v]` are split by each target's size. `.weight` is spelled out: a bare-word
-        # source only matches a key ending on it (`(?<![^.])query_key_value$`), not `query_key_value.weight`
+        # GQA, so the fused rows `[q|k|v]` are split by each target's size
         WeightConverter(
-            source_patterns="query_key_value.weight",
-            target_patterns=["q_proj.weight", "k_proj.weight", "v_proj.weight"],
+            source_patterns="query_key_value",
+            target_patterns=["q_proj", "k_proj", "v_proj"],
             operations=[Split(dim=0)],
         ),
         WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj."),

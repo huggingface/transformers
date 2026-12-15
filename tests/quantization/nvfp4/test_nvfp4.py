@@ -190,7 +190,9 @@ class NVFP4IntegrationTest(unittest.TestCase):
 
         quantizer = NVFP4HfQuantizer(NVFP4Config())
         deserialized = NVFP4Deserialize(quantizer).convert(dict(checkpoint))
-        buffers = {resolve_leaf("weight", comp): tensor for comp, tensor in deserialized.items()}
+        buffers = {
+            resolve_leaf("proj.weight", comp).removeprefix("proj."): tensor for comp, tensor in deserialized.items()
+        }
         self.assertEqual(set(buffers), set(NVFP4Linear(64, 128).state_dict()))
 
         model = SimpleNamespace(get_parameter_or_buffer=lambda name: torch.empty(0))

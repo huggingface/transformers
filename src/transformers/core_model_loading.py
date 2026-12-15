@@ -79,15 +79,20 @@ def build_glob_alternation(
 
 
 def resolve_leaf(name: str, component: str) -> str:
-    """Re-attach a quantizer variant component (`_scale_inv`, `.absmax`, `SCB`, ...) onto canonical `name`."""
-    if not component:
+    """
+    Re-attach a quantizer variant component (`_scale_inv`, `.absmax`, `SCB`, ...) onto canonical `name`.
+    We do this before calling the conversion operations to make sure they get the final layer name
+    and not just the canonical one, and after the conversion.
+
+    We simply reconstruct the full name from something like "model.layers.0.experts.gate_up_proj" and "_scale_inv".
+    We do nothing if the component is the `weight`.
+    """
+    if not component or "." not in name:
         return name
     if component.startswith(("_", ".")):
         return f"{name}{component}"
-    prefix, dot, leaf = name.rpartition(".")
-    if component == leaf:
-        return name
-    return f"{prefix}.{component}" if dot else component
+    prefix, _, leaf = name.rpartition(".")
+    return name if component == leaf else f"{prefix}.{component}"
 
 
 def split_variant(key: str, variants: dict[str, str], multi_dot: tuple[str, ...] = ()) -> tuple[str, str]:
@@ -1416,8 +1421,7 @@ class WeightConverter(WeightTransform):
                     missing_keys=loading_info.missing_keys if loading_info else None,
                 )
 
-        # TODO: pretty sure this is really not needed as we already pass the prefix, suffix, patterns and leaf resolution happens
-        # while the ops are running in ops.__call__(), checking
+        # NOTE: Even if some ops do a bit of renaming (MergeModuleList) this is where it should be centralized
         output: dict[str, torch.Tensor] = {}
         for component, pattern_tensors in collected.items():
             for pattern, value in pattern_tensors.items():
@@ -1976,11 +1980,7 @@ def revert_weight_conversion(
 
     weight_conversions = [x.reverse_transform() for x in reversed(weight_conversions)]
 
-    variants = (
-        getattr(hf_quantizer, "serialized_names", {})
-        if hf_quantizer is not None and getattr(model, "hf_quantizer", None) is not None
-        else {}
-    )
+    variants = getattr(hf_quantizer, "serialized_names", {}) if hf_quantizer is not None else {}
     multi_dot = tuple(sorted((k for k in variants if "." in k), key=len, reverse=True))
 
     renamings = [entry for entry in weight_conversions if isinstance(entry, WeightRenaming)]

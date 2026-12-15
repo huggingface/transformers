@@ -55,6 +55,12 @@ class QuantizationOp(ConversionOps):
     def convert(self, input_dict: dict[Any, Any], full_layer_name: str = "", **kwargs) -> dict[Any, "torch.Tensor"]:
         return {component: (value[0] if isinstance(value, list) else value) for component, value in input_dict.items()}
 
+    @property
+    def reverse_op(self) -> "ConversionOps":
+        from ..core_model_loading import _IdentityOp
+
+        return _IdentityOp()
+
     def __call__(
         self,
         collected: dict[Any, dict[str, Any]],
@@ -157,9 +163,6 @@ class HfQuantizer(ABC):
 
     skip_cache_allocator = False
     requires_calibration = False
-    # The exact module names of the quantization plan (e.g. `lm_head` in `{"lm_head": fp8, "*": fp8}`), set by the
-    # plan: they override a format's default skips, `get_modules_to_not_convert` leaves them out
-    plan_module_names: list[str] = []
 
     def __init__(self, quantization_config: QuantizationConfigMixin, **kwargs):
         self.quantization_config = quantization_config
@@ -230,19 +233,6 @@ class HfQuantizer(ABC):
         """
         return any(getattr(op, "is_quantization_op", False) for op in getattr(converter, "operations", ()))
 
-    @property
-    def all_quantizers(self) -> list["HfQuantizer"]:
-        """The quantizers loading the model: this one, or the ones of a quantization plan"""
-        return [self]
-
-    def get_quantizer(self, name: str) -> "HfQuantizer | None":
-        """
-        The quantizer of the module or param `name`: this one unless `modules_to_not_convert` skips its module, or in
-        a quantization plan the one of its pattern (the skips are folded into the plan, see its `replace_modules`)
-        """
-        module = name.rpartition(".")[0]
-        return self if should_convert_module(module, getattr(self, "modules_to_not_convert", None)) else None
-
     def validate_environment(self, *args, **kwargs):
         """
         This method is used to potentially check for potential conflicts with arguments that are
@@ -276,7 +266,7 @@ class HfQuantizer(ABC):
     def quantized_module(self, name: str, module: "torch.nn.Module") -> "torch.nn.Module | None":
         """
         The quantized module replacing `module` (named `name`) before loading, created on meta, or `None` to keep it.
-        `replace_modules` swaps them in one pass over the model, shared by the quantizers of a quantization plan.
+        `replace_modules` swaps them in one pass over the model.
         """
         return None
 
@@ -286,35 +276,30 @@ class HfQuantizer(ABC):
         return type(self).quantized_module is not HfQuantizer.quantized_module
 
     def replace_modules(self, model):
-        """
-        Swaps the modules for their quantized ones, in one pass: like the dtype plan's, the pattern a module's params
-        match picks its quantizer (this one, or in a quantization plan the one of its pattern).
-        """
-        replaced, swapped = set(), ()
+        """Swap eligible modules for their quantized counterparts in one pass over the model."""
+        if not self.replaces_modules:
+            return
+        replaced, swapped = False, ()
+        modules_to_not_convert = getattr(self, "modules_to_not_convert", None)
         for name, module in list(model.named_modules()):
             if name.startswith(swapped):  # inside a module already swapped
                 continue
-            if not module._parameters:  # containers are never swapped
-                continue
-
-            quantizer = self.get_quantizer(f"{name}.")
-            if quantizer is None or not quantizer.replaces_modules:
+            if not module._parameters or not should_convert_module(name, modules_to_not_convert):
                 continue
             with torch.device("meta"):
-                new_module = quantizer.quantized_module(name, module)
+                new_module = self.quantized_module(name, module)
             if new_module is None:
                 continue
 
             model.set_submodule(name, new_module)
-            replaced.add(quantizer)
+            replaced = True
             swapped += (f"{name}.",)
 
-        for quantizer in self.all_quantizers:
-            if quantizer.replaces_modules and quantizer not in replaced:
-                logger.warning(
-                    f"No module was quantized with {quantizer.quantization_config.quant_method}: please double check "
-                    "the model architecture and `modules_to_not_convert`."
-                )
+        if not replaced:
+            logger.warning(
+                f"No module was quantized with {self.quantization_config.quant_method}: please double check "
+                "the model architecture and `modules_to_not_convert`."
+            )
 
     def preprocess_model(self, model: "PreTrainedModel", dtype=None, **kwargs):
         """
@@ -328,18 +313,14 @@ class HfQuantizer(ABC):
             kwargs (`dict`, *optional*):
                 The keyword arguments that are passed along `_process_model_before_weight_loading`.
         """
-        # The model's own attributes, once: a plan mixes formats, so the last quantizer of the loop is not "the"
-        # method (it is `"mix"`), and each quantizer only prepares the modules its own patterns name
         setattr(model, "is_quantized", True)
         setattr(model, "quantization_method", self.quantization_config.quant_method)
-        for quantizer in self.all_quantizers:
-            if quantizer.pre_quantized:
-                quantizer._convert_model_for_quantization(model)
-            quantizer._process_model_before_weight_loading(model, **kwargs)
+        if self.pre_quantized:
+            self._convert_model_for_quantization(model)
+        self._process_model_before_weight_loading(model, **kwargs)
         self.replace_modules(model)
-        for quantizer in self.all_quantizers:
-            quantizer.update_parallel_plan(model, model.tp_plan)
-            quantizer.update_parallel_plan(model, model.ep_plan)
+        self.update_parallel_plan(model, model.tp_plan)
+        self.update_parallel_plan(model, model.ep_plan)
 
     def _process_model_after_weight_loading(self, model: "PreTrainedModel", **kwargs):
         return model
@@ -415,7 +396,7 @@ class HfQuantizer(ABC):
         if keep_in_fp32_modules is not None:
             modules_to_not_convert.extend(keep_in_fp32_modules)
 
-        return [name for name in set(modules_to_not_convert) if name not in self.plan_module_names]
+        return list(set(modules_to_not_convert))
 
     @property
     def is_qat_trainable(self) -> bool:
@@ -475,33 +456,24 @@ class HfQuantizer(ABC):
         return {}
 
     def get_load_operation(self, reverse: bool = False) -> "QuantizationOp | None":
-        """The `QuantizationOp` instance for load (`reverse=False`) or save (`reverse=True`)."""
+        """Pick the `QuantizationOp` from `get_load_operations()` (or `get_quantize_ops()`) for load/save."""
         dequantize = getattr(self.quantization_config, "dequantize", False)
-        load_ops = self.get_load_operations()
-
+        ops = self.get_load_operations()
         if reverse:
-            if dequantize:
-                return None
-            if "serialize" in load_ops:
-                return load_ops["serialize"](self)
-            return None
-
-        if not self.pre_quantized:
-            return self.get_quantize_ops()
-        op_cls = load_ops.get("dequantize" if dequantize else "deserialize")
+            mode = None if dequantize else "serialize"
+        elif not self.pre_quantized:
+            return ops["quantize"](self) if "quantize" in ops else self.get_quantize_ops()
+        else:
+            mode = "dequantize" if dequantize else "deserialize"
+        op_cls = ops.get(mode) if mode is not None else None
         return op_cls(self) if op_cls is not None else None
 
     def prepare_for_conversion(self, weight_mapping, model):
         """
-        Single entry point called by `convert_and_load_state_dict_in_model` before iterating the checkpoint.
-
-        Populates per-module quantizer mappings (when `map_module_to_quantizer` is defined, e.g. mixed plans) and
-        prepends any `checkpoint_renames` for pre-quantized checkpoints whose leaf names aren't already model params.
+        Prepend any `checkpoint_renames` for pre-quantized checkpoints whose leaf names aren't already model params.
         """
         from ..core_model_loading import WeightRenaming
 
-        if hasattr(self, "map_module_to_quantizer"):
-            self.map_module_to_quantizer(model, weight_mapping)
         if self.pre_quantized and self.checkpoint_renames:
             import re
 
@@ -522,36 +494,14 @@ class HfQuantizer(ABC):
         param_name: str,
         reverse: bool = False,
     ) -> "WeightTransform":
-        """
-        Attach this format's `QuantizationOp` (from `get_load_operation(reverse=reverse)`) to `transform.operations`
-        without mutating `source_patterns` or `target_patterns`:
-        - load with `dequantize=True`: prepended before structural ops so scales fold into dense weights first;
-        - load with `deserialize` or on-the-fly `quantize`: appended after structural ops;
-        - save (`reverse=True`): appends `get_quantize_ops()` if `model` is dense (no `model.hf_quantizer`), or
-          optional `serialize` op if `model` is already quantized.
-        """
+        """Attach this format's `QuantizationOp` (`dequantize` before structural ops, others after)."""
         from ..core_model_loading import WeightConverter
 
         if not isinstance(transform, WeightConverter):
             return transform
-
         canonical_leaves = set(self.serialized_names.values())
-        if reverse and not self.pre_quantized and getattr(model, "hf_quantizer", None) is None:
-            module_name, _, leaf = param_name.rpartition(".")
-            modules_to_not_convert = getattr(self, "modules_to_not_convert", None) or []
-            if (not canonical_leaves or leaf in canonical_leaves) and should_convert_module(
-                module_name, modules_to_not_convert
-            ):
-                module = model.get_submodule(module_name) if module_name else model
-                if self.quantized_module(module_name, module) is not None:
-                    if (quant_op := self.get_quantize_ops()) is not None:
-                        transform.operations = [*transform.operations, quant_op]
+        if self.pre_quantized and canonical_leaves and param_name.rpartition(".")[2] not in canonical_leaves:
             return transform
-
-        if self.pre_quantized and canonical_leaves:
-            leaf = param_name.rpartition(".")[2]
-            if leaf not in canonical_leaves:
-                return transform
         if not reverse and not self.pre_quantized:
             if not any(
                 self.param_needs_quantization(model, param_name.replace(transform.target_patterns[0], target, 1))

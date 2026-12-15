@@ -184,7 +184,7 @@ class Tipsv2VisionModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
         # The tests run with use_swiglu_ffn=False, so the swiglu-only conversions are dropped from the mapping.
 
         def get_model_conversion_mapping_without_swiglu_ffn(*args, **kwargs):
-            dropped_targets = {".mlp.gate_proj.weight", ".mlp.gate_proj.bias", ".mlp.down_proj."}
+            dropped_targets = {".mlp.gate_proj", ".mlp.down_proj."}
             return [
                 conversion
                 for conversion in get_model_conversion_mapping(*args, **kwargs)

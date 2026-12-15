@@ -23,7 +23,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 from ..activations import ACT2FN
-from ..core_model_loading import ConversionOps, _IdentityOp, resolve_leaf
+from ..core_model_loading import ConversionOps
 from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name
 from ..utils import logging
@@ -978,29 +978,18 @@ class Fp8Quantize(QuantizationOp):
 
 
 class Fp8Deserialize(QuantizationOp):
-    """Cast/view serialized FP8 tensors into their target module parameters."""
+    """Unpack serialized FP8 scale layouts (4D ModelOpt scales, uint8-packed ue8m0 scales)."""
 
-    def convert(
-        self, input_dict: dict[str, torch.Tensor], model=None, full_layer_name: str = "", **kwargs
-    ) -> dict[str, torch.Tensor]:
+    def convert(self, input_dict: dict[str, torch.Tensor], **kwargs) -> dict[str, torch.Tensor]:
+        scale_fmt = getattr(getattr(self.hf_quantizer, "quantization_config", None), "scale_fmt", None)
         output = {}
         for component, value in input_dict.items():
             value = value[0] if isinstance(value, list) else value
-            value = value.flatten(1) if value.ndim == 4 else value
-            final_key = resolve_leaf(full_layer_name, component)
-            param = None
-            if model is not None:
-                try:
-                    module, attr = get_module_from_name(model, final_key)
-                    param = getattr(module, attr, None)
-                except (AttributeError, ValueError):
-                    param = None
-            if not isinstance(param, torch.Tensor):
-                output[component] = value
-            elif value.dtype == torch.uint8 and param.dtype.is_floating_point and param.element_size() == 1:
-                output[component] = value.view(param.dtype)
-            else:
-                output[component] = value.to(param.dtype)
+            if value.ndim == 4:
+                value = value.flatten(1)
+            if scale_fmt == "ue8m0" and value.dtype == torch.uint8:
+                value = value.view(_get_ue8m0_dtype())
+            output[component] = value
         return output
 
 
@@ -1104,8 +1093,3 @@ class Fp8Dequantize(QuantizationOp):
             scales = scales[0] if isinstance(scales, list) else scales
             return {"": self._dequantize_one(quantized, scales, output_dtype=output_dtype)}
         return {"": quantized if output_dtype is None else quantized.to(output_dtype)}
-
-    @property
-    def reverse_op(self) -> ConversionOps:
-        # TODO: A dequantized model has no quantization config anymore: it saves unquantized because of the per-layer attribution. We'll bring that back.
-        return _IdentityOp()

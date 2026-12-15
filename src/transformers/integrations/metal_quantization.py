@@ -31,7 +31,6 @@ The kernel call is ``affine_qmm_t(x, weight, scales, qbiases, group_size, bits)`
 which computes ``y = x @ dequant(weight).T``, identical to ``nn.Linear``.
 """
 
-from ..core_model_loading import ConversionOps, _IdentityOp
 from ..quantizers.base import QuantizationOp
 from ..utils import is_torch_available, logging
 
@@ -237,7 +236,3 @@ class MetalDequantize(QuantizationOp):
         scales = scales[0] if isinstance(scales, list) else scales
         qbiases = qbiases[0] if isinstance(qbiases, list) else qbiases
         return {"": _affine_dequantize_tensor(weight, scales, qbiases, group_size, bits).to(scales.dtype)}
-
-    @property
-    def reverse_op(self) -> "ConversionOps":
-        return _IdentityOp()

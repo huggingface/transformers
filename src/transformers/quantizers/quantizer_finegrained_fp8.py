@@ -238,6 +238,19 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
 
         return {"deserialize": Fp8Deserialize, "dequantize": Fp8Dequantize}
 
+    def get_new_dtype(self, converter, param, dtype: "torch.dtype | None") -> "torch.dtype | None":
+        if self.quantization_config.dequantize:
+            return super().get_new_dtype(converter, param, dtype)
+        param_dtype = param.get_dtype() if hasattr(param, "get_dtype") else None
+        is_float = param_dtype.startswith(("F", "BF")) if param_dtype is not None else param.is_floating_point()
+        if not is_float:
+            return None
+        # Keep unquantized >1-byte weights in full precision rather than silently downcasting to FP8
+        is_fp8_tensor = param_dtype.startswith("F8_") if param_dtype is not None else param.element_size() == 1
+        if dtype is not None and dtype == torch.float8_e4m3fn and not is_fp8_tensor:
+            return None
+        return dtype
+
     # Exceptions, for checkpoints that don't store our names (not a pattern for new formats): DeepSeek-V4-Flash's
     # per-block `.scale`, Mistral Large 4's `.qscale_weight`, ModelOpt's names (and FP8 embeddings').
     checkpoint_renames = {

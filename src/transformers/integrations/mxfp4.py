@@ -24,7 +24,7 @@ if is_torch_available():
     import torch
     from torch import nn
 
-from ..core_model_loading import ConversionOps, _IdentityOp
+from ..core_model_loading import ConversionOps
 from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, on_device, should_convert_module
 
@@ -125,10 +125,6 @@ class Mxfp4Dequantize(QuantizationOp):
             if ("_blocks" in input_dict or "weight" in input_dict)
             else {full_layer_name: dequantized}
         )
-
-    @property
-    def reverse_op(self) -> "ConversionOps":
-        return _IdentityOp()
 
 
 class Mxfp4Deserialize(QuantizationOp):

@@ -17,7 +17,6 @@ import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from ..core_model_loading import ConversionOps, _IdentityOp
 from ..quantizers.base import QuantizationOp
 from ..utils import is_torch_available
 from ..utils.import_utils import (
@@ -273,11 +272,6 @@ class NVFP4Dequantize(QuantizationOp):
                 scales_2 = scales_2.float() / denominator.float()
             weight = dequantize_nvfp4(weight, scales, scales_2)
         return {"": weight.to(dtype)}
-
-    @property
-    def reverse_op(self) -> ConversionOps:
-        # TODO: A dequantized model has no quantization config anymore: it saves unquantized
-        return _IdentityOp()
 
 
 def is_nvfp4_compatible(module: nn.Module) -> bool:

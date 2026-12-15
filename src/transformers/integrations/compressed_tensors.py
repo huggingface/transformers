@@ -16,7 +16,7 @@
 import torch
 from torch import nn
 
-from ..core_model_loading import ConversionOps, _IdentityOp
+from ..core_model_loading import ConversionOps
 from ..quantizers.base import QuantizationOp
 from ..utils import logging
 from ..utils.import_utils import is_torch_greater_or_equal
@@ -189,10 +189,6 @@ class CompressedTensorsDequantize(QuantizationOp):
                 processed_out[key] = output
 
         return processed_out
-
-    @property
-    def reverse_op(self) -> "ConversionOps":
-        return _IdentityOp()
 
 
 # BC, the name was not aligned with other quantizers.
