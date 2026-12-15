@@ -223,17 +223,25 @@ jobs:
           print(f"[HF memory patch] psutil total: {before:.1f} GiB -> {after:.1f} GiB", flush=True)
           EOF
 
+      - name: Prepare vLLM CPU shim plugin
+        # vLLM's CPU worker imports `vllm.v1.worker.cpu.shm` first, which replaces `torch.accelerator.empty_cache` etc.
+        # with no-ops. Some tests of test_backend.py call `model_loader.get_model()` directly in the pytest process (no
+        # worker), so vLLM's loader calls the real `torch.accelerator.empty_cache()`, which raises without an accelerator
+        # ("Cannot access accelerator device when none is available"). Import it here as a vLLM CPU run does
+        # (loaded below via `pytest -p vllm_cpu_shim`).
+        run: |
+          echo "import vllm.v1.worker.cpu.shm  # noqa: F401" > /tmp/vllm_cpu_shim.py
+
       - name: "Test: test_transformers (shard ${{ matrix.shard }} / 4)"
         working-directory: vllm
         env:
           PYTHONPATH: /tmp
         run: |
-          # test_mtp_draft_loads_mtp_weights and test_mtp_draft_for_multimodal_model need a GPU ("Cannot access accelerator
-          # device when none is available"; vLLM runs test_backend.py on GPU only)
-          pytest -p hf_ci_memory -v -s tests/models/transformers/ \
+          # test_mtp_draft_loads_mtp_weights (glm4_moe, deepseek_v3) fails on CPU even with the shim: vLLM's CPU build has
+          # no `_C.prepack_moe_weight` op (vLLM runs test_backend.py on GPU only)
+          pytest -p hf_ci_memory -p vllm_cpu_shim -v -s tests/models/transformers/ \
             --num-shards=4 --shard-id=$SHARD_ID \
-            --deselect tests/models/transformers/test_backend.py::test_mtp_draft_loads_mtp_weights \
-            --deselect tests/models/transformers/test_backend.py::test_mtp_draft_for_multimodal_model
+            --deselect tests/models/transformers/test_backend.py::test_mtp_draft_loads_mtp_weights
 
   # NOTE: This job was created to verify that the two mamba_mixer CPU bugs patched in
   # vllm-test-init (conv1d weight 2D→3D, out_proj transpose non-contiguous) are indeed
@@ -513,7 +521,8 @@ jobs:
           # siglip2-giant-opt: vLLM's CPU attention kernel doesn't support its head_dim (72)
           # ("Unsupported CPU attention configuration: head_dim=72").
           pytest -v -s tests/models/multimodal/pooling/test_clip.py tests/models/multimodal/pooling/test_siglip.py \
-            --deselect 'tests/models/multimodal/pooling/test_siglip.py::test_models[float-google/siglip2-giant-opt-patch16-384]'
+            --deselect 'tests/models/multimodal/pooling/test_siglip.py::test_models[True-float-google/siglip2-giant-opt-patch16-384]' \
+            --deselect 'tests/models/multimodal/pooling/test_siglip.py::test_models[False-float-google/siglip2-giant-opt-patch16-384]'
 
       # A few small language models that vLLM doesn't mark `cpu_model` (same transformers comparison as above). In one shard
       # (only 3 models). The other models of this file run in "Test: other language models generation".
