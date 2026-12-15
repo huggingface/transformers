@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
 import weakref
 from collections import defaultdict
 from collections.abc import Callable
@@ -134,6 +136,7 @@ class CommsManager:
         # torch.library.custom_op only accepts tensors and primitives (not ProcessGroup objects), and PyTorch
         # has no public name -> ProcessGroup lookup, so we record registered groups here for fast_all_reduce.
         self._process_groups_by_name: dict[str, object] = {}
+        self._thread_local = threading.local()
 
     def register(
         self,
@@ -170,6 +173,19 @@ class CommsManager:
         self._teardowns.clear()
         self._deferred_groups.clear()
         self._process_groups_by_name.clear()
+
+    @contextlib.contextmanager
+    def disable_fast_kernels_on_thread(self):
+        """Disable registered fast-path kernels on the calling thread only (falls back to torch.distributed)."""
+        prev = getattr(self._thread_local, "fast_kernels_disabled", False)
+        self._thread_local.fast_kernels_disabled = True
+        try:
+            yield
+        finally:
+            self._thread_local.fast_kernels_disabled = prev
+
+    def _fast_kernels_enabled(self) -> bool:
+        return not getattr(self._thread_local, "fast_kernels_disabled", False)
 
     def configure(
         self,
@@ -269,6 +285,8 @@ class CommsManager:
 
     def _try_fast_kernel(self, op_name: str, process_group, *args) -> torch.Tensor | None:
         """Run the first registered fast kernel for (op_name, process_group); return None to fall back to torch.distributed."""
+        if not torch.compiler.is_compiling() and not self._fast_kernels_enabled():
+            return None
         for fn in self._get_fast_kernels(op_name, process_group):
             out = fn(*args, process_group)
             if out is not None:

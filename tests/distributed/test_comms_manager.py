@@ -14,6 +14,7 @@
 import contextlib
 import gc
 import tempfile
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -190,6 +191,26 @@ def _worker_compiled_collectives_and_fast_kernel(rank):
             )
             torch.testing.assert_close(compiled_ar_style(small), torch.full_like(small, expected))
         assert hits == 3
+
+        # 6. disable_fast_kernels_on_thread() bypasses fast kernels on this thread only (eager + compiled without
+        #    recompilation) while leaving other threads enabled; nested blocks stay disabled until the outer exits.
+        with torch.no_grad(), comms_manager.disable_fast_kernels_on_thread():
+            torch.testing.assert_close(
+                style.transform_output_post_forward(nn.Identity(), small.clone(), tp_mesh),
+                torch.full_like(small, expected),
+            )
+            torch.testing.assert_close(compiled_ar_style(small), torch.full_like(small, expected))
+            other_thread_enabled = []
+            t = threading.Thread(target=lambda: other_thread_enabled.append(comms_manager._fast_kernels_enabled()))
+            t.start()
+            t.join()
+            assert other_thread_enabled == [True]
+            assert comms_manager._fast_kernels_enabled() is False
+            with comms_manager.disable_fast_kernels_on_thread():
+                assert comms_manager._fast_kernels_enabled() is False
+            assert comms_manager._fast_kernels_enabled() is False
+        assert hits == 3
+        assert comms_manager._fast_kernels_enabled() is True
     finally:
         comms_manager.destroy()
     assert not comms_manager._fast_kernels
