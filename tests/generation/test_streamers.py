@@ -202,6 +202,8 @@ class StreamerTester(unittest.TestCase):
                 streamer = TextIteratorStreamer(tokenizer, skip_special_tokens=skip_special_tokens)
                 for batch in batches:
                     streamer.put(torch.tensor(batch))
+                    if tokenizer.eos_token_id in batch:
+                        self.assertEqual(streamer.token_cache, [input_ids[after_newline - 1]])
                 streamer.end()
 
                 self.assertEqual("".join(streamer), text)

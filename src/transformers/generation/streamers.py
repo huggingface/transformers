@@ -98,10 +98,15 @@ class TextStreamer(BaseStreamer):
         # on the next line
         if text.endswith("\n"):
             printable_text = text[self.print_len :]
-            last_token_text = self.tokenizer.decode(self.token_cache[-1], **self.decode_kwargs)
-            # A skipped special token can follow the newline. Keep the context in that case.
+            last_token = self.token_cache[-1]
+            if self.decode_kwargs.get("skip_special_tokens"):
+                special_ids = set(getattr(self.tokenizer, "all_special_ids", ()))
+                last_token = next(
+                    (token for token in reversed(self.token_cache) if token not in special_ids), last_token
+                )
+            last_token_text = self.tokenizer.decode(last_token, **self.decode_kwargs)
             if last_token_text.endswith("\n"):
-                self.token_cache = self.token_cache[-1:]
+                self.token_cache = [last_token]
                 self.print_len = len(last_token_text)
             else:
                 self.print_len = len(text)
