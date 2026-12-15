@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import atexit
 from collections import defaultdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -328,6 +329,7 @@ class CommsManager:
 
 
 comms_manager = CommsManager()
+atexit.register(comms_manager.destroy)
 
 
 if is_torch_available():
@@ -340,6 +342,8 @@ if is_torch_available():
         in-place buffer mutations into the compiled graph, so one graph covers both decode and prefill.
         """
         process_group = comms_manager._process_groups_by_name.get(group_name)
+        if process_group is None and hasattr(dist.distributed_c10d, "_resolve_process_group"):
+            process_group = dist.distributed_c10d._resolve_process_group(group_name)
         if process_group is not None:
             out = comms_manager._try_fast_kernel("all_reduce_forward", process_group, tensor)
             if out is not None:
@@ -372,6 +376,7 @@ class SymmMemAllReduce:
             if handle.multicast_ptr
             else torch.ops.symm_mem.two_shot_all_reduce_
         )
+        atexit.register(self.destroy)
 
     def __call__(self, tensor: torch.Tensor, _process_group=None) -> torch.Tensor | None:
         nbytes = tensor.nbytes
@@ -390,4 +395,5 @@ class SymmMemAllReduce:
         return view.clone()
 
     def destroy(self) -> None:
+        atexit.unregister(self.destroy)
         self._buffer = None

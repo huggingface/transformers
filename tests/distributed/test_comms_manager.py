@@ -27,7 +27,7 @@ from tests.models.deepseek_v2.test_modeling_deepseek_v2 import DeepseekV2ModelTe
 from transformers import DeepseekV2ForCausalLM
 from transformers.distributed import DistributedConfig
 from transformers.distributed.comms import CommsManager, SymmMemAllReduce, comms_manager
-from transformers.distributed.tensor_parallel import RowwiseParallel
+from transformers.distributed.tensor_parallel import AllReduceParallel, EmbeddingParallel, RowwiseParallel
 from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Moe
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
 
@@ -172,9 +172,27 @@ def _worker_compiled_collectives_and_fast_kernel(rank):
         torch.testing.assert_close(y_train, torch.full_like(y_train, expected))
         torch.testing.assert_close(x_train.grad, torch.ones_like(x_train))
         assert hits == 1
+
+        # 5. AllReduceParallel routes plain tensors through comms_manager (eager + compiled), and global
+        #    (process_group=None) fast kernels resolve cleanly under torch.compile.
+        tp_mesh = init_device_mesh("cpu", (dist.get_world_size(),), mesh_dim_names=("tp",))
+        style = AllReduceParallel()
+        comms_manager.destroy()
+        assert destroyed and not comms_manager._fast_kernels
+        comms_manager.register("all_reduce_forward", fake_kernel)
+        compiled_ar_style = torch.compile(
+            lambda t: style.transform_output_post_forward(nn.Identity(), t, tp_mesh), fullgraph=True
+        )
+        with torch.no_grad():
+            torch.testing.assert_close(
+                style.transform_output_post_forward(nn.Identity(), small, tp_mesh),
+                torch.full_like(small, expected),
+            )
+            torch.testing.assert_close(compiled_ar_style(small), torch.full_like(small, expected))
+        assert hits == 3
     finally:
         comms_manager.destroy()
-    assert destroyed and not comms_manager._fast_kernels
+    assert not comms_manager._fast_kernels
 
 
 def _worker_symm_mem_and_deepseek_v2_end_to_end(rank, model_dir):
@@ -335,6 +353,13 @@ class TestCommsManager(TestCasePlus):
             # Invalid spec -> ValueError
             with self.assertRaises(ValueError):
                 configure("not-a-repo")
+
+    def test_embedding_parallel_install_forward_disables_compile(self):
+        """EmbeddingParallel.install_forward accepts config/mesh_manager kwargs and guards forward from dynamo."""
+        emb = nn.Embedding(8, 4)
+        style = EmbeddingParallel(shard_dim=0)
+        style.install_forward(emb, mesh=SimpleNamespace(), config=SimpleNamespace(), mesh_manager=SimpleNamespace())
+        self.assertTrue(getattr(emb.forward, "_torchdynamo_disable", False))
 
     @require_torch_multi_gpu
     def test_symm_mem_and_deepseek_v2_end_to_end(self):

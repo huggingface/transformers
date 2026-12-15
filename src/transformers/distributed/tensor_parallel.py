@@ -465,6 +465,13 @@ class EmbeddingParallel(TensorParallelLayer):
             input_tensor = input_tensor.to_local()
         return (input_tensor,) + args[1:], kwargs
 
+    def install_forward(self, module, mesh, *, config=None, mesh_manager=None):
+        # Vocab-parallel lookup leaves its mask on the output's DTensor placement, which torch.compile cannot trace
+        # across a graph boundary without the lookup itself.
+        super().install_forward(module, mesh, config=config, mesh_manager=mesh_manager)
+        module.forward = torch.compiler.disable(module.forward)
+        return module
+
     def transform_output_post_forward(self, module, output, mesh, config=None):
         if not isinstance(output, DTensor):
             if self.shard_dim == 0:
@@ -516,7 +523,8 @@ class AllReduceParallel(TensorParallelLayer):
         if output is None:
             return None
         if not isinstance(output, DTensor):
-            output = DTensor.from_local(output, mesh, [Partial()], run_check=False)
+            process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
+            return comms_manager.all_reduce_forward(output, process_group)
         if output.placements != (Replicate(),):
             output = output.redistribute(placements=[Replicate()])
         return output.to_local()
