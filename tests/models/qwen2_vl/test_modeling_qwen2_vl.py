@@ -196,6 +196,10 @@ class Qwen2VLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
     def test_config(self):
         self.config_tester.run_common_tests()
 
+    def test_pre_v5_nested_tie_word_embeddings_is_forwarded(self):
+        config = Qwen2VLConfig(text_config={"tie_word_embeddings": True})
+        self.assertTrue(config.tie_word_embeddings)
+
     def test_reverse_loading_mapping(self):
         super().test_reverse_loading_mapping(skip_base_model=True)
 
