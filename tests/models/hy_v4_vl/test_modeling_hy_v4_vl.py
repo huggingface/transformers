@@ -248,6 +248,65 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Video"):
             model(**inputs, mm_encoder_outputs={"video": features}, position_ids=position_ids)
 
+    def _video_generation_inputs(self, rows, grids):
+        config = self.model_tester.get_config()
+        config.video_start_token_id, config.video_end_token_id = 10, 11
+        config.text_config.index_topk = 64
+        model = HYV4VLForConditionalGeneration(config).to(torch_device).eval()
+        ids = torch.tensor(rows, device=torch_device)
+        return model, {
+            "input_ids": ids,
+            "attention_mask": torch.ones_like(ids),
+            "mm_token_type_ids": ids.eq(config.video_token_id).long() * 2,
+            "video_grid_thw": torch.tensor(grids, device=torch_device),
+            "pixel_values_videos": self.model_tester.create_pixel_values(2)[: sum(t * h * w for t, h, w in grids)],
+            "max_new_tokens": 2,
+            "do_sample": False,
+        }
+
+    @parameterized.expand([("static", None), ("dynamic", 2), ("dynamic", 3), ("dynamic", 999)])
+    def test_video_prefill(self, cache, chunk_size):
+        v = self.model_tester.video_token_id
+        model, inputs = self._video_generation_inputs([[10, v, v, 11, 9], [10, v, v, 11, 8]], [[1, 2, 2]] * 2)
+        inputs.update(return_dict_in_generate=True, output_logits=True, disable_compile=True)
+        expected = model.generate(**inputs)
+        actual = model.generate(**inputs, cache_implementation=cache, prefill_chunk_size=chunk_size)
+        torch.testing.assert_close(actual.sequences, expected.sequences)
+        torch.testing.assert_close(actual.logits, expected.logits)
+
+    def test_video_prefill_mixed_delimiters_without_cache(self):
+        v = self.model_tester.video_token_id
+        model, inputs = self._video_generation_inputs([[10, v, v, 11, 8, v, v]], [[1, 2, 2]] * 2)
+        # A generated video start token is not part of the original prompt.
+        generated = model.generate(**inputs, use_cache=False, prefix_allowed_tokens_fn=lambda batch, ids: [10])
+        self.assertEqual(generated[0, -2:].tolist(), [10, 10])
+
+    @parameterized.expand([("batch", 2), ("boundaries", 8), ("frame", None)])
+    def test_video_prefill_checks_explicit_positions(self, layout, chunk_size):
+        v = self.model_tester.video_token_id
+        grids = [[2, 2, 2], [1, 2, 6]]
+        if layout == "batch":
+            rows = [[v, v] + [8] * 6, [9, 9] + [v] * 6]
+        elif layout == "boundaries":
+            rows = [[10, v, v, 11, 8, 8, 8, 8, 10] + [v] * 6 + [11]]
+        else:
+            rows, grids = [[10, v, 8, v, 11]], [[1, 2, 2]]
+        model, inputs = self._video_generation_inputs(rows, grids)
+        positions = torch.arange(len(rows[0]), device=torch_device).expand(3, len(rows), -1)
+        with self.assertRaisesRegex(ValueError, "Video"):
+            model.generate(**inputs, position_ids=positions, prefill_chunk_size=chunk_size)
+        if layout != "frame":
+            features = model.model.get_video_features(
+                inputs.pop("pixel_values_videos"), inputs.pop("video_grid_thw"), return_dict=True
+            )
+            with self.assertRaisesRegex(ValueError, "Video"):
+                model.generate(
+                    **inputs,
+                    position_ids=positions,
+                    prefill_chunk_size=chunk_size,
+                    mm_encoder_outputs={"video": features},
+                )
+
 
 @slow
 @require_torch
