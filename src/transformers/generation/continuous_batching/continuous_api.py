@@ -173,11 +173,15 @@ class BackgroundThreadStatus:
     def __init__(self) -> None:
         self.fatal_error = None
         self._condition = threading.Condition()
+        # These variables reflect the local stop_status and the stop_status agreed upon by the TP group
         self._local_status = self.DONT_STOP
         self._tp_status = self.DONT_STOP
+        # Same for the pause mechanism, with also a counter to track the number of threads that have requested a pause
         self._pauses_requested = 0
         self._local_pauses_requested = ThreadLocalCounter()
         self._paused = False
+        # Whether a prefix cache reset was requested since the last TP sync
+        self._prefix_cache_reset_requested = False
 
     def clear(self) -> None:
         """Clear the statuses and the pause state. This method should ONLY be called by the main thread itself BEFORE
@@ -265,12 +269,14 @@ class BackgroundThreadStatus:
             self._paused = False
         self._condition.notify_all()
 
-    def acquire_pause(self, wake_up_loop: threading.Event) -> None:
+    def acquire_pause(self, wake_up_loop: threading.Event, reset_prefix_cache: bool = False) -> None:
         """Called by a thread sharing the model to ask the generation loop to pause. The request is picked up by the
         loop at its next TP all-reduce, see `is_pause_requested`. Any number of threads may ask at the same time. The
-        thread then waits until the loop is paused, and raises if the loop is gone before waiting is over."""
+        thread then waits until the loop is paused, and raises if the loop is gone before waiting is over.
+        If `reset_prefix_cache` is True, the loop also resets the prefix cache when the pause ends."""
         with self._condition:
-            # Request the pause
+            # Request the pause, and the reset with it so the loop reads both at the same TP all-reduce
+            self._prefix_cache_reset_requested |= reset_prefix_cache
             self._pauses_requested += 1
             self._local_pauses_requested.value += 1
             # This wakes up the loop if it is waiting for new work (new or cancelled requests)
@@ -312,6 +318,22 @@ class BackgroundThreadStatus:
             self._paused = True
             self._condition.notify_all()
             self._condition.wait_for(lambda: not self._paused)
+
+    # --------------------------------------------- PREFIX CACHE METHODS --------------------------------------------- #
+
+    def request_prefix_cache_reset(self) -> None:
+        """Called by any thread to ask the generation loop to reset the prefix cache. The loop applies it at its next
+        TP all-reduce, on all ranks, before it schedules the requests it receives there."""
+        with self._condition:
+            self._prefix_cache_reset_requested = True
+
+    def read_pause_and_reset_requests(self) -> tuple[bool, bool]:
+        """Called by the generation loop. Returns whether a pause is requested and whether a prefix cache reset was
+        requested since the last call, then clears the reset request."""
+        with self._condition:
+            reset_requested = self._prefix_cache_reset_requested
+            self._prefix_cache_reset_requested = False
+            return self._pauses_requested > 0, reset_requested
 
 
 # Continuous Batch Processor (Internal Logic)
@@ -442,11 +464,14 @@ class ContinuousBatchProcessor:
         else:
             payload = ([], [])
 
-        # Cheap 3 ints broadcast of payload size (from rank 0), requested stop status and requested pause (all to all)
-        payload_size, tp_status, pause_requested = self.distributed_helper.tp_all_reduce_state(
+        # Cheap 4 ints broadcast of payload size (from rank 0), requested stop status, requested pause and requested
+        # prefix cache reset (all to all)
+        pause_requested, reset_prefix_cache = self.background_thread_status.read_pause_and_reset_requests()
+        payload_size, tp_status, pause_requested, reset_prefix_cache = self.distributed_helper.tp_all_reduce_state(
             payload_size=len(payload[0]) + len(payload[1]),  # always 0 for non-TP drivers
             stop_status=self.background_thread_status.local_status,
-            pause_requested=self.background_thread_status.is_pause_requested(),
+            pause_requested=pause_requested,
+            reset_prefix_cache=reset_prefix_cache,
         )
 
         # Update the local stop status with the new one
@@ -481,6 +506,10 @@ class ContinuousBatchProcessor:
                     timeout=timedelta(seconds=timeout) if timeout is not None else None,
                     wait_all_ranks=True,
                 )
+
+        # The reset happens before the new requests are added, so none of them can match a block cached before it
+        if reset_prefix_cache:
+            self.cache.reset_prefix_cache()
 
         # After the pause window is done, we can still exit early if there is no payload
         if payload_size == 0:
@@ -948,7 +977,7 @@ class ContinuousBatchingManager:
         self.distributed_helper.destroy_cpu_comm_group()
 
     @contextmanager
-    def pause(self, release_memory: bool = False) -> Generator[int | None]:
+    def pause(self, release_memory: bool = False, reset_prefix_cache: bool = False) -> Generator[int | None]:
         """A context manager that pauses the generation loop, so the calling thread can use the model, typically to
         update it in place. The thread only enters this context once the loop is paused, and the loop resumes on exit,
         keeping its cache and its in-flight requests: nothing is drained and no request is lost.
@@ -959,12 +988,15 @@ class ContinuousBatchingManager:
         cache comes back at a different address). The host-side buffer is kept alive for future releases.
         If `release_memory` is True, this yields the number of bytes released by this thread, or 0 if the cache was
         already released. If `release_memory` is False, this yields None.
+        If `reset_prefix_cache` is True, the prefix cache is reset when the pause ends, before the loop runs anything
+        with the new weights. Use it when you update the weights inside the pause. Under TP, pass the same value on
+        every rank. If another thread already holds the pause, the reset only happens one step after the pause ends.
         """
         # Error out if the caller asks for a pause while no generation loop is running
         if not self.is_running():
             raise RuntimeError("Cannot pause generation while no generation loop is running.")
 
-        self.background_thread_status.acquire_pause(self._wake_up_loop)
+        self.background_thread_status.acquire_pause(self._wake_up_loop, reset_prefix_cache)
         try:
             released_bytes = None
             if release_memory:
@@ -975,6 +1007,12 @@ class ContinuousBatchingManager:
             yield released_bytes
         finally:
             self.background_thread_status.release_pause()
+
+    def reset_prefix_cache(self) -> None:
+        """Resets the prefix cache: requests submitted after this call never reuse the keys and values cached before
+        it, for example after the weights of the model changed. Requests in flight keep their cache. The generation
+        loop applies the reset at its next step, on all TP ranks, so it can be called from any rank."""
+        self.background_thread_status.request_prefix_cache_reset()
 
     # ---------------------------- REQUEST SUBMISSION, CANCELLATION AND RETRIEVAL METHODS ---------------------------- #
 
