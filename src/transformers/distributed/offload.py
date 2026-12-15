@@ -572,8 +572,8 @@ class ExpertRowReader:
     # below. A custom reader subclasses this (or duck-types it) and implements ONE method,
     # `read_rows(rows)`, filling each ReadRow from its checkpoint.
     # Pass the instance as `ExpertsOffloadStore(reader=...)` / `apply_experts_offload(..., reader=...)` /
-    # `from_pretrained(..., reader=...)`. Nothing else changes -- the slot cache, the read-ahead, and the
-    # MPS host-thread handshake all call through here. Rows arrive both as tensor identities (the reader
+    # `from_pretrained(..., experts_offload_reader=...)`. Nothing else changes -- the slot cache, the read-ahead,
+    # and the MPS host-thread handshake all call through here. Rows arrive both as tensor identities (the reader
     # can hand them to safetensors, which knows the header) and as raw byte ranges (`_locate` parsed it,
     # so the POSIX baseline never touches tensors or the header format).
     #
