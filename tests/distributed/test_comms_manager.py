@@ -113,83 +113,69 @@ def _worker_moe_coalescing_bias_and_compile(rank):
         assert ar_node_counts == [1]
 
 
+_FUNCOL_AR_TARGETS = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
+
+
 def _worker_fast_kernel_compile_fallback_and_scoping(rank):
-    pg = dist.group.WORLD
-    other_pg = dist.new_group([0, 1])
-    expected_sum = float(sum(range(1, dist.get_world_size() + 1)))
+    pg, other_pg = dist.group.WORLD, dist.new_group([0, 1])
+    expected = float(sum(range(1, dist.get_world_size() + 1)))
+    hits, destroyed = 0, False
 
-    class FakeFastKernel:
-        """Fast kernel that only handles tensors up to max_bytes, and only for the group it was built for."""
+    def fake_kernel(tensor, process_group):
+        nonlocal hits
+        if tensor.nbytes > 64:
+            return None
+        hits += 1
+        out = tensor.clone()
+        dist.all_reduce(out, group=process_group)
+        return out
 
-        max_bytes = 64
-
-        def __init__(self, group):
-            self.hits = 0
-            self.destroyed = False
-
-        def __call__(self, tensor, group):
-            if tensor.nbytes > self.max_bytes:
-                return None
-            self.hits += 1
-            out = tensor.clone()
-            dist.all_reduce(out, group=group)
-            return out
-
-        def destroy(self):
-            self.destroyed = True
+    def teardown():
+        nonlocal destroyed
+        destroyed = True
 
     comms_manager.destroy()
-    kernel = FakeFastKernel(pg)
-    comms_manager.register("all_reduce_forward", kernel, process_group=pg, teardown=kernel.destroy)
+    comms_manager.register("all_reduce_forward", fake_kernel, process_group=pg, teardown=teardown)
     try:
-        # 1. torch.compile(fullgraph=True) via transformers::fast_all_reduce: small -> kernel, large -> torch.distributed.
+        # 1. Under torch.compile, small tensors hit the kernel and large ones fall back to torch.distributed.
         compiled = torch.compile(lambda t: comms_manager.all_reduce_forward(t, pg), fullgraph=True)
         with torch.no_grad():
-            small = torch.full((2, 4), float(rank + 1))  # 32 bytes -> fast kernel
-            torch.testing.assert_close(compiled(small), torch.full_like(small, expected_sum))
-            assert kernel.hits == 1
-            large = torch.full((8, 4), float(rank + 1))  # 128 bytes -> fallback
-            torch.testing.assert_close(compiled(large), torch.full_like(large, expected_sum))
-            assert kernel.hits == 1
+            small = torch.full((2, 4), float(rank + 1))  # 32B -> fast kernel
+            large = torch.full((8, 4), float(rank + 1))  # 128B -> fallback
+            torch.testing.assert_close(compiled(small), torch.full_like(small, expected))
+            assert hits == 1
+            torch.testing.assert_close(compiled(large), torch.full_like(large, expected))
+            assert hits == 1
 
-        # 2. The kernel is scoped to pg: another group falls back to torch.distributed and never hits it.
-        x = torch.full((2, 4), float(rank + 1))
+        # 2. Another ProcessGroup skips the kernel and compiles to native functional all_reduce.
+        seen_targets = []
+
+        def record_graph(gm, _):
+            seen_targets.extend(n.target for n in gm.graph.nodes if n.op == "call_function")
+            return gm
+
+        compiled_other = torch.compile(
+            lambda t: comms_manager.all_reduce_forward(t, other_pg), backend=record_graph, fullgraph=True
+        )
         with torch.no_grad():
             torch.testing.assert_close(
-                comms_manager.all_reduce_forward(x.clone(), other_pg), torch.full_like(x, expected_sum)
+                comms_manager.all_reduce_forward(small.clone(), other_pg), torch.full_like(small, expected)
             )
-            assert kernel.hits == 1
-
-            ar_targets = (torch.ops._c10d_functional.all_reduce, torch.ops._c10d_functional.all_reduce.default)
-            graph_targets = []
-            compiled_other = torch.compile(
-                lambda t: comms_manager.all_reduce_forward(t, other_pg),
-                backend=lambda gm, _: (
-                    graph_targets.append([n.target for n in gm.graph.nodes if n.op == "call_function"]),
-                    gm,
-                )[1],
-                fullgraph=True,
-            )
-            torch.testing.assert_close(compiled_other(x), torch.full_like(x, expected_sum))
-            assert kernel.hits == 1
-        targets = graph_targets[-1]
-        assert any(target in ar_targets for target in targets)
-        assert not any("transformers.fast_all_reduce" in str(target) for target in targets)
+            torch.testing.assert_close(compiled_other(small), torch.full_like(small, expected))
+        assert hits == 1
+        assert any(t in _FUNCOL_AR_TARGETS for t in seen_targets)
+        assert torch.ops.transformers.fast_all_reduce.default not in seen_targets
 
         # 3. Training tensors bypass the fast kernel so autograd stays exact.
-        x_train = torch.full((2, 4), float(rank + 1), requires_grad=True)
+        x_train = small.clone().requires_grad_(True)
         y_train = comms_manager.all_reduce_forward(x_train, pg)
         y_train.sum().backward()
-        torch.testing.assert_close(y_train, torch.full_like(y_train, expected_sum))
+        torch.testing.assert_close(y_train, torch.full_like(y_train, expected))
         torch.testing.assert_close(x_train.grad, torch.ones_like(x_train))
-        assert kernel.hits == 1
-
-        # 4. destroy() runs the kernel teardown and clears the registry.
-        comms_manager.destroy()
-        assert kernel.destroyed is True
-        assert not comms_manager._fast_kernels
+        assert hits == 1
     finally:
         comms_manager.destroy()
+    assert destroyed and not comms_manager._fast_kernels
 
 
 def _worker_symm_mem_kernel(rank):
@@ -271,7 +257,11 @@ def _worker_deepseek_v2_end_to_end(rank, model_dir):
         comms_manager.destroy()
         try:
             model = load(dtype=torch.bfloat16, tp_all_reduce_implementation="symm_mem")
-            assert any(isinstance(fn, SymmMemAllReduce) for fns in comms_manager._fast_kernels.values() for fn in fns)
+            tp_group = model._mesh_manager.get_mesh("tp").get_group()
+            assert any(
+                isinstance(fn, SymmMemAllReduce)
+                for fn in comms_manager._get_fast_kernels("all_reduce_forward", tp_group)
+            )
             torch.testing.assert_close(model(input_ids).logits, ref_bf16, atol=5e-2, rtol=5e-2)
         finally:
             comms_manager.destroy()
@@ -319,52 +309,48 @@ class TestCommsManager(TestCasePlus):
         run_distributed(world_size=2, backend="gloo")(_worker_fast_kernel_compile_fallback_and_scoping)()
 
     def test_configure_loads_hub_all_reduce_kernel(self):
-        """configure() loads the Hub kernel named by tp_all_reduce_implementation and registers it per TP group."""
+        """configure() resolves Hub repo specs, registers the kernel on the TP group, and tears it down."""
         mgr = CommsManager()
         tp_group = SimpleNamespace(group_name="tp_0")
         mesh_mgr = SimpleNamespace(get_mesh=lambda _name: SimpleNamespace(get_group=lambda: tp_group))
         model = nn.Linear(4, 4)
 
-        class CustomAR:
-            def __init__(self, group, *, model):
-                self.group, self.model = group, model
-                self.destroyed = False
+        class FakeKernel:
+            def __init__(self, process_group, *, model):
+                self.process_group, self.model, self.destroyed = process_group, model, False
 
             def destroy(self):
                 self.destroyed = True
 
-        fake_module = SimpleNamespace(AllReduceKernel=CustomAR, CustomAR=CustomAR)
+        fake_mod = SimpleNamespace(AllReduceKernel=FakeKernel, CustomAR=FakeKernel)
+
+        def configure(impl: str):
+            mgr.configure(model, mesh_mgr, DistributedConfig(tp_size=2, tp_all_reduce_implementation=impl))
 
         with (
             patch("torch.distributed.is_initialized", return_value=True),
             patch("torch.cuda.is_available", return_value=True),
-            patch("transformers.integrations.hub_kernels.get_kernel", return_value=fake_module) as get_kernel_mock,
+            patch("transformers.integrations.hub_kernels.get_kernel", return_value=fake_mod) as mock_get,
         ):
-            # Explicit revision and attribute name.
-            mgr.configure(
-                model,
-                mesh_mgr,
-                DistributedConfig(tp_size=2, tp_all_reduce_implementation="kernels-community/my-ar@v1:CustomAR"),
-            )
-            get_kernel_mock.assert_called_once_with("kernels-community/my-ar", revision="v1", version=None)
-            kernels = mgr._fast_kernels[("all_reduce_forward", "tp_0")]
-            assert len(kernels) == 1 and isinstance(kernels[0], CustomAR)
-            assert kernels[0].group is tp_group and kernels[0].model is model
+            # Explicit @rev and :AttrName
+            configure("kernels-community/my-ar@v1:CustomAR")
+            mock_get.assert_called_once_with("kernels-community/my-ar", revision="v1", version=None)
+            (kernel,) = mgr._get_fast_kernels("all_reduce_forward", tp_group)
+            assert isinstance(kernel, FakeKernel) and kernel.process_group is tp_group and kernel.model is model
             mgr.destroy()
-            assert kernels[0].destroyed is True
+            assert kernel.destroyed
 
-            # Default version and default AllReduceKernel attribute.
-            get_kernel_mock.reset_mock()
-            mgr.configure(
-                model, mesh_mgr, DistributedConfig(tp_size=2, tp_all_reduce_implementation="kernels-community/my-ar")
-            )
-            get_kernel_mock.assert_called_once_with("kernels-community/my-ar", revision=None, version=1)
-            assert isinstance(mgr._fast_kernels[("all_reduce_forward", "tp_0")][0], CustomAR)
+            # Default version=1 and default AllReduceKernel attr
+            mock_get.reset_mock()
+            configure("kernels-community/my-ar")
+            mock_get.assert_called_once_with("kernels-community/my-ar", revision=None, version=1)
+            (kernel,) = mgr._get_fast_kernels("all_reduce_forward", tp_group)
+            assert isinstance(kernel, FakeKernel)
             mgr.destroy()
 
-            # Not "nccl" and not a Hub repo -> ValueError.
+            # Invalid spec -> ValueError
             with self.assertRaises(ValueError):
-                mgr.configure(model, mesh_mgr, DistributedConfig(tp_size=2, tp_all_reduce_implementation="not-a-repo"))
+                configure("not-a-repo")
 
     @require_torch_multi_gpu
     def test_symm_mem_kernel(self):

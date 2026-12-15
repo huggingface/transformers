@@ -265,7 +265,7 @@ class CommsManager:
 
         if self._get_fast_kernels("all_reduce_forward", process_group):
             if torch.compiler.is_compiling():
-                # Route through one opaque custom op so any registered kernel compiles cleanly with dynamic shapes.
+                # Route through a custom op so torch.compile does not trace into kernel selection or buffer ops.
                 return torch.ops.transformers.fast_all_reduce(tensor, process_group.group_name)
             out = self._try_fast_kernel("all_reduce_forward", process_group, tensor)
             if out is not None:
@@ -334,10 +334,10 @@ if is_torch_available():
 
     @torch.library.custom_op("transformers::fast_all_reduce", mutates_args=())
     def _fast_all_reduce_op(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
-        """Opaque torch.compile entry point for fast all-reduce kernels registered on comms_manager.
+        """Custom op for fast all-reduce kernels so `torch.compile` treats dispatch as a single graph node.
 
-        Keeps dynamic size checks and in-place workspace mutations out of the FX graph, so one compiled
-        graph handles both small decode tensors (fast kernel) and large prefills (torch.distributed fallback).
+        Avoids tracing runtime kernel selection (e.g. size checks falling back to `torch.distributed`) and
+        in-place buffer mutations into the compiled graph, so one graph covers both decode and prefill.
         """
         process_group = comms_manager._process_groups_by_name.get(group_name)
         if process_group is not None:
@@ -353,10 +353,7 @@ _SYMM_MEM_DTYPES = (torch.bfloat16, torch.float32) if is_torch_available() else 
 
 
 class SymmMemAllReduce:
-    """Fast-path inference all-reduce over NVLink (NVLS multicast when available, else two-shot P2P).
-
-    Wired by CommsManager.configure when DistributedConfig.tp_all_reduce_implementation == "symm_mem".
-    """
+    """Fast-path inference all-reduce over NVLink (NVLS multicast when available, else two-shot P2P)."""
 
     def __init__(self, process_group, *, max_bytes: int | None = None, device: torch.device | None = None, **_kwargs):
         import torch.distributed._symmetric_memory as symm_mem
