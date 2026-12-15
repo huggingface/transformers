@@ -26,8 +26,6 @@ _import_structure = {
         "save_optimizer_distributed",
     ],
     "comms": [
-        "ALL_REDUCE_KERNELS",
-        "AllReduceKernelInterface",
         "CommsManager",
         "SymmMemAllReduce",
         "comms_manager",
@@ -52,8 +50,6 @@ if TYPE_CHECKING:
         save_optimizer_distributed,
     )
     from .comms import (
-        ALL_REDUCE_KERNELS,
-        AllReduceKernelInterface,
         CommsManager,
         SymmMemAllReduce,
         comms_manager,

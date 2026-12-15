@@ -20,7 +20,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from ..utils import is_torch_greater_or_equal
-from ..utils.generic import GeneralInterface
 from ..utils.import_utils import is_torch_available, is_torch_distributed_available
 
 
@@ -44,21 +43,21 @@ if is_torch_distributed_available():
 
 if is_torch_distributed_available():
 
-    def _all_reduce_op(tensor: torch.Tensor, group) -> torch.Tensor:
-        """Sum tensor across group, in place, accepting either a ProcessGroup or a group name."""
-        if isinstance(group, str):
-            return funcol.wait_tensor(funcol.all_reduce(tensor, "sum", group))
+    def _all_reduce_op(tensor: torch.Tensor, process_group) -> torch.Tensor:
+        """Sum tensor across process_group, in place, accepting either a ProcessGroup or a group name."""
+        if isinstance(process_group, str):
+            return funcol.wait_tensor(funcol.all_reduce(tensor, "sum", process_group))
         if not tensor.is_contiguous():
             tensor = tensor.contiguous()
-        dist.all_reduce(tensor, group=group)
+        dist.all_reduce(tensor, group=process_group)
         return tensor
 
     class _AllReduceForward(torch.autograd.Function):
         """All-reduce sum in forward, identity in backward."""
 
         @staticmethod
-        def forward(ctx, tensor: torch.Tensor, group) -> torch.Tensor:
-            return _all_reduce_op(tensor, group)
+        def forward(ctx, tensor: torch.Tensor, process_group) -> torch.Tensor:
+            return _all_reduce_op(tensor, process_group)
 
         @staticmethod
         def backward(ctx, grad: torch.Tensor):
@@ -68,13 +67,13 @@ if is_torch_distributed_available():
         """Identity in forward, all-reduce sum in backward."""
 
         @staticmethod
-        def forward(ctx, tensor: torch.Tensor, group) -> torch.Tensor:
-            ctx.group = group
+        def forward(ctx, tensor: torch.Tensor, process_group) -> torch.Tensor:
+            ctx.process_group = process_group
             return tensor
 
         @staticmethod
         def backward(ctx, grad: torch.Tensor):
-            return _all_reduce_op(grad, ctx.group), None
+            return _all_reduce_op(grad, ctx.process_group), None
 
     class _WaitTensor(torch.autograd.Function):
         """Wait on an async functional collective while preserving autograd on PyTorch < 2.11."""
@@ -93,30 +92,54 @@ if is_torch_distributed_available():
 # ---------------------------------------------------------------------------
 
 
-class CommsManager:
-    """Single owner for distributed collectives across TP, EP, eager mode, CUDA graphs, and torch.compile.
+def _build_all_reduce_kernel(impl: str, process_group, *, model: nn.Module):
+    """Build the fast TP all-reduce kernel for impl, or return None to keep the default torch.distributed path."""
+    if impl == "nccl" or not torch.cuda.is_available():
+        return None
+    if impl == "symm_mem":
+        return SymmMemAllReduce(process_group)
 
-    - Parallel styles declare *what* to communicate (all_reduce_forward, all_reduce_backward, all_to_all, all_gather).
-    - configure() wires MoE sibling all-reduce coalescing and any kernel selected by tp_all_reduce_implementation.
-    - register() plugs in optional fast-path kernels (e.g. SymmMemAllReduce); returning None falls through
-      cleanly to the torch.distributed baseline (_c10d_functional for training/compile, in-place dist.* eager).
+    from ..integrations.hub_kernels import get_kernel, is_kernel
+
+    if not is_kernel(impl):
+        raise ValueError(
+            f"Unknown tp_all_reduce_implementation {impl!r}. Expected 'nccl', 'symm_mem', or a Hub kernel repo "
+            "like 'kernels-community/<repo>[@rev][:AttrName]'."
+        )
+    repo_with_rev, _, attr = impl.partition(":")
+    repo_id, _, rev = repo_with_rev.partition("@")
+    rev = rev.strip() or None
+    module = get_kernel(repo_id.strip(), revision=rev, version=None if rev else 1)
+    return getattr(module, attr.strip() or "AllReduceKernel")(process_group, model=model)
+
+
+class CommsManager:
+    """Dispatches distributed collectives (TP, EP) across eager, CUDA graphs, and torch.compile.
+
+    Handles MoE all-reduce coalescing and optional per-group fast kernels (with torch.distributed fallback).
     """
 
     def __init__(self):
-        self._fast_kernels: dict[str, list[Callable]] = defaultdict(list)
+        self._fast_kernels: dict[tuple[str, str | None], list[Callable]] = defaultdict(list)
         self._teardowns: list[Callable[[], None]] = []
         self._deferred_groups: list[tuple] = []
         # torch.library.custom_op only accepts tensors and primitives (not ProcessGroup objects), and PyTorch
         # has no public name -> ProcessGroup lookup, so we record registered groups here for fast_all_reduce.
         self._process_groups_by_name: dict[str, object] = {}
 
-    def register(self, op_name: str, fn: Callable, *, teardown: Callable[[], None] | None = None) -> None:
-        """Register an optional fast kernel for op_name; returning None from it means "not eligible, so fall back
-        to torch.distributed". teardown runs once from destroy() to release the kernel's resources."""
-        self._fast_kernels[op_name].append(fn)
-        group = getattr(fn, "group", None)
-        if group is not None:
-            self._process_groups_by_name[group.group_name] = group
+    def register(
+        self,
+        op_name: str,
+        fn: Callable,
+        *,
+        process_group=None,
+        teardown: Callable[[], None] | None = None,
+    ) -> None:
+        """Register a fast kernel for op_name (runs only on that ProcessGroup, or on every ProcessGroup if process_group is None). Returning None falls back to torch.distributed."""
+        group_name = process_group.group_name if process_group is not None else None
+        self._fast_kernels[(op_name, group_name)].append(fn)
+        if process_group is not None:
+            self._process_groups_by_name[group_name] = process_group
         if teardown is not None and teardown not in self._teardowns:
             self._teardowns.append(teardown)
 
@@ -142,6 +165,8 @@ class CommsManager:
             return
 
         tp_group = mesh_manager.get_mesh("tp").get_group()
+
+        # 1. MoE all-reduce coalescing: merge routed + shared all-reduces (also applies to default NCCL).
         # Under ep_implementation="auto", MegaMoE uses all_gather (full output), not all_reduce.
         experts_impls = (
             model.get_experts_implementation().values() if hasattr(model, "get_experts_implementation") else ()
@@ -156,15 +181,12 @@ class CommsManager:
             if dist.get_process_group_ranks(tp_group) == dist.get_process_group_ranks(ep_group):
                 self._install_moe_coalescing(model, tp_group, ep_group)
 
-        # Register an optional fast inference all-reduce kernel (e.g. SymmMem over NVLink); "nccl" uses the default path.
-        tp_all_reduce_impl = distributed_config.tp_all_reduce_implementation
-        if tp_all_reduce_impl == "nccl":
-            return
-        if tp_all_reduce_impl not in ALL_REDUCE_KERNELS:
-            raise ValueError(f"Unknown tp_all_reduce_implementation {tp_all_reduce_impl!r}.")
-        if torch.cuda.is_available():
-            kernel = ALL_REDUCE_KERNELS[tp_all_reduce_impl](tp_group, model=model)
-            self.register("all_reduce_forward", kernel, teardown=kernel.destroy)
+        # 2. Fast TP all-reduce kernel: still accelerates dense TP layers like o_proj / down_proj.
+        kernel = _build_all_reduce_kernel(distributed_config.tp_all_reduce_implementation, tp_group, model=model)
+        if kernel is not None:
+            self.register(
+                "all_reduce_forward", kernel, process_group=tp_group, teardown=getattr(kernel, "destroy", None)
+            )
 
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
         """True when module linearly sums hooked EP experts and TP shared_experts with no outer hook."""
@@ -218,42 +240,45 @@ class CommsManager:
 
                 module.forward = wrapped_forward
 
-    def _try_fast_kernel(self, op_name: str, *args) -> torch.Tensor | None:
-        """Run the first registered fast kernel that can handle this call; return None to fall back to torch.distributed.
+    def _get_fast_kernels(self, op_name: str, process_group) -> tuple[Callable, ...]:
+        return (
+            *self._fast_kernels.get((op_name, process_group.group_name), ()),
+            *self._fast_kernels.get((op_name, None), ()),
+        )
 
-        Each kernel returns None when it does not apply (e.g. training).
-        """
-        for fn in self._fast_kernels[op_name]:
-            out = fn(*args)
+    def _try_fast_kernel(self, op_name: str, process_group, *args) -> torch.Tensor | None:
+        """Run the first registered fast kernel for (op_name, process_group); return None to fall back to torch.distributed."""
+        for fn in self._get_fast_kernels(op_name, process_group):
+            out = fn(*args, process_group)
             if out is not None:
                 return out
         return None
 
-    def all_reduce_forward(self, tensor: torch.Tensor, group) -> torch.Tensor:
-        """Sum partial activations across group (identity backward in training; supports MoE coalescing and fast kernels at inference)."""
-        if dist.get_world_size(group) <= 1 or any(group in g for g in self._deferred_groups):
+    def all_reduce_forward(self, tensor: torch.Tensor, process_group) -> torch.Tensor:
+        """Sum partial activations across process_group (identity backward in training; supports MoE coalescing and fast kernels at inference)."""
+        if dist.get_world_size(process_group) <= 1 or any(process_group in g for g in self._deferred_groups):
             return tensor
 
         if torch.is_grad_enabled() and tensor.requires_grad:
-            target = group.group_name if torch.compiler.is_compiling() else group
+            target = process_group.group_name if torch.compiler.is_compiling() else process_group
             return _AllReduceForward.apply(tensor, target)
 
-        if self._fast_kernels["all_reduce_forward"]:
+        if self._get_fast_kernels("all_reduce_forward", process_group):
             if torch.compiler.is_compiling():
                 # Route through one opaque custom op so any registered kernel compiles cleanly with dynamic shapes.
-                return torch.ops.transformers.fast_all_reduce(tensor, group.group_name)
-            out = self._try_fast_kernel("all_reduce_forward", tensor, group)
+                return torch.ops.transformers.fast_all_reduce(tensor, process_group.group_name)
+            out = self._try_fast_kernel("all_reduce_forward", process_group, tensor)
             if out is not None:
                 return out
 
-        target = group.group_name if torch.compiler.is_compiling() else group
+        target = process_group.group_name if torch.compiler.is_compiling() else process_group
         return _all_reduce_op(tensor, target)
 
-    def all_reduce_backward(self, tensor: torch.Tensor, group) -> torch.Tensor:
-        """No-op in forward and at inference; sums partial input gradients across group during backward."""
-        if dist.get_world_size(group) <= 1 or not (torch.is_grad_enabled() and tensor.requires_grad):
+    def all_reduce_backward(self, tensor: torch.Tensor, process_group) -> torch.Tensor:
+        """No-op in forward and at inference; sums partial input gradients across process_group during backward."""
+        if dist.get_world_size(process_group) <= 1 or not (torch.is_grad_enabled() and tensor.requires_grad):
             return tensor
-        target = group.group_name if torch.compiler.is_compiling() else group
+        target = process_group.group_name if torch.compiler.is_compiling() else process_group
         return _AllReduceBackward.apply(tensor, target)
 
     def all_to_all(
@@ -261,44 +286,44 @@ class CommsManager:
         tensor: torch.Tensor,
         output_splits: list[int],
         input_splits: list[int],
-        group,
+        process_group,
     ) -> torch.Tensor:
-        """Exchange variable-sized token splits across group, always returning a waited tensor safe for custom kernels."""
-        if dist.get_world_size(group) <= 1:
+        """Exchange variable-sized token splits across process_group, always returning a waited tensor safe for custom kernels."""
+        if dist.get_world_size(process_group) <= 1:
             return tensor
 
-        out = self._try_fast_kernel("all_to_all", tensor, output_splits, input_splits, group)
+        out = self._try_fast_kernel("all_to_all", process_group, tensor, output_splits, input_splits)
         if out is not None:
             return out
 
         # hand the experts the received rows, not the all-to-all's pending result (whose pointer is null until
         # waited on): https://github.com/huggingface/transformers/pull/49421
         if torch.is_grad_enabled() and tensor.requires_grad:
-            out = funcol.all_to_all_single_autograd(tensor, output_splits, input_splits, group)
+            out = funcol.all_to_all_single_autograd(tensor, output_splits, input_splits, process_group)
             return funcol.wait_tensor(out) if is_torch_greater_or_equal("2.11") else _WaitTensor.apply(out)
         if torch.compiler.is_compiling():
-            return funcol.wait_tensor(funcol.all_to_all_single(tensor, output_splits, input_splits, group))
+            return funcol.wait_tensor(funcol.all_to_all_single(tensor, output_splits, input_splits, process_group))
 
         out = tensor.new_empty(sum(output_splits), *tensor.shape[1:])
-        dist.all_to_all_single(out, tensor.contiguous(), output_splits, input_splits, group=group)
+        dist.all_to_all_single(out, tensor.contiguous(), output_splits, input_splits, group=process_group)
         return out
 
-    def all_gather(self, tensor: torch.Tensor, group) -> torch.Tensor:
-        """Gather equal-sized slices from every rank in group along dim 0."""
-        world_size = dist.get_world_size(group)
+    def all_gather(self, tensor: torch.Tensor, process_group) -> torch.Tensor:
+        """Gather equal-sized slices from every rank in process_group along dim 0."""
+        world_size = dist.get_world_size(process_group)
         if world_size <= 1:
             return tensor
 
-        out = self._try_fast_kernel("all_gather", tensor, group)
+        out = self._try_fast_kernel("all_gather", process_group, tensor)
         if out is not None:
             return out
 
         contiguous = tensor.contiguous()
         if torch.compiler.is_compiling():
-            return funcol.wait_tensor(funcol.all_gather_tensor(contiguous, gather_dim=0, group=group))
+            return funcol.wait_tensor(funcol.all_gather_tensor(contiguous, gather_dim=0, group=process_group))
 
         out = contiguous.new_empty(world_size * contiguous.shape[0], *contiguous.shape[1:])
-        dist.all_gather_into_tensor(out, contiguous, group=group)
+        dist.all_gather_into_tensor(out, contiguous, group=process_group)
         return out
 
 
@@ -314,21 +339,17 @@ if is_torch_available():
         Keeps dynamic size checks and in-place workspace mutations out of the FX graph, so one compiled
         graph handles both small decode tensors (fast kernel) and large prefills (torch.distributed fallback).
         """
-        group = comms_manager._process_groups_by_name.get(group_name)
-        if group is not None:
-            out = comms_manager._try_fast_kernel("all_reduce_forward", tensor, group)
+        process_group = comms_manager._process_groups_by_name.get(group_name)
+        if process_group is not None:
+            out = comms_manager._try_fast_kernel("all_reduce_forward", process_group, tensor)
             if out is not None:
                 return out
-        return _all_reduce_op(tensor.clone(), group if group is not None else group_name)
+        return _all_reduce_op(tensor.clone(), process_group if process_group is not None else group_name)
 
     torch.library.register_fake("transformers::fast_all_reduce", lambda tensor, _group_name: torch.empty_like(tensor))
 
 
-# ---------------------------------------------------------------------------
-# 3. Fast-path inference all-reduce kernels & registry
-# ---------------------------------------------------------------------------
-
-_SYMM_MEM_DTYPES = (torch.bfloat16, torch.float16, torch.float32) if is_torch_available() else ()
+_SYMM_MEM_DTYPES = (torch.bfloat16, torch.float32) if is_torch_available() else ()
 
 
 class SymmMemAllReduce:
@@ -337,12 +358,11 @@ class SymmMemAllReduce:
     Wired by CommsManager.configure when DistributedConfig.tp_all_reduce_implementation == "symm_mem".
     """
 
-    def __init__(self, group, *, max_bytes: int | None = None, device: torch.device | None = None, **_kwargs):
+    def __init__(self, process_group, *, max_bytes: int | None = None, device: torch.device | None = None, **_kwargs):
         import torch.distributed._symmetric_memory as symm_mem
 
-        self.group = group
-        self.group_name = group.group_name
-        default_max_bytes = 512 * 1024 if dist.get_world_size(group) > 4 else 2 * 1024 * 1024
+        self.group_name = process_group.group_name
+        default_max_bytes = 512 * 1024 if dist.get_world_size(process_group) > 4 else 2 * 1024 * 1024
         self.max_bytes = max_bytes if max_bytes is not None else default_max_bytes
         device = device or torch.device("cuda", torch.cuda.current_device())
 
@@ -356,43 +376,21 @@ class SymmMemAllReduce:
             else torch.ops.symm_mem.two_shot_all_reduce_
         )
 
-    def __call__(self, tensor: torch.Tensor, group) -> torch.Tensor | None:
+    def __call__(self, tensor: torch.Tensor, _process_group=None) -> torch.Tensor | None:
+        nbytes = tensor.nbytes
         if (
             self._buffer is None
-            or torch.is_grad_enabled()
-            or not tensor.is_cuda
             or tensor.dtype not in _SYMM_MEM_DTYPES
-            # Workspace is bound to self.group_name, so it cannot serve a different group instance.
-            or group is not self.group
-            or not (0 < tensor.nbytes <= self.max_bytes)
+            or tensor.device != self._buffer.device
+            or not (0 < nbytes <= self.max_bytes)
+            or nbytes % 4 != 0
         ):
             return None
 
-        buf = self._buffer[: tensor.nbytes].view(tensor.dtype).view(tensor.shape)
-        buf.copy_(tensor)
-        self._op(buf, "sum", self.group_name)
-        return buf.clone()
+        view = self._buffer[:nbytes].view(tensor.dtype).view(tensor.shape)
+        view.copy_(tensor)
+        self._op(view, "sum", self.group_name)
+        return view.clone()
 
     def destroy(self) -> None:
         self._buffer = None
-
-
-class AllReduceKernelInterface(GeneralInterface):
-    """Registry of inference all-reduce kernels selected by DistributedConfig.tp_all_reduce_implementation.
-
-    How a kernel plugs into CommsManager:
-
-        DistributedConfig(tp_all_reduce_implementation="symm_mem")
-            ──► CommsManager.configure() looks up ALL_REDUCE_KERNELS["symm_mem"](tp_group, model=model)
-            ──► comms_manager.register("all_reduce_forward", kernel, teardown=kernel.destroy)
-            ──► CommsManager.all_reduce_forward(tensor, group)
-                    ├── kernel(tensor, group) -> Tensor   (fast path)
-                    └── kernel(tensor, group) -> None     (falls back to torch.distributed)
-    """
-
-    _global_mapping = {
-        "symm_mem": SymmMemAllReduce,
-    }
-
-
-ALL_REDUCE_KERNELS: AllReduceKernelInterface = AllReduceKernelInterface()
