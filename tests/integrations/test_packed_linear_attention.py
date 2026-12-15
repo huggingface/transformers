@@ -15,15 +15,23 @@
 
 import itertools
 import unittest
-from unittest.mock import patch
+from functools import partial
+from unittest.mock import Mock, patch
 
 import torch
 from parameterized import parameterized
 
+from transformers.generation.continuous_batching import PagedAttentionCache
+from transformers.generation.continuous_batching.cache_allocators import LinearAttentionCacheAllocator
 from transformers.integrations.packed_linear_attention.conv1d import (
     conv1d_and_update_decode,
     packed_causal_conv1d_forward,
 )
+from transformers.integrations.packed_linear_attention.gated_delta_net import (
+    gated_delta_rule_decode,
+    packed_gated_delta_rule_forward,
+)
+from transformers.models.qwen3_5.modeling_qwen3_5 import torch_recurrent_gated_delta_rule
 from transformers.testing_utils import require_torch
 
 
@@ -87,3 +95,84 @@ class PackedCausalConv1dTest(unittest.TestCase):
             for start, end in zip(bounds[:-1], bounds[1:]):
                 expected = conv1d(hidden_states[..., start:end])[..., : end - start]
                 torch.testing.assert_close(out[..., start:end], torch.nn.functional.silu(expected))
+
+
+@require_torch
+class PackedGatedDeltaRuleTest(unittest.TestCase):
+    @parameterized.expand(
+        [
+            ("decode", [1, 1, 1], 0),
+            ("varlen", [70, 1, 130], 0),
+            ("varlen", [70, 1, 130, 0, 0], 7),
+        ]
+    )
+    def test_packed_gated_delta_rule_forward(
+        self, batch_kind: str, lengths: list[int], num_padding_tokens: int
+    ) -> None:
+        """Checks that packed sequences give the same outputs and final states as running the gated delta rule on each
+        sequence on its own. Each sequence reads its state from the cache at its read index, and writes its final state
+        at its write index. The other slots of the cache should not change.
+        Like in continuous batching, the read and write indices are lists with one tensor per allocator, and the cache
+        picks the second one for this layer. The first sequence reads and writes the same slot. The second sequence has
+        no past, so it reads slot 0, which is all zeros. In the last case, the batch ends with two empty padding
+        sequences and a few padding tokens. Batches with one token per sequence should take the decode path, and the
+        other batches the varlen path."""
+        torch.manual_seed(0)
+        num_k_heads, num_v_heads, k_head_dim, v_head_dim, cache_size = 2, 4, 16, 8, 8
+        num_sequences, num_tokens = len(lengths), sum(lengths) + num_padding_tokens
+        query = torch.randn(1, num_tokens, num_k_heads, k_head_dim)
+        key = torch.randn(1, num_tokens, num_k_heads, k_head_dim)
+        value = torch.randn(1, num_tokens, num_v_heads, v_head_dim)
+        g = -torch.rand(1, num_tokens, num_v_heads)
+        beta = torch.rand(1, num_tokens, num_v_heads)
+        cu_seq_lens_q = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
+
+        recurrent_states = torch.randn(cache_size, num_v_heads, k_head_dim, v_head_dim)
+        recurrent_states[0] = 0
+        old_recurrent_states = recurrent_states.clone()
+        # The padding sequences read slot 0 and write slot 7
+        read_index = torch.tensor([3, 0, 5, 0, 0][:num_sequences])
+        write_index = torch.tensor([3, 2, 5, 7, 7][:num_sequences])
+
+        # The cache uses the real `get_recurrent_state` of the paged cache, which selects the indices of this layer
+        allocator = Mock(spec=LinearAttentionCacheAllocator, index=1)
+        allocator.get_recurrent_state.return_value = recurrent_states
+        cache = Mock(spec=PagedAttentionCache, layer_to_allocator={0: allocator})
+        cache.get_recurrent_state = partial(PagedAttentionCache.get_recurrent_state, cache)
+        full_attention_index = torch.arange(num_tokens)
+
+        decode_path = "transformers.integrations.packed_linear_attention.gated_delta_net.gated_delta_rule_decode"
+        with patch(decode_path, wraps=gated_delta_rule_decode) as decode:
+            out = packed_gated_delta_rule_forward(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                cache,
+                0,
+                cu_seq_lens_q=cu_seq_lens_q,
+                max_length_q=max(lengths),
+                read_index=[full_attention_index, read_index],
+                write_index=[full_attention_index, write_index],
+            )
+            self.assertEqual(decode.called, batch_kind == "decode")
+
+        bounds = cu_seq_lens_q.tolist()
+        for i, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
+            if start == end:
+                continue  # padding sequences have no output to check
+            expected_out, expected_state = torch_recurrent_gated_delta_rule(
+                query[:, start:end],
+                key[:, start:end],
+                value[:, start:end],
+                g=g[:, start:end],
+                beta=beta[:, start:end],
+                initial_state=old_recurrent_states[read_index[i]][None],
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+            )
+            torch.testing.assert_close(out[:, start:end], expected_out, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(recurrent_states[write_index[i]], expected_state[0], atol=1e-4, rtol=1e-4)
+        untouched = [j for j in range(cache_size) if j not in write_index.tolist()]
+        torch.testing.assert_close(recurrent_states[untouched], old_recurrent_states[untouched])
