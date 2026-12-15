@@ -191,7 +191,7 @@ def _pop_sub_processor_kwargs(kwargs: dict, names: list[str], defaults: dict | N
     kwarg still at its value in `defaults` was filled in, not passed, so it does not conflict.
     """
     defaults = defaults or {}
-    sub_processor_kwargs = {name: kwargs.pop(f"{name}_kwargs", None) or {} for name in names}
+    sub_processor_kwargs = {name: kwargs.pop(f"{name}_kwargs", {}) for name in names}
     shared_keys = {key for key, value in kwargs.items() if key not in defaults or value is not defaults[key]}
     for name, own_kwargs in sub_processor_kwargs.items():
         if own_kwargs and kwargs.get(name) is not None:
@@ -1602,7 +1602,7 @@ class ProcessorMixin(PushToHubMixin):
             processor_dict["chat_template"] = chat_templates
 
         if resolved_audio_tokenizer_file is not None:
-            with open(resolved_audio_tokenizer_file, encoding="utf-8") as reader:
+            with open(resolved_audio_tokenizer_file, "r", encoding="utf-8") as reader:
                 processor_dict["audio_tokenizer"] = json.load(reader)
 
         return processor_dict, kwargs
@@ -1953,11 +1953,14 @@ class ProcessorMixin(PushToHubMixin):
                 - a path to a saved feature extractor JSON *file*, e.g.,
                   `./my_model_directory/preprocessor_config.json`.
             **kwargs
-                Keyword arguments passed to every sub-processor's `from_pretrained`. The audio tokenizer, a model in
-                another repository, gets the Hub access ones (`cache_dir`, `token`, ...) but not `revision` or
-                `subfolder`. A dict named `<attribute>_kwargs`, e.g. `image_processor_kwargs={"backend": "pil"}` or
-                `audio_tokenizer_kwargs={"device_map": "cuda"}`, goes to that sub-processor only, on top of the shared
-                ones; a key passed both ways raises.
+                Keyword arguments for the sub-processors' `from_pretrained`:
+
+                - shared kwargs go to every sub-processor, except the audio tokenizer (a model in another repository)
+                  which only gets the Hub access ones (`cache_dir`, `token`, ...), not `revision` or `subfolder`.
+                - a dict named `<attribute>_kwargs`, e.g. `image_processor_kwargs={"backend": "pil"}` or
+                  `audio_tokenizer_kwargs={"device_map": "cuda"}`, goes to that sub-processor only, on top of the
+                  shared ones.
+                - a key passed both ways raises.
         """
         kwargs["cache_dir"] = cache_dir
         kwargs["force_download"] = force_download
