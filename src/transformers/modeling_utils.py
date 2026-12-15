@@ -3887,7 +3887,7 @@ class PreTrainedModel(
                 The mode that should be applied during `kernelize`. Optional, defaults to either training or inference mode
                 based on the internal `training` flag.
             device_map (`dict`, *optional*):
-                The resolved device map used to infer and cache the execution device when parameters are offloaded.
+                The resolved device map used to infer the execution device during model loading.
             local_files_only (`bool`, *optional*):
                 Whether to fall back to PyTorch if the kernels can't be loaded. If omitted, reuse the last value
                 passed to `from_pretrained` or `set_use_kernels`, which defaults to `False`.

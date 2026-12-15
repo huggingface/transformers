@@ -977,6 +977,15 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             mock_register.assert_called_once_with()
             self.assertEqual(mock_kernelize.call_count, 1)
 
+    def test_refresh_uses_current_device_after_move(self):
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize") as kernelize:
+            self.model.set_use_kernels(True, device_map={"": "cpu"})
+            self.assertEqual(kernelize.call_args.kwargs["device"], "cpu")
+
+            with patch.object(type(self.model), "device", MagicMock(type="cuda")):
+                self.model.set_use_kernels(True)
+                self.assertEqual(kernelize.call_args.kwargs["device"], get_device_type("cuda"))
+
     def test_train_eval_calls_kernelize_with_correct_mode(self):
         last_modes = []
 
