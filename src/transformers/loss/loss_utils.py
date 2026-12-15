@@ -46,7 +46,9 @@ def fixed_cross_entropy(
         # just in case users pass an int for num_items_in_batch, which could be the case for custom trainer
         if torch.is_tensor(num_items_in_batch):
             num_items_in_batch = num_items_in_batch.to(loss.device)
-            loss = torch.where(num_items_in_batch > 0, loss / num_items_in_batch.clamp(min=1), loss * 0.0)
+            is_zero = num_items_in_batch == 0
+            safe_denom = torch.where(is_zero, torch.ones_like(num_items_in_batch), num_items_in_batch)
+            loss = torch.where(is_zero, loss * 0.0, loss / safe_denom)
         elif num_items_in_batch == 0:
             loss = loss * 0.0
         else:
