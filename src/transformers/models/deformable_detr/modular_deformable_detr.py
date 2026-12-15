@@ -759,7 +759,6 @@ class DeformableDetrEncoder(DetrEncoder):
                 Ratio of valid area in each feature level.
         """
         hidden_states = inputs_embeds
-        hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         spatial_shapes_tuple = tuple(spatial_shapes_list)
         reference_points = self.get_reference_points(spatial_shapes_tuple, valid_ratios, device=inputs_embeds.device)

@@ -687,7 +687,6 @@ class TableTransformerEncoder(TableTransformerPreTrainedModel):
     def __init__(self, config: TableTransformerConfig):
         super().__init__(config)
 
-        self.dropout = config.dropout
         self.layerdrop = config.encoder_layerdrop
 
         self.layers = nn.ModuleList([TableTransformerEncoderLayer(config) for _ in range(config.encoder_layers)])
@@ -739,7 +738,6 @@ class TableTransformerEncoder(TableTransformerPreTrainedModel):
         return_dict = return_dict if return_dict is not None else self.config.return_dict
 
         hidden_states = inputs_embeds
-        hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         # expand attention_mask
         if attention_mask is not None:
