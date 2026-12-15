@@ -356,8 +356,7 @@ def gated_delta_rule_decode(
     output = output[:, None].to(dtype)
 
     if output_final_state:
-        states = states.view(-1, k_head_dim, v_head_dim)
-        states.baddbmm_(key.reshape(-1, k_head_dim, 1), delta.view(-1, 1, v_head_dim))
+        states.view(-1, k_head_dim, v_head_dim).baddbmm_(key.reshape(-1, k_head_dim, 1), delta.view(-1, 1, v_head_dim))
     else:
         states = None
 
