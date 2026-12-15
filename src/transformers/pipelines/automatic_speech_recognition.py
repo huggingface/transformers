@@ -236,7 +236,10 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             self._generation_defaults = {}
         elif self.type == "seq2seq_cohere_asr_v2":
             if self.processor is None:
-                self.processor = AutoProcessor.from_pretrained(model.config._name_or_path)
+                raise ValueError(
+                    "Cohere ASR v2 needs its processor to build the decoder prompt, but the pipeline didn't get one. "
+                    "You can pass it with `pipeline(..., processor=processor)`."
+                )
             # Use the model's greedy default, which also supports alignment logits.
             self._generation_defaults.pop("num_beams", None)
         elif self.model.config.model_type == "kyutai_speech_to_text":
