@@ -307,39 +307,6 @@ def _grouped_mm_fallback_backward_fake(
     return torch.empty_like(input), torch.empty_like(weight)
 
 
-def _torch_grouped_mm(input: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
-    """torch's `grouped_mm`, behind the `transformers::torch_grouped_mm` op (see `_grouped_mm`)."""
-    if hasattr(torch.nn.functional, "grouped_mm"):
-        output = torch.nn.functional.grouped_mm(input, weight, offs=offs)
-    else:
-        output = torch._grouped_mm(input, weight, offs=offs)
-    # torch may pad the output's rows: contiguous, as the fake says
-    return output.contiguous()
-
-
-def _torch_grouped_mm_bwd(
-    input: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, grad_output: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Backward of `_torch_grouped_mm`, with the same `grouped_mm` calls as torch's own derivative."""
-    grad_input = _torch_grouped_mm(grad_output, weight.transpose(-2, -1), offs)
-    grad_weight = _torch_grouped_mm(input.transpose(-2, -1), grad_output, offs)
-    return grad_input, grad_weight
-
-
-def _torch_grouped_mm_bwd_fake(
-    input: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, grad_output: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Shape/dtype inference for `transformers::torch_grouped_mm_backward`: contiguous, even for a transposed weight."""
-    return input.new_empty(input.shape), weight.new_empty(weight.shape)
-
-
-def _torch_grouped_mm_backward(ctx, grad_output):
-    """Backward pass for `transformers::torch_grouped_mm`."""
-    input, weight = ctx.saved_tensors
-    grad_input, grad_weight = torch.ops.transformers.torch_grouped_mm_backward(input, weight, ctx.offs, grad_output)
-    return grad_input, grad_weight, None
-
-
 def _grouped_mm_fallback_backward(ctx, grad_output):
     """Backward pass for `_grouped_mm_fallback`."""
     input, weight = ctx.saved_tensors
@@ -348,8 +315,8 @@ def _grouped_mm_fallback_backward(ctx, grad_output):
 
 
 if is_torch_available():
-    # pytorch's grouped_mm fallback, on GPUs without its native kernel (see `_has_native_grouped_mm`), performs a
-    # gpu-cpu copy which crashes during cuda graph capture
+    # pytorch's grouped_mm fallback, on GPUs without its native kernel, performs a gpu-cpu copy which crashes
+    # during cuda graph capture
     # refs: https://github.com/pytorch/pytorch/issues/169970 and
     # https://github.com/pytorch/pytorch/blob/4ed92da2b06e56c792f27e5b31f389beffe0b7e1/aten/src/ATen/native/GroupedMMUtils.h#L188-L193
     _grouped_mm_fallback_kwargs = (
@@ -380,34 +347,19 @@ if is_torch_available():
         "transformers::grouped_mm_fallback_backward",
         _grouped_mm_fallback_backward_fake,
     )
-    # torch's grouped_mm itself, which also syncs without a native kernel: compiled, `_grouped_mm` calls it through
-    # these ops on such GPUs, so that inductor runs it outside the CUDA graphs
-    torch.library.custom_op(
-        "transformers::torch_grouped_mm",
-        _torch_grouped_mm,
-        mutates_args=(),
-        schema="(Tensor input, Tensor weight, Tensor offs) -> Tensor",
-        **_grouped_mm_fallback_kwargs,
-    )
-    torch.library.register_fake("transformers::torch_grouped_mm", _grouped_mm_fallback_fake)
-    torch.library.register_autograd(
-        "transformers::torch_grouped_mm",
-        _torch_grouped_mm_backward,
-        setup_context=_grouped_mm_fallback_setup_context,
-    )
-    torch.library.custom_op(
-        "transformers::torch_grouped_mm_backward",
-        _torch_grouped_mm_bwd,
-        mutates_args=(),
-        schema="(Tensor input, Tensor weight, Tensor offs, Tensor grad_output) -> (Tensor, Tensor)",
-        **_grouped_mm_fallback_kwargs,
-    )
-    torch.library.register_fake("transformers::torch_grouped_mm_backward", _torch_grouped_mm_bwd_fake)
+    # torch's own grouped_mm syncs the same way on GPUs without its native kernel (bf16 on Hopper and Blackwell
+    # datacenter only), tagged once CUDA is initialized
+    if hasattr(torch.Tag, "cudagraph_unsafe") and hasattr(torch.ops.aten, "_grouped_mm"):
 
+        def _tag_torch_grouped_mm():
+            native = torch.version.hip is None and all(
+                torch.cuda.get_device_capability(i)[0] in (9, 10) for i in range(torch.cuda.device_count())
+            )
+            tags = torch.ops.aten._grouped_mm.default.tags
+            if not native and torch.Tag.cudagraph_unsafe not in tags:
+                tags.append(torch.Tag.cudagraph_unsafe)
 
-def _has_native_grouped_mm(device: torch.device) -> bool:
-    """Whether torch's `grouped_mm` runs a native kernel in bf16 on this CUDA or ROCm device"""
-    return _DEVICE_STRATEGIES[get_device_type(device)](device)[1]
+        torch.cuda._lazy_call(_tag_torch_grouped_mm)
 
 
 def _can_use_grouped_mm(input: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> bool:
@@ -486,17 +438,6 @@ def _grouped_mm(
         # when autocast is enabled we can end up with intermediate tensors in fp32 (e.g. LayerNorm output) and weight tensors in bf16
         # In that case we need to cast the input to the weight dtype to avoid dtype mismatch errors.
         # See: https://github.com/pytorch/pytorch/issues/174763
-        # Without a native kernel, torch's `grouped_mm` copies `offs` to the host, which a CUDA graph can't capture
-        # (`mode="reduce-overhead"`, generate's default). Compiled, it goes through our op tagged `cudagraph_unsafe`,
-        # so inductor runs it outside the CUDA graphs. Exporting keeps torch's op.
-        if (
-            is_torchdynamo_compiling()
-            and not is_exporting(input)
-            and weight.device.type == "cuda"
-            and hasattr(torch.Tag, "cudagraph_unsafe")
-            and not _has_native_grouped_mm(weight.device)
-        ):
-            return torch.ops.transformers.torch_grouped_mm(input.to(weight.dtype), weight, offs)
         if hasattr(torch.nn.functional, "grouped_mm"):
             return torch.nn.functional.grouped_mm(input.to(weight.dtype), weight, offs=offs)
         elif hasattr(torch, "_grouped_mm"):
