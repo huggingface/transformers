@@ -366,9 +366,9 @@ class GlmImageModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCa
         grids = inputs["image_grid_thw"][:2]
         pixel_values = inputs["pixel_values"][: grids[0].prod()]
         with torch.no_grad():
-            expected = model.get_image_embeddings(pixel_values, grids, torch.tensor([2], device=torch_device))
-            actual = model.get_image_embeddings(pixel_values, grids)
-        torch.testing.assert_close(actual.split_sizes, expected.split_sizes)
+            expected = model.get_image_embeds(pixel_values, grids, torch.tensor([2], device=torch_device))
+            actual = model.get_image_embeds(pixel_values, grids)
+        torch.testing.assert_close(actual.num_tokens, expected.num_tokens)
         torch.testing.assert_close(actual.pooler_output, expected.pooler_output)
 
     def _image_features_prepare_config_and_inputs(self):

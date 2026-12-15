@@ -205,11 +205,9 @@ model = ChameleonForConditionalGeneration.from_pretrained(
 
 [[autodoc]] ChameleonModel
     - forward
-    - get_image_embeddings
-    - get_image_features
+    - get_image_embeds
 
 ## ChameleonForConditionalGeneration
 
 [[autodoc]] ChameleonForConditionalGeneration
     - forward
-    - get_image_features

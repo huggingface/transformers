@@ -259,10 +259,10 @@ class ModernVBertModel(SmolVLMModel):
         # Images processing
         image_outputs = None
         if pixel_values is not None:
-            image_outputs = self.get_image_embeddings(
+            image_outputs = self.get_image_embeds(
                 pixel_values=pixel_values, pixel_attention_mask=pixel_attention_mask, return_dict=True
             )
-            image_hidden_states = image_outputs.pooler_output
+            image_hidden_states = image_outputs.embeds
 
         # Merge image and text embeddings
         if image_hidden_states is not None:

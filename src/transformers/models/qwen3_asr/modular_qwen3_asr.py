@@ -21,7 +21,8 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...modeling_layers import GenericForTokenClassification
-from ...modeling_outputs import BaseModelOutputWithPooling, BaseModelOutputWithPoolingAndSplitSizes
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
+from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalEmbeddingOutput
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
@@ -243,16 +244,18 @@ class Qwen3ASRMultiModalProjector(VoxtralMultiModalProjector):
 
 
 class Qwen3ASRModel(AudioFlamingo3Model):
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+
     @can_return_tuple
     @auto_docstring(
         custom_intro="This method is used to get the audio embeddings from input features (a log mel spectrogram)."
     )
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         input_features_mask: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_features_mask (`torch.LongTensor` of shape `(batch_size, padded_feature_length)`):
             1 for valid mel frames and 0 for padding.
@@ -262,9 +265,14 @@ class Qwen3ASRModel(AudioFlamingo3Model):
             input_features_mask=input_features_mask,
             **kwargs,
         )
-        audio_output.pooler_output = self.multi_modal_projector(audio_output.last_hidden_state)
         split_sizes = _get_feat_extract_output_lengths(input_features_mask.sum(-1), self.audio_tower.n_window)
-        return BaseModelOutputWithPoolingAndSplitSizes(**audio_output, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=self.multi_modal_projector(audio_output.last_hidden_state),
+            num_tokens=split_sizes,
+            last_hidden_state=audio_output.last_hidden_state,
+            hidden_states=audio_output.hidden_states,
+            attentions=audio_output.attentions,
+        )
 
 
 @auto_docstring(

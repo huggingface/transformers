@@ -256,10 +256,6 @@ class Apertus1p5Audio2TextModelTest(Apertus1p5ModelTestMixin, ALMModelTest, unit
         pass
 
     @unittest.skip("The tester has no image in input dict")
-    def test_get_image_features_pooler_output(self):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
     def test_generate_from_multimodal_encoder_outputs_and_raw_data(self):
         pass
 

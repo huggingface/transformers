@@ -221,14 +221,10 @@ print(output_text)
 
 [[autodoc]] Glm4vModel
     - forward
-    - get_video_embeddings
-    - get_video_features
-    - get_image_embeddings
-    - get_image_features
+    - get_video_embeds
+    - get_image_embeds
 
 ## Glm4vForConditionalGeneration
 
 [[autodoc]] Glm4vForConditionalGeneration
     - forward
-    - get_video_features
-    - get_image_features

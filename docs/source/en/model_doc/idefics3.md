@@ -69,14 +69,12 @@ This model was contributed by [amyeroberts](https://huggingface.co/amyeroberts) 
 
 [[autodoc]] Idefics3Model
     - forward
-    - get_image_embeddings
-    - get_image_features
+    - get_image_embeds
 
 ## Idefics3ForConditionalGeneration
 
 [[autodoc]] Idefics3ForConditionalGeneration
     - forward
-    - get_image_features
 
 ## Idefics3ImageProcessor
 

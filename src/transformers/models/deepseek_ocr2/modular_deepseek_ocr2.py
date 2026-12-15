@@ -36,12 +36,12 @@ from ...image_utils import (
     infer_channel_dimension_format,
 )
 from ...masking_utils import create_causal_mask
-from ...modeling_multimodal_utils import merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -644,7 +644,7 @@ class DeepseekOcr2Config(PreTrainedConfig):
 
 @auto_docstring
 @dataclass
-class DeepseekOcr2ModelOutputWithPooling(BaseModelOutputWithPoolingAndSplitSizes):
+class DeepseekOcr2ModelOutputWithPooling(MultimodalEmbeddingOutput):
     r"""
     local_last_hidden_state (`torch.Tensor` of shape `(total_local_patches, sequence_length, hidden_size)`, *optional*):
         Last hidden state from the vision encoder for local (cropped) patches.
@@ -960,15 +960,17 @@ class DeepseekOcr2Model(LlavaNextModel):
     def pack_image_features(self):
         raise NotImplementedError("DeepseekOcr2 does not use pack_image_features")
 
+    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+
     @can_return_tuple
     @auto_docstring
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         pixel_values_local: torch.Tensor | None = None,
         num_local_patches: list[int] | torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         pixel_values_local (`torch.Tensor` of shape `(total_patches, 3, height, width)`, *optional*):
             All local patches flattened across the batch, or `None` if no local views.
@@ -1010,8 +1012,8 @@ class DeepseekOcr2Model(LlavaNextModel):
 
         return DeepseekOcr2ModelOutputWithPooling(
             last_hidden_state=global_vision_outputs.last_hidden_state,
-            pooler_output=torch.cat(all_features, dim=0),
-            split_sizes=torch.tensor([len(features) for features in all_features], device=all_features[0].device),
+            embeds=torch.cat(all_features, dim=0),
+            num_tokens=torch.tensor([len(features) for features in all_features], device=all_features[0].device),
             hidden_states=global_vision_outputs.hidden_states,
             attentions=global_vision_outputs.attentions,
             **local_outputs,
@@ -1049,12 +1051,12 @@ class DeepseekOcr2Model(LlavaNextModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, pixel_values_local, num_local_patches, return_dict=True
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(input_ids, inputs_embeds, image_features)
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
 

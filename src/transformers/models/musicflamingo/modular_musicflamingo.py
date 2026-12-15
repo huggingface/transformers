@@ -22,7 +22,8 @@ from torch import Tensor, broadcast_tensors
 from ... import initialization as init
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
-from ...modeling_outputs import BaseModelOutputWithPoolingAndSplitSizes
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
+from ...modeling_outputs import MultimodalEmbeddingOutput
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import ProcessingKwargs, Unpack
 from ...utils import (
@@ -317,18 +318,20 @@ class MusicFlamingoModel(AudioFlamingo3Model):
         # Compute timestamps
         return window_indices.unsqueeze(1) * max_post_length * audio_embed_frame_step + frame_offsets
 
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+
     @can_return_tuple
     @auto_docstring(
         custom_intro="This method is used to get the audio embeddings from input features (a log mel spectrogram), meaning inferring the audio encoder and the multi-modal projector."
     )
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         input_features_mask: torch.Tensor,
         input_ids: torch.LongTensor | None = None,
         special_audio_mask: torch.BoolTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_features_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`):
             Mask to avoid performing attention on padded feature indices.
@@ -357,8 +360,13 @@ class MusicFlamingoModel(AudioFlamingo3Model):
 
         # Mask according to the audio tower output lengths, accounting for both conv downsampling and final avg pooling
         valid_mask = torch.arange(audio_embeds.shape[1], device=post_lengths.device)[None, :] < post_lengths[:, None]
-        audio_output.pooler_output = audio_embeds[valid_mask.to(audio_embeds.device)]
-        return BaseModelOutputWithPoolingAndSplitSizes(**audio_output, split_sizes=post_lengths)
+        return MultimodalEmbeddingOutput(
+            embeds=audio_embeds[valid_mask.to(audio_embeds.device)],
+            num_tokens=post_lengths,
+            last_hidden_state=audio_output.last_hidden_state,
+            hidden_states=audio_output.hidden_states,
+            attentions=audio_output.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring
@@ -385,10 +393,10 @@ class MusicFlamingoModel(AudioFlamingo3Model):
         audio_outputs = None
         if input_features is not None:
             special_audio_mask = self.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds)
-            audio_outputs = self.get_audio_embeddings(
+            audio_outputs = self.get_audio_embeds(
                 input_features, input_features_mask, special_audio_mask=special_audio_mask, return_dict=True
             )
-            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            audio_embeds = audio_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             inputs_embeds = inputs_embeds.masked_scatter(special_audio_mask, audio_embeds)
 
         outputs = self.language_model(

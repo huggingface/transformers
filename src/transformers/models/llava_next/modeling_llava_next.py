@@ -26,12 +26,12 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...image_processing_utils import select_best_resolution
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -160,7 +160,7 @@ class LlavaNextModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -172,7 +172,7 @@ class LlavaNextCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -226,7 +226,7 @@ class LlavaNextPreTrainedModel(PreTrainedModel):
     The Llava-Next model which consists of a vision backbone and a language model without language modeling head.
     """
 )
-class LlavaNextModel(LlavaNextPreTrainedModel, MultimodalMixin):
+class LlavaNextModel(LlavaNextPreTrainedModel):
     base_model_prefix = "model"
 
     def __init__(self, config: LlavaNextConfig):
@@ -308,20 +308,22 @@ class LlavaNextModel(LlavaNextPreTrainedModel, MultimodalMixin):
         feature_lens = torch.tensor(feature_lens, dtype=torch.long, device=image_features[0].device)
         return new_image_features, feature_lens
 
+    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+
     @merge_with_config_defaults
     @can_return_tuple
     @select_hidden_states("vision_feature_layer")
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_sizes: torch.Tensor,
         vision_feature_layer: int | list[int] | list[int] | None = None,
         vision_feature_select_strategy: str | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(batch_size, num_patches, channels, height, width)`)
             The tensors corresponding to the input images.
@@ -378,8 +380,13 @@ class LlavaNextModel(LlavaNextPreTrainedModel, MultimodalMixin):
             vision_feature_select_strategy=vision_feature_select_strategy,
             image_newline=self.image_newline,
         )
-        image_outputs.pooler_output = torch.cat(image_features, dim=0)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=feature_lens)
+        return MultimodalEmbeddingOutput(
+            embeds=torch.cat(image_features, dim=0),
+            num_tokens=feature_lens,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features: torch.Tensor
@@ -441,7 +448,7 @@ class LlavaNextModel(LlavaNextPreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None and pixel_values.size(0) > 0:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values,
                 image_sizes,
                 vision_feature_layer=vision_feature_layer,
@@ -450,7 +457,7 @@ class LlavaNextModel(LlavaNextPreTrainedModel, MultimodalMixin):
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )
@@ -473,7 +480,7 @@ class LlavaNextModel(LlavaNextPreTrainedModel, MultimodalMixin):
     The LLAVA-NeXT model which consists of a vision backbone and a language model.
     """
 )
-class LlavaNextForConditionalGeneration(LlavaNextPreTrainedModel, MultimodalMixin, GenerationMixin):
+class LlavaNextForConditionalGeneration(LlavaNextPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

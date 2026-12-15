@@ -29,10 +29,10 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_multimodal_utils import MultimodalMixin
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
+    MultimodalEmbeddingOutput,
     Seq2SeqLMOutput,
     Seq2SeqModelOutput,
 )
@@ -668,7 +668,9 @@ class Florence2PreTrainedModel(PreTrainedModel):
     Florence-2 is a vision model for captioning, detection, and segmentation.
     """
 )
-class Florence2Model(Florence2PreTrainedModel, MultimodalMixin):
+class Florence2Model(Florence2PreTrainedModel):
+    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
+
     def __init__(self, config: Florence2Config):
         super().__init__(config)
         self.vision_tower = Florence2VisionBackbone(config=config.vision_config)
@@ -681,9 +683,9 @@ class Florence2Model(Florence2PreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(batch_size, channels, height, width)`):
             The tensors corresponding to the input images.
@@ -691,8 +693,13 @@ class Florence2Model(Florence2PreTrainedModel, MultimodalMixin):
         image_outputs = self.vision_tower(pixel_values, **kwargs)
         features = self.multi_modal_projector(image_outputs.last_hidden_state)
         split_sizes = torch.full(features.shape[:1], features.shape[1], device=features.device)
-        image_outputs.pooler_output = features.flatten(0, 1)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features: torch.Tensor
@@ -743,7 +750,7 @@ class Florence2Model(Florence2PreTrainedModel, MultimodalMixin):
                 inputs_embeds = self.get_input_embeddings()(input_ids)
 
             if pixel_values is not None:
-                image_features = self.get_image_embeddings(pixel_values).pooler_output
+                image_features = self.get_image_embeds(pixel_values).embeds
                 image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
                 special_image_mask = self.get_placeholder_mask(
                     input_ids, inputs_embeds=inputs_embeds, image_features=image_features
@@ -812,7 +819,7 @@ def shift_tokens_right(input_ids: torch.Tensor, pad_token_id: int, decoder_start
     Florence-2 is a vision model for captioning, detection, and segmentation.
     """
 )
-class Florence2ForConditionalGeneration(Florence2PreTrainedModel, MultimodalMixin, GenerationMixin):
+class Florence2ForConditionalGeneration(Florence2PreTrainedModel, GenerationMixin):
     _tied_weights_keys = {
         "lm_head.weight": "model.language_model.shared.weight",
     }
@@ -946,7 +953,7 @@ class Florence2ForConditionalGeneration(Florence2PreTrainedModel, MultimodalMixi
             if model_kwargs.get("pixel_values") is not None:
                 raise ValueError("You cannot pass both: raw pixels and pre-computed embeddings for input images")
 
-            image_features = image_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = image_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(
                 inputs_tensor, inputs_embeds=inputs_embeds, image_features=image_features
             )

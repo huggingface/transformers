@@ -31,12 +31,12 @@ from ...integrations import use_experts_implementation, use_kernel_forward_from_
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
+    MultimodalEmbeddingOutput,
     MultimodalMoeBaseModelOutputWithPast,
     MultimodalMoeCausalLMOutputWithPast,
 )
@@ -785,7 +785,7 @@ class AriaCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -797,7 +797,7 @@ class AriaModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -807,7 +807,9 @@ class AriaModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
     The Aria model which consists of a vision backbone and a language model, without a language modeling head.
     """
 )
-class AriaModel(AriaPreTrainedModel, MultimodalMixin):
+class AriaModel(AriaPreTrainedModel):
+    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
+
     def __init__(self, config: AriaConfig):
         super().__init__(config)
         self.vision_tower = AutoModel.from_config(config.vision_config)
@@ -821,13 +823,13 @@ class AriaModel(AriaPreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         pixel_mask: torch.Tensor | None = None,
         vision_feature_layer: int | list[int] = -1,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         patch_attention_mask = self._create_patch_attention_mask(pixel_mask)
         image_outputs = self.vision_tower(
             pixel_values,
@@ -843,8 +845,13 @@ class AriaModel(AriaPreTrainedModel, MultimodalMixin):
         selected_image_feature = image_outputs.hidden_states[vision_feature_layer]
         features = self.multi_modal_projector(selected_image_feature, attn_mask=image_attn_mask)
         split_sizes = torch.full(features.shape[:1], features.shape[1], device=features.device)
-        image_outputs.pooler_output = features.flatten(0, 1)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features: torch.Tensor
@@ -896,7 +903,7 @@ class AriaModel(AriaPreTrainedModel, MultimodalMixin):
         # 2. Merge text and images
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None and inputs_embeds.shape[1] != 1:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values=pixel_values,
                 pixel_mask=pixel_mask,
                 vision_feature_layer=self.config.vision_feature_layer,
@@ -905,7 +912,7 @@ class AriaModel(AriaPreTrainedModel, MultimodalMixin):
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output
+            image_features = mm_encoder_outputs["image"].embeds
             image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
@@ -948,7 +955,7 @@ class AriaModel(AriaPreTrainedModel, MultimodalMixin):
     to perform tasks that involve both image and text inputs.
     """
 )
-class AriaForConditionalGeneration(AriaPreTrainedModel, MultimodalMixin, GenerationMixin):
+class AriaForConditionalGeneration(AriaPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

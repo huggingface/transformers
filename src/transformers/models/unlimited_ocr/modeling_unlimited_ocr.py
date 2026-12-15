@@ -40,12 +40,12 @@ from ...masking_utils import (
     or_masks,
 )
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MoeModelOutputWithPast,
+    MultimodalEmbeddingOutput,
     MultimodalMoeBaseModelOutputWithPast,
     MultimodalMoeCausalLMOutputWithPast,
 )
@@ -79,7 +79,7 @@ logger = logging.get_logger(__name__)
 
 @auto_docstring
 @dataclass
-class UnlimitedOcrModelOutputWithPooling(BaseModelOutputWithPoolingAndSplitSizes):
+class UnlimitedOcrModelOutputWithPooling(MultimodalEmbeddingOutput):
     r"""
     local_last_hidden_state (`torch.Tensor` of shape `(total_local_patches, sequence_length, hidden_size)`, *optional*):
         Last hidden state from the vision encoder for local (cropped) patches.
@@ -105,7 +105,7 @@ class UnlimitedOcrModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -117,7 +117,7 @@ class UnlimitedOcrCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -1805,8 +1805,10 @@ class UnlimitedOcrTextModel(UnlimitedOcrTextPreTrainedModel):
     The UnlimitedOcr model which consists of a vision backbone and a language model.
     """
 )
-class UnlimitedOcrModel(UnlimitedOcrPreTrainedModel, MultimodalMixin):
+class UnlimitedOcrModel(UnlimitedOcrPreTrainedModel):
     base_model_prefix = "model"
+
+    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
     _keys_to_ignore_on_load_unexpected = {"lm_head"}  # unused and untied weight in original checkpoint
 
     def __init__(self, config: UnlimitedOcrConfig):
@@ -1830,7 +1832,7 @@ class UnlimitedOcrModel(UnlimitedOcrPreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         pixel_values_local: torch.Tensor | None = None,
@@ -1893,8 +1895,8 @@ class UnlimitedOcrModel(UnlimitedOcrPreTrainedModel, MultimodalMixin):
 
         return UnlimitedOcrModelOutputWithPooling(
             last_hidden_state=global_vision_outputs.last_hidden_state,
-            pooler_output=torch.cat(all_features, dim=0),
-            split_sizes=torch.tensor([len(features) for features in all_features], device=all_features[0].device),
+            embeds=torch.cat(all_features, dim=0),
+            num_tokens=torch.tensor([len(features) for features in all_features], device=all_features[0].device),
             hidden_states=global_vision_outputs.hidden_states,
             attentions=global_vision_outputs.attentions,
             **local_outputs,
@@ -1958,12 +1960,12 @@ class UnlimitedOcrModel(UnlimitedOcrPreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, pixel_values_local, num_local_patches, patches_grid, return_dict=True
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(input_ids, inputs_embeds, image_features)
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
 
@@ -1983,7 +1985,7 @@ class UnlimitedOcrModel(UnlimitedOcrPreTrainedModel, MultimodalMixin):
 # Cannot inherit from XYZForConditionalGeneration as this results in MRO clashes between GenerationMixin
 # and UnlimitedOcrGenerationMixin. Cannot change the inheritance order as this breaks modular generation.
 @auto_docstring
-class UnlimitedOcrForConditionalGeneration(UnlimitedOcrPreTrainedModel, MultimodalMixin, UnlimitedOcrGenerationMixin):
+class UnlimitedOcrForConditionalGeneration(UnlimitedOcrPreTrainedModel, UnlimitedOcrGenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

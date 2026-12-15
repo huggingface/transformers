@@ -183,14 +183,12 @@ If you already have the rendered prompt string, you can call `processor(text=...
 
 [[autodoc]] MiniCPMV4_6Model
     - forward
-    - get_image_embeddings
-    - get_image_features
+    - get_image_embeds
 
 ## MiniCPMV4_6ForConditionalGeneration
 
 [[autodoc]] MiniCPMV4_6ForConditionalGeneration
     - forward
-    - get_image_features
 
 ## MiniCPMV4_6Processor
 

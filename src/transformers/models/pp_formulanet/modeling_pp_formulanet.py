@@ -34,11 +34,10 @@ from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin
 from ...modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
+    MultimodalEmbeddingOutput,
     Seq2SeqLMOutput,
     Seq2SeqModelOutput,
 )
@@ -963,7 +962,7 @@ def shift_tokens_right(input_ids: torch.Tensor, pad_token_id: int):
     return prev_output_tokens
 
 
-class PPFormulaNetModel(PPFormulaNetPreTrainedModel, MultimodalMixin):
+class PPFormulaNetModel(PPFormulaNetPreTrainedModel):
     def __init__(self, config: PPFormulaNetConfig):
         super().__init__(config)
 
@@ -974,14 +973,19 @@ class PPFormulaNetModel(PPFormulaNetPreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Encodes images into the features the decoder cross-attends to.")
-    def get_image_embeddings(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         image_outputs = self.encoder(pixel_values=pixel_values, **kwargs)
         features = image_outputs.pooler_output
         split_sizes = torch.full(features.shape[:1], features.shape[1], device=features.device)
-        image_outputs.pooler_output = features.flatten(0, 1)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring
@@ -1044,7 +1048,7 @@ class PPFormulaNetModel(PPFormulaNetPreTrainedModel, MultimodalMixin):
 
 
 @auto_docstring
-class PPFormulaNetForConditionalGeneration(PPFormulaNetPreTrainedModel, MultimodalMixin, GenerationMixin):
+class PPFormulaNetForConditionalGeneration(PPFormulaNetPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

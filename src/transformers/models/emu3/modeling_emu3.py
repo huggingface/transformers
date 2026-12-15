@@ -35,14 +35,14 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     CausalLMOutputWithPast,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -56,7 +56,7 @@ from .configuration_emu3 import Emu3Config, Emu3TextConfig, Emu3VQVAEConfig
 
 @auto_docstring
 @dataclass
-class Emu3VQVAEModelOutput(BaseModelOutputWithPoolingAndSplitSizes):
+class Emu3VQVAEModelOutput(BaseModelOutputWithPooling):
     r"""
     image_tokens (`torch.LongTensor` of shape `(batch_size, config.vocab_size`):
         Indices of the image tokens predicted by the VQ-VAE model.
@@ -1334,7 +1334,7 @@ class Emu3ForCausalLM(Emu3PreTrainedModel, GenerationMixin):
         )
 
 
-class Emu3Model(Emu3PreTrainedModel, MultimodalMixin):
+class Emu3Model(Emu3PreTrainedModel):
     def __init__(self, config: Emu3Config):
         super().__init__(config)
         self.text_model = Emu3TextModel._from_config(config.text_config)
@@ -1373,9 +1373,9 @@ class Emu3Model(Emu3PreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="Tokenizes images into discrete tokens with VQGAN module and embeds them with text embeddings layer"
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, image_sizes: torch.LongTensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | Emu3VQVAEModelOutput:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)):
             The tensors corresponding to the input images.
@@ -1385,14 +1385,18 @@ class Emu3Model(Emu3PreTrainedModel, MultimodalMixin):
         )
         heights, widths = torch.as_tensor(image_sizes, device=pixel_values.device).unbind(-1)
         factor = self.vqmodel.vision_spatial_factor
-        vqmodel_outputs.split_sizes = (heights // factor) * (widths // factor + 1)
         bpe_tokens_list = [
             self.vocabulary_mapping.convert_img2bpe(tokens).flatten() for tokens in vqmodel_outputs.image_tokens
         ]
         bpe_tokens = torch.cat(bpe_tokens_list)
         image_embeddings = self.get_input_embeddings()(bpe_tokens)
-        vqmodel_outputs.pooler_output = image_embeddings
-        return vqmodel_outputs
+        return MultimodalEmbeddingOutput(
+            embeds=image_embeddings,
+            num_tokens=(heights // factor) * (widths // factor + 1),
+            last_hidden_state=vqmodel_outputs.last_hidden_state,
+            hidden_states=vqmodel_outputs.hidden_states,
+            attentions=vqmodel_outputs.attentions,
+        )
 
     @torch.no_grad()
     def decode_image_tokens(self, image_tokens: torch.LongTensor, height: int, width: int):
@@ -1473,10 +1477,10 @@ class Emu3Model(Emu3PreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(pixel_values, image_sizes)
+            mm_encoder_outputs["image"] = self.get_image_embeds(pixel_values, image_sizes)
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output
+            image_features = mm_encoder_outputs["image"].embeds
             special_image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )
@@ -1495,7 +1499,7 @@ class Emu3Model(Emu3PreTrainedModel, MultimodalMixin):
         return MultimodalBaseModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
 
-class Emu3ForConditionalGeneration(Emu3PreTrainedModel, MultimodalMixin, GenerationMixin):
+class Emu3ForConditionalGeneration(Emu3PreTrainedModel, GenerationMixin):
     output_modalities = ("image", "text")
     _tied_weights_keys = {"lm_head.weight": "model.text_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}

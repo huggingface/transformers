@@ -44,13 +44,13 @@ from ...masking_utils import (
     find_first_full_attention_index,
 )
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MoeModelOutputWithPast,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -80,7 +80,7 @@ class Inkling2ModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -94,7 +94,7 @@ class Inkling2CausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -1711,10 +1711,14 @@ class Inkling2VisionModel(Inkling2PreTrainedModel):
     The Base Inkling2 model which consists of a vision backbone and a language model without language modeling head.,
     """
 )
-class Inkling2Model(Inkling2PreTrainedModel, MultimodalMixin):
+class Inkling2Model(Inkling2PreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
     input_modalities = ("image", "text")
+
+    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
+
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
 
     def __init__(self, config: Inkling2Config):
         super().__init__(config)
@@ -1724,13 +1728,19 @@ class Inkling2Model(Inkling2PreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Encodes images into language model embeddings, one per image token.")
-    def get_image_embeddings(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, image_grid_thw: torch.LongTensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         image_grid_thw = image_grid_thw.cpu()
         image_outputs = self.vision_tower(pixel_values=pixel_values, image_grid_thw=image_grid_thw, **kwargs)
         split_sizes = image_grid_thw.prod(-1)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=image_outputs.pooler_output,
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self,
@@ -1827,11 +1837,11 @@ class Inkling2Model(Inkling2PreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(pixel_values, image_grid_thw, return_dict=True)
+            mm_encoder_outputs["image"] = self.get_image_embeds(pixel_values, image_grid_thw, return_dict=True)
 
         image_embeds = None
         if mm_encoder_outputs.get("image") is not None:
-            image_embeds = mm_encoder_outputs["image"].pooler_output
+            image_embeds = mm_encoder_outputs["image"].embeds
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds, image_embeds, self.config.image_token_id
@@ -1862,7 +1872,7 @@ class Inkling2Model(Inkling2PreTrainedModel, MultimodalMixin):
     The Base Inkling2 model which consists of a vision backbone and a language model without language modeling head.,
     """
 )
-class Inkling2ForConditionalGeneration(Inkling2PreTrainedModel, MultimodalMixin, GenerationMixin):
+class Inkling2ForConditionalGeneration(Inkling2PreTrainedModel, GenerationMixin):
     # `embed` and `unembed` are separate tensors in the checkpoints, never tied
     _tied_weights_keys = {}
     _tp_plan = {"lm_head": "rowwise_split_input"}

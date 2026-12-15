@@ -23,12 +23,12 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -50,7 +50,7 @@ class VideoLlavaModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -58,7 +58,7 @@ class VideoLlavaModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def video_hidden_states(self):
         logger.warning_once(
             "`video_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.video_outputs.embeds` to obtain the embeddings."
         )
         return self.video_outputs.pooler_output
 
@@ -70,7 +70,7 @@ class VideoLlavaCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -78,7 +78,7 @@ class VideoLlavaCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def video_hidden_states(self):
         logger.warning_once(
             "`video_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.video_outputs.embeds` to obtain the embeddings."
         )
         return self.video_outputs.pooler_output
 
@@ -133,7 +133,7 @@ class VideoLlavaPreTrainedModel(PreTrainedModel):
     The VideoLlava model which consists of a vision backbone and a language model without language modeling head.
     """,
 )
-class VideoLlavaModel(VideoLlavaPreTrainedModel, MultimodalMixin):
+class VideoLlavaModel(VideoLlavaPreTrainedModel):
     def __init__(self, config: VideoLlavaConfig):
         super().__init__(config)
         self.video_tower = AutoModel.from_config(config.vision_config)
@@ -144,6 +144,8 @@ class VideoLlavaModel(VideoLlavaPreTrainedModel, MultimodalMixin):
         self.language_model = AutoModel.from_config(config.text_config)
         self.post_init()
 
+    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
+
     @merge_with_config_defaults
     @can_return_tuple
     @deprecate_kwarg("pixel_values_images", version="v5.23", new_name="pixel_values")
@@ -151,14 +153,14 @@ class VideoLlavaModel(VideoLlavaPreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor | None = None,
         pixel_values_images: torch.Tensor | None = None,
         vision_feature_layer: int | list[int] | list[int] | None = None,
         vision_feature_select_strategy: str | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values_images (`torch.Tensor` of shape `(batch_size, channels, height, width)`)
             The tensors corresponding to the input images.
@@ -187,8 +189,15 @@ class VideoLlavaModel(VideoLlavaPreTrainedModel, MultimodalMixin):
 
         image_features = self.multi_modal_projector(selected_hidden_state)
         split_sizes = torch.full(image_features.shape[:1], image_features.shape[1], device=image_features.device)
-        image_outputs.pooler_output = image_features.flatten(0, 1)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=image_features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
+
+    get_video_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @merge_with_config_defaults
     @can_return_tuple
@@ -196,12 +205,12 @@ class VideoLlavaModel(VideoLlavaPreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="Obtains video last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_video_embeddings(
+    def get_video_embeds(
         self,
         pixel_values_videos: torch.Tensor,
         vision_feature_layer: int | list[int] | list[int] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         batch_size_vid, num_frames, channels, height, width = pixel_values_videos.shape
 
         pixel_values = pixel_values_videos.reshape(batch_size_vid * num_frames, channels, height, width)
@@ -220,11 +229,15 @@ class VideoLlavaModel(VideoLlavaPreTrainedModel, MultimodalMixin):
             video_features = torch.cat(hs_pool, dim=-1)
 
         video_features = self.multi_modal_projector(video_features)
-        video_outputs.pooler_output = video_features.flatten(0, 1)
-        split_sizes = video_features.new_full(
-            (batch_size_vid,), num_frames * video_features.shape[1], dtype=torch.long
+        # One item per frame
+        split_sizes = video_features.new_full(video_features.shape[:1], video_features.shape[1], dtype=torch.long)
+        return MultimodalEmbeddingOutput(
+            embeds=video_features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=video_outputs.last_hidden_state,
+            hidden_states=video_outputs.hidden_states,
+            attentions=video_outputs.attentions,
         )
-        return BaseModelOutputWithPoolingAndSplitSizes(**video_outputs, split_sizes=split_sizes)
 
     def get_placeholder_mask(
         self,
@@ -301,7 +314,7 @@ class VideoLlavaModel(VideoLlavaPreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values,
                 vision_feature_layer=vision_feature_layer,
                 vision_feature_select_strategy=vision_feature_select_strategy,
@@ -309,19 +322,19 @@ class VideoLlavaModel(VideoLlavaPreTrainedModel, MultimodalMixin):
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
 
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_embeddings(
+            mm_encoder_outputs["video"] = self.get_video_embeds(
                 pixel_values_videos=pixel_values_videos, vision_feature_layer=vision_feature_layer, return_dict=True
             )
 
         if mm_encoder_outputs.get("video") is not None:
-            video_features = mm_encoder_outputs["video"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            video_features = mm_encoder_outputs["video"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             _, special_video_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_features
             )
@@ -346,7 +359,7 @@ class VideoLlavaModel(VideoLlavaPreTrainedModel, MultimodalMixin):
     The VideoLlava model which consists of a vision backbone and a language model.
     """
 )
-class VideoLlavaForConditionalGeneration(VideoLlavaPreTrainedModel, MultimodalMixin, GenerationMixin):
+class VideoLlavaForConditionalGeneration(VideoLlavaPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

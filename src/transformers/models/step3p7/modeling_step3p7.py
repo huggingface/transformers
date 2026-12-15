@@ -32,12 +32,12 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MoeModelOutputWithPast,
+    MultimodalEmbeddingOutput,
     MultimodalMoeBaseModelOutputWithPast,
     MultimodalMoeCausalLMOutputWithPast,
 )
@@ -915,7 +915,7 @@ class Step3p7ModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -925,8 +925,10 @@ class Step3p7ModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
     The Llava-Next model which consists of a vision backbone and a language model without language modeling head.
     """
 )
-class Step3p7Model(Step3p7PreTrainedModel, MultimodalMixin):
+class Step3p7Model(Step3p7PreTrainedModel):
     base_model_prefix = "model"
+
+    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
     input_modalities = ("image", "text")
     config: Step3p7Config
 
@@ -945,13 +947,13 @@ class Step3p7Model(Step3p7PreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         pixel_values_local: torch.Tensor | None = None,
         num_local_patches: list[int] | None = None,
         **kwargs,
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values_local (`torch.Tensor` of shape `(total_patches, 3, height, width)`, *optional*):
             All local patches flattened across the batch, or `None` if no local views.
@@ -983,10 +985,10 @@ class Step3p7Model(Step3p7PreTrainedModel, MultimodalMixin):
             merged.append(torch.cat(cur_feature) if len(cur_feature) > 1 else cur_feature[0])
         pooler_output = torch.cat(merged, dim=0)
         split_sizes = torch.tensor([len(features) for features in merged], device=merged[0].device)
-        return BaseModelOutputWithPoolingAndSplitSizes(
+        return MultimodalEmbeddingOutput(
             last_hidden_state=vision_output.last_hidden_state,
-            pooler_output=pooler_output,
-            split_sizes=split_sizes,
+            embeds=pooler_output,
+            num_tokens=split_sizes,
             hidden_states=vision_output.hidden_states,
             attentions=vision_output.attentions,
         )
@@ -1046,12 +1048,12 @@ class Step3p7Model(Step3p7PreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, pixel_values_local, num_local_patches, return_dict=True
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(input_ids, inputs_embeds, image_features)
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
 
@@ -1075,13 +1077,13 @@ class Step3p7CausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
 
 @auto_docstring
-class Step3p7ForConditionalGeneration(Step3p7PreTrainedModel, MultimodalMixin, GenerationMixin):
+class Step3p7ForConditionalGeneration(Step3p7PreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     input_modalities = ("image", "text")

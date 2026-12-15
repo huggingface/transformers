@@ -100,8 +100,7 @@ If you're interested in submitting a resource to be included here, please feel f
 [[autodoc]] Blip2ForConditionalGeneration
     - forward
     - generate
-    - get_image_embeddings
-    - get_image_features
+    - get_image_embeds
 
 ## Blip2ForImageTextRetrieval
 

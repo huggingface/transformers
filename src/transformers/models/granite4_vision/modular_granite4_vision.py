@@ -28,7 +28,7 @@ from ...masking_utils import create_causal_mask
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import ProcessingKwargs, Unpack
@@ -89,7 +89,7 @@ class Granite4VisionCausalLMOutputWithPast(LlavaNextCausalLMOutputWithPast):
     """
 )
 @dataclass
-class Granite4VisionImageFeaturesOutput(BaseModelOutputWithPoolingAndSplitSizes):
+class Granite4VisionImageFeaturesOutput(MultimodalEmbeddingOutput):
     r"""
     deepstack_features (`list[torch.Tensor]`, *optional*):
         The features the deepstack and spatial projectors add to the decoder layers: one
@@ -549,7 +549,7 @@ class Granite4VisionModel(LlavaNextModel):
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_sizes: torch.Tensor,
@@ -630,7 +630,7 @@ class Granite4VisionModel(LlavaNextModel):
         return Granite4VisionImageFeaturesOutput(
             deepstack_features=all_features,
             hidden_states=vision_outputs.hidden_states,
-            split_sizes=split_sizes,
+            num_tokens=split_sizes,
         )
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -660,7 +660,7 @@ class Granite4VisionModel(LlavaNextModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values,
                 image_sizes,
                 vision_feature_layer=vision_feature_layer,

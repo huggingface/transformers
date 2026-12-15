@@ -40,12 +40,12 @@ from ...masking_utils import (
 )
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
+    MultimodalEmbeddingOutput,
     MultimodalMoeBaseModelOutputWithPast,
     MultimodalMoeCausalLMOutputWithPast,
 )
@@ -1289,9 +1289,7 @@ class Dots3NoteAudioModel(Dots3NoteAudioPreTrainedModel):
         pooled_output = self.adapter(hidden_states[padding_mask])
 
         split_sizes = padding_mask.sum(-1)
-        return BaseModelOutputWithPoolingAndSplitSizes(
-            last_hidden_state=hidden_states, pooler_output=pooled_output, split_sizes=split_sizes
-        )
+        return MultimodalEmbeddingOutput(last_hidden_state=hidden_states, embeds=pooled_output, num_tokens=split_sizes)
 
 
 class Dots3NoteAudioAdapter(nn.Module):
@@ -1675,10 +1673,14 @@ class Dots3NoteVisionModel(Dots3NoteVisionPreTrainedModel):
 
 
 @auto_docstring
-class Dots3NoteModel(Dots3NotePreTrainedModel, MultimodalMixin):
+class Dots3NoteModel(Dots3NotePreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
     input_modalities = ("image", "video", "audio", "text")
+
+    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
+
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
     config: Dots3NoteConfig
 
     def __init__(self, config: Dots3NoteConfig):
@@ -1691,12 +1693,12 @@ class Dots3NoteModel(Dots3NotePreTrainedModel, MultimodalMixin):
     @accepts_precomputed_kwargs(modality="image")
     @can_return_tuple
     @auto_docstring
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_grid_thw: torch.Tensor,
         **kwargs,
-    ) -> BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> MultimodalEmbeddingOutput:
         outputs = self.vision_tower(
             pixel_values,
             grid_thw=image_grid_thw,
@@ -1705,16 +1707,22 @@ class Dots3NoteModel(Dots3NotePreTrainedModel, MultimodalMixin):
         )
 
         split_sizes = image_grid_thw.prod(-1) // self.vision_tower.spatial_merge_size**2
-        return BaseModelOutputWithPoolingAndSplitSizes(**outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=outputs.pooler_output,
+            num_tokens=split_sizes,
+            last_hidden_state=outputs.last_hidden_state,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         chunk_sample_lengths: torch.Tensor,
         **kwargs,
-    ) -> BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         chunk_sample_lengths (`torch.Tensor`):
             Number of waveform samples represented by each feature chunk.
@@ -1787,31 +1795,29 @@ class Dots3NoteModel(Dots3NotePreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, image_grid_thw, return_dict=True, **kwargs
             )
         if mm_encoder_outputs.get("image") is not None:
-            image_embeddings = mm_encoder_outputs["image"].pooler_output
+            image_embeddings = mm_encoder_outputs["image"].embeds
             image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds, image_embeddings, self.config.image_token_id
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeddings.to(inputs_embeds))
 
         if pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_embeddings(
+            mm_encoder_outputs["video"] = self.get_video_embeds(
                 pixel_values_videos, video_grid_thw, return_dict=True, **kwargs
             )
         if mm_encoder_outputs.get("video") is not None:
-            video_embeddings = mm_encoder_outputs["video"].pooler_output
+            video_embeddings = mm_encoder_outputs["video"].embeds
             video_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds, video_embeddings, self.config.video_token_id
             )
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeddings.to(inputs_embeds))
 
         if input_features is not None:
-            audio_embeddings = self.get_audio_embeddings(
-                input_features, chunk_sample_lengths, return_dict=True
-            ).pooler_output
+            audio_embeddings = self.get_audio_embeds(input_features, chunk_sample_lengths, return_dict=True).embeds
             audio_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds, audio_embeddings, self.config.audio_token_id
             )
@@ -1831,17 +1837,17 @@ class Dots3NoteModel(Dots3NotePreTrainedModel, MultimodalMixin):
     @accepts_precomputed_kwargs(modality="video")
     @can_return_tuple
     @auto_docstring
-    def get_video_embeddings(
+    def get_video_embeds(
         self,
         pixel_values_videos: torch.Tensor,
         video_grid_thw: torch.Tensor,
         **kwargs,
-    ) -> BaseModelOutputWithPoolingAndSplitSizes:
-        return self.get_image_embeddings(pixel_values_videos, video_grid_thw, return_dict=True, **kwargs)
+    ) -> MultimodalEmbeddingOutput:
+        return self.get_image_embeds(pixel_values_videos, video_grid_thw, return_dict=True, **kwargs)
 
 
 @auto_docstring
-class Dots3NoteForConditionalGeneration(Dots3NotePreTrainedModel, MultimodalMixin, GenerationMixin):
+class Dots3NoteForConditionalGeneration(Dots3NotePreTrainedModel, GenerationMixin):
     input_modalities = ("image", "video", "audio", "text")
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}

@@ -25,9 +25,10 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
+    MultimodalEmbeddingOutput,
     Seq2SeqLMOutput,
     Seq2SeqModelOutput,
 )
@@ -1349,13 +1350,15 @@ class Florence2Model(LlavaModel):
         else:
             return super().get_encoder(modality=modality)
 
+    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
+
     @can_return_tuple
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(batch_size, channels, height, width)`):
             The tensors corresponding to the input images.
@@ -1363,8 +1366,13 @@ class Florence2Model(LlavaModel):
         image_outputs = self.vision_tower(pixel_values, **kwargs)
         features = self.multi_modal_projector(image_outputs.last_hidden_state)
         split_sizes = torch.full(features.shape[:1], features.shape[1], device=features.device)
-        image_outputs.pooler_output = features.flatten(0, 1)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring
@@ -1391,7 +1399,7 @@ class Florence2Model(LlavaModel):
                 inputs_embeds = self.get_input_embeddings()(input_ids)
 
             if pixel_values is not None:
-                image_features = self.get_image_embeddings(pixel_values).pooler_output
+                image_features = self.get_image_embeds(pixel_values).embeds
                 image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
                 special_image_mask = self.get_placeholder_mask(
                     input_ids, inputs_embeds=inputs_embeds, image_features=image_features
@@ -1566,7 +1574,7 @@ class Florence2ForConditionalGeneration(LlavaForConditionalGeneration):
             if model_kwargs.get("pixel_values") is not None:
                 raise ValueError("You cannot pass both: raw pixels and pre-computed embeddings for input images")
 
-            image_features = image_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = image_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(
                 inputs_tensor, inputs_embeds=inputs_embeds, image_features=image_features
             )

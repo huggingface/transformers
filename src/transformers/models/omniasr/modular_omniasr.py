@@ -13,17 +13,16 @@
 # limitations under the License.
 
 
-from dataclasses import dataclass
-
 import torch
 from torch import nn
 
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...masking_utils import create_bidirectional_mask
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...processing_utils import Unpack
 from ...utils import (
@@ -34,7 +33,7 @@ from ...utils import (
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
-from ..parakeet.modeling_parakeet import ParakeetPreTrainedModel
+from ..parakeet.modeling_parakeet import ParakeetEncoderModelOutput, ParakeetPreTrainedModel
 from ..vibevoice.modeling_vibevoice import VibeVoiceBaseModelOutputWithPast
 from ..voxtral.modeling_voxtral import VoxtralForConditionalGeneration, VoxtralModel
 from ..wav2vec2.modeling_wav2vec2 import (
@@ -138,24 +137,8 @@ class OmniASRPreTrainedModel(ParakeetPreTrainedModel):
         return lengths
 
 
-@auto_docstring(
-    custom_intro="""
-    Extends [~modeling_outputs.BaseModelOutputWithPoolingAndSplitSizes] to include the output attention mask since sequence
-    length is not preserved in the model's forward.
-    """
-)
-@dataclass
-class OmniASREncoderModelOutput(BaseModelOutputWithPoolingAndSplitSizes):
-    r"""
-    attention_mask (`torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*):
-        Mask to avoid performing attention on padding token indices after sequence compression. Returned because the
-        sequence length may differ from the input sequence length. Mask values selected in `[0, 1]`:
-
-        - 1 for tokens that are **not masked**,
-        - 0 for tokens that are **masked**.
-    """
-
-    attention_mask: torch.Tensor | None = None
+class OmniASREncoderModelOutput(ParakeetEncoderModelOutput):
+    pass
 
 
 # NOTE: similar to `Wav2Vec2Model` but with latest naming conventions like in `ParakeetEncoder`
@@ -258,14 +241,16 @@ class OmniASRModel(VoxtralModel):
         super().__init__(config)
         self.multi_modal_projector = nn.Linear(config.audio_config.hidden_size, config.text_config.hidden_size)
 
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+
     @can_return_tuple
     @auto_docstring(custom_intro="Encode audio into embeddings that can be used by the language model.")
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_values: torch.FloatTensor,
         padding_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_values (`torch.FloatTensor` of shape `(batch_size, 1, num_samples)`):
             Float values of the raw audio waveform, as produced by [`OmniASRFeatureExtractor`].
@@ -282,9 +267,13 @@ class OmniASRModel(VoxtralModel):
         else:
             frames_mask = frames_mask.to(audio_embeds.device).bool()
             audio_embeds, split_sizes = audio_embeds[frames_mask], frames_mask.sum(-1)
-        audio_output.pooler_output = audio_embeds
-        audio_output.split_sizes = split_sizes
-        return audio_output
+        return MultimodalEmbeddingOutput(
+            embeds=audio_embeds,
+            num_tokens=split_sizes,
+            last_hidden_state=audio_output.last_hidden_state,
+            hidden_states=audio_output.hidden_states,
+            attentions=audio_output.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring
@@ -305,8 +294,8 @@ class OmniASRModel(VoxtralModel):
 
         audio_outputs = None
         if input_values is not None:
-            audio_outputs = self.get_audio_embeddings(input_values, padding_mask)
-            audio_embeds = audio_outputs.pooler_output
+            audio_outputs = self.get_audio_embeds(input_values, padding_mask)
+            audio_embeds = audio_outputs.embeds
 
             # Replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(

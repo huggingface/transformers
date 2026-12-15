@@ -106,7 +106,6 @@ print(response)
 
 [[autodoc]] CohereCompassForConditionalGeneration
     - forward
-    - get_image_features
 
 ## CohereCompassForCausalLM
 

@@ -30,11 +30,11 @@ from ...integrations import use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MoeModelOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -1114,7 +1114,7 @@ class InklingVisionModel(InklingPreTrainedModel):
     The Base Inkling model which consists of a vision backbone and a language model without language modeling head.,
     """
 )
-class InklingModel(InklingPreTrainedModel, MultimodalMixin):
+class InklingModel(InklingPreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
     input_modalities = ("image", "text", "audio")
@@ -1127,24 +1127,33 @@ class InklingModel(InklingPreTrainedModel, MultimodalMixin):
         self.vision_tower = InklingVisionModel(config.vision_config)
         self.post_init()
 
+    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
+
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the vision model into language model space.")
-    def get_image_embeddings(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         image_outputs = self.vision_tower(pixel_values=pixel_values, **kwargs)
         features = image_outputs.pooler_output
         split_sizes = torch.full(features.shape[:1], features.shape[1], device=features.device)
-        image_outputs.pooler_output = features.flatten(0, 1)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
+
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects discretized dMel bin tokens into the language model space.")
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         audio_input_ids: torch.LongTensor,
         audio_input_ids_mask: torch.Tensor | None = None,
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         audio_input_ids (`torch.LongTensor` of shape `(num_audios, max_num_frames, n_mel_bins)`):
             Batch of (padded) dMel bin tokens produced by [`InklingProcessor`].
@@ -1161,7 +1170,13 @@ class InklingModel(InklingPreTrainedModel, MultimodalMixin):
             )
             audio_input_ids = audio_input_ids.flatten(0, 1)
         audio_outputs = self.audio_tower(audio_input_ids)
-        return BaseModelOutputWithPoolingAndSplitSizes(**audio_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=audio_outputs.pooler_output,
+            num_tokens=split_sizes,
+            last_hidden_state=audio_outputs.last_hidden_state,
+            hidden_states=audio_outputs.hidden_states,
+            attentions=audio_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self,
@@ -1249,10 +1264,10 @@ class InklingModel(InklingPreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(pixel_values, return_dict=True, **kwargs)
+            mm_encoder_outputs["image"] = self.get_image_embeds(pixel_values, return_dict=True, **kwargs)
 
         if mm_encoder_outputs.get("image") is not None:
-            image_embeds = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_embeds = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds, image_embeds, self.config.image_token_id
             )
@@ -1261,7 +1276,7 @@ class InklingModel(InklingPreTrainedModel, MultimodalMixin):
         # Merge text and audio
         audio_features = None
         if audio_input_ids is not None:
-            audio_features = self.get_audio_embeddings(audio_input_ids, audio_input_ids_mask).pooler_output
+            audio_features = self.get_audio_embeds(audio_input_ids, audio_input_ids_mask).embeds
             audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
             special_audio_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds, audio_features, self.config.audio_token_id
@@ -1301,7 +1316,7 @@ class InklingModel(InklingPreTrainedModel, MultimodalMixin):
     The Base Inkling model which consists of a vision backbone and a language model without language modeling head.,
     """
 )
-class InklingForConditionalGeneration(InklingPreTrainedModel, MultimodalMixin, GenerationMixin):
+class InklingForConditionalGeneration(InklingPreTrainedModel, GenerationMixin):
     # `embed` and `unembed` are separate tensors in the checkpoints, never tied
     _tied_weights_keys = {}
     _tp_plan = {"lm_head": "rowwise_split_input"}

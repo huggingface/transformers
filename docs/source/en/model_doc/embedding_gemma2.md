@@ -769,9 +769,6 @@ print(list(inputs.keys()))
 
 [[autodoc]] EmbeddingGemma2Model
     - forward
-    - get_image_embeddings
-    - get_image_features
-    - get_video_embeddings
-    - get_video_features
-    - get_audio_embeddings
-    - get_audio_features
+    - get_image_embeds
+    - get_video_embeds
+    - get_audio_embeds

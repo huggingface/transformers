@@ -30,11 +30,12 @@ from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_bidirectional_sliding_window_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
-    BaseModelOutputWithPoolingAndSplitSizes,
+    BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -598,7 +599,7 @@ class EmbeddingGemma2MultimodalEmbedder(nn.Module):
 
 @auto_docstring
 @dataclass
-class EmbeddingGemma2AudioModelOutput(BaseModelOutputWithPoolingAndSplitSizes):
+class EmbeddingGemma2AudioModelOutput(BaseModelOutputWithPooling):
     r"""
     attention_mask (`torch.BoolTensor`, *optional*):
         A torch.BoolTensor of shape `(batch_size, num_frames)`. True for valid positions, False for padding.
@@ -614,7 +615,7 @@ class EmbeddingGemma2ModelOutput(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -622,7 +623,7 @@ class EmbeddingGemma2ModelOutput(MultimodalBaseModelOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -634,11 +635,15 @@ class EmbeddingGemma2ModelOutput(MultimodalBaseModelOutputWithPast):
     mean pooling and normalization.
     """
 )
-class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel, MultimodalMixin):
+class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
 
     _supports_flash_attn = True  # no bidirectional mask over image tokens, unlike Gemma4
+
+    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
+
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("padded")
     config: EmbeddingGemma2Config
     _keys_to_ignore_on_load_unexpected = [
         r"(^|\.)vision_tower\.",
@@ -667,12 +672,12 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the vision model into language model space.")
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_position_ids: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         image_position_ids (`torch.LongTensor` of shape `(batch_size, max_patches, 2)`, *optional*):
             The patch positions as (x, y) coordinates in the image. Padding patches are indicated by (-1, -1).
@@ -688,11 +693,16 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel, MultimodalMixin):
             **kwargs,
         )
         last_hidden_state = vision_outputs.last_hidden_state
-        vision_outputs.pooler_output = self.embed_vision(inputs_embeds=last_hidden_state)
         output_length = pixel_values.shape[-2] // (self.config.vision_config.pooling_kernel_size**2)
         k_squared = int((image_position_ids.shape[1] // output_length) ** 0.5) ** 2
         split_sizes = (image_position_ids != -1).all(dim=-1).sum(dim=-1) // k_squared
-        return BaseModelOutputWithPoolingAndSplitSizes(**vision_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=self.embed_vision(inputs_embeds=last_hidden_state),
+            num_tokens=split_sizes,
+            last_hidden_state=vision_outputs.last_hidden_state,
+            hidden_states=vision_outputs.hidden_states,
+            attentions=vision_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self,
@@ -786,9 +796,9 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel, MultimodalMixin):
 
         # Merge text and images
         if pixel_values is not None:
-            image_outputs = self.get_image_embeddings(pixel_values, image_position_ids, return_dict=True)
+            image_outputs = self.get_image_embeds(pixel_values, image_position_ids, return_dict=True)
             mm_encoder_outputs["image"] = image_outputs
-            image_features = image_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = image_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # Confirm the number of soft tokens from the vision tower matches the number of slots in the embeddings.
             n_image_tokens = image_mask.sum()
@@ -804,11 +814,11 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel, MultimodalMixin):
             )
 
         if pixel_values_videos is not None:
-            video_outputs = self.get_video_embeddings(
+            video_outputs = self.get_video_embeds(
                 pixel_values_videos, video_position_ids, num_frames_per_video, return_dict=True
             )
             mm_encoder_outputs["video"] = video_outputs
-            video_features = video_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            video_features = video_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # Confirm the number of soft tokens from the vision tower matches the number of slots in the embeddings.
             n_video_tokens = video_mask.sum()
@@ -825,9 +835,9 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel, MultimodalMixin):
 
         # Merge text and audio
         if input_features is not None and input_features_mask is not None:
-            audio_output = self.get_audio_embeddings(input_features, input_features_mask, return_dict=True)
+            audio_output = self.get_audio_embeds(input_features, input_features_mask, return_dict=True)
             mm_encoder_outputs["audio"] = audio_output
-            audio_features = audio_output.pooler_output
+            audio_features = audio_output.embeds
 
             n_audio_tokens = audio_mask.sum()
             audio_mask = audio_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
@@ -855,12 +865,12 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the audio encoder into language model space.")
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         input_features_mask: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | EmbeddingGemma2AudioModelOutput:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_features (`torch.Tensor` of shape `(num_images, seq_length, num_features)`):
             The tensors corresponding to the input audio.
@@ -877,19 +887,23 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel, MultimodalMixin):
         audio_embeds = self.embed_audio(inputs_embeds=audio_outputs.last_hidden_state)
         # Only the real audio soft tokens, the ones `attention_mask` is True on, as the image getter drops padding too
         valid_mask = audio_outputs.attention_mask.to(audio_embeds.device)
-        audio_outputs.pooler_output = audio_embeds[valid_mask]
-        audio_outputs.split_sizes = valid_mask.sum(-1)
-        return audio_outputs
+        return MultimodalEmbeddingOutput(
+            embeds=audio_embeds[valid_mask],
+            num_tokens=valid_mask.sum(-1),
+            last_hidden_state=audio_outputs.last_hidden_state,
+            hidden_states=audio_outputs.hidden_states,
+            attentions=audio_outputs.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the vision encoder into language model space.")
-    def get_video_embeddings(
+    def get_video_embeds(
         self,
         pixel_values_videos: torch.Tensor,
         video_position_ids: torch.LongTensor | None = None,
         num_frames_per_video: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         pixel_values_videos (`torch.Tensor` of shape `(total_num_frames, max_patches, patch_pixels)`):
             The frames of every video in the batch, concatenated along the frame axis rather than stacked
@@ -918,13 +932,18 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel, MultimodalMixin):
             **kwargs,
         )
         last_hidden_state = vision_outputs.last_hidden_state
-        vision_outputs.pooler_output = self.embed_vision(inputs_embeds=last_hidden_state)
         k_squared = self.config.vision_config.pooling_kernel_size**2
         # Each video's tokens are the sum of its frames', read at each video's last frame
         tokens_per_frame = (video_position_ids != -1).all(dim=-1).sum(dim=-1) // k_squared
         video_ends = tokens_per_frame.cumsum(0)[num_frames_per_video.to(tokens_per_frame.device).cumsum(0) - 1]
         split_sizes = video_ends.diff(prepend=video_ends.new_zeros(1))
-        return BaseModelOutputWithPoolingAndSplitSizes(**vision_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=self.embed_vision(inputs_embeds=last_hidden_state),
+            num_tokens=split_sizes,
+            last_hidden_state=vision_outputs.last_hidden_state,
+            hidden_states=vision_outputs.hidden_states,
+            attentions=vision_outputs.attentions,
+        )
 
 
 __all__ = ["EmbeddingGemma2Model", "EmbeddingGemma2PreTrainedModel", "EmbeddingGemma2TextModel"]

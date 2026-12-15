@@ -33,6 +33,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_multimodal_utils import BaseModelMethod
 from ...modeling_outputs import BaseModelOutputWithPooling, MaskedLMOutput
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -722,6 +723,10 @@ class PeAudioModel(PeAudioPreTrainedModel):
 
         self.post_init()
 
+    # Contrastive embeddings, not placeholder ones: no deprecated `get_{modality}_features` alias
+    # TODO (v5.40): remove with the aliases of `MultimodalMixin`
+    get_audio_features = BaseModelMethod()
+
     def get_text_audio_embeds(self, input_ids, attention_mask=None):
         # TODO: naming can be improved here...
         text_outputs: MaskedLMOutput = self.text_model(
@@ -768,7 +773,7 @@ class PeAudioModel(PeAudioPreTrainedModel):
 
         text_outputs: MaskedLMOutput = self.text_model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
 
-        audio_embeds = audio_outputs.pooler_output
+        audio_embeds = audio_outputs.embeds
         audio_embeds = self.audio_head(audio_embeds)
 
         text_audio_embeds = text_outputs.hidden_states[-1][:, 0]

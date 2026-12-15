@@ -27,10 +27,11 @@ from ...image_transforms import divide_to_patches, group_images_by_shape, reorde
 from ...image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, ImageInput, PILImageResampling, SizeDict
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutput,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MoeModelOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -1072,15 +1073,17 @@ class Step3p7Model(DeepseekOcr2Model):
         self.image_placeholder_token_id = config.image_token_id
         self.post_init()
 
+    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+
     @can_return_tuple
     @auto_docstring
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         pixel_values_local: torch.Tensor | None = None,
         num_local_patches: list[int] | None = None,
         **kwargs,
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         vision_output = self.vision_model(pixel_values, **kwargs)
         image_features = self.multi_modal_projector(vision_output.last_hidden_state)
         patch_image_features = (
@@ -1106,10 +1109,10 @@ class Step3p7Model(DeepseekOcr2Model):
             merged.append(torch.cat(cur_feature) if len(cur_feature) > 1 else cur_feature[0])
         pooler_output = torch.cat(merged, dim=0)
         split_sizes = torch.tensor([len(features) for features in merged], device=merged[0].device)
-        return BaseModelOutputWithPoolingAndSplitSizes(
+        return MultimodalEmbeddingOutput(
             last_hidden_state=vision_output.last_hidden_state,
-            pooler_output=pooler_output,
-            split_sizes=split_sizes,
+            embeds=pooler_output,
+            num_tokens=split_sizes,
             hidden_states=vision_output.hidden_states,
             attentions=vision_output.attentions,
         )

@@ -32,12 +32,12 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MoeModelOutputWithPast,
+    MultimodalEmbeddingOutput,
     MultimodalMoeBaseModelOutputWithPast,
     MultimodalMoeCausalLMOutputWithPast,
 )
@@ -68,7 +68,7 @@ class MuseSparkModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -80,7 +80,7 @@ class MuseSparkCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -1250,8 +1250,10 @@ class MuseSparkVisionAdapter(nn.Module):
 
 
 @auto_docstring
-class MuseSparkModel(MuseSparkPreTrainedModel, MultimodalMixin):
+class MuseSparkModel(MuseSparkPreTrainedModel):
     input_modalities = ("image", "video", "text")
+
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
 
     def __init__(self, config: MuseSparkConfig):
         super().__init__(config)
@@ -1271,12 +1273,12 @@ class MuseSparkModel(MuseSparkPreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_grid_thw: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> MultimodalEmbeddingOutput:
         vision_outputs = self.vision_tower(
             pixel_values=pixel_values,
             grid_thw=image_grid_thw,
@@ -1285,23 +1287,28 @@ class MuseSparkModel(MuseSparkPreTrainedModel, MultimodalMixin):
         vision_features = self.vision_adapter(vision_outputs.last_hidden_state)
         vision_features = self.vision_projection(vision_features)
         vision_features = self.perception_emb_norm(vision_features)
-        vision_outputs.pooler_output = vision_features
         split_sizes = image_grid_thw.prod(-1) // self.config.vision_config.merge_size**2
-        return BaseModelOutputWithPoolingAndSplitSizes(**vision_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=vision_features,
+            num_tokens=split_sizes,
+            last_hidden_state=vision_outputs.last_hidden_state,
+            hidden_states=vision_outputs.hidden_states,
+            attentions=vision_outputs.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring
-    def get_video_embeddings(
+    def get_video_embeds(
         self,
         pixel_values_videos: torch.Tensor,
         video_grid_thw: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values_videos (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
             The tensors corresponding to the input videos.
         """
-        return self.get_image_embeddings(pixel_values_videos, video_grid_thw, return_dict=True, **kwargs)
+        return self.get_image_embeds(pixel_values_videos, video_grid_thw, return_dict=True, **kwargs)
 
     def get_placeholder_mask(
         self,
@@ -1429,31 +1436,31 @@ class MuseSparkModel(MuseSparkPreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, image_grid_thw, return_dict=True, **kwargs
             )
 
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_embeddings(
+            mm_encoder_outputs["video"] = self.get_video_embeds(
                 pixel_values_videos, video_grid_thw, return_dict=True, **kwargs
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_embeds = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_embeds = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
         if mm_encoder_outputs.get("video") is not None:
-            video_embeds = mm_encoder_outputs["video"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            video_embeds = mm_encoder_outputs["video"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             _, video_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
 
         if input_values is not None:
-            audio_embeds = self.get_audio_embeddings(input_values, input_values_mask).pooler_output
+            audio_embeds = self.get_audio_embeds(input_values, input_values_mask).embeds
             audio_embeds = audio_embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
             audio_mask = self.get_audio_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, audio_features=audio_embeds
@@ -1473,12 +1480,12 @@ class MuseSparkModel(MuseSparkPreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_values: torch.Tensor,
         input_values_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         input_values_mask (`torch.Tensor` of shape `(batch_size, num_samples)`, *optional*):
             Which entries of `input_values` are real audio rather than padding, as produced by
@@ -1500,11 +1507,11 @@ class MuseSparkModel(MuseSparkPreTrainedModel, MultimodalMixin):
             split_sizes = torch.full(audio_features.shape[:1], audio_features.shape[1], device=audio_features.device)
             audio_features = audio_features.flatten(0, 1)
         audio_features = self.get_input_embeddings().embed_norm(audio_features)
-        return BaseModelOutputWithPoolingAndSplitSizes(
+        return MultimodalEmbeddingOutput(
             last_hidden_state=last_hidden_state,
-            pooler_output=audio_features,
+            embeds=audio_features,
             hidden_states=audio_outputs.hidden_states,
-            split_sizes=split_sizes,
+            num_tokens=split_sizes,
         )
 
     def get_audio_placeholder_mask(self, input_ids, inputs_embeds, audio_features):
@@ -1527,7 +1534,7 @@ class MuseSparkModel(MuseSparkPreTrainedModel, MultimodalMixin):
 
 
 @auto_docstring
-class MuseSparkForConditionalGeneration(MuseSparkPreTrainedModel, MultimodalMixin, GenerationMixin):
+class MuseSparkForConditionalGeneration(MuseSparkPreTrainedModel, GenerationMixin):
     # Reference: fix gemma3 grad acc #37208
     accepts_loss_kwargs = False
     input_modalities = ("image", "video", "text")

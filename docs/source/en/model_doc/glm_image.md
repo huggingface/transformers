@@ -202,7 +202,7 @@ print(f"Output tokens: {output_tokens}")
 
 [[autodoc]] GlmImageModel
     - forward
-    - get_image_features
+    - get_image_embeds
 
 ## GlmImageForConditionalGeneration
 

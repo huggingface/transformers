@@ -267,8 +267,7 @@ The [DocLang](https://doclang.ai/) spec and `doclang` toolkit (validate / pack) 
 
 [[autodoc]] GraniteDoclingModel
     - forward
-    - get_image_embeddings
-    - get_image_features
+    - get_image_embeds
     - predict_fine_route
 
 ## GraniteDoclingTextModel
@@ -280,4 +279,3 @@ The [DocLang](https://doclang.ai/) spec and `doclang` toolkit (validate / pack) 
 
 [[autodoc]] GraniteDoclingForConditionalGeneration
     - forward
-    - get_image_features

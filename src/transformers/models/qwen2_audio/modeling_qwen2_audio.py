@@ -25,12 +25,11 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin
 from ...modeling_outputs import (
     BaseModelOutput,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -391,7 +390,7 @@ class Qwen2AudioMultiModalProjector(nn.Module):
     The Qwen2Audio model which consists of an audio backbone and a language model, without a language modeling head.
     """
 )
-class Qwen2AudioModel(Qwen2AudioPreTrainedModel, MultimodalMixin):
+class Qwen2AudioModel(Qwen2AudioPreTrainedModel):
     def __init__(self, config: Qwen2AudioConfig):
         super().__init__(config)
         self.audio_tower = AutoModel.from_config(config.audio_config)  # Usually a `Qwen2AudioEncoder` instance
@@ -420,12 +419,12 @@ class Qwen2AudioModel(Qwen2AudioPreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="Encodes the audios and projects them into the language model space, one row per audio token."
     )
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         feature_attention_mask: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_features (`torch.Tensor` of shape `(num_audios, num_mel_bins, feature_sequence_length)`):
             Float values of mel features extracted from the raw speech waveform.
@@ -467,12 +466,12 @@ class Qwen2AudioModel(Qwen2AudioPreTrainedModel, MultimodalMixin):
         valid_mask = torch.arange(audio_embeds.shape[1], device=audio_embeds.device)[None, :]
         valid_mask = valid_mask < audio_output_lengths.to(audio_embeds.device)[:, None]
         pooler_output = audio_embeds[valid_mask]
-        return BaseModelOutputWithPoolingAndSplitSizes(
+        return MultimodalEmbeddingOutput(
             last_hidden_state=selected_audio_feature,
-            pooler_output=pooler_output,
+            embeds=pooler_output,
             hidden_states=audio_outputs.hidden_states,
             attentions=audio_outputs.attentions,
-            split_sizes=audio_output_lengths,
+            num_tokens=audio_output_lengths,
         )
 
     def _merge_input_ids_with_audio_features(
@@ -709,8 +708,8 @@ class Qwen2AudioModel(Qwen2AudioPreTrainedModel, MultimodalMixin):
 
             # 2. Merge text and audios
             if input_features is not None and input_ids.shape[1] != 1:
-                audio_outputs = self.get_audio_embeddings(input_features, feature_attention_mask, return_dict=True)
-                audio_features, audio_output_lengths = audio_outputs.pooler_output, audio_outputs.split_sizes
+                audio_outputs = self.get_audio_embeds(input_features, feature_attention_mask, return_dict=True)
+                audio_features, audio_output_lengths = audio_outputs.embeds, audio_outputs.num_tokens
 
                 # if we have consecutive audio tokens, then it means we expanded input_ids in processing
                 audio_tokens = input_ids == self.config.audio_token_id
@@ -760,7 +759,7 @@ class Qwen2AudioModel(Qwen2AudioPreTrainedModel, MultimodalMixin):
     The QWEN2AUDIO model which consists of an audio backbone and a language model.
     """
 )
-class Qwen2AudioForConditionalGeneration(Qwen2AudioPreTrainedModel, MultimodalMixin, GenerationMixin):
+class Qwen2AudioForConditionalGeneration(Qwen2AudioPreTrainedModel, GenerationMixin):
     def __init__(self, config: Qwen2AudioConfig):
         super().__init__(config)
         self.model = Qwen2AudioModel(config)

@@ -127,7 +127,8 @@ if is_torch_available():
     )
     from transformers.generation.utils import ALL_CACHE_NAMES, DeferredStopCheck, _speculative_sampling
     from transformers.modeling_layers import MtpModel
-    from transformers.modeling_multimodal_utils import placeholder_features, split_modality_outputs
+    from transformers.modeling_multimodal_utils import placeholder_features
+    from transformers.modeling_outputs import BaseModelOutputWithPooling
 
 
 from tests.exporters.test_export import ExportGenerateTesterMixin
@@ -1701,7 +1702,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 self.skipTest(reason="Won't fix: old model that adds image placeholders during `forward`")
 
             # TODO: audio too, once audio models' forwards read pre-encoded `mm_encoder_outputs["audio"]` and generate
-            # encodes it with `get_audio_embeddings` (https://github.com/huggingface/transformers/issues/50946)
+            # encodes it with `get_audio_embeds` (https://github.com/huggingface/transformers/issues/50946)
             if not any(
                 modality in model_class.input_modalities and hasattr(model_class, f"get_{modality}_features")
                 for modality in ["image", "video"]
@@ -1742,6 +1743,19 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_forward_with_per_item_multimodal_encoder_outputs(self):
         """Tests that the deprecated per-item `mm_encoder_outputs` give the forward of the flat ones, which only holds
         with `@merge_mm_encoder_outputs` on the forward."""
+
+        def per_item_outputs(outputs):
+            # What `get_<modality>_features` returned before `get_<modality>_embeds`: one `pooler_output` per item
+            num_tokens = outputs.num_tokens.tolist()
+            pooler_output = outputs.embeds.split(num_tokens) if outputs.embeds is not None else None
+            legacy = BaseModelOutputWithPooling(pooler_output=pooler_output)
+            for key, value in outputs.items():
+                if key not in ("embeds", "num_tokens", "deepstack_features"):
+                    setattr(legacy, key, value)
+            if getattr(outputs, "deepstack_features", None) is not None:
+                legacy.deepstack_features = [features.split(num_tokens) for features in outputs.deepstack_features]
+            return legacy
+
         for model_class in self.all_generative_model_classes:
             if not any(modality in model_class.input_modalities for modality in ["image", "video"]):
                 self.skipTest("Model takes no images or videos")
@@ -1759,7 +1773,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 flat = inputs_dict.pop("mm_encoder_outputs")
                 if not flat:
                     self.skipTest(reason="The tester's inputs give no multimodal outputs")
-                per_item = {modality: split_modality_outputs(outputs) for modality, outputs in flat.items()}
+                per_item = {modality: per_item_outputs(outputs) for modality, outputs in flat.items()}
                 expected = model(**inputs_dict, mm_encoder_outputs=flat).logits
                 logits = model(**inputs_dict, mm_encoder_outputs=per_item).logits
             torch.testing.assert_close(logits, expected)

@@ -246,4 +246,3 @@ decoded_outputs
 
 [[autodoc]] Mistral3ForConditionalGeneration
     - forward
-    - get_image_features

@@ -33,6 +33,7 @@ from ...masking_utils import (
 )
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
@@ -834,6 +835,8 @@ class DiffusionGemmaEncoderTextModel(DiffusionGemmaPreTrainedModel):
     """
 )
 class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
+    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
+
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
     _can_record_outputs = {
         "router_logits": OutputRecorder(DiffusionGemmaTextRouter, index=0),
@@ -909,14 +912,14 @@ class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values,
                 image_position_ids,
                 return_dict=True,
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output
+            image_features = mm_encoder_outputs["image"].embeds
             image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
@@ -950,10 +953,10 @@ class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
 
         return MultimodalMoeBaseModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
-    def get_audio_embeddings(self, *args, **kwargs):
+    def get_audio_embeds(self, *args, **kwargs):
         raise NotImplementedError("DiffusionGemma does not support audio inputs.")
 
-    def get_video_embeddings(self, *args, **kwargs):
+    def get_video_embeds(self, *args, **kwargs):
         raise NotImplementedError("DiffusionGemma does not support video inputs.")
 
     @staticmethod

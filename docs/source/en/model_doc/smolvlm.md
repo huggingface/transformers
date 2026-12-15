@@ -188,14 +188,12 @@ print(generated_texts[0])
 
 [[autodoc]] SmolVLMModel
     - forward
-    - get_image_embeddings
-    - get_image_features
+    - get_image_embeds
 
 ## SmolVLMForConditionalGeneration
 
 [[autodoc]] SmolVLMForConditionalGeneration
     - forward
-    - get_image_features
 
 ## SmolVLMImageProcessor
 

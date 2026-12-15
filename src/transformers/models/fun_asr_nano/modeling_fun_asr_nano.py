@@ -30,12 +30,12 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutput,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -399,7 +399,7 @@ class FunAsrNanoModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -410,7 +410,8 @@ class FunAsrNanoModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     without a language modeling head.
     """
 )
-class FunAsrNanoModel(FunAsrNanoPreTrainedModel, MultimodalMixin):
+class FunAsrNanoModel(FunAsrNanoPreTrainedModel):
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
     _tp_plan = None
     _pp_plan = None
     _keep_in_fp32_modules_strict = None
@@ -426,12 +427,12 @@ class FunAsrNanoModel(FunAsrNanoPreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="This method is used to get the audio embeddings from input features, meaning inferring the audio encoder and the adaptor."
     )
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         input_features_mask: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         input_features (`torch.Tensor`):
             Audio features `(batch, time, feature_dim)` produced by the feature extractor (after LFR stacking).
@@ -439,8 +440,8 @@ class FunAsrNanoModel(FunAsrNanoPreTrainedModel, MultimodalMixin):
             Padding mask for the audio feature sequence, as returned by the processor.
 
         Returns:
-            [`~modeling_outputs.BaseModelOutputWithPooling`]: `last_hidden_state` holds the audio encoder output,
-            `pooler_output` holds the projected audio embeddings (flattened over valid positions), and
+            [`~modeling_outputs.MultimodalEmbeddingOutput`]: `last_hidden_state` holds the audio encoder output,
+            `embeds` holds the projected audio embeddings (flattened over valid positions), and
             `hidden_states`/`attentions` hold the per-layer encoder states and attention weights.
         """
         encoder_outputs = self.audio_tower(
@@ -455,12 +456,12 @@ class FunAsrNanoModel(FunAsrNanoPreTrainedModel, MultimodalMixin):
         pooler_output = audio_embeds[input_features_mask.to(device=audio_embeds.device, dtype=torch.bool)]
 
         split_sizes = input_features_mask.sum(-1)
-        return BaseModelOutputWithPoolingAndSplitSizes(
+        return MultimodalEmbeddingOutput(
             last_hidden_state=encoder_out,
-            pooler_output=pooler_output,
+            embeds=pooler_output,
             hidden_states=encoder_outputs.hidden_states,
             attentions=encoder_outputs.attentions,
-            split_sizes=split_sizes,
+            num_tokens=split_sizes,
         )
 
     def get_placeholder_mask(
@@ -511,8 +512,8 @@ class FunAsrNanoModel(FunAsrNanoPreTrainedModel, MultimodalMixin):
 
         audio_outputs = None
         if input_features is not None:
-            audio_outputs = self.get_audio_embeddings(input_features, input_features_mask, return_dict=True)
-            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            audio_outputs = self.get_audio_embeds(input_features, input_features_mask, return_dict=True)
+            audio_embeds = audio_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
@@ -539,7 +540,7 @@ class FunAsrNanoCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -550,7 +551,7 @@ class FunAsrNanoCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     Qwen3 language model with a language modeling head.
     """
 )
-class FunAsrNanoForConditionalGeneration(FunAsrNanoPreTrainedModel, MultimodalMixin, GenerationMixin):
+class FunAsrNanoForConditionalGeneration(FunAsrNanoPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

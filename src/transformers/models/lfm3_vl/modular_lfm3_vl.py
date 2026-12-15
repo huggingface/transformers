@@ -23,9 +23,9 @@ from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -353,7 +353,7 @@ class Lfm3VlModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_pooler_output(self):
         logger.warning_once(
             "`image_pooler_output` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -361,7 +361,7 @@ class Lfm3VlModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def video_pooler_output(self):
         logger.warning_once(
             "`video_pooler_output` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.video_outputs.embeds` to obtain the embeddings."
         )
         return self.video_outputs.pooler_output
 
@@ -373,7 +373,7 @@ class Lfm3VlCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_pooler_output(self):
         logger.warning_once(
             "`image_pooler_output` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -381,7 +381,7 @@ class Lfm3VlCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def video_pooler_output(self):
         logger.warning_once(
             "`video_pooler_output` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.video_outputs.embeds` to obtain the embeddings."
         )
         return self.video_outputs.pooler_output
 
@@ -404,17 +404,22 @@ class Lfm3VlModel(Qwen2VLModel):
     def compute_3d_position_ids(self):
         raise AttributeError("Lfm3Vl uses 2D vision and 1D text positions")
 
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.FloatTensor,
         image_grid_thw: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         image_outputs = self.vision_tower(pixel_values, grid_thw=image_grid_thw, return_dict=True, **kwargs)
         image_features = self.multi_modal_projector(image_outputs.last_hidden_state)
-        image_outputs.pooler_output = image_features
         split_sizes = image_grid_thw.prod(-1) // self.vision_tower.spatial_merge_size**2
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=image_features,
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -445,23 +450,23 @@ class Lfm3VlModel(Qwen2VLModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, image_grid_thw, return_dict=True, **kwargs
             )
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_embeddings(
+            mm_encoder_outputs["video"] = self.get_video_embeds(
                 pixel_values_videos, video_grid_thw, return_dict=True, **kwargs
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_features)
 
         if mm_encoder_outputs.get("video") is not None:
-            video_features = mm_encoder_outputs["video"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            video_features = mm_encoder_outputs["video"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             _, video_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_features
             )

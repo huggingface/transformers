@@ -24,11 +24,11 @@ from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD, PILImageResampling
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack, VideosKwargs
@@ -542,16 +542,18 @@ class Ovis2_5Model(PerceptionLMModel):
             config.text_config.hidden_size,
         )
 
+    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
+
     @accepts_precomputed_kwargs(modality="image")
     @can_return_tuple
     @select_hidden_states(lambda self: -1)
     @auto_docstring(custom_intro="Encodes images into Ovis2.5 visual embeddings.")
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.FloatTensor,
         image_grid_thw: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         vision_outputs = self.vision_tower(
             pixel_values=pixel_values,
             grid_thw=image_grid_thw,
@@ -560,19 +562,24 @@ class Ovis2_5Model(PerceptionLMModel):
         )
         visual_features = self.multi_modal_projector(vision_outputs.hidden_states[-1])
         split_sizes = image_grid_thw.prod(dim=1) // self.vision_tower.config.spatial_merge_size**2
-        vision_outputs.pooler_output = visual_features
-        return BaseModelOutputWithPoolingAndSplitSizes(**vision_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=visual_features,
+            num_tokens=split_sizes,
+            last_hidden_state=vision_outputs.last_hidden_state,
+            hidden_states=vision_outputs.hidden_states,
+            attentions=vision_outputs.attentions,
+        )
 
     @accepts_precomputed_kwargs(modality="video")
     @can_return_tuple
     @auto_docstring(custom_intro="Encodes videos into Ovis2.5 visual embeddings.")
-    def get_video_embeddings(
+    def get_video_embeds(
         self,
         pixel_values_videos: torch.FloatTensor,
         video_grid_thw: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
-        return self.get_image_embeddings(
+    ) -> tuple | MultimodalEmbeddingOutput:
+        return self.get_image_embeds(
             pixel_values=pixel_values_videos,
             image_grid_thw=video_grid_thw,
             return_dict=True,
@@ -583,7 +590,7 @@ class Ovis2_5Model(PerceptionLMModel):
         self,
         input_ids: torch.LongTensor | None,
         inputs_embeds: torch.Tensor,
-        visual_outputs: BaseModelOutputWithPoolingAndSplitSizes,
+        visual_outputs: MultimodalEmbeddingOutput,
         is_video: bool,
     ) -> torch.Tensor:
         """Replace visual placeholders and start/end tokens with their visual embeddings."""
@@ -594,8 +601,8 @@ class Ovis2_5Model(PerceptionLMModel):
             boundary_token_ids = (self.config.image_start_token_id, self.config.image_end_token_id)
             first_indicator_index = 0
 
-        num_visual_inputs = visual_outputs.split_sizes.shape[0]
-        visual_features = visual_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+        num_visual_inputs = visual_outputs.num_tokens.shape[0]
+        visual_features = visual_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
         image_mask, video_mask = self.get_placeholder_mask(
             input_ids,
             inputs_embeds=inputs_embeds,
@@ -667,14 +674,14 @@ class Ovis2_5Model(PerceptionLMModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values=pixel_values,
                 image_grid_thw=image_grid_thw,
                 return_dict=True,
                 **kwargs,
             )
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_embeddings(
+            mm_encoder_outputs["video"] = self.get_video_embeds(
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
                 return_dict=True,

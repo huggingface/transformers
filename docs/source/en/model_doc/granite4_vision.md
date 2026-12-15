@@ -181,4 +181,3 @@ print(processor.decode(output[0], skip_special_tokens=True))
 
 [[autodoc]] Granite4VisionForConditionalGeneration
     - forward
-    - get_image_features

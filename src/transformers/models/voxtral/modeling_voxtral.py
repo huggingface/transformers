@@ -30,13 +30,13 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -367,7 +367,7 @@ class VoxtralModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -379,7 +379,7 @@ class VoxtralCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -390,7 +390,7 @@ class VoxtralCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     without a language modeling head.
     """
 )
-class VoxtralModel(VoxtralPreTrainedModel, MultimodalMixin):
+class VoxtralModel(VoxtralPreTrainedModel):
     def __init__(self, config: VoxtralConfig):
         super().__init__(config)
         self.audio_tower = AutoModel.from_config(config.audio_config)
@@ -398,13 +398,15 @@ class VoxtralModel(VoxtralPreTrainedModel, MultimodalMixin):
         self.multi_modal_projector = VoxtralMultiModalProjector(config)
         self.post_init()
 
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+
     @can_return_tuple
     @auto_docstring(
         custom_intro="This method is used to get the audio embeddings from input features (a log mel spectrogram), meaning inferring the audio encoder and the multi-modal projector."
     )
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self, input_features: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_features (`torch.Tensor`):
             Float values of mel features extracted from the raw speech waveform. Raw speech waveform can be
@@ -417,12 +419,17 @@ class VoxtralModel(VoxtralPreTrainedModel, MultimodalMixin):
         audio_hidden_states = audio_outputs.last_hidden_state
         audio_hidden_states = audio_hidden_states.reshape(-1, self.config.audio_config.intermediate_size)
         audio_embeds = self.multi_modal_projector(audio_hidden_states)
-        audio_outputs.pooler_output = audio_embeds
         # Each 30-second chunk of `input_features` gives the same number of rows
         split_sizes = audio_embeds.new_full(
             input_features.shape[:1], audio_embeds.shape[0] // input_features.shape[0], dtype=torch.long
         )
-        return BaseModelOutputWithPoolingAndSplitSizes(**audio_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=audio_embeds,
+            num_tokens=split_sizes,
+            last_hidden_state=audio_outputs.last_hidden_state,
+            hidden_states=audio_outputs.hidden_states,
+            attentions=audio_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor
@@ -467,8 +474,8 @@ class VoxtralModel(VoxtralPreTrainedModel, MultimodalMixin):
 
         audio_outputs = None
         if input_features is not None:
-            audio_outputs = self.get_audio_embeddings(input_features, return_dict=True)
-            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            audio_outputs = self.get_audio_embeds(input_features, return_dict=True)
+            audio_embeds = audio_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
@@ -493,7 +500,7 @@ class VoxtralModel(VoxtralPreTrainedModel, MultimodalMixin):
     The Voxtral model, which consists of Whisper encoder, a multi-modal projector and a Llama language model.
     """
 )
-class VoxtralForConditionalGeneration(VoxtralPreTrainedModel, MultimodalMixin, GenerationMixin):
+class VoxtralForConditionalGeneration(VoxtralPreTrainedModel, GenerationMixin):
     _keep_in_fp32_modules_strict = ["embed_positions"]
 
     def __init__(self, config: VoxtralConfig):

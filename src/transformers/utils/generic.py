@@ -1109,8 +1109,8 @@ def accepts_precomputed_kwargs(modality: str):
     `video_position_ids`, …) without enumerating each one in every signature.
 
     NOTE: Apply this decorator **only once per modality**, on the innermost base model's
-    getter (i.e. on `Model.get_image_embeddings`, not on the outer
-    `ForConditionalGeneration.get_image_embeddings` wrapper). Stacking it at multiple layers
+    getter (i.e. on `Model.get_image_embeds`, not on the outer
+    `ForConditionalGeneration.get_image_embeds` wrapper). Stacking it at multiple layers
     causes premature prefix-stripping: the outer layer rewrites `image_foo` → `foo` based
     on its own (narrower) signature, hiding kwargs that the inner method declares as named
     parameters. Outer wrappers should just forward `**kwargs` through.

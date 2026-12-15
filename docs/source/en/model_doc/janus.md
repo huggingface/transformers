@@ -225,8 +225,7 @@ for i, image in enumerate(images['pixel_values']):
 
 [[autodoc]] JanusModel
     - forward
-    - get_image_embeddings
-    - get_image_features
+    - get_image_embeds
 
 ## JanusForConditionalGeneration
 

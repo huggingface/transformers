@@ -27,11 +27,11 @@ from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...modeling_multimodal_utils import MultimodalMixin
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
+    MultimodalEmbeddingOutput,
     MultimodalModelOutput,
     SequenceClassifierOutput,
     TokenClassifierOutput,
@@ -166,7 +166,9 @@ class ModernVBertPreTrainedModel(PreTrainedModel):
     [*ModernVBERT: Towards Smaller Visual Document Retrievers*](https://arxiv.org/abs/2510.01149).
     """
 )
-class ModernVBertModel(ModernVBertPreTrainedModel, MultimodalMixin):
+class ModernVBertModel(ModernVBertPreTrainedModel):
+    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+
     def __init__(self, config: ModernVBertConfig):
         super().__init__(config)
         self.padding_idx = self.config.text_config.pad_token_id
@@ -195,12 +197,12 @@ class ModernVBertModel(ModernVBertPreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="Encodes images into continuous embeddings that can be forwarded to the language model."
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         pixel_attention_mask: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
             The tensors corresponding to the input images.
@@ -214,6 +216,7 @@ class ModernVBertModel(ModernVBertPreTrainedModel, MultimodalMixin):
         # Remove padding images - padding images are full 0.
         nb_values_per_image = pixel_values.shape[1:].numel()
         real_images_inds = (pixel_values == 0.0).sum(dim=(-1, -2, -3)) != nb_values_per_image
+        num_real_images_per_batch = real_images_inds.view(batch_size, num_images).sum(dim=1)
 
         # If no images, leave one empty image.
         real_images_inds[0] |= ~torch.any(real_images_inds)
@@ -243,9 +246,15 @@ class ModernVBertModel(ModernVBertPreTrainedModel, MultimodalMixin):
 
         # Modality projection & resampling
         image_features = self.connector(image_hidden_states)
-        split_sizes = torch.full(image_features.shape[:1], image_features.shape[1], device=image_features.device)
-        image_outputs.pooler_output = image_features.flatten(0, 1)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        # One item per sample: its images' rows
+        split_sizes = num_real_images_per_batch * image_features.shape[1]
+        return MultimodalEmbeddingOutput(
+            embeds=image_features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring(
@@ -284,10 +293,10 @@ class ModernVBertModel(ModernVBertPreTrainedModel, MultimodalMixin):
         # Images processing
         image_outputs = None
         if pixel_values is not None:
-            image_outputs = self.get_image_embeddings(
+            image_outputs = self.get_image_embeds(
                 pixel_values=pixel_values, pixel_attention_mask=pixel_attention_mask, return_dict=True
             )
-            image_hidden_states = image_outputs.pooler_output
+            image_hidden_states = image_outputs.embeds
 
         # Merge image and text embeddings
         if image_hidden_states is not None:

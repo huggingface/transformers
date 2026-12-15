@@ -28,12 +28,12 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_multimodal_utils import MultimodalMixin
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -120,7 +120,7 @@ class GraniteSpeechPlusModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -131,7 +131,9 @@ class GraniteSpeechPlusModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     without a language modeling head.
     """
 )
-class GraniteSpeechPlusModel(GraniteSpeechPlusPreTrainedModel, MultimodalMixin):
+class GraniteSpeechPlusModel(GraniteSpeechPlusPreTrainedModel):
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("padded")
+
     def __init__(self, config: GraniteSpeechPlusConfig):
         super().__init__(config)
         self.encoder = GraniteSpeechPlusCTCEncoder(config.encoder_config)
@@ -141,12 +143,12 @@ class GraniteSpeechPlusModel(GraniteSpeechPlusPreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         input_features_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_features_mask (`torch.Tensor`, *optional*):
             Mask of the projected audio features that fill the prompt's audio tokens.
@@ -161,8 +163,13 @@ class GraniteSpeechPlusModel(GraniteSpeechPlusPreTrainedModel, MultimodalMixin):
                 projected_embeds.shape[:1], projected_embeds.shape[1], device=projected_embeds.device
             )
             pooler_output = projected_embeds.flatten(0, 1)
-        audio_outputs.pooler_output = pooler_output
-        return BaseModelOutputWithPoolingAndSplitSizes(**audio_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=pooler_output,
+            num_tokens=split_sizes,
+            last_hidden_state=audio_outputs.last_hidden_state,
+            hidden_states=audio_outputs.hidden_states,
+            attentions=audio_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor
@@ -259,12 +266,10 @@ class GraniteSpeechPlusModel(GraniteSpeechPlusPreTrainedModel, MultimodalMixin):
             if input_features.dtype != self.dtype:
                 input_features = input_features.to(self.dtype)
             # Get the audio features from the encoder / projector
-            audio_outputs = self.get_audio_embeddings(input_features, input_features_mask, return_dict=True)
+            audio_outputs = self.get_audio_embeds(input_features, input_features_mask, return_dict=True)
 
             # Merge the audio features into the LLM embeddings
-            inputs_embeds = self.get_merged_audio_embeddings(
-                input_ids=input_ids, audio_features=audio_outputs.pooler_output
-            )
+            inputs_embeds = self.get_merged_audio_embeddings(input_ids=input_ids, audio_features=audio_outputs.embeds)
 
         outputs = self.language_model(
             attention_mask=attention_mask,
@@ -502,7 +507,7 @@ class GraniteSpeechPlusCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -513,7 +518,7 @@ class GraniteSpeechPlusCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     encoder's final hidden states with an arbitrary subset of its intermediate hidden states.
     """
 )
-class GraniteSpeechPlusForConditionalGeneration(GraniteSpeechPlusPreTrainedModel, MultimodalMixin, GenerationMixin):
+class GraniteSpeechPlusForConditionalGeneration(GraniteSpeechPlusPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

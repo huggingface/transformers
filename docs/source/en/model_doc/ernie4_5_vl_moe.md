@@ -222,14 +222,10 @@ print(output_text)
 
 [[autodoc]] Ernie4_5_VLMoeModel
     - forward
-    - get_video_embeddings
-    - get_video_features
-    - get_image_embeddings
-    - get_image_features
+    - get_video_embeds
+    - get_image_embeds
 
 ## Ernie4_5_VLMoeForConditionalGeneration
 
 [[autodoc]] Ernie4_5_VLMoeForConditionalGeneration
     - forward
-    - get_video_features
-    - get_image_features

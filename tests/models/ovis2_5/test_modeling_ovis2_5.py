@@ -191,7 +191,7 @@ class Ovis2_5ModelTest(VLMModelTest, unittest.TestCase):
 
         self.assertEqual(outputs.logits.shape[:2], inputs["input_ids"].shape)
         self.assertTrue(torch.isfinite(outputs.logits).all())
-        self.assertEqual(len(outputs.video_outputs.split_sizes), self.model_tester.batch_size)
+        self.assertEqual(len(outputs.video_outputs.num_tokens), self.model_tester.batch_size)
 
 
 @slow

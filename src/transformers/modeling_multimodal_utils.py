@@ -11,96 +11,166 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""What models taking images, videos or audio share: their per-item getters, built on the flat ones (`MultimodalMixin`),
-and the conversion of `mm_encoder_outputs` between the two layouts."""
+"""What models taking images, videos or audio share: `get_{modality}_embeds` on models with a head
+(`MultimodalMixin`, on every model), the deprecated `get_{modality}_features`, and the conversion of per-item
+`mm_encoder_outputs` to `embeds`."""
 
 import copy
 import functools
 
 import torch
 
+from .modeling_outputs import MultimodalEmbeddingOutput
 from .utils import is_torchdynamo_compiling, logging
-from .utils.generic import can_return_tuple
 
 
 logger = logging.get_logger(__name__)
 
 
+class BaseModelMethod:
+    """
+    Class attribute giving a model with a head the method of the same name of its base model. It only exists where the
+    base model defines the method, so `hasattr` tells whether the model takes the modality.
+    """
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, model, owner=None):
+        if model is None:
+            return self
+        base_model = model.base_model
+        if base_model is model:
+            raise AttributeError(f"`{owner.__name__}` has no `{self.name}`")
+        return getattr(base_model, self.name)
+
+
+class DeprecatedMultimodalFeaturesGetter:
+    """
+    `get_{modality}_features`, the deprecated name of `get_{modality}_embeds`: warns, and returns the output of
+    `get_{modality}_embeds` with the `pooler_output` `get_{modality}_features` returned. It only exists where
+    `get_{modality}_embeds` does, and a model with a head gets the one of its base model.
+
+    Args:
+        layout (`str`, *optional*, defaults to `"tuple"`):
+            The `pooler_output` of `get_{modality}_features` on this model: `"tuple"` or `"list"` of each item's
+            `(num_item_tokens, hidden_size)` rows, `"flat"` (`embeds`), `"stacked"` (`(num_items, num_item_tokens,
+            hidden_size)`), or `"padded"` (the same, padded with zeros to the longest item). Deepstack features are
+            split per item like `pooler_output`.
+    """
+
+    def __init__(self, layout: str = "tuple"):
+        self.layout = layout
+
+    def __set_name__(self, owner, name):
+        self.name = name
+        self.embeds_name = name.replace("_features", "_embeds")
+
+    def __get__(self, model, owner=None):
+        if model is None:
+            return self
+        base_model = model.base_model
+        if base_model is not model and hasattr(base_model, self.embeds_name):
+            return getattr(base_model, self.name)
+        get_embeds = getattr(model, self.embeds_name)
+
+        @functools.wraps(get_embeds)
+        def get_features(*args, **kwargs):
+            logger.warning_once(
+                f"`{self.name}` is deprecated and will be removed in v5.40: use `{self.embeds_name}`, whose `embeds` "
+                "hold all items' rows and `num_tokens` each item's number of rows."
+            )
+            outputs = get_embeds(*args, **kwargs)
+            if not isinstance(outputs, MultimodalEmbeddingOutput) or outputs.embeds is None:
+                return outputs
+            outputs = copy.copy(outputs)
+            num_tokens = outputs.num_tokens.tolist()
+            items = outputs.embeds.split(num_tokens)
+            if self.layout == "list":
+                pooler_output = list(items)
+            elif self.layout == "flat":
+                pooler_output = outputs.embeds
+            elif self.layout == "stacked":
+                pooler_output = torch.stack(items)
+            elif self.layout == "padded":
+                pooler_output = torch.nn.utils.rnn.pad_sequence(items, batch_first=True)
+            else:
+                pooler_output = items
+            outputs.__dict__["_legacy_pooler_output"] = pooler_output
+            if getattr(outputs, "deepstack_features", None) is not None:
+                outputs.deepstack_features = [features.split(num_tokens) for features in outputs.deepstack_features]
+            return outputs
+
+        return get_features
+
+
+class MultimodalMixin:
+    """
+    Gives a model with a head the `get_{modality}_embeds` of its base model, where it defines them. Each returns a
+    [`~modeling_outputs.MultimodalEmbeddingOutput`] with the embeddings that replace the modality's placeholder tokens
+    in the language model's `inputs_embeds`.
+    """
+
+    get_image_embeds = BaseModelMethod()
+    get_video_embeds = BaseModelMethod()
+    get_audio_embeds = BaseModelMethod()
+
+    # TODO (v5.40): remove these with the models' own `get_{modality}_features = DeprecatedMultimodalFeaturesGetter(...)`
+    # lines, and the lines keeping them off the PE models
+    get_image_features = DeprecatedMultimodalFeaturesGetter()
+    get_video_features = DeprecatedMultimodalFeaturesGetter()
+    get_audio_features = DeprecatedMultimodalFeaturesGetter()
+
+
 def placeholder_features(outputs):
-    """The features of encoder `outputs` that fill the placeholder tokens: `pooler_output`, or the first deepstack
-    layer's for models only returning deepstack features (Granite 4 Vision)."""
-    pooler_output = getattr(outputs, "pooler_output", None)
-    if pooler_output is not None:
-        return pooler_output
+    """The features of encoder `outputs` that fill the placeholder tokens: `embeds`, or the first deepstack layer's
+    for models only returning deepstack features (Granite 4 Vision)."""
+    embeds = getattr(outputs, "embeds", None)
+    if embeds is not None:
+        return embeds
     deepstack_features = getattr(outputs, "deepstack_features", None)
     return deepstack_features[0] if deepstack_features else None
 
 
 def map_features(outputs, function):
-    """Applies `function` to the pooled and deepstack features of encoder `outputs`, in place."""
-    if outputs.pooler_output is not None:
-        outputs.pooler_output = function(outputs.pooler_output)
+    """Applies `function` to the embeddings and deepstack features of encoder `outputs`, in place."""
+    if outputs.embeds is not None:
+        outputs.embeds = function(outputs.embeds)
     if getattr(outputs, "deepstack_features", None) is not None:
         outputs.deepstack_features = [function(features) for features in outputs.deepstack_features]
     return outputs
 
 
-def split_modality_outputs(outputs):
-    """Splits flat `get_*_embeddings` outputs per item by their `split_sizes`."""
-    split_sizes = outputs.split_sizes.tolist()
-    return map_features(outputs, lambda features: torch.split(features, split_sizes))
-
-
-class MultimodalMixin:
-    """
-    `get_image_features`, `get_video_features` and `get_audio_features` from a model's flat `get_image_embeddings`,
-    `get_video_embeddings` and `get_audio_embeddings`, split per item by the `split_sizes` they return. A model with a
-    head reaches its base model's.
-    """
-
-    model: "MultimodalMixin"
-
-    def _base_model_getter(self, name: str):
-        # Only a head has a base model to reach: a base model without its own getter takes no such input
-        if getattr(self, "model", None) is None:
-            raise AttributeError(f"{type(self).__name__} has no `{name}`, as it takes no such input")
-        return getattr(self.model, name)
-
-    def get_image_embeddings(self, *args, **kwargs):
-        return self._base_model_getter("get_image_embeddings")(*args, **kwargs)
-
-    def get_video_embeddings(self, *args, **kwargs):
-        return self._base_model_getter("get_video_embeddings")(*args, **kwargs)
-
-    def get_audio_embeddings(self, *args, **kwargs):
-        return self._base_model_getter("get_audio_embeddings")(*args, **kwargs)
-
-    @can_return_tuple
-    def get_image_features(self, *args, **kwargs):
-        """Each image's features, from `get_image_embeddings`."""
-        return split_modality_outputs(self.get_image_embeddings(*args, return_dict=True, **kwargs))
-
-    @can_return_tuple
-    def get_video_features(self, *args, **kwargs):
-        """Each video's features, from `get_video_embeddings`."""
-        return split_modality_outputs(self.get_video_embeddings(*args, return_dict=True, **kwargs))
-
-    @can_return_tuple
-    def get_audio_features(self, *args, **kwargs):
-        """Each audio's features, from `get_audio_embeddings`."""
-        return split_modality_outputs(self.get_audio_embeddings(*args, return_dict=True, **kwargs))
+def flatten_features(features):
+    """One item's or all items' features as `(rows, hidden_size)`, and each item's number of rows."""
+    if isinstance(features, torch.Tensor) and features.ndim == 2:
+        return features, torch.tensor([features.shape[0]], device=features.device)
+    if isinstance(features, torch.Tensor):
+        rows = features.reshape(-1, features.shape[-1])
+        return rows, torch.full((features.shape[0],), features.shape[1], device=features.device)
+    num_tokens = torch.tensor([len(item) for item in features], device=features[0].device)
+    return torch.cat(list(features)), num_tokens
 
 
 def merge_modality_outputs(outputs):
-    """Concatenates per-item outputs back into the flat layout of `get_*_embeddings`."""
-    if not isinstance(placeholder_features(outputs), (tuple, list)):
+    """Flat `embeds` from per-item encoder outputs: the ones of the deprecated `get_*_features`, or outputs built with
+    a per-item `pooler_output`. Returns `outputs` itself if they are already flat."""
+    deepstack_features = getattr(outputs, "deepstack_features", None)
+    per_item_deepstack = bool(deepstack_features) and isinstance(deepstack_features[0], (tuple, list))
+    if getattr(outputs, "embeds", None) is not None and not per_item_deepstack:
         return outputs
-    return map_features(copy.copy(outputs), torch.cat)
+    outputs = copy.copy(outputs)
+    if not isinstance(outputs, MultimodalEmbeddingOutput) and outputs.pooler_output is not None:
+        # plain attributes: a `BaseModelOutputWithPooling` built by users has no such fields
+        outputs.embeds, outputs.num_tokens = flatten_features(outputs.pooler_output)
+    if per_item_deepstack:
+        outputs.deepstack_features = [torch.cat(list(features)) for features in deepstack_features]
+    return outputs
 
 
 def merge_mm_encoder_outputs(forward):
-    """Lets `forward` take per-item `mm_encoder_outputs`, as returned by `get_*_features`, by merging them into the
-    flat layout it consumes. Only for backward compatibility with users passing them, and deprecated."""
+    """Lets `forward` take per-item `mm_encoder_outputs`, by merging them into the flat `embeds` it consumes. Only for
+    backward compatibility, and deprecated."""
 
     @functools.wraps(forward)
     def wrapper(self, *args, mm_encoder_outputs=None, **kwargs):
@@ -114,7 +184,7 @@ def merge_mm_encoder_outputs(forward):
                 modality = per_item[0]
                 logger.warning_once(
                     f"Passing per-item `mm_encoder_outputs['{modality}']` (from `get_{modality}_features`) is deprecated "
-                    f"and will be removed in v5.29: pass the flat outputs of `get_{modality}_embeddings`."
+                    f"and will be removed in v5.40: pass the outputs of `get_{modality}_embeds`."
                 )
             mm_encoder_outputs = merged
         return forward(self, *args, mm_encoder_outputs=mm_encoder_outputs, **kwargs)

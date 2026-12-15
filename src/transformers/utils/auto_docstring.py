@@ -2567,6 +2567,20 @@ class ModelOutputArgs:
         "shape": "of shape `(batch_size, hidden_size)`",
     }
 
+    embeds = {
+        "description": """
+    The embeddings of every item, concatenated in placeholder order: row `i` replaces the `i`-th placeholder token.
+    """,
+        "shape": "of shape `(num_tokens, hidden_size)`",
+    }
+
+    num_tokens = {
+        "description": """
+    The number of `embeds` rows of each item.
+    """,
+        "shape": "of shape `(num_items,)`",
+    }
+
     cross_attentions = {
         "description": """
     Tuple of `torch.Tensor` (one for each layer) of shape `(batch_size, num_heads, sequence_length,

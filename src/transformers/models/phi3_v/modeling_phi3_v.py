@@ -29,10 +29,12 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -100,7 +102,7 @@ class Phi3VModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -112,6 +114,8 @@ class Phi3VModelOutputWithPast(MultimodalBaseModelOutputWithPast):
 )
 class Phi3VModel(Phi3VPreTrainedModel):
     base_model_prefix = "model"
+
+    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
 
     def __init__(self, config: Phi3VConfig):
         super().__init__(config)
@@ -126,14 +130,14 @@ class Phi3VModel(Phi3VPreTrainedModel):
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_sizes: torch.Tensor,
         vision_feature_layer: int | list[int] | None = None,
         vision_feature_select_strategy: str | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(total_crops, channels, height, width)`)
             For each image, its global image followed by its crops, concatenated over all images.
@@ -167,9 +171,13 @@ class Phi3VModel(Phi3VPreTrainedModel):
             sub_image = torch.cat([sub_image, newline.expand(rows * side, -1, -1)], dim=1)
             global_image = torch.cat([features[0], newline.expand(side, -1, -1)], dim=1)
             packed_features.append(torch.cat([sub_image.flatten(0, 1), separator, global_image.flatten(0, 1)]))
-        image_outputs.pooler_output = packed_features
-
-        return image_outputs
+        return MultimodalEmbeddingOutput(
+            last_hidden_state=image_outputs.last_hidden_state,
+            embeds=torch.cat(packed_features),
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+            num_tokens=torch.tensor([len(features) for features in packed_features], device=image_features.device),
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features: torch.Tensor
@@ -198,6 +206,7 @@ class Phi3VModel(Phi3VPreTrainedModel):
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @merge_mm_encoder_outputs
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -233,7 +242,7 @@ class Phi3VModel(Phi3VPreTrainedModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None and pixel_values.size(0) > 0:
-            mm_encoder_outputs["image"] = self.get_image_features(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values,
                 image_sizes,
                 vision_feature_layer=vision_feature_layer,
@@ -242,9 +251,7 @@ class Phi3VModel(Phi3VPreTrainedModel):
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = torch.cat(mm_encoder_outputs["image"].pooler_output, dim=0).to(
-                inputs_embeds.device, inputs_embeds.dtype
-            )
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )
@@ -269,7 +276,7 @@ class Phi3VCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -291,36 +298,6 @@ class Phi3VForConditionalGeneration(Phi3VPreTrainedModel, GenerationMixin):
 
     def get_output_embeddings(self) -> nn.Module:
         return self.lm_head
-
-    @merge_with_config_defaults
-    @can_return_tuple
-    @auto_docstring
-    def get_image_features(
-        self,
-        pixel_values: torch.Tensor,
-        image_sizes: torch.Tensor,
-        vision_feature_layer: int | list[int] | list[int] | None = None,
-        vision_feature_select_strategy: str | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
-        r"""
-        pixel_values (`torch.Tensor` of shape `(total_crops, channels, height, width)`)
-            For each image, its global image followed by its crops, concatenated over all images.
-        image_sizes (`torch.LongTensor` of shape `(num_images, 2)`)
-            Number of rows and columns of crops of each image.
-        vision_feature_layer (`int`, *optional*):
-            The index of the layer to select the vision feature.
-        vision_feature_select_strategy (`str`, *optional*):
-            The feature selection strategy used to select the vision feature from the vision backbone.
-            `"default"` removes the CLS token.
-        """
-        return self.model.get_image_features(
-            pixel_values=pixel_values,
-            image_sizes=image_sizes,
-            vision_feature_layer=vision_feature_layer,
-            vision_feature_select_strategy=vision_feature_select_strategy,
-            **kwargs,
-        )
 
     @merge_with_config_defaults
     @can_return_tuple

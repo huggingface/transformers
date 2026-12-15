@@ -32,7 +32,7 @@ from transformers.models.instructblip.modeling_instructblip import (
     TransformersKwargs,
 )
 
-from ...modeling_multimodal_utils import merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import BaseModelOutputWithPooling
 from ...processing_utils import Unpack
 from ...utils import auto_docstring, can_return_tuple
@@ -240,9 +240,11 @@ class InstructBlipVideoModel(InstructBlipModel):
 
 
 class InstructBlipVideoForConditionalGeneration(InstructBlipForConditionalGeneration):
+    get_video_features = DeprecatedMultimodalFeaturesGetter("stacked")
+
     @can_return_tuple
     @auto_docstring
-    def get_video_embeddings(
+    def get_video_embeds(
         self,
         pixel_values: torch.Tensor,
         qformer_input_ids: torch.LongTensor,
@@ -270,7 +272,6 @@ class InstructBlipVideoForConditionalGeneration(InstructBlipForConditionalGenera
         )
         vision_outputs = BaseModelOutputWithVisionQformerOutputs(
             last_hidden_state=vision_outputs.last_hidden_state,
-            pooler_output=vision_outputs.pooler_output,
             hidden_states=vision_outputs.hidden_states,
             attentions=vision_outputs.attentions,
             vision_outputs=vision_outputs,
@@ -308,13 +309,13 @@ class InstructBlipVideoForConditionalGeneration(InstructBlipForConditionalGenera
 
         # unbatch inputs back, each video-frame gets `num_query_tokens` seq length
         video_features = video_features.reshape(batch_size, self.config.num_query_tokens * frames, -1)
-        vision_outputs.split_sizes = torch.full(
+        vision_outputs.num_tokens = torch.full(
             video_features.shape[:1], video_features.shape[1], device=video_features.device
         )
-        vision_outputs.pooler_output = video_features.flatten(0, 1)
+        vision_outputs.embeds = video_features.flatten(0, 1)
         return vision_outputs
 
-    def get_image_embeddings(**super_kwargs):
+    def get_image_embeds(**super_kwargs):
         raise AttributeError("No need to inherit as this architecture only supports videos.")
 
     def get_placeholder_mask(self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor):
@@ -419,14 +420,14 @@ class InstructBlipVideoForConditionalGeneration(InstructBlipForConditionalGenera
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("video") is None:
-            mm_encoder_outputs["video"]: BaseModelOutputWithVisionQformerOutputs = self.get_video_embeddings(
+            mm_encoder_outputs["video"]: BaseModelOutputWithVisionQformerOutputs = self.get_video_embeds(
                 pixel_values,
                 qformer_input_ids=qformer_input_ids,
                 qformer_attention_mask=qformer_attention_mask,
                 interpolate_pos_encoding=interpolate_pos_encoding,
                 **kwargs,
             )
-        language_model_inputs = mm_encoder_outputs["video"].pooler_output
+        language_model_inputs = mm_encoder_outputs["video"].embeds
         qformer_outputs = mm_encoder_outputs["video"].qformer_outputs
         vision_outputs = mm_encoder_outputs["video"].vision_outputs
 
@@ -514,13 +515,13 @@ class InstructBlipVideoForConditionalGeneration(InstructBlipForConditionalGenera
             self._preprocess_accelerate()
 
         batch_size = pixel_values.shape[0]
-        video_features: BaseModelOutputWithVisionQformerOutputs = self.get_video_embeddings(
+        video_features: BaseModelOutputWithVisionQformerOutputs = self.get_video_embeds(
             pixel_values,
             qformer_input_ids=qformer_input_ids,
             qformer_attention_mask=qformer_attention_mask,
             interpolate_pos_encoding=interpolate_pos_encoding,
         )
-        language_model_inputs = video_features.pooler_output
+        language_model_inputs = video_features.embeds
 
         if inputs_embeds is None:
             if input_ids is None:

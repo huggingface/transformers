@@ -260,5 +260,3 @@ model = LlavaNextVideoForConditionalGeneration.from_pretrained(
 
 [[autodoc]] LlavaNextVideoForConditionalGeneration
     - forward
-    - get_image_features
-    - get_video_features

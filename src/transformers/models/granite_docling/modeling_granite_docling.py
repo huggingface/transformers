@@ -31,11 +31,12 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
-    BaseModelOutputWithPoolingAndSplitSizes,
+    BaseModelOutputWithPooling,
+    MultimodalEmbeddingOutputWithDeepstackFeatures,
     MultimodalMoeBaseModelOutputWithPast,
     MultimodalMoeCausalLMOutputWithPast,
 )
@@ -60,7 +61,7 @@ class GraniteDoclingBaseModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -72,7 +73,7 @@ class GraniteDoclingCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -83,15 +84,14 @@ class GraniteDoclingCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
     """
 )
 @dataclass
-class GraniteDoclingImageFeaturesOutput(BaseModelOutputWithPoolingAndSplitSizes):
+class GraniteDoclingImageFeaturesOutput(BaseModelOutputWithPooling):
     r"""
-    pooler_output (`tuple[torch.FloatTensor]` of length `batch_size`):
-        Image tokens of each sample, in tile order, projected to the text hidden size. Each tensor has shape
-        `(num_image_tokens, hidden_size)`. A tile yields `image_seq_len` tokens on the coarse connector path and four
-        times as many on the fine path. Generation repeats these per-sample tensors across beams.
-    deepstack_features (`list[tuple[torch.FloatTensor]]`, *optional*):
-        One projected intermediate vision encoder hidden state per entry of `config.deepstack_visual_indexes`. Each
-        entry is split per sample, with the same layout as `pooler_output`.
+    pooler_output (`torch.FloatTensor` of shape `(num_image_tokens, hidden_size)`, *optional*):
+        Image tokens of every tile, in tile order, projected to the text hidden size. A tile yields `image_seq_len`
+        tokens on the coarse connector path and four times as many on the fine path.
+    deepstack_features (`list[torch.FloatTensor]`, *optional*):
+        One projected intermediate vision encoder hidden state per entry of `config.deepstack_visual_indexes`, with
+        the same layout as `pooler_output`.
     router_logits (`torch.FloatTensor` of shape `(batch_size,)`, *optional*):
         Logits of the density router, one per sample. Returned when the model has a router.
     fine_route_mask (`torch.BoolTensor` of shape `(batch_size,)`, *optional*):
@@ -99,6 +99,27 @@ class GraniteDoclingImageFeaturesOutput(BaseModelOutputWithPoolingAndSplitSizes)
     """
 
     deepstack_features: list[torch.FloatTensor] | None = None
+    router_logits: torch.FloatTensor | None = None
+    fine_route_mask: torch.BoolTensor | None = None
+
+
+@auto_docstring(
+    custom_intro="""
+    Output of `GraniteDoclingModel.get_image_embeds`.
+    """
+)
+@dataclass
+class GraniteDoclingImageEmbedsOutput(MultimodalEmbeddingOutputWithDeepstackFeatures):
+    r"""
+    deepstack_features (`list[torch.FloatTensor]`, *optional*):
+        One projected intermediate vision encoder hidden state per entry of `config.deepstack_visual_indexes`, with
+        the same rows as `embeds`.
+    router_logits (`torch.FloatTensor` of shape `(batch_size,)`, *optional*):
+        Logits of the density router, one per sample. Returned when the model has a router.
+    fine_route_mask (`torch.BoolTensor` of shape `(batch_size,)`, *optional*):
+        The connector path of each sample, `True` for the fine path.
+    """
+
     router_logits: torch.FloatTensor | None = None
     fine_route_mask: torch.BoolTensor | None = None
 
@@ -1015,7 +1036,9 @@ class GraniteDoclingVisionModel(GraniteDoclingPreTrainedModel):
     states without any specific head on top.
     """
 )
-class GraniteDoclingModel(GraniteDoclingPreTrainedModel, MultimodalMixin):
+class GraniteDoclingModel(GraniteDoclingPreTrainedModel):
+    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
+
     def __init__(self, config: GraniteDoclingConfig):
         super().__init__(config)
         self.padding_idx = self.config.text_config.pad_token_id
@@ -1044,13 +1067,13 @@ class GraniteDoclingModel(GraniteDoclingPreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.FloatTensor,
         pixel_attention_mask: torch.BoolTensor,
         fine_route: bool | str = False,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | GraniteDoclingImageFeaturesOutput:
+    ) -> tuple | GraniteDoclingImageEmbedsOutput:
         r"""
         pixel_values (`torch.FloatTensor` of shape `(batch_size, num_tiles, num_channels, image_size, image_size)`):
             The tensors corresponding to the input image tiles.
@@ -1112,12 +1135,17 @@ class GraniteDoclingModel(GraniteDoclingPreTrainedModel, MultimodalMixin):
             for per_sample_layer_features, route_layer_features in zip(deepstack_features, route_deepstack_features):
                 for sample_idx, sample_features in zip(route_sample_ids, route_layer_features.split(split_sizes)):
                     per_sample_layer_features[sample_idx] = sample_features
-        image_outputs.pooler_output = torch.cat(image_features)
-        image_outputs.deepstack_features = [torch.cat(layer_features) for layer_features in deepstack_features]
         tokens_per_tile = torch.where(fine_route_mask, self.image_seq_len * 4, self.image_seq_len)
-        image_outputs.split_sizes = tiles_per_sample * tokens_per_tile
-        image_outputs.fine_route_mask = fine_route_mask
-        return image_outputs
+        return GraniteDoclingImageEmbedsOutput(
+            last_hidden_state=last_hidden_state,
+            embeds=torch.cat(image_features),
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+            num_tokens=tiles_per_sample * tokens_per_tile,
+            deepstack_features=[torch.cat(layer_features) for layer_features in deepstack_features],
+            router_logits=image_outputs.router_logits,
+            fine_route_mask=fine_route_mask,
+        )
 
     @can_return_tuple
     @auto_docstring(
@@ -1177,11 +1205,11 @@ class GraniteDoclingModel(GraniteDoclingPreTrainedModel, MultimodalMixin):
         mm_encoder_outputs = {} if mm_encoder_outputs is None else mm_encoder_outputs
         if mm_encoder_outputs.get("image") is not None or pixel_values is not None:
             if mm_encoder_outputs.get("image") is None:
-                mm_encoder_outputs["image"] = self.get_image_embeddings(
+                mm_encoder_outputs["image"] = self.get_image_embeds(
                     pixel_values, pixel_attention_mask, fine_route=fine_route, return_dict=True
                 )
             image_outputs = mm_encoder_outputs["image"]
-            image_hidden_states = image_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_hidden_states = image_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             deepstack_visual_embeds = image_outputs.deepstack_features
             if deepstack_visual_embeds is not None:
                 deepstack_visual_embeds = [
@@ -1303,7 +1331,7 @@ class GraniteDoclingModel(GraniteDoclingPreTrainedModel, MultimodalMixin):
     text decoder, with a language modeling head on top.
     """
 )
-class GraniteDoclingForConditionalGeneration(GraniteDoclingPreTrainedModel, MultimodalMixin, GenerationMixin):
+class GraniteDoclingForConditionalGeneration(GraniteDoclingPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.text_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

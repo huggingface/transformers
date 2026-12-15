@@ -535,7 +535,6 @@ print(f"Transcription: {transcription}")
 
 [[autodoc]] Qwen3ASRForConditionalGeneration
     - forward
-    - get_audio_features
 
 ## Qwen3ASRForTokenClassification
 

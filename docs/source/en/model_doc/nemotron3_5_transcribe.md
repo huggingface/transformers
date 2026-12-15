@@ -210,13 +210,11 @@ timestamps = processor.align_word_timestamps(
 
 [[autodoc]] Nemotron3_5TranscribeModel
     - forward
-    - get_audio_embeddings
-    - get_audio_features
+    - get_audio_embeds
     - get_word_timestamp_hidden_states
 
 ## Nemotron3_5TranscribeForConditionalGeneration
 
 [[autodoc]] Nemotron3_5TranscribeForConditionalGeneration
     - forward
-    - get_audio_features
     - get_word_timestamp_logits

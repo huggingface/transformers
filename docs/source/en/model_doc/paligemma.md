@@ -185,4 +185,3 @@ visualizer("<img> What is in this image?")
 
 [[autodoc]] PaliGemmaForConditionalGeneration
     - forward
-    - get_image_features

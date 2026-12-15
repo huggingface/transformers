@@ -461,4 +461,3 @@ print(transcription)
 
 [[autodoc]] VibeVoiceAsrForConditionalGeneration
     - forward
-    - get_audio_features

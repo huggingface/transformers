@@ -179,14 +179,10 @@ generated_ids = model.generate(**inputs, max_new_tokens=1024)
 
 [[autodoc]] Ovis2_5Model
     - forward
-    - get_image_embeddings
-    - get_image_features
-    - get_video_embeddings
-    - get_video_features
+    - get_image_embeds
+    - get_video_embeds
 
 ## Ovis2_5ForConditionalGeneration
 
 [[autodoc]] Ovis2_5ForConditionalGeneration
     - forward
-    - get_image_features
-    - get_video_features

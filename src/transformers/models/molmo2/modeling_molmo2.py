@@ -33,14 +33,14 @@ from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_masks_for_generate
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -62,7 +62,7 @@ class Molmo2CausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -74,7 +74,7 @@ class Molmo2ModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -717,7 +717,8 @@ class Molmo2TextModel(Molmo2PreTrainedModel):
     modeling head.
     """
 )
-class Molmo2Model(Molmo2PreTrainedModel, MultimodalMixin):
+class Molmo2Model(Molmo2PreTrainedModel):
+    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
     config: Molmo2Config
 
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
@@ -734,17 +735,17 @@ class Molmo2Model(Molmo2PreTrainedModel, MultimodalMixin):
         lambda self: [layer + 1 if layer >= 0 else layer for layer in self.config.adapter_config.vision_feature_layer]
     )
     @auto_docstring(
-        custom_intro="Obtains pooled image features from the vision tower and the adapter: the `pooler_output` is "
-        "one `(num_image_tokens, hidden_size)` tensor for all images."
+        custom_intro="Obtains pooled image features from the vision tower and the adapter: the `embeds` hold the "
+        "`(num_image_tokens, hidden_size)` rows of all images."
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
         image_num_crops: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         image_shape = None
         if pixel_values.dim() == 4:
             image_shape = pixel_values.shape[:3]
@@ -776,8 +777,13 @@ class Molmo2Model(Molmo2PreTrainedModel, MultimodalMixin):
                 image_token_pooling >= 0, image_token_pooling + offsets[:, None], image_token_pooling
             )
         pooled_features = self.multi_modal_projector(image_features, image_token_pooling).last_hidden_state
-        image_outputs.pooler_output = pooled_features
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=pooled_features,
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features: torch.Tensor
@@ -842,19 +848,17 @@ class Molmo2Model(Molmo2PreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, image_token_pooling, image_grids, image_num_crops
             )
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_embeddings(
-                pixel_values_videos, video_token_pooling, video_grids
-            )
+            mm_encoder_outputs["video"] = self.get_video_embeds(pixel_values_videos, video_token_pooling, video_grids)
 
         image_features: torch.Tensor | None = None
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output
+            image_features = mm_encoder_outputs["image"].embeds
         elif mm_encoder_outputs.get("video") is not None:
-            image_features = mm_encoder_outputs["video"].pooler_output
+            image_features = mm_encoder_outputs["video"].embeds
 
         if image_features is not None:
             image_features = image_features.to(inputs_embeds.device)
@@ -895,20 +899,20 @@ class Molmo2Model(Molmo2PreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring(
-        custom_intro="Obtains pooled video features from the vision tower and the adapter: the `pooler_output` is "
-        "one `(num_video_tokens, hidden_size)` tensor for all videos."
+        custom_intro="Obtains pooled video features from the vision tower and the adapter: the `embeds` hold the "
+        "`(num_video_tokens, hidden_size)` rows of all videos."
     )
-    def get_video_embeddings(
+    def get_video_embeds(
         self,
         pixel_values_videos: torch.Tensor,
         video_token_pooling: torch.Tensor,
         video_grids: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         # Video frames only go through the low-res path: `num_frames` frames of `rows x cols` tokens, no high-res crops.
         num_frames, rows, cols = video_grids.unbind(-1)
         image_grids = torch.stack([num_frames * rows, cols, torch.zeros_like(cols), torch.zeros_like(cols)], dim=-1)
-        return self.get_image_embeddings(
+        return self.get_image_embeds(
             pixel_values_videos, video_token_pooling, image_grids, num_frames, return_dict=True, **kwargs
         )
 
@@ -918,7 +922,7 @@ class Molmo2Model(Molmo2PreTrainedModel, MultimodalMixin):
     The Molmo2 model which consists of a vision backbone, a pooling adapter and a language model.
     """
 )
-class Molmo2ForConditionalGeneration(Molmo2PreTrainedModel, MultimodalMixin, GenerationMixin):
+class Molmo2ForConditionalGeneration(Molmo2PreTrainedModel, GenerationMixin):
     # the loss must not be normalized by `num_items_in_batch`: logits/labels are filtered before computing it
     accepts_loss_kwargs = False
     config: Molmo2Config

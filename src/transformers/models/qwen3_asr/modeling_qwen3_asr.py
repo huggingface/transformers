@@ -32,12 +32,12 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...modeling_layers import GenericForTokenClassification, GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -471,7 +471,7 @@ class Qwen3ASRModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -482,7 +482,8 @@ class Qwen3ASRModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     without a language modeling head.
     """
 )
-class Qwen3ASRModel(Qwen3ASRPreTrainedModel, MultimodalMixin):
+class Qwen3ASRModel(Qwen3ASRPreTrainedModel):
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
     _tp_plan = None
     _pp_plan = None
     _keep_in_fp32_modules_strict = None
@@ -498,12 +499,12 @@ class Qwen3ASRModel(Qwen3ASRPreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="This method is used to get the audio embeddings from input features (a log mel spectrogram)."
     )
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         input_features_mask: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_features_mask (`torch.LongTensor` of shape `(batch_size, padded_feature_length)`):
             1 for valid mel frames and 0 for padding.
@@ -513,9 +514,14 @@ class Qwen3ASRModel(Qwen3ASRPreTrainedModel, MultimodalMixin):
             input_features_mask=input_features_mask,
             **kwargs,
         )
-        audio_output.pooler_output = self.multi_modal_projector(audio_output.last_hidden_state)
         split_sizes = _get_feat_extract_output_lengths(input_features_mask.sum(-1), self.audio_tower.n_window)
-        return BaseModelOutputWithPoolingAndSplitSizes(**audio_output, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=self.multi_modal_projector(audio_output.last_hidden_state),
+            num_tokens=split_sizes,
+            last_hidden_state=audio_output.last_hidden_state,
+            hidden_states=audio_output.hidden_states,
+            attentions=audio_output.attentions,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor
@@ -565,8 +571,8 @@ class Qwen3ASRModel(Qwen3ASRPreTrainedModel, MultimodalMixin):
 
         audio_outputs = None
         if input_features is not None:
-            audio_outputs = self.get_audio_embeddings(input_features, input_features_mask, return_dict=True)
-            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            audio_outputs = self.get_audio_embeds(input_features, input_features_mask, return_dict=True)
+            audio_embeds = audio_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
@@ -593,7 +599,7 @@ class Qwen3ASRCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -603,7 +609,7 @@ class Qwen3ASRCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     The Qwen3ASR model which consists of an audio encoder and a language model.
     """
 )
-class Qwen3ASRForConditionalGeneration(Qwen3ASRPreTrainedModel, MultimodalMixin, GenerationMixin):
+class Qwen3ASRForConditionalGeneration(Qwen3ASRPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

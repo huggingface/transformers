@@ -20,6 +20,7 @@ import torch.nn as nn
 
 from ... import initialization as init
 from ...masking_utils import create_bidirectional_mask
+from ...modeling_multimodal_utils import BaseModelMethod
 from ...modeling_outputs import BaseModelOutputWithPooling, MaskedLMOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, eager_attention_forward
 from ...processing_utils import Unpack
@@ -595,6 +596,11 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
         loss = -nn.functional.logsigmoid(labels * logits).sum() / logits.shape[0]
         return loss
 
+    # Contrastive embeddings, not placeholder ones: no deprecated `get_{modality}_features` alias
+    # TODO (v5.40): remove with the aliases of `MultimodalMixin`
+    get_audio_features = BaseModelMethod()
+    get_video_features = BaseModelMethod()
+
     def get_text_audio_embeds(self, input_ids, attention_mask=None):
         return self.audio_model.get_text_embeds(input_ids, attention_mask)
 
@@ -735,7 +741,7 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
                 return_dict=True,
             )
             audio_plus_text_embeds = torch.cat(
-                [outputs.audio_outputs.pooler_output, outputs.text_outputs.hidden_states[-1][:, 0]], dim=-1
+                [outputs.audio_outputs.embeds, outputs.text_outputs.hidden_states[-1][:, 0]], dim=-1
             )
             audio_plus_text_embeds = self.audio_plus_text_head(audio_plus_text_embeds)
             return PeAudioVideoOutput(audio_plus_text_embeds=audio_plus_text_embeds, **outputs)
@@ -749,7 +755,7 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
                 return_dict=True,
             )
             video_plus_text_embeds = torch.cat(
-                [outputs.mm_encoder_outputs["video"].pooler_output, outputs.text_outputs.hidden_states[-1][:, 0]],
+                [outputs.mm_encoder_outputs["video"].embeds, outputs.text_outputs.hidden_states[-1][:, 0]],
                 dim=-1,
             )
             video_plus_text_embeds = self.video_plus_text_head(video_plus_text_embeds)
@@ -762,9 +768,9 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
             padding_mask_videos=padding_mask_videos,
             **kwargs,
         )
-        audio_embeds = audio_video_outputs.audio_model_output.pooler_output
-        video_embeds = audio_video_outputs.video_model_output.pooler_output
-        audio_video_embeds = audio_video_outputs.pooler_output
+        audio_embeds = audio_video_outputs.audio_model_output.embeds
+        video_embeds = audio_video_outputs.video_model_output.embeds
+        audio_video_embeds = audio_video_outputs.embeds
 
         audio_embeds = self.audio_model.audio_head(audio_embeds)
         video_embeds = self.video_model.video_head(video_embeds)
@@ -785,8 +791,8 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
 
         text_outputs = self.text_model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
         text_embeds = text_outputs.hidden_states[-1][:, 0]
-        audio_plus_text_embeds = torch.cat([audio_video_outputs.audio_model_output.pooler_output, text_embeds], dim=-1)
-        video_plus_text_embeds = torch.cat([audio_video_outputs.video_model_output.pooler_output, text_embeds], dim=-1)
+        audio_plus_text_embeds = torch.cat([audio_video_outputs.audio_model_output.embeds, text_embeds], dim=-1)
+        video_plus_text_embeds = torch.cat([audio_video_outputs.video_model_output.embeds, text_embeds], dim=-1)
 
         text_audio_embeds = self.audio_model.text_audio_head(text_embeds)
         text_video_embeds = self.video_model.text_video_head(text_embeds)

@@ -31,11 +31,12 @@ from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
-    BaseModelOutputWithPoolingAndSplitSizes,
+    BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -329,12 +330,12 @@ class OmniASRPreTrainedModel(PreTrainedModel):
 
 @auto_docstring(
     custom_intro="""
-    Extends [~modeling_outputs.BaseModelOutputWithPoolingAndSplitSizes] to include the output attention mask since sequence
-    length is not preserved in the model's forward.
+    Extends [~modeling_outputs.BaseModelOutputWithPooling] to include the output attention mask since sequence length
+    is not preserved in the model's forward.
     """
 )
 @dataclass
-class OmniASREncoderModelOutput(BaseModelOutputWithPoolingAndSplitSizes):
+class OmniASREncoderModelOutput(BaseModelOutputWithPooling):
     r"""
     attention_mask (`torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*):
         Mask to avoid performing attention on padding token indices after sequence compression. Returned because the
@@ -446,7 +447,8 @@ class OmniASRBaseModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     without a language modeling head.
     """
 )
-class OmniASRModel(OmniASRPreTrainedModel, MultimodalMixin):
+class OmniASRModel(OmniASRPreTrainedModel):
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
     config: OmniASRConfig
     main_input_name = "input_ids"
     input_modalities = ("audio", "text")
@@ -460,12 +462,12 @@ class OmniASRModel(OmniASRPreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Encode audio into embeddings that can be used by the language model.")
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_values: torch.FloatTensor,
         padding_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_values (`torch.FloatTensor` of shape `(batch_size, 1, num_samples)`):
             Float values of the raw audio waveform, as produced by [`OmniASRFeatureExtractor`].
@@ -482,9 +484,13 @@ class OmniASRModel(OmniASRPreTrainedModel, MultimodalMixin):
         else:
             frames_mask = frames_mask.to(audio_embeds.device).bool()
             audio_embeds, split_sizes = audio_embeds[frames_mask], frames_mask.sum(-1)
-        audio_output.pooler_output = audio_embeds
-        audio_output.split_sizes = split_sizes
-        return audio_output
+        return MultimodalEmbeddingOutput(
+            embeds=audio_embeds,
+            num_tokens=split_sizes,
+            last_hidden_state=audio_output.last_hidden_state,
+            hidden_states=audio_output.hidden_states,
+            attentions=audio_output.attentions,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor
@@ -529,8 +535,8 @@ class OmniASRModel(OmniASRPreTrainedModel, MultimodalMixin):
 
         audio_outputs = None
         if input_values is not None:
-            audio_outputs = self.get_audio_embeddings(input_values, padding_mask)
-            audio_embeds = audio_outputs.pooler_output
+            audio_outputs = self.get_audio_embeds(input_values, padding_mask)
+            audio_embeds = audio_outputs.embeds
 
             # Replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
@@ -549,7 +555,7 @@ class OmniASRModel(OmniASRPreTrainedModel, MultimodalMixin):
     OmniASR model, which consists of a Wav2Vec2 encoder, a multi-modal projector and a LLama language model.
     """
 )
-class OmniASRForConditionalGeneration(OmniASRPreTrainedModel, MultimodalMixin, GenerationMixin):
+class OmniASRForConditionalGeneration(OmniASRPreTrainedModel, GenerationMixin):
     config: OmniASRConfig
     main_input_name = "input_ids"
     input_modalities = ("audio", "text")

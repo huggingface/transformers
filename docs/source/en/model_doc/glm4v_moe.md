@@ -76,14 +76,10 @@ This model was contributed by [Raushan Turganbay](https://huggingface.co/Raushan
 
 [[autodoc]] Glm4vMoeModel
     - forward
-    - get_video_embeddings
-    - get_video_features
-    - get_image_embeddings
-    - get_image_features
+    - get_video_embeds
+    - get_image_embeds
 
 ## Glm4vMoeForConditionalGeneration
 
 [[autodoc]] Glm4vMoeForConditionalGeneration
     - forward
-    - get_video_features
-    - get_image_features

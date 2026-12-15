@@ -28,12 +28,12 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -571,7 +571,9 @@ class Ovis2_5VisionModel(Ovis2_5PreTrainedModel):
 
 
 @auto_docstring(custom_intro="The bare Ovis2.5 multimodal model, without the language modeling head.")
-class Ovis2_5Model(Ovis2_5PreTrainedModel, MultimodalMixin):
+class Ovis2_5Model(Ovis2_5PreTrainedModel):
+    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
+
     def __init__(self, config: Ovis2_5Config):
         super().__init__(config)
         self.vision_tower = Ovis2_5VisionModel(config.vision_config)
@@ -586,12 +588,12 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel, MultimodalMixin):
     @can_return_tuple
     @select_hidden_states(lambda self: -1)
     @auto_docstring(custom_intro="Encodes images into Ovis2.5 visual embeddings.")
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.FloatTensor,
         image_grid_thw: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         vision_outputs = self.vision_tower(
             pixel_values=pixel_values,
             grid_thw=image_grid_thw,
@@ -600,8 +602,13 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel, MultimodalMixin):
         )
         visual_features = self.multi_modal_projector(vision_outputs.hidden_states[-1])
         split_sizes = image_grid_thw.prod(dim=1) // self.vision_tower.config.spatial_merge_size**2
-        vision_outputs.pooler_output = visual_features
-        return BaseModelOutputWithPoolingAndSplitSizes(**vision_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=visual_features,
+            num_tokens=split_sizes,
+            last_hidden_state=vision_outputs.last_hidden_state,
+            hidden_states=vision_outputs.hidden_states,
+            attentions=vision_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self,
@@ -678,14 +685,14 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values=pixel_values,
                 image_grid_thw=image_grid_thw,
                 return_dict=True,
                 **kwargs,
             )
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_embeddings(
+            mm_encoder_outputs["video"] = self.get_video_embeds(
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
                 return_dict=True,
@@ -732,17 +739,17 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel, MultimodalMixin):
     @accepts_precomputed_kwargs(modality="video")
     @can_return_tuple
     @auto_docstring(custom_intro="Encodes videos into Ovis2.5 visual embeddings.")
-    def get_video_embeddings(
+    def get_video_embeds(
         self,
         pixel_values_videos: torch.FloatTensor,
         video_grid_thw: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values_videos (`torch.Tensor` of shape `(batch_size, num_frames, channels, height, width)`):
             The tensors corresponding to the input videos.
         """
-        return self.get_image_embeddings(
+        return self.get_image_embeds(
             pixel_values=pixel_values_videos,
             image_grid_thw=video_grid_thw,
             return_dict=True,
@@ -753,7 +760,7 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel, MultimodalMixin):
         self,
         input_ids: torch.LongTensor | None,
         inputs_embeds: torch.Tensor,
-        visual_outputs: BaseModelOutputWithPoolingAndSplitSizes,
+        visual_outputs: MultimodalEmbeddingOutput,
         is_video: bool,
     ) -> torch.Tensor:
         """Replace visual placeholders and start/end tokens with their visual embeddings."""
@@ -764,8 +771,8 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel, MultimodalMixin):
             boundary_token_ids = (self.config.image_start_token_id, self.config.image_end_token_id)
             first_indicator_index = 0
 
-        num_visual_inputs = visual_outputs.split_sizes.shape[0]
-        visual_features = visual_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+        num_visual_inputs = visual_outputs.num_tokens.shape[0]
+        visual_features = visual_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
         image_mask, video_mask = self.get_placeholder_mask(
             input_ids,
             inputs_embeds=inputs_embeds,
@@ -805,7 +812,7 @@ class Ovis2_5Model(Ovis2_5PreTrainedModel, MultimodalMixin):
 
 
 @auto_docstring(custom_intro="The Ovis2.5 multimodal model with a language modeling head.")
-class Ovis2_5ForConditionalGeneration(Ovis2_5PreTrainedModel, MultimodalMixin, GenerationMixin):
+class Ovis2_5ForConditionalGeneration(Ovis2_5PreTrainedModel, GenerationMixin):
     """Ovis2.5 multimodal conditional generation model."""
 
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}

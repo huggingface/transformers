@@ -401,7 +401,7 @@ class LlavaOnevisionForConditionalGenerationIntegrationTest(unittest.TestCase):
             torch_device, torch.float16
         )
 
-        video_features = model.get_video_embeddings(inputs.pixel_values_videos).pooler_output
+        video_features = model.get_video_embeds(inputs.pixel_values_videos).pooler_output
         self.assertEqual(video_features.shape[0], (inputs.input_ids == model.config.video_token_id).sum().item())
 
         # verify generation

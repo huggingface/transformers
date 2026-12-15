@@ -33,14 +33,14 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     CausalLMOutputWithPast,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -68,9 +68,9 @@ class Apertus1p5VisionTokenizerEncoderOutput(ModelOutput):
 
 @auto_docstring
 @dataclass
-class Apertus1p5VisionTokenizerModelOutput(BaseModelOutputWithPoolingAndSplitSizes):
+class Apertus1p5VisionTokenizerModelOutput(MultimodalEmbeddingOutput):
     r"""
-    pooler_output (`torch.Tensor` of shape `(num_image_tokens, hidden_size)`):
+    embeds (`torch.Tensor` of shape `(num_image_tokens, hidden_size)`):
         The embedded image tokens of every input image, concatenated.
     image_tokens (`list[torch.LongTensor]`):
         One flat tensor of shared-vocabulary token ids per input image: its `(height // factor) * (width // factor)`
@@ -83,9 +83,9 @@ class Apertus1p5VisionTokenizerModelOutput(BaseModelOutputWithPoolingAndSplitSiz
 
 @auto_docstring
 @dataclass
-class Apertus1p5AudioTokenizerModelOutput(BaseModelOutputWithPoolingAndSplitSizes):
+class Apertus1p5AudioTokenizerModelOutput(MultimodalEmbeddingOutput):
     r"""
-    pooler_output (`torch.Tensor` of shape `(num_audio_tokens, hidden_size)`):
+    embeds (`torch.Tensor` of shape `(num_audio_tokens, hidden_size)`):
         The embedded audio tokens of every input clip, concatenated.
     audio_tokens (`list[torch.LongTensor]`):
         One tensor of `ceil(num_valid_samples / hop_length)` shared-vocabulary token ids per input clip, offset by
@@ -792,7 +792,7 @@ class Apertus1p5TextForCausalLM(Apertus1p5TextPreTrainedModel, GenerationMixin):
 
 
 @auto_docstring
-class Apertus1p5Model(Apertus1p5PreTrainedModel, MultimodalMixin):
+class Apertus1p5Model(Apertus1p5PreTrainedModel):
     def __init__(self, config: Apertus1p5Config):
         super().__init__(config)
         self.language_model = Apertus1p5TextModel(config.text_config)
@@ -823,7 +823,7 @@ class Apertus1p5Model(Apertus1p5PreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Tokenizes images and embeds their token ids with the text embedding layer.")
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_sizes: torch.LongTensor,
@@ -833,7 +833,7 @@ class Apertus1p5Model(Apertus1p5PreTrainedModel, MultimodalMixin):
         image_features = self.get_input_embeddings()(torch.cat(image_tokens))
         split_sizes = torch.tensor([len(tokens) for tokens in image_tokens], device=image_features.device)
         return Apertus1p5VisionTokenizerModelOutput(
-            image_tokens=image_tokens, pooler_output=image_features, split_sizes=split_sizes
+            image_tokens=image_tokens, embeds=image_features, num_tokens=split_sizes
         )
 
     def get_audio_tokens(self, input_values: torch.Tensor, padding_mask: torch.Tensor) -> list[torch.LongTensor]:
@@ -869,7 +869,7 @@ class Apertus1p5Model(Apertus1p5PreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Tokenizes audio and embeds its token ids with the text embedding layer.")
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_values: torch.Tensor,
         padding_mask: torch.Tensor,
@@ -883,7 +883,7 @@ class Apertus1p5Model(Apertus1p5PreTrainedModel, MultimodalMixin):
         audio_features = self.get_input_embeddings()(torch.cat(audio_tokens))
         split_sizes = torch.tensor([len(tokens) for tokens in audio_tokens], device=audio_features.device)
         return Apertus1p5AudioTokenizerModelOutput(
-            audio_tokens=audio_tokens, pooler_output=audio_features, split_sizes=split_sizes
+            audio_tokens=audio_tokens, embeds=audio_features, num_tokens=split_sizes
         )
 
     def get_placeholder_mask(
@@ -964,13 +964,13 @@ class Apertus1p5Model(Apertus1p5PreTrainedModel, MultimodalMixin):
         audio_outputs = None
         image_features = audio_features = None
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(pixel_values, image_sizes, return_dict=True)
+            mm_encoder_outputs["image"] = self.get_image_embeds(pixel_values, image_sizes, return_dict=True)
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
         if input_values is not None:
-            audio_outputs = self.get_audio_embeddings(input_values, padding_mask, return_dict=True)
-            audio_features = audio_outputs.pooler_output
+            audio_outputs = self.get_audio_embeds(input_values, padding_mask, return_dict=True)
+            audio_features = audio_outputs.embeds
 
         if mm_encoder_outputs.get("image") is not None or input_values is not None:
             special_image_mask, special_audio_mask = self.get_placeholder_mask(
@@ -995,7 +995,7 @@ class Apertus1p5Model(Apertus1p5PreTrainedModel, MultimodalMixin):
 
 
 @auto_docstring
-class Apertus1p5ForConditionalGeneration(Apertus1p5PreTrainedModel, MultimodalMixin, GenerationMixin):
+class Apertus1p5ForConditionalGeneration(Apertus1p5PreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

@@ -35,13 +35,13 @@ from ...image_processing_utils import select_best_resolution
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -73,7 +73,7 @@ class Granite4VisionModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -98,7 +98,7 @@ class Granite4VisionCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -109,7 +109,7 @@ class Granite4VisionCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     """
 )
 @dataclass
-class Granite4VisionImageFeaturesOutput(BaseModelOutputWithPoolingAndSplitSizes):
+class Granite4VisionImageFeaturesOutput(MultimodalEmbeddingOutput):
     r"""
     deepstack_features (`list[torch.Tensor]`, *optional*):
         The features the deepstack and spatial projectors add to the decoder layers: one
@@ -745,8 +745,10 @@ def unpad_image(tensor, original_size):
     The Llava-Next model which consists of a vision backbone and a language model without language modeling head.
     """
 )
-class Granite4VisionModel(Granite4VisionPreTrainedModel, MultimodalMixin):
+class Granite4VisionModel(Granite4VisionPreTrainedModel):
     base_model_prefix = "model"
+
+    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
     config: Granite4VisionConfig
 
     def __init__(self, config: Granite4VisionConfig):
@@ -845,7 +847,7 @@ class Granite4VisionModel(Granite4VisionPreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_sizes: torch.Tensor,
@@ -926,7 +928,7 @@ class Granite4VisionModel(Granite4VisionPreTrainedModel, MultimodalMixin):
         return Granite4VisionImageFeaturesOutput(
             deepstack_features=all_features,
             hidden_states=vision_outputs.hidden_states,
-            split_sizes=split_sizes,
+            num_tokens=split_sizes,
         )
 
     def get_placeholder_mask(
@@ -989,7 +991,7 @@ class Granite4VisionModel(Granite4VisionPreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values,
                 image_sizes,
                 vision_feature_layer=vision_feature_layer,
@@ -1045,7 +1047,7 @@ class Granite4VisionModel(Granite4VisionPreTrainedModel, MultimodalMixin):
     The LLAVA-NeXT model which consists of a vision backbone and a language model.
     """
 )
-class Granite4VisionForConditionalGeneration(Granite4VisionPreTrainedModel, MultimodalMixin, GenerationMixin):
+class Granite4VisionForConditionalGeneration(Granite4VisionPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

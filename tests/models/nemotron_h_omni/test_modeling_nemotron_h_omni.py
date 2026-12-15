@@ -469,7 +469,7 @@ class NemotronHOmniVision2TextModelTest(NemotronHOmniModelTestMixin, VLMModelTes
             with torch.no_grad():
                 logits = model(input_ids=input_ids, pixel_values_videos=pixel_values_videos).logits
                 # as in `generate()`, which passes precomputed features
-                video_features = model.get_video_embeddings(pixel_values_videos, return_dict=True)
+                video_features = model.get_video_embeds(pixel_values_videos, return_dict=True)
                 logits_from_features = model(input_ids=input_ids, mm_encoder_outputs={"video": video_features}).logits
                 logits_from_frames = model(input_ids=input_ids, pixel_values_videos=frames).logits
 

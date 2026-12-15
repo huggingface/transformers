@@ -26,10 +26,9 @@ from ...image_processing_utils import BatchFeature
 from ...image_utils import (
     ImageInput,
 )
-from ...modeling_multimodal_utils import MultimodalMixin
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
+    MultimodalEmbeddingOutput,
     Seq2SeqLMOutput,
     Seq2SeqModelOutput,
 )
@@ -349,7 +348,7 @@ class PPFormulaNetTextModel(MBartDecoder):
         super().__init__(config)
 
 
-class PPFormulaNetModel(PPFormulaNetPreTrainedModel, MultimodalMixin):
+class PPFormulaNetModel(PPFormulaNetPreTrainedModel):
     def __init__(self, config: PPFormulaNetConfig):
         super().__init__(config)
 
@@ -360,14 +359,19 @@ class PPFormulaNetModel(PPFormulaNetPreTrainedModel, MultimodalMixin):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Encodes images into the features the decoder cross-attends to.")
-    def get_image_embeddings(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         image_outputs = self.encoder(pixel_values=pixel_values, **kwargs)
         features = image_outputs.pooler_output
         split_sizes = torch.full(features.shape[:1], features.shape[1], device=features.device)
-        image_outputs.pooler_output = features.flatten(0, 1)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        return MultimodalEmbeddingOutput(
+            embeds=features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring

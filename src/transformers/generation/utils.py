@@ -20,7 +20,6 @@ import warnings
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 import torch
@@ -46,7 +45,8 @@ from ..dynamic_module_utils import (
 )
 from ..integrations.deepspeed import is_deepspeed_zero3_enabled
 from ..masking_utils import create_masks_for_generate
-from ..modeling_multimodal_utils import map_features, placeholder_features
+from ..modeling_multimodal_utils import map_features, merge_modality_outputs, placeholder_features
+from ..modeling_outputs import MultimodalEmbeddingOutput
 from ..pytorch_utils import move_to_device
 from ..tokenization_python import ExtensionsTrie
 from ..utils import (
@@ -1063,7 +1063,7 @@ class GenerationMixin(ContinuousMixin):
         model_kwargs.setdefault("mm_encoder_outputs", {})
         keys_to_pop = set()
         for modality in ["image", "video"]:
-            encoder_fn = getattr(self.base_model, f"get_{modality}_embeddings", None)
+            encoder_fn = getattr(self.base_model, f"get_{modality}_embeds", None)
             if modality in self.input_modalities and encoder_fn is not None:
                 encoder_kwargs = {
                     key: model_kwargs[key]
@@ -1159,17 +1159,6 @@ class GenerationMixin(ContinuousMixin):
         expand_size: int = 1,
         inputs_embeds: torch.LongTensor | None = None,
     ) -> dict[str, dict]:
-        def repeat_tensor_or_list(inputs: list | torch.Tensor, repeat_times: int):
-            # Tensor of size [bs, seqlen, dim] where `bs` is number of images in this text sample
-            # Each text can have 1+ images associated with it
-            # Each expanded text sample needs the whole image group: [A, B] -> [A, B, A, B].
-            # Interleaving individual images would give [A, A, B, B] and break the placeholder order.
-            if isinstance(inputs, torch.Tensor):
-                return inputs.repeat((repeat_times,) + (1,) * (inputs.ndim - 1))
-            else:
-                # List of `bs` length where each entry is a tensor (seqlen, dim) is also repeat interleaved
-                return list(inputs) * repeat_times
-
         def repeat_groups(counts: torch.LongTensor, total: int) -> torch.LongTensor:
             # Index repeating each group of `counts` contiguous entries `expand_size` times in a row, without a host
             # sync, as `input_ids.repeat_interleave` repeats each sample's row
@@ -1180,24 +1169,24 @@ class GenerationMixin(ContinuousMixin):
             offset = torch.arange(total * expand_size, device=counts.device) - (sizes.cumsum(0) - sizes)[group]
             return (counts.cumsum(0) - counts)[group] + offset % counts[group]
 
-        # Our own dict and outputs, as they may be the user's
+        # Our own dict and outputs, as they may be the user's. Per-item outputs are merged into `embeds` first
         mm_encoder_output = dict(mm_encoder_output)
         for modality in ["image", "video"]:
             modality_outputs = mm_encoder_output.get(modality)
             if modality_outputs is None:
                 continue
-            modality_outputs = mm_encoder_output[modality] = copy.copy(modality_outputs)
-            features = placeholder_features(modality_outputs)
-            is_flat = isinstance(features, torch.Tensor) and getattr(modality_outputs, "split_sizes", None) is not None
-            if not is_flat and isinstance(features, torch.Tensor) and features.ndim == 2:
-                raise ValueError(
-                    f"The flat {modality} features of `mm_encoder_outputs` need their `split_sizes`, as returned by "
-                    f"`get_{modality}_embeddings`."
+            merged_outputs = merge_modality_outputs(modality_outputs)
+            if merged_outputs is not modality_outputs:
+                logger.warning_once(
+                    f"Passing per-item `mm_encoder_outputs['{modality}']` (from `get_{modality}_features`) to `generate` "
+                    f"is deprecated and will be removed in v5.40: pass the outputs of `get_{modality}_embeds`."
                 )
-            if not is_flat and getattr(modality_outputs, "pooler_output", None) is None:
+            modality_outputs = mm_encoder_output[modality] = copy.copy(merged_outputs)
+            features = placeholder_features(modality_outputs)
+            if features is None:
                 continue
 
-            # 1. compute cumulative number of placeholder tokens per sample and per each encoded mm-data
+            # Each sample's rows are contiguous: count them from its placeholder tokens, and repeat them with one gather
             token_id = self._modality_token_id(modality)
             if (input_ids is None or input_ids.numel() == 0) and inputs_embeds is not None:
                 special_image_mask = inputs_embeds == self.get_input_embeddings()(
@@ -1206,62 +1195,19 @@ class GenerationMixin(ContinuousMixin):
                 num_image_tokens_in_text = special_image_mask.all(-1).sum(-1)
             else:
                 num_image_tokens_in_text = (input_ids == token_id).sum(-1)
+            # The encoder may sit on another device than the text (`device_map`)
+            num_image_tokens_in_text = num_image_tokens_in_text.to(features.device)
+            rows = repeat_groups(num_image_tokens_in_text, features.shape[0])
+            map_features(modality_outputs, lambda features: features[rows.to(features.device)])
 
-            # Flat outputs from `get_*_embeddings`: each sample's rows are contiguous, one gather repeats them
-            if is_flat:
-                # The encoder may sit on another device than the text (`device_map`)
-                num_image_tokens_in_text = num_image_tokens_in_text.to(features.device)
-                rows = repeat_groups(num_image_tokens_in_text, features.shape[0])
-                map_features(modality_outputs, lambda features: features[rows.to(features.device)])
-                # The items follow their rows: find each item's sample from where its rows start, then repeat them
-                split_sizes = modality_outputs.split_sizes.to(features.device)
-                item_start = split_sizes.cumsum(0) - split_sizes
-                item_sample = torch.searchsorted(num_image_tokens_in_text.cumsum(0), item_start, right=True)
-                items_per_sample = torch.zeros_like(num_image_tokens_in_text).scatter_add_(
-                    0, item_sample, torch.ones_like(item_sample)
-                )
-                modality_outputs.split_sizes = split_sizes[repeat_groups(items_per_sample, len(split_sizes))]
-                continue
-
-            # Per-item outputs, passed by users: from `get_*_features` (deprecated, they keep their `split_sizes`) or
-            # their own encoder
-            if getattr(modality_outputs, "split_sizes", None) is not None:
-                logger.warning_once(
-                    f"Passing per-item `mm_encoder_outputs['{modality}']` (from `get_{modality}_features`) to `generate` "
-                    f"is deprecated and will be removed in v5.29: pass the flat outputs of `get_{modality}_embeddings`."
-                )
-            num_image_tokens_in_vision = [len(out) for out in modality_outputs.pooler_output]
-            num_image_tokens_in_text = list(accumulate(num_image_tokens_in_text))
-            num_image_tokens_in_vision = list(accumulate(num_image_tokens_in_vision))
-
-            # 2. Find offsets to split encoder output into separate groups per text. In a single batch
-            # we might get a text with single image and another with two images, so the most reliable
-            # way to split dynamic-sized images is by checking number of placeholders and encoder output lengths!
-            offsets = [0] + [
-                i + 1 for i, num in enumerate(num_image_tokens_in_vision) if num in num_image_tokens_in_text
-            ]
-            is_split_images = not isinstance(modality_outputs.pooler_output, torch.Tensor)
-            modality_outputs.pooler_output = [
-                out
-                for start, end in zip(offsets[:-1], offsets[1:])
-                for out in repeat_tensor_or_list(modality_outputs.pooler_output[start:end], expand_size)
-            ]
-
-            # 3. if `pooler_output` was a tensor, cat it back to follow model expectations
-            if not is_split_images:
-                modality_outputs.pooler_output = torch.stack(modality_outputs.pooler_output, dim=0)
-
-            # 4. If there are deepstack features, expand them as well: per layer, each feature is a `list[torch.Tensor]`
-            if getattr(modality_outputs, "deepstack_features", None) is not None:
-                # Each deepstack feat is `(total_image_len, dim)` tensor
-                modality_outputs.deepstack_features = [
-                    [
-                        expanded_feats
-                        for start, end in zip(offsets[:-1], offsets[1:])
-                        for expanded_feats in repeat_tensor_or_list(feature_list[start:end], expand_size)
-                    ]
-                    for feature_list in modality_outputs.deepstack_features
-                ]
+            # The items follow their rows: find each item's sample from where its rows start, then repeat them
+            num_tokens = modality_outputs.num_tokens.to(features.device)
+            item_start = num_tokens.cumsum(0) - num_tokens
+            item_sample = torch.searchsorted(num_image_tokens_in_text.cumsum(0), item_start, right=True)
+            items_per_sample = torch.zeros_like(num_image_tokens_in_text).scatter_add_(
+                0, item_sample, torch.ones_like(item_sample)
+            )
+            modality_outputs.num_tokens = num_tokens[repeat_groups(items_per_sample, len(num_tokens))]
 
         return mm_encoder_output
 
@@ -4489,26 +4435,21 @@ class GenerationMixin(ContinuousMixin):
             return outputs
 
 
-def _slice_mm_encoder_output(output: ModelOutput, rows: torch.LongTensor) -> ModelOutput:
+def _slice_mm_encoder_output(output: ModelOutput, rows: torch.LongTensor) -> MultimodalEmbeddingOutput:
     """
-    Keeps the given rows of the flattened `(num_placeholder_tokens, hidden_size)` features of a pre-encoded multimodal
-    output, in the container type the model expects: a single-item list, a flat tensor, or a tensor with a batch of one.
-    Only the pooled and deepstack features are kept, as those are what the models read from pre-encoded outputs.
+    Keeps the given rows of the `(num_placeholder_tokens, hidden_size)` embeddings of a pre-encoded multimodal output,
+    as one item. Only the embeddings and deepstack features are kept, as those are what the models read from
+    pre-encoded outputs.
     """
-
-    def slice_features(features):
-        if isinstance(features, torch.Tensor):
-            rows_features = features.reshape(-1, features.shape[-1])[rows]
-            return rows_features if features.ndim == 2 else rows_features.unsqueeze(0)
-        return [torch.cat([feature.reshape(-1, feature.shape[-1]) for feature in features])[rows]]
-
-    sliced = {"pooler_output": slice_features(output["pooler_output"])}
-    deepstack_features = output.get("deepstack_features")
+    output = merge_modality_outputs(output)
+    sliced = {"num_tokens": rows.new_tensor([len(rows)])}
+    if output.embeds is not None:
+        sliced["embeds"] = output.embeds[rows.to(output.embeds.device)]
+    deepstack_features = getattr(output, "deepstack_features", None)
     if deepstack_features is not None:
-        if isinstance(deepstack_features[0][0], torch.Tensor):
-            deepstack_features = [slice_features(layer_features) for layer_features in deepstack_features]
-        sliced["deepstack_features"] = deepstack_features
-    return type(output)(**sliced)
+        sliced["deepstack_features"] = [features[rows.to(features.device)] for features in deepstack_features]
+    output_class = type(output) if isinstance(output, MultimodalEmbeddingOutput) else MultimodalEmbeddingOutput
+    return output_class(**sliced)
 
 
 def _speculative_sampling(

@@ -40,7 +40,7 @@ from ...masking_utils import (
     create_sliding_window_causal_mask,
     or_masks,
 )
-from ...modeling_multimodal_utils import MultimodalMixin
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import MultiModalData, ProcessorMixin, Unpack
@@ -1205,7 +1205,9 @@ class UnlimitedOcrModel(DeepseekOcr2Model):
         )
         self.image_newline = nn.Parameter(torch.empty(config.text_config.hidden_size))
 
-    def get_image_embeddings(
+    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         pixel_values_local: torch.Tensor | None = None,
@@ -1268,8 +1270,8 @@ class UnlimitedOcrModel(DeepseekOcr2Model):
 
         return UnlimitedOcrModelOutputWithPooling(
             last_hidden_state=global_vision_outputs.last_hidden_state,
-            pooler_output=torch.cat(all_features, dim=0),
-            split_sizes=torch.tensor([len(features) for features in all_features], device=all_features[0].device),
+            embeds=torch.cat(all_features, dim=0),
+            num_tokens=torch.tensor([len(features) for features in all_features], device=all_features[0].device),
             hidden_states=global_vision_outputs.hidden_states,
             attentions=global_vision_outputs.attentions,
             **local_outputs,
@@ -1307,12 +1309,12 @@ class UnlimitedOcrModel(DeepseekOcr2Model):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, pixel_values_local, num_local_patches, patches_grid, return_dict=True
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(input_ids, inputs_embeds, image_features)
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
 
@@ -1332,7 +1334,7 @@ class UnlimitedOcrModel(DeepseekOcr2Model):
 # Cannot inherit from XYZForConditionalGeneration as this results in MRO clashes between GenerationMixin
 # and UnlimitedOcrGenerationMixin. Cannot change the inheritance order as this breaks modular generation.
 @auto_docstring
-class UnlimitedOcrForConditionalGeneration(UnlimitedOcrPreTrainedModel, MultimodalMixin, UnlimitedOcrGenerationMixin):
+class UnlimitedOcrForConditionalGeneration(UnlimitedOcrPreTrainedModel, UnlimitedOcrGenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

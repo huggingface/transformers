@@ -21,11 +21,12 @@ import torch.nn.functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -206,18 +207,20 @@ class VibeVoiceModel(VoxtralModel):
         self.latent_bias_factor = nn.Parameter(torch.tensor(0.0))
         self.post_init()
 
+    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+
     @can_return_tuple
     @auto_docstring(
         custom_intro="This method is used to get the audio embeddings (that replace placeholder audio tokens in the "
         "input sequence) and the acoustic features (used as diffusion target) from the input audio waveform."
     )
-    def get_audio_embeddings(
+    def get_audio_embeds(
         self,
         input_values: torch.Tensor,
         padding_mask: torch.Tensor,
         sample: bool = True,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_values (`torch.Tensor`):
             Float values of (normalized) audio waveform.
@@ -244,10 +247,10 @@ class VibeVoiceModel(VoxtralModel):
 
         pooler_output = self.multi_modal_projector(acoustic_features)
         pooler_output = pooler_output[padding_mask]
-        return BaseModelOutputWithPoolingAndSplitSizes(
+        return MultimodalEmbeddingOutput(
             last_hidden_state=acoustic_features[padding_mask],
-            pooler_output=pooler_output,
-            split_sizes=num_audio_tokens,
+            embeds=pooler_output,
+            num_tokens=num_audio_tokens,
         )
 
     def forward(
@@ -272,8 +275,8 @@ class VibeVoiceModel(VoxtralModel):
 
         audio_outputs = None
         if input_values is not None:
-            audio_outputs = self.get_audio_embeddings(input_values, padding_mask, sample=sample)
-            audio_embeds = audio_outputs.pooler_output
+            audio_outputs = self.get_audio_embeds(input_values, padding_mask, sample=sample)
+            audio_embeds = audio_outputs.embeds
 
             # Replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(

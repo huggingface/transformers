@@ -32,13 +32,13 @@ from ...generation import GenerationConfig, GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import MultimodalMixin, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
-    BaseModelOutputWithPoolingAndSplitSizes,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -384,7 +384,7 @@ class SmolVLMBaseModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -428,7 +428,9 @@ class SmolVLMConnector(nn.Module):
     SmolVLM model consisting of a SIGLIP vision encoder and Llama3 language decoder
     """
 )
-class SmolVLMModel(SmolVLMPreTrainedModel, MultimodalMixin):
+class SmolVLMModel(SmolVLMPreTrainedModel):
+    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+
     def __init__(self, config: SmolVLMConfig):
         super().__init__(config)
         self.padding_idx = self.config.text_config.pad_token_id
@@ -455,12 +457,12 @@ class SmolVLMModel(SmolVLMPreTrainedModel, MultimodalMixin):
     @auto_docstring(
         custom_intro="Encodes images into continuous embeddings that can be forwarded to the language model."
     )
-    def get_image_embeddings(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         pixel_attention_mask: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
             The tensors corresponding to the input images.
@@ -474,6 +476,7 @@ class SmolVLMModel(SmolVLMPreTrainedModel, MultimodalMixin):
         # Remove padding images - padding images are full 0.
         nb_values_per_image = pixel_values.shape[1:].numel()
         real_images_inds = (pixel_values == 0.0).sum(dim=(-1, -2, -3)) != nb_values_per_image
+        num_real_images_per_batch = real_images_inds.view(batch_size, num_images).sum(dim=1)
 
         # If no images, leave one empty image.
         real_images_inds[0] |= ~torch.any(real_images_inds)
@@ -503,9 +506,15 @@ class SmolVLMModel(SmolVLMPreTrainedModel, MultimodalMixin):
 
         # Modality projection & resampling
         image_features = self.connector(image_hidden_states)
-        split_sizes = torch.full(image_features.shape[:1], image_features.shape[1], device=image_features.device)
-        image_outputs.pooler_output = image_features.flatten(0, 1)
-        return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
+        # One item per sample: its images' rows
+        split_sizes = num_real_images_per_batch * image_features.shape[1]
+        return MultimodalEmbeddingOutput(
+            embeds=image_features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     @merge_with_config_defaults
     @can_return_tuple
@@ -554,10 +563,10 @@ class SmolVLMModel(SmolVLMPreTrainedModel, MultimodalMixin):
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if (isinstance(mm_encoder_outputs, dict) and mm_encoder_outputs.get("image")) or pixel_values is not None:
             if mm_encoder_outputs.get("image") is None:
-                mm_encoder_outputs["image"] = self.get_image_embeddings(
+                mm_encoder_outputs["image"] = self.get_image_embeds(
                     pixel_values, pixel_attention_mask, return_dict=True
                 )
-            image_hidden_states = mm_encoder_outputs["image"].pooler_output
+            image_hidden_states = mm_encoder_outputs["image"].embeds
         elif isinstance(mm_encoder_outputs, torch.Tensor):
             logger.warning(
                 "Passing `mm_encoder_outputs` (prev `image_hidden_states`) as a single tensor for pooled outputs "
@@ -618,7 +627,7 @@ class SmolVLMCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -628,7 +637,7 @@ class SmolVLMCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     The SmolVLM Model with a language modeling head. It is made up a SigLIP vision encoder, with a language modeling head on top.
     """
 )
-class SmolVLMForConditionalGeneration(SmolVLMPreTrainedModel, MultimodalMixin, GenerationMixin):
+class SmolVLMForConditionalGeneration(SmolVLMPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.text_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 
