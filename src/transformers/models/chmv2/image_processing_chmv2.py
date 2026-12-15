@@ -20,7 +20,6 @@
 
 import math
 from collections.abc import Iterable
-from typing import Union
 
 import torch
 import torch.nn.functional as F
@@ -149,7 +148,7 @@ class CHMv2ImageProcessor(TorchvisionBackend):
         do_convert_rgb: bool,
         input_data_format: ChannelDimension,
         return_tensors: str | TensorType | None,
-        device: Union[str, "torch.device"] | None = None,
+        device: str | "torch.device" | None = None,
         depth_maps: ImageInput | None = None,
         **kwargs,
     ) -> BatchFeature:
