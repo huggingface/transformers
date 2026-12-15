@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -567,9 +568,7 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
         self.assertEqual(generate.call_args.kwargs["max_new_tokens"], 3)
         self.assertNotIn("num_beams", generate.call_args.kwargs)
 
-    @require_torch
-    def test_cohere_asr_v2_builds_decoder_prompts_for_batched_chunks(self):
-        # Audio longer than a chunk is split by the processor, and every chunk needs its own decoder prompt
+    def _get_tiny_cohere_asr_v2(self):
         processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-processor-cohere-transcribe-2.0")
         processor.feature_extractor.max_audio_clip_s = 0.25
         processor.feature_extractor.overlap_chunk_second = 0.05
@@ -613,11 +612,16 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
             },
         )
         model = CohereAsrV2ForConditionalGeneration(config)
+        return processor, model
 
+    @require_torch
+    def test_cohere_asr_v2_builds_decoder_prompts_for_batched_chunks(self):
+        # Audio longer than a chunk is split by the processor, and every chunk needs its own decoder prompt
+        processor, model = self._get_tiny_cohere_asr_v2()
         speech_recognizer = pipeline(
             "automatic-speech-recognition",
             model=model,
-            tokenizer=tokenizer,
+            tokenizer=processor.tokenizer,
             feature_extractor=processor.feature_extractor,
             processor=processor,
             language="en",
@@ -635,6 +639,24 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
         self.assertGreater(len(prompts), len(audio))
         self.assertEqual(len(outputs), len(audio))
         self.assertTrue(all(isinstance(output["text"], str) for output in outputs))
+
+    @require_torch
+    def test_cohere_asr_v2_save_and_reload_pipeline(self):
+        # The processor builds the decoder prompt, so it has to be saved with the pipeline
+        processor, model = self._get_tiny_cohere_asr_v2()
+        speech_recognizer = pipeline(
+            "automatic-speech-recognition",
+            model=model,
+            tokenizer=processor.tokenizer,
+            feature_extractor=processor.feature_extractor,
+            processor=processor,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            speech_recognizer.save_pretrained(directory)
+            reloaded = pipeline("automatic-speech-recognition", model=directory)
+
+        self.assertIsNotNone(reloaded.processor)
 
     @require_torch
     def test_return_timestamps_in_init(self):
