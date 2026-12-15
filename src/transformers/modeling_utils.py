@@ -3927,16 +3927,26 @@ class PreTrainedModel(
             )
             try:
                 kernelize(self, device_map=device_map)
-            except (ValueError, httpx.HTTPError) as e:
-                # kernels wraps the Hub error in a ValueError when its publisher check fails
-                error = e
-                if not isinstance(e, httpx.HTTPError) and isinstance(e.__cause__, httpx.HTTPError):
-                    error = e.__cause__
-                if not (isinstance(error, httpx.HTTPError) or local_files_only or is_offline_mode()):
-                    raise e
+            # Before ValueError: some Hub errors, like BadRequestError, are also ValueErrors
+            except httpx.HTTPError as e:
                 logger.warning_once(
-                    f"Failed to load the hub kernels, falling back to the reference PyTorch implementation: {error}"
+                    f"Hub error while loading the hub kernels, falling back to the reference PyTorch implementation: {e}"
                 )
+                self.reset_kernels()
+            except ValueError as e:
+                # kernels wraps the Hub error in a ValueError when its publisher check fails
+                if isinstance(e.__cause__, httpx.HTTPError):
+                    logger.warning_once(
+                        "Hub error while loading the hub kernels, falling back to the reference PyTorch implementation: "
+                        f"{e.__cause__}"
+                    )
+                elif local_files_only or is_offline_mode():
+                    logger.warning_once(
+                        f"Failed to load the hub kernels in offline mode, falling back to the reference PyTorch "
+                        f"implementation: {e}"
+                    )
+                else:
+                    raise e
                 self.reset_kernels()
         else:
             # Reset kernelization
