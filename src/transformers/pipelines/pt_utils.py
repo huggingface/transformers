@@ -61,8 +61,9 @@ class PipelineIterator(IterableDataset):
         self._loader_batch_data = None
 
     def __len__(self):
-        if self.loader_batch_size is not None and isinstance(self.loader, DataLoader):
-            # The loader yields batches, but they are unrolled here into one item each
+        if isinstance(self.loader, DataLoader):
+            # One output per dataset item at any batch size. Calling `len()` on the `DataLoader` would count
+            # batches, and makes torch warn when a chunk pipeline's dataset yields more items than its length.
             return len(self.loader.dataset)
         return len(self.loader)
 
