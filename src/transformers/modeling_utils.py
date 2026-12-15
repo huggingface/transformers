@@ -4235,6 +4235,7 @@ class PreTrainedModel(
         kernel_config = kwargs.pop("kernel_config", None)
         kernels_mode = kwargs.pop("kernels_mode", None)
         key_mapping = kwargs.pop("key_mapping", None)
+        experts_offload_reader = kwargs.pop("experts_offload_reader", None)
 
         # Not used anymore -- remove them from the kwargs
         for name in ["mirror", "_fast_init", "low_cpu_mem_usage", "from_tf", "from_flax", "offload_state_dict"]:
@@ -4477,7 +4478,9 @@ class PreTrainedModel(
             budget = next((memory[k] for k in (str(device), device.type, device.index or 0) if k in memory), None)
             if budget is None:
                 raise ValueError('Streamed experts need a device budget, e.g. `max_memory={"mps": "20GiB"}`')
-            apply_experts_offload(model, offloaded_experts, device, convert_file_size_to_int(budget))
+            apply_experts_offload(
+                model, offloaded_experts, device, convert_file_size_to_int(budget), reader=experts_offload_reader
+            )
 
         # Prepare the full device map
         if device_map is not None:

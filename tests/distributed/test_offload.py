@@ -11,8 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 import tempfile
 import unittest
+
+import safetensors
 
 from transformers import MetalConfig, Qwen3MoeConfig, Qwen3MoeForCausalLM
 from transformers.testing_utils import (
@@ -66,6 +69,31 @@ class ExpertsOffloadTest(unittest.TestCase):
             **kwargs,
         )
         return model, model._experts_offload
+
+    @unittest.skipUnless(hasattr(os, "preadv"), "the spy reads through os.preadv")
+    def test_generic_reads_flow_through_the_reader(self):
+        # the CPU/MPS generic path (`_read`) hands plain stacked rows to the pluggable reader
+        from transformers.distributed.offload import PreadvReader, ReadRow
+
+        class SpyReader(PreadvReader):
+            def __init__(self):
+                super().__init__()
+                self.seen = []
+
+            def read_rows(self, rows):
+                self.seen += rows
+                super().read_rows(rows)
+
+        with tempfile.TemporaryDirectory() as path:
+            self.model.save_pretrained(path, save_original_format=False)
+            spy = SpyReader()
+            model, store = self.load(path, 5, experts_offload_reader=spy)
+            torch.testing.assert_close(self.generate(model), self.expected)
+            self.assertTrue(spy.seen)
+            self.assertTrue(all(isinstance(r, ReadRow) for r in spy.seen))
+            banks = {key for reader in store.readers.values() for r in reader for *_, key in r.banks}
+            self.assertEqual({r.name for r in spy.seen}, banks)  # every bank row went through the seam
+            self.assertGreater(spy.read_bytes, 0)
 
     def test_matches_eager_for_every_cache_size_and_lookahead(self):
         with tempfile.TemporaryDirectory() as path:
@@ -124,6 +152,84 @@ class ExpertsOffloadTest(unittest.TestCase):
             model, store = self.load(path, 5)
             torch.testing.assert_close(self.generate(model), self.expected)
             self.assertGreater(store.hits, 0)
+
+
+@require_torch
+class ExpertRowReaderTest(unittest.TestCase):
+    """The pluggable disk row-reader seam (for the fast safetensors reader): default `PreadvReader`."""
+
+    @unittest.skipUnless(hasattr(os, "preadv"), "os.preadv is POSIX only")
+    def test_preadv_reader_moves_rows_into_destinations(self):
+        import os
+
+        from transformers.distributed.offload import PreadvReader, ReadRow
+
+        data = bytes(range(64))
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data)
+            path = f.name
+        try:
+            reader = PreadvReader()
+            row2 = torch.empty(8, dtype=torch.uint8)
+            row0 = torch.empty(8, dtype=torch.uint8)
+            # fills arbitrary destination addresses (here torch buffers' data_ptr), batched in one call
+            reader.read_rows(
+                [
+                    ReadRow(path, "bank", 2, row2, 16, 8, row2.data_ptr()),
+                    ReadRow(path, "bank", 0, row0, 0, 8, row0.data_ptr()),
+                ]
+            )
+            self.assertEqual(bytes(row2.tolist()), data[16:24])
+            self.assertEqual(bytes(row0.tolist()), data[0:8])
+            self.assertEqual(reader.read_calls, 1)
+            self.assertEqual(reader.read_bytes, 16)
+            scratch = torch.empty(8, dtype=torch.uint8)  # bound: its data_ptr must outlive the read
+            with self.assertRaises(OSError):  # only 4 bytes past offset 60
+                reader.read_rows([ReadRow(path, "bank", 7, scratch, 60, 8, scratch.data_ptr())])
+        finally:
+            os.unlink(path)
+
+    def test_store_defaults_per_os_and_accepts_a_custom_reader(self):
+        # POSIX defaults to PreadvReader; Windows (no preadv) defaults to the safetensors glue; a
+        # reader= implementing ExpertRowReader overrides either everywhere.
+        import os
+
+        from transformers.distributed.offload import ExpertRowReader, ExpertsOffloadStore, PreadvReader
+
+        expected = PreadvReader if hasattr(os, "preadv") else None  # SafetensorsReader when safetensors ships #998
+        if expected is not None:
+            self.assertIsInstance(ExpertsOffloadStore("cpu", cache_bytes=1 << 20).reader, expected)
+
+        class CustomReader(ExpertRowReader):
+            def read_rows(self, rows):
+                pass
+
+        spy = CustomReader()
+        self.assertIs(ExpertsOffloadStore("cpu", cache_bytes=1 << 20, reader=spy).reader, spy)
+
+    @unittest.skipUnless(
+        hasattr(safetensors, "Reader") and hasattr(safetensors.Reader, "read_many"),
+        "safetensors' tensor-level Reader (safetensors#998) not installed",
+    )
+    def test_safetensors_reader_glue_lands_rows_in_slot_views(self):
+        from transformers.distributed.offload import ReadRow, SafetensorsReader
+
+        bank = torch.arange(8 * 4, dtype=torch.float32).reshape(8, 4)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "model.safetensors")
+            save_file({"bank": bank}, path)
+            reader = SafetensorsReader()
+            slots = {e: torch.zeros(1, 4, dtype=torch.float32) for e in (5, 1)}
+            reader.read_rows(
+                [
+                    ReadRow(path, "bank", e, slot, 0, slot.nbytes, slot.data_ptr())  # offsets unused by the glue
+                    for e, slot in slots.items()
+                ]
+            )
+            torch.testing.assert_close(slots[5], bank[5:6])
+            torch.testing.assert_close(slots[1], bank[1:2])
+            self.assertEqual(reader.read_calls, 1)
+            self.assertEqual(reader.read_bytes, 32)
 
 
 @require_torch_mps
