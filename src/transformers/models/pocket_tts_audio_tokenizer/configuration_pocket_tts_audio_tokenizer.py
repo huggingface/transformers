@@ -130,7 +130,7 @@ class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
 
     latent_stride: int = positive_int_field(default=16)
     latent_dim: int = positive_int_field(default=32)
-    upsample_hidden_size: int | None = None
+    upsample_hidden_size: int | None = positive_int_field(default=None)
 
     def __post_init__(self, **kwargs):
         self.upsampling_ratios = self.upsampling_ratios if self.upsampling_ratios else [6, 5, 4]

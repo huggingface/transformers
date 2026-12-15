@@ -110,7 +110,7 @@ class PocketTTSAudioTokenizerConfig(MimiConfig):
 
     latent_stride: int = positive_int_field(default=16)
     latent_dim: int = positive_int_field(default=32)
-    upsample_hidden_size: int | None = None
+    upsample_hidden_size: int | None = positive_int_field(default=None)
     audio_channels: int = mono(default=1)
     num_hidden_layers: int = positive_int_field(default=2)
     hidden_act: str = activation_fn_key(default="gelu_pytorch_tanh")
