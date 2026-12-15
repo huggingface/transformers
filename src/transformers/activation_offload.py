@@ -35,7 +35,6 @@ autograd graph retains each layer's outputs, so moving the inputs off the device
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from typing import Optional
 
 import torch
 
@@ -76,8 +75,8 @@ class _Slot:
         self.dtype = tensor.dtype
         self.shape = tensor.shape
         self.nbytes = tensor.numel() * tensor.element_size()
-        self.device_tensor: Optional[torch.Tensor] = tensor
-        self.host: Optional[torch.Tensor] = None
+        self.device_tensor: torch.Tensor | None = tensor
+        self.host: torch.Tensor | None = None
         self.offloaded = False
         self.to_host = None
         self.to_device = None

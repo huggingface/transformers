@@ -3165,8 +3165,9 @@ class PreTrainedModel(
             activation_checkpointing_kwargs = {"use_reentrant": False}
 
         # With no accelerator, activations already live on the host.
-        if offload and get_current_accelerator() is not None:
-            manager = self._enable_activation_offload()
+        accelerator = get_current_accelerator() if offload else None
+        if accelerator is not None:
+            manager = self._enable_activation_offload(accelerator.type)
 
             def checkpoint_func(function, *args, **kwargs):
                 with manager.hooks_ctx():
@@ -3262,7 +3263,7 @@ class PreTrainedModel(
                 " `gradient_checkpointing` to modules of the model that uses checkpointing."
             )
 
-    def _enable_activation_offload(self) -> ActivationOffloadManager:
+    def _enable_activation_offload(self, device_type: str) -> ActivationOffloadManager:
         """Attach one activation-offload manager to this model and return it.
 
         The manager's slot order spans every checkpointed layer, so there is one per model rather than one per
@@ -3270,7 +3271,7 @@ class PreTrainedModel(
         pre-hook registered here clears them at the start of the next forward.
         """
         self._disable_activation_offload()
-        manager = ActivationOffloadManager(get_current_accelerator().type)
+        manager = ActivationOffloadManager(device_type)
 
         def reset_offload_slots(module, args):
             manager.reset_pending()
