@@ -1022,13 +1022,13 @@ class TestKernelMappingDeviceFiltering(TestCasePlus):
 
     def test_parameterless_module_uses_its_device(self):
         model = torch.nn.ModuleList([torch.nn.Identity()]).eval()
-        model.device = torch.device("cuda")
-        backend = get_device_type(model.device)
-        kernel_config = KernelConfig({"RMSNorm": {backend: "kernels-community/liger-kernels:LigerRMSNorm"}})
+        model.device = MagicMock(type="cuda")
+        kernel_config = KernelConfig({"RMSNorm": {"cuda": "kernels-community/liger-kernels:LigerRMSNorm"}})
 
-        kernel_config.create_compatible_mapping(model)
+        with patch("transformers.utils.import_utils.is_rocm_platform", return_value=False):
+            kernel_config.create_compatible_mapping(model)
 
-        self.assertIn(Mode.INFERENCE, kernel_config.kernel_mapping["RMSNorm"][backend])
+        self.assertIn(Mode.INFERENCE, kernel_config.kernel_mapping["RMSNorm"]["cuda"])
 
     @parameterized.expand([("cuda",), ("rocm",)])
     def test_multi_device_mapping_filters_correctly(self, backend):

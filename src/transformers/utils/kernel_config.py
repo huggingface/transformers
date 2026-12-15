@@ -21,7 +21,7 @@ KERNELS_SUPPORTED_DEVICE_TYPES = ["cuda", "rocm", "xpu", "npu", "neuron", "tpu",
 
 def infer_device(model):
     """
-    Infers the device type from the first parameter or from `model.device` for parameterless modules.
+    Infers the device type from the model's first parameter or its `device` attribute.
 
     Args:
         model: The model instance.
@@ -29,17 +29,23 @@ def infer_device(model):
     Returns:
         The device type.
     """
+    # Option 1: Infer from the model's parameters
     param = next(model.parameters(), None)
+    device = None
     if param is not None:
-        return get_device_type(param.device)
+        device = param.device
 
-    try:
-        device = getattr(model, "device", None)
-    except StopIteration:
-        # PreTrainedModel.device also looks up the first parameter.
-        device = None
+    # Option 2: Infer from the model's device attribute
+    if device is None:
+        try:
+            device = getattr(model, "device", None)
+        except StopIteration:
+            # PreTrainedModel.device iterates through params
+            device = None
+
     if device is None:
         raise ValueError("Cannot determine model device. Set `model.device` for parameterless modules.")
+
     return get_device_type(device)
 
 
@@ -289,7 +295,7 @@ class KernelConfig(PushToHubMixin):
 
         that's compatible with the kernels library.
 
-        The device is inferred from the first parameter or from `model.device` for parameterless modules.
+        The device is inferred from the model's first parameter or its `device` attribute.
         The Mode is inferred from the model's training state.
         """
         from kernels import Mode
