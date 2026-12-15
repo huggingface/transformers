@@ -44,17 +44,6 @@ class DepthAnythingConfig(PreTrainedConfig):
     min_depth (`float`, *optional*, defaults to 0.001):
         The minimum valid ground truth depth for the "metric" depth estimation loss. Pixels with a smaller depth are
         ignored in the loss.
-    silog_loss_lambda (`float`, *optional*, defaults to 0.5):
-        The weight of the subtracted squared mean of the log differences in the scale-invariant log loss. `1.0`
-        makes the loss fully scale-invariant, `0.0` reduces it to the RMSE of the log depths.
-    gradient_matching_loss_weight (`float`, *optional*, defaults to 2.0):
-        The weight of the multi-scale gradient matching term in the "relative" depth estimation loss.
-    gradient_matching_loss_scales (`int`, *optional*, defaults to 4):
-        Number of dyadic scales at which to compute the multi-scale gradient matching term in the "relative" depth
-        estimation loss.
-    ssi_loss_trim_fraction (`float`, *optional*, defaults to 0.1):
-        Fraction of valid pixels with the largest absolute errors to exclude per image in the "relative" depth
-        estimation loss. This helps when training on noisy labels.
 
     Example:
 

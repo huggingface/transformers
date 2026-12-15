@@ -159,7 +159,7 @@ class DPTImageProcessor(TorchvisionBackend):
         do_convert_rgb: bool,
         input_data_format: ChannelDimension,
         return_tensors: str | TensorType | None,
-        device: str | "torch.device" | None = None,
+        device: str | torch.device | None = None,
         depth_maps: ImageInput | None = None,
         **kwargs,
     ) -> BatchFeature:
