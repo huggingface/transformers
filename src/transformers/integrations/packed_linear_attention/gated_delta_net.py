@@ -11,96 +11,141 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Alternative functions used in linear attention models for when the sequences are packed together."""
+"""Packed-sequence version of the gated delta rule used in linear attention models."""
 
 from collections.abc import Callable
 
 import torch
+from torch import nn
 
-from ...cache_utils import Cache
 from ...generation.continuous_batching import PagedAttentionCache
-from ...utils import is_flash_linear_attention_available
+from ..hub_kernels import use_kernel_func_from_hub_with_fallback
 from .utils import P, R, supports_packed_inference
 
 
-def varlen_gated_delta_rule_forward(
+def packed_gated_delta_rule_forward(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
-    cache: Cache | PagedAttentionCache | None,
+    cache: PagedAttentionCache | None,
     layer_idx: int,
     state_idx: int = 0,
     **kwargs,
 ) -> torch.Tensor:
-    """Version of `gated_delta_rule_forward` for packed sequences, with the same signature. The sequences are packed as
-    a batch of one, of shape [1, num_tokens, num_heads, head_dim]. For caching, this function accepts either no cache,
-    or a PagedAttentionCache with a read index. Only the `flash-linear-attention` kernel is supported for now."""
-    # 0.5.1 is the first version with the Gated DeltaNet 2 recurrent kernel used for decode batches
-    if not is_flash_linear_attention_available(min_version="0.5.1"):
-        raise ImportError(
-            "The gated delta rule needs `flash-linear-attention>=0.5.1` for packed sequences: "
-            "`pip install -U flash-linear-attention`"
-        )
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-
-    # Decode batches have a single token per sequence: their states are updated in place, without the chunk kernel,
-    # which reads the sequence lengths on the host and thus cannot be captured in CUDA graphs
-    if isinstance(cache, PagedAttentionCache) and kwargs.get("max_length_q") == 1:
-        return paged_gated_delta_rule_decode(query, key, value, g, beta, cache, layer_idx, state_idx, **kwargs)
-
-    initial_state = recurrent_state = None
-    if cache is not None:
-        # Also selects this layer's read and write indices in kwargs
-        recurrent_state = cache.get_recurrent_state(layer_idx, state_idx, kwargs)
-        initial_state = recurrent_state[kwargs["read_index"]]
-
-    core_attn_out, final_state = chunk_gated_delta_rule(
-        query,
-        key,
-        value,
-        g=g,
-        beta=beta,
-        initial_state=initial_state,
-        output_final_state=cache is not None,
-        use_qk_l2norm_in_kernel=True,
-        cu_seqlens=kwargs["cu_seq_lens_q"],
+    """Packed-sequence version of `gated_delta_rule_forward`. The sequences are packed as a batch of one, of shape
+    [1, num_tokens, num_heads, head_dim]. For caching, this function accepts either no cache, or a PagedAttentionCache
+    with cache indices. The regular Cache is not supported because it does not plan for packed sequences. Without a
+    cache, every sequence starts from a zeroed initial state and its next state is discarded.
+    """
+    max_length_q = kwargs.get("max_length_q", 0)
+    cu_seq_lens_q, cu_seq_lens_q_cpu = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_q_cpu")
+    read_index, write_index = kwargs.get("read_index"), kwargs.get("write_index")
+    recurrent_state = (
+        cache.get_recurrent_state(layer_idx, state_idx=state_idx, kwargs=kwargs) if cache is not None else None
     )
+
+    if cu_seq_lens_q is None:
+        raise ValueError("`cu_seq_lens_q` is required for the packed-sequence gated delta rule.")
+
+    # If some prompts have more than one token, use the varlen path. It is not grapheable.
+    if max_length_q != 1:
+
+        # Since the varlen path is not grapheable, we can remove the padding sequences here
+        cu_seq_lens_q_cpu = cu_seq_lens_q_cpu if cu_seq_lens_q_cpu is not None else cu_seq_lens_q.cpu()
+        num_real_sequences = int((cu_seq_lens_q_cpu[:-1] < cu_seq_lens_q_cpu[-1]).sum())
+        padding_detected = num_real_sequences < cu_seq_lens_q_cpu.shape[0] - 1
+        if padding_detected:
+            cu_seq_lens_q = cu_seq_lens_q[: num_real_sequences + 1]
+            cu_seq_lens_q_cpu = cu_seq_lens_q_cpu[: num_real_sequences + 1]
+            if recurrent_state is not None:
+                read_index, write_index = read_index[:num_real_sequences], write_index[:num_real_sequences]
+
+        out, final_state = gated_delta_rule_varlen(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            cu_seqlens=cu_seq_lens_q,
+            cu_seqlens_cpu=cu_seq_lens_q_cpu,
+            initial_state=recurrent_state[read_index] if recurrent_state is not None else None,
+            output_final_state=recurrent_state is not None,
+            use_qk_l2norm_in_kernel=True,
+        )
+
+    # Otherwise, use the decode path, which takes each token as a sequence of its own and is grapheable
+    else:
+        out, final_state = gated_delta_rule_decode(
+            query.transpose(0, 1),
+            key.transpose(0, 1),
+            value.transpose(0, 1),
+            g=g.transpose(0, 1),
+            beta=beta.transpose(0, 1),
+            initial_state=recurrent_state[read_index] if recurrent_state is not None else None,
+            output_final_state=recurrent_state is not None,
+            use_qk_l2norm_in_kernel=True,
+        )
+        out = out.transpose(0, 1)
+
+    # If there is a cache, write the new states back into it
     if recurrent_state is not None:
-        recurrent_state.index_copy_(0, kwargs["write_index"].long(), final_state.to(recurrent_state.dtype))
-    return core_attn_out
+        recurrent_state.index_copy_(0, write_index, final_state.to(recurrent_state.dtype))
+    return out
 
 
-def paged_gated_delta_rule_decode(
+
+
+@use_kernel_func_from_hub_with_fallback("chunk_gated_delta_rule", "fla")
+def gated_delta_rule_varlen(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
-    cache: PagedAttentionCache,
-    layer_idx: int,
-    state_idx: int = 0,
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: torch.Tensor,
+    chunk_size: int = 64,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
     **kwargs,
-) -> torch.Tensor:
-    """Version of `varlen_gated_delta_rule_forward` for decode batches, where each sequence has a single token. Each
-    recurrent state is read and written in place in the paged cache, by the recurrent kernel of Gated DeltaNet 2. The
-    gated delta rule is a special case of it, with the decay `g` and the gates `b` and `w` broadcast over the heads'
-    key or value dimension, and `b = w = beta`."""
-    from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Gated delta rule over packed sequences, with one recurrent state per sequence. When the `fla` functions are
+    available (through `kernels` or the package) this is replaced by `chunk_gated_delta_rule`. Their positions differ,
+    so the arguments after `value` must be passed by name.
+    The sequences are split in chunks, the intra-chunk quantities are computed for all chunks at once, then a scan
+    carries the states from one of its chunks to the next. The scan's order and chunk layout are computed on the host,
+    so this function cannot be captured in a CUDA graph, like its kernel counterpart.
+    This function ignores padding tokens, but since the output is the same size as the input, the result for these
+    tokens is undefined (zero here, garbage for the kernel counterpart).
 
-    # The packed batch of one becomes a batch of single-token sequences: [num_tokens, 1, num_heads, head_dim]
-    query, key, value = (x.transpose(0, 1).contiguous() for x in (query, key, value))
-    g, beta = (x.transpose(0, 1).unsqueeze(-1) for x in (g, beta))  # [num_tokens, 1, num_v_heads, 1]
-    head_k_dim, head_v_dim = key.shape[-1], value.shape[-1]
+    Args:
+        query: Packed queries of shape [1, num_tokens, num_k_heads, k_head_dim]
+        key: Packed keys of shape [1, num_tokens, num_k_heads, k_head_dim]
+        value: Packed values of shape [1, num_tokens, num_v_heads, v_head_dim]
+        g: Decay (in log space) of shape [1, num_tokens, num_v_heads]
+        beta: Beta of shape [1, num_tokens, num_v_heads]
+        cu_seqlens: Cumulative sequence lengths, shape [batch_size + 1].
+        cu_seqlens_cpu: A copy of `cu_seqlens` on the CPU.
+        chunk_size: Size of the chunks along the sequence dimension.
+        initial_state: The state each sequence starts from, of shape [batch_size, num_v_heads, k_head_dim, v_head_dim]
+            Can be left as `None` to start from zeroed states.
+        output_final_state: Whether to return the state of each sequence after its last token.
 
-    # Sequence i reads its state at state_idx[i, num_accepted_tokens - 1] and writes it at state_idx[i, t] after its
-    # t-th token. With a single token per sequence, rows (write index, read index) and `num_accepted_tokens = 2`
-    # make each sequence read its state at state_idx[i, 1] (its read index) and write at state_idx[i, 0] (write index)
-    read_index, write_index = cache.get_linear_state_indices(layer_idx, **kwargs)
-    state_indices = torch.stack([write_index, read_index], dim=1)
-    # TODO: state_indices and num_accepted_tokens are the same for all layers but rebuilt in each one, and g, b and w
-    # are materialized with expand().contiguous(): build the indices once per step and avoid the copies
+    Returns:
+        The output of shape [1, num_tokens, num_v_heads, v_head_dim], in the dtype of `query`, and the final states in
+        fp32 if `output_final_state` is set, else `None`.
+    """
+    # Drop the batch dimension of the packed inputs
+    query, key, value, g, beta = (x[0] for x in (query, key, value, g, beta))
+
+    num_tokens, num_v_heads, v_head_dim = value.shape
+    _, num_k_heads, k_head_dim = key.shape
+    batch_size = cu_seqlens.shape[0] - 1
+    dtype, device = query.dtype, query.device
+
+    query, key, value, decay, beta = (x.float() for x in (query, key, value, g, beta))
 
     initial_state = cache.get_recurrent_state(layer_idx, state_idx, kwargs)
 
