@@ -1765,6 +1765,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`):
             The temporal size, height and width of each image's patch grid. The temporal size is always 1.
         """
+        # TODO: port this to #50733 once it is merged. The method becomes `get_image_embeds`, and it returns the
+        # positions of all the images as one `embeds` tensor with `num_tokens` per image, not one entry per image.
         grids = image_grid_thw.tolist()
         # An image is a single frame. The temporal size is only there so that the input has the same layout as
         # the `image_grid_thw` of the models that take videos as well.

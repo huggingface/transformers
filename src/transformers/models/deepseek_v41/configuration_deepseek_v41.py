@@ -517,7 +517,7 @@ class DeepseekV41Config(PreTrainedConfig):
 
         # The quantization config of the checkpoint only describes its FP8 linears and its FP4 experts, so we fill
         # in the rest here, like DeepSeek-V4 does for `expert_dtype`. Anything the config already sets is left alone.
-        # TODO: revisit after #50245. With a quantization plan, the tables can get an entry of their own
+        # TODO: revisit after #51909. With a quantization plan, the tables can get an entry of their own
         quantization_config = getattr(self, "quantization_config", None)
         if isinstance(quantization_config, dict) and quantization_config.get("quant_method") == "fp8":
             block_size = quantization_config.get("weight_block_size") or (128, 128)

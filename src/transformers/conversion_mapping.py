@@ -913,7 +913,7 @@ def _build_checkpoint_conversion_mapping():
             # The FP8 quantizer renames every `.scale` of the checkpoint to `weight_scale_inv`, which is the name
             # of the scales of an FP8 linear. The scales of an FP8 table are called `weight_scale`, so the ones
             # of the Engram tables need one more rename.
-            # TODO: drop this after #50245, which calls the scales of a table `weight_scale_inv` as well
+            # TODO: drop this after #51908, which calls the scales of a table `weight_scale_inv` as well
             WeightRenaming(
                 source_patterns=r"\.ple\.ngram_embedding\.weight_scale_inv",
                 target_patterns=r".ple.ngram_embedding.weight_scale",

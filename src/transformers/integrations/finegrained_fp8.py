@@ -457,9 +457,9 @@ class FP8Embedding(nn.Embedding):
     `block_size` values in a row, which is how DeepSeek-V4.1 stores its Engram tables.
     """
 
-    # TODO: rebase this on #50245 once it is merged. It renames `weight_scale` to `weight_scale_inv` and moves
-    # the module swap into the quantizer's `quantized_module`. `block_size` and `scale_fmt` should then come from
-    # the plan entry of the table (its `weight_block_size`) rather than from `embedding_block_size`.
+    # TODO: rebase this on #51908 once it is merged. It renames `weight_scale` to `weight_scale_inv` and moves
+    # the module swap into the quantizer's `quantized_module`. After #51909, `block_size` and `scale_fmt` should
+    # come from the plan entry of the table (its `weight_block_size`) rather than from `embedding_block_size`.
     def __init__(
         self,
         num_embeddings: int,

@@ -483,7 +483,7 @@ class DeepseekV41Config(PreTrainedConfig):
 
         # The quantization config of the checkpoint only describes its FP8 linears and its FP4 experts, so we fill
         # in the rest here, like DeepSeek-V4 does for `expert_dtype`. Anything the config already sets is left alone.
-        # TODO: revisit after #50245. With a quantization plan, the tables can get an entry of their own
+        # TODO: revisit after #51909. With a quantization plan, the tables can get an entry of their own
         quantization_config = getattr(self, "quantization_config", None)
         if isinstance(quantization_config, dict) and quantization_config.get("quant_method") == "fp8":
             block_size = quantization_config.get("weight_block_size") or (128, 128)
@@ -1865,6 +1865,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`):
             The temporal size, height and width of each image's patch grid. The temporal size is always 1.
         """
+        # TODO: port this to #50733 once it is merged. The method becomes `get_image_embeds`, and it returns the
+        # positions of all the images as one `embeds` tensor with `num_tokens` per image, not one entry per image.
         grids = image_grid_thw.tolist()
         # An image is a single frame. The temporal size is only there so that the input has the same layout as
         # the `image_grid_thw` of the models that take videos as well.

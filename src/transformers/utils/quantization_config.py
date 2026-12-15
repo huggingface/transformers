@@ -1723,7 +1723,7 @@ class FineGrainedFP8Config(QuantizationConfigMixin):
         self.modules_to_not_convert = modules_to_not_convert
         # TODO: check overlap with not to convert
         self.modules_to_convert = modules_to_convert
-        # TODO: after #50245, a table can have its own plan entry, and this becomes its `weight_block_size`
+        # TODO: after #51909, a table can have its own plan entry, and this becomes its `weight_block_size`
         self.embedding_block_size = embedding_block_size
         self.activation_scheme = activation_scheme
         self.weight_block_size = weight_block_size
