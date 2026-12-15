@@ -580,6 +580,9 @@ class EmbeddingGemma2Model(Gemma4Model):
         del self.vocab_size_per_layer_input
         self.post_init()
 
+    def _check_and_adjust_attn_implementation(self):
+        raise AttributeError("No bidirectional mask over image tokens")
+
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the vision model into language model space.")
     def get_image_features(

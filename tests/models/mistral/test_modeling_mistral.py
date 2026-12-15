@@ -44,6 +44,7 @@ if is_torch_available():
         MistralModel,
     )
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class MistralModelTester(CausalLMModelTester):
@@ -52,7 +53,7 @@ class MistralModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MistralModelTest(CausalLMModelTest, unittest.TestCase):
+class MistralModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MistralModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79245/workflows/9490ef58-79c2-410d-8f51-e3495156cf9c/jobs/1012146
@@ -273,7 +274,7 @@ class MistralIntegrationTest(unittest.TestCase):
         if attn_implementation == "eager":
             input_text = input_text[:1]
 
-        tokenizer = AutoTokenizer.from_pretrained(model_id, padding="left")
+        tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left")
         tokenizer.pad_token_id = tokenizer.eos_token_id
         inputs = tokenizer(input_text, padding=True, return_tensors="pt").to(torch_device)
 

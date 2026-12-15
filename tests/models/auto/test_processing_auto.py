@@ -26,19 +26,26 @@ import transformers
 from transformers import (
     CONFIG_MAPPING,
     FEATURE_EXTRACTOR_MAPPING,
+    IMAGE_PROCESSOR_MAPPING,
     MODEL_FOR_AUDIO_TOKENIZATION_MAPPING,
     PROCESSOR_MAPPING,
     TOKENIZER_MAPPING,
+    VIDEO_PROCESSOR_MAPPING,
     AutoConfig,
     AutoFeatureExtractor,
+    AutoImageProcessor,
     AutoProcessor,
     AutoTokenizer,
+    AutoVideoProcessor,
     BaseVideoProcessor,
     BertTokenizer,
     CLIPImageProcessor,
     FeatureExtractionMixin,
     ImageProcessingMixin,
     LlamaTokenizer,
+    LlavaOnevisionImageProcessor,
+    LlavaOnevisionImageProcessorPil,
+    LlavaOnevisionProcessor,
     LlavaOnevisionVideoProcessor,
     LlavaProcessor,
     ProcessorMixin,
@@ -58,6 +65,9 @@ from transformers.testing_utils import (
     is_staging_test,
     require_scipy,
     require_tokenizers,
+    require_torch,
+    require_torchvision,
+    require_vision,
 )
 from transformers.tokenization_python import TOKENIZER_CONFIG_FILE
 from transformers.utils import (
@@ -358,6 +368,46 @@ class AutoFeatureExtractorTest(unittest.TestCase):
                 del MODEL_FOR_AUDIO_TOKENIZATION_MAPPING._extra_content[CustomConfig]
             REGISTERED_TOKENIZER_CLASSES.pop("CustomTokenizer", None)
 
+    @require_vision
+    @require_torch
+    def test_custom_image_and_video_processors_save_load_roundtrip(self):
+        class CustomMultimodalProcessor(ProcessorMixin):
+            image_processor_class = "CustomImageProcessor"
+            video_processor_class = "CustomVideoProcessor"
+
+            def __init__(self, image_processor, video_processor):
+                super().__init__(image_processor, video_processor)
+
+        try:
+            AutoConfig.register("custom", CustomConfig)
+            AutoImageProcessor.register(
+                CustomConfig, image_processor_classes={"pil": CustomImageProcessor, "foo": CustomImageProcessor}
+            )
+            AutoVideoProcessor.register(CustomConfig, CustomVideoProcessor)
+
+            processor = CustomMultimodalProcessor(
+                image_processor=CustomImageProcessor(), video_processor=CustomVideoProcessor()
+            )
+
+            with tempfile.TemporaryDirectory() as first_dir, tempfile.TemporaryDirectory() as second_dir:
+                processor.save_pretrained(first_dir)
+                loaded = CustomMultimodalProcessor.from_pretrained(first_dir)
+                loaded.save_pretrained(second_dir)
+                reloaded = CustomMultimodalProcessor.from_pretrained(second_dir)
+
+            for new_processor in (loaded, reloaded):
+                self.assertIs(type(new_processor.image_processor), CustomImageProcessor)
+                self.assertIs(type(new_processor.video_processor), CustomVideoProcessor)
+                self.assertEqual(new_processor.image_processor.to_dict(), processor.image_processor.to_dict())
+                self.assertEqual(new_processor.video_processor.to_dict(), processor.video_processor.to_dict())
+        finally:
+            if "custom" in CONFIG_MAPPING._extra_content:
+                del CONFIG_MAPPING._extra_content["custom"]
+            if CustomConfig in IMAGE_PROCESSOR_MAPPING._extra_content:
+                del IMAGE_PROCESSOR_MAPPING._extra_content[CustomConfig]
+            if CustomConfig in VIDEO_PROCESSOR_MAPPING._extra_content:
+                del VIDEO_PROCESSOR_MAPPING._extra_content[CustomConfig]
+
     def test_from_pretrained_dynamic_processor_conflict(self):
         class NewFeatureExtractor(Wav2Vec2FeatureExtractor):
             special_attribute_present = False
@@ -534,6 +584,16 @@ class AutoFeatureExtractorTest(unittest.TestCase):
         processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-random-convnext")
         self.assertEqual(processor.__class__.__name__, "ConvNextImageProcessor")
 
+        # With no processor class, the bare image processor still gets its `image_processor_kwargs`
+        processor = AutoProcessor.from_pretrained(
+            "hf-internal-testing/tiny-random-convnext", image_processor_kwargs={"backend": "pil"}
+        )
+        self.assertEqual(processor.__class__.__name__, "ConvNextImageProcessorPil")
+        with self.assertRaisesRegex(ValueError, r"\['backend'\] either as shared kwargs"):
+            AutoProcessor.from_pretrained(
+                "hf-internal-testing/tiny-random-convnext", backend="pil", image_processor_kwargs={"backend": "pil"}
+            )
+
     def test_auto_processor_save_load(self):
         processor = AutoProcessor.from_pretrained("llava-hf/llava-onevision-qwen2-0.5b-ov-hf")
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -649,6 +709,34 @@ class AutoFeatureExtractorTest(unittest.TestCase):
             # Verify they are different types
             self.assertIsInstance(loaded_processor.image_processor, SiglipImageProcessor)
             self.assertIsInstance(loaded_processor.encoder_image_processor, CLIPImageProcessor)
+
+    @require_torchvision
+    @require_vision
+    def test_processor_from_pretrained_with_sub_processor_kwargs(self):
+        # LlavaOnevisionVideoProcessor has no PIL backend, so `backend="pil"` has to reach the image processor only
+        processor = LlavaOnevisionProcessor(
+            image_processor=LlavaOnevisionImageProcessor(),
+            tokenizer=LlamaTokenizer.from_pretrained(SAMPLE_VOCAB_LLAMA),
+            video_processor=LlavaOnevisionVideoProcessor(),
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            processor.save_pretrained(tmp_dir)
+
+            loaded_processor = AutoProcessor.from_pretrained(tmp_dir, image_processor_kwargs={"backend": "pil"})
+            self.assertIsInstance(loaded_processor.image_processor, LlavaOnevisionImageProcessorPil)
+            self.assertIsInstance(loaded_processor.video_processor, LlavaOnevisionVideoProcessor)
+
+            # One way only: a key given both flat and nested is refused rather than resolved
+            with self.assertRaisesRegex(
+                ValueError, r"\['backend'\] either as shared kwargs or in `image_processor_kwargs`"
+            ):
+                AutoProcessor.from_pretrained(
+                    tmp_dir, backend="torchvision", image_processor_kwargs={"backend": "pil"}
+                )
+            with self.assertRaisesRegex(ValueError, "image_processor_kwargs"):
+                AutoProcessor.from_pretrained(
+                    tmp_dir, image_processor=processor.image_processor, image_processor_kwargs={"backend": "pil"}
+                )
 
 
 @is_staging_test

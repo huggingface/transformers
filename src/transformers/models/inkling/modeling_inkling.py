@@ -48,11 +48,23 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
+from ...utils import (
+    TransformersKwargs,
+    auto_docstring,
+    can_return_tuple,
+    is_scipy_available,
+    logging,
+    requires_backends,
+    torch_compilable_check,
+)
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_inkling import InklingAudioConfig, InklingConfig, InklingTextConfig, InklingVisionConfig
+
+
+if is_scipy_available():
+    from scipy.optimize import linear_sum_assignment
 
 
 logger = logging.get_logger(__name__)
@@ -456,10 +468,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -467,6 +480,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
@@ -513,6 +527,7 @@ def causal_conv1d_forward(
 
     # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
     if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
+        cache.increase_count(layer_idx, state_idx)
         return causal_conv1d_update(hidden_states, conv_state, weight, conv1d.bias, activation=activation)
 
     if cache is not None:
@@ -994,8 +1009,6 @@ def plan_out_scales(
     if n_layers >= scales.shape[0]:
         idxs = torch.argmin(cost_matrix, dim=1)
     else:
-        from scipy.optimize import linear_sum_assignment
-
         _, idxs_np = linear_sum_assignment(cost_matrix.cpu().numpy())
         idxs = torch.tensor(idxs_np, device=device)
         # idxs = torch.softmax(-cost_matrix * 10, dim=1).argmax(dim=1)
@@ -1010,6 +1023,7 @@ class InklingVisionModel(InklingPreTrainedModel):
     config: InklingVisionConfig
 
     def __init__(self, config: InklingVisionConfig):
+        requires_backends(self, ["scipy"])
         super().__init__(config)
         self.scales = plan_out_scales(
             config.temporal_patch_size,
@@ -1124,7 +1138,7 @@ class InklingModel(InklingPreTrainedModel):
         n_tokens = special_mask.sum()
         special_mask = special_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
         torch_compilable_check(
-            inputs_embeds[special_mask].numel() == features.numel(),
+            n_tokens * inputs_embeds.shape[-1] == features.numel(),
             f"Multimodal features and placeholder tokens do not match, tokens: {n_tokens}, features: {features.shape[0]}",
         )
         return special_mask
