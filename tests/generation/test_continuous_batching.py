@@ -972,10 +972,8 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         blocks = torch.tensor([allocator.block_table["a"][0], allocator.block_table["b"][0]])
 
         # New requests read the read trash: they have no previous state, and their initial recurrent states are zeros
-        kwargs = {"read_index": [torch.full((2,), allocator.read_trash_index)], "write_index": [blocks]}
-        read_index, write_index = cache.get_linear_state_indices(0, 0, **kwargs)
-        self.assertTrue((read_index == allocator.read_trash_index).all())
-        self.assertEqual(write_index.tolist(), blocks.tolist())
+        read_index = torch.full((2,), allocator.read_trash_index)
+        kwargs = {"read_index": [read_index], "write_index": [blocks]}
         initial_state = cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[read_index]
         self.assertEqual(tuple(initial_state.shape), (2, 2, 4, 4))
         self.assertTrue((initial_state == 0).all())

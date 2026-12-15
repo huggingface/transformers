@@ -572,15 +572,6 @@ class PagedAttentionCache:
         self._released_address = None
         return same_address
 
-    def get_linear_state_indices(
-        self, layer_idx: int, state_idx: int = 0, **kwargs
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns the read and write indices of the states of the given layer, one of each per sequence."""
-        allocator = self.layer_to_allocator[layer_idx]
-        if not isinstance(allocator, LinearAttentionCacheAllocator):
-            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
-        return kwargs["read_index"][allocator.index], kwargs["write_index"][allocator.index]
-
     def get_conv_state(self, layer_idx: int, state_idx: int, kwargs: dict[str, Any]) -> torch.Tensor:
         """Returns the conv state for the given layer and state index and updates the kwargs with the right read and
         write indices."""
@@ -589,9 +580,10 @@ class PagedAttentionCache:
         if not isinstance(allocator, LinearAttentionCacheAllocator):
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
         conv_state = allocator.get_conv_state(layer_idx, state_idx)
-        # Select the right read and write indices for this allocator
-        kwargs["read_index"] = kwargs["read_index"][allocator.index]
-        kwargs["write_index"] = kwargs["write_index"][allocator.index]
+        # Select the right read and write indices for this allocator (if they are still stored in a list)
+        for key in ["read_index", "write_index"]:
+            if isinstance(kwargs[key], list):
+                kwargs[key] = kwargs[key][allocator.index]
         # Return the conv state in the shape expected by the conv1d kernel
         return conv_state.transpose(1, 2)
 
@@ -602,9 +594,10 @@ class PagedAttentionCache:
         if not isinstance(allocator, LinearAttentionCacheAllocator):
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
         recurrent_state = allocator.get_recurrent_state(layer_idx, state_idx)
-        # Select the right read and write indices for this allocator
-        kwargs["read_index"] = kwargs["read_index"][allocator.index]
-        kwargs["write_index"] = kwargs["write_index"][allocator.index]
+        # Select the right read and write indices for this allocator (if they are still stored in a list)
+        for key in ["read_index", "write_index"]:
+            if isinstance(kwargs[key], list):
+                kwargs[key] = kwargs[key][allocator.index]
         return recurrent_state
 
     def update_recurrent_state(
@@ -615,7 +608,9 @@ class PagedAttentionCache:
         if not isinstance(allocator, LinearAttentionCacheAllocator):
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
         old_recurrent_state = allocator.get_recurrent_state(layer_idx, state_idx)
-        write_index = kwargs["write_index"][allocator.index]
+        # Retrieve the write index for this allocator (if it is still stored in a list)
+        write_index = kwargs["write_index"]
+        write_index = write_index[allocator.index] if isinstance(write_index, list) else write_index
         old_recurrent_state.index_copy_(0, write_index.long(), recurrent_states.to(old_recurrent_state.dtype))
 
     def reset(self) -> None:
