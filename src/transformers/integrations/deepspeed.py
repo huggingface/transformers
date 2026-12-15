@@ -553,7 +553,7 @@ def _load_state_dict_into_zero3_model(model_to_load, state_dict, load_config=Non
         # Free this group before the next one is converted
         del converted, state_dict
 
-    if weight_mapping is not None and len(weight_mapping) > 0:
+    if weight_mapping is not None:
         # Keep the current weight conversion mapping for later saving (in case it was coming directly from the user),
         # but only the transforms that were actually used, like the regular loading path does.
         model_to_load._weight_conversions = [conversion for conversion in weight_mapping if conversion.was_used()]
