@@ -43,15 +43,16 @@ if is_torch_available():
 
     from transformers import Deimv2ForObjectDetection, Deimv2Model
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
     _test_eager_matches_sdpa_inference,
-    floats_tensor,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 # TODO: Replace with the official Transformers ckpt once uploaded.
@@ -185,7 +186,6 @@ class Deimv2ModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -248,6 +248,7 @@ class Deimv2ModelTester:
             image_size=self.image_size,
             disable_custom_kernels=self.disable_custom_kernels,
             with_box_refine=self.with_box_refine,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -284,7 +285,7 @@ class Deimv2ModelTester:
 
 
 @require_torch
-class Deimv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Deimv2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Deimv2Model, Deimv2ForObjectDetection) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"image-feature-extraction": Deimv2Model, "object-detection": Deimv2ForObjectDetection}
@@ -345,10 +346,6 @@ class Deimv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
 
     @unittest.skip(reason="Base test asserts get_input_embeddings() returns nn.Embedding which vision models lack")
     def test_model_get_set_embeddings(self):
-        pass
-
-    @unittest.skip(reason="Decoder heads are shared via reference assignment so untied saving is not applicable")
-    def test_load_save_without_tied_weights(self):
         pass
 
     # Override: Multi-scale deformable attention outputs have different shapes than standard self-attention
@@ -764,7 +761,6 @@ class Deimv2LiteEncoderModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -829,6 +825,7 @@ class Deimv2LiteEncoderModelTester:
             encoder_type="lite",
             use_gateway=False,
             share_bbox_head=False,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -865,7 +862,7 @@ class Deimv2LiteEncoderModelTester:
 
 
 @require_torch
-class Deimv2LiteEncoderModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Deimv2LiteEncoderModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Deimv2Model, Deimv2ForObjectDetection) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"image-feature-extraction": Deimv2Model, "object-detection": Deimv2ForObjectDetection}
@@ -927,10 +924,6 @@ class Deimv2LiteEncoderModelTest(ModelTesterMixin, PipelineTesterMixin, unittest
 
     @unittest.skip(reason="Base test asserts get_input_embeddings() returns nn.Embedding which vision models lack")
     def test_model_get_set_embeddings(self):
-        pass
-
-    @unittest.skip(reason="Decoder heads are shared via reference assignment so untied saving is not applicable")
-    def test_load_save_without_tied_weights(self):
         pass
 
     @unittest.skip(
@@ -1109,7 +1102,6 @@ class Deimv2DINOv3ModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -1171,6 +1163,7 @@ class Deimv2DINOv3ModelTester:
             with_box_refine=self.with_box_refine,
             sta_inplanes=self.sta_inplanes,
             encoder_has_trailing_conv=False,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -1207,7 +1200,7 @@ class Deimv2DINOv3ModelTester:
 
 
 @require_torch
-class Deimv2DINOv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Deimv2DINOv3ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Deimv2Model, Deimv2ForObjectDetection) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"image-feature-extraction": Deimv2Model, "object-detection": Deimv2ForObjectDetection}
@@ -1268,10 +1261,6 @@ class Deimv2DINOv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
 
     @unittest.skip(reason="Base test asserts get_input_embeddings() returns nn.Embedding which vision models lack")
     def test_model_get_set_embeddings(self):
-        pass
-
-    @unittest.skip(reason="Decoder heads are shared via reference assignment so untied saving is not applicable")
-    def test_load_save_without_tied_weights(self):
         pass
 
     @unittest.skip(reason="DINOv3 RoPE with dynamic interpolation causes torch.compile inductor overflow")

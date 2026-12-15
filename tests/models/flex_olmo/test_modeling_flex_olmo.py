@@ -29,6 +29,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -44,16 +45,16 @@ class FlexOlmoModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = FlexOlmoModel
 
-    def __init__(self, parent):
-        super().__init__(parent=parent)
+    small_config_overrides = {
         # NOTE(3outeille): must be 0.0 for TP backward tests. In train mode, non-zero dropout causes
         # different RNG states between the non-TP and TP model forward passes (they run sequentially),
         # leading to different dropout masks and mismatched losses.
-        self.attention_probs_dropout_prob = 0.0
+        "attention_probs_dropout_prob": 0.0,
+    }
 
 
 @require_torch
-class FlexOlmoModelTest(CausalLMModelTest, unittest.TestCase):
+class FlexOlmoModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = FlexOlmoModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`

@@ -17,7 +17,6 @@ Handler for the /v1/audio/speech endpoint.
 Supports streaming and non-streaming responses.
 """
 
-import asyncio
 import base64
 import inspect
 import json
@@ -27,10 +26,12 @@ from typing import TYPE_CHECKING
 import torch
 from safetensors.torch import load_file
 
+import transformers
+
 from ...utils import logging
 from ...utils.hub import cached_file
 from ...utils.import_utils import is_serve_available
-from .utils import BaseHandler, GenerateManager, _encode_audio, _StreamError, streaming_wav_header
+from .utils import BaseHandler, EventStream, _encode_audio, _StreamError, generate_speech, streaming_wav_header
 
 
 if is_serve_available():
@@ -40,9 +41,7 @@ if is_serve_available():
 
 
 if TYPE_CHECKING:
-    from ...generation import GenerationConfig
-    from ...modeling_utils import PreTrainedModel
-    from ...processing_utils import ProcessorMixin
+    from .model_manager import EngineClient
 
 
 logger = logging.get_logger(__name__)
@@ -88,39 +87,24 @@ class SpeechHandler(BaseHandler):
         """
         self._validate_request(body)
 
-        model_id, model, processor = self._resolve_model(body)
-        if self.generation_state._continuous_batching:
-            logger.warning_once(
-                "/v1/audio/speech does not support continuous batching. Falling back to sequential generation."
-            )
-        gen_manager = self.generation_state.get_manager(model_id, use_cb=False)  # type: ignore[assignment]
-        processor_inputs, processor_kwargs = self.get_processor_inputs_from_request(body, model.config.model_type)
-        # Some processors encode `ref_audio` with a codec model (e.g. Higgs Audio V2), which needs no gradients.
-        # They return the audio in float32, so it is cast to the model's dtype, as in the model docs.
-        # TODO: models such as VibeVoice could cast their audio inputs themselves, like CLIP does for `pixel_values`
-        with torch.inference_mode():
-            inputs = processor.apply_chat_template(
-                processor_inputs,
-                add_generation_prompt=True,
-                return_tensors="pt",
-                return_dict=True,
-                tokenize=True,
-                processor_kwargs=processor_kwargs,
-            ).to(model.device, model.dtype)  # type: ignore[union-attr]
-
-        gen_config = self._build_generation_config(body, model.generation_config)
-        # Describe the audio, which raw PCM does not carry
-        headers = {"X-Audio-Sample-Rate": str(processor.feature_extractor.sampling_rate), "X-Audio-Channels": "1"}
-
+        engine = self.model_manager.get_engine(body.get("model"))
+        body["model"] = engine.model_id
         streaming = "stream_format" in body
         # Streaming needs a model whose `generate()` accepts an `audio_streamer`
-        if streaming and "audio_streamer" not in inspect.signature(model._sample).parameters:
+        model_class = getattr(transformers, engine.model_config.architectures[0])
+        if streaming and "audio_streamer" not in inspect.signature(model_class._sample).parameters:
             raise HTTPException(status_code=400, detail="This model does not support streaming audio.")
 
+        inputs = await self.run_in_thread(self.render_request, engine, body)
+        generation_kwargs = self._build_generation_kwargs(body, engine.generation_config)
+        # Describe the audio, which raw PCM does not carry
+        sampling_rate = engine.processor.feature_extractor.sampling_rate
+        headers = {"X-Audio-Sample-Rate": str(sampling_rate), "X-Audio-Channels": "1"}
+
         if streaming:
-            return self._streaming(body, model, processor, inputs, gen_config, gen_manager, headers)
+            return self._streaming(body, engine, inputs, generation_kwargs, headers)
         else:
-            return await self._non_streaming(body, model, processor, inputs, gen_config, gen_manager, headers)
+            return await self._non_streaming(body, engine, inputs, generation_kwargs, headers)
 
     def _validate_request(self, body: dict) -> None:
         """Validate the speech-specific fields on top of the base validation."""
@@ -140,31 +124,32 @@ class SpeechHandler(BaseHandler):
         if not isinstance(body.get("ref_text", ""), str):
             raise HTTPException(status_code=422, detail="`ref_text` must be the transcript of `ref_audio`.")
 
-    def _build_generation_config(
-        self, body: dict, model_generation_config: "GenerationConfig", use_cb: bool = False
-    ) -> "GenerationConfig":
-        """Request ``generate()``'s dict output, which carries the audio, on top of the base generation config."""
-        generation_config = super()._build_generation_config(body, model_generation_config, use_cb=use_cb)
-        generation_config.return_dict_in_generate = True
-        return generation_config
+    def render_request(self, engine: "EngineClient", body: dict) -> dict:
+        """OpenAI speech request → the model's inputs: the processor's messages, through the chat template, tokenized."""
+        processor_inputs, processor_kwargs = self.get_processor_inputs_from_request(
+            body, engine.model_config.model_type
+        )
+        # Some processors encode `ref_audio` with a codec model (e.g. Higgs Audio V2), which needs no gradients
+        with torch.inference_mode():
+            return engine.processor.apply_chat_template(
+                processor_inputs,
+                add_generation_prompt=True,
+                return_tensors="pt",
+                return_dict=True,
+                tokenize=True,
+                processor_kwargs=processor_kwargs,
+            )
 
     def _streaming(
-        self,
-        body: dict,
-        model: "PreTrainedModel",
-        processor: "ProcessorMixin",
-        inputs: dict,
-        gen_config: "GenerationConfig",
-        gen_manager: GenerateManager,
-        headers: dict,
+        self, body: dict, engine: "EngineClient", inputs: dict, generation_kwargs: dict, headers: dict
     ) -> "StreamingResponse":
-        """Stream audio via AudioStreamer, as WAV or PCM, in raw bytes or SSE events."""
-        queue, audio_streamer = gen_manager.generate_audio_streaming(model, inputs, gen_config)
+        """Stream audio as it is generated, as WAV or PCM, in raw bytes or SSE events."""
+        queue, audio_streamer = engine.submit_audio_streaming(generate_speech, dict(inputs), generation_kwargs)
         input_len = inputs["input_ids"].shape[-1]
         # A WAV stream starts with its header, then carries the same PCM chunks
         wav_header = None
         if body["response_format"] == "wav":
-            wav_header = streaming_wav_header(processor.feature_extractor.sampling_rate)
+            wav_header = streaming_wav_header(engine.processor.feature_extractor.sampling_rate)
 
         async def sse_gen() -> AsyncGenerator[str, None]:
             try:
@@ -174,7 +159,10 @@ class SpeechHandler(BaseHandler):
                             {"type": "speech.audio.delta", "audio": base64.b64encode(wav_header).decode("ascii")}
                         )
                     )
-                while (item := await queue.get()) is not None:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
                     if isinstance(item, _StreamError):
                         yield self.chunk_to_sse(json.dumps({"type": "error", "message": item.msg}))
                         return
@@ -188,48 +176,37 @@ class SpeechHandler(BaseHandler):
                     "total_tokens": input_len + audio_streamer.total_tokens,
                 }
                 yield self.chunk_to_sse(json.dumps({"type": "speech.audio.done", "usage": usage}))
-            except (GeneratorExit, asyncio.CancelledError):
-                # Client disconnected — abort generation to free GPU.
-                # Re-raise is mandatory: Python raises RuntimeError if GeneratorExit is swallowed.
+            finally:  # stops the generation if the client left
                 audio_streamer.cancel()
-                raise
 
         async def audio_gen() -> AsyncGenerator[bytes, None]:
             try:
                 if wav_header:
                     yield wav_header
-                while (item := await queue.get()) is not None:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
                     if isinstance(item, _StreamError):
                         # Raw audio cannot carry an error: abort the response, so the client sees it is incomplete
                         raise RuntimeError(item.msg)
                     yield item
-            except (GeneratorExit, asyncio.CancelledError):
-                # Client disconnected — abort generation to free GPU.
-                # Re-raise is mandatory: Python raises RuntimeError if GeneratorExit is swallowed.
+            finally:  # stops the generation if the client left
                 audio_streamer.cancel()
-                raise
 
         if body["stream_format"] == "sse":
-            return StreamingResponse(
+            return EventStream(
                 sse_gen(), media_type="text/event-stream", headers={**headers, "X-Accel-Buffering": "no"}
             )
-        return StreamingResponse(audio_gen(), media_type=AUDIO_FORMATS[body["response_format"]], headers=headers)
+        return EventStream(audio_gen(), media_type=AUDIO_FORMATS[body["response_format"]], headers=headers)
 
     async def _non_streaming(
-        self,
-        body: dict,
-        model: "PreTrainedModel",
-        processor: "ProcessorMixin",
-        inputs: dict,
-        gen_config: "GenerationConfig",
-        gen_manager: GenerateManager,
-        headers: dict,
+        self, body: dict, engine: "EngineClient", inputs: dict, generation_kwargs: dict, headers: dict
     ) -> "Response":
         """Run generation and return the encoded audio."""
-        waveform = await gen_manager.generate_audio_non_streaming(model, processor, inputs, gen_config)
-        if waveform is None:
-            raise RuntimeError("The model did not generate audio.")
-        audio = _encode_audio(waveform, body["response_format"], processor.feature_extractor.sampling_rate)
+        waveform = await engine.submit(generate_speech, dict(inputs), generation_kwargs)
+        sampling_rate = engine.processor.feature_extractor.sampling_rate
+        audio = _encode_audio(waveform, body["response_format"], sampling_rate)
         return Response(audio, media_type=AUDIO_FORMATS[body["response_format"]], headers=headers)
 
     @staticmethod
