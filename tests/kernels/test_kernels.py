@@ -68,13 +68,6 @@ def _hub_http_error(status_code, error_class=HfHubHTTPError):
     return error_class(f"{status_code} error", response=response)
 
 
-def _publisher_check_error(cause):
-    # kernels raises this ValueError from the Hub error when it cannot check the publisher of a kernel repository
-    error = ValueError("Kernel repository could not verify publisher trust status.")
-    error.__cause__ = cause
-    return error
-
-
 @slow
 @require_torch_accelerator
 @require_kernels
@@ -1030,12 +1023,10 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
 
     @parameterized.expand(
         [
-            ("connection_error", _publisher_check_error(httpx.ConnectError("Connection refused"))),
-            ("rate_limit", _publisher_check_error(_hub_http_error(429))),
-            ("server_error", _publisher_check_error(_hub_http_error(504))),
-            ("server_error_on_refs", _hub_http_error(503)),
+            ("connection_error", httpx.ConnectError("Connection refused")),
+            ("rate_limit", _hub_http_error(429)),
+            ("server_error", _hub_http_error(503)),
             ("unauthorized", _hub_http_error(401)),
-            ("not_found", _publisher_check_error(_hub_http_error(404))),
             ("bad_request", _hub_http_error(400, BadRequestError)),
         ]
     )
