@@ -78,7 +78,7 @@ deps = {
     "typer": "typer",
     "unidic": "unidic>=1.0.2",
     "unidic_lite": "unidic_lite>=1.0.7",
-    "urllib3": "urllib3<2.0.0",
+    "urllib3": "urllib3>=2.8.0",
     "uvicorn": "uvicorn",
     "pytest-rich": "pytest-rich",
     "libcst": "libcst",
