@@ -19,13 +19,19 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torchvision.transforms.v2 import functional as tvF
 
 from ... import initialization as init
 from ...activations import ACT2CLS, ACT2FN
 from ...backbone_utils import load_backbone
 from ...image_processing_backends import PilBackend, TorchvisionBackend
 from ...image_processing_utils import BatchFeature, SizeDict
-from ...image_transforms import center_to_corners_format, corners_to_center_format
+from ...image_transforms import (
+    center_to_corners_format,
+    corners_to_center_format,
+    group_images_by_shape,
+    reorder_images,
+)
 from ...image_utils import (
     IMAGENET_DEFAULT_MEAN,
     IMAGENET_DEFAULT_STD,
@@ -186,8 +192,8 @@ class RTDetrImageProcessorKwargs(ImagesKwargs, total=False):
         Data format of the annotations. One of "coco_detection" or "coco_panoptic".
     do_convert_annotations (`bool`, *optional*, defaults to `True`):
         Controls whether to convert the annotations to the format expected by the RT_DETR model. Converts the
-        bounding boxes to the format `(center_x, center_y, width, height)` and in the range `[0, 1]`.
-        Can be overridden by the `do_convert_annotations` parameter in the `preprocess` method.
+        bounding boxes to the format `(center_x, center_y, width, height)` and in the range `[0, 1]`, relative to
+        the padded image size. Can be overridden by the `do_convert_annotations` parameter in the `preprocess` method.
     """
 
     format: str | AnnotationFormat
@@ -237,6 +243,129 @@ class RTDetrImageProcessor(DetrImageProcessor):
         else:
             raise ValueError(f"Format {format} is not supported.")
         return target
+
+    def _preprocess(
+        self,
+        images: list["torch.Tensor"],
+        annotations: AnnotationType | list[AnnotationType] | None,
+        return_segmentation_masks: bool,
+        masks_path: str | pathlib.Path | None,
+        do_resize: bool,
+        size: SizeDict,
+        resample: "PILImageResampling | tvF.InterpolationMode | int | None",
+        do_rescale: bool,
+        rescale_factor: float,
+        do_normalize: bool,
+        do_convert_annotations: bool,
+        image_mean: float | list[float] | None,
+        image_std: float | list[float] | None,
+        do_pad: bool,
+        pad_size: SizeDict | None,
+        format: str | AnnotationFormat | None,
+        return_tensors: str | TensorType | None,
+        disable_grouping: bool | None,
+        **kwargs,
+    ) -> BatchFeature:
+        """
+        Preprocess an image or a batch of images so that it can be used by the model.
+        """
+        if annotations is not None and isinstance(annotations, dict):
+            annotations = [annotations]
+
+        if annotations is not None and len(images) != len(annotations):
+            raise ValueError(
+                f"The number of images ({len(images)}) and annotations ({len(annotations)}) do not match."
+            )
+
+        format = AnnotationFormat(format)
+        if annotations is not None:
+            validate_annotations(format, SUPPORTED_ANNOTATION_FORMATS, annotations)
+
+        if (
+            masks_path is not None
+            and format == AnnotationFormat.COCO_PANOPTIC
+            and not isinstance(masks_path, (pathlib.Path, str))
+        ):
+            raise ValueError(
+                "The path to the directory containing the mask PNG files should be provided as a"
+                f" `pathlib.Path` or string object, but is {type(masks_path)} instead."
+            )
+
+        data = {}
+
+        # prepare (COCO annotations as a list of Dict -> RT_DETR target as a single Dict per image)
+        if annotations is not None:
+            annotations = [
+                self.prepare_annotation(
+                    image,
+                    annotation,
+                    format,
+                    return_segmentation_masks=return_segmentation_masks,
+                    masks_path=masks_path,
+                    input_data_format=ChannelDimension.FIRST,
+                )
+                for image, annotation in zip(images, annotations)
+            ]
+
+        grouped_images, grouped_annotations, grouped_images_index = group_images_by_shape(
+            images, annotations, disable_grouping=disable_grouping
+        )
+
+        for key, stacked_images in grouped_images.items():
+            stacked_annotations = grouped_annotations[key]
+            if do_resize:
+                orig_size = stacked_images.shape[-2:]
+                stacked_images = self.resize(stacked_images, size=size, resample=resample)
+                if stacked_annotations is not None:
+                    stacked_annotations = [
+                        self.resize_annotation(
+                            annotation,
+                            orig_size=orig_size,
+                            target_size=stacked_images.shape[-2:],
+                        )
+                        for annotation in stacked_annotations
+                    ]
+            # Fused rescale and normalize
+            stacked_images = self.rescale_and_normalize(
+                stacked_images, do_rescale, rescale_factor, do_normalize, image_mean, image_std
+            )
+            if do_convert_annotations and stacked_annotations is not None:
+                image_size = get_image_size(stacked_images, ChannelDimension.FIRST)
+                stacked_annotations = [
+                    self.normalize_annotation(annotation, image_size) for annotation in stacked_annotations
+                ]
+            grouped_images[key] = stacked_images
+            grouped_annotations[key] = stacked_annotations
+        processed_images = reorder_images(grouped_images, grouped_images_index)
+
+        if do_pad:
+            # depends on all resized image shapes so we need another loop
+            if pad_size is not None:
+                padded_size = (pad_size.height, pad_size.width)
+            else:
+                padded_size = get_max_height_width(processed_images)
+
+            grouped_masks = {}
+            for key, stacked_images in grouped_images.items():
+                grouped_images[key], grouped_masks[key], grouped_annotations[key] = self.pad(
+                    stacked_images,
+                    padded_size,
+                    annotation=grouped_annotations[key],
+                    # The model outputs boxes normalized by the padded image size
+                    update_bboxes=do_convert_annotations,
+                )
+
+            processed_images = reorder_images(grouped_images, grouped_images_index)
+            data.update({"pixel_mask": torch.stack(reorder_images(grouped_masks, grouped_images_index), dim=0)})
+
+        data.update({"pixel_values": torch.stack(processed_images, dim=0)})
+        encoded_inputs = BatchFeature(data, tensor_type=return_tensors)
+        if annotations is not None:
+            annotations = reorder_images(grouped_annotations, grouped_images_index)
+            encoded_inputs["labels"] = [
+                BatchFeature(annotation, tensor_type=return_tensors) for annotation in annotations
+            ]
+        return encoded_inputs
 
     @requires(backends=("torch",))
     def post_process_object_detection(

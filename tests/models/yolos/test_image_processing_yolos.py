@@ -265,10 +265,11 @@ class YolosImageProcessingTest(AnnotationFormatTestMixin, ImageProcessingTestMix
 
             # Check the pixel values have been padded
             postprocessed_height, postprocessed_width = 800, 1056
+            unpadded_width_1 = 800
             expected_shape = torch.Size([2, 3, postprocessed_height, postprocessed_width])
             self.assertEqual(encoding["pixel_values"].shape, expected_shape)
 
-            # Check the bounding boxes have been adjusted for padded images
+            # Check the bounding boxes are relative to the unpadded images
             self.assertEqual(encoding["labels"][0]["boxes"].shape, torch.Size([6, 4]))
             self.assertEqual(encoding["labels"][1]["boxes"].shape, torch.Size([6, 4]))
             expected_boxes_0 = torch.tensor(
@@ -283,12 +284,12 @@ class YolosImageProcessingTest(AnnotationFormatTestMixin, ImageProcessingTestMix
             )
             expected_boxes_1 = torch.tensor(
                 [
-                    [0.4169, 0.2765, 0.0458, 0.2215],
-                    [0.1284, 0.2016, 0.1576, 0.0940],
-                    [0.3792, 0.4933, 0.7559, 0.9865],
-                    [0.3794, 0.5002, 0.7563, 0.9955],
-                    [0.1990, 0.5456, 0.3566, 0.8646],
-                    [0.5845, 0.4115, 0.3462, 0.7161],
+                    [0.5503, 0.2765, 0.0604, 0.2215],
+                    [0.1695, 0.2016, 0.2080, 0.0940],
+                    [0.5006, 0.4933, 0.9978, 0.9865],
+                    [0.5008, 0.5002, 0.9983, 0.9955],
+                    [0.2627, 0.5456, 0.4707, 0.8646],
+                    [0.7715, 0.4115, 0.4570, 0.7161],
                 ]
             )
             torch.testing.assert_close(encoding["labels"][0]["boxes"], expected_boxes_0, rtol=1e-3, atol=1e-3)
@@ -320,9 +321,9 @@ class YolosImageProcessingTest(AnnotationFormatTestMixin, ImageProcessingTestMix
             ).T
             unnormalized_boxes_1 = torch.vstack(
                 [
-                    expected_boxes_1[:, 0] * postprocessed_width,
+                    expected_boxes_1[:, 0] * unpadded_width_1,
                     expected_boxes_1[:, 1] * postprocessed_height,
-                    expected_boxes_1[:, 2] * postprocessed_width,
+                    expected_boxes_1[:, 2] * unpadded_width_1,
                     expected_boxes_1[:, 3] * postprocessed_height,
                 ]
             ).T
@@ -388,10 +389,11 @@ class YolosImageProcessingTest(AnnotationFormatTestMixin, ImageProcessingTestMix
 
             # Check the pixel values have been padded
             postprocessed_height, postprocessed_width = 800, 1056
+            unpadded_width_1 = 800
             expected_shape = torch.Size([2, 3, postprocessed_height, postprocessed_width])
             self.assertEqual(encoding["pixel_values"].shape, expected_shape)
 
-            # Check the bounding boxes have been adjusted for padded images
+            # Check the bounding boxes are relative to the unpadded images
             self.assertEqual(encoding["labels"][0]["boxes"].shape, torch.Size([6, 4]))
             self.assertEqual(encoding["labels"][1]["boxes"].shape, torch.Size([6, 4]))
             expected_boxes_0 = torch.tensor(
@@ -406,12 +408,12 @@ class YolosImageProcessingTest(AnnotationFormatTestMixin, ImageProcessingTestMix
             )
             expected_boxes_1 = torch.tensor(
                 [
-                    [0.1591, 0.3262, 0.2841, 0.5175],
-                    [0.4678, 0.2463, 0.2746, 0.4275],
-                    [0.3030, 0.2956, 0.6042, 0.5913],
-                    [0.1023, 0.1200, 0.1250, 0.0550],
-                    [0.3329, 0.1656, 0.0350, 0.1312],
-                    [0.3026, 0.2994, 0.6051, 0.5987],
+                    [0.2100, 0.3262, 0.3750, 0.5175],
+                    [0.6175, 0.2463, 0.3625, 0.4275],
+                    [0.4000, 0.2956, 0.7975, 0.5913],
+                    [0.1350, 0.1200, 0.1650, 0.0550],
+                    [0.4394, 0.1656, 0.0463, 0.1312],
+                    [0.3994, 0.2994, 0.7987, 0.5987],
                 ]
             )
             torch.testing.assert_close(encoding["labels"][0]["boxes"], expected_boxes_0, rtol=1e-3, atol=1e-3)
@@ -444,9 +446,9 @@ class YolosImageProcessingTest(AnnotationFormatTestMixin, ImageProcessingTestMix
             ).T
             unnormalized_boxes_1 = torch.vstack(
                 [
-                    expected_boxes_1[:, 0] * postprocessed_width,
+                    expected_boxes_1[:, 0] * unpadded_width_1,
                     expected_boxes_1[:, 1] * postprocessed_height,
-                    expected_boxes_1[:, 2] * postprocessed_width,
+                    expected_boxes_1[:, 2] * unpadded_width_1,
                     expected_boxes_1[:, 3] * postprocessed_height,
                 ]
             ).T

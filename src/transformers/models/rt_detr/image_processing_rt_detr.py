@@ -57,8 +57,8 @@ class RTDetrImageProcessorKwargs(ImagesKwargs, total=False):
         Data format of the annotations. One of "coco_detection" or "coco_panoptic".
     do_convert_annotations (`bool`, *optional*, defaults to `True`):
         Controls whether to convert the annotations to the format expected by the RT_DETR model. Converts the
-        bounding boxes to the format `(center_x, center_y, width, height)` and in the range `[0, 1]`.
-        Can be overridden by the `do_convert_annotations` parameter in the `preprocess` method.
+        bounding boxes to the format `(center_x, center_y, width, height)` and in the range `[0, 1]`, relative to
+        the padded image size. Can be overridden by the `do_convert_annotations` parameter in the `preprocess` method.
     """
 
     format: str | AnnotationFormat
@@ -493,6 +493,7 @@ class RTDetrImageProcessor(TorchvisionBackend):
                     stacked_images,
                     padded_size,
                     annotation=grouped_annotations[key],
+                    # The model outputs boxes normalized by the padded image size
                     update_bboxes=do_convert_annotations,
                 )
 
