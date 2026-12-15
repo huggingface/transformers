@@ -53,6 +53,8 @@ class PocketTTSAudioTokenizerModelTester(ModelTesterConfigMixin):
         "num_frames": 5,
         "latent_dim": 8,
         "hidden_size": 32,
+        # wider than `hidden_size`, so the common tests run through the decoder's `input_proj`
+        "upsample_hidden_size": 64,
         "num_filters": 4,
         "upsampling_ratios": [4, 2],
         "latent_stride": 8,
@@ -79,6 +81,7 @@ class PocketTTSAudioTokenizerModelTester(ModelTesterConfigMixin):
         return PocketTTSAudioTokenizerConfig(
             latent_dim=self.latent_dim,
             hidden_size=self.hidden_size,
+            upsample_hidden_size=self.upsample_hidden_size,
             num_filters=self.num_filters,
             upsampling_ratios=self.upsampling_ratios,
             latent_stride=self.latent_stride,
@@ -86,7 +89,7 @@ class PocketTTSAudioTokenizerModelTester(ModelTesterConfigMixin):
             num_attention_heads=self.num_attention_heads,
             num_key_value_heads=self.num_attention_heads,
             intermediate_size=self.intermediate_size,
-            upsample_groups=self.hidden_size,
+            upsample_groups=self.upsample_hidden_size,
             max_position_embeddings=self.max_position_embeddings,
         )
 
@@ -200,37 +203,6 @@ class PocketTTSAudioTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
             encoder_only.decode(latents)
         with self.assertRaises(ValueError):
             decoder_only.encode(input_values)
-
-    def test_model_with_upsample_hidden_size(self):
-        # the decoder upsamples the latents at 32 channels, then projects them to its transformer and SEANet's 16
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        config = PocketTTSAudioTokenizerConfig.from_dict(
-            {**config.to_dict(), "hidden_size": 16, "head_dim": None, "upsample_hidden_size": 32}
-        )
-        model = PocketTTSAudioTokenizerModel(config).to(torch_device).eval()
-        self.assertEqual(tuple(model.latent_proj.weight.shape), (32, config.latent_dim, 1))
-        self.assertEqual(tuple(model.decoder.input_proj.weight.shape), (16, 32))
-        self.assertIsNone(model.decoder.input_proj.bias)
-        self.assertEqual(model.decoder.decoder_transformer.layers[0].self_attn.head_dim, 8)
-        self.assertIsNone(PocketTTSAudioTokenizerModel(self.model_tester.get_config()).decoder.input_proj)
-
-        with torch.no_grad():
-            result = model(**inputs_dict)
-        num_samples = self.model_tester.num_frames * config.frame_size
-        self.assertEqual(result.audio_values.shape, (self.model_tester.batch_size, config.audio_channels, num_samples))
-
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            model.save_pretrained(tmp_dir)
-            reloaded, loading_info = PocketTTSAudioTokenizerModel.from_pretrained(tmp_dir, output_loading_info=True)
-            _, decoder_half_info = PocketTTSAudioTokenizerDecoderModel.from_pretrained(
-                tmp_dir, output_loading_info=True
-            )
-        for info in (loading_info, decoder_half_info):
-            self.assertFalse(any(info.values()), info)
-        self.assertEqual(reloaded.config.upsample_hidden_size, 32)
-        reloaded.to(torch_device).eval()
-        with torch.no_grad():
-            torch.testing.assert_close(reloaded.decode(result.latents).audio_values, result.audio_values)
 
 
 @require_torch

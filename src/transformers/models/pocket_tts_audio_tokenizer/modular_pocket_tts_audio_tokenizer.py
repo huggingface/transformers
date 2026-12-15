@@ -91,9 +91,9 @@ class PocketTTSAudioTokenizerConfig(MimiConfig):
         encoder's downsampling convolution outputs `latent_dim` channels, and the decoder projects them back to
         `hidden_size` before upsampling.
     upsample_hidden_size (`int`, *optional*):
-        Width the decoder projects the latents to and upsamples them at, when it differs from `hidden_size`: a linear
+        Width the decoder projects the latents to and upsamples them at. When it differs from `hidden_size`, a linear
         layer without bias then projects the upsampled latents to `hidden_size`, the width of the decoder transformer
-        and of the SEANet decoder. If not specified, the decoder works at `hidden_size` throughout, without that layer.
+        and of the SEANet decoder. Defaults to `hidden_size`.
 
     Example:
 
@@ -126,6 +126,7 @@ class PocketTTSAudioTokenizerConfig(MimiConfig):
     def __post_init__(self, **kwargs):
         self.upsampling_ratios = self.upsampling_ratios if self.upsampling_ratios else [6, 5, 4]
         self.head_dim = self.head_dim or self.hidden_size // self.num_attention_heads
+        self.upsample_hidden_size = self.upsample_hidden_size or self.hidden_size
         # set to `False` by `encoder_config=None` / `decoder_config=None`, see `encoder_config`
         self._has_encoder = self._has_decoder = True
         PreTrainedConfig.__post_init__(self, **kwargs)
@@ -261,8 +262,8 @@ class PocketTTSAudioTokenizerDecoderModel(MimiDecoderModel):
         self.upsample = (
             PocketTTSAudioTokenizerConvTranspose1d(
                 config,
-                config.upsample_hidden_size or config.hidden_size,
-                config.upsample_hidden_size or config.hidden_size,
+                config.upsample_hidden_size,
+                config.upsample_hidden_size,
                 kernel_size=2 * config.latent_stride,
                 stride=config.latent_stride,
                 bias=False,
@@ -273,7 +274,7 @@ class PocketTTSAudioTokenizerDecoderModel(MimiDecoderModel):
         )
         self.input_proj = (
             nn.Linear(config.upsample_hidden_size, config.hidden_size, bias=False)
-            if config.upsample_hidden_size is not None
+            if config.upsample_hidden_size != config.hidden_size
             else None
         )
 
@@ -326,9 +327,7 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
         super().__init__(config)
         self.encoder = AutoModel.from_config(config.encoder_config) if config.encoder_config is not None else None
         self.decoder = AutoModel.from_config(config.decoder_config) if config.decoder_config is not None else None
-        self.latent_proj = nn.Conv1d(
-            config.latent_dim, config.upsample_hidden_size or config.hidden_size, kernel_size=1, bias=False
-        )
+        self.latent_proj = nn.Conv1d(config.latent_dim, config.upsample_hidden_size, kernel_size=1, bias=False)
         self.post_init()
 
     @can_return_tuple
@@ -394,8 +393,7 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
         **kwargs: Unpack[TransformersKwargs],
     ) -> PocketTTSAudioTokenizerDecoderOutput:
         """
-        Decodes continuous latents into audio: the latents are projected to `upsample_hidden_size` (`hidden_size` when
-        not specified), then decoded by
+        Decodes continuous latents into audio: the latents are projected to `upsample_hidden_size`, then decoded by
         [`PocketTTSAudioTokenizerDecoderModel.forward`].
 
         Args:

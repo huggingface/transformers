@@ -78,9 +78,9 @@ class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
         encoder's downsampling convolution outputs `latent_dim` channels, and the decoder projects them back to
         `hidden_size` before upsampling.
     upsample_hidden_size (`int`, *optional*):
-        Width the decoder projects the latents to and upsamples them at, when it differs from `hidden_size`: a linear
+        Width the decoder projects the latents to and upsamples them at. When it differs from `hidden_size`, a linear
         layer without bias then projects the upsampled latents to `hidden_size`, the width of the decoder transformer
-        and of the SEANet decoder. If not specified, the decoder works at `hidden_size` throughout, without that layer.
+        and of the SEANet decoder. Defaults to `hidden_size`.
 
     Example:
 
@@ -135,6 +135,7 @@ class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
     def __post_init__(self, **kwargs):
         self.upsampling_ratios = self.upsampling_ratios if self.upsampling_ratios else [6, 5, 4]
         self.head_dim = self.head_dim or self.hidden_size // self.num_attention_heads
+        self.upsample_hidden_size = self.upsample_hidden_size or self.hidden_size
         # set to `False` by `encoder_config=None` / `decoder_config=None`, see `encoder_config`
         self._has_encoder = self._has_decoder = True
         super().__post_init__(**kwargs)

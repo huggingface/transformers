@@ -1119,8 +1119,8 @@ class PocketTTSAudioTokenizerDecoderModel(PocketTTSAudioTokenizerPreTrainedModel
         self.upsample = (
             PocketTTSAudioTokenizerConvTranspose1d(
                 config,
-                config.upsample_hidden_size or config.hidden_size,
-                config.upsample_hidden_size or config.hidden_size,
+                config.upsample_hidden_size,
+                config.upsample_hidden_size,
                 kernel_size=2 * config.latent_stride,
                 stride=config.latent_stride,
                 bias=False,
@@ -1134,7 +1134,7 @@ class PocketTTSAudioTokenizerDecoderModel(PocketTTSAudioTokenizerPreTrainedModel
         self.decoder_seanet = PocketTTSAudioTokenizerDecoder(config)
         self.input_proj = (
             nn.Linear(config.upsample_hidden_size, config.hidden_size, bias=False)
-            if config.upsample_hidden_size is not None
+            if config.upsample_hidden_size != config.hidden_size
             else None
         )
 
@@ -1189,9 +1189,7 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
         super().__init__(config)
         self.encoder = AutoModel.from_config(config.encoder_config) if config.encoder_config is not None else None
         self.decoder = AutoModel.from_config(config.decoder_config) if config.decoder_config is not None else None
-        self.latent_proj = nn.Conv1d(
-            config.latent_dim, config.upsample_hidden_size or config.hidden_size, kernel_size=1, bias=False
-        )
+        self.latent_proj = nn.Conv1d(config.latent_dim, config.upsample_hidden_size, kernel_size=1, bias=False)
         self.post_init()
 
     @can_return_tuple
@@ -1257,8 +1255,7 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
         **kwargs: Unpack[TransformersKwargs],
     ) -> PocketTTSAudioTokenizerDecoderOutput:
         """
-        Decodes continuous latents into audio: the latents are projected to `upsample_hidden_size` (`hidden_size` when
-        not specified), then decoded by
+        Decodes continuous latents into audio: the latents are projected to `upsample_hidden_size`, then decoded by
         [`PocketTTSAudioTokenizerDecoderModel.forward`].
 
         Args:
