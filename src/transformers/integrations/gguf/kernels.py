@@ -140,8 +140,8 @@ def get_ggml_layer_mapping() -> dict:
     }
 
 
-def apply_ggml_kernels(model) -> None:
-    """Graft ggml's layer kernels (router, norm, gated delta net) onto the model, and nothing else."""
+def kernelize_ggml_layers(model) -> None:
+    """Graft ggml's layer kernels onto a GGUF model, and nothing else."""
     from kernels import Mode, kernelize, register_kernel_mapping, use_kernel_mapping
 
     # Resolve first and keep what answers: `kernelize` stops at the first entry it cannot fetch.

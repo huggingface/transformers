@@ -16,7 +16,6 @@
 from ..utils import is_torch_available, is_torch_mps_available, logging
 from ..utils.quantization_config import GgufConfig
 from .base import HfQuantizer
-from .quantizers_utils import is_attn_implementation_requested
 
 
 if is_torch_available():
@@ -91,7 +90,7 @@ class GgufHfQuantizer(HfQuantizer):
 
     def update_attn_implementation(self, config):
         """Remember whether an attention was asked for. The default itself is set once the weights are loaded."""
-        self.attn_requested = is_attn_implementation_requested(config)
+        self.attn_requested = config._is_attn_implementation_set()
         return config
 
     def read_header(self, gguf_file: str):
@@ -149,13 +148,13 @@ class GgufHfQuantizer(HfQuantizer):
         """Fill in what needs the weights already in place: the input permutations, then the layer kernels."""
         if not self.supported:
             return model
-        from ..integrations.gguf.kernels import apply_ggml_kernels
+        from ..integrations.gguf.kernels import kernelize_ggml_layers
 
         for param_name, module in self.packed_modules.items():
             permutation = self.input_permutations.get(param_name)
             if permutation is not None:
                 module.input_permutation = permutation.to(module.weight.device)
-        apply_ggml_kernels(model)
+        kernelize_ggml_layers(model)
         if not self.quantization_config.dequantize and not self.attn_requested:
             GGML_ATTN = "ggml-org/ggml-attn"
             try:

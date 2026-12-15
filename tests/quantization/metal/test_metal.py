@@ -261,23 +261,21 @@ class AffineKernelVsReferenceTest(unittest.TestCase):
         # the kernel fuses `scale * q + bias`: one rounding fewer than torch in float32
         torch.testing.assert_close(out, ref, rtol=0, atol=1e-7 if dtype == torch.float32 else 0)
 
-    def test_dispatch_uses_kernel_on_mps_and_reference_on_cpu(self):
+    @parameterized.expand([("mps", True), ("cpu", False)])
+    def test_dispatch_uses_kernel_on_mps_and_reference_on_cpu(self, device, expect_kernel):
         from transformers.integrations import metal_quantization
 
-        weight = (torch.randn(64, 256) * 0.05).to(torch.bfloat16)
-        for device, expect_kernel in (("mps", True), ("cpu", False)):
-            with self.subTest(device=device):
-                w = weight.to(device)
-                with patch.object(
-                    metal_quantization, "_affine_quantize_tensor", wraps=metal_quantization._affine_quantize_tensor
-                ) as reference:
-                    packed, scales, biases = metal_quantization.affine_quantize(w, group_size=64, bits=4)
-                self.assertEqual(reference.called, not expect_kernel)
-                self.assertEqual(packed.device.type, device)
-                self.assertEqual(scales.dtype, torch.bfloat16)
-                deq = metal_quantization.affine_dequantize(packed, scales, biases, group_size=64, bits=4)
-                self.assertEqual(deq.dtype, torch.bfloat16)
-                self.assertEqual(deq.shape, weight.shape)
+        weight = (torch.randn(64, 256) * 0.05).to(torch.bfloat16).to(device)
+        with patch.object(
+            metal_quantization, "_affine_quantize_tensor", wraps=metal_quantization._affine_quantize_tensor
+        ) as reference:
+            packed, scales, biases = metal_quantization.affine_quantize(weight, group_size=64, bits=4)
+        self.assertEqual(reference.called, not expect_kernel)
+        self.assertEqual(packed.device.type, device)
+        self.assertEqual(scales.dtype, torch.bfloat16)
+        deq = metal_quantization.affine_dequantize(packed, scales, biases, group_size=64, bits=4)
+        self.assertEqual(deq.dtype, torch.bfloat16)
+        self.assertEqual(deq.shape, weight.shape)
 
 
 @require_torch
