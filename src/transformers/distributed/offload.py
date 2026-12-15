@@ -196,6 +196,7 @@ class ExpertsOffloadStore:
         self.row_readers: dict[str, _RowReader] = {}
         self.key_files: dict[str, str] | None = None  # checkpoint key -> file, set by the loader
         self.handles = {}  # file -> safe_open handle of the prefetch loaders
+        self.headers: dict[str, tuple[int, dict]] = {}  # file -> (data section start, parsed header)
         self.order: list[str] = []
         self.readers: dict[str, list] = {}  # module name -> [read(expert) -> {param: tensor}]
         self.pools: dict[str, _Pool] = {}
@@ -304,11 +305,22 @@ class ExpertsOffloadStore:
     def _read(self, layer, expert):
         """One expert's rows in host memory (MPS, CPU). Runs on an io thread, so it never touches the device: the
         loader's own slices may be MPS handles, and MPS work issued from several threads at once is not safe. The main
-        thread copies the rows into the slot (`_install`); on unified memory that is one memcpy."""
+        thread copies the rows into the slot (`_install`); on unified memory that is one memcpy.
+
+        A row that is one plain block of the target's dtype in the file (the stacked banks of the transformers
+        format) goes through the `ExpertRowReader` seam -- the pluggable fast reader, straight into a host slot.
+        Anything else (dtype conversion, no key map) keeps the slice path."""
         self.reads += 1
         out = {}
         for reader in self.readers[layer]:
             for param, slice_, rows, dtype, key in reader.sources(expert):
+                bank = self._bank_row(key, expert, dtype)
+                if bank is not None:
+                    path, offset, nbytes, shape = bank
+                    slot = torch.empty((1, *shape[1:]), dtype=dtype)
+                    self.reader.read_rows([ReadRow(path, key, expert, slot, offset, nbytes, slot.data_ptr())])
+                    out[param] = slot[0]
+                    continue
                 if self.key_files is not None:
                     slice_ = self._handle(self.key_files[key]).get_slice(key)  # a CPU handle
                 out[param] = slice_[rows].to("cpu", dtype)[0]
@@ -334,6 +346,31 @@ class ExpertsOffloadStore:
         if file not in self.handles:
             self.handles[file] = safe_open(file, framework="pt")
         return self.handles[file]
+
+    def _header(self, path):
+        """(data section start, parsed header) of a checkpoint file, parsed once per file; shared by the
+        generic reads and the MPS router's `_locate`."""
+        if path not in self.headers:
+            with open(path, "rb") as f:
+                size = struct.unpack("<Q", f.read(8))[0]
+                self.headers[path] = (8 + size, json.loads(f.read(size)))
+        return self.headers[path]
+
+    def _bank_row(self, key, row, dtype):
+        """`(path, byte offset, row bytes, shape)` of `key`'s row `row` when it is one plain block of
+        `dtype` -- everything a reader needs, header in hand; `None` when the generic slice path must
+        handle it (an unlisted file, an unknown or mismatched storage dtype)."""
+        if self.key_files is None:
+            return None
+        path = self.key_files[key]
+        start, header = self._header(path)
+        info = header[key]
+        rows, shape = info["shape"][0], info["shape"]
+        stored = _STORAGE_DTYPES.get(info["dtype"])
+        if not shape or stored is None or stored != dtype:
+            return None
+        row_bytes = (info["data_offsets"][1] - info["data_offsets"][0]) // rows
+        return path, start + info["data_offsets"][0] + row * row_bytes, row_bytes, shape
 
     def _prefetch_batch(self, layer, futures):
         """Read a batch of experts with one prefetch loader per file (a list of row slices per bank) and hand each
@@ -549,6 +586,24 @@ def _prefetch_to_mps_supported() -> bool:
         return False
 
 
+# safetensors header dtype names -> torch dtypes: a row is a plain block of one of these
+_STORAGE_DTYPES = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "U16": torch.uint16,
+    "U32": torch.uint32,
+    "U64": torch.uint64,
+    "BOOL": torch.bool,
+}
+
+
 class ReadRow(NamedTuple):
     """One expert row to move. `name`'s `row` in `path` lands in the slot view `out` (a CPU or MPS tensor
     with the row's dtype and shape); the same bytes sit at `offset` in the file, `nbytes` of them, at the
@@ -722,7 +777,6 @@ class _MPSHostRouter:
         self.counter = 0
         self.jobs = queue.SimpleQueue()
         self.buffers: dict[str, torch.Tensor] = {}  # layer -> routing buffer (int32, -1 = not landed)
-        self.files: dict = {}  # (path, "header") -> (data start, parsed header)
         self.layout: dict[
             tuple[str, str], tuple[str, int, int]
         ] = {}  # (layer, param) -> (path, base offset, row bytes)

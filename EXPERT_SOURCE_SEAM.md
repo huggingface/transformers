@@ -69,11 +69,14 @@ also take over paths 1–2.
 ## Wiring
 
 1. `ExpertsOffloadStore.__init__(..., reader: ExpertRowReader | None = None)` →
-   `self.reader = reader or (PreadvReader() if hasattr(os, "preadv") else SafetensorsReader())`.
+   `self.reader = reader or (PreadvReader() if hasattr(os, "preadv") else SafetensorsReader())`;
+   `from_pretrained(..., experts_offload_reader=...)` threads it.
 2. `_MPSHostRouter._install_many` fallback builds `ReadRow`s and calls
    `self.store.reader.read_rows(rows)` instead of the inline per-row `preadv` loop.
-3. `stats()` surfaces `reader.read_bytes` / `reader.read_calls`.
-4. `apply_experts_offload(..., reader=)` and the `from_pretrained` kwarg thread it through.
+3. `ExpertsOffloadStore._read` (generic/CPU/MPS) resolves plain stacked rows through the shared
+   `_bank_row` (header parsed once per file, shared with `_locate`) and fills a host slot via
+   `read_rows`; anything needing dtype conversion keeps the slice path.
+4. `stats()` surfaces `reader.read_bytes` / `reader.read_calls`.
 
 ## Benchmark hook
 

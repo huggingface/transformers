@@ -70,6 +70,31 @@ class ExpertsOffloadTest(unittest.TestCase):
         )
         return model, model._experts_offload
 
+    @unittest.skipUnless(hasattr(os, "preadv"), "the spy reads through os.preadv")
+    def test_generic_reads_flow_through_the_reader(self):
+        # the CPU/MPS generic path (`_read`) hands plain stacked rows to the pluggable reader
+        from transformers.distributed.offload import PreadvReader, ReadRow
+
+        class SpyReader(PreadvReader):
+            def __init__(self):
+                super().__init__()
+                self.seen = []
+
+            def read_rows(self, rows):
+                self.seen += rows
+                super().read_rows(rows)
+
+        with tempfile.TemporaryDirectory() as path:
+            self.model.save_pretrained(path, save_original_format=False)
+            spy = SpyReader()
+            model, store = self.load(path, 5, experts_offload_reader=spy)
+            torch.testing.assert_close(self.generate(model), self.expected)
+            self.assertTrue(spy.seen)
+            self.assertTrue(all(isinstance(r, ReadRow) for r in spy.seen))
+            banks = {key for reader in store.readers.values() for r in reader for *_, key in r.banks}
+            self.assertEqual({r.name for r in spy.seen}, banks)  # every bank row went through the seam
+            self.assertGreater(spy.read_bytes, 0)
+
     def test_matches_eager_for_every_cache_size_and_lookahead(self):
         with tempfile.TemporaryDirectory() as path:
             self.model.save_pretrained(path, save_original_format=False)  # stacked banks: one row per expert
