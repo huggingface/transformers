@@ -299,46 +299,42 @@ class KernelConfig(PushToHubMixin):
         """
         from kernels import Mode
 
+        mode = Mode.TRAINING if model.training else Mode.INFERENCE
+        if compile:
+            mode = mode | Mode.TORCH_COMPILE
+        self.kernel_mapping = self._get_compatible_mapping(infer_device(model), mode)
+
+    def _get_compatible_mapping(self, device, mode):
+        """Resolve the mapping for one kernelization without discarding other devices or modes."""
         compatible_mapping = {}
-        current_device = infer_device(model)
         for layer_name, kernel in self.kernel_mapping.items():
-            # Infer Mode: use Mode.TRAINING if model is training, else use Mode.INFERENCE
-            mode = Mode.TRAINING if model.training else Mode.INFERENCE
-            if compile:
-                mode = mode | Mode.TORCH_COMPILE
-
-            if isinstance(kernel, (str, tuple)):
-                kernel = {current_device: kernel}
-
-            for device, repo in kernel.items():
-                if device != current_device:
+            if isinstance(kernel, dict):
+                if all(not isinstance(repo, (str, tuple)) for repo in kernel.values()):
+                    # Direct callers of kernelize can pass ready-to-use repository objects.
+                    compatible_mapping[layer_name] = kernel
                     continue
-
-                if self.use_local_kernel:
-                    add_to_mapping_local(layer_name, device, repo, mode, compatible_mapping)
+                if device not in kernel:
                     continue
+                repo = kernel[device]
+            elif device in KERNELS_SUPPORTED_DEVICE_TYPES:
+                repo = kernel
+            else:
+                continue
 
-                # Infer metadata (revision/version/trust_remote_code)
-                if isinstance(repo, tuple):
-                    repo_name, metadata = repo
-                    revision = metadata.get("revision", None)
-                    version = metadata.get("version", None)
-                    trust_remote_code = metadata.get("trust_remote_code", False)
-                else:
-                    repo_name = repo
-                    revision = None
-                    version = 1
-                    trust_remote_code = False
+            repo_name, metadata = repo if isinstance(repo, tuple) else (repo, {"version": 1})
+            if self.use_local_kernel:
+                add_to_mapping_local(layer_name, device, repo_name, mode, compatible_mapping)
+                continue
 
-                add_to_mapping(
-                    layer_name,
-                    device=device,
-                    repo_name=repo_name,
-                    mode=mode,
-                    compatible_mapping=compatible_mapping,
-                    version=version,
-                    revision=revision,
-                    trust_remote_code=trust_remote_code,
-                )
+            add_to_mapping(
+                layer_name,
+                device=device,
+                repo_name=repo_name,
+                mode=mode,
+                compatible_mapping=compatible_mapping,
+                version=metadata.get("version"),
+                revision=metadata.get("revision"),
+                trust_remote_code=metadata.get("trust_remote_code", False),
+            )
 
-        self.kernel_mapping = compatible_mapping
+        return compatible_mapping

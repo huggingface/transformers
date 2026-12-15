@@ -1020,6 +1020,73 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
 class TestKernelMappingDeviceFiltering(TestCasePlus):
     """Test that kernel mappings correctly filter by current device."""
 
+    def _save_tiny_llama(self):
+        from transformers import LlamaConfig, LlamaModel
+
+        config = LlamaConfig(
+            hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2, vocab_size=32
+        )
+        tmpdir = self.get_auto_remove_tmp_dir()
+        LlamaModel(config).save_pretrained(tmpdir)
+        return tmpdir
+
+    def test_reuse_kernel_config_across_loads(self):
+        from transformers import LlamaModel
+
+        tmpdir = self._save_tiny_llama()
+        entry = ("kernels-community/liger-kernels:LigerRMSNorm", {"version": 4})
+        kernel_config = KernelConfig({"RMSNorm": {"cuda": entry, "rocm": entry}}, inherit_mapping=False)
+        with patch.object(LayerRepository, "load") as load:
+            for _ in range(2):
+                model = LlamaModel.from_pretrained(tmpdir, use_kernels=True, kernel_config=kernel_config)
+                self.assertIs(model.norm.forward.__func__, type(model.norm).forward)
+
+        load.assert_not_called()
+        self.assertEqual(kernel_config.kernel_mapping, {"RMSNorm": {"cuda": entry, "rocm": entry}})
+        self.assertEqual(kernel_config.registered_layer_names, {})
+
+    @require_accelerate
+    @require_torch_accelerator
+    def test_enable_kernels_after_offloading(self):
+        from transformers import LlamaModel
+
+        device_map = {"embed_tokens": "cpu", "layers": torch_device, "norm": torch_device, "rotary_emb": torch_device}
+        model = LlamaModel.from_pretrained(self._save_tiny_llama(), device_map=device_map, use_kernels=False)
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize") as kernelize:
+            model.set_use_kernels(True)
+
+        self.assertEqual(kernelize.call_args.kwargs["device"], get_device_type(torch_device))
+
+    @require_accelerate
+    @require_torch_accelerator
+    def test_set_use_kernels_refreshes_mapping_after_device_change(self):
+        from transformers import LlamaModel
+
+        class MockRMSNorm(torch.nn.Module):
+            def forward(self, hidden_states):
+                return hidden_states
+
+        tmpdir = self._save_tiny_llama()
+        backend = get_device_type(torch_device)
+        kernel_config = KernelConfig({"RMSNorm": {backend: "test/kernel:Norm"}}, inherit_mapping=False)
+        with (
+            patch.dict("kernels._internals.layer.layer._CACHED_LAYER", clear=True),
+            patch.object(LayerRepository, "load", return_value=MockRMSNorm),
+        ):
+            model = LlamaModel.from_pretrained(tmpdir, device_map="cpu", use_kernels=True, kernel_config=kernel_config)
+            self.assertIs(model.norm.forward.__func__, type(model.norm).forward)
+
+            model.to(torch_device)
+            model.set_use_kernels(True)
+            self.assertIs(model.norm.forward.__func__, MockRMSNorm.forward)
+
+            model.train()
+            self.assertIs(model.norm.forward.__func__, MockRMSNorm.forward)
+
+            model.cpu()
+            model.set_use_kernels(True)
+            self.assertIs(model.norm.forward.__func__, type(model.norm).forward)
+
     @parameterized.expand([("cuda",), ("rocm",)])
     def test_multi_device_mapping_filters_correctly(self, backend):
         """
