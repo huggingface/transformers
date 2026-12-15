@@ -61,12 +61,15 @@ def get_initial_states(
     if read_index is not None:
         if initial_state is None:
             raise ValueError("An initial state is required when a read index is passed")
+        # Gather the initial states using the read index and check the shape matches the expected one
         initial_states = initial_state[read_index]
         if initial_states.shape != initial_state_shape:
             raise ValueError(f"{initial_states.shape = } does not match the expected shape {initial_state_shape = }")
         return initial_states
+
     elif initial_state is None:
         return hidden_states.new_zeros(*initial_state_shape)
+
     else:
         return initial_state
 
@@ -93,17 +96,22 @@ def insert_states_into_packed_sequence(
     num_tokens = hidden_states.shape[0]
     batch_size = cu_seq_lens.shape[0] - 1
     device = hidden_states.device
+
     # Compute the cumulative sequence lengths after inserting the states
     packed_cu_seq_lens = cu_seq_lens.long() + torch.arange(batch_size + 1, device=device) * state_len
     state_positions = torch.arange(state_len, device=device)
     token_positions = torch.arange(num_tokens, device=device)
+
     # Compute the positions of the states and tokens in the packed stream. Each token is shifted by the states of the
     # sequences that start before it, its own included.
     state_idx = packed_cu_seq_lens[:-1, None] + state_positions
     token_idx = token_positions + torch.searchsorted(cu_seq_lens[:-1].long(), token_positions, right=True) * state_len
+
     # Gather the tokens in the packed stream, then insert the states in the rows left for them.
     packed_to_token = token_positions.new_zeros(num_tokens + batch_size * state_len)
     packed_to_token.index_copy_(0, token_idx, token_positions)
+
     packed_states = hidden_states[packed_to_token]  # gathering is much faster than scattering here
     packed_states.index_copy_(0, state_idx.flatten(), states.flatten(0, 1).to(hidden_states.dtype))
+
     return packed_states, token_idx, packed_cu_seq_lens

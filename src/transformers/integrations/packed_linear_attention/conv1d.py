@@ -57,6 +57,7 @@ def packed_causal_conv1d_forward(
             write_index=kwargs.get("write_index"),
             activation=activation,
         )
+
     # Otherwise, use the decode path
     else:
         out = conv1d_and_update_decode(
@@ -130,17 +131,19 @@ def conv1d_and_update_varlen(
     packed_states = packed_states.float()
     weight = weight.transpose(0, 1).float()  # [kernel_size, conv_dim]
     num_rows = packed_states.shape[0]
+
     # Initialize the output with the last (token * weight) product, plus bias if there is one
     if bias is not None:
         output = torch.addcmul(bias.float(), packed_states[state_len:], weight[-1])
     else:
         output = packed_states[state_len:] * weight[-1]
+
     # Add the remaining (token * weight) products one by one, from right to left
     for i in range(1, kernel_size):
         output.addcmul_(packed_states[state_len - i : num_rows - i], weight[-(i + 1)])
+
     # Only keep the outputs of the input tokens
     output = output[token_idx - state_len]
-
     # Apply the activation if needed
     output = ACT2FN[activation](output) if activation is not None else output
 
