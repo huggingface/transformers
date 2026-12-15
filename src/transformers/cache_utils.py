@@ -672,7 +672,7 @@ class StaticSlidingWindowLayer(StaticLayer):
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
         """Return the length and offset of the cache, used to generate the attention mask"""
         sliding_window = self.max_cache_len
-
+        # Note that the offset can be negative here, since we start filling the tensors from the right
         if not self.is_empty and query_length > 1:
             kv_offset = self.cumulative_length - sliding_window
         else:
@@ -684,10 +684,6 @@ class StaticSlidingWindowLayer(StaticLayer):
             kv_length = sliding_window
 
         return kv_length, kv_offset
-
-    def get_seq_length(self) -> int:
-        """Returns the sequence length of the cached states."""
-        return self.cumulative_length
 
     def reset(self):
         super().reset()
