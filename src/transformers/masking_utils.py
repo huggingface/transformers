@@ -214,7 +214,7 @@ def add_offsets_to_mask_function(mask_function: Callable, q_offset: int, kv_offs
     """
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
-        return kv_idx + kv_offset >= 0 & mask_function(
+        return (kv_idx + kv_offset >= 0) & mask_function(
             batch_idx, head_idx, q_idx + q_offset, (kv_idx + kv_offset).clamp(min=0)
         )
 
@@ -229,7 +229,7 @@ def restrict_negative_kv_positions(mask_function: Callable) -> Callable:
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
         # Note that torch comparison does not short-circuit, so we need to clamp the other branch to avoid crashing even though
         # the final result will always be False if kv_idx < 0
-        return kv_idx >= 0 & mask_function(batch_idx, head_idx, q_idx, kv_idx.clamp(min=0))
+        return (kv_idx >= 0) & mask_function(batch_idx, head_idx, q_idx, kv_idx.clamp(min=0))
 
     return inner_mask
 

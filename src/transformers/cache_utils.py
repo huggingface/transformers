@@ -648,9 +648,9 @@ class StaticSlidingWindowLayer(StaticLayer):
                 self.keys[:, :, -effective_length:, :].copy_(full_key_states[:, :, -effective_length:, :])
                 self.values[:, :, -effective_length:, :].copy_(full_value_states[:, :, -effective_length:, :])
                 return (
-                    self.keys,
-                    self.values if kv_length <= self.max_cache_len else full_key_states,
-                    full_value_states,
+                    (self.keys, self.values)
+                    if kv_length <= self.max_cache_len
+                    else (full_key_states, full_value_states)
                 )
             else:
                 full_key_states = torch.cat([self.keys, key_states], dim=-2)
