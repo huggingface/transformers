@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
+import gc
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -360,6 +361,45 @@ class TestCommsManager(TestCasePlus):
         style = EmbeddingParallel(shard_dim=0)
         style.install_forward(emb, mesh=SimpleNamespace(), config=SimpleNamespace(), mesh_manager=SimpleNamespace())
         self.assertTrue(getattr(emb.forward, "_torchdynamo_disable", False))
+
+    def test_register_owner_finalizer_cleanup(self):
+        """owner= unregisters and tears down the kernel on owner GC, and stays idempotent with destroy()."""
+        mgr = CommsManager()
+        pg = SimpleNamespace(group_name="tp_0")
+
+        # 1. Owner GC unregisters and tears down once; subsequent destroy() does not double-run teardown.
+        teardown_calls = [0]
+        owner = nn.Linear(4, 4)
+        mgr.register(
+            "all_reduce_forward",
+            lambda t, _pg: t,
+            process_group=pg,
+            teardown=lambda: teardown_calls.__setitem__(0, teardown_calls[0] + 1),
+            owner=owner,
+        )
+        self.assertEqual(len(mgr._get_fast_kernels("all_reduce_forward", pg)), 1)
+        del owner
+        gc.collect()
+        self.assertEqual(teardown_calls[0], 1)
+        self.assertEqual(mgr._get_fast_kernels("all_reduce_forward", pg), ())
+        mgr.destroy()
+        self.assertEqual(teardown_calls[0], 1)
+
+        # 2. Explicit destroy() tears down once; later owner GC does not double-run teardown.
+        teardown_calls = [0]
+        owner2 = nn.Linear(4, 4)
+        mgr.register(
+            "all_reduce_forward",
+            lambda t, _pg: t,
+            process_group=pg,
+            teardown=lambda: teardown_calls.__setitem__(0, teardown_calls[0] + 1),
+            owner=owner2,
+        )
+        mgr.destroy()
+        self.assertEqual(teardown_calls[0], 1)
+        del owner2
+        gc.collect()
+        self.assertEqual(teardown_calls[0], 1)
 
     @require_torch_multi_gpu
     def test_symm_mem_and_deepseek_v2_end_to_end(self):

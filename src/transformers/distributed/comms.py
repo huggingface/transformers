@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import atexit
+import weakref
 from collections import defaultdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -135,17 +136,40 @@ class CommsManager:
         *,
         process_group=None,
         teardown: Callable[[], None] | None = None,
+        owner: object | None = None,
     ) -> None:
-        """Register a fast kernel for op_name (runs only on that ProcessGroup, or on every ProcessGroup if process_group is None). Returning None falls back to torch.distributed."""
+        """Register a fast kernel for op_name (scoped to process_group, or every group if None).
+
+        Returning None from fn falls back to torch.distributed. When owner is given, a weakref.finalize hook
+        unregisters fn and runs teardown as soon as owner is garbage-collected (and also at interpreter exit).
+        """
         group_name = process_group.group_name if process_group is not None else None
-        self._fast_kernels[(op_name, group_name)].append(fn)
+        key = (op_name, group_name)
+        self._fast_kernels[key].append(fn)
         if process_group is not None:
             self._process_groups_by_name[group_name] = process_group
-        if teardown is not None and teardown not in self._teardowns:
+
+        self._teardowns = [t for t in self._teardowns if getattr(t, "alive", True)]
+        if owner is not None:
+
+            def _cleanup(kernels=self._fast_kernels, key=key, fn=fn, teardown=teardown):
+                entries = kernels.get(key)
+                if entries is not None:
+                    try:
+                        entries.remove(fn)
+                    except ValueError:
+                        pass
+                    if not entries:
+                        kernels.pop(key, None)
+                if teardown is not None:
+                    teardown()
+
+            self._teardowns.append(weakref.finalize(owner, _cleanup))
+        elif teardown is not None and teardown not in self._teardowns:
             self._teardowns.append(teardown)
 
     def destroy(self) -> None:
-        for teardown in self._teardowns:
+        for teardown in list(self._teardowns):
             teardown()
         self._fast_kernels.clear()
         self._teardowns.clear()
@@ -186,7 +210,11 @@ class CommsManager:
         kernel = _build_all_reduce_kernel(distributed_config.tp_all_reduce_implementation, tp_group, model=model)
         if kernel is not None:
             self.register(
-                "all_reduce_forward", kernel, process_group=tp_group, teardown=getattr(kernel, "destroy", None)
+                "all_reduce_forward",
+                kernel,
+                process_group=tp_group,
+                teardown=getattr(kernel, "destroy", None),
+                owner=model,
             )
 
     def _is_coalescable_moe(self, module: nn.Module) -> bool:
@@ -376,7 +404,6 @@ class SymmMemAllReduce:
             if handle.multicast_ptr
             else torch.ops.symm_mem.two_shot_all_reduce_
         )
-        atexit.register(self.destroy)
 
     def __call__(self, tensor: torch.Tensor, _process_group=None) -> torch.Tensor | None:
         nbytes = tensor.nbytes
@@ -395,5 +422,4 @@ class SymmMemAllReduce:
         return view.clone()
 
     def destroy(self) -> None:
-        atexit.unregister(self.destroy)
         self._buffer = None
