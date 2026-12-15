@@ -17,8 +17,9 @@ import unittest
 from transformers import FunAsrNanoConfig
 from transformers.testing_utils import require_torch, require_torch_accelerator, slow
 
+from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import floats_tensor, is_torch_available, torch_device
+from ...test_modeling_common import is_torch_available, torch_device
 
 
 if is_torch_available():

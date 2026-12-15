@@ -47,6 +47,7 @@ from transformers.testing_utils import (
     require_kernels,
     require_rocm,
     require_torch_accelerator,
+    require_torch_multi_accelerator,
     slow,
     torch_device,
 )
@@ -308,6 +309,29 @@ class TestHubKernels(MemoryCleanupTestCase):
 
         self.assertTrue(model.use_kernels)
         self.assertIs(first_act_fn.forward.__func__, type(first_act_fn).forward)  # not exchanged
+
+        del model
+
+    @require_torch_multi_accelerator
+    def test_from_pretrained_on_second_accelerator_by_index(self):
+        # https://github.com/huggingface/transformers/issues/51745
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", use_kernels=True, device_map={"": 1}
+        )
+        self.assertTrue(model.use_kernels)
+        self.assertEqual(model.device, torch.device(torch_device, 1))
+
+        del model
+
+    def test_from_pretrained_with_offloaded_first_module_on_accelerator_by_index(self):
+        # https://github.com/huggingface/transformers/pull/51810
+        device_map = {"model.embed_tokens": "cpu", "model.layers": 0, "model.norm": 0, "lm_head": 0}
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", use_kernels=True, device_map=device_map
+        )
+        first_rms_norm = model.model.layers[0].input_layernorm
+
+        self.assertIsNot(first_rms_norm._old_forward.__func__, type(first_rms_norm).forward)  # exchanged
 
         del model
 
@@ -924,27 +948,17 @@ class TestAttentionKernelRegistration(TestCasePlus):
             self.assertTrue(issubclass(layer_cls, torch.nn.Module))
 
 
-@slow
 @require_kernels
 class TestUseKernelsLifecycle(MemoryCleanupTestCase):
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls.model_id = "unsloth/Llama-3.2-1B-Instruct"
-        cls.model = AutoModelForCausalLM.from_pretrained(cls.model_id, use_kernels=False, device_map=torch_device)
-
     def setUp(self):
+        from transformers import LlamaConfig, LlamaModel
+
         super().setUp()
 
-        # We mock kernelization so we force the state as patched state (i.e. same state across states regardless of order)
-        state_patch = patch.multiple(
-            self.model,
-            _use_kernels=False,
-            _kernels_mode=None,
-            create=True,
+        config = LlamaConfig(
+            hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2, vocab_size=32
         )
-        state_patch.start()
-        self.addCleanup(state_patch.stop)
+        self.model = LlamaModel(config).eval()
 
     def test_setting_use_kernels_twice_does_not_rekernelize(self):
         with (
@@ -975,6 +989,38 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             self.assertTrue(any(m == Mode.TRAINING for m in last_modes))
             self.model.eval()
             self.assertTrue(any(m == Mode.INFERENCE for m in last_modes))
+
+    def test_offline_kernelize_falls_back_to_torch(self):
+        with (
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[ValueError("offline"), None]),
+        ):
+            self.model.use_kernels = True
+
+            self.assertFalse(self.model.use_kernels)
+
+    def test_local_files_only_kernelize_falls_back_to_torch(self):
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[ValueError("offline"), None]):
+            self.model.set_use_kernels(True, local_files_only=True)
+
+            self.assertFalse(self.model.use_kernels)
+
+    def test_deferred_kernelization_preserves_local_files_only(self):
+        from transformers import LlamaModel
+
+        with TemporaryDirectory() as tmpdir, patch.object(hub_kernels_pkg, "_kernels_kernelize"):
+            self.model.save_pretrained(tmpdir)
+            model = LlamaModel.from_pretrained(tmpdir, use_kernels=False, local_files_only=True)
+            self.assertTrue(model._kernels_local_files_only)
+
+            model.set_use_kernels(True)
+            self.assertTrue(model._kernels_local_files_only)
+
+            model.set_use_kernels(True, local_files_only=False)
+            self.assertFalse(model._kernels_local_files_only)
+
+            model.set_use_kernels(True)
+            self.assertFalse(model._kernels_local_files_only)
 
 
 @require_kernels

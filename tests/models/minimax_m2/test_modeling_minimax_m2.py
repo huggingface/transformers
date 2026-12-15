@@ -38,6 +38,7 @@ if is_torch_available():
     )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class MiniMaxM2ModelTester(CausalLMModelTester):
@@ -46,7 +47,7 @@ class MiniMaxM2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MiniMaxM2ModelTest(CausalLMModelTest, unittest.TestCase):
+class MiniMaxM2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MiniMaxM2ModelTester
 
     @is_flaky(max_attempts=2)
