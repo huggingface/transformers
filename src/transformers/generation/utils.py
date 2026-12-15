@@ -1236,6 +1236,7 @@ class GenerationMixin(ContinuousMixin):
         """Expands tensors from [batch_size, ...] to [batch_size * expand_size, ...]"""
         # Do not call torch.repeat_interleave if expand_size is 1 because it clones
         # the input tensor and thus requires more memory although no change is applied
+        print(f"EXPAND: {expand_size}")
         if expand_size == 1:
             return input_ids, model_kwargs
 
@@ -1268,6 +1269,7 @@ class GenerationMixin(ContinuousMixin):
         if is_encoder_decoder:
             if model_kwargs.get("encoder_outputs") is None:
                 raise ValueError("If `is_encoder_decoder` is True, make sure that `encoder_outputs` is defined.")
+            # Note that we shallow copy to avoid modifying the caller in-place, since `encoder_outputs` can be an arg of `generate`
             model_kwargs["encoder_outputs"] = _expand_dict_for_generation(copy.copy(model_kwargs["encoder_outputs"]))
 
         return input_ids, model_kwargs
