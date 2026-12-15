@@ -379,16 +379,18 @@ class VideoLlama3VideoProcessor(BaseVideoProcessor):
         Returns:
             `int`: Number of video patches per video.
         """
-        size = videos_kwargs.get("size", None) or self.size
+        videos_kwargs = self._merge_and_standardize_kwargs(**(videos_kwargs or {}))
+        size = videos_kwargs["size"]
         size = {
             "shortest_edge": size["shortest_edge"],
             "longest_edge": size["longest_edge"] // num_frames,
         }  # diff from Qwen!
         videos_kwargs = {**videos_kwargs, "size": size}
-        size = videos_kwargs.get("size") or self.size
-        patch_size = videos_kwargs.get("patch_size") or self.patch_size
-        merge_size = videos_kwargs.get("merge_size") or self.merge_size
-        temporal_patch_size = videos_kwargs.get("temporal_patch_size") or self.temporal_patch_size
+        videos_kwargs = self._merge_and_standardize_kwargs(**(videos_kwargs or {}))
+        size = videos_kwargs["size"]
+        patch_size = videos_kwargs["patch_size"]
+        merge_size = videos_kwargs["merge_size"]
+        temporal_patch_size = videos_kwargs["temporal_patch_size"]
 
         factor = patch_size * merge_size
         resized_height, resized_width = smart_resize(
@@ -400,7 +402,7 @@ class VideoLlama3VideoProcessor(BaseVideoProcessor):
 
     def _get_compression_mask(
         self,
-        pixel_values_videos: torch.FloatTensor,
+        pixel_values_videos: torch.Tensor,
         video_grid_thw: torch.LongTensor,
         video_merge_sizes: torch.LongTensor,
         threshold: float | None = 0.1,
@@ -409,7 +411,7 @@ class VideoLlama3VideoProcessor(BaseVideoProcessor):
         """
         Get the compression mask for video tokens based on pixel differences.
         Args:
-            pixel_values_videos (`torch.FloatTensor` of shape `(batch_size, num_channels, image_size, image_size)`):
+            pixel_values_videos (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
                 The tensors corresponding to the input videos.
             video_grid_thw (`torch.LongTensor` of shape `(num_videos, 3)`, *optional*):
                 The temporal, height and width of feature shape of each video in LLM.
