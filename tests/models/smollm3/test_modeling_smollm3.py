@@ -50,6 +50,7 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
 )
+from ...unittest_compat import UnittestCompatMixin
 
 
 class SmolLM3ModelTester(CausalLMModelTester):
@@ -63,7 +64,7 @@ class SmolLM3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class SmolLM3ModelTest(CausalLMModelTest, unittest.TestCase):
+class SmolLM3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = SmolLM3ModelTester
 
     @parameterized.expand(TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION)

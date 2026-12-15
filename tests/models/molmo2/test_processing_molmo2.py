@@ -38,6 +38,13 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_apply_chat_template_assistant_mask(self):
         pass
 
+    # Frames sampled from the 0.37s tiny_video with the default `max_fps=2`: the first and the last, like the Hub processor
+    max_fps_capped_num_frames = 2
+
+    def get_video_frame_counts(self, inputs):
+        """The number of frames of each video, overridden by models that report them differently."""
+        return inputs["video_grids"][:, 0]
+
     @classmethod
     def _setup_image_processor(cls):
         return Molmo2ImageProcessor(size={"height": 56, "width": 56}, max_crops=1, overlap_margins=[1, 1])
@@ -177,7 +184,7 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(len(out_dict["input_ids"]), batch_size)
         self.assertEqual(len(out_dict["attention_mask"]), batch_size)
         if modality == "video":
-            expected_len = int(out_dict["video_grids"][:, 0].sum().item())
+            expected_len = int(self.get_video_frame_counts(out_dict).sum().item())
         else:
             expected_len = int(out_dict["image_num_crops"].sum().item())
         self.assertEqual(len(out_dict[input_name]), expected_len)
@@ -211,7 +218,7 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             ]
         ]
 
-        # Default `max_fps=2` keeps the first and last frames of the 0.37s tiny_video, like the Hub processor.
+        # Default `max_fps=2` caps `num_frames=3` for the 0.37s tiny_video.
         out_capped = processor.apply_chat_template(
             messages,
             add_generation_prompt=True,
@@ -221,8 +228,8 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             processor_kwargs={"num_frames": 3, "fps": None},
         )
         self.assertIn(self.videos_input_name, out_capped)
-        self.assertEqual(out_capped["video_grids"].shape[0], 1)
-        self.assertEqual(int(out_capped["video_grids"][0, 0].item()), 2)
+        self.assertEqual(len(self.get_video_frame_counts(out_capped)), 1)
+        self.assertEqual(int(self.get_video_frame_counts(out_capped)[0].item()), self.max_fps_capped_num_frames)
 
         # Raising the cap above the video's native fps restores the requested `num_frames`.
         out_uncapped = processor.apply_chat_template(
@@ -233,7 +240,7 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_tensors="pt",
             processor_kwargs={"num_frames": 3, "fps": None, "max_fps": 1000},
         )
-        self.assertEqual(int(out_uncapped["video_grids"][0, 0].item()), 3)
+        self.assertEqual(int(self.get_video_frame_counts(out_uncapped)[0].item()), 3)
 
         # `fps` mode bypasses the cap entirely (different code path in sample_frames).
         out_fps = processor.apply_chat_template(
@@ -244,7 +251,7 @@ class Molmo2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_tensors="pt",
             processor_kwargs={"fps": 10, "num_frames": None},
         )
-        self.assertGreaterEqual(int(out_fps["video_grids"][0, 0].item()), 1)
+        self.assertGreaterEqual(int(self.get_video_frame_counts(out_fps)[0].item()), 1)
 
         # `fps` and `num_frames` are mutually exclusive.
         with self.assertRaises(ValueError):

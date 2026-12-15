@@ -33,15 +33,12 @@ from transformers.testing_utils import (
 )
 from transformers.trainer_utils import set_seed
 
+from ..._helpers import global_rng, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    global_rng,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -141,7 +138,7 @@ class VitsModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class VitsModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class VitsModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = VitsModelTester
 
     all_model_classes = (VitsModel,) if is_torch_available() else ()

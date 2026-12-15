@@ -1434,11 +1434,13 @@ Hey how are you doing"""  # noqa: W293
 
                 # Find where to truncate, as the amount of tokens is different for different tokenizers and I want the
                 # truncation to happen in the middle of the assistant content.
+                # Sanitized output has no `char_to_token`, so a tokenizer that sanitizes by default opts out here.
                 full_encoding = tokenizer_r.apply_chat_template(
                     conversations[0],
                     chat_template=dummy_template,
                     tokenize=True,
                     return_dict=True,
+                    sanitize_control_tokens=False,
                 )
                 chat_string = tokenizer_r.apply_chat_template(
                     conversations[0], tokenize=False, chat_template=dummy_template
