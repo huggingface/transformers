@@ -3878,8 +3878,6 @@ class PreTrainedModel(
     ):
         """
         Set whether or not to use the `kernels` library to kernelize some layers of the model.
-        After moving the model to another device, call `model.set_use_kernels(True)` to refresh the kernel selection.
-
         Args:
             use_kernels (`bool`):
                 Whether or not to use the `kernels` library to kernelize some layers of the model.
