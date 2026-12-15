@@ -1034,9 +1034,11 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             ("rate_limit", _publisher_check_error(_hub_http_error(429))),
             ("server_error", _publisher_check_error(_hub_http_error(504))),
             ("server_error_on_refs", _hub_http_error(503)),
+            ("unauthorized", _hub_http_error(401)),
+            ("not_found", _publisher_check_error(_hub_http_error(404))),
         ]
     )
-    def test_unreachable_hub_kernelize_falls_back_to_torch(self, _, error):
+    def test_hub_error_kernelize_falls_back_to_torch(self, _, error):
         with (
             patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
             patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[error, None]),
@@ -1045,26 +1047,13 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
 
             self.assertFalse(self.model.use_kernels)
 
-    @parameterized.expand(
-        [
-            ("not_a_hub_error", ValueError("Not a Hub error")),
-            ("unauthorized", _hub_http_error(401)),
-            ("forbidden", _publisher_check_error(_hub_http_error(403))),
-            ("not_found", _publisher_check_error(_hub_http_error(404))),
-        ]
-    )
-    def test_online_kernelize_error_is_raised(self, _, error):
+    def test_online_kernelize_error_is_raised(self):
         with (
             patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
-            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=error),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=ValueError("Not a Hub error")),
         ):
-            with self.assertRaises(type(error)):
+            with self.assertRaises(ValueError):
                 self.model.use_kernels = True
-
-    def test_local_files_only_hub_error_is_raised(self):
-        with patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=_hub_http_error(401)):
-            with self.assertRaises(HfHubHTTPError):
-                self.model.set_use_kernels(True, local_files_only=True)
 
 
 @require_kernels

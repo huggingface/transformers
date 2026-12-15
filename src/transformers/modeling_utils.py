@@ -34,7 +34,7 @@ from zipfile import is_zipfile
 
 import torch
 from huggingface_hub import is_offline_mode, split_torch_state_dict_into_shards
-from huggingface_hub.utils import HfHubHTTPError, httpx
+from huggingface_hub.utils import httpx
 from packaging import version
 from safetensors import safe_open
 from safetensors.torch import load as _safe_load_bytes
@@ -3928,19 +3928,14 @@ class PreTrainedModel(
             try:
                 kernelize(self, device_map=device_map)
             except (ValueError, httpx.HTTPError) as e:
-                # kernels raises a ValueError from the Hub error when its publisher check cannot reach the Hub
-                cause = e if isinstance(e, httpx.HTTPError) else e.__cause__
-                hub_unreachable = isinstance(cause, httpx.TransportError) or (
-                    isinstance(cause, HfHubHTTPError)
-                    and cause.response is not None
-                    and (cause.response.status_code == 429 or cause.response.status_code >= 500)
-                )
-                offline = isinstance(e, ValueError) and (local_files_only or is_offline_mode())
-                if not (offline or hub_unreachable):
+                # kernels wraps the Hub error in a ValueError when its publisher check fails
+                error = e
+                if not isinstance(e, httpx.HTTPError) and isinstance(e.__cause__, httpx.HTTPError):
+                    error = e.__cause__
+                if not (isinstance(error, httpx.HTTPError) or local_files_only or is_offline_mode()):
                     raise e
                 logger.warning_once(
-                    f"Failed to load the hub kernels, falling back to the reference PyTorch implementation: "
-                    f"{cause if hub_unreachable else e}"
+                    f"Failed to load the hub kernels, falling back to the reference PyTorch implementation: {error}"
                 )
                 self.reset_kernels()
         else:
