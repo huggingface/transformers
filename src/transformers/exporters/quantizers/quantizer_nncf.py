@@ -230,10 +230,10 @@ class NNCFOnnxQuantizer(_NNCFQuantizer):
 
 
 def _prepare_graph_for_nncf(model: torch.fx.GraphModule) -> None:
-    """Rewrite the graph into what NNCF's TorchFX backend reads: each part of a `tensor_split` (Mamba's chunked scan)
-    as a `slice`, since NNCF only knows `split_with_sizes` as a split and finds no shape for the other's outputs; and a
-    weight cast or transposed on the way to its matmul (the batched MoE experts') as a constant, since NNCF reads a
-    weight only off one. The folded weight takes the original's place, so no weight is held twice."""
+    """Rewrite the patterns NNCF's TorchFX backend can't read:
+    - `tensor_split` (Mamba's chunked scan): each part becomes a `slice`, NNCF only knows `split_with_sizes`.
+    - weights cast or transposed before their matmul (batched MoE experts): folded into a constant that replaces them.
+    """
     layout_ops = (
         torch.ops.aten.to.dtype,
         torch.ops.aten._to_copy.default,
