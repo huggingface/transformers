@@ -248,10 +248,13 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Video"):
             model(**inputs, mm_encoder_outputs={"video": features}, position_ids=position_ids)
 
-    def _video_generation_inputs(self, rows, grids):
+    def _video_generation_inputs(self, rows, grids, fixed_expert_batches=False):
         config = self.model_tester.get_config()
         config.video_start_token_id, config.video_end_token_id = 10, 11
         config.text_config.index_topk = 64
+        if fixed_expert_batches:
+            # Avoid changing the expert matmul shapes when perturbing just one sample.
+            config.text_config.num_experts_per_tok = config.text_config.n_routed_experts
         model = HYV4VLForConditionalGeneration(config).to(torch_device).eval()
         ids = torch.tensor(rows, device=torch_device)
         return model, {
@@ -273,6 +276,87 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
         actual = model.generate(**inputs, cache_implementation=cache, prefill_chunk_size=chunk_size)
         torch.testing.assert_close(actual.sequences, expected.sequences)
         torch.testing.assert_close(actual.logits, expected.logits)
+
+    @parameterized.expand([("full", 2), ("explicit", 3), ("encoded", 999), ("new", None), ("suffix", 2)])
+    def test_video_prefill_with_past(self, mode, chunk_size):
+        v = self.model_tester.video_token_id
+        rows = [[10, v, v, 11, 9], [10, v, v, 11, 8]]
+        model, first = self._video_generation_inputs(rows, [[1, 2, 2]] * 2, fixed_expert_batches=True)
+        first.update(return_dict_in_generate=True, output_logits=True)
+        old_a, old_b = first["pixel_values_videos"].chunk(2)
+        new = self.model_tester.create_pixel_values(1)[:8]
+        for perturb in (False, True):
+            previous = model.generate(**first, prefix_allowed_tokens_fn=lambda batch, ids: [12])
+            ids = torch.cat([previous.sequences, first["input_ids"]], dim=1)
+            if perturb:
+                new[:4] += 50
+            inputs = dict(
+                first,
+                input_ids=ids,
+                attention_mask=torch.ones_like(ids),
+                mm_token_type_ids=ids.eq(v).long() * 2,
+                pixel_values_videos=torch.cat([old_a, new[:4], old_b, new[4:]]),
+                video_grid_thw=first["video_grid_thw"].repeat(2, 1),
+            )
+            reference = model.generate(**inputs)
+            if mode != "full":
+                inputs["position_ids"] = model.model.get_rope_index(**inputs)[0]
+            if mode == "encoded":
+                video = model.model.get_video_features(inputs.pop("pixel_values_videos"), inputs.pop("video_grid_thw"))
+                inputs["mm_encoder_outputs"] = {"video": video}
+            if mode in ("new", "suffix"):
+                inputs.update(pixel_values_videos=new, video_grid_thw=first["video_grid_thw"])
+            if mode == "suffix":
+                for key in ("input_ids", "position_ids", "mm_token_type_ids"):
+                    inputs[key] = inputs[key][..., previous.cache.get_seq_length() :]
+            actual = model.generate(**inputs, cache=previous.cache, prefill_chunk_size=chunk_size)
+            torch.testing.assert_close(actual.logits, reference.logits)
+            torch.testing.assert_close(actual.sequences[:, -2:], reference.sequences[:, -2:])
+            if not perturb:
+                baseline = actual.logits[0]
+            else:
+                self.assertFalse(torch.equal(actual.logits[0][0], baseline[0]))
+                self.assertTrue(torch.equal(actual.logits[0][1], baseline[1]))
+
+    def test_video_prefill_with_past_and_beams(self):
+        i, v = self.model_tester.image_token_id, self.model_tester.video_token_id
+        rows = [[i, i, 10, v, v, 11, 9], [i, i, 10, v, v, 11, 8]]
+        model, inputs = self._video_generation_inputs(rows, [[1, 2, 2]] * 2)
+        inputs.update(
+            pixel_values=self.model_tester.create_pixel_values(1)[:8], image_grid_thw=inputs["video_grid_thw"]
+        )
+        inputs["mm_token_type_ids"] += inputs["input_ids"].eq(i)
+        previous = model.generate(
+            **inputs, return_dict_in_generate=True, prefix_allowed_tokens_fn=lambda batch, ids: [12]
+        )
+        previous.cache.batch_repeat_interleave(2)
+        ids = torch.cat([previous.sequences, inputs["input_ids"]], dim=1)
+        inputs.update(input_ids=ids, attention_mask=torch.ones_like(ids), num_beams=2, return_dict_in_generate=True)
+        inputs["mm_token_type_ids"] = ids.eq(i).long() + ids.eq(v).long() * 2
+        for key in ("pixel_values", "pixel_values_videos"):
+            a, b = inputs[key].chunk(2)
+            inputs[key] = torch.cat([a, b, b, a])
+        for key in ("image_grid_thw", "video_grid_thw"):
+            inputs[key] = inputs[key].repeat(2, 1)
+        reference = model.generate(**inputs, output_logits=True)
+        actual = model.generate(**inputs, cache=previous.cache, prefill_chunk_size=2, output_logits=True)
+        torch.testing.assert_close(actual.logits, reference.logits)
+        torch.testing.assert_close(actual.sequences, reference.sequences)
+
+    def test_video_prefill_rejects_partial_cached_video(self):
+        v = self.model_tester.video_token_id
+        model, inputs = self._video_generation_inputs([[10, v, v, 11, 9]], [[1, 2, 2]])
+        cache = model.generate(**inputs, return_dict_in_generate=True).cache
+        cache.crop(2 - cache.get_seq_length())
+        with self.assertRaisesRegex(ValueError, "Video .*cache boundary"):
+            model.generate(**inputs, cache=cache, prefill_chunk_size=2)
+
+    def test_rope_index_requires_uncompressed_mask(self):
+        v = self.model_tester.video_token_id
+        model, inputs = self._video_generation_inputs([[0, 0, 10, v, v, 11, 9]], [[1, 2, 2]])
+        inputs["attention_mask"] = {"indexed_attention": None}
+        with self.assertRaisesRegex(ValueError, "2D attention mask"):
+            model.model.get_rope_index(**inputs)
 
     def test_video_prefill_mixed_delimiters_without_cache(self):
         v = self.model_tester.video_token_id

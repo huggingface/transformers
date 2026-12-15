@@ -20,6 +20,7 @@
 import itertools
 import math
 from collections.abc import Callable
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -1428,7 +1429,7 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
         """
         spatial_merge_size = self.config.vision_config.spatial_merge_size
         if isinstance(attention_mask, dict):
-            attention_mask = None
+            raise ValueError("Computing position IDs requires a 2D attention mask, not a precomputed mask dictionary.")
 
         mrope_position_deltas = []
         position_ids = torch.zeros(
@@ -1440,7 +1441,7 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
         )
         video_frames = [iter(())] * input_ids.shape[0]
         if video_grid_thw is not None:
-            video_frames = self._video_grids_by_sample(
+            video_frames, _ = self._get_vision_layout(
                 input_ids, mm_token_type_ids == 2, video_grid_thw, attention_mask
             )
         image_grids = iter(image_grid_thw) if image_grid_thw is not None else iter(())
@@ -1674,7 +1675,7 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
             if not video_prompt_checked and (
                 position_ids is not None or input_ids is None or pixel_values_videos is None or cache is not None
             ):
-                self._video_grids_by_sample(
+                self._get_vision_layout(
                     input_ids,
                     video_mask.squeeze(-1),
                     video_grid_thw,
@@ -1709,47 +1710,60 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
             **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
         )
 
-    def _video_grids_by_sample(self, input_ids, video_mask, video_grid_thw, attention_mask, features=None):
-        """Partition packed videos at sample boundaries and check each explicitly delimited video."""
+    def _get_vision_layout(
+        self, input_ids, mask, grid_thw, attention_mask, features=None, cached_length=0, modality="video"
+    ):
+        """Return per-sample frame grids and the indices of media still needed by prefill."""
         merge = self.config.vision_config.spatial_merge_size
-        grids = video_grid_thw.tolist() if video_grid_thw is not None else None
-        # Generation may have consumed the grids to pre-encode one feature tensor per video.
-        sizes = [len(video) for video in features] if features is not None else []
+        grids = grid_thw.tolist() if grid_thw is not None else None
+        sizes = [len(item) for item in features] if features is not None else []
         if grids is not None:
             expected = [t * (h // merge) * (w // merge + 1) for t, h, w in grids]
             if features is not None and sizes != expected:
-                raise ValueError("Video features do not match the individual video grids.")
+                raise ValueError(f"{modality.title()} features do not match the individual grids.")
             sizes = expected
 
         if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
-            valid = attention_mask[:, -video_mask.shape[1] :].bool()
-            video_mask = video_mask & valid
+            valid = attention_mask[:, -mask.shape[1] :].bool()
+            mask = mask & valid
             if input_ids is not None:
                 input_ids = input_ids.masked_fill(~valid, -1)
 
         # nonzero follows the same row-major order as masked_scatter.
-        video_mask = video_mask.cpu()
-        positions = video_mask.nonzero()
+        mask = mask.cpu()
+        positions = mask.nonzero()
+        # Explicit positions allow passing only the new media alongside the full token history.
+        if cached_length and len(positions) != sum(sizes):
+            mask = mask[:, cached_length:]
+            positions = mask.nonzero()
+            if input_ids is not None:
+                input_ids = input_ids[:, cached_length:]
+            cached_length = 0
         if len(positions) != sum(sizes) or any(size <= 0 for size in sizes):
-            raise ValueError("Video tokens do not match the total number of video features.")
+            raise ValueError(f"{modality.title()} tokens do not match the total number of {modality} features.")
 
-        frames = [[] for _ in range(video_mask.shape[0])]
+        frames = [[] for _ in range(mask.shape[0])]
+        pending = []
         for idx, clip in enumerate(positions.split(sizes)):
             batch_idx = clip[0, 0].item()
             if clip[-1, 0] != batch_idx:
-                raise ValueError(f"Video {idx} crosses the boundary of sample {batch_idx}.")
+                raise ValueError(f"{modality.title()} {idx} crosses the boundary of sample {batch_idx}.")
+            if cached_length and clip[0, 1] < cached_length <= clip[-1, 1]:
+                raise ValueError(f"{modality.title()} {idx} crosses the cache boundary.")
+            if not cached_length or clip[0, 1] >= cached_length:
+                pending.append(idx)
             if grids is not None:
                 t, h, w = grids[idx]
                 columns = clip[:, 1].view(t, -1)
                 if (columns[:, -1] - columns[:, 0] + 1 != columns.shape[1]).any():
-                    raise ValueError(f"Video {idx} has an incomplete frame in sample {batch_idx}.")
+                    raise ValueError(f"{modality.title()} {idx} has an incomplete frame in sample {batch_idx}.")
                 frames[batch_idx].extend([torch.tensor([1, h, w], device="cpu")] * t)
 
-        if input_ids is not None:
+        if modality == "video" and input_ids is not None:
             # Bare and delimited videos can coexist. Each delimiter pair must enclose exactly one packed clip.
             offsets = list(itertools.accumulate(sizes, initial=0))
             spans = set(zip(offsets, offsets[1:]))
-            counts = video_mask.flatten().cumsum(0).view_as(video_mask)
+            counts = mask.flatten().cumsum(0).view_as(mask)
             ids = input_ids.cpu()
             starts = ids == self.config.video_start_token_id
             ends = ids == self.config.video_end_token_id
@@ -1760,10 +1774,12 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
                 if len(bounds) % 2:
                     raise ValueError(f"Video boundary count does not match the videos in sample {batch_idx}.")
                 for start, end in bounds.view(-1, 2).tolist():
+                    if start < cached_length <= end:
+                        raise ValueError("Video delimiters cross the cache boundary.")
                     span = (counts[batch_idx, start].item(), counts[batch_idx, end].item())
                     if not (starts[batch_idx, start] and ends[batch_idx, end] and span in spans):
                         raise ValueError(f"Video tokens cross video boundaries in sample {batch_idx}.")
-        return [iter(row) for row in frames]
+        return [iter(row) for row in frames], pending
 
 
 @auto_docstring
@@ -1943,30 +1959,94 @@ class HYV4VLForConditionalGeneration(HYV4VLPreTrainedModel, GenerationMixin):
     def _maybe_prepare_encoder_kwargs_for_generation(
         self, inputs_tensor, model_kwargs, model_input_name, generation_config
     ):
-        # Explicit positions skip get_rope_index. Check the full prompt before encoding consumes the grids.
-        grid = model_kwargs.get("video_grid_thw")
-        video = (model_kwargs.get("mm_encoder_outputs") or {}).get("video")
-        if grid is not None or video is not None:
-            ids = inputs_tensor if model_input_name == "input_ids" else model_kwargs.get("input_ids")
+        ids = inputs_tensor if model_input_name == "input_ids" else model_kwargs.get("input_ids")
+        attention_mask = model_kwargs.get("attention_mask")
+        cache = model_kwargs.get("cache")
+        has_media = model_kwargs.get("mm_encoder_outputs") or any(
+            model_kwargs.get(key) is not None for key in ("video_grid_thw", "image_grid_thw")
+        )
+        cached_length = int(cache.get_seq_length()) if cache is not None and has_media else 0
+        if cached_length:
+            # Match _prefill: a longer attention mask means the input only contains the uncached suffix.
+            length = inputs_tensor.shape[1]
+            mask_length = attention_mask.shape[1] if attention_mask is not None else generation_config._mask_length
+            if mask_length <= cached_length:
+                raise ValueError("Expected at least one uncached token for multimodal prefill.")
+            if mask_length != length:
+                if mask_length != cached_length + length:
+                    raise ValueError("Input length does not match the cache and attention mask.")
+                # Chunked prefill indexes position and type IDs by absolute cache offsets.
+                for key in ("position_ids", "mm_token_type_ids"):
+                    value = model_kwargs.get(key)
+                    if value is not None and value.shape[-1] == length:
+                        model_kwargs[key] = nn.functional.pad(value, (cached_length, 0))
+                cached_length = 0
+            elif (types := model_kwargs.get("mm_token_type_ids")) is not None and types.shape[-1] < length:
+                # Continued text and assistant tokens may outgrow the original prompt's modality labels.
+                model_kwargs["mm_token_type_ids"] = nn.functional.pad(types, (0, length - types.shape[-1]))
+
+        # Explicit positions skip get_rope_index. Check the layout before encoding consumes the grids.
+        for modality, pixel_key, token_type in (("video", "pixel_values_videos", 2), ("image", "pixel_values", 1)):
+            grid_key = f"{modality}_grid_thw"
+            grid = model_kwargs.get(grid_key)
+            output = (model_kwargs.get("mm_encoder_outputs") or {}).get(modality)
+            if (grid is None and output is None) or (modality == "image" and not cached_length):
+                continue
             if ids is not None and ids.numel():
-                mask = ids == self.config.video_token_id
+                mask = ids == getattr(self.config, f"{modality}_token_id")
             else:
                 ids = None
-                _, mask = self.model.get_placeholder_mask(ids, inputs_embeds=inputs_tensor)
-                mask = mask.squeeze(-1)
+                masks = self.model.get_placeholder_mask(ids, inputs_embeds=inputs_tensor)
+                mask = masks[token_type - 1].squeeze(-1)
             token_types = model_kwargs.get("mm_token_type_ids")
-            if token_types is not None and not torch.equal(token_types == 2, mask):
-                raise ValueError("Video placeholders do not match mm_token_type_ids.")
-            attention_mask = model_kwargs.get("attention_mask")
+            if token_types is not None and not torch.equal(token_types[:, -mask.shape[1] :] == token_type, mask):
+                raise ValueError(f"{modality.title()} placeholders do not match mm_token_type_ids.")
             if isinstance(attention_mask, torch.Tensor) and (mask & ~attention_mask[:, -mask.shape[1] :].bool()).any():
-                raise ValueError("Video placeholders must not be masked during generation.")
-            features = video.pooler_output if video is not None else None
-            self.model._video_grids_by_sample(ids, mask, grid, attention_mask, features)
-            model_kwargs["_video_prompt"] = _VALIDATED_VIDEO_PROMPT
+                raise ValueError(f"{modality.title()} placeholders must not be masked during generation.")
+            features = output.pooler_output if output is not None else None
+            _, pending = self.model._get_vision_layout(
+                ids, mask, grid, attention_mask, features, cached_length, modality
+            )
+            if modality == "video":
+                model_kwargs["_video_prompt"] = _VALIDATED_VIDEO_PROMPT
+            # M-RoPE has already seen the full history. Both prefill paths consume only uncached placeholders.
+            if cached_length and len(pending) != len(grid if grid is not None else features):
+                if grid is not None:
+                    model_kwargs[grid_key] = grid[pending]
+                if features is not None:
+                    outputs = dict(model_kwargs["mm_encoder_outputs"])
+                    outputs[modality] = (
+                        replace(output, pooler_output=tuple(features[i] for i in pending)) if pending else None
+                    )
+                    model_kwargs["mm_encoder_outputs"] = outputs
+                elif (pixels := model_kwargs.pop(pixel_key, None)) is not None and pending:
+                    clips = pixels.split(grid.prod(-1).tolist())
+                    model_kwargs[pixel_key] = torch.cat([clips[i] for i in pending])
         model_kwargs = super()._maybe_prepare_encoder_kwargs_for_generation(
             inputs_tensor, model_kwargs, model_input_name, generation_config
         )
+        if cached_length and model_kwargs.get("mm_encoder_outputs"):
+            model_kwargs["_media_start"] = cached_length
         return model_kwargs
+
+    def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
+        # Beam expansion groups features by counting placeholders. Count only those that prefill will consume.
+        start = model_kwargs.pop("_media_start", 0)
+        expanded = None
+        if start and expand_size > 1:
+            embeddings = model_kwargs.get("inputs_embeds")
+            expanded = self._expand_multimodal_outputs(
+                input_ids[:, start:],
+                model_kwargs.pop("mm_encoder_outputs"),
+                expand_size,
+                inputs_embeds=embeddings[:, start:] if embeddings is not None else None,
+            )
+        input_ids, model_kwargs = super()._expand_inputs_for_generation(
+            expand_size, is_encoder_decoder, input_ids, **model_kwargs
+        )
+        if expanded is not None:
+            model_kwargs["mm_encoder_outputs"] = expanded
+        return input_ids, model_kwargs
 
 
 __all__ = [
