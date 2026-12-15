@@ -540,8 +540,8 @@ class DeepseekV4Compressor(nn.Module):
 def pack_gqa(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     """
     The query heads sharing a key/value head become its rows: (batch, num_attention_heads, seq_len, dim) ->
-    (batch, num_key_value_heads, n_rep * seq_len, dim). A matmul with the key/value states then computes what it
-    would after `repeat_kv`, without copying them.
+    (batch, num_key_value_heads, n_rep * seq_len, dim), so that a matmul with the key/value states doesn't need them
+    repeated for every query head.
     """
     batch, num_attention_heads, seq_len, dim = hidden_states.shape
     return hidden_states.reshape(batch, num_attention_heads // n_rep, n_rep * seq_len, dim)
@@ -565,9 +565,8 @@ def eager_attention_forward(
     dropout: float | int = 0.0,
     **kwargs,
 ):
-    # Instead of `repeat_kv`, which copies the key/value states (the whole cache when decoding) for every query head
-    query_states = pack_gqa(query, module.num_key_value_groups)
-    attn_weights = torch.matmul(query_states, key.transpose(2, 3))
+    packed_query = pack_gqa(query, module.num_key_value_groups)
+    attn_weights = torch.matmul(packed_query, key.transpose(2, 3))
     attn_weights = unpack_gqa(attn_weights, module.num_key_value_groups) * scaling
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
@@ -582,7 +581,8 @@ def eager_attention_forward(
     probs = F.softmax(combined_logits, dim=-1, dtype=combined_logits.dtype)
     scores = probs[..., :-1]  # we drop the sink here
     attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value.dtype)
-    attn_output = torch.matmul(pack_gqa(attn_weights, module.num_key_value_groups), value)
+    packed_weights = pack_gqa(attn_weights, module.num_key_value_groups)
+    attn_output = torch.matmul(packed_weights, value)
     attn_output = unpack_gqa(attn_output, module.num_key_value_groups)
     attn_output = attn_output.transpose(1, 2).contiguous()
     return attn_output, attn_weights
