@@ -34,7 +34,7 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import MultiModalData, Unpack
-from ...utils import TensorType, TransformersKwargs, auto_docstring
+from ...utils import TensorType, TransformersKwargs, auto_docstring, logging
 from ...video_processing_utils import BaseVideoProcessor
 from ...video_utils import group_videos_by_shape, reorder_videos
 from ..ernie4_5.modeling_ernie4_5 import apply_rotary_pos_emb  # noqa: F401
@@ -59,6 +59,9 @@ from ..qwen2_vl.modeling_qwen2_vl import Qwen2VLForConditionalGeneration, Qwen2V
 from ..qwen2_vl.processing_qwen2_vl import Qwen2VLProcessor
 from ..qwen3_vl.modeling_qwen3_vl import Qwen3VLTextRotaryEmbedding
 from ..qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor, Qwen3VLVideoProcessorInitKwargs
+
+
+logger = logging.get_logger(__name__)
 
 
 @auto_docstring(checkpoint="tencent/Hy4")
@@ -460,6 +463,11 @@ class HYV4VLModel(Qwen2VLModel):
             dtype=input_ids.dtype,
             device=input_ids.device,
         )
+        # One grid per frame, whether the placeholders are contiguous or separated by timestamps.
+        if video_grid_thw is not None:
+            video_grid_thw = video_grid_thw.cpu()
+            video_grid_thw = video_grid_thw.repeat_interleave(video_grid_thw[:, 0], dim=0)
+            video_grid_thw[:, 0] = 1
         grid_iters = {
             1: iter(image_grid_thw) if image_grid_thw is not None else None,
             2: iter(video_grid_thw) if video_grid_thw is not None else None,
@@ -488,15 +496,17 @@ class HYV4VLModel(Qwen2VLModel):
                         torch.arange(text_len, device=input_ids.device).view(1, -1).expand(3, -1) + current_pos
                     )
                     current_pos += text_len
+                    continue
                 # image == 1, video == 2
-                else:
+                while start_idx < end_idx:
                     grid_thw = next(grid_iters[modality_type])
                     vision_position_ids = self.get_vision_position_ids(
                         current_pos, grid_thw, 1, spatial_merge_size, device=input_ids.device
                     )
                     llm_pos_ids_list.append(vision_position_ids)
                     # Key difference: the next token starts after the last frame's block, including the newline column
-                    current_pos = vision_position_ids.max().item() + 1
+                    current_pos = vision_position_ids.max() + 1
+                    start_idx += vision_position_ids.shape[1]
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
                 position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)
@@ -734,11 +744,14 @@ class HYV4VLVideoProcessorInitKwargs(Qwen3VLVideoProcessorInitKwargs, total=Fals
         The maximum number of frames to sample from a video.
     max_image_size (`dict[str, int]`, *optional*):
         Per-frame pixel-area limit, specified by the `longest_edge` key.
+    add_video_timestamps (`bool`, *optional*, defaults to `True`):
+        Whether to prefix each temporal patch in the prompt with its midpoint timestamp in seconds.
     """
 
     cap_pixels_per_frame = AttributeError()
     max_video_tokens = AttributeError()
     max_image_size: dict[str, int]
+    add_video_timestamps: bool
 
 
 @auto_docstring
@@ -750,6 +763,7 @@ class HYV4VLVideoProcessor(Qwen3VLVideoProcessor):
     min_frames = 2
     max_frames = 1024
     do_sample_frames = False
+    add_video_timestamps = True
     cap_pixels_per_frame = AttributeError()
     max_video_tokens = AttributeError()
     valid_kwargs = HYV4VLVideoProcessorInitKwargs
@@ -969,10 +983,30 @@ class HYV4VLProcessor(Qwen2VLProcessor):
         merge_size = kwargs.get("merge_size") or self.image_processor.merge_size
         return self.image_token * self._num_frame_tokens(grid_h, grid_w, merge_size)
 
+    def _process_videos(self, videos, **kwargs):
+        kwargs["return_metadata"] = True
+        processed, replacements = super()._process_videos(videos, **kwargs)
+        return processed, replacements
+
     def replace_video_token(self, video_inputs: dict, video_idx: int, **kwargs) -> str:
         grid_t, grid_h, grid_w = video_inputs["video_grid_thw"][video_idx]
         merge_size = kwargs.get("merge_size") or self.video_processor.merge_size
-        return self.video_token * (grid_t * self._num_frame_tokens(grid_h, grid_w, merge_size))
+        tokens = self.video_token * self._num_frame_tokens(grid_h, grid_w, merge_size)
+        frame = self.tokenizer.image_start_token + tokens + self.tokenizer.image_end_token
+        if not kwargs.get("add_video_timestamps", self.video_processor.add_video_timestamps):
+            return frame * grid_t
+
+        metadata = video_inputs["video_metadata"][video_idx]
+        patch_size = kwargs.get("temporal_patch_size") or self.video_processor.temporal_patch_size
+        valid_fps = metadata.fps is not None and metadata.fps > 0
+        times = metadata.timestamps if valid_fps and metadata.frames_indices is not None else []
+        if not times or (len(times) + patch_size - 1) // patch_size != grid_t:
+            logger.warning_once("Missing or inconsistent video timing. Using temporal patch indices as timestamps.")
+            timestamps = range(grid_t)
+        else:
+            times.extend([times[-1]] * (-len(times) % patch_size))
+            timestamps = [(times[i] + times[i + patch_size - 1]) / 2 for i in range(0, len(times), patch_size)]
+        return "".join(f"<{time:.1f} seconds>{frame}" for time in timestamps)
 
     def _get_num_multimodal_tokens(self, image_sizes=None, video_sizes=None, **kwargs):
         """

@@ -18,7 +18,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from ...processing_utils import MultiModalData, ProcessorMixin
-from ...utils import auto_docstring
+from ...utils import auto_docstring, logging
+
+
+logger = logging.get_logger(__name__)
 
 
 @auto_docstring
@@ -48,7 +51,22 @@ class HYV4VLProcessor(ProcessorMixin):
     def replace_video_token(self, video_inputs: dict, video_idx: int, **kwargs) -> str:
         grid_t, grid_h, grid_w = video_inputs["video_grid_thw"][video_idx]
         merge_size = kwargs.get("merge_size") or self.video_processor.merge_size
-        return self.video_token * (grid_t * self._num_frame_tokens(grid_h, grid_w, merge_size))
+        tokens = self.video_token * self._num_frame_tokens(grid_h, grid_w, merge_size)
+        frame = self.tokenizer.image_start_token + tokens + self.tokenizer.image_end_token
+        if not kwargs.get("add_video_timestamps", self.video_processor.add_video_timestamps):
+            return frame * grid_t
+
+        metadata = video_inputs["video_metadata"][video_idx]
+        patch_size = kwargs.get("temporal_patch_size") or self.video_processor.temporal_patch_size
+        valid_fps = metadata.fps is not None and metadata.fps > 0
+        times = metadata.timestamps if valid_fps and metadata.frames_indices is not None else []
+        if not times or (len(times) + patch_size - 1) // patch_size != grid_t:
+            logger.warning_once("Missing or inconsistent video timing. Using temporal patch indices as timestamps.")
+            timestamps = range(grid_t)
+        else:
+            times.extend([times[-1]] * (-len(times) % patch_size))
+            timestamps = [(times[i] + times[i + patch_size - 1]) / 2 for i in range(0, len(times), patch_size)]
+        return "".join(f"<{time:.1f} seconds>{frame}" for time in timestamps)
 
     def _get_num_multimodal_tokens(self, image_sizes=None, video_sizes=None, **kwargs):
         """
@@ -112,6 +130,11 @@ class HYV4VLProcessor(ProcessorMixin):
     def _num_frame_tokens(grid_h: int, grid_w: int, merge_size: int) -> int:
         # One extra newline token per merged row
         return (grid_h // merge_size) * (grid_w // merge_size + 1)
+
+    def _process_videos(self, videos, **kwargs):
+        kwargs["return_metadata"] = True
+        processed, replacements = super()._process_videos(videos, **kwargs)
+        return processed, replacements
 
 
 __all__ = ["HYV4VLProcessor"]

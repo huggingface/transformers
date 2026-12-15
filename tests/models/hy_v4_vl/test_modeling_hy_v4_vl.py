@@ -210,6 +210,14 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
         torch.testing.assert_close(positions, expected)
         torch.testing.assert_close(deltas, torch.tensor([[-10]], device=torch_device))
 
+        # A text token between the two frames advances the second frame by one on all axes.
+        for key in ("input_ids", "attention_mask", "mm_token_type_ids"):
+            tokens = inputs[key]
+            inputs[key] = torch.cat([tokens[:, :18], tokens[:, -1:], tokens[:, 18:]], dim=1)
+        split_positions, split_deltas = model.get_rope_index(**inputs)
+        torch.testing.assert_close(split_positions[:, :, 19:], expected[:, :, 18:] + 1)
+        torch.testing.assert_close(split_deltas, deltas)
+
 
 @slow
 @require_torch
@@ -225,12 +233,13 @@ class HYV4VLIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         super().setUp()
         self.processor = AutoProcessor.from_pretrained(self.model_id)
 
-    def prepare_inputs(self, modality, url, **processor_kwargs):
+    def prepare_inputs(self, modality, media, **processor_kwargs):
+        item = {"url": url_to_local_path(media)} if isinstance(media, str) else {modality: media}
         messages = [
             {
                 "role": "user",
                 "content": [
-                    {"type": modality, "url": url_to_local_path(url)},
+                    {"type": modality, **item},
                     {"type": "text", "text": f"Describe this {modality}."},
                 ],
             }
@@ -282,8 +291,15 @@ class HYV4VLIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         inputs = self.prepare_inputs(
             "video", self.video_url, videos_kwargs={"do_sample_frames": True, "num_frames": 4, "fps": None}
         )
-        expected_logits = [-0.0341, 0.0138, 0.0291, -0.0269, 0.0079, -0.0128, 0.0272, 0.0359, 0.0318, -0.0189]
-        expected_ids = [16079, 84189, 20392, 17356, 59944, 48231, 55278, 119971, 84746, 109384]
+        self.assertEqual(inputs.input_ids.shape[1], 3670)
+        self.assertEqual((inputs.mm_token_type_ids == 2).sum().item(), 4 * 22 * 41)
+
+        # Use fixed RGB frames for numerical checks, independent of decoder color conversion.
+        frames = torch.randint(256, (4, 3, 64, 64), dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
+        metadata = {"total_num_frames": 182, "frames_indices": [0, 60, 121, 181], "fps": 30}
+        inputs = self.prepare_inputs("video", frames, video_metadata=metadata)
+        expected_logits = [-0.0373, 0.0150, 0.0267, -0.0206, 0.0177, -0.0166, 0.0288, 0.0344, 0.0326, -0.0218]
+        expected_ids = [16079, 84189, 20392, 17356, 59944, 48231, 55278, 78759, 16958, 114686]
         self.check_logits_and_generation(
-            inputs, num_input_tokens=3638, expected_logits=expected_logits, expected_ids=expected_ids
+            inputs, num_input_tokens=86, expected_logits=expected_logits, expected_ids=expected_ids
         )

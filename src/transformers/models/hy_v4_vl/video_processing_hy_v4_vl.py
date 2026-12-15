@@ -52,6 +52,8 @@ class HYV4VLVideoProcessorInitKwargs(VideosKwargs, total=False):
         The maximum number of frames to sample from a video.
     max_image_size (`dict[str, int]`, *optional*):
         Per-frame pixel-area limit, specified by the `longest_edge` key.
+    add_video_timestamps (`bool`, *optional*, defaults to `True`):
+        Whether to prefix each temporal patch in the prompt with its midpoint timestamp in seconds.
     """
 
     patch_size: int
@@ -60,6 +62,7 @@ class HYV4VLVideoProcessorInitKwargs(VideosKwargs, total=False):
     min_frames: int
     max_frames: int
     max_image_size: dict[str, int]
+    add_video_timestamps: bool
 
 
 def smart_resize(
@@ -120,6 +123,7 @@ class HYV4VLVideoProcessor(BaseVideoProcessor):
     max_duration = None
     num_frames = None
     fps = 2
+    add_video_timestamps = True
 
     def __init__(self, **kwargs: Unpack[HYV4VLVideoProcessorInitKwargs]):
         super().__init__(**kwargs)
