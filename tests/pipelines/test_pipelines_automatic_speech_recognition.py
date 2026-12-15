@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -157,6 +156,18 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
                 {
                     "text": ANY(str),
                     "chunks": [{"text": ANY(str), "timestamp": (ANY(float), ANY(float))} for i in range(nb_chunks)],
+                },
+            )
+        elif speech_recognizer.type == "seq2seq_cohere_asr_v2":
+            # Cohere ASR v2 only has word timestamps, and silence can come back with no words at all
+            outputs = speech_recognizer(audio, return_timestamps="word")
+            self.assertIsInstance(outputs["chunks"], list)
+            n = len(outputs["chunks"])
+            self.assertEqual(
+                outputs,
+                {
+                    "text": ANY(str),
+                    "chunks": [{"text": ANY(str), "timestamp": (ANY(float), ANY(float))} for i in range(n)],
                 },
             )
         else:
@@ -603,10 +614,14 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
         )
         model = CohereAsrV2ForConditionalGeneration(config)
 
-        with tempfile.TemporaryDirectory() as directory:
-            model.save_pretrained(directory)
-            processor.save_pretrained(directory)
-            speech_recognizer = pipeline("automatic-speech-recognition", model=directory, language="en")
+        speech_recognizer = pipeline(
+            "automatic-speech-recognition",
+            model=model,
+            tokenizer=tokenizer,
+            feature_extractor=processor.feature_extractor,
+            processor=processor,
+            language="en",
+        )
 
         audio = [np.zeros(1600, dtype=np.float32), np.zeros(7200, dtype=np.float32)]
         expected = processor.apply_transcription_request(

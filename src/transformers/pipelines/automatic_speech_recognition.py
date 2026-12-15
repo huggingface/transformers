@@ -188,7 +188,7 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
     """
 
     _pipeline_calls_generate = True
-    _load_processor = False
+    _load_processor = None
     _load_image_processor = False
     _load_feature_extractor = True
     _load_tokenizer = True
