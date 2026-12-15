@@ -215,6 +215,13 @@ class HYV4VLTextConfig(PreTrainedConfig):
 @auto_docstring(checkpoint="tencent/Hy4")
 @strict
 class HYV4VLConfig(PreTrainedConfig):
+    r"""
+    video_start_token_id (`int`, *optional*, defaults to 120122):
+        Token marking the beginning of a video.
+    video_end_token_id (`int`, *optional*, defaults to 120123):
+        Token marking the end of a video.
+    """
+
     model_type = "hy_v4_vl"
     sub_configs_defaults = {
         "vision_config": HYV4VLVisionConfig,
@@ -224,6 +231,8 @@ class HYV4VLConfig(PreTrainedConfig):
     text_config: dict | PreTrainedConfig | None = None
     vision_config: dict | PreTrainedConfig | None = None
     image_token_id: int = 120120
+    video_start_token_id: int = 120122
+    video_end_token_id: int = 120123
     video_token_id: int = 120124
     tie_word_embeddings: bool = False
 

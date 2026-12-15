@@ -218,6 +218,36 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
         torch.testing.assert_close(split_positions[:, :, 19:], expected[:, :, 18:] + 1)
         torch.testing.assert_close(split_deltas, deltas)
 
+    @parameterized.expand([("batch",), ("boundaries",)])
+    def test_video_tokens_cannot_cross_boundaries(self, layout):
+        config = self.model_tester.get_config()
+        config.video_start_token_id, config.video_end_token_id = 10, 11
+        model = HYV4VLModel(config).to(torch_device).eval()
+        video = config.video_token_id
+        # Both grids require four tokens. The first video's second frame must not move to the next video.
+        ids = (
+            [[video] * 2 + [0] * 4, [video] * 6]
+            if layout == "batch"
+            else [[10, video, video, 11, 10] + [video] * 6 + [11]]
+        )
+        input_ids = torch.tensor(ids, device=torch_device)
+        inputs = {
+            "input_ids": input_ids,
+            "attention_mask": input_ids.ne(0).long(),
+            "mm_token_type_ids": input_ids.eq(video).long() * 2,
+            "video_grid_thw": torch.tensor([[2, 2, 2], [1, 2, 6]], device=torch_device),
+        }
+        with self.assertRaisesRegex(ValueError, "Video"):
+            model.get_rope_index(**inputs)
+        pixels = self.model_tester.create_pixel_values(2)[:20]
+        position_ids = torch.zeros_like(input_ids).expand(3, -1, -1)
+        for positions in (None, position_ids):
+            with self.assertRaisesRegex(ValueError, "Video"):
+                model(**inputs, pixel_values_videos=pixels, position_ids=positions)
+        features = model.get_video_features(pixels, inputs.pop("video_grid_thw"), return_dict=True)
+        with self.assertRaisesRegex(ValueError, "Video"):
+            model(**inputs, mm_encoder_outputs={"video": features}, position_ids=position_ids)
+
 
 @slow
 @require_torch

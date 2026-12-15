@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import itertools
+from dataclasses import replace
 
 import torch
 from huggingface_hub.dataclasses import strict
@@ -34,7 +35,7 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import MultiModalData, Unpack
-from ...utils import TensorType, TransformersKwargs, auto_docstring, logging
+from ...utils import TensorType, TransformersKwargs, auto_docstring, logging, torch_compilable_check
 from ...video_processing_utils import BaseVideoProcessor
 from ...video_utils import group_videos_by_shape, reorder_videos
 from ..ernie4_5.modeling_ernie4_5 import apply_rotary_pos_emb  # noqa: F401
@@ -153,6 +154,13 @@ class HYV4VLTextConfig(HYV4Config):
 @auto_docstring(checkpoint="tencent/Hy4")
 @strict
 class HYV4VLConfig(PreTrainedConfig):
+    r"""
+    video_start_token_id (`int`, *optional*, defaults to 120122):
+        Token marking the beginning of a video.
+    video_end_token_id (`int`, *optional*, defaults to 120123):
+        Token marking the end of a video.
+    """
+
     model_type = "hy_v4_vl"
     sub_configs_defaults = {
         "vision_config": HYV4VLVisionConfig,
@@ -162,6 +170,8 @@ class HYV4VLConfig(PreTrainedConfig):
     text_config: dict | PreTrainedConfig | None = None
     vision_config: dict | PreTrainedConfig | None = None
     image_token_id: int = 120120
+    video_start_token_id: int = 120122
+    video_end_token_id: int = 120123
     video_token_id: int = 120124
     tie_word_embeddings: bool = False
 
@@ -406,6 +416,58 @@ class HYV4VLModel(Qwen2VLModel):
         vision_position_ids += start_position
         return vision_position_ids
 
+    def _video_grids_by_sample(self, input_ids, video_mask, video_grid_thw, attention_mask, features=None):
+        """Partition packed videos at sample boundaries and check each explicitly delimited video."""
+        merge = self.config.vision_config.spatial_merge_size
+        grids = video_grid_thw.tolist() if video_grid_thw is not None else None
+        # Generation may have consumed the grids to pre-encode one feature tensor per video.
+        sizes = [len(video) for video in features] if features is not None else []
+        if grids is not None:
+            expected = [t * (h // merge) * (w // merge + 1) for t, h, w in grids]
+            if features is not None and sizes != expected:
+                raise ValueError("Video features do not match the individual video grids.")
+            sizes = expected
+
+        if attention_mask is not None and attention_mask.ndim == 2:
+            valid = attention_mask[:, -video_mask.shape[1] :].bool()
+            video_mask = video_mask & valid
+            if input_ids is not None:
+                input_ids = input_ids.masked_fill(~valid, -1)
+
+        # nonzero follows the same row-major order as masked_scatter.
+        positions = video_mask.cpu().nonzero()
+        if len(positions) != sum(sizes) or any(size <= 0 for size in sizes):
+            raise ValueError("Video tokens do not match the total number of video features.")
+
+        frames = [[] for _ in range(video_mask.shape[0])]
+        spans = [[] for _ in frames]
+        for idx, clip in enumerate(positions.split(sizes)):
+            batch_idx, first = clip[0].tolist()
+            if clip[-1, 0] != batch_idx:
+                raise ValueError(f"Video {idx} crosses the boundary of sample {batch_idx}.")
+            spans[batch_idx].append((first, clip[-1, 1].item()))
+            if grids is not None:
+                t, h, w = grids[idx]
+                columns = clip[:, 1].view(t, -1)
+                if (columns[:, -1] - columns[:, 0] + 1 != columns.shape[1]).any():
+                    raise ValueError(f"Video {idx} has an incomplete frame in sample {batch_idx}.")
+                frames[batch_idx].extend([torch.tensor([1, h, w], device="cpu")] * t)
+
+        if input_ids is not None:
+            ids = input_ids.cpu()
+            starts = ids == self.config.video_start_token_id
+            ends = ids == self.config.video_end_token_id
+            for batch_idx, markers in enumerate(starts | ends):
+                bounds = markers.nonzero().flatten()
+                if bounds.numel() == 0:
+                    continue
+                if len(bounds) != 2 * len(spans[batch_idx]):
+                    raise ValueError(f"Video boundary count does not match the videos in sample {batch_idx}.")
+                for (first, last), (start, end) in zip(spans[batch_idx], bounds.view(-1, 2).tolist()):
+                    if not (starts[batch_idx, start] and ends[batch_idx, end] and start < first <= last < end):
+                        raise ValueError(f"Video tokens cross video boundaries in sample {batch_idx}.")
+        return [iter(row) for row in frames]
+
     def get_rope_index(
         self,
         input_ids: torch.LongTensor,
@@ -463,17 +525,15 @@ class HYV4VLModel(Qwen2VLModel):
             dtype=input_ids.dtype,
             device=input_ids.device,
         )
-        # One grid per frame, whether the placeholders are contiguous or separated by timestamps.
+        video_frames = [iter(())] * input_ids.shape[0]
         if video_grid_thw is not None:
-            video_grid_thw = video_grid_thw.cpu()
-            video_grid_thw = video_grid_thw.repeat_interleave(video_grid_thw[:, 0], dim=0)
-            video_grid_thw[:, 0] = 1
-        grid_iters = {
-            1: iter(image_grid_thw) if image_grid_thw is not None else None,
-            2: iter(video_grid_thw) if video_grid_thw is not None else None,
-        }
+            video_frames = self._video_grids_by_sample(
+                input_ids, mm_token_type_ids == 2, video_grid_thw, attention_mask
+            )
+        image_grids = iter(image_grid_thw) if image_grid_thw is not None else iter(())
 
         for batch_idx, current_input_ids in enumerate(input_ids):
+            grid_iters = {1: image_grids, 2: video_frames[batch_idx]}
             input_token_type = mm_token_type_ids[batch_idx]
             if attention_mask is not None:
                 current_input_ids = current_input_ids[attention_mask[batch_idx].bool()]
@@ -499,7 +559,9 @@ class HYV4VLModel(Qwen2VLModel):
                     continue
                 # image == 1, video == 2
                 while start_idx < end_idx:
-                    grid_thw = next(grid_iters[modality_type])
+                    grid_thw = next(grid_iters[modality_type], None)
+                    if grid_thw is None:
+                        raise ValueError("Video or image tokens require a matching grid.")
                     vision_position_ids = self.get_vision_position_ids(
                         current_pos, grid_thw, 1, spatial_merge_size, device=input_ids.device
                     )
@@ -589,7 +651,20 @@ class HYV4VLModel(Qwen2VLModel):
             _, video_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
             )
-            inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
+            if mm_token_type_ids is not None:
+                torch_compilable_check(
+                    (mm_token_type_ids == 2) == video_mask.squeeze(-1),
+                    "Video placeholders do not match mm_token_type_ids.",
+                )
+            # Explicit positions and cached inputs bypass the layout check in get_rope_index.
+            if position_ids is not None or input_ids is None or pixel_values_videos is None or cache is not None:
+                self._video_grids_by_sample(
+                    input_ids,
+                    video_mask.squeeze(-1),
+                    video_grid_thw,
+                    attention_mask,
+                    mm_encoder_outputs["video"].pooler_output,
+                )
 
         if position_ids is None:
             position_ids = self.compute_3d_position_ids(
@@ -601,6 +676,9 @@ class HYV4VLModel(Qwen2VLModel):
                 cache=cache,
                 mm_token_type_ids=mm_token_type_ids,
             )
+
+        if mm_encoder_outputs.get("video") is not None:
+            inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
 
         outputs = self.language_model(
             input_ids=None,
@@ -767,6 +845,15 @@ class HYV4VLVideoProcessor(Qwen3VLVideoProcessor):
     cap_pixels_per_frame = AttributeError()
     max_video_tokens = AttributeError()
     valid_kwargs = HYV4VLVideoProcessorInitKwargs
+
+    def _decode_and_sample_videos(self, videos, **kwargs):
+        videos, metadata = super()._decode_and_sample_videos(videos, **kwargs)
+        # Temporal padding can hide a missing or extra index, so check the sampled frames before patchification.
+        metadata = list(metadata)
+        for i, (video, meta) in enumerate(zip(videos, metadata)):
+            if meta.frames_indices is not None and len(meta.frames_indices) != len(video):
+                metadata[i] = replace(meta, frames_indices=None)
+        return videos, metadata
 
     @staticmethod
     def smart_resize(

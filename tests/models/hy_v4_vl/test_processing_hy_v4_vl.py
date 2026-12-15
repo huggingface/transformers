@@ -169,6 +169,22 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertNotIn("video_metadata", output)
         self.assertEqual(output.text_replacement_offsets[0][0]["replacement"], expected)
 
+    def test_video_indices_must_match_before_temporal_padding(self):
+        video = self.prepare_videos_inputs()
+        output = self.get_processor()(
+            text=["<video>", "<video>"],
+            videos=[np.concatenate([video, video[:1]]), video],
+            video_metadata=[
+                {"total_num_frames": 23, "frames_indices": indices, "fps": 2}
+                for indices in ([0, 2, 18], [0, 2, 18, 22])
+            ],
+            temporal_patch_size=2,
+            return_text_replacement_offsets=True,
+        )
+        frame = "<image_start>" + "<video>" * 3 + "<image_end>"
+        for offsets in output.text_replacement_offsets:
+            self.assertEqual(offsets[0]["replacement"], f"<0.0 seconds>{frame}<1.0 seconds>{frame}")
+
     @parameterized.expand(
         [
             ("size", {"size": {"shortest_edge": 1024, "longest_edge": 3 * 1024}}),
