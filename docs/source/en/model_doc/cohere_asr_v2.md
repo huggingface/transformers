@@ -376,7 +376,7 @@ loss.backward()
 
 The [`pipeline`] API wraps the processor and the model. Pass `language` and `transcript_mode` when you call it, and
 `return_timestamps="word"` to get word timestamps in `chunks`. The pipeline splits long audio with the processor, so
-`chunk_length_s` is ignored and `stride_length_s` isn't supported.
+`chunk_length_s` and `stride_length_s` are ignored.
 
 ```python
 from transformers import pipeline
