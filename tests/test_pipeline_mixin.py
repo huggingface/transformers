@@ -193,7 +193,6 @@ class PipelineTesterMixin:
             # Sort image processors and feature extractors from tiny-models json file
             image_processor_names = []
             feature_extractor_names = []
-            video_processor_names = []
 
             processor_classes = tiny_model_summary[model_arch_name]["processor_classes"]
             for cls_name in processor_classes:
@@ -201,24 +200,20 @@ class PipelineTesterMixin:
                     image_processor_names.append(cls_name)
                 elif "FeatureExtractor" in cls_name:
                     feature_extractor_names.append(cls_name)
-                elif "VideoProcessor" in cls_name:
-                    video_processor_names.append(cls_name)
-
-            if task == "video-classification":
-                if not video_processor_names:
-                    video_processor_mapping = VIDEO_PROCESSOR_MAPPING_NAMES.get(model_type)
-                    if isinstance(video_processor_mapping, dict):
-                        video_processor_names = [v for v in video_processor_mapping.values() if v is not None]
-                    elif video_processor_mapping is not None:
-                        video_processor_names = [video_processor_mapping]
-                image_processor_names = []
-                feature_extractor_names = []
 
             # Processor classes are not in tiny models JSON file, so extract them from the mapping
             # processors are mapped to instance, e.g. "XxxProcessor"
             processor_names = PROCESSOR_MAPPING_NAMES.get(model_type, None)
             if not isinstance(processor_names, (list, tuple)):
                 processor_names = [processor_names]
+
+            # Video processor classes are not in tiny models JSON file, so extract them from the mapping
+            video_processor_names = []
+            if task == "video-classification":
+                video_processor_mapping = VIDEO_PROCESSOR_MAPPING_NAMES.get(model_type) or {}
+                video_processor_names = [v for v in video_processor_mapping.values() if v is not None]
+                image_processor_names = []
+                feature_extractor_names = []
 
             commit = None
             if model_arch_name in tiny_model_summary and "sha" in tiny_model_summary[model_arch_name]:
