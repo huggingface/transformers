@@ -589,14 +589,12 @@ class TableTransformerModelIntegrationTests(unittest.TestCase):
 
         expected_logits_data = Expectations({
             (None, None): [[-12.6744, -9.5336, -6.0093], [-17.5160, -13.0446, -6.4241], [-17.4904, -7.1713, -10.7411]],
-            ("cuda", 8): [[-12.6760, -9.5337, -6.0111], [-17.5191, -13.0453, -6.4263], [-17.4930, -7.1718, -10.7423]],
         }).get_expectation()  # fmt: skip
         expected_logits = torch.tensor(expected_logits_data, device=torch_device)
         torch.testing.assert_close(outputs.logits[0, :3, :3], expected_logits, rtol=1e-4, atol=1e-4)
 
         expected_boxes_data = Expectations({
             (None, None): [[0.4980, 0.5453, 0.9857], [0.4984, 0.2308, 0.9823], [0.2626, 0.3981, 0.1332]],
-            ("cuda", 8): [[0.4980, 0.5453, 0.9857], [0.4984, 0.2308, 0.9824], [0.2626, 0.3981, 0.1332]],
         }).get_expectation()  # fmt: skip
         expected_boxes = torch.tensor(expected_boxes_data, device=torch_device)
         torch.testing.assert_close(outputs.pred_boxes[0, :3, :3], expected_boxes, rtol=1e-3, atol=1e-3)
