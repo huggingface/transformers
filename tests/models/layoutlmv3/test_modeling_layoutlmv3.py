@@ -17,6 +17,8 @@ import copy
 import unittest
 from functools import cached_property
 
+from parameterized import parameterized
+
 from transformers.models.auto import get_values
 from transformers.testing_utils import (
     require_torch,
@@ -30,6 +32,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -256,7 +259,7 @@ class LayoutLMv3ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class LayoutLMv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class LayoutLMv3ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = LayoutLMv3ModelTester
 
     test_mismatched_shapes = False
@@ -376,6 +379,20 @@ class LayoutLMv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCa
         rel_pos_y = pairwise_bias(bbox[:, :, 3], encoder.rel_pos_y_bias, config.rel_2d_pos_bins, config.max_rel_2d_pos)
         torch.testing.assert_close(encoder._cal_1d_pos_emb(position_ids), rel_pos, rtol=0, atol=0)
         torch.testing.assert_close(encoder._cal_2d_pos_emb(bbox), rel_pos_x + rel_pos_y, rtol=0, atol=0)
+
+    @parameterized.expand([False, True])
+    def test_train_relative_position_bias(self, train_bias):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.train_relative_position_bias = train_bias
+        model = LayoutLMv3Model(config).to(torch_device).eval()
+        # Arbitrary loss, only needed to get gradients
+        model(**inputs_dict).last_hidden_state.pow(2).mean().backward()
+        for name in ["rel_pos_bias", "rel_pos_x_bias", "rel_pos_y_bias"]:
+            grad = getattr(model.encoder, name).weight.grad
+            if train_bias:
+                self.assertTrue(grad.abs().sum() > 0)
+            else:
+                self.assertIsNone(grad)
 
     @unittest.skip(
         reason="LayoutLMv3 passes its relative position biases to SDPA as a float mask, so SDPA can't dispatch to the flash-attention backend."
