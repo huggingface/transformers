@@ -81,7 +81,7 @@ class DistributedConfig:
               Loading with `experts_implementation="deepgemm_megamoe"` selects it.
             - `"auto"` runs `"all_reduce"` at inference when the EP group shares one batch, and `"all_to_all"`
               otherwise.
-        tp_all_reduce_implementation (str, *optional*, defaults to "nccl"):
+        tp_all_reduce_implementation (`str`, *optional*, defaults to `"nccl"`):
             Fast-path inference all-reduce kernel registered on comms_manager when tp_size > 1:
 
             - "nccl" keeps the default torch.distributed baseline, with no extra workspace memory (default).
