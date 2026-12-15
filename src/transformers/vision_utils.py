@@ -82,8 +82,9 @@ def get_vision_position_ids(
     grid_thw: torch.Tensor,
     spatial_merge_size: int | torch.Tensor,
     include_temporal: bool = False,
-    kwargs: dict | None = None,
     num_patches: int | None = None,
+    *,
+    kwargs: dict | None = None,
 ) -> torch.Tensor:
     """Get position IDs for vision rotary embeddings, or pop from `kwargs` if precomputed.
 
@@ -91,13 +92,13 @@ def get_vision_position_ids(
         grid_thw: `(num_images_or_videos, 3)`
         spatial_merge_size: merge block size — either a single `int` (same for all images)
             or a `(num_images_or_videos,)` tensor (per-image).
-        kwargs: optional caller kwargs — if it contains `"position_ids"` it is popped and returned.
         include_temporal: when ``True``, prepend a temporal-index column and return
             `(total_tokens, 3)` — for encoders whose rotary embedding rotates T/H/W axes
             (minimax_m3_vl). When ``False`` (default), return `(total_tokens, 2)` for the
             2-axis (h, w) case (qwen2_5_vl / qwen3_vl / glm4v / paddleocr_vl); the h/w
             indices are still repeated ``t`` times for video inputs.
         num_patches: optional total `sum(t * h * w)`.
+        kwargs: optional caller kwargs — if it contains `"position_ids"` it is popped and returned.
 
     Returns:
         `position_ids`: `(total_tokens, 3)` long if ``include_temporal`` else `(total_tokens, 2)`,
