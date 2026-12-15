@@ -580,6 +580,20 @@ class DetrImageProcessingTest(
             inputs = image_processor(images=[image_5], return_tensors="pt")
             self.assertEqual(inputs["pixel_values"].shape, torch.Size([1, 3, 50, 50]))
 
+    def test_longest_edge_only_resizing_strategy(self):
+        # The Table Transformer v1.1 checkpoints store `size={"longest_edge": 800}`: the longest edge is scaled to it,
+        # keeping the aspect ratio and rounding like the original `MaxResize`
+        for image_processing_class in self.image_processing_classes.values():
+            image_processor = image_processing_class(size={"longest_edge": 640}, do_pad=False)
+
+            # image=958x653 -> 640x436 (653 * 640 / 958 = 436.2)
+            inputs = image_processor(images=[torch.ones([958, 653, 3], dtype=torch.uint8)], return_tensors="pt")
+            self.assertEqual(inputs["pixel_values"].shape, torch.Size([1, 3, 640, 436]))
+
+            # image=100x150 -> 427x640, upscaled and rounded (100 * 640 / 150 = 426.7)
+            inputs = image_processor(images=[torch.ones([100, 150, 3], dtype=torch.uint8)], return_tensors="pt")
+            self.assertEqual(inputs["pixel_values"].shape, torch.Size([1, 3, 427, 640]))
+
     @slow
     @require_torch_accelerator
     @require_torchvision
