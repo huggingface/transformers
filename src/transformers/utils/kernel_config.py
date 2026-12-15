@@ -29,9 +29,10 @@ def infer_device(model):
     Returns:
         The device type.
     """
+    device = None
+
     # Option 1: Infer from the model's parameters
     param = next(model.parameters(), None)
-    device = None
     if param is not None:
         device = param.device
 
