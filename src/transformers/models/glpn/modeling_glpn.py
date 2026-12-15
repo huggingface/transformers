@@ -18,10 +18,10 @@ import math
 import torch
 from torch import nn
 
-from ....activations import ACT2FN
-from ....modeling_outputs import BaseModelOutput, DepthEstimatorOutput
-from ....modeling_utils import PreTrainedModel
-from ....utils import auto_docstring, logging
+from ...activations import ACT2FN
+from ...modeling_outputs import BaseModelOutput, DepthEstimatorOutput
+from ...modeling_utils import PreTrainedModel
+from ...utils import auto_docstring, logging
 from .configuration_glpn import GLPNConfig
 
 
@@ -167,6 +167,7 @@ class GLPNAttention(nn.Module):
         return outputs
 
 
+# Copied from transformers.models.segformer.modeling_segformer.SegformerDepthWiseConv with Segformer->GLPN
 class GLPNDepthWiseConv(nn.Module):
     """Depthwise convolution used in the Mix-FFN to implicitly encode positional information."""
 
@@ -206,6 +207,7 @@ class GLPNMixFFN(nn.Module):
         return hidden_states
 
 
+# Copied from transformers.models.swin.modular_swin.SwinDropPath with SwinDropPath->GlpnDropPath
 class GlpnDropPath(nn.Module):
     """Stochastic depth (DropPath) per sample, for residual blocks.
 

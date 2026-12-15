@@ -13,12 +13,6 @@ Unless required by applicable law or agreed to in writing, software distributed 
 
 # MobileViT
 
-<Tip warning={true}>
-
-This model is in maintenance mode. If you run into an issue, you can use Transformers v5.27.1 with `pip install transformers==5.27.1`.
-
-</Tip>
-
 
 
 [MobileViT](https://huggingface.co/papers/2110.02178) is a lightweight vision transformer for mobile devices that merges CNN's efficiency and inductive biases with transformers global context modeling. It treats transformers as convolutions, enabling global information processing without the heavy computational cost of standard ViTs.

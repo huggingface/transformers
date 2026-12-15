@@ -414,6 +414,8 @@ src/transformers/models/gemma/convert_gemma_weights_to_hf.py
 src/transformers/models/gemma/modeling_gemma.py
 src/transformers/models/git/configuration_git.py
 src/transformers/models/git/convert_git_to_pytorch.py
+src/transformers/models/glpn/configuration_glpn.py
+src/transformers/models/glpn/convert_glpn_to_pytorch.py
 src/transformers/models/gpt2/CONVERSION.md
 src/transformers/models/gpt_bigcode/configuration_gpt_bigcode.py
 src/transformers/models/gpt_bigcode/modeling_gpt_bigcode.py
@@ -487,6 +489,8 @@ src/transformers/models/mixtral/modeling_mixtral.py
 src/transformers/models/mluke/convert_mluke_original_pytorch_checkpoint_to_pytorch.py
 src/transformers/models/mobilenet_v1/configuration_mobilenet_v1.py
 src/transformers/models/mobilenet_v2/configuration_mobilenet_v2.py
+src/transformers/models/mobilevit/configuration_mobilevit.py
+src/transformers/models/mobilevit/convert_mlcvnets_to_pytorch.py
 src/transformers/models/mpnet/configuration_mpnet.py
 src/transformers/models/mpnet/modeling_mpnet.py
 src/transformers/models/mpt/configuration_mpt.py
@@ -576,6 +580,9 @@ src/transformers/models/swin2sr/configuration_swin2sr.py
 src/transformers/models/swin2sr/convert_swin2sr_original_to_pytorch.py
 src/transformers/models/swinv2/convert_swinv2_timm_to_pytorch.py
 src/transformers/models/swinv2/modeling_swinv2.py
+src/transformers/models/switch_transformers/configuration_switch_transformers.py
+src/transformers/models/switch_transformers/convert_big_switch.py
+src/transformers/models/switch_transformers/modeling_switch_transformers.py
 src/transformers/models/t5/configuration_t5.py
 src/transformers/models/t5/convert_t5x_checkpoint_to_pytorch.py
 src/transformers/models/t5/modeling_t5.py

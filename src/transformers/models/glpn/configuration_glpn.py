@@ -15,8 +15,8 @@
 
 from huggingface_hub.dataclasses import strict
 
-from ....configuration_utils import PreTrainedConfig
-from ....utils import auto_docstring
+from ...configuration_utils import PreTrainedConfig
+from ...utils import auto_docstring
 
 
 @auto_docstring(checkpoint="vinvino02/glpn-kitti")

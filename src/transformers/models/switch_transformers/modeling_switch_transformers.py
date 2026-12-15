@@ -26,24 +26,24 @@ import torch
 import torch.nn as nn
 from torch.nn import CrossEntropyLoss
 
-from .... import initialization as init
-from ....activations import ACT2FN
-from ....cache_utils import Cache, DynamicCache, EncoderDecoderCache
-from ....generation import GenerationMixin
-from ....masking_utils import create_bidirectional_mask, create_causal_mask
-from ....modeling_layers import GradientCheckpointingLayer
-from ....modeling_outputs import (
+from ... import initialization as init
+from ...activations import ACT2FN
+from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
+from ...generation import GenerationMixin
+from ...masking_utils import create_bidirectional_mask, create_causal_mask
+from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_outputs import (
     MoEModelOutput,
     MoEModelOutputWithPastAndCrossAttentions,
     Seq2SeqMoEModelOutput,
     Seq2SeqMoEOutput,
 )
-from ....modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
-from ....processing_utils import Unpack
-from ....utils import TransformersKwargs, auto_docstring, is_torchdynamo_compiling, logging
-from ....utils.deprecation import deprecate_kwarg
-from ....utils.generic import can_return_tuple, merge_with_config_defaults
-from ....utils.output_capturing import OutputRecorder, capture_outputs
+from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
+from ...processing_utils import Unpack
+from ...utils import TransformersKwargs, auto_docstring, is_torchdynamo_compiling, logging
+from ...utils.deprecation import deprecate_kwarg
+from ...utils.generic import can_return_tuple, merge_with_config_defaults
+from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_switch_transformers import SwitchTransformersConfig
 
 

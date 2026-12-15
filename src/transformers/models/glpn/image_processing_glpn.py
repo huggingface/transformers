@@ -15,23 +15,28 @@
 
 from typing import TYPE_CHECKING
 
-import numpy as np
-
-from ....image_processing_backends import PilBackend
-from ....image_processing_utils import BatchFeature
-from ....image_utils import ImageInput, PILImageResampling, SizeDict
-from ....processing_utils import ImagesKwargs, Unpack
-from ....utils import TensorType, auto_docstring, logging
-from ....utils.import_utils import requires
+from ...image_processing_backends import TorchvisionBackend
+from ...image_processing_utils import BatchFeature
+from ...image_transforms import group_images_by_shape, reorder_images
+from ...image_utils import (
+    ImageInput,
+    PILImageResampling,
+    SizeDict,
+)
+from ...processing_utils import ImagesKwargs, Unpack
+from ...utils import TensorType, auto_docstring, logging
 
 
 if TYPE_CHECKING:
     from ...modeling_outputs import DepthEstimatorOutput
 
+import torch
+from torchvision.transforms.v2 import functional as tvF
+
+
 logger = logging.get_logger(__name__)
 
 
-# Adapted from transformers.models.glpn.image_processing_glpn.GLPNImageProcessorKwargs
 class GLPNImageProcessorKwargs(ImagesKwargs, total=False):
     """
     size_divisor (`int`, *optional*, defaults to 32):
@@ -43,8 +48,8 @@ class GLPNImageProcessorKwargs(ImagesKwargs, total=False):
 
 
 @auto_docstring
-class GLPNImageProcessorPil(PilBackend):
-    """PIL backend for GLPN with size_divisor resize."""
+class GLPNImageProcessor(TorchvisionBackend):
+    """Torchvision backend for GLPN with size_divisor resize."""
 
     valid_kwargs = GLPNImageProcessorKwargs
 
@@ -68,24 +73,29 @@ class GLPNImageProcessorPil(PilBackend):
 
     def resize(
         self,
-        image: np.ndarray,
+        image: "torch.Tensor",
         size: SizeDict,
-        resample: PILImageResampling | None,
+        resample: "PILImageResampling | tvF.InterpolationMode | int | None",
         size_divisor: int = 32,
         **kwargs,
-    ) -> np.ndarray:
+    ) -> "torch.Tensor":
         """Resize so height and width are rounded down to the closest multiple of size_divisor."""
         height, width = image.shape[-2:]
         new_h = height // size_divisor * size_divisor
         new_w = width // size_divisor * size_divisor
-        return super().resize(image, SizeDict(height=new_h, width=new_w), resample, **kwargs)
+        return super().resize(
+            image,
+            SizeDict(height=new_h, width=new_w),
+            resample=resample,
+            **kwargs,
+        )
 
     def _preprocess(
         self,
-        images: list[np.ndarray],
+        images: list["torch.Tensor"],
         do_resize: bool,
         size: SizeDict,
-        resample: PILImageResampling | None,
+        resample: "PILImageResampling | tvF.InterpolationMode | int | None",
         do_center_crop: bool,
         crop_size: SizeDict,
         do_rescale: bool,
@@ -95,32 +105,33 @@ class GLPNImageProcessorPil(PilBackend):
         image_std: float | list[float] | None,
         do_pad: bool | None,
         pad_size: SizeDict | None,
+        disable_grouping: bool | None,
         return_tensors: str | TensorType | None,
         size_divisor: int = 32,
         **kwargs,
     ) -> BatchFeature:
         """Custom preprocessing for GLPN."""
-        processed_images = []
-        for image in images:
+        grouped_images, grouped_images_index = group_images_by_shape(images, disable_grouping=disable_grouping)
+        processed_images_grouped = {}
+        for shape, stacked_images in grouped_images.items():
             if do_resize:
-                image = self.resize(image, size, resample, size_divisor=size_divisor)
-            if do_rescale:
-                image = self.rescale(image, rescale_factor)
-            if do_normalize:
-                image = self.normalize(image, image_mean, image_std)
-            processed_images.append(image)
+                stacked_images = self.resize(stacked_images, size, resample, size_divisor=size_divisor)
+            stacked_images = self.rescale_and_normalize(
+                stacked_images, do_rescale, rescale_factor, do_normalize, image_mean, image_std
+            )
+            processed_images_grouped[shape] = stacked_images
+        processed_images = reorder_images(processed_images_grouped, grouped_images_index)
         return BatchFeature(data={"pixel_values": processed_images}, tensor_type=return_tensors)
 
-    @requires(backends=("torch",))
     def post_process_depth_estimation(
-        self, outputs: "DepthEstimatorOutput", target_sizes: TensorType | list[tuple[int, int]] | None = None
+        self,
+        outputs: "DepthEstimatorOutput",
+        target_sizes: TensorType | list[tuple[int, int]] | None = None,
     ) -> list[dict[str, TensorType]]:
         """
         Convert raw model outputs to final depth predictions.
         Only supports PyTorch.
         """
-        import torch.nn.functional as F
-
         predicted_depth = outputs.predicted_depth
         if target_sizes is not None and len(predicted_depth) != len(target_sizes):
             raise ValueError(
@@ -131,10 +142,10 @@ class GLPNImageProcessorPil(PilBackend):
         for depth, target_size in zip(predicted_depth, target_sizes):
             if target_size is not None:
                 depth = depth[None, None, ...]
-                depth = F.interpolate(depth, size=target_size, mode="bicubic", align_corners=False)
+                depth = torch.nn.functional.interpolate(depth, size=target_size, mode="bicubic", align_corners=False)
                 depth = depth.squeeze(0).squeeze(0)
             results.append({"predicted_depth": depth})
         return results
 
 
-__all__ = ["GLPNImageProcessorPil"]
+__all__ = ["GLPNImageProcessor"]

@@ -202,6 +202,7 @@ if TYPE_CHECKING:
     from .glm_ocr import *
     from .glmasr import *
     from .glmga import *
+    from .glpn import *
     from .got_ocr2 import *
     from .gpt2 import *
     from .gpt_bigcode import *
@@ -335,6 +336,7 @@ if TYPE_CHECKING:
     from .mobilebert import *
     from .mobilenet_v1 import *
     from .mobilenet_v2 import *
+    from .mobilevit import *
     from .modernbert import *
     from .modernbert_decoder import *
     from .modernvbert import *
@@ -508,6 +510,7 @@ if TYPE_CHECKING:
     from .swin import *
     from .swin2sr import *
     from .swinv2 import *
+    from .switch_transformers import *
     from .t5 import *
     from .t5gemma import *
     from .t5gemma2 import *
