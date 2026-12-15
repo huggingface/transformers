@@ -483,8 +483,6 @@ def _load_state_dict_into_zero3_model(model_to_load, state_dict, load_config=Non
     state_dicts = [state_dict]
     if weight_mapping is not None and len(weight_mapping) > 0:
         state_dicts = _apply_weight_conversions_to_state_dict(model_to_load, state_dict, weight_mapping)
-        # Keep the current weight conversion mapping for later saving (in case it was coming directly from the user)
-        model_to_load._weight_conversions = weight_mapping
 
     error_msgs = []
     meta_model_state_dict = model_to_load.state_dict()
@@ -554,6 +552,11 @@ def _load_state_dict_into_zero3_model(model_to_load, state_dict, load_config=Non
         load(model_to_load, state_dict, assign_to_params_buffers=False)
         # Free this group before the next one is converted
         del converted, state_dict
+
+    if weight_mapping is not None and len(weight_mapping) > 0:
+        # Keep the current weight conversion mapping for later saving (in case it was coming directly from the user),
+        # but only the transforms that were actually used, like the regular loading path does.
+        model_to_load._weight_conversions = [conversion for conversion in weight_mapping if conversion.was_used()]
 
     return error_msgs, missing_keys
 
