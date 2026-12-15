@@ -112,6 +112,9 @@ class QianfanOCRConfig(InternVLConfig):
 
     tie_word_embeddings: bool = False
 
+    def __post_init__(self, **kwargs):
+        raise AttributeError("Not needed for QianfanOCR")
+
 
 class QianfanOCRDropPath(BeitDropPath):
     pass
