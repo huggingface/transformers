@@ -179,8 +179,17 @@ class FlexGlueModelTester(ModelTesterConfigMixin):
         model.config.sparse_matching = True
         with torch.no_grad():
             result = model(pixel_values, keypoints=keypoints, keypoints_mask=keypoints_mask)
-        self.parent.assertTrue(torch.equal(result.mask, keypoints_mask.int()))
+        self.parent.assertTrue((result.mask == 1).all())
         self.parent.assertTrue((result.matches == -1).all())
+
+        # Only the last target is valid. Its match still indexes the original keypoints.
+        keypoints_mask[:, 1, -1] = True
+        with torch.no_grad():
+            result = model(pixel_values, keypoints=keypoints, keypoints_mask=keypoints_mask)
+        processed = image_processor.post_process_keypoint_matching(result, target_sizes)
+        for batch_index, pair in enumerate(processed):
+            expected = (result.keypoints[batch_index, 1, -1:] * size).to(torch.int32)
+            torch.testing.assert_close(pair["keypoints1"], expected)
 
     def prepare_config_and_inputs_for_common(self):
         config, pixel_values, keypoints = self.prepare_config_and_inputs()
