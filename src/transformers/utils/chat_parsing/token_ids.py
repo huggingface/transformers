@@ -29,7 +29,7 @@ from ..chat_template_utils import _get_control_token_patterns
 # the parser's output. A noncharacter, which Unicode reserves for internal use, so model output doesn't contain it.
 MARKER = "\ufdd2"
 
-# The latest ids decoding a delta resumes from, when it must decode text the caller already decoded
+# How many of the latest ids a delta is decoded again from, when it mixes control tokens with text the caller decoded
 _CONTEXT_IDS = 8
 
 
@@ -96,7 +96,7 @@ class TokenIdDecoder:
             if len(token_ids) == 1:
                 # Decoding a control token also releases any incomplete character held back before it
                 return self._defuse(decoded.removesuffix(generated[0]), final=True) + generated[0]
-            self._stream, self._pending = DecodeStream(ids=context, skip_special_tokens=False), []
+            self._stream = DecodeStream(ids=context, skip_special_tokens=False)
         new_text = []
         for is_control, run in groupby(token_ids, self._control_token_ids.__contains__):
             if is_control:
