@@ -16,6 +16,7 @@ Shared types, constants, and utilities for the serving layer.
 """
 
 import asyncio
+import base64
 import copy
 import enum
 import gc
@@ -221,6 +222,13 @@ def freeze_garbage_collector() -> None:
 
 
 X_REQUEST_ID = "x-request-id"
+# Seconds to wait for a media URL sent in a request (`image_url`, `audio_url`).
+MEDIA_URL_TIMEOUT = 10.0
+
+# Hugging Face hosts are fetched without checking that they resolve to a public address. Inside Hugging Face
+# infrastructure (e.g. on Spaces) they can resolve to internal addresses while still being public, so the check would
+# block them.
+MEDIA_URL_DOMAIN_WHITELIST = ["hf.co", "huggingface.co", "*.hf.co", "*.huggingface.co"]
 
 
 class RequestIdMiddleware:
@@ -1395,6 +1403,29 @@ class BaseHandler:
         ]
 
     @staticmethod
+    def _is_remote_url(url: Any) -> bool:
+        return isinstance(url, str) and url.startswith(("http://", "https://"))
+
+    @staticmethod
+    def _fetch_as_base64(url: str) -> str:
+        """Downloads a media URL sent in a request and returns its content as a base64 string, which the processor
+        decodes like any other inline media. The URL is fetched with `safehttpx`, which only connects to public
+        addresses and checks every redirect, rather than by the processor's own loading helpers. Hugging Face hosts
+        (`MEDIA_URL_DOMAIN_WHITELIST`) are exempt from the public address check."""
+        import httpx2
+        import safehttpx
+        from fastapi import HTTPException
+
+        try:
+            response = safehttpx.get_sync(
+                url, domain_whitelist=MEDIA_URL_DOMAIN_WHITELIST, follow_redirects=True, timeout=MEDIA_URL_TIMEOUT
+            )
+            response.raise_for_status()
+        except (ValueError, httpx2.HTTPError) as e:
+            raise HTTPException(status_code=400, detail=f"Could not fetch the media URL: {e}") from e
+        return base64.b64encode(response.content).decode("ascii")
+
+    @staticmethod
     def get_processor_inputs_from_messages(messages: list[dict], modality: Modality) -> list[dict]:
         """Convert OpenAI-format messages to the format expected by HF processors.
 
@@ -1444,7 +1475,10 @@ class BaseHandler:
                     url = content["image_url"]
                     if isinstance(url, dict):
                         url = url["url"]
-                    parsed["content"].append({"type": "image", "url": url})
+                    if BaseHandler._is_remote_url(url):
+                        parsed["content"].append({"type": "image", "base64": BaseHandler._fetch_as_base64(url)})
+                    else:
+                        parsed["content"].append({"type": "image", "url": url})
                 # Audio: OpenAI's input_audio is {"data": <base64>, "format": "wav"|"mp3"}, enabling URI for load_audio
                 # If format is missing, we can just hand over raw base64 and let load_audio sniff the format from the bytes.
                 elif content_type == "input_audio" and modality == Modality.MULTIMODAL:
@@ -1460,7 +1494,10 @@ class BaseHandler:
                 elif content_type == "video_url" and modality in (Modality.VLM, Modality.MULTIMODAL):
                     parsed["content"].append({"type": "video", "url": content["video_url"]["url"]})
                 elif content_type == "audio_url" and modality == Modality.MULTIMODAL:
-                    parsed["content"].append({"type": "audio", "url": content["audio_url"]["url"]})
+                    url = content["audio_url"]["url"]
+                    if BaseHandler._is_remote_url(url):
+                        url = BaseHandler._fetch_as_base64(url)
+                    parsed["content"].append({"type": "audio", "url": url})
 
             # LLMs expect plain text, not a list of content parts
             if modality == Modality.LLM:
