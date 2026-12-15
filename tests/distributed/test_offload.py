@@ -11,8 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 import tempfile
 import unittest
+
+import safetensors
 
 from transformers import MetalConfig, Qwen3MoeConfig, Qwen3MoeForCausalLM
 from transformers.testing_utils import (
@@ -127,13 +130,14 @@ class ExpertsOffloadTest(unittest.TestCase):
 
 
 @require_torch
-class ExpertByteReaderTest(unittest.TestCase):
-    """The pluggable disk byte-mover seam (for a fast O_DIRECT / io_uring reader): default `PreadvReader`."""
+class ExpertRowReaderTest(unittest.TestCase):
+    """The pluggable disk row-reader seam (for the fast safetensors reader): default `PreadvReader`."""
 
+    @unittest.skipUnless(hasattr(os, "preadv"), "os.preadv is POSIX only")
     def test_preadv_reader_moves_rows_into_destinations(self):
         import os
 
-        from transformers.distributed.offload import PreadvReader, ReadJob
+        from transformers.distributed.offload import PreadvReader, ReadRow
 
         data = bytes(range(64))
         with tempfile.NamedTemporaryFile(delete=False) as f:
@@ -144,29 +148,63 @@ class ExpertByteReaderTest(unittest.TestCase):
             row2 = torch.empty(8, dtype=torch.uint8)
             row0 = torch.empty(8, dtype=torch.uint8)
             # fills arbitrary destination addresses (here torch buffers' data_ptr), batched in one call
-            reader.read_into([ReadJob(path, 16, 8, row2.data_ptr()), ReadJob(path, 0, 8, row0.data_ptr())])
+            reader.read_rows(
+                [
+                    ReadRow(path, "bank", 2, row2, 16, 8, row2.data_ptr()),
+                    ReadRow(path, "bank", 0, row0, 0, 8, row0.data_ptr()),
+                ]
+            )
             self.assertEqual(bytes(row2.tolist()), data[16:24])
             self.assertEqual(bytes(row0.tolist()), data[0:8])
             self.assertEqual(reader.read_calls, 1)
             self.assertEqual(reader.read_bytes, 16)
             scratch = torch.empty(8, dtype=torch.uint8)  # bound: its data_ptr must outlive the read
             with self.assertRaises(OSError):  # only 4 bytes past offset 60
-                reader.read_into([ReadJob(path, 60, 8, scratch.data_ptr())])
+                reader.read_rows([ReadRow(path, "bank", 7, scratch, 60, 8, scratch.data_ptr())])
         finally:
             os.unlink(path)
 
-    def test_store_defaults_to_preadv_and_accepts_a_custom_reader(self):
-        # Windows / fast readers are NOT bundled here -- they plug in via reader= (e.g. safetensors)
-        from transformers.distributed.offload import ExpertByteReader, ExpertsOffloadStore, PreadvReader
+    def test_store_defaults_per_os_and_accepts_a_custom_reader(self):
+        # POSIX defaults to PreadvReader; Windows (no preadv) defaults to the safetensors glue; a
+        # reader= implementing ExpertRowReader overrides either everywhere.
+        import os
 
-        self.assertIsInstance(ExpertsOffloadStore("cpu", cache_bytes=1 << 20).reader, PreadvReader)
+        from transformers.distributed.offload import ExpertRowReader, ExpertsOffloadStore, PreadvReader
 
-        class CustomReader(ExpertByteReader):
-            def read_into(self, jobs):
+        expected = PreadvReader if hasattr(os, "preadv") else None  # SafetensorsReader when safetensors ships #998
+        if expected is not None:
+            self.assertIsInstance(ExpertsOffloadStore("cpu", cache_bytes=1 << 20).reader, expected)
+
+        class CustomReader(ExpertRowReader):
+            def read_rows(self, rows):
                 pass
 
         spy = CustomReader()
         self.assertIs(ExpertsOffloadStore("cpu", cache_bytes=1 << 20, reader=spy).reader, spy)
+
+    @unittest.skipUnless(
+        hasattr(safetensors, "Reader") and hasattr(safetensors.Reader, "read_many"),
+        "safetensors' tensor-level Reader (safetensors#998) not installed",
+    )
+    def test_safetensors_reader_glue_lands_rows_in_slot_views(self):
+        from transformers.distributed.offload import ReadRow, SafetensorsReader
+
+        bank = torch.arange(8 * 4, dtype=torch.float32).reshape(8, 4)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "model.safetensors")
+            save_file({"bank": bank}, path)
+            reader = SafetensorsReader()
+            slots = {e: torch.zeros(1, 4, dtype=torch.float32) for e in (5, 1)}
+            reader.read_rows(
+                [
+                    ReadRow(path, "bank", e, slot, 0, slot.nbytes, slot.data_ptr())  # offsets unused by the glue
+                    for e, slot in slots.items()
+                ]
+            )
+            torch.testing.assert_close(slots[5], bank[5:6])
+            torch.testing.assert_close(slots[1], bank[1:2])
+            self.assertEqual(reader.read_calls, 1)
+            self.assertEqual(reader.read_bytes, 32)
 
 
 @require_torch_mps

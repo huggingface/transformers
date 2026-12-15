@@ -52,6 +52,7 @@ from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, NamedTuple
 
+import safetensors
 import torch
 from safetensors import safe_open
 
@@ -168,10 +169,10 @@ class ExpertsOffloadStore:
         reader=None,
     ):
         self.pin_layers = pin_layers  # the first layers keep all their experts: shallow routing predicts worst
-        # Pluggable disk byte-mover. Default is PreadvReader (POSIX `preadv` -- the pre-existing behaviour).
-        # The fast path, and Windows (which has no `preadv`), come from a reader= implementing ExpertByteReader,
-        # e.g. the safetensors fast reader (@McPatate); transformers keeps only the POSIX baseline.
-        self.reader = reader or PreadvReader()
+        # Pluggable disk row reader. Default: `PreadvReader` (POSIX `preadv` -- the pre-existing behaviour)
+        # where it exists, else `SafetensorsReader` (Windows has no `preadv`; safetensors#998 + #1078 covers
+        # the fast paths on every OS). A reader= implementing `ExpertRowReader` overrides either.
+        self.reader = reader or (PreadvReader() if hasattr(os, "preadv") else SafetensorsReader())
         if policy not in ("lru", "lfu"):
             raise ValueError(f"Unknown expert cache policy {policy!r}: use 'lru' or 'lfu'")
         self.policy = policy
@@ -548,51 +549,59 @@ def _prefetch_to_mps_supported() -> bool:
         return False
 
 
-class ReadJob(NamedTuple):
-    """One row to move: `nbytes` from `path` at byte `offset`, into the raw destination address `dest`."""
+class ReadRow(NamedTuple):
+    """One expert row to move. `name`'s `row` in `path` lands in the slot view `out` (a CPU or MPS tensor
+    with the row's dtype and shape); the same bytes sit at `offset` in the file, `nbytes` of them, at the
+    raw host address `dest`. Readers built on safetensors' tensor-level `Reader` (safetensors#998) use
+    (path, name, row, out); the POSIX baseline uses (path, offset, nbytes, dest)."""
 
     path: str
+    name: str
+    row: int
+    out: torch.Tensor
     offset: int
     nbytes: int
     dest: int
 
 
-class ExpertByteReader:
+class ExpertRowReader:
     # ========================= THE PLUG POINT FOR FAST DISK READS (@McPatate) =========================
-    # This base is the whole seam. A fast reader -- safetensors doing O_DIRECT + io_uring on Linux (F_NOCACHE
-    # on macOS, and Windows, which has no `preadv` so there is no built-in default) -- subclasses this (or
-    # duck-types it) and implements
-    # ONE method, `read_into(jobs)`, filling each ReadJob's `dest` address from its (path, offset, nbytes).
+    # This base is the whole seam. The fast reader is safetensors' own tensor-level `Reader`
+    # (safetensors#998, Windows support in #1078): O_DIRECT + io_uring on Linux, F_NOCACHE on macOS,
+    # FILE_FLAG_NO_BUFFERING on Windows, GIL released -- reached through the `SafetensorsReader` glue
+    # below. A custom reader subclasses this (or duck-types it) and implements ONE method,
+    # `read_rows(rows)`, filling each ReadRow from its checkpoint.
     # Pass the instance as `ExpertsOffloadStore(reader=...)` / `apply_experts_offload(..., reader=...)` /
     # `from_pretrained(..., reader=...)`. Nothing else changes -- the slot cache, the read-ahead, and the
-    # MPS host-thread handshake all call through here. The jobs arrive already resolved to raw byte ranges
-    # (`_locate` parsed the safetensors header), so the reader never touches tensors or the header format.
+    # MPS host-thread handshake all call through here. Rows arrive both as tensor identities (the reader
+    # can hand them to safetensors, which knows the header) and as raw byte ranges (`_locate` parsed it,
+    # so the POSIX baseline never touches tensors or the header format).
     #
-    # Contract for `read_into(jobs)`:
-    #   * fill every ReadJob.dest (a raw destination address) with `nbytes` from `path` at byte `offset`;
+    # Contract for `read_rows(rows)`:
+    #   * fill every ReadRow, straight into the slot view `out` or its address `dest`;
     #   * raise OSError on a short read;
     #   * it is called from the io threads AND the MPS host thread at once, so it MUST be thread-safe and
     #     SHOULD release the GIL for the duration of the I/O (that overlap is the whole point of offload);
     #   * bump `read_bytes` / `read_calls` -- `ExpertsOffloadStore.stats()` surfaces them.
     # ==================================================================================================
-    """Moves expert rows off disk into pool slots. transformers bundles only `PreadvReader` (POSIX baseline);
-    the fast path and Windows plug in by implementing `read_into` (safetensors) -- see the banner above."""
+    """Moves expert rows off disk into pool slots. transformers bundles only the `PreadvReader` POSIX
+    baseline and the `SafetensorsReader` glue; the byte moving itself lives in safetensors."""
 
     def __init__(self):
         self.read_bytes = 0
         self.read_calls = 0
 
-    def read_into(self, jobs: list[ReadJob]) -> None:
+    def read_rows(self, rows: list[ReadRow]) -> None:
         raise NotImplementedError
 
 
-class PreadvReader(ExpertByteReader):
+class PreadvReader(ExpertRowReader):
     """Default on POSIX (Linux, macOS, BSD): `os.preadv` per row straight into the destination address (the
     syscall releases the GIL). `preadv` is positional, so one fd per path is shared across threads with no lock.
 
     This is the correct baseline, not a fast path: it reads through the page cache. The O_DIRECT / io_uring /
-    F_NOCACHE wins -- and Windows, which has no `preadv` at all -- come from a plugged-in `ExpertByteReader`
-    (safetensors; see the banner on the base class), not from more per-OS file code in transformers."""
+    F_NOCACHE wins -- and Windows, which has no `preadv` at all -- come from `SafetensorsReader` below or a
+    plugged-in `ExpertRowReader`, not from more per-OS file code in transformers."""
 
     def __init__(self):
         super().__init__()
@@ -608,21 +617,64 @@ class PreadvReader(ExpertByteReader):
                     fd = self._fds[path] = os.open(path, os.O_RDONLY)
         return fd
 
-    def read_into(self, jobs: list[ReadJob]) -> None:
+    def read_rows(self, rows: list[ReadRow]) -> None:
         if not hasattr(os, "preadv"):  # Windows: no preadv/pread -- the fast read belongs in safetensors
             raise RuntimeError(
                 "Streaming experts here needs os.preadv (POSIX). On Windows, pass a reader= that implements "
-                "ExpertByteReader (e.g. from safetensors) to ExpertsOffloadStore / apply_experts_offload / "
+                "ExpertRowReader (e.g. `SafetensorsReader`) to ExpertsOffloadStore / apply_experts_offload / "
                 "from_pretrained."
             )
         total = 0
-        for path, offset, nbytes, dest in jobs:
+        for path, _, _, _, offset, nbytes, dest in rows:
             buffer = memoryview((ctypes.c_char * nbytes).from_address(dest)).cast("B")
             if os.preadv(self._fd(path), [buffer], offset) != nbytes:
                 raise OSError(f"short read of {nbytes} bytes from {path} at {offset}")
             total += nbytes
         self.read_calls += 1
         self.read_bytes += total
+
+
+class SafetensorsReader(ExpertRowReader):
+    """Glue from this seam to safetensors' tensor-level `Reader` (safetensors#998; Windows support in
+    safetensors#1078): the fast path (O_DIRECT + io_uring on Linux, F_NOCACHE on macOS,
+    FILE_FLAG_NO_BUFFERING on Windows) and the only default that works on Windows at all.
+
+    One safetensors reader per checkpoint file, opened on first use; a batch becomes one `read_many` per
+    file -- all in flight before the first wait -- and the rows land straight in their slot views.
+    Args go to `safetensors.Reader`: `threads` reads at once, `direct` bypasses the page cache where the
+    filesystem takes it."""
+
+    def __init__(self, threads: int = 8, direct: bool = False, **kwargs):
+        if not hasattr(safetensors, "Reader") or not hasattr(safetensors.Reader, "read_many"):
+            raise ImportError(
+                "Streaming experts through safetensors needs its tensor-level Reader (with `read_many`): "
+                "safetensors#998 once it releases -- or pass another reader= implementing ExpertRowReader."
+            )
+        super().__init__()
+        self._reader_args = (threads, direct)
+        self._reader_kwargs = kwargs
+        self._readers: dict[str, safetensors.Reader] = {}
+        self._lock = threading.Lock()
+
+    def _reader(self, path: str) -> safetensors.Reader:
+        reader = self._readers.get(path)
+        if reader is None:
+            with self._lock:  # another thread may have opened it while we waited
+                threads, direct = self._reader_args
+                reader = self._readers.setdefault(
+                    path, safetensors.Reader(path, threads=threads, direct=direct, **self._reader_kwargs)
+                )
+        return reader
+
+    def read_rows(self, rows: list[ReadRow]) -> None:
+        reads: dict[str, list] = {}
+        for row in rows:
+            reads.setdefault(row.path, []).append((row.name, slice(row.row, row.row + 1), row.out))
+        requests = [self._reader(path).read_many(batch) for path, batch in reads.items()]
+        for request in requests:  # every file's batch runs at once
+            request.wait()
+        self.read_calls += 1
+        self.read_bytes += sum(row.nbytes for row in rows)
 
 
 class _MPSHostRouter:
@@ -671,7 +723,9 @@ class _MPSHostRouter:
         self.jobs = queue.SimpleQueue()
         self.buffers: dict[str, torch.Tensor] = {}  # layer -> routing buffer (int32, -1 = not landed)
         self.files: dict = {}  # (path, "header") -> (data start, parsed header)
-        self.layout: dict[tuple[str, str], tuple[str, int, int]] = {}  # (layer, param) -> (path, base offset, row bytes)
+        self.layout: dict[
+            tuple[str, str], tuple[str, int, int]
+        ] = {}  # (layer, param) -> (path, base offset, row bytes)
         self.error = None
         threading.Thread(target=self._run, daemon=True, name="experts-offload-mps").start()
 
@@ -830,7 +884,7 @@ class _MPSHostRouter:
         # one chunk per bank and row to share. One call per bank leaves them a single chunk each (one missed expert):
         # 0.98 -> 0.66 ms per miss on an M5 (Qwen3.8, 12 GiB cache)
         plans = {}
-        jobs = []
+        rows = []
         for param in pool.layout:
             if self.prefetch_to_mps:
                 path, key = self.keys[(layer, param)]
@@ -839,16 +893,27 @@ class _MPSHostRouter:
                 plan[key] = [slice(e, e + 1) for e in experts]
                 out[key] = [bank[slots[e] : slots[e] + 1] for e in experts]
             else:
-                # Hand the rows to the pluggable reader (the ExpertByteReader seam), one job each, filled straight
-                # into the slots' unified memory. A fast reader (safetensors O_DIRECT / io_uring, @McPatate)
-                # replaces only this -- the scheduling above and the publish below are unchanged.
+                # Hand the rows to the pluggable reader (the ExpertRowReader seam), filled straight into
+                # the slots' unified memory: safetensors by tensor name and row, the POSIX baseline by
+                # byte range. A different reader replaces only this -- the scheduling above and the
+                # publish below are unchanged.
                 path, base, row_bytes = self.layout[(layer, param)]
-                jobs += [
-                    ReadJob(path, base + e * row_bytes, row_bytes, self._slot_address(pool, param, slots[e]))
+                _, key = self.keys[(layer, param)]
+                bank = pool.banks[param]
+                rows += [
+                    ReadRow(
+                        path,
+                        key,
+                        e,
+                        bank[slots[e] : slots[e] + 1],
+                        base + e * row_bytes,
+                        row_bytes,
+                        self._slot_address(pool, param, slots[e]),
+                    )
                     for e in experts
                 ]
-        if jobs:
-            self.store.reader.read_into(jobs)
+        if rows:
+            self.store.reader.read_rows(rows)
         for path, (plan, out) in plans.items():
             handle = self.handles.get(path)
             if handle is None:
