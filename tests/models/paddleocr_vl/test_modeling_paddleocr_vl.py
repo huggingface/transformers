@@ -183,15 +183,6 @@ class PaddleOCRVLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
     def test_config(self):
         self.config_tester.run_common_tests()
 
-    def test_flat_config_keeps_untied_word_embeddings(self):
-        config = PaddleOCRVLConfig(tie_word_embeddings=False)
-        self.assertFalse(config.tie_word_embeddings)
-        self.assertFalse(config.text_config.tie_word_embeddings)
-
-        reloaded = PaddleOCRVLConfig.from_dict(config.to_dict())
-        self.assertFalse(reloaded.tie_word_embeddings)
-        self.assertFalse(reloaded.text_config.tie_word_embeddings)
-
     @unittest.skip(
         reason="embed_tokens is ~80% of test model size, exceeding the 70% GPU budget so device_map puts everything on CPU"
     )

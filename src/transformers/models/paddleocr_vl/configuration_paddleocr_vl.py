@@ -181,18 +181,12 @@ class PaddleOCRVLConfig(PreTrainedConfig):
             text_params = list(text_params) + ["rope_parameters", "rope_scaling", "rope_theta"]
             self.text_config = {key: kwargs.pop(key) for key in text_params if key in kwargs}
             self.text_config["dtype"] = kwargs.get("torch_dtype", kwargs.get("dtype"))  # don't pop the dtype
-            self.text_config["tie_word_embeddings"] = self.tie_word_embeddings
 
         if isinstance(self.vision_config, dict) and self.vision_config.get("model_type") == "paddleocr_vl":
             # old ckpt with incorrect model type -> override manually
             self.vision_config["model_type"] = "paddleocr_vl_vision"
 
         super().__post_init__(**kwargs)
-        # BC: pre-v5 saves placed `tie_word_embeddings` inside text_config. Forward it to the outer
-        # config (where v5's tying logic looks) when the root value is the default. Checked after
-        # text_config init so it also covers a text config passed as an already-initialized instance.
-        if not self.tie_word_embeddings and getattr(self.text_config, "tie_word_embeddings", False):
-            self.tie_word_embeddings = True
 
 
 __all__ = ["PaddleOCRVLConfig", "PaddleOCRVisionConfig", "PaddleOCRTextConfig"]
