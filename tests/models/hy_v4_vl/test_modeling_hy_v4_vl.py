@@ -350,6 +350,47 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
             model.generate(history, cache=second.cache, max_new_tokens=1, do_sample=False)
             self.assertEqual(observed[0].tolist(), [[[15, 16]]] * 3)
 
+    @parameterized.expand([(None,), (2,)])
+    def test_video_prefill_explicit_text_suffix(self, chunk_size):
+        v = self.model_tester.video_token_id
+        model, inputs = self._video_generation_inputs([[10] + [v] * 6 + [11, 9]], [[1, 4, 4]])
+        first = model.generate(
+            **inputs, return_dict_in_generate=True, prefix_allowed_tokens_fn=lambda batch, ids: [12]
+        )
+        suffix = first.sequences.new_tensor([[12, 24]])
+        second = model.generate(
+            suffix,
+            cache=first.cache,
+            attention_mask=suffix.new_ones((1, 12)),
+            position_ids=suffix.new_tensor([[7, 8]]).expand(3, -1, -1),
+            prefill_chunk_size=chunk_size,
+            max_new_tokens=2,
+            do_sample=False,
+            return_dict_in_generate=True,
+        )
+        self.assertEqual(model.model.rope_deltas.item(), -3)
+        history = torch.cat([first.sequences[:, :-1], second.sequences, suffix[:, -1:]], dim=1)
+        positions = model._prepare_position_ids_for_generation(
+            history, {"attention_mask": torch.ones_like(history), "cache": second.cache}
+        )
+        self.assertEqual(positions[0, 0, -2:].tolist(), [10, 11])
+
+    def test_video_prefill_cropped_cache(self):
+        v = self.model_tester.video_token_id
+        model, inputs = self._video_generation_inputs([[12, 13, 14, 10] + [v] * 6 + [11, 9]], [[1, 4, 4]])
+        first = model.generate(**inputs, return_dict_in_generate=True)
+        cache = first.cache
+        cache.crop(3 - cache.get_seq_length())
+        torch.testing.assert_close(model.generate(**inputs, cache=cache), first.sequences)
+        cache.crop(3 - cache.get_seq_length())
+        positions, _ = model.model.get_rope_index(**inputs)
+        for key in ("input_ids", "mm_token_type_ids"):
+            inputs[key] = inputs[key][:, 3:]
+        with self.assertRaisesRegex(ValueError, "position_ids"):
+            model.generate(**inputs, cache=cache)
+        model.generate(**inputs, cache=cache, position_ids=positions[..., 3:])
+        self.assertEqual(model.model.rope_deltas.item(), -3)
+
     def test_video_prefill_with_past_and_beams(self):
         i, v = self.model_tester.image_token_id, self.model_tester.video_token_id
         rows = [[i, i, 10, v, v, 11, 9], [i, i, 10, v, v, 11, 8]]

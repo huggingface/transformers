@@ -1920,11 +1920,18 @@ class HYV4VLForConditionalGeneration(HYV4VLPreTrainedModel, GenerationMixin):
         mask = model_kwargs.get("attention_mask")
         if cache is not None and (past := cache.get_seq_length()):
             delta = getattr(cache, "_hy_v4_vl_rope_deltas", None)
+            types = model_kwargs.get("mm_token_type_ids")
             if delta is not None:
+                if past < cache._hy_v4_vl_prefill_length:
+                    # Only the full prompt can reconstruct the offset after cropping into a previous prefill.
+                    full_prompt = mask is not None and mask.shape == inputs_tensor.shape
+                    has_grid = any(model_kwargs.get(key) is not None for key in ("image_grid_thw", "video_grid_thw"))
+                    if not full_prompt or types is None or not has_grid:
+                        raise ValueError("Pass explicit position_ids after cropping the cached multimodal prompt.")
+                    delta = None
                 self.model.rope_deltas = delta
             # The mask spans the entire conversation even when the caller sends only the uncached tokens.
             if mask is not None and mask.shape[1] == past + inputs_tensor.shape[1]:
-                types = model_kwargs.get("mm_token_type_ids")
                 if types is None and model_kwargs.get("video_grid_thw") is not None:
                     raise ValueError("Video suffixes require mm_token_type_ids or explicit position_ids.")
                 if types is not None and types[:, -inputs_tensor.shape[1] :].any():
@@ -1989,7 +1996,8 @@ class HYV4VLForConditionalGeneration(HYV4VLPreTrainedModel, GenerationMixin):
         has_media = model_kwargs.get("mm_encoder_outputs") or any(
             model_kwargs.get(key) is not None for key in ("video_grid_thw", "image_grid_thw")
         )
-        cached_length = int(cache.get_seq_length()) if cache is not None and has_media else 0
+        needs_alignment = has_media or generation_config.prefill_chunk_size is not None
+        cached_length = int(cache.get_seq_length()) if cache is not None and needs_alignment else 0
         if cached_length:
             # Match _prefill: a longer attention mask means the input only contains the uncached suffix.
             length = inputs_tensor.shape[1]
@@ -2079,13 +2087,17 @@ class HYV4VLForConditionalGeneration(HYV4VLPreTrainedModel, GenerationMixin):
             # Explicit positions bypass get_rope_index. Recover the offset from T/H/W, excluding the text axis.
             vision = positions[-3:]
             mask = model_kwargs.get("attention_mask")
-            length = vision.shape[-1]
-            if mask is not None:
-                vision = vision.masked_fill(~mask[:, -length:].bool(), -1)
+            # Positions may cover only the suffix. Generation keeps the full length even if it drops an all-ones mask.
+            if mask is None:
+                length = prefill_length = generation_config._mask_length
+            else:
+                prefill_length = mask.shape[1]
+                vision = vision.masked_fill(~mask[:, -vision.shape[-1] :].bool(), -1)
                 length = mask.sum(-1)
             delta = (vision.amax(dim=(0, 2)) + 1 - length).unsqueeze(1)
             self.model.rope_deltas = delta
             outputs.cache._hy_v4_vl_rope_deltas = delta
+            outputs.cache._hy_v4_vl_prefill_length = prefill_length
         return outputs
 
 
