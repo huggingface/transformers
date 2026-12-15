@@ -22,7 +22,7 @@ from transformers.utils.import_utils import get_current_accelerator, is_torch_av
 
 
 if is_torch_available():
-    from ..core_model_loading import ConversionOps
+    from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name
 
 
@@ -45,7 +45,7 @@ def _linear_extra_repr(self):
         return f"in_features={self.weight.shape[1]}, out_features={self.weight.shape[0]}, weight={weight}"
 
 
-class TorchAoQuantize(ConversionOps):
+class TorchAoQuantize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
@@ -164,7 +164,7 @@ class TorchAoQuantize(ConversionOps):
         return {"lm_head.weight": lm_head} if is_embedding_param and untie_embedding_weights else {}
 
 
-class TorchAoDeserialize(ConversionOps):
+class TorchAoDeserialize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 

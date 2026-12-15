@@ -32,6 +32,14 @@ if is_torch_available():
     import torch.nn as nn
 
 
+def replace_with_metal_linear(model, quantization_config, pre_quantized, modules_to_not_convert=None):
+    """Swaps the linears for `MetalLinear` through the quantizer, as `from_pretrained` does."""
+    quantizer = MetalHfQuantizer(quantization_config, pre_quantized=pre_quantized)
+    quantizer.modules_to_not_convert = modules_to_not_convert
+    quantizer.replace_modules(model)
+    return model
+
+
 @contextmanager
 def _patch_mps_available(available: bool = True):
     """Patch ``torch.backends.mps.is_available`` to simulate MPS presence/absence."""
@@ -348,7 +356,7 @@ class ReplaceWithMetalLinearTest(unittest.TestCase):
         return model
 
     def test_all_linears_replaced(self):
-        from transformers.integrations.metal_quantization import MetalLinear, replace_with_metal_linear
+        from transformers.integrations.metal_quantization import MetalLinear
 
         model = self._make_small_model()
         nb_linears = sum(1 for m in model.modules() if isinstance(m, nn.Linear))
@@ -361,7 +369,7 @@ class ReplaceWithMetalLinearTest(unittest.TestCase):
         self.assertEqual(nb_linears, nb_metal)
 
     def test_modules_to_not_convert(self):
-        from transformers.integrations.metal_quantization import MetalLinear, replace_with_metal_linear
+        from transformers.integrations.metal_quantization import MetalLinear
 
         model = self._make_small_model()
         config = MetalConfig(bits=4, group_size=64)
@@ -375,7 +383,7 @@ class ReplaceWithMetalLinearTest(unittest.TestCase):
         self.assertEqual(nb_metal, nb_linears - 1)
 
     def test_dequantize_skips_replacement(self):
-        from transformers.integrations.metal_quantization import MetalLinear, replace_with_metal_linear
+        from transformers.integrations.metal_quantization import MetalLinear
 
         model = self._make_small_model()
         config = MetalConfig(bits=4, group_size=64, dequantize=True)
@@ -385,7 +393,7 @@ class ReplaceWithMetalLinearTest(unittest.TestCase):
         self.assertEqual(nb_metal, 0, "No modules should be replaced when dequantize=True")
 
     def test_prequantized_dtype_is_uint32(self):
-        from transformers.integrations.metal_quantization import MetalLinear, replace_with_metal_linear
+        from transformers.integrations.metal_quantization import MetalLinear
 
         model = self._make_small_model()
         config = MetalConfig(bits=4, group_size=64)
@@ -397,7 +405,7 @@ class ReplaceWithMetalLinearTest(unittest.TestCase):
                 break
 
     def test_quantize_on_the_fly_dtype_is_not_uint32(self):
-        from transformers.integrations.metal_quantization import MetalLinear, replace_with_metal_linear
+        from transformers.integrations.metal_quantization import MetalLinear
 
         model = self._make_small_model()
         config = MetalConfig(bits=4, group_size=64)
@@ -420,16 +428,18 @@ class MetalConversionOpsTest(unittest.TestCase):
         return quantizer
 
     def test_metal_quantize_produces_correct_keys(self):
+        from transformers.core_model_loading import resolve_leaf
         from transformers.integrations.metal_quantization import MetalQuantize
 
         quantizer = self._make_quantizer()
         op = MetalQuantize(quantizer)
         weight = torch.randn(64, 256)
-        result = op.convert({"model.layer.weight": weight})
-        self.assertIn("model.layer.weight", result)
-        self.assertIn("model.layer.scales", result)
-        self.assertIn("model.layer.qbiases", result)
-        self.assertEqual(result["model.layer.weight"].dtype, torch.uint32)
+        result = op.convert({"": weight})
+        resolved = {resolve_leaf("model.layer.weight", comp): t for comp, t in result.items()}
+        self.assertIn("model.layer.weight", resolved)
+        self.assertIn("model.layer.scales", resolved)
+        self.assertIn("model.layer.qbiases", resolved)
+        self.assertEqual(resolved["model.layer.weight"].dtype, torch.uint32)
 
     def test_metal_quantize_preserves_original_dtype(self):
         from transformers.integrations.metal_quantization import MetalQuantize
@@ -438,9 +448,9 @@ class MetalConversionOpsTest(unittest.TestCase):
         op = MetalQuantize(quantizer)
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
             weight = torch.randn(64, 256, dtype=dtype)
-            result = op.convert({"layer.weight": weight})
-            self.assertEqual(result["layer.scales"].dtype, dtype, f"scales dtype mismatch for input {dtype}")
-            self.assertEqual(result["layer.qbiases"].dtype, dtype, f"qbiases dtype mismatch for input {dtype}")
+            result = op.convert({"": weight})
+            self.assertEqual(result["scales"].dtype, dtype, f"scales dtype mismatch for input {dtype}")
+            self.assertEqual(result["qbiases"].dtype, dtype, f"qbiases dtype mismatch for input {dtype}")
 
     def test_metal_dequantize_returns_target_dtype(self):
         """MetalDequantize should return a tensor in the same dtype as the scales."""
@@ -451,24 +461,15 @@ class MetalConversionOpsTest(unittest.TestCase):
         for dtype in (torch.float16, torch.bfloat16):
             weight = torch.randn(64, 256, dtype=dtype)
             q_op = MetalQuantize(quantizer)
-            q_result = q_op.convert({"layer.weight": weight})
+            q_result = q_op.convert({"": weight})
 
             dq_quantizer = self._make_quantizer()
             dq_quantizer.pre_quantized = True
             dq_quantizer.quantization_config.dequantize = True
             dq_op = MetalDequantize(dq_quantizer)
 
-            dq_result = dq_op.convert(
-                {
-                    "weight": [q_result["layer.weight"]],
-                    "scales": [q_result["layer.scales"]],
-                    "qbiases": [q_result["layer.qbiases"]],
-                },
-                full_layer_name="layer.weight",
-            )
-            self.assertEqual(
-                dq_result["layer.weight"].dtype, dtype, f"dequantized dtype should match scales ({dtype})"
-            )
+            dq_result = dq_op.convert(q_result, full_layer_name="layer.weight")
+            self.assertEqual(dq_result[""].dtype, dtype, f"dequantized dtype should match scales ({dtype})")
 
     def test_quantize_then_dequantize_roundtrip(self):
         from transformers.integrations.metal_quantization import MetalDequantize, MetalQuantize
@@ -476,43 +477,14 @@ class MetalConversionOpsTest(unittest.TestCase):
         quantizer = self._make_quantizer(bits=4, group_size=64)
         q_op = MetalQuantize(quantizer)
         weight = torch.randn(64, 256)
-        q_result = q_op.convert({"layer.weight": weight})
+        q_result = q_op.convert({"": weight})
 
         dq_quantizer = self._make_quantizer(bits=4, group_size=64)
         dq_op = MetalDequantize(dq_quantizer)
-        dq_result = dq_op.convert(
-            {
-                "weight": [q_result["layer.weight"]],
-                "scales": [q_result["layer.scales"]],
-                "qbiases": [q_result["layer.qbiases"]],
-            },
-            full_layer_name="layer.weight",
-        )
-        w_deq = dq_result["layer.weight"].float()
+        dq_result = dq_op.convert(q_result, full_layer_name="layer.weight")
+        w_deq = dq_result[""].float()
         max_err = (weight - w_deq).abs().max().item()
         self.assertLess(max_err, 0.5, "Quantize -> Dequantize round-trip error too large")
-
-
-@require_torch
-class MetalWeightConversionsTest(unittest.TestCase):
-    def test_get_weight_conversions_empty_when_not_dequantize(self):
-        config = MetalConfig()
-        quantizer = MetalHfQuantizer(config)
-        quantizer.pre_quantized = True
-        self.assertEqual(quantizer.get_weight_conversions(), [])
-
-    def test_get_weight_conversions_has_entry_when_dequantize(self):
-        config = MetalConfig(dequantize=True)
-        quantizer = MetalHfQuantizer(config)
-        quantizer.pre_quantized = True
-        conversions = quantizer.get_weight_conversions()
-        self.assertEqual(len(conversions), 1)
-
-    def test_get_weight_conversions_empty_when_not_prequantized(self):
-        config = MetalConfig(dequantize=True)
-        quantizer = MetalHfQuantizer(config)
-        quantizer.pre_quantized = False
-        self.assertEqual(quantizer.get_weight_conversions(), [])
 
 
 @require_torch
@@ -526,7 +498,7 @@ class MetalModelConversionTest(unittest.TestCase):
         gc.collect()
 
     def test_quantized_model_conversion(self):
-        from transformers.integrations.metal_quantization import MetalLinear, replace_with_metal_linear
+        from transformers.integrations.metal_quantization import MetalLinear
 
         model_id = "hf-internal-testing/tiny-random-OPTForCausalLM"
         config = AutoConfig.from_pretrained(model_id)
@@ -541,7 +513,7 @@ class MetalModelConversionTest(unittest.TestCase):
         self.assertEqual(nb_linears, nb_metal)
 
     def test_quantized_model_conversion_with_exclusion(self):
-        from transformers.integrations.metal_quantization import MetalLinear, replace_with_metal_linear
+        from transformers.integrations.metal_quantization import MetalLinear
 
         model_id = "hf-internal-testing/tiny-random-OPTForCausalLM"
         config = AutoConfig.from_pretrained(model_id)
@@ -559,7 +531,7 @@ class MetalModelConversionTest(unittest.TestCase):
         self.assertEqual(nb_metal + nb_excluded, nb_linears)
 
     def test_param_needs_quantization(self):
-        from transformers.integrations.metal_quantization import MetalLinear, replace_with_metal_linear
+        from transformers.integrations.metal_quantization import MetalLinear
 
         model_id = "hf-internal-testing/tiny-random-OPTForCausalLM"
         config = AutoConfig.from_pretrained(model_id)
@@ -580,7 +552,7 @@ class MetalModelConversionTest(unittest.TestCase):
                 self.assertFalse(quantizer.param_needs_quantization(model, f"{name}.qbiases"))
 
     def test_param_needs_quantization_prequantized_is_false(self):
-        from transformers.integrations.metal_quantization import MetalLinear, replace_with_metal_linear
+        from transformers.integrations.metal_quantization import MetalLinear
 
         model_id = "hf-internal-testing/tiny-random-OPTForCausalLM"
         config = AutoConfig.from_pretrained(model_id)

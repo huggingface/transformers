@@ -11,20 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import re
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from ..utils import is_torch_available, logging
 from ..utils.quantization_config import QuantizationConfigMixin, QuantizationMethod
-from .quantizers_utils import get_module_from_name
+from .quantizers_utils import get_module_from_name, should_convert_module
 
 
 if TYPE_CHECKING:
     from torch.nn import ModuleList
 
-    from ..core_model_loading import ConversionOps
+    from ..core_model_loading import ConversionOps, WeightTransform
     from ..modeling_utils import PreTrainedModel
 
 if is_torch_available():
@@ -55,6 +54,12 @@ class QuantizationOp(ConversionOps):
 
     def convert(self, input_dict: dict[Any, Any], full_layer_name: str = "", **kwargs) -> dict[Any, "torch.Tensor"]:
         return {component: (value[0] if isinstance(value, list) else value) for component, value in input_dict.items()}
+
+    @property
+    def reverse_op(self) -> "ConversionOps":
+        from ..core_model_loading import _IdentityOp
+
+        return _IdentityOp()
 
     def __call__(
         self,
@@ -135,7 +140,7 @@ def get_keys_to_not_convert(model) -> list:
     return list(modules_to_not_convert)
 
 
-def _assign_is_quantized(model):
+def assign_is_quantized(model):
     from ..modeling_utils import PreTrainedModel
 
     for module in model.modules():
@@ -156,6 +161,7 @@ class HfQuantizer(ABC):
             Whether the quantization method requires to calibrate the model before using it.
     """
 
+    skip_cache_allocator = False
     requires_calibration = False
 
     def __init__(self, quantization_config: QuantizationConfigMixin, **kwargs):
@@ -195,7 +201,7 @@ class HfQuantizer(ABC):
 
     @property
     def quantized_element_size(self) -> float | None:
-        "Bytes per element of a quantized weight, `None` to use the param's own element size."
+        """Bytes per element of a quantized weight, `None` to use the param's own element size."""
         return None
 
     def param_element_size(self, model: "PreTrainedModel", param_name: str, param: "torch.Tensor") -> float:
@@ -235,23 +241,20 @@ class HfQuantizer(ABC):
         """
         return
 
-    def update_parallel_plan(self, model, plan: dict[str, str]):
+    def update_parallel_plan(self, model, parallel_plan: dict[str, str]):
         """
         Updates in place `model.tp_plan` or `model.ep_plan` (the full plans, merged from the config and all
         sub-configs) to take into account the quantizer's custom keys like 'inv_scale'"""
         from ..distributed.parallel_utils import replace_layer_number_by_wildcard
 
         params = {replace_layer_number_by_wildcard(name) for name, _ in model.named_parameters()}
-        suffixes = set()
-        for k, v in self.serialized_names.items():
-            if isinstance(v, str):
-                # New flat shape: `{leaf: canonical_leaf}`
-                suffixes.add(k.removeprefix(v))
-            else:
-                # Legacy shape: `{canonical_leaf: [leaves...]}`
-                suffixes.update(n.removeprefix(k) for n in v)
-        extra = {key + suffix: style for key, style in plan.items() for suffix in suffixes}
-        plan.update({key: style for key, style in extra.items() if key in params and key not in plan})
+        names = set(self.serialized_names)
+        # A param named after a planned one shards like it: `gate_up_proj_scale_inv`, `gate_up_proj_blocks`
+        for key, style in list(parallel_plan.items()):
+            module, _, planned = key.rpartition(".")
+            for name in names:
+                if name.startswith(planned) and f"{module}.{name}" in params - parallel_plan.keys():
+                    parallel_plan[f"{module}.{name}"] = style
 
     def update_attn_implementation(self, config):
         """Sees the requested `attn_implementation` before the model is built, so a quantizer can default it."""
@@ -259,6 +262,44 @@ class HfQuantizer(ABC):
 
     def _process_model_before_weight_loading(self, model, **kwargs):
         return model
+
+    def quantized_module(self, name: str, module: "torch.nn.Module") -> "torch.nn.Module | None":
+        """
+        The quantized module replacing `module` (named `name`) before loading, created on meta, or `None` to keep it.
+        `replace_modules` swaps them in one pass over the model.
+        """
+        return None
+
+    @property
+    def replaces_modules(self) -> bool:
+        """Whether this quantizer swaps its modules through `quantized_module`"""
+        return type(self).quantized_module is not HfQuantizer.quantized_module
+
+    def replace_modules(self, model):
+        """Swap eligible modules for their quantized counterparts in one pass over the model."""
+        if not self.replaces_modules:
+            return
+        replaced, swapped = False, ()
+        modules_to_not_convert = getattr(self, "modules_to_not_convert", None)
+        for name, module in list(model.named_modules()):
+            if name.startswith(swapped):  # inside a module already swapped
+                continue
+            if not module._parameters or not should_convert_module(name, modules_to_not_convert):
+                continue
+            with torch.device("meta"):
+                new_module = self.quantized_module(name, module)
+            if new_module is None:
+                continue
+
+            model.set_submodule(name, new_module)
+            replaced = True
+            swapped += (f"{name}.",)
+
+        if not replaced:
+            logger.warning(
+                f"No module was quantized with {self.quantization_config.quant_method}: please double check "
+                "the model architecture and `modules_to_not_convert`."
+            )
 
     def preprocess_model(self, model: "PreTrainedModel", dtype=None, **kwargs):
         """
@@ -277,6 +318,7 @@ class HfQuantizer(ABC):
         if self.pre_quantized:
             self._convert_model_for_quantization(model)
         self._process_model_before_weight_loading(model, **kwargs)
+        self.replace_modules(model)
         self.update_parallel_plan(model, model.tp_plan)
         self.update_parallel_plan(model, model.ep_plan)
 
@@ -299,7 +341,7 @@ class HfQuantizer(ABC):
         if self.pre_quantized and getattr(self.quantization_config, "dequantize", False):
             self.remove_quantization_config(model)
         else:
-            _assign_is_quantized(model)
+            assign_is_quantized(model)
 
         return self._process_model_after_weight_loading(model, **kwargs)
 
@@ -336,8 +378,8 @@ class HfQuantizer(ABC):
             f"{self.quantization_config.quant_method} has no implementation of `dequantize`, please raise an issue on GitHub."
         )
 
-    @staticmethod
     def get_modules_to_not_convert(
+        self,
         model: "PreTrainedModel",
         skip_modules: list[str] | None = None,
         keep_in_fp32_modules: list[str] | None = None,
@@ -354,9 +396,7 @@ class HfQuantizer(ABC):
         if keep_in_fp32_modules is not None:
             modules_to_not_convert.extend(keep_in_fp32_modules)
 
-        modules_to_not_convert = list(set(modules_to_not_convert))
-
-        return modules_to_not_convert
+        return list(set(modules_to_not_convert))
 
     @property
     def is_qat_trainable(self) -> bool:
@@ -380,6 +420,8 @@ class HfQuantizer(ABC):
     def is_trainable(self): ...
 
     def _convert_model_for_quantization(self, model):
+        # TODO: this is the legacy way of replacing a module, patch a class before loading. It should move to
+        # `quantized_module`, which builds the module and is the only way a plan can mix formats
         for name, module in model.named_modules():
             module_class_name = module.__class__.__name__
             if module_class_name in MODULES_TO_PATCH_FOR_QUANTIZATION and (
@@ -397,80 +439,84 @@ class HfQuantizer(ABC):
             f"{self.quantization_config.quant_method} is not available yet and will be supported soon."
         )
 
-    # Maps a non quantized parameter name to its corresponding quantized names
-    # e.g. `{"weight": ["weight", "weight_scale_inv"]}` means a weight becomes weight + scale inv.
-    serialized_names: dict[str, list[str]] = {}
+    # Flat map `{serialized_leaf: canonical_leaf}` merged into the loader's `variants` dict.
+    # E.g. `{"weight_scale_inv": "weight", "gate_up_proj_scale_inv": "gate_up_proj"}`.
+    serialized_names: dict[str, str] = {}
 
-    def get_load_operations(self) -> dict:
+    # Checkpoint leaf renames applied before variant splitting when loading pre-quantized checkpoints
+    # (e.g. `{"scale": "weight_scale_inv"}` for DeepSeek-V4-Flash).
+    checkpoint_renames: dict[str, str] = {}
+
+    def get_load_operations(self) -> dict[str, type["QuantizationOp"]]:
         """
         Op classes loading the serialized tensors, e.g. `{"deserialize": Mxfp4Deserialize, "dequantize": Mxfp4Dequantize}`.
-        A deserialization builds the params of one module, so it only runs on the general converters. A dequantization
-        also runs before the ops of the model's converters, e.g. before a per-expert merge.
+        A deserialization runs after the ops of a param's converter, a dequantization before them (e.g. before a
+        per-expert merge).
         """
         return {}
 
-    def get_weight_conversions(self):
-        "Return the loading to perform on any parameter that is not matched by the model's converters"
-        from ..core_model_loading import WeightConverter
-
-        mode = "dequantize" if getattr(self.quantization_config, "dequantize", False) else "deserialize"
-        operation = self.get_load_operations().get(mode) if self.pre_quantized else None
-        if operation is None:
-            return []
-        return [WeightConverter(names, param, [operation(self)]) for param, names in self.serialized_names.items()]
+    def get_load_operation(self, reverse: bool = False) -> "QuantizationOp | None":
+        """Pick the `QuantizationOp` from `get_load_operations()` (or `get_quantize_ops()`) for load/save."""
+        dequantize = getattr(self.quantization_config, "dequantize", False)
+        ops = self.get_load_operations()
+        if reverse:
+            mode = None if dequantize else "serialize"
+        elif not self.pre_quantized:
+            return ops["quantize"](self) if "quantize" in ops else self.get_quantize_ops()
+        else:
+            mode = "dequantize" if dequantize else "deserialize"
+        op_cls = ops.get(mode) if mode is not None else None
+        return op_cls(self) if op_cls is not None else None
 
     def prepare_for_conversion(self, weight_mapping, model):
         """
-        Unifies two quantizer hooks so the core loader does not branch on them:
-        - Legacy quantizers rewrite `weight_mapping` via `update_weight_conversions` (cloning converters per companion).
-        - New quantizers (using `QuantizationOp` + `weight_converter`) register per-module quantizers via
-          `map_module_to_quantizer` without mutating model converters.
+        Prepend any `checkpoint_renames` for pre-quantized checkpoints whose leaf names aren't already model params.
+        """
+        from ..core_model_loading import WeightRenaming
 
-        Once all quantizers are updated we'll only keep `map_module_to_quantizer`
-        """
-        if hasattr(self, "map_module_to_quantizer"):
-            self.map_module_to_quantizer(model, weight_mapping)
-            return weight_mapping
-        return self.update_weight_conversions(weight_mapping, model) or weight_mapping
+        if self.pre_quantized and self.checkpoint_renames:
+            import re
 
-    def update_weight_conversions(self, weight_conversions, model):
-        """
-        Makes the model's converters (from the conversion mapping) load the serialized names. The model's params
-        decide, e.g. for a merge of `experts.*.gate_proj.weight` into `experts.gate_up_proj`:
-        - `experts.gate_up_proj_scale_inv` is a param: a copy merges `experts.*.gate_proj.weight_scale_inv` into it
-        - otherwise the converter also collects `experts.*.gate_proj.weight_scale_inv`, the dequantize op runs first
-        """
+            model_leaves = {name.rpartition(".")[2] for name, _ in model.named_parameters()}
+            renames = [
+                WeightRenaming(rf"\.{re.escape(src)}$", f".{dst}")
+                for src, dst in self.checkpoint_renames.items()
+                if src not in model_leaves
+            ]
+            if renames:
+                weight_mapping = renames + list(weight_mapping)
+        return weight_mapping
+
+    def weight_converter(
+        self,
+        transform: "WeightTransform",
+        model: "PreTrainedModel",
+        param_name: str,
+        reverse: bool = False,
+    ) -> "WeightTransform":
+        """Attach this format's `QuantizationOp` (`dequantize` before structural ops, others after)."""
         from ..core_model_loading import WeightConverter
 
-        param_names = "\n".join(name for name, _ in model.named_parameters())
-        dequantize = self.get_load_operations().get("dequantize") if self.pre_quantized else None
-        updated = []
-        for converter in weight_conversions:
-            updated.append(converter)
-            if not isinstance(converter, WeightConverter):
-                continue
-            sources, targets = converter._original_source_patterns, converter._original_target_patterns
-            param = sources[0].rpartition(".")[2]
-            serialized = self.serialized_names.get(param)
-            if not serialized or not all(source.endswith(f".{param}") for source in sources):
-                continue
-            # `weight_scale_inv` -> `_scale_inv`
-            suffixes = [name.removeprefix(param) for name in serialized if name.startswith(param) and name != param]
-            if suffixes and re.search(f"{targets[0]}{suffixes[0]}$", param_names, re.MULTILINE):
-                # The module keeps the companions as params: each one gets its own copy of the converter
-                for suffix in suffixes:
-                    suffixed_sources = [source + suffix for source in sources]
-                    suffixed_targets = [target + suffix for target in targets]
-                    updated.append(
-                        converter.copy(suffixed_sources, suffixed_targets, operations=list(converter.operations))
-                    )
-            elif dequantize is not None:
-                # The module only has `param`: the converter also collects the companions and dequantizes first
-                all_sources = [re.sub(rf"{param}$", name, source) for source in sources for name in serialized]
-                updated[-1] = converter.copy(
-                    all_sources, targets, operations=[dequantize(self)] + converter.operations
-                )
-        return updated + self.get_weight_conversions()
+        if not isinstance(transform, WeightConverter):
+            return transform
+        canonical_leaves = set(self.serialized_names.values())
+        if self.pre_quantized and canonical_leaves and param_name.rpartition(".")[2] not in canonical_leaves:
+            return transform
+        if not reverse and not self.pre_quantized:
+            if not any(
+                self.param_needs_quantization(model, param_name.replace(transform.target_patterns[0], target, 1))
+                for target in transform.target_patterns
+            ):
+                return transform
+
+        op = self.get_load_operation(reverse=reverse)
+        if op is None:
+            return transform
+        if not reverse and getattr(self.quantization_config, "dequantize", False):
+            transform.operations = [op, *transform.operations]
+        else:
+            transform.operations = [*transform.operations, op]
+        return transform
 
 
 class SequentialLlama4TextExperts(ModuleList):
@@ -496,6 +542,7 @@ class SequentialLlama4TextExperts(ModuleList):
         return routed_out
 
 
+# TODO: legacy, see `_convert_model_for_quantization`: each entry should become a `quantized_module`
 class SequentialMiniCPM5MoeExperts(ModuleList):
     """Expose the individual expert linears for prequantized AWQ checkpoints."""
 

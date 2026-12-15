@@ -37,6 +37,7 @@ class HqqHfQuantizer(HfQuantizer):
     nn.Linear modules are first tagged with quant_config in _process_model_before_weight_loading().
     """
 
+    skip_cache_allocator = True
     requires_calibration = False
     quantization_config: "HqqConfig"
 

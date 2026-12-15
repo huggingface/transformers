@@ -1,6 +1,6 @@
 import inspect
 
-from ..core_model_loading import ConversionOps
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, should_convert_module
 from ..utils import (
     get_available_devices,
@@ -27,7 +27,7 @@ if is_accelerate_available():
 logger = logging.get_logger(__name__)
 
 
-class Bnb4bitQuantize(ConversionOps):
+class Bnb4bitQuantize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
@@ -41,27 +41,23 @@ class Bnb4bitQuantize(ConversionOps):
         """
         we need to store some parameters to create the quantized weight. For example, bnb requires 6 values that are stored in the checkpoint to recover the quantized weight. So we store them in a dict that is stored in hf_quantizer for now as we can't save it in the op since we create an op per tensor.
         """
-        result = {}
-        for param_name, value in input_dict.items():
-            if isinstance(value, list):
-                value = value[0]
+        value = next(iter(input_dict.values()))
+        value = value[0] if isinstance(value, list) else value
 
-            # update param name to get the weights instead of the quantized stats
-            module, _ = get_module_from_name(model, param_name)
+        module, _ = get_module_from_name(model, full_layer_name)
 
-            # Support models using `Conv1D` in place of `nn.Linear` (e.g. openai-community/gpt2) by transposing the weight matrix prior to quantization.
-            # Since weights are saved in the correct "orientation", we skip transposing when loading.
-            if issubclass(module.source_cls, Conv1D):
-                value = value.T
+        # Support models using `Conv1D` in place of `nn.Linear` (e.g. openai-community/gpt2) by transposing the weight matrix prior to quantization.
+        # Since weights are saved in the correct "orientation", we skip transposing when loading.
+        if issubclass(module.source_cls, Conv1D):
+            value = value.T
 
-            old_value = model.get_parameter_or_buffer(param_name)
-            new_value = bnb.nn.Params4bit(value, requires_grad=False, **old_value.__dict__).to(value.device)
-            module._is_hf_initialized = True
-            result[param_name] = new_value
-        return result
+        old_value = model.get_parameter_or_buffer(full_layer_name)
+        new_value = bnb.nn.Params4bit(value, requires_grad=False, **old_value.__dict__).to(value.device)
+        module._is_hf_initialized = True
+        return {"": new_value}
 
 
-class Bnb4bitDeserialize(ConversionOps):
+class Bnb4bitDeserialize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
@@ -78,25 +74,22 @@ class Bnb4bitDeserialize(ConversionOps):
         if len(input_dict) == 1:
             return input_dict
 
-        for key, value in input_dict.items():
-            if isinstance(value, list):
-                input_dict[key] = value[0]
-
-        key_weight = "weight"
-        weight = input_dict.pop(key_weight)
+        unwrapped = {key: (value[0] if isinstance(value, list) else value) for key, value in input_dict.items()}
+        weight = unwrapped.pop("", unwrapped.pop("weight", None))
+        stats = {f"weight{k}" if k.startswith(".") else k: v for k, v in unwrapped.items()}
         module, _ = get_module_from_name(model, full_layer_name)
         new_value = bnb.nn.Params4bit.from_prequantized(
             data=weight,
-            quantized_stats=input_dict,
+            quantized_stats=stats,
             requires_grad=False,
             device=weight.device,
             module=module,
         )
         module._is_hf_initialized = True
-        return {key_weight: new_value}
+        return {"": new_value}
 
 
-class Bnb8bitQuantize(ConversionOps):
+class Bnb8bitQuantize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
@@ -107,25 +100,23 @@ class Bnb8bitQuantize(ConversionOps):
         full_layer_name: str | None = None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
-        result = {}
-        for param_name, value in input_dict.items():
-            value = value[0] if isinstance(value, list) else value
+        value = next(iter(input_dict.values()))
+        value = value[0] if isinstance(value, list) else value
 
-            module, _ = get_module_from_name(model, param_name)
+        module, _ = get_module_from_name(model, full_layer_name)
 
-            # Support models using `Conv1D` in place of `nn.Linear` (e.g. openai-community/gpt2) by transposing the weight matrix prior to quantization.
-            # Since weights are saved in the correct "orientation", we skip transposing when loading.
-            if issubclass(module.source_cls, Conv1D):
-                value = value.T
-            value_device = value.device
-            params_kwargs = model.get_parameter_or_buffer(param_name).__dict__
-            params_kwargs.pop("SCB", None)
-            new_value = bnb.nn.Int8Params(value.to("cpu"), requires_grad=False, **params_kwargs).to(value_device)
-            result[param_name] = new_value
-        return result
+        # Support models using `Conv1D` in place of `nn.Linear` (e.g. openai-community/gpt2) by transposing the weight matrix prior to quantization.
+        # Since weights are saved in the correct "orientation", we skip transposing when loading.
+        if issubclass(module.source_cls, Conv1D):
+            value = value.T
+        value_device = value.device
+        params_kwargs = model.get_parameter_or_buffer(full_layer_name).__dict__
+        params_kwargs.pop("SCB", None)
+        new_value = bnb.nn.Int8Params(value.to("cpu"), requires_grad=False, **params_kwargs).to(value_device)
+        return {"": new_value}
 
 
-class Bnb8bitDeserialize(ConversionOps):
+class Bnb8bitDeserialize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
@@ -150,13 +141,12 @@ class Bnb8bitDeserialize(ConversionOps):
 
         module, _ = get_module_from_name(model, full_layer_name)
 
-        key_weight = "weight"
-        weight = input_dict[key_weight]
+        weight = input_dict.get("", input_dict.get("weight"))
         kwargs = model.get_parameter_or_buffer(full_layer_name).__dict__
         kwargs["SCB"] = input_dict["SCB"]
         new_value = bnb.nn.Int8Params(weight, requires_grad=False, **kwargs).to(weight.device)
         module._is_hf_initialized = True
-        return {key_weight: new_value}
+        return {"": new_value}
 
 
 def replace_with_bnb_linear(

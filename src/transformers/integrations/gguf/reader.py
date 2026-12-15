@@ -208,7 +208,7 @@ class LazyGgufTensor:
         # The file is mapped as bytes, since numpy has no bfloat16, so the values are reinterpreted here.
         # Left in the type the file wrote: the transforms need it -- a norm is stored as `w + 1`, and
         # rounding before the subtraction spends the precision available near 1.0 on a much smaller
-        # weight. `Cast` is the last op of every chain, so this lands in the model's dtype anyway.
+        # weight. `Dequantize` casts to the model's dtype, so this lands there.
         return raw.view(_TORCH_DTYPE[self.ggml_type]).reshape(self.shape)
 
 

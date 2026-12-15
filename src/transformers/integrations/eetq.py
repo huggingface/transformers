@@ -11,8 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from ..core_model_loading import ConversionOps
-from ..quantizers.quantizers_utils import should_convert_module
+from ..quantizers.base import QuantizationOp
 from ..utils import is_torch_available, logging
 
 
@@ -24,15 +23,15 @@ if is_torch_available():
 logger = logging.get_logger(__name__)
 
 
-class EetqQuantize(ConversionOps):
+class EetqQuantize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
     def convert(
         self, input_dict: dict[str, list[torch.Tensor]], full_layer_name: str | None = None, **kwargs
     ) -> dict[str, torch.Tensor]:
-        _, value = tuple(input_dict.items())[0]
-        value = value[0]
+        value = next(iter(input_dict.values()))
+        value = value[0] if isinstance(value, list) else value
 
         value_device = value.device
         int8_weight = torch.t(value).contiguous().cpu()
@@ -41,7 +40,10 @@ class EetqQuantize(ConversionOps):
         int8_weight = int8_weight.to(value_device)
         scales = scales.to(value_device)
 
-        return {full_layer_name: int8_weight, f"{full_layer_name}_scales": scales}
+        return {"": int8_weight, "_scales": scales}
+
+
+eetq_kernels_hub = None
 
 
 class EetqLinearMMFunction(torch.autograd.Function):
@@ -83,41 +85,42 @@ class EetqLinear(nn.Module):
         return output
 
 
-def replace_with_eetq_linear(model, modules_to_not_convert: list[str] | None = None, pre_quantized=False):
+@torch._dynamo.allow_in_graph
+def _load_eetq_kernels() -> None:
     """
-    A helper function to replace all `torch.nn.Linear` modules by `EetqLinear` modules.
+    Load the EETQ hub kernel once into the `eetq_kernels_hub` module global.
 
-    Parameters:
-        model (`torch.nn.Module`):
-            Input model or `torch.nn.Module` as the function is run recursively.
-        modules_to_not_convert (`list[`str`]`, *optional*, defaults to `None`):
-            Names of the modules to not convert in `EetqLinear`. In practice we keep the `lm_head` in full precision
-            for numerical stability reasons.
+    `@allow_in_graph` makes `torch.compile` treat the untraceable hub download + dynamic import as a single opaque
+    node instead of tracing into it. It may not return a value: an `@allow_in_graph` node's return must be proxyable,
+    so it populates the global and `load_eetq_kernels` returns it.
+
+    Raises `ImportError` if the `kernels` package is missing, or the kernel or its symbols cannot be found.
     """
-    from .hub_kernels import get_kernel
-
     global eetq_kernels_hub
-    eetq_kernels_hub = get_kernel("kernels-community/quantization-eetq", version=1)
+    if eetq_kernels_hub is not None:
+        return
 
-    has_been_replaced = False
-    # we need this to correctly materialize the weights during quantization
-    module_kwargs = {} if pre_quantized else {"dtype": None}
-    for module_name, module in model.named_modules():
-        if not should_convert_module(module_name, modules_to_not_convert):
-            continue
-        with torch.device("meta"):
-            if isinstance(module, nn.Linear):
-                new_module = EetqLinear(
-                    module.in_features, module.out_features, bias=module.bias is not None, **module_kwargs
-                )
-                model.set_submodule(module_name, new_module)
-                has_been_replaced = True
+    from ..utils.import_utils import is_kernels_available
+    from .hub_kernels import _MISSING_KERNELS_MESSAGE, get_kernel
 
-    if not has_been_replaced:
-        logger.warning(
-            "You are loading your model using eetq but no linear modules were found in your model."
-            " Please double check your model architecture, or submit an issue on github if you think this is"
-            " a bug."
+    if not is_kernels_available():
+        raise ImportError(f"eetq kernel unavailable: {_MISSING_KERNELS_MESSAGE}")
+
+    kernel = get_kernel("kernels-community/quantization-eetq", version=1)
+    if kernel is None:
+        raise ImportError(
+            "Failed to load the EETQ kernel — check that `kernels-community/quantization-eetq` "
+            "has a build matching the current torch/CUDA."
         )
 
-    return model
+    missing = [name for name in ("quant_weights", "w8_a16_gemm") if getattr(kernel, name, None) is None]
+    if missing:
+        raise ImportError(f"EETQ kernel is missing required symbols: {', '.join(missing)}. {_MISSING_KERNELS_MESSAGE}")
+
+    eetq_kernels_hub = kernel
+
+
+def load_eetq_kernels():
+    """Loads the EETQ hub kernels used by `EetqLinear` and `EetqQuantize`."""
+    _load_eetq_kernels()
+    return eetq_kernels_hub
