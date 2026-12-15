@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -78,7 +79,7 @@ class JetMoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class JetMoeModelTest(CausalLMModelTest, unittest.TestCase):
+class JetMoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     test_mismatched_shapes = False
     test_cpu_offload = False
     test_disk_offload_bin = False

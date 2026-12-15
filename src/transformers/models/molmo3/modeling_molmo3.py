@@ -28,7 +28,6 @@ from torch.nn import functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernel_forward_from_hub
@@ -55,7 +54,7 @@ from ...utils import (
 )
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, select_hidden_states
 from .configuration_molmo3 import Molmo3AdapterConfig, Molmo3Config, Molmo3TextConfig, Molmo3VisionConfig
 from .generation_molmo3 import (
     Molmo3GenerationMixin,
@@ -498,7 +497,7 @@ class Molmo3PreTrainedModel(PreTrainedModel):
     config: Molmo3Config
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
-    _no_split_modules = ["Molmo3DecoderLayer", "Molmo3VisionEncoderLayer"]
+    _no_split_modules = ["Molmo3DecoderLayer", "Molmo3VisionEncoderLayer", "Molmo3Adapter"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -789,8 +788,8 @@ class Molmo3PatchPositionEmbedding(nn.Module):
             config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
         )
 
-    def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
-        cos, sin = self.rotary_emb(self.proj.weight, position_ids, layer_type=self.rope_layer_type)
+    def forward(self, patch_features: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        cos, sin = self.rotary_emb(patch_features, position_ids, layer_type=self.rope_layer_type)
         # The tables repeat each frequency twice, keep one copy and interleave sin and cos
         half = cos.shape[-1] // 2
         embedding = torch.stack([sin[..., :half], cos[..., :half]], -1).flatten(-2)
@@ -1443,7 +1442,9 @@ class Molmo3Model(Molmo3PreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [layer + 1 if layer >= 0 else layer for layer in self.config.adapter_config.vision_feature_layer]
+    )
     @auto_docstring(
         custom_intro="Obtains pooled image features from the vision tower and the adapter: the `pooler_output` is a "
         "tuple with one `(num_image_tokens, hidden_size)` tensor per image."
@@ -1464,15 +1465,15 @@ class Molmo3Model(Molmo3PreTrainedModel):
         image_outputs: BaseModelOutputWithPooling = self.vision_tower(pixel_values, **kwargs)
         patch_features = torch.cat(
             [
-                image_outputs.hidden_states[layer + 1 if layer >= 0 else layer]
+                image_outputs.hidden_states[layer + 1 if layer >= 0 else layer].to(pixel_values.device)
                 for layer in self.config.adapter_config.vision_feature_layer
             ],
             dim=-1,
         )
 
         # Difference from Molmo2: position embeddings are added before pooling
-        position_embeddings = self.patch_position_embedding(image_position_ids.clamp(min=0))
-        patch_features = patch_features + position_embeddings.to(patch_features.dtype)
+        position_embeddings = self.patch_position_embedding(patch_features, image_position_ids.clamp(min=0))
+        patch_features = patch_features + position_embeddings.to(patch_features)
         split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
         # As in Molmo2, the pooling indices of each image index its own patches
         if image_grids.shape[0] > 1:
@@ -1514,14 +1515,16 @@ class Molmo3Model(Molmo3PreTrainedModel):
             special_image_mask = inputs_embeds[..., None, :] == self.get_input_embeddings()(image_token_ids)
             special_image_mask = special_image_mask.all(-1).any(-1)
         else:
-            special_image_mask = (input_ids[..., None] == image_token_ids).any(-1)
+            special_image_mask = (input_ids[..., None] == image_token_ids.to(input_ids.device)).any(-1)
 
         n_image_tokens = special_image_mask.sum()
         n_image_features = image_features.shape[0]
-        special_image_mask = special_image_mask.unsqueeze(-1)
+        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
         torch_compilable_check(
             n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
-            lambda: f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}",
+            lambda: (
+                f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}"
+            ),
         )
         return special_image_mask
 
