@@ -112,29 +112,8 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             for i in range(batch_size)
         ]
 
-    def prepare_images_inputs(
-        self,
-        batch_size: int | None = None,
-        min_resolution: int | None = None,
-        max_resolution: int | None = None,
-        num_channels: int = 3,
-        size_divisor: int | None = None,
-        numpify: bool = False,
-        torchify: bool = False,
-        size: list[int] | None = None,
-        nested: bool = False,
-    ):
-        return super().prepare_images_inputs(
-            batch_size=batch_size,
-            min_resolution=min_resolution,
-            max_resolution=max_resolution,
-            num_channels=num_channels,
-            size_divisor=size_divisor,
-            numpify=numpify,
-            torchify=torchify,
-            size=[32, 64],
-            nested=nested,
-        )
+    def prepare_images_inputs(self, *args, size: list[int] | None = None, **kwargs):
+        return super().prepare_images_inputs(*args, **kwargs, size=size or [32, 64])
 
     @parameterized.expand([("image",), ("video",), ("mixed",)])
     def test_visual_token_counts_and_batch(self, modality):

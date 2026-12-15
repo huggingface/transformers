@@ -58,30 +58,9 @@ class Cosmos3EdgeProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"expected_dim": 0, "output_length": 176},
         ]
 
-    def prepare_images_inputs(
-        self,
-        batch_size: int | None = None,
-        min_resolution: int | None = None,
-        max_resolution: int | None = None,
-        num_channels: int = 3,
-        size_divisor: int | None = None,
-        numpify: bool = False,
-        torchify: bool = False,
-        size: list[int] | None = None,
-        nested: bool = False,
-    ):
-        """Create small inputs aligned to patch_size * merge_size (32)."""
-        return super().prepare_images_inputs(
-            batch_size=batch_size,
-            min_resolution=min_resolution,
-            max_resolution=max_resolution,
-            num_channels=num_channels,
-            size_divisor=size_divisor,
-            numpify=numpify,
-            torchify=torchify,
-            size=[32, 64],
-            nested=nested,
-        )
+    def prepare_images_inputs(self, *args, size: list[int] | None = None, **kwargs):
+        # Create small inputs aligned to patch_size * merge_size (32)
+        return super().prepare_images_inputs(*args, **kwargs, size=size or [32, 64])
 
     def test_image_processor_uses_projector_block_major_patch_order(self):
         """Protect the checkpoint's block-major patches and HWC values within each patch."""

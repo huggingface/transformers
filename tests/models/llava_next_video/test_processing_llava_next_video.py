@@ -45,26 +45,9 @@ class LlavaNextVideoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "vision_feature_select_strategy": "default",
         }
 
-    def prepare_videos_inputs(
-        self,
-        batch_size: int | None = None,
-        num_frames: int = 8,
-        min_resolution: int | None = None,
-        max_resolution: int | None = None,
-        num_channels: int = 3,
-        return_tensors: str = "pil",
-        size: list[int] | None = None,
-    ):
-        # Use tiny frames to keep test_processor_text_has_no_visual memory-efficient.
-        return super().prepare_videos_inputs(
-            batch_size=batch_size,
-            num_frames=2,
-            min_resolution=min_resolution,
-            max_resolution=max_resolution,
-            num_channels=num_channels,
-            return_tensors=return_tensors,
-            size=[8, 8],
-        )
+    def prepare_videos_inputs(self, *args, num_frames: int = 8, size: list[int] | None = None, **kwargs):
+        # 2 frames instead of 8 and much smaller video to make tests faster
+        return super().prepare_videos_inputs(*args, **kwargs, num_frames=2, size=[8, 8])
 
     # Copied from tests.models.llava.test_processing_llava.LlavaProcessorTest.test_get_num_vision_tokens
     def test_get_num_vision_tokens(self):

@@ -36,29 +36,8 @@ class VideoLlama3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def _setup_from_pretrained(cls, model_id, **kwargs):
         return super()._setup_from_pretrained(model_id, patch_size=4, max_pixels=56 * 56, min_pixels=28 * 28, **kwargs)
 
-    def prepare_images_inputs(
-        self,
-        batch_size: int | None = None,
-        min_resolution: int | None = None,
-        max_resolution: int | None = None,
-        num_channels: int = 3,
-        size_divisor: int | None = None,
-        numpify: bool = False,
-        torchify: bool = False,
-        size: list[int] | None = None,
-        nested: bool = False,
-    ):
-        return super().prepare_images_inputs(
-            batch_size=batch_size,
-            min_resolution=min_resolution,
-            max_resolution=max_resolution,
-            num_channels=num_channels,
-            size_divisor=size_divisor,
-            numpify=numpify,
-            torchify=torchify,
-            size=size or [15, 50],
-            nested=nested,
-        )
+    def prepare_images_inputs(self, *args, size: list[int] | None = None, **kwargs):
+        return super().prepare_images_inputs(*args, **kwargs, size=size or [15, 50])
 
     @property
     def video_sampling_expectations(self):
