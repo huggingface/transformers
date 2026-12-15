@@ -660,9 +660,9 @@ class StaticSlidingWindowLayer(StaticLayer):
                 self.values.copy_(full_value_states[:, :, -self.max_cache_len :, :])
                 return full_key_states, full_value_states
         else:
-            # Roll by 1 to the left
-            self.keys[:, :, :-1, :].copy_(self.keys[:, :, 1:, :])
-            self.values[:, :, :-1, :].copy_(self.values[:, :, 1:, :])
+            # Roll by 1 to the left (unfortunately there is no in-place ops to do it)
+            self.keys.copy_(self.keys.roll(-1, dims=-2))
+            self.values.copy_(self.values.roll(-1, dims=-2))
             # Assign the next token to the right
             self.keys[:, :, -1:, :].copy_(key_states)
             self.values[:, :, -1:, :].copy_(value_states)
