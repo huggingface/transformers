@@ -821,6 +821,11 @@ class ModelLoader:
         if decision_model is not None:
             return decision_model.from_pretrained(repo, **model_kwargs)
 
+        if self.trust_remote_code and "AutoModelForDecision" in (getattr(config, "auto_map", None) or {}):
+            from transformers import AutoModelForDecision
+
+            return AutoModelForDecision.from_pretrained(repo, **model_kwargs)
+
         if config.model_type in MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES:
             from transformers import AutoModelForMultimodalLM
 
