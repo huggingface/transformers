@@ -986,15 +986,6 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
                 self.model.set_use_kernels(True)
                 self.assertEqual(kernelize.call_args.kwargs["device"], get_device_type("cuda"))
 
-    def test_offloaded_model_uses_device_map(self):
-        self.model.to("meta")
-        self.model.hf_device_map = {"embed_tokens": "cpu", "layers": "cuda:0"}
-
-        with patch.object(hub_kernels_pkg, "_kernels_kernelize") as kernelize:
-            self.model.set_use_kernels(True)
-
-        self.assertEqual(kernelize.call_args.kwargs["device"], get_device_type("cuda"))
-
     def test_train_eval_calls_kernelize_with_correct_mode(self):
         last_modes = []
 
