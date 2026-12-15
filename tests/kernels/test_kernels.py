@@ -972,27 +972,17 @@ class TestAttentionKernelRegistration(TestCasePlus):
             self.assertTrue(issubclass(layer_cls, torch.nn.Module))
 
 
-@slow
 @require_kernels
 class TestUseKernelsLifecycle(MemoryCleanupTestCase):
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls.model_id = "unsloth/Llama-3.2-1B-Instruct"
-        cls.model = AutoModelForCausalLM.from_pretrained(cls.model_id, use_kernels=False, device_map=torch_device)
-
     def setUp(self):
+        from transformers import LlamaConfig, LlamaModel
+
         super().setUp()
 
-        # We mock kernelization so we force the state as patched state (i.e. same state across states regardless of order)
-        state_patch = patch.multiple(
-            self.model,
-            _use_kernels=False,
-            _kernels_mode=None,
-            create=True,
+        config = LlamaConfig(
+            hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2, vocab_size=32
         )
-        state_patch.start()
-        self.addCleanup(state_patch.stop)
+        self.model = LlamaModel(config).eval()
 
     def test_setting_use_kernels_twice_does_not_rekernelize(self):
         with (
@@ -1038,6 +1028,23 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             self.model.set_use_kernels(True, local_files_only=True)
 
             self.assertFalse(self.model.use_kernels)
+
+    def test_deferred_kernelization_preserves_local_files_only(self):
+        from transformers import LlamaModel
+
+        with TemporaryDirectory() as tmpdir, patch.object(hub_kernels_pkg, "_kernels_kernelize"):
+            self.model.save_pretrained(tmpdir)
+            model = LlamaModel.from_pretrained(tmpdir, use_kernels=False, local_files_only=True)
+            self.assertTrue(model._kernels_local_files_only)
+
+            model.set_use_kernels(True)
+            self.assertTrue(model._kernels_local_files_only)
+
+            model.set_use_kernels(True, local_files_only=False)
+            self.assertFalse(model._kernels_local_files_only)
+
+            model.set_use_kernels(True)
+            self.assertFalse(model._kernels_local_files_only)
 
 
 @require_kernels

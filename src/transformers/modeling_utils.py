@@ -3874,7 +3874,7 @@ class PreTrainedModel(
         kernel_config: KernelConfig | None = None,
         mode: "Mode | None" = None,
         device_map: dict | None = None,
-        local_files_only: bool = False,
+        local_files_only: bool | None = None,
     ):
         """
         Set whether or not to use the `kernels` library to kernelize some layers of the model.
@@ -3890,10 +3890,13 @@ class PreTrainedModel(
                 based on the internal `training` flag.
             device_map (`dict`, *optional*):
                 The resolved device map used to infer the execution device during model loading.
-            local_files_only (`bool`, *optional*, defaults to `False`):
-                Whether or not to fall back to the PyTorch implementation, as in offline mode, if the kernels can't
-                be loaded.
+            local_files_only (`bool`, *optional*):
+                Whether to fall back to PyTorch if the kernels can't be loaded. If omitted, reuse the last value
+                passed to `from_pretrained` or `set_use_kernels`, which defaults to `False`.
         """
+        if local_files_only is not None:
+            self._kernels_local_files_only = local_files_only
+
         if use_kernels:
             if not is_kernels_available():
                 raise ValueError(
@@ -3929,7 +3932,7 @@ class PreTrainedModel(
             try:
                 kernelize(self, device_map=device_map)
             except ValueError as e:
-                if not (local_files_only or is_offline_mode()):
+                if not (getattr(self, "_kernels_local_files_only", False) or is_offline_mode()):
                     raise e
                 logger.warning_once(
                     f"Failed to load the hub kernels in offline mode, falling back to the reference PyTorch "
