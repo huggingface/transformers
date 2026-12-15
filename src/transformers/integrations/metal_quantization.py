@@ -76,8 +76,8 @@ def _load_metal_kernel() -> None:
     kernel = lazy_load_kernel("mlx-quantization")
     if kernel is None:
         raise ImportError(
-            "Failed to load the `kernels-community/mlx-quantization-metal-kernels` kernel from the Hub. Make sure you "
-            "have `kernels` installed (`pip install kernels`) and are running on an Apple Silicon machine."
+            "Failed to load the `kernels-community/mlx-quantization-metal-kernels` kernel from the Hub. It needs an "
+            "Apple Silicon machine, Hub kernels enabled (`USE_HUB_KERNELS`) and a build for the installed torch."
         )
     _METAL_KERNEL = MetalKernel(
         quantized_matmul=kernel.quantized_matmul, quantize=kernel.quantize, dequantize=kernel.dequantize

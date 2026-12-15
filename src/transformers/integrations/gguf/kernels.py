@@ -13,7 +13,7 @@
 # limitations under the License.
 import torch
 
-from ...utils import is_kernels_available, logging
+from ...utils import logging
 from .dequant import dequantize
 
 
@@ -142,9 +142,6 @@ def get_ggml_layer_mapping() -> dict:
 
 def apply_ggml_kernels(model) -> None:
     """Graft ggml's layer kernels (router, norm, gated delta net) onto the model, and nothing else."""
-    if not is_kernels_available():
-        return
-
     from kernels import Mode, kernelize, register_kernel_mapping, use_kernel_mapping
 
     # Resolve first and keep what answers: `kernelize` stops at the first entry it cannot fetch.

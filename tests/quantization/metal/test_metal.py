@@ -23,7 +23,6 @@ from parameterized import parameterized
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, MetalConfig, OPTForCausalLM
 from transformers.quantizers.quantizer_metal import MetalHfQuantizer
 from transformers.testing_utils import (
-    require_kernels,
     require_torch,
     require_torch_mps,
     slow,
@@ -56,7 +55,6 @@ def _patch_has_mps():
     """Convenience: simulate a machine with an MPS device."""
     with ExitStack() as stack:
         stack.enter_context(_patch_mps_available(True))
-        stack.enter_context(patch("transformers.quantizers.quantizer_metal.is_kernels_available", return_value=True))
         yield
 
 
@@ -154,19 +152,6 @@ class MetalQuantizerEnvironmentTest(unittest.TestCase):
             quantizer.pre_quantized = True
             quantizer.validate_environment()
 
-    def test_missing_kernels_raises(self):
-        """Missing ``kernels`` package should raise ImportError."""
-        with ExitStack() as stack:
-            stack.enter_context(_patch_mps_available(True))
-            stack.enter_context(
-                patch("transformers.quantizers.quantizer_metal.is_kernels_available", return_value=False)
-            )
-            config = MetalConfig()
-            quantizer = MetalHfQuantizer(config)
-            quantizer.pre_quantized = False
-            with self.assertRaises(ImportError):
-                quantizer.validate_environment()
-
     def test_cpu_in_device_map_not_prequantized_raises(self):
         """Quantize-on-the-fly with CPU in device_map should raise."""
         with _patch_has_mps():
@@ -246,7 +231,6 @@ class AffineQuantizeDequantizeTest(unittest.TestCase):
 
 @require_torch
 @require_torch_mps
-@require_kernels
 class AffineKernelVsReferenceTest(unittest.TestCase):
     """MLX's ``quantize`` / ``dequantize`` (the kernel, used on MPS) against the torch reference."""
 

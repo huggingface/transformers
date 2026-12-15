@@ -13,7 +13,7 @@
 # limitations under the License.
 from typing import TYPE_CHECKING, Any
 
-from ..utils import is_kernels_available, is_torch_available, logging
+from ..utils import is_torch_available, logging
 from .base import HfQuantizer
 from .quantizers_utils import get_module_from_name, is_attn_implementation_requested
 
@@ -54,9 +54,6 @@ class MetalHfQuantizer(HfQuantizer):
                 return
             else:
                 raise RuntimeError("Metal quantization requires an Apple Silicon GPU (MPS). No MPS device found.")
-
-        if not is_kernels_available():
-            raise ImportError("Metal quantization requires kernels: `pip install kernels`")
 
         device_map = kwargs.get("device_map")
         if device_map is None:
