@@ -26,7 +26,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_backends import TorchvisionBackend
 from ...masking_utils import build_attention_mask_from_topk, create_causal_mask, create_compression_mask
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -781,14 +781,15 @@ class MiniMaxM3VLCausalLMOutputWithPast(AriaCausalLMOutputWithPast):
 class MiniMaxM3VLModel(LlavaModel):
     config: MiniMaxM3VLConfig
 
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
+
     def __init__(self, config: MiniMaxM3VLConfig):
         super().__init__(config)
         self.vision_tower = MiniMaxM3VLVisionModel(config.vision_config)
         self.multi_modal_projector = MiniMaxM3VLMultiModalProjector(config)
         self.language_model = MiniMaxM3VLTextModel(config.text_config)
         self.post_init()
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
 
     @merge_with_config_defaults
     @can_return_tuple

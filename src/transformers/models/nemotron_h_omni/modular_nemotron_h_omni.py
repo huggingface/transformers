@@ -19,7 +19,7 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalEmbeddingOutput,
@@ -102,6 +102,9 @@ class NemotronH_Omni_Reasoning_V3PreTrainedModel(PreTrainedModel):
 
 
 class NemotronH_Omni_Reasoning_V3(NemotronH_Omni_Reasoning_V3PreTrainedModel, GenerationMixin):
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
+
     def __init__(self, config: NemotronH_Omni_Reasoning_V3_Config):
         super().__init__(config)
         self.image_token_id = config.image_token_id
@@ -247,8 +250,6 @@ class NemotronH_Omni_Reasoning_V3(NemotronH_Omni_Reasoning_V3PreTrainedModel, Ge
             hidden_states=vision_outputs.hidden_states,
             attentions=vision_outputs.attentions,
         )
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
 
     @can_return_tuple
     @auto_docstring(

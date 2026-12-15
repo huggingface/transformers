@@ -27,7 +27,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...configuration_utils import PreTrainedConfig
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -2057,6 +2057,11 @@ class Gemma3nMultimodalEmbedder(nn.Module):
 class Gemma3nModel(PaliGemmaModel):
     _supports_flash_attn = True  # no bidirectional mask over image tokens, unlike PaliGemma
 
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: the per-item tensors, zero-padded and stacked
+    _audio_features_layout = "padded"
+
     def __init__(self, config: Gemma3nConfig):
         super().__init__(config)
         del self.multi_modal_projector  # Replaced by Gemma3nVisionEmbedder
@@ -2071,8 +2076,6 @@ class Gemma3nModel(PaliGemmaModel):
 
     def set_per_layer_input_embeddings(self, value):
         self.language_model.embed_tokens_per_layer = value
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the vision model into language model space.")
@@ -2271,8 +2274,6 @@ class Gemma3nModel(PaliGemmaModel):
         return Gemma3nModelOutputWithPast(
             **outputs, image_outputs=mm_encoder_outputs.get("image"), audio_outputs=audio_outputs
         )
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("padded")
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the audio encoder into language model space.")

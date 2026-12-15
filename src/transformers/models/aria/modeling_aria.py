@@ -31,7 +31,7 @@ from ...integrations import use_experts_implementation, use_kernel_forward_from_
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeCausalLMOutputWithPast,
@@ -808,7 +808,8 @@ class AriaModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
     """
 )
 class AriaModel(AriaPreTrainedModel):
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
 
     def __init__(self, config: AriaConfig):
         super().__init__(config)

@@ -26,7 +26,7 @@ from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...generation import ClassifierFreeGuidanceLogitsProcessor, GenerationMixin, GenerationMode, LogitsProcessorList
 from ...generation.utils import GenerateDecoderOnlyOutput
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -713,6 +713,9 @@ class JanusVQVAEHead(nn.Module):
     """
 )
 class JanusModel(JanusPreTrainedModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
+
     def __init__(self, config: JanusConfig):
         super().__init__(config)
         self.config = config
@@ -733,8 +736,6 @@ class JanusModel(JanusPreTrainedModel):
         self.gradient_checkpointing = False
         # Initialize weights and apply final processing.
         self.post_init()
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @can_return_tuple
     @auto_docstring

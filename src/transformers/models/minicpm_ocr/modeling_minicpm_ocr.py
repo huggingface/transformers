@@ -30,7 +30,7 @@ from ... import initialization as init
 from ...activations import ACT2FN, gelu_pytorch_tanh
 from ...generation import GenerationMixin
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -593,9 +593,10 @@ class MiniCPMOcrPreTrainedModel(PreTrainedModel):
     """
 )
 class MiniCPMOcrModel(MiniCPMOcrPreTrainedModel):
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
-
-    get_video_features = DeprecatedMultimodalFeaturesGetter("list")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
+    # `pooler_output` of the deprecated `get_video_features` on `main`: a list of per-item tensors
+    _video_features_layout = "list"
 
     def __init__(self, config: MiniCPMOcrConfig):
         super().__init__(config)

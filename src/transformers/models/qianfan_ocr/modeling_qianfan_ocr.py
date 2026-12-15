@@ -31,7 +31,7 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -534,7 +534,8 @@ class QianfanOCRModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class QianfanOCRModel(QianfanOCRPreTrainedModel):
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
 
     def __init__(self, config: QianfanOCRConfig):
         super().__init__(config)

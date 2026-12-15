@@ -33,7 +33,7 @@ from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_masks_for_generate
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
@@ -718,7 +718,8 @@ class Molmo2TextModel(Molmo2PreTrainedModel):
     """
 )
 class Molmo2Model(Molmo2PreTrainedModel):
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
     config: Molmo2Config
 
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens

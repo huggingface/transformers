@@ -31,7 +31,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
@@ -1037,7 +1037,8 @@ class GraniteDoclingVisionModel(GraniteDoclingPreTrainedModel):
     """
 )
 class GraniteDoclingModel(GraniteDoclingPreTrainedModel):
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
 
     def __init__(self, config: GraniteDoclingConfig):
         super().__init__(config)

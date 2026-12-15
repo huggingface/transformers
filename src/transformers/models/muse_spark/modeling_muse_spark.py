@@ -32,7 +32,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -1252,8 +1252,8 @@ class MuseSparkVisionAdapter(nn.Module):
 @auto_docstring
 class MuseSparkModel(MuseSparkPreTrainedModel):
     input_modalities = ("image", "video", "text")
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
 
     def __init__(self, config: MuseSparkConfig):
         super().__init__(config)

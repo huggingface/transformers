@@ -26,7 +26,7 @@ from transformers.models.llava.modeling_llava import (
 
 from ...activations import ACT2FN
 from ...cache_utils import Cache
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalEmbeddingOutput
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -104,7 +104,8 @@ class AyaVisionModelOutputWithPast(LlavaModelOutputWithPast):
 
 class AyaVisionModel(LlavaModel):
     # Unlike LLaVA, the model doesn't have to deal with Pixtral-style image states
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
 
     @merge_with_config_defaults
     @can_return_tuple

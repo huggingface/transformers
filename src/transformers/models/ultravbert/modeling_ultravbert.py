@@ -28,7 +28,6 @@ from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...integrations import use_kernel_forward_from_hub
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -185,7 +184,8 @@ class UltraVBertPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class UltraVBertModel(UltraVBertPreTrainedModel):
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
 
     def __init__(self, config: UltraVBertConfig):
         super().__init__(config)

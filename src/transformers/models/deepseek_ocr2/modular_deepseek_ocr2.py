@@ -36,7 +36,7 @@ from ...image_utils import (
     infer_channel_dimension_format,
 )
 from ...masking_utils import create_causal_mask
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
@@ -942,6 +942,9 @@ class DeepseekOcr2TextModel(DeepseekV2Model):
 
 
 class DeepseekOcr2Model(LlavaNextModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
+
     def __init__(self, config: DeepseekOcr2Config):
         super().__init__(config)
         del embed_std  # noqa: F821
@@ -959,8 +962,6 @@ class DeepseekOcr2Model(LlavaNextModel):
 
     def pack_image_features(self):
         raise NotImplementedError("DeepseekOcr2 does not use pack_image_features")
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
 
     @can_return_tuple
     @auto_docstring

@@ -30,7 +30,6 @@ from ...cache_utils import Cache
 from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import BaseModelMethod
 from ...modeling_outputs import BaseModelOutputWithPooling, MaskedLMOutput
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -745,6 +744,11 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
         r"audio_video_encoder\.embedder\.video_encoder\.(?!rotary_emb|.*\.rope\.(?:pos_embed|bands))": r"video_model\.video_encoder\.(?!rotary_emb|.*\.rope\.(?:pos_embed|bands))",
     }
 
+    # Contrastive embeddings, not placeholder ones: no deprecated `get_audio_features` alias
+    _audio_features_layout = None
+    # Contrastive embeddings, not placeholder ones: no deprecated `get_video_features` alias
+    _video_features_layout = None
+
     def __init__(self, config: PeAudioVideoConfig):
         super().__init__(config)
         self.text_model = AutoModel.from_config(config.text_config)
@@ -780,11 +784,6 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
         labels = torch.eye(logits.shape[0], device=logits.device)
         loss = -nn.functional.logsigmoid(labels * logits).sum() / logits.shape[0]
         return loss
-
-    # Contrastive embeddings, not placeholder ones: no deprecated `get_{modality}_features` alias
-    # TODO (v5.40): remove with the aliases of `MultimodalMixin`
-    get_audio_features = BaseModelMethod()
-    get_video_features = BaseModelMethod()
 
     def get_text_audio_embeds(self, input_ids, attention_mask=None):
         return self.audio_model.get_text_embeds(input_ids, attention_mask)

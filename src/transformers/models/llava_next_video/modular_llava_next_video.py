@@ -22,7 +22,7 @@ from torch import nn
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -200,12 +200,15 @@ class LlavaNextVideoPreTrainedModel(LlavaNextPreTrainedModel):
 
 
 class LlavaNextVideoModel(LlavaNextModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
+    # `pooler_output` of the deprecated `get_video_features` on `main`: the per-item tensors, stacked
+    _video_features_layout = "stacked"
+
     def __init__(self, config: LlavaNextVideoConfig, **super_kwargs):
         super().__init__(config, **super_kwargs)
         self.vision_resampler = LlavaNextVideoPooler(config)
         self.post_init()
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
 
     @merge_with_config_defaults
     @can_return_tuple
@@ -282,8 +285,6 @@ class LlavaNextVideoModel(LlavaNextModel):
             hidden_states=image_outputs.hidden_states,
             attentions=image_outputs.attentions,
         )
-
-    get_video_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @merge_with_config_defaults
     @can_return_tuple

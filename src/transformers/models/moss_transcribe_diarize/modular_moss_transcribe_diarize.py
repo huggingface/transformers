@@ -27,7 +27,6 @@ from ...audio_utils import (
 from ...cache_utils import Cache
 from ...configuration_utils import SubConfigSpec
 from ...feature_extraction_utils import BatchFeature
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalEmbeddingOutput
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import ProcessingKwargs, Unpack, prepare_keyword_inputs, prepare_prompt_input
@@ -665,7 +664,8 @@ class MossTranscribeDiarizeCausalLMOutputWithPast(AudioFlamingo3CausalLMOutputWi
     """
 )
 class MossTranscribeDiarizeModel(AudioFlamingo3Model):
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
 
     @can_return_tuple
     @auto_docstring(

@@ -26,7 +26,6 @@ from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerationConfig, GenerationMixin, GenerationMode
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPastAndCrossAttentions,
@@ -610,6 +609,9 @@ class T5Gemma2TextEncoder(T5Gemma2PreTrainedModel):
 class T5Gemma2Encoder(T5Gemma2PreTrainedModel):
     config: T5Gemma2EncoderConfig
 
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
+
     def __init__(
         self,
         config: T5Gemma2EncoderConfig,
@@ -629,8 +631,6 @@ class T5Gemma2Encoder(T5Gemma2PreTrainedModel):
 
     def set_input_embeddings(self, new_embeddings):
         return self.text_model.set_input_embeddings(new_embeddings)
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @can_return_tuple
     @auto_docstring
@@ -948,6 +948,9 @@ class T5Gemma2ForConditionalGeneration(T5Gemma2PreTrainedModel, GenerationMixin)
     _tp_plan = {"lm_head.out_proj": "colwise_gather_output"}
     _pp_plan = {"lm_head.out_proj": (["hidden_states"], ["logits"])}
 
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
+
     def __init__(self, config: T5Gemma2Config):
         super().__init__(config)
 
@@ -975,8 +978,6 @@ class T5Gemma2ForConditionalGeneration(T5Gemma2PreTrainedModel, GenerationMixin)
 
     def get_decoder(self):
         return self.model.get_decoder()
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @can_return_tuple
     @auto_docstring

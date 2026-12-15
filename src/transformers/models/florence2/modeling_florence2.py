@@ -29,7 +29,6 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalEmbeddingOutput,
@@ -669,7 +668,8 @@ class Florence2PreTrainedModel(PreTrainedModel):
     """
 )
 class Florence2Model(Florence2PreTrainedModel):
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
 
     def __init__(self, config: Florence2Config):
         super().__init__(config)

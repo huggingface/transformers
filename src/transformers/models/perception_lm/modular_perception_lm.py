@@ -19,7 +19,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ...cache_utils import Cache
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalEmbeddingOutput
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -123,13 +123,14 @@ class PerceptionLMCausalLMOutputWithPast(LlavaCausalLMOutputWithPast):
 
 @auto_docstring
 class PerceptionLMModel(LlavaModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
+
     def __init__(self, config: PerceptionLMConfig):
         super().__init__(config)
         self.vision_tower = AutoModel.from_config(config.vision_config)
         self.multi_modal_projector = PerceptionLMMultiModalProjector(config)
         self.language_model = AutoModel.from_config(config.text_config)
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @can_return_tuple
     @auto_docstring(

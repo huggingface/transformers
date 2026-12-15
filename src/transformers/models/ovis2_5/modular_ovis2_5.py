@@ -24,7 +24,7 @@ from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD, PILImageResampling
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -534,6 +534,9 @@ class Ovis2_5VisionModel(Ovis2_5PreTrainedModel, MuseGlimmerVisionModel):
 
 @auto_docstring(custom_intro="The bare Ovis2.5 multimodal model, without the language modeling head.")
 class Ovis2_5Model(PerceptionLMModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
+
     def __init__(self, config: Ovis2_5Config):
         super().__init__(config)
         self.vision_tower = Ovis2_5VisionModel(config.vision_config)
@@ -541,8 +544,6 @@ class Ovis2_5Model(PerceptionLMModel):
             config.vision_config,
             config.text_config.hidden_size,
         )
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
 
     @accepts_precomputed_kwargs(modality="image")
     @can_return_tuple

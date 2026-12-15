@@ -26,7 +26,6 @@ from ...audio_utils import (
 )
 from ...feature_extraction_utils import BatchFeature
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import BaseModelOutput, MultimodalEmbeddingOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import ProcessingKwargs, Unpack, prepare_keyword_inputs, prepare_prompt_input
@@ -500,7 +499,8 @@ class FunAsrNanoMultiModalProjector(nn.Module):
     """
 )
 class FunAsrNanoModel(AudioFlamingo3Model):
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
 
     @can_return_tuple
     @auto_docstring(

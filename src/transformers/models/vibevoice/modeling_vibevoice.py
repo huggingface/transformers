@@ -28,7 +28,6 @@ import torch.nn.functional as F
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...integrations import use_kernel_forward_from_hub
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     MultimodalBaseModelOutputWithPast,
@@ -246,7 +245,8 @@ class VibeVoicePreTrainedModel(PreTrainedModel):
     """
 )
 class VibeVoiceModel(VibeVoicePreTrainedModel):
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
 
     def __init__(self, config: VibeVoiceConfig):
         super().__init__(config)

@@ -21,7 +21,6 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...modeling_layers import GenericForTokenClassification
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalEmbeddingOutput
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
@@ -244,7 +243,8 @@ class Qwen3ASRMultiModalProjector(VoxtralMultiModalProjector):
 
 
 class Qwen3ASRModel(AudioFlamingo3Model):
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
 
     @can_return_tuple
     @auto_docstring(

@@ -29,7 +29,6 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask, create_bidirectional_sliding_window_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import BaseModelOutput, MaskedLMOutput, MultimodalEmbeddingOutput
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -490,6 +489,9 @@ class NeoMMEPreTrainedModel(PreTrainedModel):
     """
 )
 class NeoMMEModel(NeoMMEPreTrainedModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: all items' rows in one tensor
+    _image_features_layout = "flat"
+
     def __init__(self, config: NeoMMEConfig):
         super().__init__(config)
         self.embed_tokens = NeoMMEEmbeddings(config)
@@ -506,8 +508,6 @@ class NeoMMEModel(NeoMMEPreTrainedModel):
         self.value_embedding_layers = {global_layers[0], global_layers[-1]}
         self.gradient_checkpointing = False
         self.post_init()
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("flat")
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects flattened image patches into the model hidden space.")

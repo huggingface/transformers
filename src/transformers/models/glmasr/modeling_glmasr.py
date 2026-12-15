@@ -25,7 +25,6 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     CausalLMOutputWithPast,
@@ -358,7 +357,8 @@ class GlmAsrModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class GlmAsrModel(GlmAsrPreTrainedModel):
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
     _tp_plan = None
     _pp_plan = None
     _keep_in_fp32_modules_strict = None

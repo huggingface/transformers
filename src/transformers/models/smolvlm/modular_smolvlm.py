@@ -21,7 +21,7 @@ from torch import nn
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationConfig
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import MultimodalEmbeddingOutput
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
@@ -107,6 +107,9 @@ class SmolVLMBaseModelOutputWithPast(Idefics3BaseModelOutputWithPast):
 
 
 class SmolVLMModel(Idefics3Model):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
+
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features: torch.Tensor
     ):
@@ -132,8 +135,6 @@ class SmolVLMModel(Idefics3Model):
 
     def inputs_merger(self):
         raise AttributeError("Not needed for SmolVLM")
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
 
     @can_return_tuple
     @auto_docstring(

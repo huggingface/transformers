@@ -32,7 +32,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
 from ...masking_utils import build_attention_mask_from_topk, create_causal_mask, create_compression_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeCausalLMOutputWithPast,
@@ -1187,7 +1187,8 @@ class MiniMaxM3VLCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
 
 @auto_docstring(custom_intro="MiniMax M3 VL backbone (vision + projector + text), without LM head.")
 class MiniMaxM3VLModel(MiniMaxM3VLPreTrainedModel):
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
     config: MiniMaxM3VLConfig
 
     def __init__(self, config: MiniMaxM3VLConfig):

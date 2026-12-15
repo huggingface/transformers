@@ -30,7 +30,7 @@ from ...integrations import use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -1119,6 +1119,11 @@ class InklingModel(InklingPreTrainedModel):
     accepts_loss_kwargs = False
     input_modalities = ("image", "text", "audio")
 
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
+
     def __init__(self, config: InklingConfig):
         super().__init__(config)
         self.vocab_size = config.text_config.vocab_size
@@ -1126,8 +1131,6 @@ class InklingModel(InklingPreTrainedModel):
         self.audio_tower = InklingAudioModel(config.audio_config)
         self.vision_tower = InklingVisionModel(config.vision_config)
         self.post_init()
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the vision model into language model space.")
@@ -1144,8 +1147,6 @@ class InklingModel(InklingPreTrainedModel):
             hidden_states=image_outputs.hidden_states,
             attentions=image_outputs.attentions,
         )
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects discretized dMel bin tokens into the language model space.")

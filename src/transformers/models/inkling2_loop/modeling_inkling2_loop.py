@@ -45,7 +45,7 @@ from ...masking_utils import (
     find_first_full_attention_index,
 )
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -1684,9 +1684,10 @@ class Inkling2LoopModel(Inkling2LoopPreTrainedModel):
     accepts_loss_kwargs = False
     input_modalities = ("image", "text")
 
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
 
     def __init__(self, config: Inkling2LoopConfig):
         super().__init__(config)

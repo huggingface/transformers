@@ -32,7 +32,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -928,7 +928,8 @@ class Step3p7ModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
 class Step3p7Model(Step3p7PreTrainedModel):
     base_model_prefix = "model"
 
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
     input_modalities = ("image", "text")
     config: Step3p7Config
 

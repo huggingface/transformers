@@ -31,7 +31,6 @@ from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -448,7 +447,8 @@ class OmniASRBaseModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class OmniASRModel(OmniASRPreTrainedModel):
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
     config: OmniASRConfig
     main_input_name = "input_ids"
     input_modalities = ("audio", "text")

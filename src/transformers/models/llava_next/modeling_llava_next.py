@@ -26,7 +26,7 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...image_processing_utils import select_best_resolution
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -229,6 +229,9 @@ class LlavaNextPreTrainedModel(PreTrainedModel):
 class LlavaNextModel(LlavaNextPreTrainedModel):
     base_model_prefix = "model"
 
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
+
     def __init__(self, config: LlavaNextConfig):
         super().__init__(config)
         self.vision_tower = AutoModel.from_config(config.vision_config)
@@ -307,8 +310,6 @@ class LlavaNextModel(LlavaNextPreTrainedModel):
             feature_lens.append(image_feature.size(0))
         feature_lens = torch.tensor(feature_lens, dtype=torch.long, device=image_features[0].device)
         return new_image_features, feature_lens
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
 
     @merge_with_config_defaults
     @can_return_tuple

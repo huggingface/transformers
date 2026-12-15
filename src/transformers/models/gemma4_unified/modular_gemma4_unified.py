@@ -26,7 +26,6 @@ from ...configuration_utils import PreTrainedConfig
 from ...image_processing_utils import BatchFeature
 from ...image_utils import PILImageResampling
 from ...masking_utils import create_causal_mask, create_masks_for_generate, create_sliding_window_causal_mask
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalEmbeddingOutput
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import ProcessingKwargs, Unpack
@@ -980,6 +979,9 @@ class Gemma4UnifiedModel(Gemma4Model):
     projected directly through the multimodal embedder (RMSNorm → Linear).
     """
 
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: the per-item tensors, zero-padded and stacked
+    _audio_features_layout = "padded"
+
     def __init__(self, config: Gemma4UnifiedConfig):
         super().__init__(config)
         del self.audio_tower
@@ -1075,8 +1077,6 @@ class Gemma4UnifiedModel(Gemma4Model):
             hidden_states=vision_outputs.hidden_states,
             attentions=vision_outputs.attentions,
         )
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("padded")
 
     @can_return_tuple
     @auto_docstring(

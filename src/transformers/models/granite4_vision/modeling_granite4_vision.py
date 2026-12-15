@@ -35,7 +35,7 @@ from ...image_processing_utils import select_best_resolution
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -748,7 +748,8 @@ def unpad_image(tensor, original_size):
 class Granite4VisionModel(Granite4VisionPreTrainedModel):
     base_model_prefix = "model"
 
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
     config: Granite4VisionConfig
 
     def __init__(self, config: Granite4VisionConfig):

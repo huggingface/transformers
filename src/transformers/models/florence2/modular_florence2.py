@@ -25,7 +25,6 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalEmbeddingOutput,
@@ -1340,6 +1339,9 @@ class Florence2PreTrainedModel(LlavaPreTrainedModel):
     """
 )
 class Florence2Model(LlavaModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
+
     def __init__(self, config: Florence2Config):
         super().__init__(config)
         self.vision_tower = Florence2VisionBackbone(config=config.vision_config)
@@ -1349,8 +1351,6 @@ class Florence2Model(LlavaModel):
             return self.language_model.get_encoder()
         else:
             return super().get_encoder(modality=modality)
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @can_return_tuple
     @auto_docstring(

@@ -33,7 +33,7 @@ from ...image_utils import (
     get_image_size,
 )
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import BaseModelOutputWithPooling, MultimodalEmbeddingOutput
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -402,6 +402,11 @@ class LlavaOnevisionPreTrainedModel(LlavaNextVideoPreTrainedModel):
 
 
 class LlavaOnevisionModel(LlavaNextVideoModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
+    # `pooler_output` of the deprecated `get_video_features` on `main`: the per-item tensors, stacked
+    _video_features_layout = "stacked"
+
     def __init__(self, config: LlavaOnevisionConfig):
         super().__init__(config)
         del self.vision_resampler
@@ -485,8 +490,6 @@ class LlavaOnevisionModel(LlavaNextVideoModel):
         image_features = image_features.view(batch_frames, -1, dim)
         return image_features
 
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
-
     @merge_with_config_defaults
     @can_return_tuple
     @select_hidden_states("vision_feature_layer")
@@ -566,8 +569,6 @@ class LlavaOnevisionModel(LlavaNextVideoModel):
             hidden_states=image_outputs.hidden_states,
             attentions=image_outputs.attentions,
         )
-
-    get_video_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @merge_with_config_defaults
     @can_return_tuple

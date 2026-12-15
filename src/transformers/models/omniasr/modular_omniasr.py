@@ -19,7 +19,6 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     MultimodalCausalLMOutputWithPast,
     MultimodalEmbeddingOutput,
@@ -237,11 +236,12 @@ class OmniASRModel(VoxtralModel):
     main_input_name = "input_ids"
     input_modalities = ("audio", "text")
 
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
+
     def __init__(self, config: OmniASRConfig):
         super().__init__(config)
         self.multi_modal_projector = nn.Linear(config.audio_config.hidden_size, config.text_config.hidden_size)
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
 
     @can_return_tuple
     @auto_docstring(custom_intro="Encode audio into embeddings that can be used by the language model.")

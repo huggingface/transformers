@@ -29,7 +29,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -115,7 +115,8 @@ class Phi3VModelOutputWithPast(MultimodalBaseModelOutputWithPast):
 class Phi3VModel(Phi3VPreTrainedModel):
     base_model_prefix = "model"
 
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
 
     def __init__(self, config: Phi3VConfig):
         super().__init__(config)
@@ -289,6 +290,8 @@ class Phi3VCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
 class Phi3VForConditionalGeneration(Phi3VPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
+    # The prefill runs again with the long RoPE factors, see `prepare_inputs_for_generation`
+    _reuses_mm_encoder_outputs = True
 
     def __init__(self, config: Phi3VConfig):
         super().__init__(config)

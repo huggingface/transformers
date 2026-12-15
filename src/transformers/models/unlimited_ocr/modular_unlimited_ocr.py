@@ -40,7 +40,6 @@ from ...masking_utils import (
     create_sliding_window_causal_mask,
     or_masks,
 )
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import MultiModalData, ProcessorMixin, Unpack
@@ -1196,6 +1195,9 @@ class UnlimitedOcrTextModel(DeepseekOcr2TextModel):
 class UnlimitedOcrModel(DeepseekOcr2Model):
     _keys_to_ignore_on_load_unexpected = {"lm_head"}  # unused and untied weight in original checkpoint
 
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
+
     def __init__(self, config: UnlimitedOcrConfig):
         super().__init__(config)
         self.multi_modal_projector = nn.Linear(
@@ -1204,8 +1206,6 @@ class UnlimitedOcrModel(DeepseekOcr2Model):
             config.text_config.hidden_size,
         )
         self.image_newline = nn.Parameter(torch.empty(config.text_config.hidden_size))
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
 
     def get_image_embeds(
         self,

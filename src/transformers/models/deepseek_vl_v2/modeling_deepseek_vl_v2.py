@@ -28,7 +28,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     MultimodalEmbeddingOutput,
     MultimodalMoeBaseModelOutputWithPast,
@@ -93,8 +93,8 @@ class DeepseekVLV2PreTrainedModel(PreTrainedModel):
 @auto_docstring
 class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
     base_model_prefix = "model"
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
 
     def __init__(self, config: DeepseekVLV2Config):
         super().__init__(config)

@@ -22,7 +22,6 @@ from torch import Tensor, broadcast_tensors
 from ... import initialization as init
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import MultimodalEmbeddingOutput
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import ProcessingKwargs, Unpack
@@ -250,6 +249,9 @@ class MusicFlamingoModelOutputWithPast(AudioFlamingo3ModelOutputWithPast):
 
 
 class MusicFlamingoModel(AudioFlamingo3Model):
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
+
     def __init__(self, config: MusicFlamingoConfig):
         super().__init__(config)
         self.rotary_emb = MusicFlamingoRotaryEmbedding(config)
@@ -317,8 +319,6 @@ class MusicFlamingoModel(AudioFlamingo3Model):
 
         # Compute timestamps
         return window_indices.unsqueeze(1) * max_post_length * audio_embed_frame_step + frame_offsets
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
 
     @can_return_tuple
     @auto_docstring(

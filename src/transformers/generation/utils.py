@@ -553,6 +553,8 @@ class GenerationMixin(ContinuousMixin):
 
     # Should be overwritten by models that can generate non-text output
     output_modalities = ("text",)
+    # Whether decoding can run the prefill again, and so needs the pre-encoded multimodal features after it
+    _reuses_mm_encoder_outputs = False
 
     def adjust_generation_fn(
         self: "GenerativePreTrainedModel",
@@ -3009,7 +3011,7 @@ class GenerationMixin(ContinuousMixin):
 
         # 9. Call generation mode
         # Our own dict of pre-encoded features, as `_prefill` empties it once they are consumed
-        if model_kwargs.get("mm_encoder_outputs") is not None:
+        if isinstance(model_kwargs.get("mm_encoder_outputs"), dict):
             model_kwargs["mm_encoder_outputs"] = dict(model_kwargs["mm_encoder_outputs"])
 
         result = decoding_method(
@@ -4437,9 +4439,13 @@ class GenerationMixin(ContinuousMixin):
 
         # Decoding with a cache never reads the pre-encoded multimodal features again, so free them: empty the dict, as
         # the frames of `generate` hold it too. Assistants call `generate` several times on the same kwargs and keep them
-        if model_kwargs.get("use_cache", True) and not generation_config.is_assistant:
+        if (
+            model_kwargs.get("use_cache", True)
+            and not generation_config.is_assistant
+            and not self._reuses_mm_encoder_outputs
+        ):
             mm_encoder_outputs = model_kwargs.pop("mm_encoder_outputs", None)
-            if mm_encoder_outputs is not None:
+            if isinstance(mm_encoder_outputs, dict):
                 mm_encoder_outputs.clear()
 
         # Latest outputs contain next token logits

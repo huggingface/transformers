@@ -25,7 +25,7 @@ from ... import initialization as init
 from ...activations import gelu_pytorch_tanh
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...generation import GenerationMixin
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -533,6 +533,11 @@ class MiniCPMV4_6PreTrainedModel(PreTrainedModel):
 
 
 class MiniCPMV4_6Model(Lfm2VlModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
+    # `pooler_output` of the deprecated `get_video_features` on `main`: a list of per-item tensors
+    _video_features_layout = "list"
+
     def __init__(self, config: MiniCPMV4_6Config):
         super().__init__(config)
         del self.multi_modal_projector
@@ -541,8 +546,6 @@ class MiniCPMV4_6Model(Lfm2VlModel):
         self.merger = MiniCPMV4_6Merger(config)
         self.language_model = AutoModel.from_config(config.text_config)
         self.post_init()
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
 
     @can_return_tuple
     @auto_docstring(custom_intro="Extract image features: vision encoder, insert merger, then MLP merger.")
@@ -582,8 +585,6 @@ class MiniCPMV4_6Model(Lfm2VlModel):
             hidden_states=vision_output.hidden_states,
             attentions=vision_output.attentions,
         )
-
-    get_video_features = DeprecatedMultimodalFeaturesGetter("list")
 
     @can_return_tuple
     @auto_docstring(

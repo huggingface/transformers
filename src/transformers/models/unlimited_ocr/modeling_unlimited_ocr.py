@@ -40,7 +40,7 @@ from ...masking_utils import (
     or_masks,
 )
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -1808,7 +1808,8 @@ class UnlimitedOcrTextModel(UnlimitedOcrTextPreTrainedModel):
 class UnlimitedOcrModel(UnlimitedOcrPreTrainedModel):
     base_model_prefix = "model"
 
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
     _keys_to_ignore_on_load_unexpected = {"lm_head"}  # unused and untied weight in original checkpoint
 
     def __init__(self, config: UnlimitedOcrConfig):

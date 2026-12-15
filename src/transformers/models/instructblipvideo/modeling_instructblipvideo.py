@@ -31,7 +31,7 @@ from ...activations import ACT2FN
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPastAndCrossAttentions,
@@ -1048,8 +1048,10 @@ class InstructBlipVideoForConditionalGeneration(InstructBlipVideoPreTrainedModel
     _can_compile_fullgraph = True
     _keep_in_fp32_modules = ["query_tokens"]  # TODO @ArthurZucker I don't know why this is required for FP8
 
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
-    get_video_features = DeprecatedMultimodalFeaturesGetter("stacked")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
+    # `pooler_output` of the deprecated `get_video_features` on `main`: the per-item tensors, stacked
+    _video_features_layout = "stacked"
 
     def __init__(self, config: InstructBlipVideoConfig):
         super().__init__(config)

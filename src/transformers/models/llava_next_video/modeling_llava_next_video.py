@@ -30,7 +30,7 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...image_processing_utils import select_best_resolution
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -265,10 +265,10 @@ def unpad_image(tensor, original_size):
 )
 class LlavaNextVideoModel(LlavaNextVideoPreTrainedModel):
     base_model_prefix = "model"
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
-
-    get_video_features = DeprecatedMultimodalFeaturesGetter("stacked")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
+    # `pooler_output` of the deprecated `get_video_features` on `main`: the per-item tensors, stacked
+    _video_features_layout = "stacked"
 
     def __init__(
         self,

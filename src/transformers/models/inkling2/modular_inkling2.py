@@ -37,7 +37,7 @@ from ...masking_utils import (
     find_first_full_attention_index,
 )
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -1466,12 +1466,13 @@ class Inkling2VisionModel(Inkling2PreTrainedModel):
 class Inkling2Model(InklingModel):
     input_modalities = ("image", "text")
 
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
+
     def __init__(self, config: Inkling2Config):
         super().__init__(config)
         del self.audio_tower
         del self.vocab_size
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
 
     @can_return_tuple
     @auto_docstring(custom_intro="Encodes images into language model embeddings, one per image token.")

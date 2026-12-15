@@ -34,7 +34,7 @@ from ...integrations import use_experts_implementation, use_kernel_forward_from_
 from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -962,7 +962,8 @@ class MistralLarge4MultiModalProjector(nn.Module):
     """
 )
 class MistralLarge4Model(MistralLarge4PreTrainedModel):
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
 
     def __init__(self, config: MistralLarge4Config):
         super().__init__(config)

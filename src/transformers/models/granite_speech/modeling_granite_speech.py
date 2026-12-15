@@ -22,7 +22,6 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -335,14 +334,15 @@ class GraniteSpeechCTCEncoder(GraniteSpeechPreTrainedModel):
     """
 )
 class GraniteSpeechModel(GraniteSpeechPreTrainedModel):
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: the per-item tensors, zero-padded and stacked
+    _audio_features_layout = "padded"
+
     def __init__(self, config: GraniteSpeechConfig):
         super().__init__(config)
         self.encoder = GraniteSpeechCTCEncoder(config.encoder_config)
         self.projector = GraniteSpeechEncoderProjector(config)
         self.language_model = AutoModel.from_config(config.text_config)
         self.post_init()
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("padded")
 
     @can_return_tuple
     @auto_docstring

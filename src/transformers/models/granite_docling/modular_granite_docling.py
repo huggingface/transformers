@@ -37,7 +37,7 @@ from ...image_utils import (
     make_nested_list_of_images,
 )
 from ...masking_utils import create_causal_mask
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -1082,6 +1082,9 @@ class GraniteDoclingVisionModel(Idefics3VisionTransformer):
     """
 )
 class GraniteDoclingModel(Idefics3Model):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
+
     def __init__(self, config: GraniteDoclingConfig):
         GraniteDoclingPreTrainedModel.__init__(self, config)
         self.padding_idx = self.config.text_config.pad_token_id
@@ -1127,8 +1130,6 @@ class GraniteDoclingModel(Idefics3Model):
             f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}",
         )
         return special_image_mask.to(inputs_embeds.device)
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
 
     @can_return_tuple
     @auto_docstring

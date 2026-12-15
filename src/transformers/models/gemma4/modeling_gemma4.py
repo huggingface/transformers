@@ -45,7 +45,7 @@ from ...masking_utils import (
 )
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -2223,9 +2223,10 @@ class Gemma4Model(Gemma4PreTrainedModel):
     accepts_loss_kwargs = False
     _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
 
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("padded")
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: the per-item tensors, zero-padded and stacked
+    _audio_features_layout = "padded"
 
     def __init__(self, config: Gemma4Config):
         super().__init__(config)

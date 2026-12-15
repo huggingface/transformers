@@ -24,7 +24,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, MultimodalEmbeddingOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -451,6 +451,9 @@ class InternVLModelOutputWithPast(LlavaModelOutputWithPast):
 
 
 class InternVLModel(LlavaModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
+
     def pixel_shuffle(self, vision_features: torch.Tensor, scale_factor: float = 0.5):
         """Perform pixel shuffle downsampling on vision features.
 
@@ -485,8 +488,6 @@ class InternVLModel(LlavaModel):
         vision_features = vision_features.permute(0, 2, 1, 3).contiguous()
 
         return vision_features
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     @merge_with_config_defaults
     @can_return_tuple

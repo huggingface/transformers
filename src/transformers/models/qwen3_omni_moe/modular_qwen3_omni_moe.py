@@ -33,7 +33,6 @@ from ...generation import GenerationMixin
 from ...image_utils import ImageInput
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -1164,6 +1163,9 @@ class Qwen3OmniMoeThinkerModel(Qwen2_5OmniThinkerModel):
         "router_logits": OutputRecorder(Qwen3OmniMoeThinkerTextTopKRouter, index=0),
     }
 
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
+
     def get_video_embeds(
         self,
         pixel_values_videos: torch.Tensor,
@@ -1197,8 +1199,6 @@ class Qwen3OmniMoeThinkerModel(Qwen2_5OmniThinkerModel):
             attentions=vision_outputs.attentions,
             deepstack_features=vision_outputs.deepstack_features,
         )
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
 
     @accepts_precomputed_kwargs(modality="audio")
     @can_return_tuple

@@ -33,7 +33,6 @@ from ...masking_utils import (
 )
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
@@ -835,14 +834,15 @@ class DiffusionGemmaEncoderTextModel(DiffusionGemmaPreTrainedModel):
     """
 )
 class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
-
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
     _can_record_outputs = {
         "router_logits": OutputRecorder(DiffusionGemmaTextRouter, index=0),
         "hidden_states": DiffusionGemmaEncoderTextLayer,
         "attentions": DiffusionGemmaEncoderTextAttention,
     }
+
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
 
     def __init__(self, config: DiffusionGemmaConfig):
         DiffusionGemmaPreTrainedModel.__init__(config)

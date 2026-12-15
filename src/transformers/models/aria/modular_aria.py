@@ -34,7 +34,6 @@ from ...image_utils import (
 )
 from ...integrations import use_experts_implementation
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalEmbeddingOutput,
@@ -798,6 +797,9 @@ class AriaModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
 
 
 class AriaModel(LlavaModel):
+    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
+    _image_features_layout = "stacked"
+
     def __init__(self, config: AriaConfig):
         super().__init__(config)
         self.multi_modal_projector = AriaProjector(config)
@@ -817,8 +819,6 @@ class AriaModel(LlavaModel):
             step=self.vision_tower.config.patch_size,
         )
         return (patches_subgrid.sum(dim=(-1, -2)) > 0).bool()
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("stacked")
 
     def get_image_embeds(
         self,

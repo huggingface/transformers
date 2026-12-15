@@ -35,7 +35,7 @@ from ...masking_utils import (
     create_compression_mask,
     create_sliding_window_causal_mask,
 )
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter, merge_mm_encoder_outputs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -990,14 +990,17 @@ class Dots3NoteModel(Dots3NotePreTrainedModel, InklingModel):
     config: Dots3NoteConfig
     input_modalities = ("image", "video", "audio", "text")
 
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
+    _image_features_layout = "tuple"
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
+    _audio_features_layout = "flat"
+
     def __init__(self, config: Dots3NoteConfig):
         Dots3NotePreTrainedModel.__init__(self, config)
         self.language_model = Dots3NoteTextModel(config.text_config)
         self.vision_tower = Dots3NoteVisionModel(config.vision_config)
         self.audio_tower = Dots3NoteAudioModel(config.audio_config)
         self.post_init()
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("tuple")
 
     @accepts_precomputed_kwargs(modality="image")
     @can_return_tuple
@@ -1034,8 +1037,6 @@ class Dots3NoteModel(Dots3NotePreTrainedModel, InklingModel):
         **kwargs,
     ) -> MultimodalEmbeddingOutput:
         return self.get_image_embeds(pixel_values_videos, video_grid_thw, return_dict=True, **kwargs)
-
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("flat")
 
     @can_return_tuple
     @auto_docstring

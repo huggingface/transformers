@@ -28,7 +28,6 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -132,7 +131,8 @@ class GraniteSpeechPlusModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class GraniteSpeechPlusModel(GraniteSpeechPlusPreTrainedModel):
-    get_audio_features = DeprecatedMultimodalFeaturesGetter("padded")
+    # `pooler_output` of the deprecated `get_audio_features` on `main`: the per-item tensors, zero-padded and stacked
+    _audio_features_layout = "padded"
 
     def __init__(self, config: GraniteSpeechPlusConfig):
         super().__init__(config)

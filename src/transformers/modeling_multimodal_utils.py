@@ -56,33 +56,38 @@ def _is_head_of_getter(model, name: str) -> bool:
     )
 
 
+LEGACY_FEATURES_LAYOUTS = ("tuple", "list", "flat", "stacked", "padded")
+
+
 class DeprecatedMultimodalFeaturesGetter:
     """
     `get_{modality}_features`, the deprecated name of `get_{modality}_embeds`: warns, and returns the output of
     `get_{modality}_embeds` with the `pooler_output` `get_{modality}_features` returned. It only exists where
     `get_{modality}_embeds` does, and a model with a head gets the one of its base model.
 
-    Args:
-        layout (`str`, *optional*, defaults to `"tuple"`):
-            The `pooler_output` of `get_{modality}_features` on this model: `"tuple"` or `"list"` of each item's
-            `(num_item_tokens, hidden_size)` rows, `"flat"` (`embeds`), `"stacked"` (`(num_items, num_item_tokens,
-            hidden_size)`), or `"padded"` (the same, padded with zeros to the longest item). Deepstack features are
-            split per item like `pooler_output`.
+    A model gives the layout of that `pooler_output` as `_{modality}_features_layout`: `"tuple"` (the default) or
+    `"list"` of each item's `(num_item_tokens, hidden_size)` rows, `"flat"` (`embeds`), `"stacked"` (`(num_items,
+    num_item_tokens, hidden_size)`), or `"padded"` (the same, padded with zeros to the longest item); `None` for no
+    deprecated alias. Deepstack features are split per item like `pooler_output`.
     """
-
-    def __init__(self, layout: str = "tuple"):
-        self.layout = layout
 
     def __set_name__(self, owner, name):
         self.name = self.__name__ = name
         self.embeds_name = name.replace("_features", "_embeds")
+        self.layout_name = f"_{name.removeprefix('get_')}_layout"
 
     def __get__(self, model, owner=None):
         if model is None:
             return self
-        base_model = model.base_model
         if _is_head_of_getter(model, self.embeds_name):
-            return getattr(base_model, self.name)
+            return getattr(model.base_model, self.name)
+        layout = getattr(model, self.layout_name, "tuple")
+        if layout is None:
+            raise AttributeError(f"`{owner.__name__}` has no `{self.name}`")
+        if layout not in LEGACY_FEATURES_LAYOUTS:
+            raise ValueError(
+                f"`{self.layout_name}` must be one of {LEGACY_FEATURES_LAYOUTS} or `None`, got {layout!r}"
+            )
         get_embeds = getattr(model, self.embeds_name)
 
         @functools.wraps(get_embeds)
@@ -97,13 +102,13 @@ class DeprecatedMultimodalFeaturesGetter:
             outputs = copy.copy(outputs)
             num_tokens = outputs.num_tokens.tolist()
             items = outputs.embeds.split(num_tokens)
-            if self.layout == "list":
+            if layout == "list":
                 pooler_output = list(items)
-            elif self.layout == "flat":
+            elif layout == "flat":
                 pooler_output = outputs.embeds
-            elif self.layout == "stacked":
+            elif layout == "stacked":
                 pooler_output = torch.stack(items)
-            elif self.layout == "padded":
+            elif layout == "padded":
                 pooler_output = torch.nn.utils.rnn.pad_sequence(items, batch_first=True)
             else:
                 pooler_output = items
@@ -126,8 +131,7 @@ class MultimodalMixin:
     get_video_embeds = BaseModelMethod()
     get_audio_embeds = BaseModelMethod()
 
-    # TODO (v5.40): remove these with the models' own `get_{modality}_features = DeprecatedMultimodalFeaturesGetter(...)`
-    # lines, and the lines keeping them off the PE models
+    # TODO (v5.40): remove these with the models' `_{modality}_features_layout` attributes
     get_image_features = DeprecatedMultimodalFeaturesGetter()
     get_video_features = DeprecatedMultimodalFeaturesGetter()
     get_audio_features = DeprecatedMultimodalFeaturesGetter()

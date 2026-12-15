@@ -27,7 +27,6 @@ from ...image_transforms import divide_to_patches, group_images_by_shape, reorde
 from ...image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, ImageInput, PILImageResampling, SizeDict
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_multimodal_utils import DeprecatedMultimodalFeaturesGetter
 from ...modeling_outputs import (
     BaseModelOutput,
     MoeModelOutputWithPast,
@@ -1060,6 +1059,9 @@ class Step3p7Model(DeepseekOcr2Model):
     input_modalities = ("image", "text")
     config: Step3p7Config
 
+    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
+    _image_features_layout = "list"
+
     def __init__(self, config: Step3p7Config):
         Step3p7PreTrainedModel.__init__(self, config)
         self.vision_model = Step3p7VisionModel(config.vision_config)
@@ -1072,8 +1074,6 @@ class Step3p7Model(DeepseekOcr2Model):
         )
         self.image_placeholder_token_id = config.image_token_id
         self.post_init()
-
-    get_image_features = DeprecatedMultimodalFeaturesGetter("list")
 
     @can_return_tuple
     @auto_docstring
