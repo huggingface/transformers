@@ -93,6 +93,11 @@ if is_torch_distributed_available():
 # ---------------------------------------------------------------------------
 
 
+_ALL_REDUCE_HUB_KERNELS = {
+    "flashinfer": "kernels-community/flashinfer-mnnvl",
+}
+
+
 def _build_all_reduce_kernel(impl: str, process_group, *, model: nn.Module):
     """Build the fast TP all-reduce kernel for impl, or return None to keep the default torch.distributed path."""
     if impl == "nccl" or not torch.cuda.is_available():
@@ -100,12 +105,14 @@ def _build_all_reduce_kernel(impl: str, process_group, *, model: nn.Module):
     if impl == "symm_mem":
         return SymmMemAllReduce(process_group)
 
+    impl = _ALL_REDUCE_HUB_KERNELS.get(impl, impl)
+
     from ..integrations.hub_kernels import get_kernel, is_kernel
 
     if not is_kernel(impl):
         raise ValueError(
-            f"Unknown tp_all_reduce_implementation {impl!r}. Expected 'nccl', 'symm_mem', or a Hub kernel repo "
-            "like 'kernels-community/<repo>[@rev][:AttrName]'."
+            f"Unknown tp_all_reduce_implementation {impl!r}. Expected 'nccl', 'symm_mem', 'flashinfer', or a Hub "
+            "kernel repo like 'kernels-community/<repo>[@rev][:AttrName]'."
         )
     repo_with_rev, _, attr = impl.partition(":")
     repo_id, _, rev = repo_with_rev.partition("@")

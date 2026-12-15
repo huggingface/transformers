@@ -351,6 +351,14 @@ class TestCommsManager(TestCasePlus):
             assert isinstance(kernel, FakeKernel)
             mgr.destroy()
 
+            # Built-in Hub kernel alias ("flashinfer" -> "kernels-community/flashinfer-mnnvl")
+            mock_get.reset_mock()
+            configure("flashinfer")
+            mock_get.assert_called_once_with("kernels-community/flashinfer-mnnvl", revision=None, version=1)
+            (kernel,) = mgr._get_fast_kernels("all_reduce_forward", tp_group)
+            assert isinstance(kernel, FakeKernel)
+            mgr.destroy()
+
             # Invalid spec -> ValueError
             with self.assertRaises(ValueError):
                 configure("not-a-repo")
