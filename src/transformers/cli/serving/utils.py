@@ -1434,6 +1434,9 @@ class BaseHandler:
 
         for message in messages:
             parsed = {"role": message["role"], "content": []}
+            for field in _REASONING_FIELDS:
+                if message.get(field) is not None:
+                    parsed[field] = message[field]
 
             # Parse function.arguments back to a dict — chat templates iterate it as a mapping.
             if message.get("tool_calls"):
