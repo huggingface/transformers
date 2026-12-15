@@ -491,6 +491,7 @@ class ContinuousBatchingIOs:
         self.input_ids[: len(input_ids)] = to_tensor(input_ids)
         self.position_ids[: len(position_ids)] = to_tensor(position_ids)
         self.cumulative_seqlens_q[: len(cumulative_seqlens_q)] = to_tensor(cumulative_seqlens_q)
+        self.logits_indices[: len(logits_indices)] = to_tensor(logits_indices)
         if self.cumulative_seqlens_q_cpu is not None:
             self.cumulative_seqlens_q_cpu = torch.tensor(cumulative_seqlens_q, dtype=torch.int32)
 

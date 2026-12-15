@@ -40,10 +40,11 @@ def packed_gated_delta_rule_forward(
     """
     max_length_q = kwargs.get("max_length_q", 0)
     cu_seq_lens_q, cu_seq_lens_q_cpu = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_q_cpu")
-    read_index, write_index = kwargs.get("read_index"), kwargs.get("write_index")
     recurrent_state = (
         cache.get_recurrent_state(layer_idx, state_idx=state_idx, kwargs=kwargs) if cache is not None else None
     )
+    # For CB, the read and write indices are selected when `get_recurrent_state` is called, so this must come after
+    read_index, write_index = kwargs.get("read_index"), kwargs.get("write_index")
 
     if cu_seq_lens_q is None:
         raise ValueError("`cu_seq_lens_q` is required for the packed-sequence gated delta rule.")
