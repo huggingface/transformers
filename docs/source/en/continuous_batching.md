@@ -410,6 +410,13 @@ cb_config = ContinuousBatchingConfig(
 )
 ```
 
+Cached blocks hold keys and values computed with the weights at the time. If you update the weights in place while the manager runs, for example in an RL training loop, pass `reset_prefix_cache=True` to [`~ContinuousBatchingManager.pause`]. The prefix cache is reset when the pause ends, so requests scheduled afterwards don't reuse blocks computed with the old weights. Requests already in flight keep their cache.
+
+```py
+with manager.pause(reset_prefix_cache=True):
+    optimizer.step()
+```
+
 ## Choose an attention backend
 
 Continuous batching supports FlashAttention, SDPA, and `"paged|eager"`. Set `attn_implementation` when you load the model.
