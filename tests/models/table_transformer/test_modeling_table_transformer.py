@@ -567,3 +567,35 @@ class TableTransformerModelIntegrationTests(unittest.TestCase):
 
         expected_boxes = torch.tensor(expected_boxes_data, device=torch_device)
         torch.testing.assert_close(outputs.pred_boxes[0, :3, :3], expected_boxes, rtol=1e-3, atol=1e-3)
+
+    def test_table_structure_recognition_v1_1(self):
+        # The v1.1 checkpoints store `size={"longest_edge": 800}` in their preprocessor config
+        checkpoint = "microsoft/table-transformer-structure-recognition-v1.1-all"
+        image_processor = AutoImageProcessor.from_pretrained(checkpoint)
+        model = TableTransformerForObjectDetection.from_pretrained(checkpoint)
+        model.to(torch_device)
+
+        file_path = hf_hub_download(repo_id="nielsr/example-pdf", repo_type="dataset", filename="table.jpg")
+        image = Image.open(file_path).convert("RGB")
+        inputs = image_processor(image, return_tensors="pt").to(torch_device)
+        # the longest edge (935 px) is scaled to 800, keeping the aspect ratio
+        self.assertEqual(inputs["pixel_values"].shape, (1, 3, 219, 800))
+
+        # forward pass
+        with torch.no_grad():
+            outputs = model(**inputs)
+
+        expected_shape = (1, 125, 7)
+        self.assertEqual(outputs.logits.shape, expected_shape)
+
+        expected_logits_data = Expectations({
+            (None, None): [[-12.6744, -9.5336, -6.0093], [-17.5160, -13.0446, -6.4241], [-17.4904, -7.1713, -10.7411]],
+        }).get_expectation()  # fmt: skip
+        expected_logits = torch.tensor(expected_logits_data, device=torch_device)
+        torch.testing.assert_close(outputs.logits[0, :3, :3], expected_logits, rtol=1e-4, atol=1e-4)
+
+        expected_boxes_data = Expectations({
+            (None, None): [[0.4980, 0.5453, 0.9857], [0.4984, 0.2308, 0.9823], [0.2626, 0.3981, 0.1332]],
+        }).get_expectation()  # fmt: skip
+        expected_boxes = torch.tensor(expected_boxes_data, device=torch_device)
+        torch.testing.assert_close(outputs.pred_boxes[0, :3, :3], expected_boxes, rtol=1e-3, atol=1e-3)
