@@ -21,7 +21,7 @@ from packaging import version
 from parameterized import parameterized
 
 from transformers import set_seed
-from transformers.generation.configuration_utils import ALL_CACHE_IMPLEMENTATIONS
+from transformers.generation.configuration_utils import ALL_CACHE_IMPLEMENTATIONS, CompileConfig
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import prepare_compression_groups
 from transformers.testing_utils import (
     CaptureStderr,
@@ -367,6 +367,25 @@ class CacheTest(unittest.TestCase):
         self.assertFalse(layers[2].is_sliding)
         self.assertIsInstance(layers[3], StaticSlidingWindowLayer)
         self.assertEqual(layers[3].max_cache_len, 48)
+
+    def test_cache_keeps_dynamic_on_backends_failing_with_dynamic_true(self):
+        """
+        Regression test: a layer override setting `dynamic=True` used to reach backends that fail with it, so compiling
+        failed on TPU. No layer override may set it for those backends.
+        """
+
+        class ForceDynamicLayer(StaticLayer):
+            def restrict_compile_config(self, compile_config, warnings=True):
+                compile_config.dynamic = True
+                return compile_config
+
+        cache = Cache(layers=[ForceDynamicLayer(max_cache_len=16)])
+        for backend in ("tpu", "neuron"):
+            for dynamic in (False, None):
+                compile_config = cache.restrict_compile_config(CompileConfig(backend=backend, dynamic=dynamic))
+                self.assertIs(compile_config.dynamic, dynamic)
+        compile_config = cache.restrict_compile_config(CompileConfig(dynamic=False))
+        self.assertTrue(compile_config.dynamic)
 
     @require_torch_accelerator
     def test_offloaded_cache_prefetches_across_linear_attention_layers(self):

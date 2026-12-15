@@ -16,6 +16,7 @@
 import copy
 import json
 import os
+import types
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -1688,6 +1689,25 @@ class CompileConfig:
     _compile_all_devices = None
     # We override some fields by default if the model's Cache does not support them - this allows to skip it
     _allow_overrides: bool = True
+
+    @property
+    def _accepts_dynamic_true(self) -> bool:
+        # The TPU and Neuron backends fail with `torch.compile(..., dynamic=True)`
+        backends = ("tpu", "neuron")
+        if isinstance(self.backend, str):
+            return self.backend not in backends
+        from torch._dynamo import list_backends, lookup_backend
+
+        registered = list_backends(exclude_tags=())
+        for name in backends:
+            if name in registered:
+                backend = lookup_backend(name)
+                # `generate` deep-copies the config, which copies a backend object but not a function
+                if self.backend is backend or (
+                    not isinstance(backend, types.FunctionType) and type(self.backend) is type(backend)
+                ):
+                    return False
+        return True
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this instance to a Python dictionary."""

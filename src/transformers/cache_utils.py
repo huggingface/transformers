@@ -746,7 +746,7 @@ class StaticSlidingWindowLayer(StaticLayer):
 
     def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
         # It can be None, which is valid, so checking is False
-        if compile_config.dynamic is False:
+        if compile_config.dynamic is False and compile_config._accepts_dynamic_true:
             if warnings:
                 logger.warning(
                     f"{self.__class__.__name__} will re-compile every forward with `dynamic=False`. We overrode the compile_config with "
@@ -2180,9 +2180,17 @@ class Cache:
         """
         Update the `compile_config` by overwriting any arguments that are incompatible with the current Cache object.
         """
+        dynamic = compile_config.dynamic
         for layer in self.layers:
             if hasattr(layer, "restrict_compile_config"):
                 compile_config = layer.restrict_compile_config(compile_config, warnings)
+        # Whatever the layers ask for, `dynamic=True` must not reach a backend that fails with it
+        if compile_config.dynamic is True and dynamic is not True and not compile_config._accepts_dynamic_true:
+            compile_config.dynamic = dynamic
+            if warnings:
+                logger.warning(
+                    f"The `{compile_config.backend}` backend does not support `dynamic=True`: we kept `dynamic={dynamic}`"
+                )
         return compile_config
 
     @property
