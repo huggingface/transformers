@@ -58,29 +58,8 @@ class PI0ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         return {"state_mean": [1.0] * 8, "state_std": [2.0] * 8, "chunk_size": 10}
 
     # Override as PI0 needs images to be an explicitly nested batch
-    def prepare_images_inputs(
-        self,
-        batch_size: int | None = None,
-        min_resolution: int | None = None,
-        max_resolution: int | None = None,
-        num_channels: int = 3,
-        size_divisor: int | None = None,
-        numpify: bool = False,
-        torchify: bool = False,
-        size: list[int] | None = None,
-        nested: bool = True,
-    ):
-        return super().prepare_images_inputs(
-            batch_size=batch_size,
-            min_resolution=min_resolution,
-            max_resolution=max_resolution,
-            num_channels=num_channels,
-            size_divisor=size_divisor,
-            numpify=numpify,
-            torchify=torchify,
-            size=size,
-            nested=True,
-        )
+    def prepare_images_inputs(self, *args, nested: bool = True, **kwargs):
+        return super().prepare_images_inputs(*args, **kwargs, nested=True)
 
     def test_subprocessor_defaults_1_images(self):
         image_processor = self.get_component("image_processor")
