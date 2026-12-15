@@ -226,6 +226,10 @@ class PPDocLayoutV4ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCa
                     torch.testing.assert_close(result / upper_bound, reference, rtol=0, atol=1e-6)
 
     def test_non_rgb_images_are_converted_to_rgb_by_default(self):
+        """
+        Non-RGB PIL images ("1", "P", "LA", "RGBA", "CMYK") are converted to RGB by default, as the Hub preprocessor
+        configs leave `do_convert_rgb` unset. See https://github.com/huggingface/transformers/pull/51958
+        """
         image = Image.fromarray(np.random.default_rng(0).integers(0, 256, (30, 20, 3), dtype=np.uint8))
         for image_processing_class in self.image_processing_classes.values():
             image_processor = image_processing_class(**self.image_processor_dict)
