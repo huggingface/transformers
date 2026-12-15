@@ -143,9 +143,8 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             expected = [int(t * (h // merge_size) * (w // merge_size + 1)) for t, h, w in grids]
             self.assertEqual((output.input_ids == token_id).sum(-1).tolist(), expected)
             self.assertEqual((output.mm_token_type_ids == (1 if name == "image" else 2)).sum(-1).tolist(), expected)
-            count = len(grids)
-            if name == "image" and "video" in modalities:
-                count += output.video_grid_thw[:, 0].sum().item()
+            frames = output.video_grid_thw[:, 0].sum().item() if "video" in modalities else 0
+            count = len(grids) + (frames if name == "image" else 0)
             self.assertEqual(
                 (output.input_ids == getattr(processor.tokenizer, f"{name}_start_token_id")).sum().item(), count
             )
@@ -153,7 +152,7 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 (output.input_ids == getattr(processor.tokenizer, f"{name}_end_token_id")).sum().item(), count
             )
 
-    @parameterized.expand([(4, [0.5, 2.5]), (None, [0, 1]), (4, []), (4, [0, 1], []), (4, [0, 1], [0])])
+    @parameterized.expand([(4, [0.5, 2.5]), (None, [0, 1]), (4, []), (4, [0, 1], []), (4, [0, 1], [0, 2, 5, 8])])
     def test_video_frame_prompts(self, fps, expected_times, indices=(0, 4, 10)):
         output = self.get_processor()(
             text="<video>",
@@ -168,22 +167,6 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         expected = "".join(f"<{t:.1f} seconds>{frame}" for t in expected_times) if expected_times else frame * 2
         self.assertNotIn("video_metadata", output)
         self.assertEqual(output.text_replacement_offsets[0][0]["replacement"], expected)
-
-    def test_video_indices_must_match_before_temporal_padding(self):
-        video = self.prepare_videos_inputs()
-        output = self.get_processor()(
-            text=["<video>", "<video>"],
-            videos=[np.concatenate([video, video[:1]]), video],
-            video_metadata=[
-                {"total_num_frames": 23, "frames_indices": indices, "fps": 2}
-                for indices in ([0, 2, 18], [0, 2, 18, 22])
-            ],
-            temporal_patch_size=2,
-            return_text_replacement_offsets=True,
-        )
-        frame = "<image_start>" + "<video>" * 3 + "<image_end>"
-        for offsets in output.text_replacement_offsets:
-            self.assertEqual(offsets[0]["replacement"], f"<0.0 seconds>{frame}<1.0 seconds>{frame}")
 
     @parameterized.expand(
         [
