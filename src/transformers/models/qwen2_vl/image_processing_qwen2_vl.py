@@ -18,7 +18,6 @@
 # limitations under the License.
 """Image processor class for Qwen2-VL."""
 
-import itertools
 import math
 import warnings
 from collections.abc import Iterable
@@ -38,63 +37,6 @@ from ...image_utils import (
 )
 from ...processing_utils import ImagesKwargs, Unpack
 from ...utils import TensorType, auto_docstring
-
-
-_KEEP = {  # ops that return "the same data", so metadata is still valid
-    torch.Tensor.to,
-    torch.Tensor.cuda,
-    torch.Tensor.cpu,
-    torch.Tensor.pin_memory,
-    torch.Tensor.clone,
-    torch.Tensor.detach,
-    torch.Tensor.contiguous,
-}
-
-
-class Jagged(torch.Tensor):
-    """values: (total, *feat); offsets: (B+1,) int64 with offsets[0] == 0."""
-
-    @staticmethod
-    def __new__(cls, values, offsets=None):
-        if offsets is None:  # if values is a list of tensors
-            items = values
-            values = torch.cat(items, 0)
-            offsets = torch.tensor([0, *itertools.accumulate(t.shape[0] for t in items)], device=values.device)
-        t = values.as_subclass(cls)
-        t.offsets = offsets
-        return t
-
-    def __init__(self, *args, **kwargs):
-        pass
-
-    @classmethod
-    def __torch_function__(cls, func, types, args=(), kwargs=None):
-        kwargs = kwargs or {}
-        with torch._C.DisableTorchFunctionSubclass():
-            x = args[0] if args else None
-            if func in (torch.Tensor.unbind, torch.unbind):
-                dim = kwargs.get("dim", args[1] if len(args) > 1 else 0)
-                plain = x.as_subclass(torch.Tensor)
-                if dim != 0:
-                    return func(plain, dim)
-                cuts = x.offsets[1:-1].tolist()
-                return list(torch.tensor_split(plain, cuts, dim=0))  # plain views
-            out = func(*args, **kwargs)
-            if func in _KEEP and isinstance(out, torch.Tensor):
-                return cls(out, x.offsets.to(out.device))  # offsets follow device only
-            return out  # everything else: plain tensor, metadata dropped on purpose
-
-    @property
-    def batch_size(self):
-        return self.offsets.numel() - 1
-
-    @property
-    def lengths(self):
-        return self.offsets[1:] - self.offsets[:-1]
-
-    def like(self, new_values):
-        """Re-attach offsets after a per-row op, e.g. x.like(linear(x))."""
-        return Jagged(new_values, self.offsets)
 
 
 class Qwen2VLImageProcessorKwargs(ImagesKwargs, total=False):
@@ -317,7 +259,7 @@ class Qwen2VLImageProcessor(TorchvisionBackend):
 
         processed_images = reorder_images(processed_images_grouped, grouped_images_index)
         processed_grids_ordered = reorder_images(processed_grids, grouped_images_index)
-        pixel_values = Jagged(processed_images)
+        pixel_values = processed_images[0] if len(processed_images) == 1 else torch.cat(processed_images, dim=0)
         image_grid_thw = torch.tensor(processed_grids_ordered, dtype=torch.long)
 
         return BatchFeature(

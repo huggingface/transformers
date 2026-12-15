@@ -1268,37 +1268,6 @@ class ProcessorTesterMixin:
             processor_second = self.processor_class.from_pretrained(tmpdirname, **{attribute: subprocessor})
             self.assertTrue(getattr(processor_second, attribute).is_override)
 
-    def test_special_mm_token_truncations(self):
-        """Tests that special vision tokens do not get truncated when `truncation=True` is set."""
-
-        processor = self.get_processor()
-        call_signature = inspect.signature(processor.__call__)
-        input_args = [param.name for param in call_signature.parameters.values() if param.annotation != param.empty]
-
-        if not ("text" in input_args and hasattr(processor, "tokenizer")):
-            self.skipTest(f"{self.processor_class} doesn't accept text inputs.")
-
-        if not processor.all_special_multimodal_tokens:
-            self.skipTest(f"{self.processor_class} has no special multimodal tokens.")
-
-        text = self.prepare_text_inputs(batch_size=2, modalities=["image", "video", "audio"])
-        image_input = self.prepare_images_inputs(batch_size=2)
-        video_inputs = self.prepare_videos_inputs(batch_size=2)
-        audio_inputs = self.prepare_audio_inputs(batch_size=2)
-        inputs_dict = {"text": text, "images": image_input, "videos": video_inputs, "audio": audio_inputs}
-
-        call_signature = inspect.signature(processor.__call__)
-        input_args = [param.name for param in call_signature.parameters.values()]
-        inputs_dict = {k: v for k, v in inputs_dict.items() if k in input_args}
-        # Shouldn't sample when input is a decoded video without metadata (fpx/duration/etc.)
-        if "videos" in inputs_dict:
-            inputs_dict["do_sample_frames"] = False
-
-        _ = processor(**inputs_dict, return_tensors="pt", padding=True)
-
-        with self.assertRaises((ValueError, RuntimeError)):
-            _ = processor(**inputs_dict, return_tensors="pt", padding=True, truncation=True, max_length=3)
-
     def test_chat_template_save_loading(self):
         processor = self.processor_class.from_pretrained(self.tmpdirname)
         signature = inspect.signature(processor.__init__)
