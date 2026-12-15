@@ -315,8 +315,8 @@ def _grouped_mm_fallback_backward(ctx, grad_output):
 
 
 if is_torch_available():
-    # occurs only on sm < 89, pytorch's grouped_mm fallback performs a gpu-cpu copy
-    # which crashes during cuda graph capture
+    # pytorch's grouped_mm fallback, on GPUs without its native kernel (see `_has_native_grouped_mm`), performs a
+    # gpu-cpu copy which crashes during cuda graph capture
     # refs: https://github.com/pytorch/pytorch/issues/169970 and
     # https://github.com/pytorch/pytorch/blob/4ed92da2b06e56c792f27e5b31f389beffe0b7e1/aten/src/ATen/native/GroupedMMUtils.h#L188-L193
     _grouped_mm_fallback_kwargs = (
@@ -347,6 +347,11 @@ if is_torch_available():
         "transformers::grouped_mm_fallback_backward",
         _grouped_mm_fallback_backward_fake,
     )
+
+
+def _has_native_grouped_mm(device: torch.device) -> bool:
+    """Whether torch's `grouped_mm` runs a native kernel in bf16 on this CUDA or ROCm device"""
+    return _DEVICE_STRATEGIES[get_device_type(device)](device)[1]
 
 
 def _can_use_grouped_mm(input: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> bool:
@@ -389,6 +394,18 @@ def _can_use_grouped_mm(input: torch.Tensor, weight: torch.Tensor, offs: torch.T
     # `torch.nn.functional.grouped_mm` in torch>=2.10 and `torch._grouped_mm` in torch>=2.9 support SM80+
     # but older `torch._grouped_mm` in torch<=2.8 is Hopper-only (SM90, compute capability 9.x).
     if weight.device.type == "cuda":
+        # Without a native kernel, torch's `grouped_mm` copies `offs` to the host and loops over the groups, which a
+        # CUDA graph can't capture (`mode="reduce-overhead"`, generate's default). Compiled for inference, we use our
+        # fallback instead: it runs the same loop, but is tagged `cudagraph_unsafe`, so inductor runs it outside the
+        # CUDA graphs. Training keeps torch's loop, which runs in C++, and exporting keeps torch's op.
+        if (
+            is_torchdynamo_compiling()
+            and not is_exporting(input)
+            and not is_training(input, weight)
+            and hasattr(torch.Tag, "cudagraph_unsafe")
+            and not _has_native_grouped_mm(weight.device)
+        ):
+            return False
         if hasattr(torch.nn.functional, "grouped_mm"):
             return torch.cuda.get_device_capability(weight.device) >= (8, 0)
         if hasattr(torch, "_grouped_mm"):

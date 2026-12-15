@@ -34,7 +34,7 @@ from transformers.integrations.moe import (
     grouped_mm_experts_forward,
 )
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts
-from transformers.testing_utils import require_torch, require_torch_gpu, torch_device
+from transformers.testing_utils import require_torch, require_torch_bf16, require_torch_gpu, torch_device
 
 
 def make_experts(num_experts, hidden, inter, is_expert_parallel):
@@ -172,6 +172,28 @@ class GroupedMmFallbackCompileTest(unittest.TestCase):
         for top_k_index in routings * 2:
             expected = run(grouped_mm_experts_forward, top_k_index)
             torch.testing.assert_close(run(compiled, top_k_index), expected, rtol=1e-4, atol=1e-4)
+
+    @require_torch_gpu
+    @require_torch_bf16
+    @unittest.skipUnless(hasattr(torch.Tag, "cudagraph_unsafe"), "needs torch.Tag.cudagraph_unsafe")
+    def test_forward_reduce_overhead_bf16(self):
+        # In bf16, compiled `grouped_mm` used torch's kernel, which syncs with the host on GPUs without a native one
+        torch._dynamo.reset()
+        experts = make_experts(num_experts=NUM_EXPERTS, hidden=8, inter=16, is_expert_parallel=False)
+        experts.gate_up_proj = experts.gate_up_proj.to(torch.bfloat16)
+        experts.down_proj = experts.down_proj.to(torch.bfloat16)
+        hidden_states = self.hidden_states.detach().to(torch.bfloat16)
+        top_k_weights = self.top_k_weights.to(torch.bfloat16)
+
+        routings = [self.top_k_index, self.top_k_index.flip(-1), (self.top_k_index + 1) % NUM_EXPERTS]
+        # Compiled in bf16, the output differs from eager by rounding, but CUDA graphs must not change it
+        compiled = torch.compile(grouped_mm_experts_forward)
+        with_graphs = torch.compile(grouped_mm_experts_forward, mode="reduce-overhead")
+        with torch.no_grad():
+            for top_k_index in routings * 2:
+                args = (experts, hidden_states, top_k_index, top_k_weights)
+                expected = compiled(*args).clone()
+                torch.testing.assert_close(with_graphs(*args).clone(), expected)
 
 
 @require_torch
