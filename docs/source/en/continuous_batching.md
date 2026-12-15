@@ -499,7 +499,7 @@ model = AutoModelForCausalLM.from_pretrained(
 
 ## Linear attention
 
-Qwen3.5 and Qwen3.5-MoE, which mix full attention and linear attention layers, work with continuous batching. Other models with linear attention layers aren't supported yet. The gated delta net layers of Qwen3.5 keep fixed-size states per request instead of a KV cache, which `LinearAttentionCacheAllocator` stores in a single block per request.
+Qwen3-Next, Qwen3.5 and Qwen3.5-MoE, which mix full attention and linear attention layers, work with continuous batching. Other models with linear attention layers aren't supported yet. The gated delta net layers of these models keep fixed-size states per request instead of a KV cache, which `LinearAttentionCacheAllocator` stores in a single block per request.
 
 ```py
 model = AutoModelForCausalLM.from_pretrained(
@@ -510,7 +510,7 @@ model = AutoModelForCausalLM.from_pretrained(
 )
 ```
 
-These states can't be shared between requests, so [prefix caching](#prefix-caching) and the [block table](#block-table) are disabled. Varlen [CUDA graphs](#cuda-graphs) are turned off as well, because the linear attention kernel reads the sequence lengths on the host, but decode batches still use CUDA graphs.
+These states can't be shared between requests, so [prefix caching](#prefix-caching) and the [block table](#block-table) are disabled. Varlen [CUDA graphs](#cuda-graphs) are turned off as well, because the varlen path of linear attention reads the sequence lengths on the host, but decode batches still use CUDA graphs.
 
 ## Next steps
 
