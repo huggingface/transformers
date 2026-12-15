@@ -47,6 +47,7 @@ from transformers.testing_utils import (
 from transformers.utils import is_rocm_platform, is_torch_greater_or_equal
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -86,7 +87,7 @@ class GptOssModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GptOssModelTest(CausalLMModelTest, unittest.TestCase):
+class GptOssModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = GptOssModelTester
 
