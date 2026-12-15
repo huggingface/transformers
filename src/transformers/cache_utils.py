@@ -665,7 +665,7 @@ class StaticSlidingWindowLayer(StaticLayer):
             self.values[:, :, :-1, :].copy_(self.values[:, :, 1:, :])
             # Assign the next token to the right
             self.keys[:, :, -1:, :].copy_(key_states)
-            self.values[:, :, -1:, :].copy_(key_states)
+            self.values[:, :, -1:, :].copy_(value_states)
             return self.keys, self.values
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
