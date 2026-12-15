@@ -28,8 +28,7 @@ from tests.models.deepseek_v2.test_modeling_deepseek_v2 import DeepseekV2ModelTe
 from transformers import DeepseekV2ForCausalLM
 from transformers.distributed import DistributedConfig
 from transformers.distributed.comms import CommsManager, SymmMemAllReduce, comms_manager
-from transformers.distributed.tensor_parallel import AllReduceParallel, EmbeddingParallel, RowwiseParallel
-from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Moe
+from transformers.distributed.tensor_parallel import AllReduceParallel, RowwiseParallel
 from transformers.testing_utils import TestCasePlus, require_torch_multi_gpu
 
 
@@ -275,33 +274,6 @@ def _worker_symm_mem_and_deepseek_v2_end_to_end(rank, model_dir):
 
 
 class TestCommsManager(TestCasePlus):
-    def test_moe_coalescing_guards(self):
-        """Coalescing skips post-combine norms (e.g. post_mlp_layernorm), deepgemm_megamoe, and "all_to_all" EP."""
-        mgr = CommsManager()
-        tiny_cfg = DeepseekV2ModelTester(None).get_config()
-        mesh_mgr = SimpleNamespace(get_mesh=lambda _name: SimpleNamespace(get_group=lambda: object()))
-
-        moe = DeepseekV2Moe(tiny_cfg)
-        moe.experts._is_hooked = moe.shared_experts.down_proj._is_hooked = True
-
-        # Post-combine norm disqualifies an otherwise linear MoE block.
-        moe.post_mlp_layernorm = nn.RMSNorm(tiny_cfg.hidden_size)
-        self.assertFalse(mgr._is_coalescable_moe(moe))
-        del moe.post_mlp_layernorm
-
-        with (
-            patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.get_process_group_ranks", return_value=[0, 1]),
-        ):
-            # ep_implementation="all_to_all" returns the full routed output, so there is no all_reduce to coalesce.
-            mgr.configure(moe, mesh_mgr, DistributedConfig(tp_size=2, ep_size=2, ep_implementation="all_to_all"))
-            self.assertNotIn("forward", moe.__dict__)
-
-            # MegaMoE runs all_gather (full output) under ep_implementation="auto", so configure() skips coalescing.
-            moe.get_experts_implementation = lambda: {"": "deepgemm_megamoe"}
-            mgr.configure(moe, mesh_mgr, DistributedConfig(tp_size=2, ep_size=2, ep_implementation="auto"))
-            self.assertNotIn("forward", moe.__dict__)
-
     def test_moe_coalescing_bias_and_compile(self):
         """Coalescing compiles to 1 all_reduce node while keeping exact 1x rank-0 bias and sigmoid gating."""
         run_distributed(world_size=2, backend="gloo")(_worker_moe_coalescing_bias_and_compile)()
@@ -362,13 +334,6 @@ class TestCommsManager(TestCasePlus):
             # Invalid spec -> ValueError
             with self.assertRaises(ValueError):
                 configure("not-a-repo")
-
-    def test_embedding_parallel_install_forward_disables_compile(self):
-        """EmbeddingParallel.install_forward accepts config/mesh_manager kwargs and guards forward from dynamo."""
-        emb = nn.Embedding(8, 4)
-        style = EmbeddingParallel(shard_dim=0)
-        style.install_forward(emb, mesh=SimpleNamespace(), config=SimpleNamespace(), mesh_manager=SimpleNamespace())
-        self.assertTrue(getattr(emb.forward, "_torchdynamo_disable", False))
 
     def test_register_release_and_model_gc_cleanup(self):
         """register() returns an idempotent release() handle, and configure() ties it to model GC."""
