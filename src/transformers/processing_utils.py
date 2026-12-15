@@ -187,16 +187,21 @@ def _get_from_pretrained_defaults(processor_class) -> dict:
 
 def _pop_sub_processor_kwargs(kwargs: dict, names: list[str], defaults: dict | None = None) -> dict[str, dict]:
     """
-    Pop each `<name>_kwargs` from `kwargs`: options for that sub-processor only, beside the shared `kwargs`. A shared
-    kwarg still at its value in `defaults` was filled in, not passed, so it does not conflict.
+    Pop each `<name>_kwargs` from `kwargs`: options for that sub-processor only, beside the shared `kwargs` (passed to
+    every sub-processor). A key passed both ways raises. `defaults` are the `from_pretrained` defaults.
     """
     defaults = defaults or {}
     sub_processor_kwargs = {name: kwargs.pop(f"{name}_kwargs", {}) for name in names}
-    shared_keys = {key for key, value in kwargs.items() if key not in defaults or value is not defaults[key]}
+    # a key passed both as a shared kwarg and in `<name>_kwargs` should raise.
+    # But `from_pretrained` always sets `cache_dir`, `force_download`, `local_files_only` and `revision` in the shared kwargs: 
+    # one still at its default was not passed by the caller, so it does not count
+    passed_shared_keys = {key for key, value in kwargs.items() if key not in defaults or value != defaults[key]}
     for name, own_kwargs in sub_processor_kwargs.items():
         if own_kwargs and kwargs.get(name) is not None:
             raise ValueError(f"Pass either `{name}` or `{name}_kwargs`, not both.")
-        received_keys = shared_keys & set(AUDIO_TOKENIZER_KWARGS) if name == "audio_tokenizer" else shared_keys
+        received_keys = (
+            passed_shared_keys & set(AUDIO_TOKENIZER_KWARGS) if name == "audio_tokenizer" else passed_shared_keys
+        )
         if duplicated_keys := sorted(set(own_kwargs) & received_keys):
             raise ValueError(f"Pass {duplicated_keys} either as shared kwargs or in `{name}_kwargs`, not both.")
     return sub_processor_kwargs

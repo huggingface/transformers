@@ -243,6 +243,24 @@ class ProcessorMixinTest(unittest.TestCase):
         self.assertEqual(caplog.out, "")
 
     @require_tokenizers
+    def test_from_pretrained_default_revision_does_not_conflict_with_sub_processor_kwargs(self):
+        """The `revision` filled in by `from_pretrained` is not a passed kwarg, even once resolved to a commit."""
+        from huggingface_hub import ResolvedRevision
+        from tokenizers import Tokenizer, models
+
+        tokenizer = TokenizersBackend(tokenizer_object=Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")))
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            TokenizerThenFeatureExtractorProcessor(tokenizer, Wav2Vec2FeatureExtractor()).save_pretrained(tmpdirname)
+            # on a Hub repository, the default `"main"` comes back as a new `ResolvedRevision` object, equal to it
+            resolved = ResolvedRevision("0" * 40, initial="main")
+            with mock.patch("transformers.processing_utils.resolve_revision", return_value=resolved):
+                processor = TokenizerThenFeatureExtractorProcessor.from_pretrained(
+                    tmpdirname, feature_extractor_kwargs={"revision": "main", "sampling_rate": 8000}
+                )
+
+        self.assertEqual(processor.feature_extractor.sampling_rate, 8000)
+
+    @require_tokenizers
     def test_from_pretrained_sub_processor_instance_does_not_reach_other_sub_processors(self):
         """A sub-processor instance is not forwarded to the sub-processors loaded before it."""
         from tokenizers import Tokenizer, models
