@@ -19,7 +19,7 @@ import torch
 from torch import nn
 
 from ...generation.continuous_batching import PagedAttentionCache
-from .utils import P, R, supports_packed_inference
+from .utils import P, R, get_initial_states, supports_packed_inference
 
 
 def packed_gated_delta_rule_forward(
@@ -38,6 +38,9 @@ def packed_gated_delta_rule_forward(
     with cache indices. The regular Cache is not supported because it does not plan for packed sequences. Without a
     cache, every sequence starts from a zeroed initial state and its next state is discarded.
     """
+    _, num_tokens, num_v_heads, v_head_dim = value.shape
+    k_head_dim = key.shape[-1]
+
     max_length_q = kwargs.get("max_length_q", 0)
     cu_seq_lens_q, cu_seq_lens_q_cpu = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_q_cpu")
     recurrent_state = (
@@ -49,17 +52,23 @@ def packed_gated_delta_rule_forward(
     if cu_seq_lens_q is None:
         raise ValueError("`cu_seq_lens_q` is required for the packed-sequence gated delta rule.")
 
-    # If some prompts have more than one token, use the varlen path. It is not grapheable.
+    update_cache = recurrent_state is not None and write_index is not None
+
+    # If some prompts have more than one token, use the varlen path. It is not graphable.
     if max_length_q != 1:
-        # Since the varlen path is not grapheable, we can remove the padding sequences here
+
+        # Since the varlen path is not graphable, we can remove the padding sequences here
         cu_seq_lens_q_cpu = cu_seq_lens_q_cpu if cu_seq_lens_q_cpu is not None else cu_seq_lens_q.cpu()
         num_real_sequences = int((cu_seq_lens_q_cpu[:-1] < cu_seq_lens_q_cpu[-1]).sum())
         padding_detected = num_real_sequences < cu_seq_lens_q_cpu.shape[0] - 1
         if padding_detected:
             cu_seq_lens_q = cu_seq_lens_q[: num_real_sequences + 1]
             cu_seq_lens_q_cpu = cu_seq_lens_q_cpu[: num_real_sequences + 1]
-            if recurrent_state is not None:
-                read_index, write_index = read_index[:num_real_sequences], write_index[:num_real_sequences]
+            read_index = read_index[:num_real_sequences] if read_index is not None else None
+            write_index = write_index[:num_real_sequences] if write_index is not None else None
+
+        initial_states_shape = (num_real_sequences, num_v_heads, k_head_dim, v_head_dim)
+        initial_state = get_initial_states(query, recurrent_state, initial_states_shape, read_index)
 
         out, final_state = gated_delta_rule_varlen(
             query,
@@ -69,25 +78,28 @@ def packed_gated_delta_rule_forward(
             beta=beta,
             cu_seqlens=cu_seq_lens_q,
             cu_seqlens_cpu=cu_seq_lens_q_cpu,
-            initial_state=recurrent_state[read_index] if recurrent_state is not None else None,
-            output_final_state=recurrent_state is not None,
+            initial_state=initial_state,
+            output_final_state=update_cache,
         )
 
-    # Otherwise, use the decode path, which takes each token as a sequence of its own and is grapheable
+    # Otherwise, use the decode path, which takes each token as a sequence of its own and is graphable
     else:
+        initial_states_shape = (num_tokens, num_v_heads, k_head_dim, v_head_dim)
+        initial_state = get_initial_states(query, recurrent_state, initial_states_shape, read_index)
+
         out, final_state = gated_delta_rule_decode(
             query.transpose(0, 1),
             key.transpose(0, 1),
             value.transpose(0, 1),
             g=g.transpose(0, 1),
             beta=beta.transpose(0, 1),
-            initial_state=recurrent_state[read_index] if recurrent_state is not None else None,
-            output_final_state=recurrent_state is not None,
+            initial_state=initial_state,
+            output_final_state=update_cache,
         )
         out = out.transpose(0, 1)
 
-    # If there is a cache, write the new states back into it
-    if recurrent_state is not None and final_state is not None:
+    # If there is a cache and a write index, the final states were computed: write them back into the cache
+    if update_cache:
         recurrent_state.index_copy_(0, write_index, final_state.to(recurrent_state.dtype))
     return out
 
