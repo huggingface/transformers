@@ -1453,8 +1453,7 @@ class WeightConverter(WeightTransform):
                     missing_keys=loading_info.missing_keys if loading_info else None,
                 )
 
-        # TODO: pretty sure this is really not needed as we already pass the prefix, suffix, patterns and leaf resolution happens
-        # while the ops are running in ops.__call__(), checking
+        # NOTE: Even if some ops do a bit of renaming (MergeModuleList) this is where it should be centralized
         output: dict[str, torch.Tensor] = {}
         for component, pattern_tensors in collected.items():
             for pattern, value in pattern_tensors.items():
