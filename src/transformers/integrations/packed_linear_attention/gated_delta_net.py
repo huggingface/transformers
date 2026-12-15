@@ -293,11 +293,14 @@ def gated_delta_rule_varlen(
     # Read the output of each token in its chunk. The padding tokens get zeros.
     output = torch.zeros(num_tokens, num_v_heads, v_head_dim, dtype=dtype, device=device)
     output[token_ids] = core_attn_out[token_chunks, :, token_positions]
-    final_states = None
+
     if output_final_state:
         # Put the final states back in the order of the sequences
         final_states = torch.empty_like(states)
         final_states[seq_order] = states
+    else:
+        final_states = None
+
     return output[None], final_states
 
 
@@ -357,7 +360,8 @@ def gated_delta_rule_decode(
     output = output[:, None].to(dtype)
 
     if output_final_state:
-        states.view(-1, k_head_dim, v_head_dim).baddbmm_(key.reshape(-1, k_head_dim, 1), delta.view(-1, 1, v_head_dim))
+        states = states.view(-1, k_head_dim, v_head_dim)
+        states.baddbmm_(key.reshape(-1, k_head_dim, 1), delta.view(-1, 1, v_head_dim))
     else:
         states = None
 
