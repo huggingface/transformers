@@ -303,29 +303,37 @@ class LightGlueModelTest(ModelTesterMixin, unittest.TestCase):
         config.num_hidden_layers = 3
         model = LightGlueForKeypointMatching(config).to(torch_device).eval()
 
-        kpts = torch.rand(2, 2, 8, 2, device=torch_device) * 50
-        desc = torch.randn(2, 2, 8, config.keypoint_detector_config.descriptor_decoder_dim, device=torch_device)
+        keypoints = torch.rand(2, 2, 8, 2, device=torch_device) * 50
+        descriptors = torch.randn(2, 2, 8, config.keypoint_detector_config.descriptor_decoder_dim, device=torch_device)
         mask = torch.ones(2, 2, 8, device=torch_device, dtype=torch.int64)
         with torch.no_grad():
             model.token_confidence[0].token.weight.fill_(5.0)
             model.token_confidence[0].token.bias.fill_(0.0)
-            desc[0] = -2.0 + torch.randn_like(desc[0]) * 0.05
-            desc[1] = 2.0 + torch.randn_like(desc[1]) * 0.05
+            descriptors[0] = -2.0 + torch.randn_like(descriptors[0]) * 0.05
+            descriptors[1] = 2.0 + torch.randn_like(descriptors[1]) * 0.05
 
             for depth_conf, width_conf in ((0.5, 0.5), (0.5, -1.0), (-1.0, 0.5), (-1.0, 0.99), (-1.0, -1.0)):
                 model.depth_confidence = depth_conf
                 model.width_confidence = width_conf
-                m_b, s_b, p_b, _, _ = model._match_image_pair(kpts, desc, 64, 64, mask=mask)
-                self.assertEqual(m_b.shape, (2, 2, 8))
-                self.assertEqual(s_b.shape, (2, 2, 8))
-                self.assertEqual(p_b.shape, (2, 2, 8))
-                for b in range(2):
-                    m_s, s_s, p_s, _, _ = model._match_image_pair(
-                        kpts[b : b + 1], desc[b : b + 1], 64, 64, mask=mask[b : b + 1]
+                batched_matches, batched_scores, batched_pruned, _, _ = model._match_image_pair(
+                    keypoints, descriptors, 64, 64, mask=mask
+                )
+                self.assertEqual(batched_matches.shape, (2, 2, 8))
+                self.assertEqual(batched_scores.shape, (2, 2, 8))
+                self.assertEqual(batched_pruned.shape, (2, 2, 8))
+                for pair_idx in range(2):
+                    single_matches, single_scores, single_pruned, _, _ = model._match_image_pair(
+                        keypoints[pair_idx : pair_idx + 1],
+                        descriptors[pair_idx : pair_idx + 1],
+                        64,
+                        64,
+                        mask=mask[pair_idx : pair_idx + 1],
                     )
-                    self.assertTrue(torch.equal(m_b[b : b + 1], m_s))
-                    torch.testing.assert_close(s_b[b : b + 1], s_s, atol=1e-5, rtol=1e-5)
-                    self.assertTrue(torch.equal(p_b[b : b + 1], p_s))
+                    self.assertTrue(torch.equal(batched_matches[pair_idx : pair_idx + 1], single_matches))
+                    torch.testing.assert_close(
+                        batched_scores[pair_idx : pair_idx + 1], single_scores, atol=1e-5, rtol=1e-5
+                    )
+                    self.assertTrue(torch.equal(batched_pruned[pair_idx : pair_idx + 1], single_pruned))
 
     def test_final_keypoint_pruning_ignores_padding_indices(self):
         config = self.model_tester.get_config()
@@ -333,8 +341,8 @@ class LightGlueModelTest(ModelTesterMixin, unittest.TestCase):
 
         indices = torch.tensor([[0, 1, 3, -1], [0, 1, 2, 3]], device=torch_device)
         matches = torch.tensor([[0, 1, 2, -1], [0, 1, -1, 2]], device=torch_device)
-        mscores = torch.tensor([[0.9, 0.8, 0.77, 0.0], [0.9, 0.8, 0.0, 0.77]], device=torch_device)
-        out_matches, out_scores = model._do_final_keypoint_pruning(indices, matches, mscores, num_keypoints=4)
+        matching_scores = torch.tensor([[0.9, 0.8, 0.77, 0.0], [0.9, 0.8, 0.0, 0.77]], device=torch_device)
+        out_matches, out_scores = model._do_final_keypoint_pruning(indices, matches, matching_scores, num_keypoints=4)
         self.assertEqual(out_matches[0, 0, 3].item(), 2)
         torch.testing.assert_close(out_scores[0, 0, 3], torch.tensor(0.77, device=torch_device))
 

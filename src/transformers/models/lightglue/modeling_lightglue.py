@@ -664,17 +664,21 @@ class LightGlueForKeypointMatching(LightGluePreTrainedModel):
         )
 
         # Fill the matches and matching scores for each image pair, skipping -1 padding entries
-        for i in range(batch_size // 2):
-            valid0 = indices0[i] != -1
-            valid1 = indices1[i] != -1
-            idx0 = indices0[i, valid0]
-            idx1 = indices1[i, valid1]
-            m0 = matches0[i, valid0]
-            m1 = matches1[i, valid1]
-            _matches[i, 0, idx0] = torch.where(m0 == -1, -1, indices1[i].gather(0, m0.clamp(min=0)))
-            _matches[i, 1, idx1] = torch.where(m1 == -1, -1, indices0[i].gather(0, m1.clamp(min=0)))
-            _matching_scores[i, 0, idx0] = matching_scores0[i, valid0]
-            _matching_scores[i, 1, idx1] = matching_scores1[i, valid1]
+        for pair_idx in range(batch_size // 2):
+            valid_mask0 = indices0[pair_idx] != -1
+            valid_mask1 = indices1[pair_idx] != -1
+            kept_indices0 = indices0[pair_idx, valid_mask0]
+            kept_indices1 = indices1[pair_idx, valid_mask1]
+            valid_matches0 = matches0[pair_idx, valid_mask0]
+            valid_matches1 = matches1[pair_idx, valid_mask1]
+            _matches[pair_idx, 0, kept_indices0] = torch.where(
+                valid_matches0 == -1, -1, indices1[pair_idx].gather(0, valid_matches0.clamp(min=0))
+            )
+            _matches[pair_idx, 1, kept_indices1] = torch.where(
+                valid_matches1 == -1, -1, indices0[pair_idx].gather(0, valid_matches1.clamp(min=0))
+            )
+            _matching_scores[pair_idx, 0, kept_indices0] = matching_scores0[pair_idx, valid_mask0]
+            _matching_scores[pair_idx, 1, kept_indices1] = matching_scores1[pair_idx, valid_mask1]
         return _matches, _matching_scores
 
     def _match_image_pair(
