@@ -369,9 +369,6 @@ class MiniMaxM3VLAttention(MiniMaxM2Attention):
 class MiniMaxM3VLIndexerSelector(nn.Module):
     """
     Scores each query against every key per head, max-pools the scores into blocks and selects the top blocks.
-
-    Scoring and selection share one layer so that a Hub kernel can replace both together, e.g. to score and select
-    a chunk of queries at a time instead of materializing the full `[B, H, S, T]` scores.
     """
 
     def __init__(self, config: MiniMaxM3VLTextConfig):

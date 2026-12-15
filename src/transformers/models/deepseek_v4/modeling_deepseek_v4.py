@@ -208,9 +208,7 @@ class DeepseekV4IndexerSelector(nn.Module):
         index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(q[b,s,h,:] · k[b,t,:]) * softmax_scale)
 
     Each head has a learned query-dependent weight, scaled by the inverse square root of the number of heads.
-    Scores are reduced over the heads to produce a single score per query and compressed entry. Scoring and
-    selection share one layer so that a Hub kernel can replace both together, e.g. to score and select a chunk of
-    queries at a time instead of materializing the full `[B, S, H, T]` scores.
+    Scores are reduced over the heads to produce a single score per query and compressed entry.
     """
 
     def __init__(self, config: DeepseekV4Config):

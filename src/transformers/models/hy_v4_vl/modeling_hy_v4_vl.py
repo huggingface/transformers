@@ -127,9 +127,6 @@ class HYV4VLIndexerSelector(nn.Module):
 
     The scoring logic computes:
         index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
-
-    Scoring and selection share one layer so that a Hub kernel can replace both together, e.g. to score and select
-    a chunk of queries at a time instead of materializing the full `[B, S, H, T]` scores.
     """
 
     def __init__(self, config: HYV4VLConfig):

@@ -50,6 +50,9 @@ _MODEL_TO_CONVERSION_PATTERN = {
     # Mixtral-style MoE
     "minimax": "mixtral",
     "minimax_m2": "mixtral",
+    # Qwen2-style MoE with a DeepSeek-V3.2 indexer
+    "Dots3NoteTextModel": "deepseek_v32",
+    "glm_moe_dsa": "deepseek_v32",
     # Qwen2-style MoE
     "afmoe": "qwen2_moe",
     "deepseek_v2": "qwen2_moe",
@@ -2515,11 +2518,11 @@ def _build_checkpoint_conversion_mapping():
 
     mapping["kimi_k25"] += mapping["qwen2_moe"].copy()
 
-    for model_type in ("deepseek_v32", "glm_moe_dsa", "Dots3NoteTextModel"):
-        mapping[model_type] = mapping["qwen2_moe"].copy() + [
-            # The indexer's head weights live in its selector
-            WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj"),
-        ]
+    mapping["deepseek_v32"] = mapping["qwen2_moe"].copy()
+    mapping["deepseek_v32"].append(
+        # The indexer's head weights live in its selector
+        WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj")
+    )
     mapping["minicpm5_moe"] = mapping["qwen2_moe"].copy()
     mapping["minicpm5_moe"].append(
         WeightRenaming(source_patterns="self_attn.q_proj", target_patterns="self_attn.q_gate_proj")

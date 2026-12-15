@@ -802,9 +802,6 @@ def select_compression_indices(
 class Qwen4ExpTextIndexerSelector(nn.Module):
     """
     Scores the compressed key blocks against each query and selects the top blocks, expanded into tokens.
-
-    Scoring and selection share one layer so that a Hub kernel can replace both together, e.g. to score and select
-    a chunk of queries at a time instead of materializing the full `[B, S, H, T]` scores.
     """
 
     def __init__(self, config: Qwen4ExpTextConfig):
