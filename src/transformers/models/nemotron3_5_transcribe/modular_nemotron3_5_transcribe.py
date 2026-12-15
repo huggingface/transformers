@@ -28,6 +28,7 @@ from ...masking_utils import create_bidirectional_mask, create_causal_mask, crea
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
+    MultimodalEmbeddingOutput,
     MultimodalMoeBaseModelOutputWithPast,
     MultimodalMoeCausalLMOutputWithPast,
 )
@@ -319,6 +320,21 @@ class Nemotron3_5TranscribeAudioModelOutput(BaseModelOutputWithPooling):
     pooler_output (`torch.Tensor` of shape `(num_audio_tokens, text_config.hidden_size)`, *optional*):
         Projected audio embeddings of the valid encoder frames of every recording, in batch order: the embeddings that
         replace the audio tokens of the prompt, which `get_audio_embeds` returns as `embeds`.
+    asr_last_hidden_state (`torch.Tensor` of shape `(batch_size, num_frames, audio_config.hidden_size)`):
+        Output of the speech recognition encoder, before its normalization and the speaker embeddings: the input of
+        [`~Nemotron3_5TranscribeForConditionalGeneration.get_word_timestamp_logits`].
+    speaker_logits (`torch.Tensor` of shape `(batch_size, feature_sequence_length, audio_config.num_speakers)`):
+        Logits of the diarization model, one frame per spectrogram frame.
+    """
+
+    asr_last_hidden_state: torch.Tensor | None = None
+    speaker_logits: torch.Tensor | None = None
+
+
+@auto_docstring
+@dataclass
+class Nemotron3_5TranscribeAudioEmbedsOutput(MultimodalEmbeddingOutput):
+    r"""
     asr_last_hidden_state (`torch.Tensor` of shape `(batch_size, num_frames, audio_config.hidden_size)`):
         Output of the speech recognition encoder, before its normalization and the speaker embeddings: the input of
         [`~Nemotron3_5TranscribeForConditionalGeneration.get_word_timestamp_logits`].
@@ -690,6 +706,41 @@ class Nemotron3_5TranscribeModel(AudioFlamingo3Model):
             **kwargs,
         )
 
+    @can_return_tuple
+    @auto_docstring(
+        custom_intro="This method is used to get the audio embeddings from input features (a log mel spectrogram), meaning inferring the audio encoder and the multi-modal projector."
+    )
+    def get_audio_embeds(
+        self,
+        input_features: torch.Tensor,
+        input_features_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | Nemotron3_5TranscribeAudioEmbedsOutput:
+        r"""
+        input_features (`torch.Tensor`):
+            Float values of mel features extracted from the raw speech waveform.
+        input_features_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`):
+            Mask to avoid performing attention on padded feature indices.
+        """
+        audio_output = self.audio_tower(
+            input_features, input_features_mask=input_features_mask, return_dict=True, **kwargs
+        )
+        audio_embeds = self.multi_modal_projector(audio_output.last_hidden_state)
+
+        input_lengths = input_features_mask.sum(-1).to(torch.long)
+        _, post_lengths = self.audio_tower._get_feat_extract_output_lengths(input_lengths)
+        valid_mask = torch.arange(audio_embeds.shape[1], device=post_lengths.device)[None, :] < post_lengths[:, None]
+
+        return Nemotron3_5TranscribeAudioEmbedsOutput(
+            embeds=audio_embeds[valid_mask.to(audio_embeds.device)],
+            num_tokens=post_lengths,
+            last_hidden_state=audio_output.last_hidden_state,
+            hidden_states=audio_output.hidden_states,
+            attentions=audio_output.attentions,
+            asr_last_hidden_state=audio_output.asr_last_hidden_state,
+            speaker_logits=audio_output.speaker_logits,
+        )
+
     @auto_docstring(
         custom_intro="""
         Runs the word timestamp encoder on the speech recognition encoder states, in the chunks of the encoder: the
@@ -751,7 +802,7 @@ class Nemotron3_5TranscribeForConditionalGeneration(AudioFlamingo3ForConditional
         r"""
         asr_last_hidden_state (`torch.Tensor` of shape `(batch_size, num_frames, audio_config.hidden_size)`):
             Output of the speech recognition encoder before its normalization and the speaker embeddings, as returned
-            by [`~Nemotron3_5TranscribeForConditionalGeneration.get_audio_embeds`] for `input_features_mask`.
+            by [`~Nemotron3_5TranscribeModel.get_audio_embeds`] for `input_features_mask`.
         input_features_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`):
             Mask of the valid spectrogram frames. Padding must be on the right.
 

@@ -17,6 +17,7 @@
 
 import copy
 import functools
+import inspect
 
 import torch
 
@@ -34,15 +35,25 @@ class BaseModelMethod:
     """
 
     def __set_name__(self, owner, name):
-        self.name = name
+        self.name = self.__name__ = name
 
     def __get__(self, model, owner=None):
         if model is None:
             return self
-        base_model = model.base_model
-        if base_model is model:
+        if not _is_head_of_getter(model, self.name):
             raise AttributeError(f"`{owner.__name__}` has no `{self.name}`")
-        return getattr(base_model, self.name)
+        return getattr(model.base_model, self.name)
+
+
+def _is_head_of_getter(model, name: str) -> bool:
+    # A head shares its base model's config and the base model defines the getter itself. Wrappers (retrieval
+    # models with their own config, wrappers of a model with a head) get none
+    base_model = model.base_model
+    return (
+        base_model is not model
+        and base_model.config is model.config
+        and not isinstance(inspect.getattr_static(base_model, name, None), (BaseModelMethod, type(None)))
+    )
 
 
 class DeprecatedMultimodalFeaturesGetter:
@@ -63,14 +74,14 @@ class DeprecatedMultimodalFeaturesGetter:
         self.layout = layout
 
     def __set_name__(self, owner, name):
-        self.name = name
+        self.name = self.__name__ = name
         self.embeds_name = name.replace("_features", "_embeds")
 
     def __get__(self, model, owner=None):
         if model is None:
             return self
         base_model = model.base_model
-        if base_model is not model and hasattr(base_model, self.embeds_name):
+        if _is_head_of_getter(model, self.embeds_name):
             return getattr(base_model, self.name)
         get_embeds = getattr(model, self.embeds_name)
 

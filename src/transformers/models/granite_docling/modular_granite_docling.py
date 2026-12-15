@@ -1254,7 +1254,7 @@ class GraniteDoclingModel(Idefics3Model):
         """
         mm_encoder_outputs = {} if mm_encoder_outputs is None else mm_encoder_outputs
         if mm_encoder_outputs.get("image") is None:
-            mm_encoder_outputs["image"] = self.get_image_features(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, pixel_attention_mask, fine_route="auto", return_dict=True
             )
         if attention_mask is None:

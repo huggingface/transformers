@@ -271,7 +271,7 @@ class PeAudioModel(PeAudioPreTrainedModel):
 
         text_outputs: MaskedLMOutput = self.text_model(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
 
-        audio_embeds = audio_outputs.embeds
+        audio_embeds = audio_outputs.pooler_output
         audio_embeds = self.audio_head(audio_embeds)
 
         text_audio_embeds = text_outputs.hidden_states[-1][:, 0]

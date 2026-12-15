@@ -499,7 +499,7 @@ class NeoMMEModelTest(ModelTesterMixin, unittest.TestCase):
             pixel_values = floats_tensor([len(patch_positions), config.patch_dim]).to(torch_device)
 
             inputs_embeds = model.embed_tokens(input_ids)
-            image_features = model.get_image_embeds(pixel_values).pooler_output
+            image_features = model.get_image_embeds(pixel_values).embeds
             image_mask = model.get_placeholder_mask(input_ids, image_features)
             scattered = inputs_embeds.masked_scatter(image_mask, image_features)
 
@@ -656,6 +656,11 @@ class NeoMMEForRetrievalModelTest(ModelTesterMixin, unittest.TestCase):
     def setUp(self):
         self.model_tester = NeoMMEForRetrievalModelTester(self)
         _patch_residual_init(self)
+
+    # The image getters of its base model, tested as on `NeoMMEModel`
+    _image_features_prepare_config_and_inputs = NeoMMEModelTest._image_features_prepare_config_and_inputs
+    test_get_image_features_hidden_states = NeoMMEModelTest.test_get_image_features_hidden_states
+    test_get_image_features_attentions = NeoMMEModelTest.test_get_image_features_attentions
 
     @unittest.skip(reason="NeoMME value embeddings require token IDs")
     def test_inputs_embeds(self):

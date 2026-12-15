@@ -3008,6 +3008,10 @@ class GenerationMixin(ContinuousMixin):
         model_kwargs["use_cache"] = generation_config.use_cache
 
         # 9. Call generation mode
+        # Our own dict of pre-encoded features, as `_prefill` empties it once they are consumed
+        if model_kwargs.get("mm_encoder_outputs") is not None:
+            model_kwargs["mm_encoder_outputs"] = dict(model_kwargs["mm_encoder_outputs"])
+
         result = decoding_method(
             self,
             input_ids,
@@ -4348,7 +4352,7 @@ class GenerationMixin(ContinuousMixin):
                 is_first_iteration=is_first_iteration,
                 **model_kwargs,
             )
-            return self(**model_inputs, return_dict=True)
+            outputs = self(**model_inputs, return_dict=True)
 
         # Chunked prefill (for very large contexts)
         else:
@@ -4431,8 +4435,15 @@ class GenerationMixin(ContinuousMixin):
             if mm_encoder_outputs is not None:
                 model_kwargs["mm_encoder_outputs"] = mm_encoder_outputs
 
-            # Latest outputs contain next token logits
-            return outputs
+        # Decoding with a cache never reads the pre-encoded multimodal features again, so free them: empty the dict, as
+        # the frames of `generate` hold it too. Assistants call `generate` several times on the same kwargs and keep them
+        if model_kwargs.get("use_cache", True) and not generation_config.is_assistant:
+            mm_encoder_outputs = model_kwargs.pop("mm_encoder_outputs", None)
+            if mm_encoder_outputs is not None:
+                mm_encoder_outputs.clear()
+
+        # Latest outputs contain next token logits
+        return outputs
 
 
 def _slice_mm_encoder_output(output: ModelOutput, rows: torch.LongTensor) -> MultimodalEmbeddingOutput:

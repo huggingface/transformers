@@ -218,7 +218,7 @@ class VibeVoiceAsrForConditionalGenerationModelTest(ModelTesterMixin, Generation
         mean = model.get_audio_features(**inputs, sample=False).pooler_output
         torch.testing.assert_close(model.get_audio_features(**inputs, sample=False).pooler_output, mean)
         sampled = model.get_audio_features(**inputs).pooler_output
-        self.assertFalse(torch.allclose(torch.cat(sampled), torch.cat(mean)))
+        self.assertFalse(torch.allclose(sampled, mean))
 
     @parameterized.expand([True, False, None])
     def test_get_audio_features_output(self, return_dict: bool | None):

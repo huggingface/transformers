@@ -65,6 +65,17 @@ class BaseModelOutputWithVisualIndicatorFeatures(BaseModelOutputWithPooling):
 
 @auto_docstring
 @dataclass
+class Ovis2ImageEmbedsOutput(MultimodalEmbeddingOutput):
+    r"""
+    visual_indicator_features (`torch.Tensor` of shape `(visual_indicator_size, hidden_size)`):
+        Embeddings of the visual indicator tokens, which mark the image boundaries in the text.
+    """
+
+    visual_indicator_features: torch.Tensor | None = None
+
+
+@auto_docstring
+@dataclass
 class Ovis2ModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     @property
     def image_hidden_states(self):
@@ -469,7 +480,7 @@ class Ovis2Model(Ovis2PreTrainedModel):
         self,
         pixel_values: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MultimodalEmbeddingOutput:
+    ) -> tuple | Ovis2ImageEmbedsOutput:
         image_outputs = self.vision_tower(pixel_values, return_dict=True, **kwargs)
         image_features = image_outputs.pooler_output
         batch_size, img_seq_len, _ = image_features.shape
@@ -488,13 +499,13 @@ class Ovis2Model(Ovis2PreTrainedModel):
             self.visual_vocab_size,
             dtype=torch.long,
         ).to(image_features.device)
-        image_outputs.visual_indicator_features = self.visual_embeddings_table(visual_indicator)
-        return MultimodalEmbeddingOutput(
+        return Ovis2ImageEmbedsOutput(
             embeds=image_features.flatten(0, 1),
             num_tokens=torch.full(image_features.shape[:1], image_features.shape[1], device=image_features.device),
             last_hidden_state=image_outputs.last_hidden_state,
             hidden_states=image_outputs.hidden_states,
             attentions=image_outputs.attentions,
+            visual_indicator_features=self.visual_embeddings_table(visual_indicator),
         )
 
     def get_placeholder_mask(
