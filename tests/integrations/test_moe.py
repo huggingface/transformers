@@ -215,7 +215,7 @@ class AutoExpertsTest(unittest.TestCase):
             self.assertEqual(self.best("cuda", num_tokens=4, dtype=torch.float32), "batched_mm")
 
     def test_missing_memory_properties_runs_grouped_mm(self):
-        # Older torch versions expose neither the memory clock nor the bus width.
+        # torch < 2.10 exposes neither the memory clock nor the bus width
         for device_type in ("cuda", "rocm"):
             with (
                 self.subTest(device_type=device_type),

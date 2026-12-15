@@ -624,7 +624,7 @@ ALL_EXPERTS_FUNCTIONS = ExpertsInterface()
 def _cuda_strategy(device: torch.device) -> tuple[float, bool]:
     """
     NVIDIA GPUs: memory bandwidth (bytes/s) from the memory clock (kHz) at double data rate, and a native grouped
-    matmul kernel on Hopper and Blackwell datacenter GPUs.
+    matmul kernel on Hopper and Blackwell datacenter GPUs. Bandwidth is 0 on torch < 2.10, which doesn't report it.
     """
     properties = torch.cuda.get_device_properties(device)
     bandwidth = 2 * getattr(properties, "memory_clock_rate", 0) * 1e3 * getattr(properties, "memory_bus_width", 0) / 8
@@ -645,13 +645,10 @@ def _rocm_strategy(device: torch.device) -> tuple[float, bool]:
         transfers_per_clock = 16
     elif (9, 4) <= capability < (10, 0):
         transfers_per_clock = 4
-    bandwidth = (
-        transfers_per_clock
-        * getattr(properties, "memory_clock_rate", 0)
-        * 1e3
-        * getattr(properties, "memory_bus_width", 0)
-        / 8
-    )
+    # 0 on torch < 2.10, which doesn't report them
+    clock_rate = getattr(properties, "memory_clock_rate", 0)
+    bus_width = getattr(properties, "memory_bus_width", 0)
+    bandwidth = transfers_per_clock * clock_rate * 1e3 * bus_width / 8
     return bandwidth, False
 
 
