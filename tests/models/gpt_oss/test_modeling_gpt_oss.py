@@ -169,18 +169,20 @@ class GptOssModelTest(CausalLMModelTest, UnittestCompatMixin):
     @parameterized.expand([("float32",), ("bfloat16",)])
     def test_eager_attention_matches_repeat_kv(self, dtype):
         """
-        The eager attention folds the query heads of each key/value head into its rows instead of repeating the
-        key/value states. Check it against the `repeat_kv` computation: a left-padded prefill and cached decoding steps
-        on sliding and full attention layers, with the attention weights, then a training step with attention dropout.
+        The eager attention groups the query heads of each key/value head into its rows (`pack_gqa`) instead of
+        repeating the key/value states. Check it against the `repeat_kv` computation: a left-padded prefill and cached
+        decoding steps on sliding and full attention layers, with the attention weights, then (in float32) a training
+        step with attention dropout.
         """
         eager_attention_forward = modeling_gpt_oss.eager_attention_forward
 
         def eager_attention_with_repeat_kv(module, query, key, value, *args, **kwargs):
-            # With as many key/value heads as query heads, there is nothing to fold: this is the `repeat_kv` computation
-            n_rep = query.shape[1] // key.shape[1]
-            return eager_attention_forward(
-                module, query, repeat_kv(key, n_rep), repeat_kv(value, n_rep), *args, **kwargs
-            )
+            # With the key/value states repeated for every query head, there is nothing to group: main's computation
+            n_rep = module.num_key_value_groups
+            with patch.object(module, "num_key_value_groups", 1):
+                return eager_attention_forward(
+                    module, query, repeat_kv(key, n_rep), repeat_kv(value, n_rep), *args, **kwargs
+                )
 
         config = self.model_tester.get_config()
         config.num_attention_heads, config.num_key_value_heads = 8, 2
@@ -224,11 +226,14 @@ class GptOssModelTest(CausalLMModelTest, UnittestCompatMixin):
             self.assertEqual(weights.shape[:3], (3, 8, weights.shape[2]))
             torch.testing.assert_close(weights, expected_weights, **tolerance)
 
-        model.train()
-        loss_and_grads = training_step()
-        with patch.object(modeling_gpt_oss, "eager_attention_forward", eager_attention_with_repeat_kv):
-            expected_loss_and_grads = training_step()
-        torch.testing.assert_close(loss_and_grads, expected_loss_and_grads, **tolerance)
+        # The training step only in float32: in bf16, `repeat_kv`'s backward adds up gradients already rounded per
+        # query head, so the two key/value gradients round differently (the grouped ones are the closer to float32)
+        if dtype == "float32":
+            model.train()
+            loss_and_grads = training_step()
+            with patch.object(modeling_gpt_oss, "eager_attention_forward", eager_attention_with_repeat_kv):
+                expected_loss_and_grads = training_step()
+            torch.testing.assert_close(loss_and_grads, expected_loss_and_grads, **tolerance)
 
 
 RESULTS_PATH = Path(__file__).parent.parent.parent / "fixtures/gpt_oss/integration_tests.json"
