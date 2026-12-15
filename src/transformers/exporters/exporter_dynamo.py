@@ -43,6 +43,7 @@ import copy
 import inspect
 import sys
 import types
+from collections import defaultdict
 from collections.abc import MutableMapping
 from contextlib import contextmanager
 from typing import Any
@@ -544,12 +545,15 @@ def _flatten_to_context(obj: Any, tensors: list) -> Any:
 
     # --- Generic Python objects (by structural category) ---
     cls = type(obj)
-    if isinstance(obj, dict):  # dict subclasses (OrderedDict, etc.)
-        return {
+    if isinstance(obj, dict):  # dict subclasses (OrderedDict, defaultdict, etc.)
+        ctx = {
             "_t": "map",
             "p": _class_to_path(cls),
             "v": {k: _flatten_to_context(v, tensors) for k, v in obj.items()},
         }
+        if isinstance(obj, defaultdict):
+            ctx["f"] = _flatten_to_context(obj.default_factory, tensors)
+        return ctx
     if isinstance(obj, (tuple, list, set, frozenset)):  # sequences/sets incl. NamedTuple
         return {
             "_t": "seq",
@@ -604,7 +608,10 @@ def _unflatten_from_context(ctx: Any, tensors: list) -> Any:
     # --- Generic Python objects ---
     if t == "map":
         cls = _path_to_class(ctx["p"])
-        return cls({k: _unflatten_from_context(v, tensors) for k, v in ctx["v"].items()})
+        items = {k: _unflatten_from_context(v, tensors) for k, v in ctx["v"].items()}
+        if "f" in ctx:
+            return cls(_unflatten_from_context(ctx["f"], tensors), items)
+        return cls(items)
     if t == "seq":
         cls = _path_to_class(ctx["p"])
         items = [_unflatten_from_context(i, tensors) for i in ctx["v"]]

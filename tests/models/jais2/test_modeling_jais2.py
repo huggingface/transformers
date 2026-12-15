@@ -27,6 +27,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -51,7 +52,7 @@ class Jais2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Jais2ModelTest(CausalLMModelTest, unittest.TestCase):
+class Jais2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Jais2ModelTester
 
     @unittest.skip("Float8 quantization + TP numerical noise exceeds match threshold")
