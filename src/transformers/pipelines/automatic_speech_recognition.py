@@ -19,7 +19,6 @@ import numpy as np
 from huggingface_hub.utils import httpx
 
 from ..generation import GenerationConfig
-from ..models.auto.processing_auto import AutoProcessor
 from ..tokenization_python import PreTrainedTokenizer
 from ..utils import is_torch_available, is_torchaudio_available, logging
 from .audio_utils import ffmpeg_read

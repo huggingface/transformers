@@ -902,7 +902,7 @@ class CohereAsrV2ForConditionalGeneration(CohereAsrForConditionalGeneration):
             raise ValueError(
                 "`generate` got no `decoder_input_ids`: the model needs the decoder prompt with the language and "
                 "transcript mode. Build the inputs with `CohereAsrV2Processor.apply_transcription_request`, which "
-                "adds the prompt; the automatic-speech-recognition pipeline doesn't."
+                "adds the prompt."
             )
         return_alignment_logits = kwargs.pop("return_alignment_logits", False)
         return_word_timestamp_logits = kwargs.pop("return_word_timestamp_logits", False)
