@@ -33,8 +33,6 @@ FALLBACK_DEFAULTS = {
     "max_batch_tokens": 8192,
     "max_requests_per_batch": 1024,
     "max_blocks_per_request": 32,
-    "q_padding_interval_size": 64,
-    "kv_padding_interval_size": 64 * 256,  # 64 blocks of 256 tokens ie. 16384 tokens
 }
 BOUNDS = {
     "page_size": (4, 2**32),
@@ -59,8 +57,6 @@ def resolve_continuous_batching_config(
 
     # Look at whether the user explicitly asked for the block table before we assign a default value
     user_requested_block_table = cb_config.max_blocks_per_request is not None
-    # Same for cuda graphs, if the user signals they want CUDA graphs via any padding/cached-graph parameter
-    cuda_graph_requested = any([cb_config.q_padding_interval_size, cb_config.kv_padding_interval_size])
 
     # Resolve missing attributes for which we have hints. Must happen before no-hints resolve.
     resolve_using_hints(cb_config, workload_hints)
@@ -80,9 +76,7 @@ def resolve_continuous_batching_config(
 
     # Decide if CUDA graphs should be used. Should happen after compile configs are decided.
     is_attn_mask_needed = not is_flash_attention_requested(config)
-    decide_use_cuda_graphs(
-        cb_config=cb_config, is_attn_mask_needed=is_attn_mask_needed, cuda_graph_requested=cuda_graph_requested
-    )
+    decide_use_cuda_graphs(cb_config=cb_config, is_attn_mask_needed=is_attn_mask_needed)
 
     # Decide if asynchronous batching should be used. Should happen after CUDA graphs are decided.
     decide_use_async_batching(cb_config=cb_config, is_attn_mask_needed=is_attn_mask_needed)
@@ -122,10 +116,6 @@ def resolve_without_hints(cb_config: ContinuousBatchingConfig) -> None:
     cb_config.max_requests_per_batch = min(cb_config.max_requests_per_batch, cb_config.max_batch_tokens)
     if cb_config.max_blocks_per_request is None:
         cb_config.max_blocks_per_request = FALLBACK_DEFAULTS["max_blocks_per_request"]
-    if cb_config.q_padding_interval_size == 0:
-        cb_config.q_padding_interval_size = FALLBACK_DEFAULTS["q_padding_interval_size"]
-    if cb_config.kv_padding_interval_size == 0:
-        cb_config.kv_padding_interval_size = FALLBACK_DEFAULTS["kv_padding_interval_size"]
 
 
 def ensure_block_table_is_available(
@@ -223,12 +213,10 @@ def resolve_compile_configs(
     cb_config.decode_compile_config = decode_config
 
 
-def decide_use_cuda_graphs(
-    cb_config: ContinuousBatchingConfig, is_attn_mask_needed: bool, cuda_graph_requested: bool
-) -> None:
-    """Decides whether or not to use cuda graphs for continuous batching. If the user specified this in the config
-    or if they specified a parameter related to cuda graphs, they are turned on. Otherwise, we use a heuristic
-    based on the attention implementation: we turn on cuda graphs if and only if no attention mask is needed.
+def decide_use_cuda_graphs(cb_config: ContinuousBatchingConfig, is_attn_mask_needed: bool) -> None:
+    """Decides whether or not to use cuda graphs for continuous batching. If the user specified this in the config,
+    we follow their choice. Otherwise, we use a heuristic based on the attention implementation: we turn on cuda graphs
+    if and only if no attention mask is needed.
 
     This function modifies the `use_cuda_graph` attribute of the config in place, to a tuple of booleans.
     """
@@ -245,10 +233,6 @@ def decide_use_cuda_graphs(
     elif cb_config.use_cuda_graph is not None:
         if isinstance(cb_config.use_cuda_graph, bool):
             cb_config.use_cuda_graph = (cb_config.use_cuda_graph, cb_config.use_cuda_graph)
-
-    # Else if the user specified a parameter related to cuda graphs, we activate cuda graphs
-    elif cuda_graph_requested:
-        cb_config.use_cuda_graph = (True, True)
 
     # Otherwise we have a default heuristic based on the attention implementation:
     # attention implementations where an attention mask is needed suffer a lot more from the padding associated

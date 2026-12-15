@@ -156,6 +156,23 @@ class GroupedMmFallbackCompileTest(unittest.TestCase):
         for grad in compiled_results[2:]:
             self.assertTrue(torch.all(grad[1::2] == 0))
 
+    @require_torch_gpu
+    def test_forward_backward_reduce_overhead(self):
+        tensors = [self.hidden_states, self.experts.gate_up_proj, self.experts.down_proj]
+
+        def run(fn, top_k_index):
+            for tensor in tensors:
+                tensor.grad = None
+            output = fn(self.experts, self.hidden_states, top_k_index, self.top_k_weights)
+            output.square().sum().backward()
+            return [output.detach().clone()] + [tensor.grad.clone() for tensor in tensors]
+
+        routings = [self.top_k_index, self.top_k_index.flip(-1), (self.top_k_index + 1) % NUM_EXPERTS]
+        compiled = torch.compile(grouped_mm_experts_forward, mode="reduce-overhead")
+        for top_k_index in routings * 2:
+            expected = run(grouped_mm_experts_forward, top_k_index)
+            torch.testing.assert_close(run(compiled, top_k_index), expected, rtol=1e-4, atol=1e-4)
+
 
 @require_torch
 class AutoExpertsTest(unittest.TestCase):
@@ -196,6 +213,18 @@ class AutoExpertsTest(unittest.TestCase):
         # gradients, only `batched_mm` can run
         with patch("transformers.integrations.moe.is_cuda_stream_capturing", return_value=True):
             self.assertEqual(self.best("cuda", num_tokens=4, dtype=torch.float32), "batched_mm")
+
+    def test_missing_memory_properties_runs_grouped_mm(self):
+        # torch < 2.10 exposes neither the memory clock nor the bus width
+        for device_type in ("cuda", "rocm"):
+            with (
+                self.subTest(device_type=device_type),
+                patch("transformers.integrations.moe.get_device_type", return_value=device_type),
+                patch("torch.cuda.get_device_properties", return_value=types.SimpleNamespace()),
+                patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+                torch.no_grad(),
+            ):
+                self.assertEqual(self.best("meta", num_tokens=1), "grouped_mm")
 
     def test_xpu_decode_runs_batched_mm(self):
         # XPU reports its memory clock in MHz: read as kHz, the bandwidth would be 1000x too low to ever copy experts

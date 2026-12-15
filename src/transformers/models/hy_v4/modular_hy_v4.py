@@ -237,12 +237,13 @@ class HYV4Indexer(DeepseekV32Indexer):
         k = torch.cat([k_pass, k_rot], dim=-1).squeeze(2)  # [B, S, D]
 
         # Get the raw tokens
-        k = prepare_indexer_keys(k, attention_mask)
+        k = prepare_indexer_keys(k, attention_mask, **kwargs)
 
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
         scores = F.relu(scores)
 
         # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
@@ -255,7 +256,7 @@ class HYV4Indexer(DeepseekV32Indexer):
         index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
         # Convert selection back to its token indices
-        return select_indexer_tokens(index_scores, attention_mask, self.index_topk)
+        return select_indexer_tokens(index_scores, attention_mask, self.index_topk, **kwargs)
 
 
 class HYV4Attention(GlmMoeDsaAttention):
@@ -301,7 +302,7 @@ class HYV4Attention(GlmMoeDsaAttention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:

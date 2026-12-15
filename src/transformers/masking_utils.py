@@ -25,6 +25,7 @@ from .utils.deprecation import deprecate_kwarg
 from .utils.generic import GeneralInterface, is_flash_attention_requested
 from .utils.import_utils import (
     is_torch_flex_attn_available,
+    is_torchdynamo_compiling,
     is_torchdynamo_exporting,
     is_tracing,
 )
@@ -702,14 +703,14 @@ def flex_attention_mask(
     mask_function = add_offsets_to_mask_function(mask_function, q_offset, kv_offset)
 
     # Finally create the block mask
-    block_mask = create_block_mask(
+    block_mask_fn = create_block_mask if is_torchdynamo_compiling() else torch.compile(create_block_mask)
+    block_mask = block_mask_fn(
         mask_mod=mask_function,
         B=batch_size,
         H=None,
         Q_LEN=q_length,
         KV_LEN=kv_length,
         device=device,
-        _compile=True,
     )
     return block_mask
 
@@ -761,6 +762,18 @@ def find_packed_sequence_indices(position_ids: torch.Tensor) -> torch.Tensor | N
         return None
 
     return packed_sequence_mask
+
+
+def _raise_if_flash_attention_drops_overlays(config: PreTrainedConfig, *overlays: Callable | torch.Tensor | None):
+    """
+    Raise if Flash Attention is requested with a mask overlay: Flash Attention only receives the padding mask, so it
+    would silently ignore it (see https://github.com/huggingface/transformers/issues/51561).
+    """
+    if is_flash_attention_requested(config) and any(overlay is not None for overlay in overlays):
+        raise ValueError(
+            "Flash Attention cannot handle mask overlays (e.g. `or_mask_function`, `and_mask_function`, `block_sequence_ids`, etc.), "
+            "so the attention pattern cannot be respected. Please use another attn implementation!"
+        )
 
 
 def _preprocess_mask_arguments(
@@ -960,6 +973,7 @@ def create_causal_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function, block_sequence_ids)
 
     batch_size, dtype, device = inputs_embeds.shape[0], inputs_embeds.dtype, inputs_embeds.device
     mask_factory_function = causal_mask_function
@@ -1073,6 +1087,7 @@ def create_bidirectional_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function)
 
     embeds = encoder_hidden_states if encoder_hidden_states is not None else inputs_embeds
     batch_size, dtype = embeds.shape[0], embeds.dtype
@@ -1205,6 +1220,7 @@ def create_sliding_window_causal_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function, block_sequence_ids)
 
     sliding_window = getattr(config, "sliding_window", None)
     if sliding_window is None:
@@ -1325,6 +1341,7 @@ def create_bidirectional_sliding_window_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function)
 
     sliding_window = getattr(config, "sliding_window", None)
     if sliding_window is None:
@@ -1441,6 +1458,7 @@ def create_chunked_causal_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function, block_sequence_ids)
 
     chunk_size = getattr(config, "attention_chunk_size", None)
     if chunk_size is None:

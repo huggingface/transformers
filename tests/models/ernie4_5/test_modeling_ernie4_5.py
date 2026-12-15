@@ -25,6 +25,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -43,7 +44,7 @@ class Ernie4_5ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Ernie4_5ModelTest(CausalLMModelTest, unittest.TestCase):
+class Ernie4_5ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Ernie4_5ModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`
