@@ -19,7 +19,6 @@ import torch
 from torch import nn
 
 from ...generation.continuous_batching import PagedAttentionCache
-from ..hub_kernels import use_kernel_func_from_hub_with_fallback
 from .utils import P, R, supports_packed_inference
 
 
@@ -72,7 +71,6 @@ def packed_gated_delta_rule_forward(
             cu_seqlens_cpu=cu_seq_lens_q_cpu,
             initial_state=recurrent_state[read_index] if recurrent_state is not None else None,
             output_final_state=recurrent_state is not None,
-            use_qk_l2norm_in_kernel=True,  # needed by the kernel, otherwise it crashes
         )
 
     # Otherwise, use the decode path, which takes each token as a sequence of its own and is grapheable
@@ -85,12 +83,11 @@ def packed_gated_delta_rule_forward(
             beta=beta.transpose(0, 1),
             initial_state=recurrent_state[read_index] if recurrent_state is not None else None,
             output_final_state=recurrent_state is not None,
-            use_qk_l2norm_in_kernel=True,  # needed by the kernel, otherwise it crashes
         )
         out = out.transpose(0, 1)
 
     # If there is a cache, write the new states back into it
-    if recurrent_state is not None:
+    if recurrent_state is not None and final_state is not None:
         recurrent_state.index_copy_(0, write_index, final_state.to(recurrent_state.dtype))
     return out
 
@@ -142,7 +139,6 @@ def _apply_ut_inverses(
     return new_values, k_cumdecay
 
 
-@use_kernel_func_from_hub_with_fallback("chunk_gated_delta_rule", "fla")
 def gated_delta_rule_varlen(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -156,9 +152,7 @@ def gated_delta_rule_varlen(
     output_final_state: bool = False,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Gated delta rule over packed sequences, with one recurrent state per sequence. When the `fla` functions are
-    available (through `kernels` or the package) this is replaced by `chunk_gated_delta_rule`. Their ordering of
-    arguments differ, so the arguments after `value` must be passed by name.
+    """Gated delta rule over packed sequences, with one recurrent state per sequence.
 
     It works like `torch_chunk_gated_delta_rule`, except that each sequence is split in its own chunks. Hence, it's a
     bit more complex than `torch_chunk_gated_delta_rule`: to understand GDN, that function is a better starting point.
@@ -306,7 +300,6 @@ def gated_delta_rule_varlen(
     return output[None], final_states
 
 
-@use_kernel_func_from_hub_with_fallback("fused_recurrent_gated_delta_rule", "fla")
 def gated_delta_rule_decode(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -317,9 +310,7 @@ def gated_delta_rule_decode(
     output_final_state: bool = False,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Gated delta rule over sequences of only one token, with one recurrent state per sequence. When the `fla` functions are
-    available (through `kernels` or the package) this is replaced by `fused_recurrent_gated_delta_rule`. Their ordering
-    of arguments differ, so the arguments after `value` must be passed by name.
+    """Gated delta rule over sequences of only one token, with one recurrent state per sequence.
 
     Args:
         query: Queries of shape [num_sequences, 1, num_k_heads, k_head_dim], one token per sequence.
