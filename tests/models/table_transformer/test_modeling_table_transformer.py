@@ -25,6 +25,7 @@ from transformers.testing_utils import Expectations, require_timm, require_torch
 
 from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
+from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...unittest_compat import UnittestCompatMixin
@@ -572,11 +573,9 @@ class TableTransformerModelIntegrationTests(unittest.TestCase):
         # The v1.1 checkpoints store `size={"longest_edge": 800}` in their preprocessor config
         checkpoint = "microsoft/table-transformer-structure-recognition-v1.1-all"
         image_processor = AutoImageProcessor.from_pretrained(checkpoint)
-        model = TableTransformerForObjectDetection.from_pretrained(checkpoint)
-        model.to(torch_device)
+        model = TableTransformerForObjectDetection.from_pretrained(checkpoint, device_map=torch_device)
 
-        file_path = hf_hub_download(repo_id="nielsr/example-pdf", repo_type="dataset", filename="table.jpg")
-        image = Image.open(file_path).convert("RGB")
+        image = load_test_image("https://huggingface.co/datasets/nielsr/example-pdf/resolve/main/table.jpg")
         inputs = image_processor(image, return_tensors="pt").to(torch_device)
         # the longest edge (935 px) is scaled to 800, keeping the aspect ratio
         self.assertEqual(inputs["pixel_values"].shape, (1, 3, 219, 800))
