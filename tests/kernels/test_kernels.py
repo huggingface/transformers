@@ -1027,6 +1027,16 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
 class TestKernelMappingDeviceFiltering(TestCasePlus):
     """Test that kernel mappings correctly filter by current device."""
 
+    def test_parameterless_module_uses_its_device(self):
+        model = torch.nn.ModuleList([torch.nn.Identity()]).eval()
+        model.device = MagicMock(type="cuda")
+        kernel_config = KernelConfig({"RMSNorm": {"cuda": "kernels-community/liger-kernels:LigerRMSNorm"}})
+
+        with patch("transformers.utils.import_utils.is_rocm_platform", return_value=False):
+            kernel_config.create_compatible_mapping(model)
+
+        self.assertIn(Mode.INFERENCE, kernel_config.kernel_mapping["RMSNorm"]["cuda"])
+
     @parameterized.expand([("cuda",), ("rocm",)])
     def test_multi_device_mapping_filters_correctly(self, backend):
         """
