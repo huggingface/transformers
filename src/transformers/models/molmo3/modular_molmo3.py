@@ -1233,7 +1233,13 @@ class Molmo3Model(Molmo2Model):
         num_frames, rows, cols = video_grids.unbind(-1)
         image_grids = torch.stack([num_frames * rows, cols, torch.zeros_like(cols), torch.zeros_like(cols)], dim=-1)
         return self.get_image_embeds(
-            pixel_values_videos, video_token_pooling, image_grids, video_position_ids, num_frames, **kwargs
+            pixel_values_videos,
+            video_token_pooling,
+            image_grids,
+            video_position_ids,
+            num_frames,
+            return_dict=True,
+            **kwargs,
         )
 
     def get_placeholder_mask(

@@ -96,9 +96,12 @@ class DeprecatedMultimodalFeaturesGetter:
                 f"`{self.name}` is deprecated and will be removed in v5.40: use `{self.embeds_name}`, whose `embeds` "
                 "hold all items' rows and `num_tokens` each item's number of rows."
             )
-            outputs = get_embeds(*args, **kwargs)
+            return_dict = kwargs.pop("return_dict", None)
+            if return_dict is None:
+                return_dict = getattr(model.config, "return_dict", True)
+            outputs = get_embeds(*args, return_dict=True, **kwargs)
             if not isinstance(outputs, MultimodalEmbeddingOutput) or outputs.embeds is None:
-                return outputs
+                return outputs if return_dict else outputs.to_tuple()
             outputs = copy.copy(outputs)
             num_tokens = outputs.num_tokens.tolist()
             items = outputs.embeds.split(num_tokens)
@@ -115,7 +118,7 @@ class DeprecatedMultimodalFeaturesGetter:
             outputs.__dict__["_legacy_pooler_output"] = pooler_output
             if getattr(outputs, "deepstack_features", None) is not None:
                 outputs.deepstack_features = [features.split(num_tokens) for features in outputs.deepstack_features]
-            return outputs
+            return outputs if return_dict else outputs.to_tuple()
 
         return get_features
 

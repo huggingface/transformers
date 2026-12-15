@@ -142,6 +142,21 @@ class MultimodalEmbeddingOutput(ModelOutput):
             return self.embeds
         return self.embeds.split(self.num_tokens.tolist())
 
+    def __getitem__(self, key):
+        if key == "pooler_output" and "_legacy_pooler_output" in self.__dict__:
+            return self.pooler_output
+        return super().__getitem__(key)
+
+    def to_tuple(self) -> tuple:
+        if "_legacy_pooler_output" not in self.__dict__:
+            return super().to_tuple()
+        # As the deprecated `get_{modality}_features` returned it on `main`: `pooler_output` in the place of `embeds`
+        return tuple(
+            self.__dict__["_legacy_pooler_output"] if key == "embeds" else self[key]
+            for key in self.keys()
+            if key != "num_tokens"
+        )
+
 
 @dataclass
 class MultimodalEmbeddingOutputWithDeepstackFeatures(MultimodalEmbeddingOutput):

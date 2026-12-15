@@ -1689,10 +1689,25 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             # Let's generate again, but passing `mm_encoder_outputs`. The generated texts should be identical
             position_ids = model._prepare_position_ids_for_generation(inputs_dict["input_ids"], inputs_dict)
             inputs_dict_with_encoded_outputs = model._prepare_multimodal_encoder_kwargs_for_generation(inputs_dict)
-            second_output = model.generate(
-                **inputs_dict_with_encoded_outputs, position_ids=position_ids, **generation_kwargs
-            )
+            passed_mm_encoder_outputs = inputs_dict_with_encoded_outputs["mm_encoder_outputs"]
+            passed_modalities = list(passed_mm_encoder_outputs)
+            prefill = model._prefill
+            kwargs_after_prefill = []
+
+            def record_kwargs_after_prefill(input_ids, generation_config, model_kwargs, *args, **kwargs):
+                outputs = prefill(input_ids, generation_config, model_kwargs, *args, **kwargs)
+                kwargs_after_prefill.append(dict(model_kwargs))
+                return outputs
+
+            with patch.object(model, "_prefill", record_kwargs_after_prefill):
+                second_output = model.generate(
+                    **inputs_dict_with_encoded_outputs, position_ids=position_ids, **generation_kwargs
+                )
             self.assertListEqual(first_outputs.tolist(), second_output.tolist())
+            # `generate` frees its own copy of the features after prefill, unless decoding can run the prefill again,
+            # and leaves the passed ones as they are
+            self.assertEqual("mm_encoder_outputs" in kwargs_after_prefill[0], model._reuses_mm_encoder_outputs)
+            self.assertListEqual(list(passed_mm_encoder_outputs), passed_modalities)
 
     @pytest.mark.generate
     def test_generate_from_multimodal_encoder_outputs_and_raw_data(self):
