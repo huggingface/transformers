@@ -731,6 +731,33 @@ class HYV4VLForConditionalGeneration(Qwen2VLForConditionalGeneration):
             config.text_config.hidden_size, config.text_config.vocab_size, bias=False, dtype=torch.float32
         )
 
+    def _prepare_position_ids_for_generation(self, inputs_tensor, model_kwargs):
+        cache = model_kwargs.get("cache")
+        mask = model_kwargs.get("attention_mask")
+        if cache is not None and (past := cache.get_seq_length()):
+            delta = getattr(cache, "_hy_v4_vl_rope_deltas", None)
+            if delta is not None:
+                self.model.rope_deltas = delta
+            # The mask spans the entire conversation even when the caller sends only the uncached tokens.
+            if mask is not None and mask.shape[1] == past + inputs_tensor.shape[1]:
+                types = model_kwargs.get("mm_token_type_ids")
+                if types is None and model_kwargs.get("video_grid_thw") is not None:
+                    raise ValueError("Video suffixes require mm_token_type_ids or explicit position_ids.")
+                if types is not None and types[:, -inputs_tensor.shape[1] :].any():
+                    if delta is None or delta.shape[0] != mask.shape[0] or inputs_tensor.ndim != 2:
+                        raise ValueError("Pass explicit position_ids when the cached multimodal offset is unknown.")
+                    suffix_mask = mask[:, past:]
+                    positions, _ = self.model.get_rope_index(
+                        inputs_tensor,
+                        mm_token_type_ids=types[:, -inputs_tensor.shape[1] :],
+                        attention_mask=suffix_mask,
+                        image_grid_thw=model_kwargs.get("image_grid_thw"),
+                        video_grid_thw=model_kwargs.get("video_grid_thw"),
+                    )
+                    offset = mask[:, :past].sum(-1, keepdim=True) + delta
+                    return (positions + offset).masked_fill(~suffix_mask.bool(), 0)
+        return super()._prepare_position_ids_for_generation(inputs_tensor, model_kwargs)
+
     def _maybe_prepare_encoder_kwargs_for_generation(
         self, inputs_tensor, model_kwargs, model_input_name, generation_config
     ):
@@ -822,6 +849,22 @@ class HYV4VLForConditionalGeneration(Qwen2VLForConditionalGeneration):
         if expanded is not None:
             model_kwargs["mm_encoder_outputs"] = expanded
         return input_ids, model_kwargs
+
+    def _prefill(self, input_ids, generation_config, model_kwargs, is_first_iteration=True):
+        outputs = super()._prefill(input_ids, generation_config, model_kwargs, is_first_iteration)
+        positions = model_kwargs.get("position_ids")
+        if outputs.cache is not None and positions is not None and positions.ndim == 3 and positions.shape[0] >= 3:
+            # Explicit positions bypass get_rope_index. Recover the offset from T/H/W, excluding the text axis.
+            vision = positions[-3:]
+            mask = model_kwargs.get("attention_mask")
+            length = vision.shape[-1]
+            if mask is not None:
+                vision = vision.masked_fill(~mask[:, -length:].bool(), -1)
+                length = mask.sum(-1)
+            delta = (vision.amax(dim=(0, 2)) + 1 - length).unsqueeze(1)
+            self.model.rope_deltas = delta
+            outputs.cache._hy_v4_vl_rope_deltas = delta
+        return outputs
 
     def forward(
         self,

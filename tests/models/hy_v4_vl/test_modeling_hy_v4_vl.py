@@ -318,6 +318,38 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
                 self.assertFalse(torch.equal(actual.logits[0][0], baseline[0]))
                 self.assertTrue(torch.equal(actual.logits[0][1], baseline[1]))
 
+    @parameterized.expand([("suffix", None), ("suffix", 2), ("explicit", 3), ("explicit_suffix", 2)])
+    def test_video_prefill_three_turn_positions(self, mode, chunk_size):
+        v = self.model_tester.video_token_id
+        model, inputs = self._video_generation_inputs([[10] + [v] * 6 + [11, 9]], [[1, 4, 4]])
+        inputs.update(return_dict_in_generate=True, prefix_allowed_tokens_fn=lambda batch, ids: [12])
+        first = model.generate(**inputs)
+        ids = torch.cat([first.sequences, inputs["input_ids"]], dim=1)
+        types = ids.eq(v).long() * 2
+        expected, delta = model.model.get_rope_index(ids, types, video_grid_thw=inputs["video_grid_thw"].repeat(2, 1))
+        past = first.cache.get_seq_length()
+        start = past if mode.endswith("suffix") else 0
+        inputs.update(
+            input_ids=ids[:, start:], attention_mask=torch.ones_like(ids), mm_token_type_ids=types[:, start:]
+        )
+        if mode.startswith("explicit"):
+            inputs["position_ids"] = expected[..., start:]
+
+        observed = []
+
+        def capture_positions(module, args, kwargs):
+            observed.append(kwargs["position_ids"].expand(3, -1, -1))
+
+        with model.model.language_model.rotary_emb.register_forward_pre_hook(capture_positions, with_kwargs=True):
+            second = model.generate(**inputs, cache=first.cache, prefill_chunk_size=chunk_size)
+            # Exclude the decode step; a locally numbered suffix or a text-only offset is not sufficient.
+            torch.testing.assert_close(torch.cat(observed[:-1], dim=-1), expected[..., past:])
+            torch.testing.assert_close(model.model.rope_deltas, delta)
+            history = torch.cat([ids, second.sequences[:, -2:], ids[:, -1:]], dim=1)
+            observed.clear()
+            model.generate(history, cache=second.cache, max_new_tokens=1, do_sample=False)
+            self.assertEqual(observed[0].tolist(), [[[15, 16]]] * 3)
+
     def test_video_prefill_with_past_and_beams(self):
         i, v = self.model_tester.image_token_id, self.model_tester.video_token_id
         rows = [[i, i, 10, v, v, 11, 9], [i, i, 10, v, v, 11, 8]]
