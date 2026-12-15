@@ -425,6 +425,22 @@ decide(
 
 [[autodoc]] DecisionConfig
 
+#### Decision processors
+
+To work with model inputs directly, use the model's decision processor with its tokenizer or multimodal processor
+and `model.decision_config`. For example, [JEV](../model_doc/jev#training) uses [`JevProcessor`].
+
+Call `render(request)` to inspect the parsed questions and option order. If you already have targets in that order,
+call the processor with `targets` to get a batch with labels. Omit `targets` for inference.
+
+To add a decision model, subclass [`DecisionProcessor`] and implement `prepare_batch`. The base class renders the
+requests and passes the prompts and optional targets to that method.
+
+[[autodoc]] DecisionProcessor
+    - __call__
+    - render
+    - prepare_batch
+
 ### FillMaskPipeline
 
 [[autodoc]] FillMaskPipeline

@@ -40,9 +40,11 @@ decide(
 
 See the [decision pipeline](../main_classes/pipelines#transformers.DecisionPipeline) for image assets.
 
-Without the pipeline, decision models are used like `generate`: the decision config renders a prompt per question (or
-one for all of them) with the chat template, `decide` scores the options of each question, and `Question.answer` turns
-the scores into answers:
+## Inference with JevProcessor
+
+[`JevProcessor`] uses the checkpoint's chat template to render one prompt per question or a single prompt for all
+questions. For each prompt, pass the inputs and parsed questions from `render()` to `model.decide()`. Use
+`Question.answer()` to turn the probabilities into answers.
 
 > [!IMPORTANT]
 > `from_pretrained` does not load the LoRA of checkpoints that keep it in a subfolder (`decision_config.adapter`, e.g.
@@ -86,7 +88,9 @@ pipeline("decision", model="vllm-sr/d3")(request)  # or perplexity-ai/pplx-decid
 
 [JEV](https://huggingface.co/autotrust/JEV-9B#training-details) uses KL divergence over the active options and adds
 half the ranked probability score for ordered Score questions.
-Use [`JevProcessor`] to render a request and build a batch. For JEV, each batch contains one rendered prompt.
+
+Call [`JevProcessor`] with one target distribution per question. JEV accepts one rendered prompt per batch.
+If the template renders a separate prompt for each question, train on one question at a time.
 Start each target with zero for the null option, followed by the probabilities in the order the options appear.
 For yes/no questions, the checkpoint sets this order in `config.noul_options`.
 
@@ -112,13 +116,9 @@ different numbers of questions correctly. The standard `Trainer` averages the mi
 
 [[autodoc]] JevConfig
 
-## DecisionProcessor
-
-[[autodoc]] DecisionProcessor
-    - __call__
-    - render
-
 ## JevProcessor
+
+See [decision processors](../main_classes/pipelines#decision-processors) for the shared rendering and batching API.
 
 [[autodoc]] JevProcessor
     - prepare_batch
