@@ -661,8 +661,8 @@ class StaticSlidingWindowLayer(StaticLayer):
                 return full_key_states, full_value_states
         else:
             # Roll by 1 to the left
-            self.keys = self.keys.roll(-1, dim=-2)
-            self.values = self.values.roll(-1, dim=-2)
+            self.keys[:, :, :-1, :].copy_(self.keys[:, :, 1:, :])
+            self.values[:, :, :-1, :].copy_(self.values[:, :, 1:, :])
             # Assign the next token to the right
             cache_position = torch.tensor([-1], dtype=int, device=self.device)
             self.keys.index_copy_(2, cache_position, key_states)
@@ -679,7 +679,7 @@ class StaticSlidingWindowLayer(StaticLayer):
             kv_offset = self.cumulative_length - max(sliding_window - query_length, 0)
 
         if query_length > 1:
-            kv_length = sliding_window + query_length
+            kv_length = max(sliding_window, query_length) if self.is_empty else sliding_window + query_length
         else:
             kv_length = sliding_window
 
