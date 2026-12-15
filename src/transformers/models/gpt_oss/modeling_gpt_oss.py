@@ -210,6 +210,24 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     return q_embed, k_embed
 
 
+def pack_gqa(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """
+    The query heads sharing a key/value head become its rows: (batch, num_attention_heads, seqlen, dim) ->
+    (batch, num_key_value_heads, n_rep * seqlen, dim). A matmul with the key/value states then computes what it
+    would after `repeat_kv`, without copying them.
+    """
+    batch, num_attention_heads, slen, dim = hidden_states.shape
+    return hidden_states.reshape(batch, num_attention_heads // n_rep, n_rep * slen, dim)
+
+
+def unpack_gqa(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """
+    Undoes `pack_gqa`: (batch, num_key_value_heads, n_rep * seqlen, dim) -> (batch, num_attention_heads, seqlen, dim)
+    """
+    batch, num_key_value_heads, rows, dim = hidden_states.shape
+    return hidden_states.reshape(batch, num_key_value_heads * n_rep, rows // n_rep, dim)
+
+
 def eager_attention_forward(
     module: nn.Module,
     query: torch.Tensor,
@@ -220,17 +238,13 @@ def eager_attention_forward(
     dropout: float | int = 0.0,
     **kwargs,
 ):
-    # The query heads sharing a key/value head are folded into its query rows: same products as with `repeat_kv`,
-    # without copying the key/value states (the whole cache when decoding) for every query head
-    batch, num_heads, q_len, head_dim = query.shape
-    num_kv_heads, kv_len = key.shape[1], key.shape[2]
-    rows = num_heads // num_kv_heads * q_len
-    attn_weights = torch.matmul(query.reshape(batch, num_kv_heads, rows, head_dim), key.transpose(2, 3))
-    attn_weights = attn_weights.view(batch, num_heads, q_len, kv_len) * scaling
+    # Instead of `repeat_kv`, which copies the key/value states (the whole cache when decoding) for every query head
+    n_rep = query.shape[1] // key.shape[1]
+    attn_weights = unpack_gqa(torch.matmul(pack_gqa(query, n_rep), key.transpose(2, 3)), n_rep) * scaling
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
-    sinks = module.sinks.reshape(1, -1, 1, 1).expand(batch, -1, q_len, -1)
+    sinks = module.sinks.reshape(1, -1, 1, 1).expand(query.shape[0], -1, query.shape[-2], -1)
     combined_logits = torch.cat([attn_weights, sinks], dim=-1)
 
     # This was not in the original implementation and slightly affect results; it prevents overflow in BF16/FP16
@@ -240,8 +254,8 @@ def eager_attention_forward(
     probs = F.softmax(combined_logits, dim=-1, dtype=combined_logits.dtype)
     scores = probs[..., :-1]  # we drop the sink here
     attn_weights = nn.functional.dropout(scores, p=dropout, training=module.training).to(value.dtype)
-    attn_output = torch.matmul(attn_weights.reshape(batch, num_kv_heads, rows, kv_len), value)
-    attn_output = attn_output.view(batch, num_heads, q_len, value.shape[-1]).transpose(1, 2).contiguous()
+    attn_output = unpack_gqa(torch.matmul(pack_gqa(attn_weights, n_rep), value), n_rep)
+    attn_output = attn_output.transpose(1, 2).contiguous()
     return attn_output, attn_weights
 
 
