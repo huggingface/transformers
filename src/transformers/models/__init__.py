@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from .bart import *
     from .barthez import *
     from .bartpho import *
+    from .based import *
     from .beam import *
     from .beit import *
     from .bert import *

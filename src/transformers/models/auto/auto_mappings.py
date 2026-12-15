@@ -53,6 +53,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("bamba", "BambaConfig"),
         ("bark", "BarkConfig"),
         ("bart", "BartConfig"),
+        ("based", "BasedConfig"),
         ("beam", "BeamConfig"),
         ("beit", "BeitConfig"),
         ("bert", "BertConfig"),
