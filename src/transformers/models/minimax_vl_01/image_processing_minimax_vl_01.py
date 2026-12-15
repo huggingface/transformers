@@ -53,15 +53,9 @@ class MiniMaxVL01ImageProcessorKwargs(ImagesKwargs, total=False):
     patch_size: int
 
 
-MINIMAX_VL_01_TILE_SIZE = 336
-MINIMAX_VL_01_MAX_TILES_PER_SIDE = 6
-MINIMAX_VL_01_MAX_TILES = 18
-MINIMAX_VL_01_IMAGE_GRID_PINPOINTS = [
-    [MINIMAX_VL_01_TILE_SIZE * rows, MINIMAX_VL_01_TILE_SIZE * cols]
-    for rows in range(1, MINIMAX_VL_01_MAX_TILES_PER_SIDE + 1)
-    for cols in range(1, MINIMAX_VL_01_MAX_TILES_PER_SIDE + 1)
-    if rows * cols <= MINIMAX_VL_01_MAX_TILES
-]
+def get_default_image_grid_pinpoints() -> list[list[int]]:
+    # The default canvases use 336-pixel tiles, with up to 6 tiles per side and 18 total.
+    return [[336 * rows, 336 * cols] for rows in range(1, 7) for cols in range(1, 7) if rows * cols <= 18]
 
 
 @auto_docstring
@@ -72,14 +66,14 @@ class MiniMaxVL01ImageProcessor(TorchvisionBackend):
     resample = PILImageResampling.BICUBIC
     image_mean = OPENAI_CLIP_MEAN
     image_std = OPENAI_CLIP_STD
-    size = {"height": MINIMAX_VL_01_TILE_SIZE, "width": MINIMAX_VL_01_TILE_SIZE}
+    size = {"height": 336, "width": 336}
     default_to_square = False
     crop_size = None
     do_resize = True
     do_rescale = True
     do_normalize = True
     do_convert_rgb = True
-    image_grid_pinpoints = MINIMAX_VL_01_IMAGE_GRID_PINPOINTS
+    image_grid_pinpoints = get_default_image_grid_pinpoints()
     patch_size = 14
 
     def __init__(self, **kwargs: Unpack[MiniMaxVL01ImageProcessorKwargs]):

@@ -133,6 +133,18 @@ class MiniMaxVL01TextRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
+def apply_mask_to_padding_states(hidden_states, attention_mask):
+    """
+    Tunes out the hidden states for padding tokens, see https://github.com/state-spaces/mamba/issues/66
+    """
+    # NOTE: attention mask is a 2D boolean tensor
+    if attention_mask is not None:
+        dtype = hidden_states.dtype
+        hidden_states = (hidden_states * attention_mask[:, :, None]).to(dtype)
+
+    return hidden_states
+
+
 class MiniMaxVL01TextLightningAttention(nn.Module):
     def __init__(self, config: MiniMaxVL01TextConfig, layer_idx: int):
         super().__init__()
@@ -196,6 +208,7 @@ class MiniMaxVL01TextLightningAttention(nn.Module):
         num_blocks = (seq_len + self.block_size - 1) // self.block_size
 
         qkv_states = self.act_fn(self.qkv_proj(hidden_states))
+        qkv_states = apply_mask_to_padding_states(qkv_states, attention_mask)
         qkv_states = qkv_states.reshape(batch_size, seq_len, self.num_attention_heads, 3 * self.head_dim)
 
         query_states, key_states, value_states = torch.split(qkv_states, self.head_dim, dim=3)
@@ -203,10 +216,6 @@ class MiniMaxVL01TextLightningAttention(nn.Module):
         query_states = query_states.transpose(1, 2)
         key_states = key_states.transpose(1, 2)
         value_states = value_states.transpose(1, 2)
-
-        if attention_mask is not None:
-            padding_mask = ~attention_mask[:, None, :, None].to(torch.bool)
-            value_states = value_states.masked_fill(padding_mask, 0)
 
         # calculated (K.T @ V) and saved as cache
         attn_weights_inter = None
@@ -958,7 +967,7 @@ class MiniMaxVL01Model(MiniMaxVL01PreTrainedModel):
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
         pixel_values (`torch.FloatTensor`):
-            A flat 4D patch tensor or a padded 5D patch tensor.
+            A flat tensor of shape `(total_crops, channels, height, width)`.
         image_sizes (`torch.Tensor` of shape `(num_images, 2)`):
             Original image sizes in `(height, width)` order.
         """
@@ -970,13 +979,6 @@ class MiniMaxVL01Model(MiniMaxVL01PreTrainedModel):
             )
             for image_size in image_sizes
         ]
-        if pixel_values.dim() == 5:
-            pixel_values = torch.cat(
-                [pixel_value[:num_patch] for pixel_value, num_patch in zip(pixel_values, image_num_patches)], dim=0
-            )
-        elif pixel_values.dim() != 4:
-            raise ValueError(f"pixel_values of shape {pixel_values.shape}, expected 4 or 5 dimensions")
-
         image_outputs = self.vision_tower(pixel_values, return_dict=True, **kwargs)
         if isinstance(vision_feature_layer, int):
             selected_image_feature = image_outputs.hidden_states[vision_feature_layer]
@@ -1040,7 +1042,7 @@ class MiniMaxVL01Model(MiniMaxVL01PreTrainedModel):
     ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
         r"""
         pixel_values (`torch.FloatTensor`, *optional*):
-            A flat tensor of shape `(total_crops, channels, height, width)` or a padded 5D crop tensor.
+            A flat tensor of shape `(total_crops, channels, height, width)`.
             Each image's thumbnail precedes its high-resolution crops.
         image_sizes (`torch.LongTensor` of shape `(num_images, 2)`, *optional*):
             Original image sizes in `(height, width)` order.
@@ -1121,7 +1123,7 @@ class MiniMaxVL01ForConditionalGeneration(MiniMaxVL01PreTrainedModel, Generation
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
         pixel_values (`torch.FloatTensor`):
-            A flat 4D patch tensor or a padded 5D patch tensor.
+            A flat tensor of shape `(total_crops, channels, height, width)`.
         image_sizes (`torch.Tensor` of shape `(num_images, 2)`):
             Original image sizes in `(height, width)` order.
         """
@@ -1154,7 +1156,7 @@ class MiniMaxVL01ForConditionalGeneration(MiniMaxVL01PreTrainedModel, Generation
     ) -> tuple | MultimodalMoeCausalLMOutputWithPast:
         r"""
         pixel_values (`torch.FloatTensor`, *optional*):
-            A flat tensor of shape `(total_crops, channels, height, width)` or a padded 5D crop tensor.
+            A flat tensor of shape `(total_crops, channels, height, width)`.
             Each image's thumbnail precedes its high-resolution crops.
         image_sizes (`torch.LongTensor` of shape `(num_images, 2)`, *optional*):
             Original image sizes in `(height, width)` order.

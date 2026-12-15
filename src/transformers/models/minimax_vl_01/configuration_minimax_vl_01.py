@@ -26,10 +26,6 @@ from ...utils import auto_docstring
 from ..auto import AutoConfig
 
 
-MINIMAX_VL_01_NUM_HIDDEN_LAYERS = 80
-MINIMAX_VL_01_RESIDUAL_ALPHA = (2 * MINIMAX_VL_01_NUM_HIDDEN_LAYERS) ** 0.25
-
-
 @auto_docstring(checkpoint="MiniMaxAI/MiniMax-VL-01")
 @strict
 class MiniMaxVL01TextConfig(PreTrainedConfig):
@@ -94,7 +90,7 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
     vocab_size: int = 200064
     hidden_size: int = 6144
     intermediate_size: int = 9216
-    num_hidden_layers: int = MINIMAX_VL_01_NUM_HIDDEN_LAYERS
+    num_hidden_layers: int = 80
     num_attention_heads: int = 64
     num_key_value_heads: int = 8
     head_dim: int | None = 128
@@ -116,11 +112,11 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
     rope_parameters: RopeParameters | dict | None = None
     layer_types: list[str] | None = None
     block_size: int = 256
-    full_attn_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
+    full_attn_alpha_factor: int | float = (2 * 80) ** 0.25
     full_attn_beta_factor: int | float = 1
-    linear_attn_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
+    linear_attn_alpha_factor: int | float = (2 * 80) ** 0.25
     linear_attn_beta_factor: int | float = 1
-    mlp_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
+    mlp_alpha_factor: int | float = (2 * 80) ** 0.25
     mlp_beta_factor: int | float = 1
     base_config_key = "text_config"
 
@@ -157,15 +153,9 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
         return super().convert_rope_params_to_dict(**kwargs)
 
 
-MINIMAX_VL_01_TILE_SIZE = 336
-MINIMAX_VL_01_MAX_TILES_PER_SIDE = 6
-MINIMAX_VL_01_MAX_TILES = 18
-MINIMAX_VL_01_IMAGE_GRID_PINPOINTS = [
-    [MINIMAX_VL_01_TILE_SIZE * rows, MINIMAX_VL_01_TILE_SIZE * cols]
-    for rows in range(1, MINIMAX_VL_01_MAX_TILES_PER_SIDE + 1)
-    for cols in range(1, MINIMAX_VL_01_MAX_TILES_PER_SIDE + 1)
-    if rows * cols <= MINIMAX_VL_01_MAX_TILES
-]
+def get_default_image_grid_pinpoints() -> list[list[int]]:
+    # The default canvases use 336-pixel tiles, with up to 6 tiles per side and 18 total.
+    return [[336 * rows, 336 * cols] for rows in range(1, 7) for cols in range(1, 7) if rows * cols <= 18]
 
 
 @auto_docstring(checkpoint="MiniMaxAI/MiniMax-VL-01")
@@ -187,7 +177,7 @@ class MiniMaxVL01Config(PreTrainedConfig):
             init_kwargs={
                 "hidden_act": "gelu",
                 "hidden_size": 1024,
-                "image_size": MINIMAX_VL_01_TILE_SIZE,
+                "image_size": 336,
                 "intermediate_size": 4096,
                 "num_attention_heads": 16,
                 "num_hidden_layers": 24,
@@ -208,11 +198,8 @@ class MiniMaxVL01Config(PreTrainedConfig):
     image_token_id: int = 200025
 
     def __post_init__(self, **kwargs):
-        self.image_grid_pinpoints = (
-            self.image_grid_pinpoints
-            if self.image_grid_pinpoints is not None
-            else [pinpoint.copy() for pinpoint in MINIMAX_VL_01_IMAGE_GRID_PINPOINTS]
-        )
+        if self.image_grid_pinpoints is None:
+            self.image_grid_pinpoints = get_default_image_grid_pinpoints()
 
         super().__post_init__(**kwargs)
 

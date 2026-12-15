@@ -64,17 +64,9 @@ from ..minimax.modeling_minimax import (
 )
 
 
-MINIMAX_VL_01_TILE_SIZE = 336
-MINIMAX_VL_01_MAX_TILES_PER_SIDE = 6
-MINIMAX_VL_01_MAX_TILES = 18
-MINIMAX_VL_01_IMAGE_GRID_PINPOINTS = [
-    [MINIMAX_VL_01_TILE_SIZE * rows, MINIMAX_VL_01_TILE_SIZE * cols]
-    for rows in range(1, MINIMAX_VL_01_MAX_TILES_PER_SIDE + 1)
-    for cols in range(1, MINIMAX_VL_01_MAX_TILES_PER_SIDE + 1)
-    if rows * cols <= MINIMAX_VL_01_MAX_TILES
-]
-MINIMAX_VL_01_NUM_HIDDEN_LAYERS = 80
-MINIMAX_VL_01_RESIDUAL_ALPHA = (2 * MINIMAX_VL_01_NUM_HIDDEN_LAYERS) ** 0.25
+def get_default_image_grid_pinpoints() -> list[list[int]]:
+    # The default canvases use 336-pixel tiles, with up to 6 tiles per side and 18 total.
+    return [[336 * rows, 336 * cols] for rows in range(1, 7) for cols in range(1, 7) if rows * cols <= 18]
 
 
 @auto_docstring(checkpoint="MiniMaxAI/MiniMax-VL-01")
@@ -126,7 +118,7 @@ class MiniMaxVL01TextConfig(MiniMaxConfig):
     vocab_size: int = 200064
     hidden_size: int = 6144
     intermediate_size: int = 9216
-    num_hidden_layers: int = MINIMAX_VL_01_NUM_HIDDEN_LAYERS
+    num_hidden_layers: int = 80
     num_attention_heads: int = 64
     head_dim: int | None = 128
     max_position_embeddings: int = 8192
@@ -135,9 +127,9 @@ class MiniMaxVL01TextConfig(MiniMaxConfig):
     sliding_window: None = None
     num_local_experts: int = 32
     router_aux_loss_coef = AttributeError()
-    full_attn_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
-    linear_attn_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
-    mlp_alpha_factor: int | float = MINIMAX_VL_01_RESIDUAL_ALPHA
+    full_attn_alpha_factor: int | float = (2 * 80) ** 0.25
+    linear_attn_alpha_factor: int | float = (2 * 80) ** 0.25
+    mlp_alpha_factor: int | float = (2 * 80) ** 0.25
 
     def __post_init__(self, **kwargs):
         kwargs.pop("model_type", None)
@@ -183,7 +175,7 @@ class MiniMaxVL01Config(LlavaNextConfig):
             init_kwargs={
                 "hidden_act": "gelu",
                 "hidden_size": 1024,
-                "image_size": MINIMAX_VL_01_TILE_SIZE,
+                "image_size": 336,
                 "intermediate_size": 4096,
                 "num_attention_heads": 16,
                 "num_hidden_layers": 24,
@@ -200,11 +192,8 @@ class MiniMaxVL01Config(LlavaNextConfig):
     image_seq_length = AttributeError()
 
     def __post_init__(self, **kwargs):
-        self.image_grid_pinpoints = (
-            self.image_grid_pinpoints
-            if self.image_grid_pinpoints is not None
-            else [pinpoint.copy() for pinpoint in MINIMAX_VL_01_IMAGE_GRID_PINPOINTS]
-        )
+        if self.image_grid_pinpoints is None:
+            self.image_grid_pinpoints = get_default_image_grid_pinpoints()
 
         PreTrainedConfig.__post_init__(self, **kwargs)
 
@@ -275,6 +264,302 @@ class MiniMaxVL01TextModel(MiniMaxModel):
     pass
 
 
+def unpad_image(tensor, original_size):
+    """Unpad spatial features using the floor rounding of the released MiniMax-VL-01 implementation."""
+    if not isinstance(original_size, (list, tuple)):
+        if not isinstance(original_size, (torch.Tensor, np.ndarray)):
+            raise TypeError(
+                f"image_size invalid type: {type(original_size)} not valid, should be a list, tuple, array, or tensor"
+            )
+        original_size = original_size.tolist()
+    original_height, original_width = original_size
+    current_height, current_width = tensor.shape[1:]
+
+    original_aspect_ratio = original_width / original_height
+    current_aspect_ratio = current_width / current_height
+    if original_aspect_ratio > current_aspect_ratio:
+        new_height = int(original_height * current_width) // original_width
+        padding = (current_height - new_height) // 2
+        return tensor[:, padding : current_height - padding, :]
+
+    new_width = int(original_width * current_height) // original_height
+    padding = (current_width - new_width) // 2
+    return tensor[:, :, padding : current_width - padding]
+
+
+class MiniMaxVL01MultiModalProjector(LlavaNextMultiModalProjector):
+    pass
+
+
+class MiniMaxVL01PreTrainedModel(LlavaNextPreTrainedModel):
+    _no_split_modules = ["MiniMaxVL01TextDecoderLayer"]
+    _can_compile_fullgraph = False
+    _keys_to_ignore_on_load_missing = [
+        # MiniMax computes these buffers from the text config when initializing the attention layers.
+        r"(?:model\.)?language_model\.layers\.\d+\.self_attn\.(slope_rate|query_decay|key_decay|diagonal_decay)$",
+        # The checkpoint's CLIP omits the pooling LayerNorm. VL-01 consumes the encoder hidden states.
+        r"(?:model\.)?vision_tower\.post_layernorm\.(weight|bias)",
+    ]
+
+
+@auto_docstring(
+    custom_intro="The MiniMax-VL-01 model, consisting of a CLIP vision encoder and a MiniMax language backbone."
+)
+class MiniMaxVL01Model(LlavaNextModel):
+    def pack_image_features(self, image_features, image_sizes, image_newline=None):
+        """
+        Reshape, unpad and then pack each image_feature into a single image_features tensor containing all visual vectors.
+
+        Args:
+            image_features (`list[torch.Tensor]` of length num_images, each of shape `(num_patches, image_length, embed_dim)`)
+                List of image feature tensor, each contains all the visual feature of all patches.
+            image_sizes (`torch.Tensor` of shape `(num_images, 2)`)
+                Actual image size of each images (H, W).
+            image_newline (`torch.Tensor` of shape `(embed_dim)`)
+                New line embedding vector.
+        Returns:
+            image_features (`torch.Tensor` of shape `(all_feat_len, embed_dim)`)
+            feature_lens (`list[int]`)
+                token length of each image in image_features
+        """
+        new_image_features = []
+        feature_lens = []
+        for image_idx, image_feature in enumerate(image_features):
+            if image_feature.shape[0] > 1:
+                base_image_feature = image_feature[0]
+                image_feature = image_feature[1:]
+                height = width = self.config.vision_config.image_size // self.config.vision_config.patch_size
+
+                num_patch_height, num_patch_width = get_anyres_image_grid_shape(
+                    image_sizes[image_idx],
+                    self.config.image_grid_pinpoints,
+                    self.config.vision_config.image_size,
+                )
+                image_feature = image_feature.view(num_patch_height, num_patch_width, height, width, -1)
+                image_feature = image_feature.permute(4, 0, 2, 1, 3).contiguous()
+                image_feature = image_feature.flatten(1, 2).flatten(2, 3)
+                image_feature = unpad_image(image_feature, image_sizes[image_idx])
+                if image_newline is not None:
+                    image_feature = torch.cat(
+                        (
+                            image_feature,
+                            image_newline[:, None, None]
+                            .expand(*image_feature.shape[:-1], 1)
+                            .to(image_feature.device, image_feature.dtype),
+                        ),
+                        dim=-1,
+                    )
+                image_feature = image_feature.flatten(1, 2).transpose(0, 1)
+                image_feature = torch.cat((base_image_feature, image_feature), dim=0)
+            else:
+                image_feature = image_feature[0]
+                if image_newline is not None:
+                    image_feature = torch.cat((image_feature, image_newline[None].to(image_feature)), dim=0)
+            new_image_features.append(image_feature)
+            feature_lens.append(image_feature.size(0))
+        feature_lens = torch.tensor(feature_lens, dtype=torch.long, device=image_features[0].device)
+        return new_image_features, feature_lens
+
+    @merge_with_config_defaults
+    @can_return_tuple
+    @select_hidden_states("vision_feature_layer")
+    @auto_docstring(
+        custom_intro="Obtains image hidden states from the vision tower and applies multimodal projection."
+    )
+    def get_image_features(
+        self,
+        pixel_values: torch.FloatTensor,
+        image_sizes: torch.Tensor,
+        vision_feature_layer: int | list[int] | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | BaseModelOutputWithPooling:
+        r"""
+        pixel_values (`torch.FloatTensor`):
+            A flat tensor of shape `(total_crops, channels, height, width)`.
+        image_sizes (`torch.Tensor` of shape `(num_images, 2)`):
+            Original image sizes in `(height, width)` order.
+        """
+        image_num_patches = [
+            image_size_to_num_patches(
+                image_size=image_size,
+                grid_pinpoints=self.config.image_grid_pinpoints,
+                patch_size=self.config.vision_config.image_size,
+            )
+            for image_size in image_sizes
+        ]
+        image_outputs = self.vision_tower(pixel_values, return_dict=True, **kwargs)
+        if isinstance(vision_feature_layer, int):
+            selected_image_feature = image_outputs.hidden_states[vision_feature_layer]
+        else:
+            selected_image_feature = torch.cat(
+                [image_outputs.hidden_states[layer_idx] for layer_idx in vision_feature_layer], dim=-1
+            )
+
+        selected_image_feature = selected_image_feature[:, 1:]
+
+        image_features = self.multi_modal_projector(selected_image_feature)
+        image_features = torch.split(image_features, image_num_patches, dim=0)
+        image_features, _ = self.pack_image_features(
+            image_features,
+            image_sizes,
+            image_newline=self.image_newline,
+        )
+        image_outputs.pooler_output = image_features
+        return image_outputs
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        pixel_values: torch.FloatTensor | None = None,
+        image_sizes: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache: Cache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        vision_feature_layer: int | list[int] | None = None,
+        use_cache: bool | None = None,
+        mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
+        r"""
+        pixel_values (`torch.FloatTensor`, *optional*):
+            A flat tensor of shape `(total_crops, channels, height, width)`.
+            Each image's thumbnail precedes its high-resolution crops.
+        image_sizes (`torch.LongTensor` of shape `(num_images, 2)`, *optional*):
+            Original image sizes in `(height, width)` order.
+        """
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
+        if pixel_values is not None and mm_encoder_outputs is not None:
+            raise ValueError("You cannot specify both pixel_values and mm_encoder_outputs at the same time")
+
+        if inputs_embeds is None:
+            inputs_embeds = self.get_input_embeddings()(input_ids)
+
+        mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
+        if mm_encoder_outputs.get("image") is None and pixel_values is not None:
+            mm_encoder_outputs["image"] = self.get_image_features(
+                pixel_values,
+                image_sizes,
+                vision_feature_layer=vision_feature_layer,
+                return_dict=True,
+                **kwargs,
+            )
+
+        if mm_encoder_outputs.get("image") is not None:
+            image_features = torch.cat(mm_encoder_outputs["image"].pooler_output, dim=0).to(
+                inputs_embeds.device, inputs_embeds.dtype
+            )
+            special_image_mask = self.get_placeholder_mask(
+                input_ids, inputs_embeds=inputs_embeds, image_features=image_features
+            )
+            inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
+
+        outputs = self.language_model(
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+        # Extend the standard LLaVA-NeXT forward output with the text backbone's MoE router logits.
+        return MultimodalMoeBaseModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
+
+
+@auto_docstring(
+    custom_intro="MiniMax-VL-01 with a causal language modeling head for image-conditioned text generation."
+)
+class MiniMaxVL01ForConditionalGeneration(LlavaNextForConditionalGeneration):
+    def pack_image_features(self, image_features, image_sizes, image_newline=None):
+        return self.model.pack_image_features(
+            image_features=image_features,
+            image_sizes=image_sizes,
+            image_newline=image_newline,
+        )
+
+    def get_image_features(
+        self,
+        pixel_values: torch.FloatTensor,
+        image_sizes: torch.Tensor,
+        vision_feature_layer: int | list[int] | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | BaseModelOutputWithPooling:
+        r"""
+        pixel_values (`torch.FloatTensor`):
+            A flat tensor of shape `(total_crops, channels, height, width)`.
+        image_sizes (`torch.Tensor` of shape `(num_images, 2)`):
+            Original image sizes in `(height, width)` order.
+        """
+        return self.model.get_image_features(
+            pixel_values=pixel_values,
+            image_sizes=image_sizes,
+            vision_feature_layer=vision_feature_layer,
+            **kwargs,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        pixel_values: torch.FloatTensor | None = None,
+        image_sizes: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache: Cache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        vision_feature_layer: int | list[int] | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | MultimodalMoeCausalLMOutputWithPast:
+        r"""
+        pixel_values (`torch.FloatTensor`, *optional*):
+            A flat tensor of shape `(total_crops, channels, height, width)`.
+            Each image's thumbnail precedes its high-resolution crops.
+        image_sizes (`torch.LongTensor` of shape `(num_images, 2)`, *optional*):
+            Original image sizes in `(height, width)` order.
+        labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            Labels for causal language modeling. Labels equal to `-100` are ignored.
+        """
+        outputs = self.model(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            image_sizes=image_sizes,
+            vision_feature_layer=vision_feature_layer,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            mm_encoder_outputs=mm_encoder_outputs,
+            return_dict=True,
+            **kwargs,
+        )
+
+        hidden_states = slice_logits_to_keep(outputs.last_hidden_state, 0 if labels is not None else logits_to_keep)
+        logits = self.lm_head(hidden_states).float()
+
+        loss = None
+        if labels is not None:
+            loss = self.loss_function(
+                logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
+            )
+
+        return MultimodalMoeCausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
+            router_logits=outputs.router_logits,
+        )
+
+
 class MiniMaxVL01ImageProcessorKwargs(LlavaNextImageProcessorKwargs, total=False):
     r"""
     image_grid_pinpoints (`list[list[int]]`, *optional*):
@@ -289,11 +574,11 @@ class MiniMaxVL01ImageProcessorKwargs(LlavaNextImageProcessorKwargs, total=False
 
 class MiniMaxVL01ImageProcessor(LlavaNextImageProcessor):
     valid_kwargs = MiniMaxVL01ImageProcessorKwargs
-    size = {"height": MINIMAX_VL_01_TILE_SIZE, "width": MINIMAX_VL_01_TILE_SIZE}
+    size = {"height": 336, "width": 336}
     crop_size = None
     do_center_crop = AttributeError()
     do_pad = AttributeError()
-    image_grid_pinpoints = MINIMAX_VL_01_IMAGE_GRID_PINPOINTS
+    image_grid_pinpoints = get_default_image_grid_pinpoints()
     patch_size = 14
 
     def _pad_for_batching(self, pixel_values):
@@ -368,11 +653,11 @@ class MiniMaxVL01ImageProcessor(LlavaNextImageProcessor):
 
 class MiniMaxVL01ImageProcessorPil(LlavaNextImageProcessorPil):
     valid_kwargs = MiniMaxVL01ImageProcessorKwargs
-    size = {"height": MINIMAX_VL_01_TILE_SIZE, "width": MINIMAX_VL_01_TILE_SIZE}
+    size = {"height": 336, "width": 336}
     crop_size = None
     do_center_crop = AttributeError()
     do_pad = AttributeError()
-    image_grid_pinpoints = MINIMAX_VL_01_IMAGE_GRID_PINPOINTS
+    image_grid_pinpoints = get_default_image_grid_pinpoints()
     patch_size = 14
 
     def _pad_for_batching(self, pixel_values):
@@ -520,309 +805,6 @@ class MiniMaxVL01Processor(LlavaNextProcessor):
         unpadded_features = current_height * current_width
         newline_features = current_height
         return unpadded_features, newline_features
-
-
-def unpad_image(tensor, original_size):
-    """Unpad spatial features using the floor rounding of the released MiniMax-VL-01 implementation."""
-    if not isinstance(original_size, (list, tuple)):
-        if not isinstance(original_size, (torch.Tensor, np.ndarray)):
-            raise TypeError(
-                f"image_size invalid type: {type(original_size)} not valid, should be a list, tuple, array, or tensor"
-            )
-        original_size = original_size.tolist()
-    original_height, original_width = original_size
-    current_height, current_width = tensor.shape[1:]
-
-    original_aspect_ratio = original_width / original_height
-    current_aspect_ratio = current_width / current_height
-    if original_aspect_ratio > current_aspect_ratio:
-        new_height = int(original_height * current_width) // original_width
-        padding = (current_height - new_height) // 2
-        return tensor[:, padding : current_height - padding, :]
-
-    new_width = int(original_width * current_height) // original_height
-    padding = (current_width - new_width) // 2
-    return tensor[:, :, padding : current_width - padding]
-
-
-class MiniMaxVL01MultiModalProjector(LlavaNextMultiModalProjector):
-    pass
-
-
-class MiniMaxVL01PreTrainedModel(LlavaNextPreTrainedModel):
-    _no_split_modules = ["MiniMaxVL01TextDecoderLayer"]
-    _can_compile_fullgraph = False
-    _keys_to_ignore_on_load_missing = [
-        # MiniMax computes these buffers from the text config when initializing the attention layers.
-        r"(?:model\.)?language_model\.layers\.\d+\.self_attn\.(slope_rate|query_decay|key_decay|diagonal_decay)$",
-        # The checkpoint's CLIP omits the pooling LayerNorm. VL-01 consumes the encoder hidden states.
-        r"(?:model\.)?vision_tower\.post_layernorm\.(weight|bias)",
-    ]
-
-
-@auto_docstring(
-    custom_intro="The MiniMax-VL-01 model, consisting of a CLIP vision encoder and a MiniMax language backbone."
-)
-class MiniMaxVL01Model(LlavaNextModel):
-    def pack_image_features(self, image_features, image_sizes, image_newline=None):
-        """
-        Reshape, unpad and then pack each image_feature into a single image_features tensor containing all visual vectors.
-
-        Args:
-            image_features (`list[torch.Tensor]` of length num_images, each of shape `(num_patches, image_length, embed_dim)`)
-                List of image feature tensor, each contains all the visual feature of all patches.
-            image_sizes (`torch.Tensor` of shape `(num_images, 2)`)
-                Actual image size of each images (H, W).
-            image_newline (`torch.Tensor` of shape `(embed_dim)`)
-                New line embedding vector.
-        Returns:
-            image_features (`torch.Tensor` of shape `(all_feat_len, embed_dim)`)
-            feature_lens (`list[int]`)
-                token length of each image in image_features
-        """
-        new_image_features = []
-        feature_lens = []
-        for image_idx, image_feature in enumerate(image_features):
-            if image_feature.shape[0] > 1:
-                base_image_feature = image_feature[0]
-                image_feature = image_feature[1:]
-                height = width = self.config.vision_config.image_size // self.config.vision_config.patch_size
-
-                num_patch_height, num_patch_width = get_anyres_image_grid_shape(
-                    image_sizes[image_idx],
-                    self.config.image_grid_pinpoints,
-                    self.config.vision_config.image_size,
-                )
-                image_feature = image_feature.view(num_patch_height, num_patch_width, height, width, -1)
-                image_feature = image_feature.permute(4, 0, 2, 1, 3).contiguous()
-                image_feature = image_feature.flatten(1, 2).flatten(2, 3)
-                image_feature = unpad_image(image_feature, image_sizes[image_idx])
-                if image_newline is not None:
-                    image_feature = torch.cat(
-                        (
-                            image_feature,
-                            image_newline[:, None, None]
-                            .expand(*image_feature.shape[:-1], 1)
-                            .to(image_feature.device, image_feature.dtype),
-                        ),
-                        dim=-1,
-                    )
-                image_feature = image_feature.flatten(1, 2).transpose(0, 1)
-                image_feature = torch.cat((base_image_feature, image_feature), dim=0)
-            else:
-                image_feature = image_feature[0]
-                if image_newline is not None:
-                    image_feature = torch.cat((image_feature, image_newline[None].to(image_feature)), dim=0)
-            new_image_features.append(image_feature)
-            feature_lens.append(image_feature.size(0))
-        feature_lens = torch.tensor(feature_lens, dtype=torch.long, device=image_features[0].device)
-        return new_image_features, feature_lens
-
-    @merge_with_config_defaults
-    @can_return_tuple
-    @select_hidden_states("vision_feature_layer")
-    @auto_docstring(
-        custom_intro="Obtains image hidden states from the vision tower and applies multimodal projection."
-    )
-    def get_image_features(
-        self,
-        pixel_values: torch.FloatTensor,
-        image_sizes: torch.Tensor,
-        vision_feature_layer: int | list[int] | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
-        r"""
-        pixel_values (`torch.FloatTensor`):
-            A flat 4D patch tensor or a padded 5D patch tensor.
-        image_sizes (`torch.Tensor` of shape `(num_images, 2)`):
-            Original image sizes in `(height, width)` order.
-        """
-        image_num_patches = [
-            image_size_to_num_patches(
-                image_size=image_size,
-                grid_pinpoints=self.config.image_grid_pinpoints,
-                patch_size=self.config.vision_config.image_size,
-            )
-            for image_size in image_sizes
-        ]
-        if pixel_values.dim() == 5:
-            pixel_values = torch.cat(
-                [pixel_value[:num_patch] for pixel_value, num_patch in zip(pixel_values, image_num_patches)], dim=0
-            )
-        elif pixel_values.dim() != 4:
-            raise ValueError(f"pixel_values of shape {pixel_values.shape}, expected 4 or 5 dimensions")
-
-        image_outputs = self.vision_tower(pixel_values, return_dict=True, **kwargs)
-        if isinstance(vision_feature_layer, int):
-            selected_image_feature = image_outputs.hidden_states[vision_feature_layer]
-        else:
-            selected_image_feature = torch.cat(
-                [image_outputs.hidden_states[layer_idx] for layer_idx in vision_feature_layer], dim=-1
-            )
-
-        selected_image_feature = selected_image_feature[:, 1:]
-
-        image_features = self.multi_modal_projector(selected_image_feature)
-        image_features = torch.split(image_features, image_num_patches, dim=0)
-        image_features, _ = self.pack_image_features(
-            image_features,
-            image_sizes,
-            image_newline=self.image_newline,
-        )
-        image_outputs.pooler_output = image_features
-        return image_outputs
-
-    def forward(
-        self,
-        input_ids: torch.LongTensor | None = None,
-        pixel_values: torch.FloatTensor | None = None,
-        image_sizes: torch.LongTensor | None = None,
-        attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        cache: Cache | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        vision_feature_layer: int | list[int] | None = None,
-        use_cache: bool | None = None,
-        mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
-        r"""
-        pixel_values (`torch.FloatTensor`, *optional*):
-            A flat tensor of shape `(total_crops, channels, height, width)` or a padded 5D crop tensor.
-            Each image's thumbnail precedes its high-resolution crops.
-        image_sizes (`torch.LongTensor` of shape `(num_images, 2)`, *optional*):
-            Original image sizes in `(height, width)` order.
-        """
-        if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-
-        if pixel_values is not None and mm_encoder_outputs is not None:
-            raise ValueError("You cannot specify both pixel_values and mm_encoder_outputs at the same time")
-
-        if inputs_embeds is None:
-            inputs_embeds = self.get_input_embeddings()(input_ids)
-
-        mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
-        if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(
-                pixel_values,
-                image_sizes,
-                vision_feature_layer=vision_feature_layer,
-                return_dict=True,
-                **kwargs,
-            )
-
-        if mm_encoder_outputs.get("image") is not None:
-            image_features = torch.cat(mm_encoder_outputs["image"].pooler_output, dim=0).to(
-                inputs_embeds.device, inputs_embeds.dtype
-            )
-            special_image_mask = self.get_placeholder_mask(
-                input_ids, inputs_embeds=inputs_embeds, image_features=image_features
-            )
-            inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
-
-        outputs = self.language_model(
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            **kwargs,
-        )
-
-        # Extend the standard LLaVA-NeXT forward output with the text backbone's MoE router logits.
-        return MultimodalMoeBaseModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
-
-
-@auto_docstring(
-    custom_intro="MiniMax-VL-01 with a causal language modeling head for image-conditioned text generation."
-)
-class MiniMaxVL01ForConditionalGeneration(LlavaNextForConditionalGeneration):
-    def pack_image_features(self, image_features, image_sizes, image_newline=None):
-        return self.model.pack_image_features(
-            image_features=image_features,
-            image_sizes=image_sizes,
-            image_newline=image_newline,
-        )
-
-    def get_image_features(
-        self,
-        pixel_values: torch.FloatTensor,
-        image_sizes: torch.Tensor,
-        vision_feature_layer: int | list[int] | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
-        r"""
-        pixel_values (`torch.FloatTensor`):
-            A flat 4D patch tensor or a padded 5D patch tensor.
-        image_sizes (`torch.Tensor` of shape `(num_images, 2)`):
-            Original image sizes in `(height, width)` order.
-        """
-        return self.model.get_image_features(
-            pixel_values=pixel_values,
-            image_sizes=image_sizes,
-            vision_feature_layer=vision_feature_layer,
-            **kwargs,
-        )
-
-    def forward(
-        self,
-        input_ids: torch.LongTensor | None = None,
-        pixel_values: torch.FloatTensor | None = None,
-        image_sizes: torch.LongTensor | None = None,
-        attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        cache: Cache | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        vision_feature_layer: int | list[int] | None = None,
-        labels: torch.LongTensor | None = None,
-        use_cache: bool | None = None,
-        logits_to_keep: int | torch.Tensor = 0,
-        mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MultimodalMoeCausalLMOutputWithPast:
-        r"""
-        pixel_values (`torch.FloatTensor`, *optional*):
-            A flat tensor of shape `(total_crops, channels, height, width)` or a padded 5D crop tensor.
-            Each image's thumbnail precedes its high-resolution crops.
-        image_sizes (`torch.LongTensor` of shape `(num_images, 2)`, *optional*):
-            Original image sizes in `(height, width)` order.
-        labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Labels for causal language modeling. Labels equal to `-100` are ignored.
-        """
-        outputs = self.model(
-            input_ids=input_ids,
-            pixel_values=pixel_values,
-            image_sizes=image_sizes,
-            vision_feature_layer=vision_feature_layer,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            mm_encoder_outputs=mm_encoder_outputs,
-            return_dict=True,
-            **kwargs,
-        )
-
-        hidden_states = slice_logits_to_keep(outputs.last_hidden_state, 0 if labels is not None else logits_to_keep)
-        logits = self.lm_head(hidden_states).float()
-
-        loss = None
-        if labels is not None:
-            loss = self.loss_function(
-                logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
-            )
-
-        return MultimodalMoeCausalLMOutputWithPast(
-            loss=loss,
-            logits=logits,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            image_outputs=outputs.image_outputs,
-            router_logits=outputs.router_logits,
-        )
 
 
 __all__ = [

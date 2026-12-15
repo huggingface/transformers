@@ -79,8 +79,7 @@ class MiniMaxVL01VisionText2TextModelTester(VLMModelTester):
         batch_size = batch_size if batch_size is not None else self.batch_size
         return floats_tensor(
             [
-                batch_size,
-                self.num_patches_per_image,
+                batch_size * self.num_patches_per_image,
                 self.num_channels,
                 self.image_size,
                 self.image_size,
@@ -131,7 +130,7 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
         self.assertTrue(torch.isfinite(slope_rate).all())
 
     def test_text_lightning_attention_masks_padded_sources(self):
-        # The common padding tests cannot catch a missing value mask: tiny test models zero the pad-token embedding,
+        # The common padding tests cannot catch a missing source mask: tiny test models zero the pad-token embedding,
         # so padded positions carry no signal.
         config = MiniMaxVL01TextConfig(
             vocab_size=97,
@@ -179,7 +178,6 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
         # A masked source cannot affect the unmasked output or the recurrent state used for decoding.
         torch.testing.assert_close(output[:, [0, 2]], changed_output[:, [0, 2]])
         torch.testing.assert_close(recurrent_state, changed_state)
-        self.assertGreater(output[0, 1].abs().max().item(), 0)
 
         decode_hidden_states = torch.tensor([[[0.75, -0.25, 1.25, 0.5]]], dtype=torch.float16)
         output, recurrent_state = attention(
