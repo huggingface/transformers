@@ -258,6 +258,13 @@ class DebertaV2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMi
         self.model_tester = DebertaV2ModelTester(self)
         self.config_tester = ConfigTester(self, config_class=DebertaV2Config, hidden_size=32)
 
+    @staticmethod
+    def _prepare_config_headdim(config, requested_dim):
+        config = ModelTesterMixin._prepare_config_headdim(config, requested_dim)
+        # `pooler_hidden_size` is set from `hidden_size` when the config is created, so it does not follow it here
+        config.pooler_hidden_size = config.hidden_size
+        return config
+
     def test_config(self):
         self.config_tester.run_common_tests()
 
