@@ -212,49 +212,51 @@ class RfDetrHungarianMatcher(HungarianMatcher):
     def forward(self, outputs, targets, group_detr):
         """
         Differences:
-        - out_prob = outputs["logits"].flatten(0, 1).sigmoid() instead of softmax
+        - Class probabilities use sigmoid instead of softmax.
         - class_cost uses alpha and gamma
         - Additionally, mask cost is computed using pair-wise sigmoid cross entropy loss and dice loss
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits, out_bbox, target_bbox = _prepare_matcher_inputs(outputs, targets)
-        out_prob = logits.sigmoid()
-        out_masks = _upcast(outputs["pred_masks"].flatten(0, 1))  # [batch_size * num_queries, H, W]
-        target_ids = torch.cat([v["class_labels"] for v in targets])
-        target_masks = torch.cat([v["masks"] for v in targets])
+        logits, predicted_boxes, target_boxes = _prepare_matcher_inputs(outputs, targets)
+        class_probabilities = logits.sigmoid()
+        predicted_masks = _upcast(outputs["pred_masks"].flatten(0, 1))  # [batch_size * num_queries, H, W]
+        target_ids = torch.cat([target["class_labels"] for target in targets])
+        target_masks = torch.cat([target["masks"] for target in targets])
 
         # Compute the classification cost.
         alpha = 0.25
         gamma = 2.0
-        neg_cost_class = (1 - alpha) * (out_prob**gamma) * (-(1 - out_prob + 1e-8).log())
-        pos_cost_class = alpha * ((1 - out_prob) ** gamma) * (-(out_prob + 1e-8).log())
-        class_cost = pos_cost_class[:, target_ids] - neg_cost_class[:, target_ids]
+        negative_class_cost = (1 - alpha) * (class_probabilities**gamma) * (-(1 - class_probabilities + 1e-8).log())
+        positive_class_cost = alpha * ((1 - class_probabilities) ** gamma) * (-(class_probabilities + 1e-8).log())
+        class_cost = positive_class_cost[:, target_ids] - negative_class_cost[:, target_ids]
 
-        bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
+        bbox_cost = torch.cdist(predicted_boxes, target_boxes, p=1)
 
         # Compute the giou cost between boxes
-        giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
+        giou_cost = -generalized_box_iou(
+            center_to_corners_format(predicted_boxes), center_to_corners_format(target_boxes)
+        )
 
         # Compute mask cost
-        height, width = out_bbox.shape[:2]
+        height, width = predicted_boxes.shape[:2]
         num_points = height * width // self.mask_point_sample_ratio
-        point_coords = torch.rand(1, num_points, 2, device=out_masks.device, dtype=out_masks.dtype)
+        point_coordinates = torch.rand(1, num_points, 2, device=predicted_masks.device, dtype=predicted_masks.dtype)
 
-        pred_point_coords = point_coords.repeat(out_masks.shape[0], 1, 1)
-        out_masks = out_masks.unsqueeze(1)
-        pred_masks_logits = sample_point(out_masks, pred_point_coords, align_corners=False)
-        pred_masks_logits = torch.squeeze(pred_masks_logits, (-1, 1))
+        prediction_point_coordinates = point_coordinates.repeat(predicted_masks.shape[0], 1, 1)
+        predicted_masks = predicted_masks.unsqueeze(1)
+        sampled_mask_logits = sample_point(predicted_masks, prediction_point_coordinates, align_corners=False)
+        sampled_mask_logits = torch.squeeze(sampled_mask_logits, (-1, 1))
 
-        target_masks = target_masks.to(out_masks.dtype)
-        target_point_coords = point_coords.repeat(target_masks.shape[0], 1, 1)
+        target_masks = target_masks.to(predicted_masks.dtype)
+        target_point_coordinates = point_coordinates.repeat(target_masks.shape[0], 1, 1)
         target_masks = target_masks.unsqueeze(1)
-        target_masks = sample_point(target_masks, target_point_coords, align_corners=False, mode="nearest")
+        target_masks = sample_point(target_masks, target_point_coordinates, align_corners=False, mode="nearest")
         target_masks = torch.squeeze(target_masks, (-1, 1))
 
-        with maybe_autocast(device_type=out_masks.device.type, enabled=False):
-            cost_mask_class = pair_wise_sigmoid_cross_entropy_loss(pred_masks_logits, target_masks)
-            cost_mask_dice = pair_wise_dice_loss(pred_masks_logits, target_masks)
+        with maybe_autocast(device_type=predicted_masks.device.type, enabled=False):
+            cost_mask_class = pair_wise_sigmoid_cross_entropy_loss(sampled_mask_logits, target_masks)
+            cost_mask_dice = pair_wise_dice_loss(sampled_mask_logits, target_masks)
 
         # Final cost matrix
         cost_matrix = (

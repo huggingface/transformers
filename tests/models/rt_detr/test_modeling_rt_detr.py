@@ -593,12 +593,12 @@ class RTDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
     @parameterized.expand(["float16", "bfloat16"])
     @require_scipy
     def test_matcher_with_reduced_precision(self, dtype):
-        matcher, logits, pred_boxes, targets = self._prepare_matcher_and_targets(num_queries=2, num_targets=1)
+        matcher, logits, predicted_boxes, targets = self._prepare_matcher_and_targets(num_queries=2, num_targets=1)
         # Both sigmoid scores round to 1 in fp16 and bf16.
-        pred_boxes[:] = targets[0]["boxes"]
+        predicted_boxes[:] = targets[0]["boxes"]
         logits[0, :, 0] = torch.tensor([9.0, 10.0])
         dtype = getattr(torch, dtype)
-        outputs = {"logits": logits.to(dtype), "pred_boxes": pred_boxes.to(dtype)}
+        outputs = {"logits": logits.to(dtype), "pred_boxes": predicted_boxes.to(dtype)}
 
         source_indices, _ = matcher(outputs, targets)[0]
 

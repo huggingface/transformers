@@ -97,25 +97,31 @@ class RTDetrHungarianMatcher(nn.Module):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits, out_bbox, target_bbox = _prepare_matcher_inputs(outputs, targets)
-        target_ids = torch.cat([v["class_labels"] for v in targets])
+        logits, predicted_boxes, target_boxes = _prepare_matcher_inputs(outputs, targets)
+        target_ids = torch.cat([target["class_labels"] for target in targets])
         # Compute the classification cost. Contrary to the loss, we don't use the NLL,
         # but approximate it in 1 - proba[target class].
         # The 1 is a constant that doesn't change the matching, it can be omitted.
         if self.use_focal_loss:
-            out_prob = logits.sigmoid()
-            out_prob = out_prob[:, target_ids]
-            neg_cost_class = (1 - self.alpha) * (out_prob**self.gamma) * (-(1 - out_prob + 1e-8).log())
-            pos_cost_class = self.alpha * ((1 - out_prob) ** self.gamma) * (-(out_prob + 1e-8).log())
-            class_cost = pos_cost_class - neg_cost_class
+            class_probabilities = logits.sigmoid()
+            class_probabilities = class_probabilities[:, target_ids]
+            negative_class_cost = (
+                (1 - self.alpha) * (class_probabilities**self.gamma) * (-(1 - class_probabilities + 1e-8).log())
+            )
+            positive_class_cost = (
+                self.alpha * ((1 - class_probabilities) ** self.gamma) * (-(class_probabilities + 1e-8).log())
+            )
+            class_cost = positive_class_cost - negative_class_cost
         else:
-            out_prob = logits.softmax(-1)
-            class_cost = -out_prob[:, target_ids]
+            class_probabilities = logits.softmax(-1)
+            class_cost = -class_probabilities[:, target_ids]
 
         # Compute the L1 cost between boxes
-        bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
+        bbox_cost = torch.cdist(predicted_boxes, target_boxes, p=1)
         # Compute the giou cost between boxes
-        giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
+        giou_cost = -generalized_box_iou(
+            center_to_corners_format(predicted_boxes), center_to_corners_format(target_boxes)
+        )
         # Compute the final cost matrix
         cost_matrix = self.bbox_cost * bbox_cost + self.class_cost * class_cost + self.giou_cost * giou_cost
         # Replace NaN and inf values with max value to avoid linear_sum_assignment errors. Max value is used to match

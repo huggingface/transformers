@@ -25,27 +25,29 @@ class DeformableDetrHungarianMatcher(HungarianMatcher):
     def forward(self, outputs, targets):
         """
         Differences:
-        - out_prob = outputs["logits"].flatten(0, 1).sigmoid() instead of softmax
+        - Class probabilities use sigmoid instead of softmax.
         - class_cost uses alpha and gamma
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits, out_bbox, target_bbox = _prepare_matcher_inputs(outputs, targets)
-        out_prob = logits.sigmoid()
-        target_ids = torch.cat([v["class_labels"] for v in targets])
+        logits, predicted_boxes, target_boxes = _prepare_matcher_inputs(outputs, targets)
+        class_probabilities = logits.sigmoid()
+        target_ids = torch.cat([target["class_labels"] for target in targets])
 
         # Compute the classification cost.
         alpha = 0.25
         gamma = 2.0
-        neg_cost_class = (1 - alpha) * (out_prob**gamma) * (-(1 - out_prob + 1e-8).log())
-        pos_cost_class = alpha * ((1 - out_prob) ** gamma) * (-(out_prob + 1e-8).log())
-        class_cost = pos_cost_class[:, target_ids] - neg_cost_class[:, target_ids]
+        negative_class_cost = (1 - alpha) * (class_probabilities**gamma) * (-(1 - class_probabilities + 1e-8).log())
+        positive_class_cost = alpha * ((1 - class_probabilities) ** gamma) * (-(class_probabilities + 1e-8).log())
+        class_cost = positive_class_cost[:, target_ids] - negative_class_cost[:, target_ids]
 
         # Compute the L1 cost between boxes
-        bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
+        bbox_cost = torch.cdist(predicted_boxes, target_boxes, p=1)
 
         # Compute the giou cost between boxes
-        giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
+        giou_cost = -generalized_box_iou(
+            center_to_corners_format(predicted_boxes), center_to_corners_format(target_boxes)
+        )
 
         # Final cost matrix
         cost_matrix = self.bbox_cost * bbox_cost + self.class_cost * class_cost + self.giou_cost * giou_cost

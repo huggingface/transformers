@@ -286,12 +286,14 @@ class ImageLoss(nn.Module):
         return losses
 
 
-def _prepare_matcher_inputs(outputs, targets):
+def _prepare_matcher_inputs(
+    outputs: dict[str, Tensor], targets: list[dict[str, Tensor]]
+) -> tuple[Tensor, Tensor, Tensor]:
     logits = _upcast(outputs["logits"].flatten(0, 1))
-    out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))
-    target_bbox = torch.cat([_upcast(v["boxes"]) for v in targets])
-    box_dtype = torch.result_type(out_bbox, target_bbox)
-    return logits, out_bbox.to(box_dtype), target_bbox.to(box_dtype)
+    predicted_boxes = _upcast(outputs["pred_boxes"].flatten(0, 1))
+    target_boxes = torch.cat([_upcast(target["boxes"]) for target in targets])
+    box_dtype = torch.result_type(predicted_boxes, target_boxes)
+    return logits, predicted_boxes.to(box_dtype), target_boxes.to(box_dtype)
 
 
 # taken from https://github.com/facebookresearch/detr/blob/master/models/matcher.py
@@ -351,20 +353,22 @@ class HungarianMatcher(nn.Module):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits, out_bbox, target_bbox = _prepare_matcher_inputs(outputs, targets)
-        out_prob = logits.softmax(-1)
-        target_ids = torch.cat([v["class_labels"] for v in targets])
+        logits, predicted_boxes, target_boxes = _prepare_matcher_inputs(outputs, targets)
+        class_probabilities = logits.softmax(-1)
+        target_ids = torch.cat([target["class_labels"] for target in targets])
 
         # Compute the classification cost. Contrary to the loss, we don't use the NLL,
         # but approximate it in 1 - proba[target class].
         # The 1 is a constant that doesn't change the matching, it can be omitted.
-        class_cost = -out_prob[:, target_ids]
+        class_cost = -class_probabilities[:, target_ids]
 
         # Compute the L1 cost between boxes
-        bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
+        bbox_cost = torch.cdist(predicted_boxes, target_boxes, p=1)
 
         # Compute the giou cost between boxes
-        giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
+        giou_cost = -generalized_box_iou(
+            center_to_corners_format(predicted_boxes), center_to_corners_format(target_boxes)
+        )
 
         # Final cost matrix
         cost_matrix = self.bbox_cost * bbox_cost + self.class_cost * class_cost + self.giou_cost * giou_cost
