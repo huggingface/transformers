@@ -307,9 +307,9 @@ class BltSelfAttention(nn.Module):
         key_states = self.k_proj(hidden_states)
         value_states = self.v_proj(hidden_states)
 
-        query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
-        key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
-        value_states = value_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+        query_states = query_states.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
+        key_states = key_states.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
+        value_states = value_states.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
 
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
@@ -405,7 +405,7 @@ class BltCrossAttention(nn.Module):
 class BltPreTrainedModel(PreTrainedModel):
     config: BltConfig
     base_model_prefix = "model"
-    input_modalities = ("image", "text")
+    input_modalities = ("text",)
     supports_gradient_checkpointing = True
     _no_split_modules = ["BltTransformerLayer", "BltCrossAttention"]
     _supports_sdpa = True

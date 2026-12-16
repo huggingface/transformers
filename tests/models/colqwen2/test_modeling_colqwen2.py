@@ -20,9 +20,10 @@ import pytest
 import torch
 from datasets import load_dataset
 
+from tests._helpers import floats_tensor, ids_tensor
 from tests.model_tester_config import ModelTesterConfigMixin
 from tests.test_configuration_common import ConfigTester
-from tests.test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from tests.test_modeling_common import ModelTesterMixin
 from transformers import BitsAndBytesConfig, is_torch_available
 from transformers.models.colqwen2.configuration_colqwen2 import ColQwen2Config
 from transformers.models.colqwen2.modeling_colqwen2 import ColQwen2ForRetrieval, ColQwen2ForRetrievalOutput
@@ -349,7 +350,12 @@ class ColQwen2ModelIntegrationTest(unittest.TestCase):
                     [16.3750, 10.9375, 14.7500],
                     [11.3750, 16.8750, 12.0625],
                     [15.3125, 13.1250, 21.5000],
-                ]
+                ],
+                ("xpu", 5): [
+                    [17.2500, 11.5625, 16.1250],
+                    [12.3125, 17.7500, 12.9375],
+                    [15.5625, 13.9375, 22.6250],
+                ],
             }
         )
         expected_scores = torch.tensor(expectations.get_expectation(), dtype=scores.dtype)

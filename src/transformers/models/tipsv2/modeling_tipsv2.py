@@ -919,7 +919,7 @@ class Tipsv2TextModel(Tipsv2TextPreTrainedModel):
         last_hidden_state = encoder_outputs.last_hidden_state
         last_hidden_state = self.final_layer_norm(last_hidden_state)
         if pooling_mask is not None:
-            pooling_mask = pooling_mask.to(last_hidden_state.device)
+            pooling_mask = pooling_mask.to(device=last_hidden_state.device, dtype=last_hidden_state.dtype)
             masked_hidden_state = last_hidden_state * pooling_mask[..., None]
             pooled_output = masked_hidden_state.sum(dim=1) / (
                 pooling_mask.sum(dim=1, keepdim=True) + self.config.pooling_epsilon
@@ -957,7 +957,7 @@ class Tipsv2PreTrainedModel(PreTrainedModel):
 
 
 # contrastive loss function, adapted from
-# https://sachinruk.github.io/blog/2021-03-07-tipsv2.html
+# https://sachinruk.github.io/blog/2021-03-07-clip.html
 def contrastive_loss(logits: torch.Tensor) -> torch.Tensor:
     return nn.functional.cross_entropy(logits, torch.arange(len(logits), device=logits.device))
 

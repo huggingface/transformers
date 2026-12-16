@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -54,7 +55,7 @@ class DeepseekV2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class DeepseekV2ModelTest(CausalLMModelTest, unittest.TestCase):
+class DeepseekV2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekV2ModelTester
     model_split_percents = [0.5, 0.7, 0.8]
 
@@ -181,6 +182,10 @@ class DeepseekV2IntegrationTest(unittest.TestCase):
     @require_deterministic_for_xpu
     def test_batch_fa2(self):
         EXPECTED_TEXTS = Expectations({
+            ("cuda", (8, 6)): [
+                "Simply put, the theory of relativity states that , the theory of relativity is a theory of space and time. It is a theory that explains the relationship between space and time. It is a theory that explains how space and time are related to each",
+                "My favorite all time favorite condiment is ketchup. I love it on everything. I also love mustard, but I don\u2019t like it on hot dogs. I like it on hamburgers, and I like it on sandwiches. I like it",
+            ],
             ("xpu", 5): [
                 "Simply put, the theory of relativity states that , the theory of relativity is a theory of space and time. It is a theory that explains the relationship between space and time.\nThe theory of relativity is a theory that explains the relationship between space",
                 "My favorite all time favorite condiment is ketchup. I love it on everything. I also love mustard, but I don\u2019t like it on hot dogs. I like it on hamburgers, and I like it on sandwiches. I like it",

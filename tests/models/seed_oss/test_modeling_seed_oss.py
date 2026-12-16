@@ -29,6 +29,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -54,9 +55,8 @@ class SeedOssModelTester(CausalLMModelTester):
 
 
 @require_torch
-class SeedOssModelTest(CausalLMModelTest, unittest.TestCase):
+class SeedOssModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = SeedOssModelTester
-    _is_stateful = True
     model_split_percents = [0.5, 0.6]
 
 

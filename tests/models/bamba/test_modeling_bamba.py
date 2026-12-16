@@ -40,11 +40,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
 
 
 if is_torch_available():
@@ -55,9 +57,8 @@ if is_torch_available():
 
 class BambaModelTester(ModelTesterConfigMixin):
     config_class = BambaConfig
-    if is_torch_available():
-        model_class = BambaModel
-        for_causal_lm_class = BambaForCausalLM
+    model_class = BambaModel
+    causal_lm_class = BambaForCausalLM
 
     defaults = {}
     small_config_overrides = {
@@ -68,13 +69,13 @@ class BambaModelTester(ModelTesterConfigMixin):
         "use_labels": True,
         "vocab_size": 99,
         "hidden_size": 64,
-        "num_hidden_layers": 2,
+        "num_hidden_layers": 4,
         "num_attention_heads": 4,
         "num_key_value_heads": 2,
         "intermediate_size": 64,
         "hidden_act": "silu",
         "attention_dropout": 0.0,
-        "attn_layer_indices": None,
+        "attn_layer_indices": [0],
         "attn_rotary_emb": 8,
         "max_position_embeddings": 512,
         "type_vocab_size": 16,
@@ -106,7 +107,6 @@ class BambaModelTester(ModelTesterConfigMixin):
         if self.use_labels:
             token_labels = ids_tensor([self.batch_size, self.seq_length], self.num_labels)
 
-        self._update_layer_configs()
         config = self.get_config()
 
         return config, input_ids, input_mask, token_labels
@@ -121,19 +121,6 @@ class BambaModelTester(ModelTesterConfigMixin):
         ) = config_and_inputs
         inputs_dict = {"input_ids": input_ids, "attention_mask": input_mask}
         return config, inputs_dict
-
-    def _update_layer_configs(self):
-        """Configures hidden layers and attn layer indices if they are not set."""
-        # Fix for SDPA tests, force at least 4 layers
-        if self.num_hidden_layers < 4:
-            self.num_hidden_layers = 4
-
-        if self.attn_layer_indices is None:
-            d = [x for x in range(2, self.num_hidden_layers) if self.num_hidden_layers % x == 0]
-            if len(d) == 0:
-                raise ValueError("num_hidden_layers is prime, cannot automatically set attn_layer_indices.")
-            d = d[-1]  # get the largest divisor
-            self.attn_layer_indices = [x + 1 for x in range(0, self.num_hidden_layers, d)]
 
     def get_config(self, **kwargs):
         return self.config_class(
@@ -180,7 +167,7 @@ class BambaModelTester(ModelTesterConfigMixin):
         input_mask,
         token_labels,
     ):
-        model = self.for_causal_lm_class(config=config)
+        model = self.causal_lm_class(config=config)
         model.to(torch_device)
         model.eval()
         result = model(input_ids, attention_mask=input_mask, labels=token_labels)
@@ -198,7 +185,7 @@ class BambaModelTester(ModelTesterConfigMixin):
     ):
         # config.is_decoder = True
         # config.add_cross_attention = True
-        model = self.for_causal_lm_class(config=config)
+        model = self.causal_lm_class(config=config)
         model.to(torch_device)
         model.eval()
 
@@ -251,6 +238,10 @@ class BambaModelTester(ModelTesterConfigMixin):
         model.to(device)
         model.eval()
 
+        # Enable kernels path
+        if device != "cpu":
+            model.use_kernels = True
+
         input_ids = input_ids[:1].to(device)
         prefill_len = input_ids.shape[1] // 2 + 1
         prompt = input_ids[:, :prefill_len]
@@ -277,7 +268,9 @@ class BambaModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class BambaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class BambaModelTest(
+    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, unittest.TestCase
+):
     model_tester_class = BambaModelTester
     all_model_classes = (BambaModel, BambaForCausalLM) if is_torch_available() else ()
     pipeline_model_mapping = (
@@ -344,7 +337,7 @@ class BambaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixi
         encoder_seq_length = getattr(self.model_tester, "encoder_seq_length", seq_len)
         encoder_key_length = getattr(self.model_tester, "key_length", encoder_seq_length)
 
-        expected_num_attentions = self.model_tester.num_hidden_layers - len(self.model_tester.attn_layer_indices)
+        expected_num_attentions = len(self.model_tester.attn_layer_indices)
 
         for model_class in self.all_model_classes:
             inputs_dict["output_attentions"] = True

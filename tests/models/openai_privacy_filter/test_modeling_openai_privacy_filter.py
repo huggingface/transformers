@@ -26,6 +26,7 @@ from transformers.models.openai_privacy_filter.configuration_openai_privacy_filt
 )
 from transformers.testing_utils import Expectations, require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
@@ -33,8 +34,6 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
     _test_eager_matches_batched_and_grouped_inference,
-    ids_tensor,
-    random_attention_mask,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
@@ -175,13 +174,6 @@ class OpenAIPrivacyFilterModelTest(
         else {}
     )
 
-    @unittest.skip(
-        reason="The experts are stored transposed with biases: an intra-expert TP plan would add the down "
-        "projection's bias once per rank. It comes with the untransposed expert layout."
-    )
-    def test_moe_parallel_plans_shard_experts(self):
-        pass
-
     def setUp(self):
         self.model_tester = OpenAIPrivacyFilterModelTester(self)
         self.config_tester = ConfigTester(self, config_class=OpenAIPrivacyFilterConfig, hidden_size=32)
@@ -224,6 +216,7 @@ class OpenAIPrivacyFilterModelIntegrationTest(unittest.TestCase):
         expected_token_classes = Expectations(
             {
                 ("cuda", (8, 6)): ['O', 'O', 'O', 'B-private_person', 'E-private_person', 'O', 'O', 'O', 'O', 'B-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'E-private_email', 'O'],
+                ("xpu", 5): ['O', 'O', 'O', 'B-private_person', 'E-private_person', 'O', 'O', 'O', 'O', 'B-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'E-private_email', 'O'],
             }
         )  # fmt: skip
         EXPECTED_TOKEN_CLASSES = expected_token_classes.get_expectation()
