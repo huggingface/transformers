@@ -63,7 +63,7 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 RUN uv pip install --upgrade pip wheel
 RUN uv pip install triton==3.9.0
 
-RUN uv pip install torchcodec-xpu==0.17.0 --extra-index-url https://download.pytorch.org/whl/xpu
+RUN uv pip install torchcodec-xpu==0.18.0 --extra-index-url https://download.pytorch.org/whl/xpu
 
 RUN uv pip install torch==2.15.0+xpu torchvision==0.29.2+xpu torchaudio==2.11.1+xpu torchao==0.18.0+xpu --index-url https://download.pytorch.org/whl/xpu --no-cache-dir
 
