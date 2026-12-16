@@ -46,8 +46,10 @@ from .configuration_hrm_text import HrmTextConfig
 logger = logging.get_logger(__name__)
 
 
-class HrmTextUnweightedRMSNorm(torch.nn.Module):
-    def __init__(self, eps: float = 1e-6):
+class HrmTextUnweightedRMSNorm(nn.Module):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
         self.variance_epsilon = eps
 

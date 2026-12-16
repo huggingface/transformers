@@ -40,6 +40,7 @@ from ...utils.output_capturing import capture_outputs
 from ..afmoe.modeling_afmoe import AfmoeAttention
 from ..gemma2.modeling_gemma2 import Gemma2DecoderLayer
 from ..gemma3.modeling_gemma3 import Gemma3RotaryEmbedding
+from ..inkling2.modeling_inkling2 import Inkling2UnweightedRMSNorm
 from ..llama.modeling_llama import (
     LlamaForCausalLM,
     LlamaMLP,
@@ -48,11 +49,10 @@ from ..llama.modeling_llama import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..llama4.modeling_llama4 import Llama4TextUnweightedRMSNorm
 from .configuration_dory import DoryConfig
 
 
-class DoryL2Norm(Llama4TextUnweightedRMSNorm):
+class DoryL2Norm(Inkling2UnweightedRMSNorm):
     """Projects onto the unit sphere: nGPT keeps every hidden state at norm 1, not RMS 1."""
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

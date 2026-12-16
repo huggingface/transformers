@@ -64,8 +64,10 @@ from .configuration_inkling2_loop import Inkling2LoopConfig, Inkling2LoopTextCon
 logger = logging.get_logger(__name__)
 
 
-class Inkling2LoopUnweightedRMSNorm(torch.nn.Module):
-    def __init__(self, eps: float = 1e-6):
+class Inkling2LoopUnweightedRMSNorm(nn.Module):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
         self.variance_epsilon = eps
 

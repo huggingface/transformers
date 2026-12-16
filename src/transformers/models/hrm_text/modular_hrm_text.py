@@ -29,6 +29,7 @@ from ...processing_utils import Unpack
 from ...utils import auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import TransformersKwargs, is_flash_attention_requested
+from ..inkling2.modeling_inkling2 import Inkling2UnweightedRMSNorm
 from ..llama.configuration_llama import LlamaConfig
 from ..llama.modeling_llama import (
     LlamaAttention,
@@ -40,7 +41,6 @@ from ..llama.modeling_llama import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..llama4.modeling_llama4 import Llama4TextUnweightedRMSNorm
 
 
 logger = logging.get_logger(__name__)
@@ -138,7 +138,7 @@ class HrmTextConfig(LlamaConfig):
         PreTrainedConfig._attn_implementation.__set__(self, value)
 
 
-class HrmTextUnweightedRMSNorm(Llama4TextUnweightedRMSNorm):
+class HrmTextUnweightedRMSNorm(Inkling2UnweightedRMSNorm):
     pass
 
 

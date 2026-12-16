@@ -49,10 +49,10 @@ from ...utils.output_capturing import capture_outputs
 from .configuration_dory import DoryConfig
 
 
-class DoryL2Norm(torch.nn.Module):
+class DoryL2Norm(nn.Module):
     """Projects onto the unit sphere: nGPT keeps every hidden state at norm 1, not RMS 1."""
 
-    def __init__(self, eps: float = 1e-6):
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
         self.variance_epsilon = eps
 

@@ -30,8 +30,8 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ..auto import AutoModel
+from ..inkling2.modeling_inkling2 import Inkling2UnweightedRMSNorm
 from ..llama.modeling_llama import eager_attention_forward, rotate_half
-from ..llama4.modeling_llama4 import Llama4TextUnweightedRMSNorm
 from ..phi3.modeling_phi3 import Phi3MLP
 from .configuration_esmfold2 import EsmFold2AtomEncoderConfig, EsmFold2Config, EsmFold2DiffusionModuleConfig
 from .generation_esmfold2 import EsmFold2FoldingMixin
@@ -101,7 +101,7 @@ class EsmFold2LayerNorm(nn.LayerNorm):
         )
 
 
-class EsmFold2UnweightedRMSNorm(Llama4TextUnweightedRMSNorm):
+class EsmFold2UnweightedRMSNorm(Inkling2UnweightedRMSNorm):
     """Weightless RMSNorm that computes in fp32 and returns its input dtype."""
 
 

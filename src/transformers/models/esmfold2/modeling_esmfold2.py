@@ -104,10 +104,10 @@ class EsmFold2LayerNorm(nn.LayerNorm):
         )
 
 
-class EsmFold2UnweightedRMSNorm(torch.nn.Module):
+class EsmFold2UnweightedRMSNorm(nn.Module):
     """Weightless RMSNorm that computes in fp32 and returns its input dtype."""
 
-    def __init__(self, eps: float = 1e-6):
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
         self.variance_epsilon = eps
 

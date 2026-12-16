@@ -44,7 +44,9 @@ from ...utils.import_utils import (
 from .configuration_falcon_mamba import FalconMambaConfig
 
 
-class FalconMambaUnweightedRMSNorm(torch.nn.Module):
+class FalconMambaUnweightedRMSNorm(nn.Module):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
     def __init__(self, hidden_size, eps: float = 1e-6):
         super().__init__()
         self.variance_epsilon = eps

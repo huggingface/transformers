@@ -41,8 +41,10 @@ from ...utils.output_capturing import capture_outputs
 from .configuration_nanochat import NanoChatConfig
 
 
-class NanoChatUnweightedRMSNorm(torch.nn.Module):
-    def __init__(self, eps: float = 1e-6):
+class NanoChatUnweightedRMSNorm(nn.Module):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
         self.variance_epsilon = eps
 

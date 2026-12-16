@@ -117,8 +117,10 @@ class Inkling2RMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
-class Inkling2UnweightedRMSNorm(torch.nn.Module):
-    def __init__(self, eps: float = 1e-6):
+class Inkling2UnweightedRMSNorm(nn.Module):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
         self.variance_epsilon = eps
 

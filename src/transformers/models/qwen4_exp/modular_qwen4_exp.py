@@ -37,12 +37,16 @@ from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..glm5_next.modeling_glm5_next import prepare_compression_groups, select_compression_indices
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mamba.modeling_mamba import (
+    apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
+)
 from ..qwen3_5.modeling_qwen3_5 import (
     Qwen3_5Attention,
     Qwen3_5GatedDeltaNet,
     Qwen3_5TextRotaryEmbedding,
-    apply_mask_to_padding_states,
     eager_attention_forward,
     rotate_half,
     torch_chunk_gated_delta_rule,
