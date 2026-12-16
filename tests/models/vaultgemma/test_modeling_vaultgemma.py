@@ -40,6 +40,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -56,7 +57,7 @@ class VaultGemmaModelTester(CausalLMModelTester):
 
 
 @require_torch
-class VaultGemmaModelTest(CausalLMModelTest, unittest.TestCase):
+class VaultGemmaModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = VaultGemmaModelTester
 

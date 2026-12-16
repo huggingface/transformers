@@ -34,6 +34,7 @@ from transformers.utils import is_torchao_available
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...distributed_testing_utils import run_distributed
 from ...test_tensor_parallel_mixin import _test_tp_generation_quantized_impl
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -58,7 +59,7 @@ class Olmo3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Olmo3ModelTest(CausalLMModelTest, unittest.TestCase):
+class Olmo3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Olmo3ModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`

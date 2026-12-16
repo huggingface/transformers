@@ -111,22 +111,6 @@ class PerceptionLMPreTrainedModel(PreTrainedModel):
 @auto_docstring
 @dataclass
 class PerceptionLMModelOutputWithPast(MultimodalBaseModelOutputWithPast):
-    r"""
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
-
-        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-        `cache` input) to speed up sequential decoding.
-    image_hidden_states (`torch.Tensor`, *optional*):
-        A `torch.Tensor` of size `(batch_size, num_images, sequence_length, hidden_size)`.
-        Image hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
-    video_hidden_states (`torch.Tensor`, *optional*):
-        A `torch.Tensor` of size `(batch_size, num_videos, sequence_length, hidden_size)`.
-        Video hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
-    """
-
-    video_hidden_states: torch.Tensor | None = None
-
     @property
     def image_hidden_states(self):
         logger.warning_once(
@@ -134,31 +118,19 @@ class PerceptionLMModelOutputWithPast(MultimodalBaseModelOutputWithPast):
             "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
         )
         return self.image_outputs.pooler_output
+
+    @property
+    def video_hidden_states(self):
+        logger.warning_once(
+            "`video_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.video_outputs.pooler_output
 
 
 @auto_docstring
 @dataclass
 class PerceptionLMCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
-    r"""
-    loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
-        Language modeling loss (for next-token prediction).
-    logits (`torch.Tensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-        Prediction scores of the language modeling head (scores for each vocabulary token before SoftMax).
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
-
-        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-        `cache` input) to speed up sequential decoding.
-    image_hidden_states (`torch.Tensor`, *optional*):
-        A `torch.Tensor` of size `(batch_size, num_images, sequence_length, hidden_size)`.
-        Image hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
-    video_hidden_states (`torch.Tensor`, *optional*):
-        A `torch.Tensor` of size `(batch_size, num_videos, sequence_length, hidden_size)`.
-        Video hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
-    """
-
-    video_hidden_states: torch.Tensor | None = None
-
     @property
     def image_hidden_states(self):
         logger.warning_once(
@@ -166,6 +138,14 @@ class PerceptionLMCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
             "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
         )
         return self.image_outputs.pooler_output
+
+    @property
+    def video_hidden_states(self):
+        logger.warning_once(
+            "`video_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.video_outputs.pooler_output
 
 
 @auto_docstring
@@ -294,7 +274,9 @@ class PerceptionLMModel(PerceptionLMPreTrainedModel):
             return_dict=True,
             **kwargs,
         )
-        return PerceptionLMModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
+        return PerceptionLMModelOutputWithPast(
+            **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
+        )
 
 
 @auto_docstring
@@ -405,6 +387,7 @@ class PerceptionLMForConditionalGeneration(PerceptionLMPreTrainedModel, Generati
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
         )
 
 
