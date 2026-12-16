@@ -1061,12 +1061,12 @@ class DeepseekV41NGramHasher(nn.Module):
     ) -> torch.Tensor:
         seq_length = input_ids.shape[1]
         compressed_ids = self.token_map[input_ids]
-        if (compressed_ids < 0).any():
-            raise ValueError(
-                "The Engram token map has no entry for some of the input ids. The DeepSeek-V4.1 checkpoints do "
-                "not store this map, so it has to be built from the tokenizer once after loading the model:\n"
-                "`model.set_ngram_token_map(tokenizer)`"
-            )
+        torch_compilable_check(
+            (compressed_ids >= 0).all(),
+            "The Engram token map has no entry for some of the input ids. The DeepSeek-V4.1 checkpoints do "
+            "not store this map, so it has to be built from the tokenizer once after loading the model:\n"
+            "`model.set_ngram_token_map(tokenizer)`",
+        )
         # A masked token ends the look-back of the tokens after it. We mark it with -1, like the start of the
         # sequence.
         if token_mask is not None:
