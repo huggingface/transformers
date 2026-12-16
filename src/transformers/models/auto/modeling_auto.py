@@ -643,6 +643,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("unispeech-sat", "UniSpeechSatModel"),
         ("univnet", "UnivNetModel"),
         ("unlimited_ocr", "UnlimitedOcrModel"),
+        ("czur_doc", "CZURDocModel"),
         ("uvdoc", "UVDocModel"),
         ("vaultgemma", "VaultGemmaModel"),
         ("vibevoice", "VibeVoiceForConditionalGeneration"),
