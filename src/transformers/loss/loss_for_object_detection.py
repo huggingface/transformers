@@ -128,7 +128,7 @@ class ImageLoss(nn.Module):
         """
         if "logits" not in outputs:
             raise KeyError("No logits were found in the outputs")
-        source_logits = outputs["logits"]
+        source_logits = _upcast(outputs["logits"])
 
         idx = self._get_source_permutation_idx(indices)
         target_classes_o = torch.cat([t["class_labels"][J] for t, (_, J) in zip(targets, indices)])
@@ -137,7 +137,9 @@ class ImageLoss(nn.Module):
         )
         target_classes[idx] = target_classes_o
 
-        loss_ce = nn.functional.cross_entropy(source_logits.transpose(1, 2), target_classes, self.empty_weight)
+        loss_ce = nn.functional.cross_entropy(
+            source_logits.transpose(1, 2), target_classes, self.empty_weight.to(source_logits.dtype)
+        )
         losses = {"loss_ce": loss_ce}
 
         return losses
@@ -284,6 +286,14 @@ class ImageLoss(nn.Module):
         return losses
 
 
+def _prepare_matcher_inputs(outputs, targets):
+    logits = _upcast(outputs["logits"].flatten(0, 1))
+    out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))
+    target_bbox = torch.cat([_upcast(v["boxes"]) for v in targets])
+    box_dtype = torch.result_type(out_bbox, target_bbox)
+    return logits, out_bbox.to(box_dtype), target_bbox.to(box_dtype)
+
+
 # taken from https://github.com/facebookresearch/detr/blob/master/models/matcher.py
 class HungarianMatcher(nn.Module):
     """
@@ -341,13 +351,9 @@ class HungarianMatcher(nn.Module):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        # We flatten to compute the cost matrices in a batch
-        out_prob = outputs["logits"].flatten(0, 1).softmax(-1)  # [batch_size * num_queries, num_classes]
-        out_bbox = outputs["pred_boxes"].flatten(0, 1)  # [batch_size * num_queries, 4]
-
-        # Also concat the target labels and boxes
+        logits, out_bbox, target_bbox = _prepare_matcher_inputs(outputs, targets)
+        out_prob = logits.softmax(-1)
         target_ids = torch.cat([v["class_labels"] for v in targets])
-        target_bbox = torch.cat([v["boxes"] for v in targets])
 
         # Compute the classification cost. Contrary to the loss, we don't use the NLL,
         # but approximate it in 1 - proba[target class].

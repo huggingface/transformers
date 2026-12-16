@@ -16,7 +16,14 @@ import torch.nn as nn
 
 from ..image_transforms import center_to_corners_format
 from ..utils import is_scipy_available, logging
-from .loss_for_object_detection import HungarianMatcher, ImageLoss, _set_aux_loss, generalized_box_iou
+from ..utils.generic import maybe_autocast
+from .loss_for_object_detection import (
+    HungarianMatcher,
+    ImageLoss,
+    _prepare_matcher_inputs,
+    _set_aux_loss,
+    generalized_box_iou,
+)
 
 
 if is_scipy_available():
@@ -92,18 +99,15 @@ class GroundingDinoHungarianMatcher(HungarianMatcher):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        # We flatten to compute the cost matrices in a batch
-        out_prob = outputs["logits"].flatten(0, 1).sigmoid()  # [batch_size * num_queries, hidden_dim]
-        out_bbox = outputs["pred_boxes"].flatten(0, 1)  # [batch_size * num_queries, 4]
+        logits, out_bbox, target_bbox = _prepare_matcher_inputs(outputs, targets)
+        out_prob = logits.sigmoid()
         label_maps = outputs["label_maps"]
 
         # First take the label map for each class in each batch and then concatenate them
         label_maps = torch.cat([label_map[target["class_labels"]] for label_map, target in zip(label_maps, targets)])
         # Normalize label maps based on number of tokens per class
+        label_maps = label_maps.to(out_prob.dtype)
         label_maps = label_maps / label_maps.sum(dim=-1, keepdim=True)
-
-        # Also concat the target labels and boxes
-        target_bbox = torch.cat([v["boxes"] for v in targets])
 
         # Compute the classification cost.
         alpha = 0.25
@@ -111,7 +115,8 @@ class GroundingDinoHungarianMatcher(HungarianMatcher):
         neg_cost_class = (1 - alpha) * (out_prob**gamma) * (-(1 - out_prob + 1e-8).log())
         pos_cost_class = alpha * ((1 - out_prob) ** gamma) * (-(out_prob + 1e-8).log())
         # Compute the classification cost by taking pos and neg cost in the appropriate index
-        class_cost = (pos_cost_class - neg_cost_class) @ label_maps.t()
+        with maybe_autocast(device_type=out_prob.device.type, enabled=False):
+            class_cost = (pos_cost_class - neg_cost_class) @ label_maps.t()
 
         # Compute the L1 cost between boxes
         bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)

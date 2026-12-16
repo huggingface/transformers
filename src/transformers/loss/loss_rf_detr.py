@@ -20,8 +20,11 @@ from torch import Tensor, nn
 from ..distributed.utils import _is_torch_distributed_initialized
 from ..image_transforms import center_to_corners_format
 from ..utils import is_scipy_available, logging
+from ..utils.generic import maybe_autocast
 from .loss_for_object_detection import (
     HungarianMatcher,
+    _prepare_matcher_inputs,
+    _upcast,
     dice_loss,
     generalized_box_iou,
 )
@@ -215,14 +218,10 @@ class RfDetrHungarianMatcher(HungarianMatcher):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        # We flatten to compute the cost matrices in a batch
-        out_prob = outputs["logits"].flatten(0, 1).sigmoid()  # [batch_size * num_queries, num_classes]
-        out_bbox = outputs["pred_boxes"].flatten(0, 1)  # [batch_size * num_queries, 4]
-        out_masks = outputs["pred_masks"].flatten(0, 1)  # [batch_size * num_queries, H, W]
-
-        # Also concat the target labels and boxes
+        logits, out_bbox, target_bbox = _prepare_matcher_inputs(outputs, targets)
+        out_prob = logits.sigmoid()
+        out_masks = _upcast(outputs["pred_masks"].flatten(0, 1))  # [batch_size * num_queries, H, W]
         target_ids = torch.cat([v["class_labels"] for v in targets])
-        target_bbox = torch.cat([v["boxes"] for v in targets])
         target_masks = torch.cat([v["masks"] for v in targets])
 
         # Compute the classification cost.
@@ -232,8 +231,7 @@ class RfDetrHungarianMatcher(HungarianMatcher):
         pos_cost_class = alpha * ((1 - out_prob) ** gamma) * (-(out_prob + 1e-8).log())
         class_cost = pos_cost_class[:, target_ids] - neg_cost_class[:, target_ids]
 
-        # Compute the L1 cost between boxes, cdist only supports float32
-        bbox_cost = torch.cdist(out_bbox.to(torch.float32), target_bbox.to(torch.float32), p=1).type_as(out_bbox)
+        bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
 
         # Compute the giou cost between boxes
         giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
@@ -241,7 +239,7 @@ class RfDetrHungarianMatcher(HungarianMatcher):
         # Compute mask cost
         height, width = out_bbox.shape[:2]
         num_points = height * width // self.mask_point_sample_ratio
-        point_coords = torch.rand(1, num_points, 2, device=out_masks.device)
+        point_coords = torch.rand(1, num_points, 2, device=out_masks.device, dtype=out_masks.dtype)
 
         pred_point_coords = point_coords.repeat(out_masks.shape[0], 1, 1)
         out_masks = out_masks.unsqueeze(1)
@@ -254,8 +252,9 @@ class RfDetrHungarianMatcher(HungarianMatcher):
         target_masks = sample_point(target_masks, target_point_coords, align_corners=False, mode="nearest")
         target_masks = torch.squeeze(target_masks, (-1, 1))
 
-        cost_mask_class = pair_wise_sigmoid_cross_entropy_loss(pred_masks_logits, target_masks)
-        cost_mask_dice = pair_wise_dice_loss(pred_masks_logits, target_masks)
+        with maybe_autocast(device_type=out_masks.device.type, enabled=False):
+            cost_mask_class = pair_wise_sigmoid_cross_entropy_loss(pred_masks_logits, target_masks)
+            cost_mask_dice = pair_wise_dice_loss(pred_masks_logits, target_masks)
 
         # Final cost matrix
         cost_matrix = (

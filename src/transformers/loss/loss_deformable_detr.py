@@ -6,6 +6,7 @@ from ..utils import is_scipy_available, logging
 from .loss_for_object_detection import (
     HungarianMatcher,
     ImageLoss,
+    _prepare_matcher_inputs,
     _set_aux_loss,
     generalized_box_iou,
     sigmoid_focal_loss,
@@ -29,13 +30,9 @@ class DeformableDetrHungarianMatcher(HungarianMatcher):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        # We flatten to compute the cost matrices in a batch
-        out_prob = outputs["logits"].flatten(0, 1).sigmoid()  # [batch_size * num_queries, num_classes]
-        out_bbox = outputs["pred_boxes"].flatten(0, 1)  # [batch_size * num_queries, 4]
-
-        # Also concat the target labels and boxes
+        logits, out_bbox, target_bbox = _prepare_matcher_inputs(outputs, targets)
+        out_prob = logits.sigmoid()
         target_ids = torch.cat([v["class_labels"] for v in targets])
-        target_bbox = torch.cat([v["boxes"] for v in targets])
 
         # Compute the classification cost.
         alpha = 0.25
