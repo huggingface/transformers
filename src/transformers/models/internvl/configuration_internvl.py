@@ -89,8 +89,6 @@ class InternVLConfig(PreTrainedConfig):
     r"""
     downsample_ratio (`float`, *optional*, defaults to 0.5):
         Factor by which to downsample the image.
-    tie_word_embeddings (`bool`, *optional*):
-        Whether to tie the input and output embeddings. Defaults to `text_config.tie_word_embeddings`.
 
     Example:
 
@@ -121,13 +119,7 @@ class InternVLConfig(PreTrainedConfig):
     projector_hidden_act: str = "gelu"
     vision_feature_layer: int | list[int] = -1
     vision_feature_select_strategy: str = "default"
-    tie_word_embeddings: bool | None = None
-
-    def __post_init__(self, **kwargs):
-        super().__post_init__(**kwargs)
-        # Configs saved before v5 leave this to `text_config`, which is where v4 read it
-        if self.tie_word_embeddings is None:
-            self.tie_word_embeddings = getattr(self.text_config, "tie_word_embeddings", False)
+    tie_word_embeddings: bool = False
 
 
 __all__ = ["InternVLVisionConfig", "InternVLConfig"]

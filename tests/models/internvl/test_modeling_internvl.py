@@ -209,13 +209,6 @@ class InternVLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterM
     def test_config(self):
         self.config_tester.run_common_tests()
 
-    def test_tie_word_embeddings_defaults_to_text_config(self):
-        """Configs saved before v5, like those of the published checkpoints, leave the flag to `text_config`."""
-        for tie_word_embeddings in (False, True):
-            text_config = {**self.model_tester.text_config, "tie_word_embeddings": tie_word_embeddings}
-            config = InternVLConfig(text_config=text_config, vision_config=self.model_tester.vision_config)
-            self.assertEqual(config.tie_word_embeddings, tie_word_embeddings)
-
     @unittest.skip(reason="Compile not yet supported because in LLava models")
     @pytest.mark.torch_compile_test
     def test_sdpa_can_compile_dynamic(self):
