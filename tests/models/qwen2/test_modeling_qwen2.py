@@ -43,6 +43,7 @@ if is_torch_available():
 
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class Qwen2ModelTester(CausalLMModelTester):
@@ -51,7 +52,7 @@ class Qwen2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Qwen2ModelTest(CausalLMModelTest, unittest.TestCase):
+class Qwen2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen2ModelTester
     pretrained_model_name = "Qwen/Qwen2-0.5B"
 

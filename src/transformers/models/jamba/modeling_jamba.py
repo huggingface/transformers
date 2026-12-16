@@ -209,7 +209,7 @@ class JambaAttention(nn.Module):
 
 def apply_mask_to_padding_states(hidden_states, attention_mask):
     """
-    Tunes out the hidden states for padding tokens, see https://github.com/state-spaces/jamba/issues/66
+    Tunes out the hidden states for padding tokens, see https://github.com/state-spaces/mamba/issues/66
     """
     # NOTE: attention mask is a 2D boolean tensor
     if attention_mask is not None:
@@ -245,10 +245,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -256,6 +257,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
@@ -1129,7 +1131,6 @@ class JambaForCausalLM(JambaPreTrainedModel, GenerationMixin):
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeCausalLMOutputWithPast:
@@ -1151,10 +1152,6 @@ class JambaForCausalLM(JambaPreTrainedModel, GenerationMixin):
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
 
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
-
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs: MoeModelOutputWithPast = self.model(
             input_ids=input_ids,
@@ -1163,7 +1160,6 @@ class JambaForCausalLM(JambaPreTrainedModel, GenerationMixin):
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -1176,7 +1172,7 @@ class JambaForCausalLM(JambaPreTrainedModel, GenerationMixin):
             loss = self.loss_function(logits, labels, self.vocab_size, **kwargs)
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,

@@ -78,6 +78,19 @@ class Lfm3Config(Lfm2Config):
     model_type = "lfm3"
     attribute_map = {"rms_norm_eps": "norm_eps"}
     _rope_type_labels = ("full_attention", "sliding_attention")
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        # The attention gate has one output per head, so it splits with the heads
+        "layers.*.self_attn.g_proj": "colwise",
+        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.k_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.feed_forward.w1": "colwise",
+        "layers.*.feed_forward.w3": "colwise",
+        "layers.*.feed_forward.w2": "rowwise",
+    }
 
     vocab_size: int = 128_000
     hidden_size: int = 2048
@@ -127,7 +140,7 @@ class Lfm3RMSNorm(Lfm2RMSNorm):
 
 
 class Lfm3RotaryEmbedding(Olmo3RotaryEmbedding):
-    def __init__(self, config: Lfm3Config, device=None):
+    def __init__(self, config: Lfm3Config):
         nn.Module.__init__(self)
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -140,7 +153,7 @@ class Lfm3RotaryEmbedding(Olmo3RotaryEmbedding):
             rope_init_fn: Callable = self.compute_default_rope_parameters
             if self.rope_type[layer_type] != "default":
                 rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, device, layer_type=layer_type)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, layer_type=layer_type)
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)

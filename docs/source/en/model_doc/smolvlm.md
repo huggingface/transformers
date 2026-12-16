@@ -164,6 +164,7 @@ inputs = processor.apply_chat_template(
     tokenize=True,
     return_dict=True,
     return_tensors="pt",
+    processor_kwargs={"padding": True, "padding_side": "left"},
 ).to(model.device)
 
 generated_ids = model.generate(**inputs, do_sample=False, max_new_tokens=100)

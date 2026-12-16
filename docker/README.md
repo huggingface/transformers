@@ -9,3 +9,20 @@ In this folder you will find various docker files, and some subfolders.
 Note that in both case, you need to run `uv pip install -e .`, which should take around 5 seconds. We do it outside the dockerfile for the need of our CI: we checkout a new branch each time, and the `transformers` code is thus updated. 
 
 We are open to contribution, and invite the community to create dockerfiles with potential arguments that properly choose extras depending on the model's dependencies! :hugs: 
+
+## Images on the Hugging Face registry
+
+The images of our PR CI and of our Nvidia daily CI are also copied, right after each build, to the Hugging Face
+container registry, at `cr.hf.co/transformers-community/<name>` (same names as on Docker Hub; see the
+`copy-image-to-hf` steps of the build workflows). Docker Hub (`huggingface/<name>`) remains the source of truth for now.
+
+```bash
+docker pull cr.hf.co/transformers-community/transformers-all-latest-gpu
+```
+
+or, faster (parallel downloads from Xet, no decompression; needs Docker's
+[containerd image store](https://docs.docker.com/engine/storage/containerd/)):
+
+```bash
+hf extensions install hf-containers && hf containers pull cr.hf.co/transformers-community/transformers-all-latest-gpu
+```

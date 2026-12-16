@@ -193,7 +193,7 @@ class LlavaOnevision15VisionModel(LlavaOnevision15PreTrainedModel):
         super().__init__(config)
         self.spatial_merge_size = config.spatial_merge_size
         self.patch_embed = LlavaOnevision15VisionPatchEmbed(config)
-        self.rotary_pos_emb = LlavaOnevision15VisionRotaryEmbedding(config)
+        self.rotary_emb = LlavaOnevision15VisionRotaryEmbedding(config)
         self.cls_embeddings = LlavaOnevision15VisionClassEmbeddings(config)
         self.pre_layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.blocks = nn.ModuleList([LlavaOnevision15VisionBlock(config) for _ in range(config.depth)])
@@ -217,7 +217,7 @@ class LlavaOnevision15VisionModel(LlavaOnevision15PreTrainedModel):
         """
         hidden_states = self.patch_embed(pixel_values)
         position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
-        cos, sin = self.rotary_pos_emb(hidden_states, position_ids)
+        cos, sin = self.rotary_emb(hidden_states, position_ids)
 
         cu_seqlens, max_seqlen = get_vision_attention_seqlens(grid_thw, self.config, kwargs=kwargs)
         frame_lengths = get_vision_frame_lengths(grid_thw, kwargs=kwargs)

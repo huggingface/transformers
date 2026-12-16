@@ -350,13 +350,13 @@ def get_current_accelerator() -> "torch.device | None":
         return None
 
 
-def get_device_type(device: "torch.device | str | None" = None) -> str:
+def get_device_type(device: "torch.device | str | int | None" = None) -> str:
     """Type of a device (the current accelerator by default, else cpu), with AMD GPUs reported as rocm."""
     import torch
 
     if device is None:
         device = get_current_accelerator() or torch.device("cpu")
-    device_type = torch.device(device).type if isinstance(device, str) else device.type
+    device_type = torch.device(device).type if isinstance(device, (str, int)) else device.type
     return "rocm" if device_type == "cuda" and is_rocm_platform() else device_type
 
 
@@ -660,7 +660,7 @@ def is_torch_bf16_gpu_available() -> bool:
     import torch
 
     if is_torch_supa_available():
-        return torch.supa.is_bf16_supported()
+        return torch.supa.is_bf16_supported()  # ty: ignore
     if torch.cuda.is_available():
         return torch.cuda.is_bf16_supported()
     if is_torch_xpu_available():
@@ -1931,7 +1931,8 @@ def is_cuda_stream_capturing() -> bool:
     try:
         import torch
 
-        return torch.cuda.is_current_stream_capturing()
+        # Dynamo can't trace the query, and captures a compiled graph only after tracing it
+        return not is_torchdynamo_compiling() and torch.cuda.is_current_stream_capturing()
     except Exception:
         return False
 
@@ -1960,6 +1961,19 @@ def is_tracing(tensor=None) -> bool:
         _is_tracing |= is_jax_jitting(tensor)
 
     return _is_tracing
+
+
+def is_exporting(tensor=None) -> bool:
+    """Checks whether we are tracing a graph for export: `torch.export`, `torch.jit` or `torch.fx`. Unlike
+    [`is_tracing`], not when compiling or capturing a CUDA graph"""
+    return is_torchdynamo_exporting() or is_jit_tracing() or (tensor is not None and is_torch_fx_proxy(tensor))
+
+
+def is_training(*tensors) -> bool:
+    """Checks whether autograd records the ops on these tensors"""
+    import torch
+
+    return torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors)
 
 
 def torch_compilable_check(cond: Any, msg: str | Callable[[], str], error_type: type[Exception] = ValueError) -> None:
