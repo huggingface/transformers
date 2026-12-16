@@ -19,7 +19,7 @@ import torch
 from torch import nn
 
 from ...generation.continuous_batching import PagedAttentionCache
-from .utils import P, R, get_initial_states, supports_packed_inference
+from .utils import P, R, get_initial_states, supports_packed_inference, write_states
 
 
 def packed_gated_delta_rule_forward(
@@ -101,7 +101,7 @@ def packed_gated_delta_rule_forward(
     if update_cache:
         if final_state is None:
             raise ValueError("final_state was not returned by the GDN torch function or the kernel.")
-        recurrent_state.index_copy_(0, write_index, final_state.to(recurrent_state.dtype))  # type: ignore[union-attr]
+        write_states(recurrent_state, write_index, final_state)  # type: ignore[arg-type]
     return out
 
 
@@ -304,7 +304,7 @@ def gated_delta_rule_varlen(
 
     # Read the output of each token in its chunk. The padding tokens get zeros.
     output = torch.zeros(num_tokens, num_v_heads, v_head_dim, dtype=dtype, device=device)
-    output[token_ids] = core_attn_out[token_chunks, :, token_positions]
+    output[token_ids] = core_attn_out[token_chunks, :, token_positions].to(dtype)
 
     if output_final_state:
         # Put the final states back in the order of the sequences
