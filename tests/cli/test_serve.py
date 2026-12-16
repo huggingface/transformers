@@ -3483,3 +3483,41 @@ class TestSeveralApiServers(TestContinuousBatchingChatCompletion):
             results = list(pool.map(stream, range(8)))
         for chunks in results:
             self.assertIsNotNone(chunks[-1].choices[0].finish_reason)
+
+
+class TestContinuousBatchingFallback(unittest.TestCase):
+    """Serve falls back to sequential generation for models continuous batching can't run, instead of failing."""
+
+    # MIC fixtures (https://huggingface.co/huggingface-mic): small models with the real checkpoints' architecture
+    MOE = ("huggingface-mic/Qwen3-30B-A3B-mic", "770fd1fa927f6e229fb86961c631c85d24350419")
+    HYBRID = ("huggingface-mic/Qwen3-Next-80B-A3B-Instruct-mic", "7eb57dd61582f58fc530063458ea6b53fc2e21a9")
+
+    @staticmethod
+    def _config(fixture):
+        from transformers import AutoConfig
+
+        model_id, revision = fixture
+        return AutoConfig.from_pretrained(model_id, revision=revision)
+
+    def test_moe_model_uses_continuous_batching(self):
+        from transformers.cli.serving.utils import GenerationState
+
+        config = self._config(self.MOE)
+        self.assertTrue(GenerationState(continuous_batching=True).use_continuous_batching(config, None))
+        self.assertFalse(GenerationState().use_continuous_batching(config, None))  # not asked for
+
+    def test_linear_attention_model_falls_back(self):
+        from transformers.cli.serving.utils import GenerationState
+        from transformers.generation.continuous_batching.cache import get_unsupported_layer_types
+
+        config = self._config(self.HYBRID)
+        self.assertEqual(get_unsupported_layer_types(config), {"linear_attention"})
+        self.assertFalse(GenerationState(continuous_batching=True).use_continuous_batching(config, None))
+
+    def test_vlm_falls_back(self):
+        from transformers import LlavaConfig
+        from transformers.cli.serving.utils import GenerationState
+
+        config = LlavaConfig(architectures=["LlavaForConditionalGeneration"])
+        self.assertNotEqual(ModelLoader.get_model_modality(config), Modality.LLM)
+        self.assertFalse(GenerationState(continuous_batching=True).use_continuous_batching(config, None))
