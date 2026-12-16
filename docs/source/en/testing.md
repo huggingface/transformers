@@ -39,7 +39,7 @@ The Hugging Face CI runs model tests without `@slow` on every pull request, and 
 ## Model integration contracts
 
 Model integration contracts (MICs) run the documented usage code of published models on small fixtures and compare the outputs with reviewed expected values (baselines).
-The contracts, fixtures and baselines are stored in the [huggingface-mic/transformers-fleet](https://huggingface.co/datasets/huggingface-mic/transformers-fleet) dataset on the Hub, and `tests/contracts.lock` pins the revision Transformers checks against. The [transformers-mic](https://github.com/huggingface/transformers-mic) package runs them.
+The contracts, fixtures and baselines are stored in the [huggingface-mic/transformers-fleet](https://huggingface.co/datasets/huggingface-mic/transformers-fleet) dataset on the Hub. Its history records which expected values apply from which Transformers commit, so every commit is checked against the values it should produce. The [transformers-mic](https://github.com/huggingface/transformers-mic) package runs them.
 
 On every PR, the `fast-integration/transformers` job runs the contracts your changes select and lists each failing case in its summary.
 A bot comment lists the cases your PR breaks (see [Model integration contracts](./pr_checks#model-integration-contracts) for how it decides which ones count).
@@ -64,9 +64,10 @@ make run-mic ALL=1       # all fixtures in the fleet
 make run-mic BASE=main   # use a different Git comparison base
 make run-mic FLEET=control  # the control fleet instead of the default prototypes fleet
 make run-mic ALL=1 JOBS=8   # number of runner processes working in parallel (default: cores / 4, up to 4)
+make run-mic MODEL=bert FLEET_REVISION=<sha>  # a past fleet revision, e.g. the one a CI run reports
 ```
 
-The command uses this checkout's source and the fleet revision in `tests/contracts.lock`.
+The command uses this checkout's source and the expected values CI uses for it: the latest fleet, with each contract at the values your `HEAD` contains (values re-recorded by a later commit on `main` don't apply until you rebase). `FLEET_REVISION=<sha>` checks against a past fleet revision instead.
 It runs the prototypes fleet by default; `FLEET=control` selects the smaller control fleet.
 Like CI, it checks the prototypes fleet in `bfloat16` and the control fleet in both `default` and `bfloat16`.
 It downloads the pinned contracts, fixtures and baselines as needed, executes them locally,
@@ -82,12 +83,11 @@ If your platform (for example `cpu-arm64`) has no reviewed baseline for a fixtur
 By default, changed files are the diff between the merge base with `origin/main` and your
 working tree, plus untracked files. This includes branch commits, staged and unstaged
 changes, and both paths of renames. A clean checkout has nothing to run.
-When the changes select every contract (for example `setup.py`, shared code or the fleet pin in
-`tests/contracts.lock`), nothing runs: the command says why, and you choose `MODEL=<name>` or `ALL=1`.
+When the changes select every contract (for example `setup.py` or shared code), nothing runs: the command says why, and you choose `MODEL=<name>` or `ALL=1`.
 
 MIC derives model dependencies from fixture configs (including nested models), architectures,
 and tokenizer/processor classes. Model directory changes select matching contracts; changes
-to shared Transformers code, Auto classes, dependency declarations, or the fleet pin select
+to shared Transformers code, Auto classes or dependency declarations select
 all contracts. Docs and ordinary test-only changes select
 nothing. The runner prints its selection and reasons; no matching contract means no coverage,
 not a successful model check. Selection is a heuristic, not a complete Python dependency graph;
@@ -119,7 +119,7 @@ Push your final changes and wait for the `fast-integration / transformers` job t
 
 All three run the same workflow. It publishes the values from the PR's latest contracts run, for blocked cases only. A bot replies on the PR with the values to review, or with the reason it couldn't record them.
 The recording job doesn't run the PR's code, so it's safe on PRs from forks. The PR's next contracts run uses the new values, and they apply to every later run once the PR merges.
-`make run-mic` doesn't apply them: it checks against the fleet pinned in `tests/contracts.lock`, so the re-recorded cases stay red locally until that pin is updated.
+`make run-mic` doesn't apply a PR's values before it merges, so the re-recorded cases stay red locally until then; after the merge, a branch that contains the merge commit meets them.
 
 When recording isn't possible, a maintainer can add the `mic-intended-change` label instead. See [Model integration contracts](./pr_checks#model-integration-contracts) for the details.
 

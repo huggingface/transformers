@@ -77,11 +77,13 @@ class CheckMicTest(unittest.TestCase):
             )
 
     def test_model_runs_only_its_contracts_and_propagates_failure(self):
-        def execute(command, env, fleet_name, total=None, jobs=1):
+        def execute(command, env, fleet_name, total=None, jobs=1, fleet=None):
             self.assertEqual(env["PYTHONPATH"].split(os.pathsep)[0], str(check_mic.ROOT / "src"))
             self.assertIn("--fixtures-only", command)
-            self.assertIn("--fleet", command)
-            self.assertEqual(command[command.index("--fleet") + 1], "prototypes")
+            # The runner gets the lock resolved for this checkout, not a fleet to resolve again.
+            self.assertNotIn("--fleet", command)
+            self.assertEqual(command[command.index("--lock") + 1], "/cache/prototype-fleet.lock")
+            self.assertEqual(fleet, ("huggingface-mic/transformers-fleet", "f" * 40))
             self.assertEqual(fleet_name, "prototypes")
             self.assertNotIn("--changed-files", command)
             self.assertNotIn("--run-all", command)
@@ -93,6 +95,7 @@ class CheckMicTest(unittest.TestCase):
             patch.object(check_mic.importlib.util, "find_spec", return_value=object()),
             patch.object(check_mic, "model_contracts", return_value=["BERT"]) as model_contracts,
             patch.object(check_mic, "fleet_contracts", return_value={"BERT": {}}),
+            patch.object(check_mic, "fleet_lock", return_value=(Path("/cache/prototype-fleet.lock"), "f" * 40)),
             patch.object(check_mic, "download_fixtures"),
             patch.object(check_mic, "supports_allow_missing_baseline", return_value=False),
             patch.object(check_mic, "run", side_effect=execute),
@@ -492,7 +495,7 @@ sys.exit(1)
                 "changed_contracts",
                 return_value=(
                     {},
-                    ["dependencies (setup.py)", "fleet revision (tests/contracts.lock)"],
+                    ["dependencies (setup.py)", "shared code (src/transformers/modeling_utils.py)"],
                     {"BERT": {}, "CLIP": {}},
                 ),
             ),
@@ -503,7 +506,7 @@ sys.exit(1)
         execute.assert_not_called()
         self.assertIn(
             "select every contract in the prototypes fleet (2):\n  dependencies (setup.py)\n"
-            "  fleet revision (tests/contracts.lock)\n",
+            "  shared code (src/transformers/modeling_utils.py)\n",
             stdout.getvalue(),
         )
         self.assertIn("ALL=1", stdout.getvalue())
@@ -511,7 +514,7 @@ sys.exit(1)
     def test_model_directory_change_runs_selected_contracts(self):
         selection = {"DistilBERT": "models/distilbert (src/transformers/models/distilbert/modeling_distilbert.py)"}
 
-        def execute(command, env, fleet_name, total=None, jobs=1):
+        def execute(command, env, fleet_name, total=None, jobs=1, fleet=None):
             self.assertEqual(command[command.index("--contract") + 1], "DistilBERT")
             self.assertNotIn("--changed-files", command)
             return 0
@@ -523,7 +526,75 @@ sys.exit(1)
             patch.object(check_mic, "supports_allow_missing_baseline", return_value=False),
             patch.object(check_mic, "changed_contracts", return_value=(selection, [], {"DistilBERT": {}})),
             patch.object(check_mic, "download_fixtures") as download,
+            patch.object(check_mic, "fleet_lock", return_value=(Path("/cache/prototype-fleet.lock"), "f" * 40)),
             patch.object(check_mic, "run", side_effect=execute),
         ):
             self.assertEqual(check_mic.main(), 0)
         download.assert_called_once_with({"DistilBERT": {}}, ["DistilBERT"])
+
+    def test_head_ancestry_comes_from_local_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return check_mic.git(root, *args)
+
+            git("init", "-q")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            git("commit", "-q", "--allow-empty", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-b", "side")
+            git("commit", "-q", "--allow-empty", "-m", "side")
+            side = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-")
+            git("commit", "-q", "--allow-empty", "-m", "unpushed")
+            is_ancestor = check_mic.head_is_descendant(root)
+            self.assertTrue(is_ancestor(base))
+            self.assertTrue(is_ancestor(git("rev-parse", "HEAD")))
+            self.assertFalse(is_ancestor(side))
+            # A commit this clone has never seen cannot be in HEAD's history.
+            self.assertFalse(is_ancestor("0" * 40))
+
+    def test_fleet_lock_resolves_main_for_head_once(self):
+        calls = []
+
+        class Fleet:
+            @staticmethod
+            def resolve(revision):
+                calls.append(("resolve", revision))
+                return "a" * 40
+
+            @staticmethod
+            def download_for_run(name, revision, code_revision=None, is_ancestor=None):
+                calls.append(("download", name, revision, code_revision))
+                return "/cache/x.prototype-fleet.lock", revision, {}
+
+        module = type(sys)("transformers_mic")
+        module.fleet = Fleet
+        check_mic.FLEET_LOCKS.clear()
+        self.addCleanup(check_mic.FLEET_LOCKS.clear)
+        head = check_mic.git(check_mic.ROOT, "rev-parse", "HEAD")
+        for env, expected in (({}, "main"), ({"FLEET_REVISION": "b" * 40}, "b" * 40)):
+            check_mic.FLEET_LOCKS.clear()
+            calls.clear()
+            with (
+                patch.dict(sys.modules, {"transformers_mic": module, "transformers_mic.fleet": Fleet}),
+                patch.dict(os.environ, {"FLEET_REVISION": "", **env}),
+            ):
+                lock = check_mic.fleet_lock(check_mic.ROOT, "prototypes")
+                self.assertEqual(check_mic.fleet_lock(check_mic.ROOT, "prototypes"), lock)
+            self.assertEqual(lock, (Path("/cache/x.prototype-fleet.lock"), "a" * 40))
+            self.assertEqual(calls, [("resolve", expected), ("download", "prototypes", "a" * 40, head)])
+
+    def test_resolved_fleet_is_announced_before_results(self):
+        # A runner given --lock reports no fleet: the checker announces the one it resolved.
+        script = "import json\nprint(json.dumps({'contract': 'r', 'contract_name': 'BERT', 'target': 'slim', 'status': 'pass', 'failures': []}))\n"
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            code = check_mic.run(
+                [sys.executable, "-c", script], os.environ.copy(), total=1, fleet=("f", "0123456789abc")
+            )
+        self.assertEqual(code, 0)
+        lines = stdout.getvalue().splitlines()
+        self.assertEqual(lines[0], "Fleet prototypes (f@0123456789)")
+        self.assertEqual(lines[1], "Running 1 contract, results print as each one finishes...")
