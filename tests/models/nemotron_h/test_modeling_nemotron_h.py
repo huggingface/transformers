@@ -33,11 +33,12 @@ from transformers.testing_utils import (
 )
 from transformers.utils.import_utils import is_causal_conv1d_available, is_mamba_ssm_available
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
 
@@ -343,6 +344,10 @@ class NemotronHModelTester(ModelTesterConfigMixin):
         model = NemotronHModel(config=config)
         model.to(device)
         model.eval()
+
+        # Enable kernels path
+        if device != "cpu":
+            model.use_kernels = True
 
         input_ids = input_ids[:1].to(device)
         prefill_len = input_ids.shape[1] // 2 + 1

@@ -36,9 +36,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -125,6 +125,51 @@ class InklingTextModelTests(CausalLMModelTest, unittest.TestCase):
         self.assertEqual(weights.dtype, dtype)
         self.assertEqual(gammas.dtype, dtype)
 
+    @require_torch_bf16
+    def test_sdpa_padded_float32_model_under_bfloat16_autocast(self):
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        model = InklingForCausalLM(config).to(torch_device)
+        model.set_attn_implementation("sdpa")
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[0, :2] = 0
+        with torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
+            logits = model(input_ids, attention_mask=attention_mask).logits
+        self.assertTrue(torch.isfinite(logits).all())
+
+    def test_transition_scores_with_unpadded_vocabulary(self):
+        config = self.model_tester.get_config()
+        config.unpadded_vocab_size = config.vocab_size - 1
+        model = InklingForCausalLM(config).to(torch_device).eval()
+        input_ids = torch.tensor([[1, 3], [1, 4]], device=torch_device)
+        output = model.generate(
+            input_ids, max_new_tokens=1, do_sample=False, output_scores=True, return_dict_in_generate=True
+        )
+
+        scores = output.scores[0]
+        self.assertEqual(scores.shape[-1], config.unpadded_vocab_size)
+        for normalize in (False, True):
+            with self.subTest(normalize=normalize):
+                expected = scores.log_softmax(dim=-1) if normalize else scores
+                expected = expected.gather(1, output.sequences[:, -1:])
+                actual = model.compute_transition_scores(output.sequences, output.scores, normalize_logits=normalize)
+                torch.testing.assert_close(actual, expected)
+
+    def test_generate_static_cache_matches_dynamic_cache(self):
+        """
+        Verify that greedy generation with `cache_implementation="static"` succeeds and matches
+        `cache_implementation="dynamic"` when sequence length exceeds `sliding_window_size` on `hybrid_sliding` layers.
+        """
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        config.sliding_window = 4
+        config.sliding_window_size = 4
+        config._attn_implementation = "eager"
+
+        model = InklingForCausalLM(config).to(torch_device).eval()
+
+        out_dynamic = model.generate(input_ids, max_new_tokens=5, cache_implementation="dynamic", do_sample=False)
+        out_static = model.generate(input_ids, max_new_tokens=5, cache_implementation="static", do_sample=False)
+        torch.testing.assert_close(out_static, out_dynamic)
+
 
 class InklingAudio2TextModelTester(ALMModelTester):
     base_model_class = InklingModel
@@ -199,10 +244,6 @@ class InklingAudio2TextModelTest(ALMModelTest, unittest.TestCase):
 
     @unittest.skip("The tester has no image in input dict")
     def test_get_image_features_attentions(self):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
-    def test_multimodal_outputs_are_returned(self):
         pass
 
     @parameterized.expand([True, False, None])
@@ -353,6 +394,14 @@ class InklingVision2TextModelTest(VLMModelTest, unittest.TestCase):
         inputs.pop("pixel_values", None)
         loss = model(**inputs).loss
         loss.backward()
+
+    def test_bfloat16_model_with_float32_pixel_values(self):
+        # The processor returns float32 pixel values, and the checkpoints load in bfloat16 (#51047)
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = InklingForConditionalGeneration(config).to(torch_device, dtype=torch.bfloat16).eval()
+        self.assertEqual(inputs_dict["pixel_values"].dtype, torch.float32)
+        with torch.no_grad():
+            model(**inputs_dict)
 
     @unittest.skip("The tester has no audios in input dict")
     def test_get_audio_features_hidden_states(self):

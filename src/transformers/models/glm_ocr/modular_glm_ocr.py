@@ -29,7 +29,6 @@ from ..glm4v.modeling_glm4v import (
     Glm4VisionMlp,
     Glm4vModel,
     Glm4vPreTrainedModel,
-    Glm4vRMSNorm,
     Glm4vTextAttention,
     Glm4vTextDecoderLayer,
     Glm4vTextModel,
@@ -40,9 +39,10 @@ from ..glm4v.modeling_glm4v import (
     apply_rotary_pos_emb_vision,
     eager_attention_forward,
 )
+from ..llama.modeling_llama import LlamaRMSNorm
 
 
-class GlmOcrRMSNorm(Glm4vRMSNorm):
+class GlmOcrRMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -261,7 +261,7 @@ class GlmOcrVisionModel(Glm4vVisionModel):
         cu_seqlens, max_seqlen = get_vision_attention_seqlens(grid_thw, self.config, kwargs=kwargs)
 
         hidden_states = self.patch_embed(hidden_states)
-        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for blk in self.blocks:
             hidden_states = blk(
