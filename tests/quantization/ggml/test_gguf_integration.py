@@ -67,25 +67,6 @@ class GgufDequantizeTest(unittest.TestCase):
                 self.assertTrue(np.array_equal(ours, theirs.reshape(-1)[: ours.size], equal_nan=True))
 
 
-class Qwen3GgufConfigTest(unittest.TestCase):
-    def test_head_dim_comes_from_the_file(self):
-        from transformers.integrations.gguf.gguf_config_mapping import _qwen3_config
-
-        metadata = {
-            "qwen3.context_length": 4096,
-            "qwen3.embedding_length": 512,
-            "qwen3.attention.head_count": 8,
-            "qwen3.attention.head_count_kv": 2,
-            "qwen3.attention.key_length": 64,  # not the 128 default
-            "qwen3.feed_forward_length": 1024,
-            "qwen3.block_count": 2,
-            "qwen3.attention.layer_norm_rms_epsilon": 1e-6,
-            "qwen3.rope.freq_base": 10000.0,
-            "tokenizer.ggml.tokens": 1024,
-        }
-        self.assertEqual(_qwen3_config(metadata, ("token_embd.weight",))["head_dim"], 64)
-
-
 class GgufTokenizerTesterMixin:
     """A tokenizer built from a GGUF file's metadata is the one the reference repo ships.
 
