@@ -20,7 +20,7 @@ from pathlib import Path
 from huggingface_hub import hf_hub_download
 
 from transformers import AutoFeatureExtractor, YuE2AcousticTokenizerConfig
-from transformers.testing_utils import is_torch_available, require_soundfile, require_torch, slow, torch_device
+from transformers.testing_utils import is_torch_available, require_audio, require_torch, slow, torch_device
 
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
@@ -169,7 +169,7 @@ class YuE2AcousticTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
 
 @slow
 @require_torch
-@require_soundfile
+@require_audio
 class YuE2AcousticTokenizerIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     checkpoint = "m-a-p/YuE2-Vae"
     songs_checkpoint = "m-a-p/YuE2-3B"
