@@ -202,8 +202,19 @@ class OffloadingManager:
         if not offloaded:
             return cached_blocks_evicted
 
+        # In async mode, a request in flight is copied with its last token, which the KV rollback below would apply
+        # twice to linear attention states: soft reset them instead. TODO: append that token at the update instead
+        cpu_candidates = offloaded
+        if self.cache._has_linear_layers:
+            cpu_candidates = [
+                state
+                for state in offloaded
+                if state._status != RequestStatus.DECODING
+                or state.position_offset != len(state.initial_tokens) + len(state.generated_tokens)
+            ]
+
         # Copy as many victims as fit in the CPU pool, in one batched copy per allocator
-        cpu_offloaded = self._offload_to_cpu(offloaded, offloaded_block_tables)
+        cpu_offloaded = self._offload_to_cpu(cpu_candidates, offloaded_block_tables)
 
         # Requeue victims oldest-first so they will become active again in (roughly) their original order
         offloaded.reverse()

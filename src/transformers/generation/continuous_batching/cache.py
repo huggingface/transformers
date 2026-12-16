@@ -25,11 +25,13 @@ from ...generation.configuration_utils import ContinuousBatchingConfig
 from .cache_allocators import (
     FULL_ATTENTION,
     INDEXED_ATTENTION,
+    LINEAR_ATTENTION,
     SLIDING_ATTENTION,
     CacheAllocator,
     CachePool,
     FullAttentionCacheAllocator,
     IndexedMLACacheAllocator,
+    LinearAttentionCacheAllocator,
     MLACacheAllocator,
     SlidingAttentionCacheAllocator,
 )
@@ -46,6 +48,7 @@ ATTN_TYPE_TO_ALLOCATOR = {
     FULL_ATTENTION: FullAttentionCacheAllocator,
     SLIDING_ATTENTION: SlidingAttentionCacheAllocator,
     INDEXED_ATTENTION: IndexedMLACacheAllocator,
+    LINEAR_ATTENTION: LinearAttentionCacheAllocator,
 }
 
 
@@ -156,6 +159,7 @@ class PagedAttentionCache:
         # Construct the necessary cache allocator for each attention type
         self.cache_allocators: dict[str, CacheAllocator] = {}
         self.layer_to_allocator: dict[int, CacheAllocator] = {}
+        self._has_linear_layers = False
         for index, (attn_type, layer_indices) in enumerate(group_layers_by_attn_type(config).items()):
             # Create the allocator and register it by name and layer indices
             allocator = self._create_allocator(
@@ -163,6 +167,19 @@ class PagedAttentionCache:
             )
             self.cache_allocators[attn_type] = allocator
             self.layer_to_allocator = self.layer_to_allocator | dict.fromkeys(layer_indices, allocator)
+            self._has_linear_layers |= isinstance(allocator, LinearAttentionCacheAllocator)
+
+        # Because they are usually much bigger than other block and may have "weird" sizes (i.e. non even), linear attn
+        # block can end with padding, to minimize the overall LCM and thus the sector size.
+        if self._has_linear_layers:
+            other_blocks = [
+                ca.bytes_per_block
+                for ca in self.cache_allocators.values()
+                if not isinstance(ca, LinearAttentionCacheAllocator)
+            ]
+            for ca in self.cache_allocators.values():
+                if isinstance(ca, LinearAttentionCacheAllocator):
+                    ca.pad_block(lcm(*other_blocks))
 
         # To have the maximal granularity while ensuring alignment for all cache allocators, we compute the LCM of all
         # cache allocator block sizes AND a default alignment of 128 bytes
@@ -580,6 +597,47 @@ class PagedAttentionCache:
         self._released_address = None
         return same_address
 
+    def get_conv_state(self, layer_idx: int, state_idx: int, kwargs: dict[str, Any]) -> torch.Tensor:
+        """Returns the conv state for the given layer and state index and updates the kwargs with the right read and
+        write indices."""
+        # Retrieve the conv state from the allocator
+        allocator = self.layer_to_allocator[layer_idx]
+        if not isinstance(allocator, LinearAttentionCacheAllocator):
+            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
+        conv_state = allocator.get_conv_state(layer_idx, state_idx)
+        # Select the right read and write indices for this allocator (if they are still stored in a list)
+        for key in ["read_index", "write_index"]:
+            if isinstance(kwargs[key], list):
+                kwargs[key] = kwargs[key][allocator.index]
+        # Return the conv state in the shape expected by the conv1d kernel
+        return conv_state.transpose(1, 2)
+
+    def get_recurrent_state(self, layer_idx: int, state_idx: int, kwargs: dict[str, Any]) -> torch.Tensor:
+        """Returns the recurrent state for the given layer and state index."""
+        # Retrieve the recurrent state from the allocator
+        allocator = self.layer_to_allocator[layer_idx]
+        if not isinstance(allocator, LinearAttentionCacheAllocator):
+            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
+        recurrent_state = allocator.get_recurrent_state(layer_idx, state_idx)
+        # Select the right read and write indices for this allocator (if they are still stored in a list)
+        for key in ["read_index", "write_index"]:
+            if isinstance(kwargs[key], list):
+                kwargs[key] = kwargs[key][allocator.index]
+        return recurrent_state
+
+    def update_recurrent_state(
+        self, recurrent_states: torch.Tensor, layer_idx: int, state_idx: int = 0, **kwargs
+    ) -> None:
+        """Updates the recurrent state for the given layer."""
+        allocator = self.layer_to_allocator[layer_idx]
+        if not isinstance(allocator, LinearAttentionCacheAllocator):
+            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
+        old_recurrent_state = allocator.get_recurrent_state(layer_idx, state_idx)
+        # Retrieve the write index for this allocator (if it is still stored in a list)
+        write_index = kwargs["write_index"]
+        write_index = write_index[allocator.index] if isinstance(write_index, list) else write_index
+        old_recurrent_state.index_copy_(0, write_index.long(), recurrent_states.to(old_recurrent_state.dtype))
+
     def reset(self) -> None:
         """Frees the cache of all requests and returns all sectors to the global pool."""
         self.free_all_requests(clear_ledgers=True)
@@ -685,6 +743,7 @@ class HookedDummyCache:
         # No per-layer cache objects: the masks of indexed attention layers look them up
         self.layers = []
 
+    # __________________________________ Update for full, sliding, MLA, ... layers ___________________________________ #
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, kwargs: dict[str, Any]
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -699,6 +758,36 @@ class HookedDummyCache:
     ) -> torch.Tensor:
         """The indexer keys of indexed attention layers, which their cache allocator sizes from the config."""
         return states
+
+    # ___________________________________________ Update for linear layers ___________________________________________ #
+    def get_conv_state(self, layer_idx: int, state_idx: int = 0) -> None:
+        """Returns None to exercise the prefill path, which updates the conv states."""
+        return None
+
+    def get_recurrent_state(self, layer_idx: int, state_idx: int = 0) -> None:
+        """Returns None to exercise the prefill path, which updates the recurrent states."""
+        return None
+
+    def update_conv_state(
+        self, conv_states: torch.Tensor, layer_idx: int, state_idx: int = 0, *, conv_kernel_size: int
+    ) -> torch.Tensor:
+        # Replace the last dim of the state (the sequence length, that does not matter) with the conv_kernel_size
+        conv_state_shape = torch.Size([*conv_states.shape[:-1], conv_kernel_size])
+        current_states = self.hooked.get(layer_idx, [None, None])
+        current_states[0] = (conv_state_shape, conv_states.dtype, conv_states.device)
+        self.hooked[layer_idx] = current_states
+        return conv_states
+
+    def update_recurrent_state(
+        self, recurrent_states: torch.Tensor, layer_idx: int, state_idx: int = 0
+    ) -> torch.Tensor:
+        recurrent_state_meta = (recurrent_states.shape, recurrent_states.dtype, recurrent_states.device)
+        self.hooked.setdefault(layer_idx, [None, None])[1] = recurrent_state_meta
+        return recurrent_states
+
+    # ____________________________________ Misc. methods used by the Cache object ____________________________________ #
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        return 0
 
     def get_query_offset(self, layer_idx: int = 0) -> int:
         return 0
