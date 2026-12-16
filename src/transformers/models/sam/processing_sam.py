@@ -222,7 +222,14 @@ class SamProcessor(ProcessorMixin):
                     self._normalize_coordinates(self.target_size, box, original_size, is_bounding_box=True)
                     for box, original_size in zip(input_boxes, original_sizes)
                 ]
+            input_boxes_mask = None
+            if not all(box.shape == input_boxes[0].shape for box in input_boxes):
+                pad_value = self.point_pad_value if point_pad_value is None else point_pad_value
+                input_boxes, input_boxes_mask = self._pad_boxes(input_boxes, pad_value)
+                input_boxes_mask = np.array(input_boxes_mask, dtype=bool)
             input_boxes = np.array(input_boxes)
+        else:
+            input_boxes_mask = None
 
         if input_boxes is not None:
             if return_tensors == "pt":
@@ -230,6 +237,10 @@ class SamProcessor(ProcessorMixin):
                 # boxes batch size of 1 by default
                 input_boxes = input_boxes.unsqueeze(1) if len(input_boxes.shape) != 3 else input_boxes
             encoding_image_processor.update({"input_boxes": input_boxes})
+        if input_boxes_mask is not None:
+            if return_tensors == "pt":
+                input_boxes_mask = torch.from_numpy(input_boxes_mask)
+            encoding_image_processor.update({"input_boxes_mask": input_boxes_mask})
         if input_points is not None:
             if return_tensors == "pt":
                 input_points = torch.from_numpy(input_points)
@@ -244,6 +255,25 @@ class SamProcessor(ProcessorMixin):
             encoding_image_processor.update({"input_labels": input_labels})
 
         return encoding_image_processor
+
+    def _pad_boxes(self, input_boxes, pad_value):
+        r"""
+        The method pads the bounding boxes to the maximum number of boxes in the batch and returns a boolean validity
+        mask indicating which boxes are real (`True`) vs padded (`False`).
+        """
+        expected_nb_boxes = max(box.shape[0] for box in input_boxes)
+        processed_input_boxes = []
+        input_boxes_mask = []
+        for box in input_boxes:
+            nb_boxes = box.shape[0]
+            mask = np.ones(nb_boxes, dtype=bool)
+            if nb_boxes != expected_nb_boxes:
+                pad_len = expected_nb_boxes - nb_boxes
+                box = np.concatenate([box, np.full((pad_len, 4), pad_value, dtype=box.dtype)], axis=0)
+                mask = np.concatenate([mask, np.zeros(pad_len, dtype=bool)], axis=0)
+            processed_input_boxes.append(box)
+            input_boxes_mask.append(mask)
+        return processed_input_boxes, input_boxes_mask
 
     def _pad_points_and_labels(self, input_points, input_labels, point_pad_value):
         r"""
@@ -319,11 +349,16 @@ class SamProcessor(ProcessorMixin):
 
             if (
                 not isinstance(input_boxes, list)
-                or not isinstance(input_boxes[0], list)
-                or not isinstance(input_boxes[0][0], list)
+                or not input_boxes
+                or not all(
+                    isinstance(boxes, list) and all(isinstance(box, list) for box in boxes) for boxes in input_boxes
+                )
             ):
                 raise ValueError("Input boxes must be a list of list of list of floating points.")
-            input_boxes = [np.array(box).astype(np.float32) for box in input_boxes]
+            input_boxes = [
+                np.array(box, dtype=np.float32).reshape(-1, 4) if len(box) == 0 else np.array(box).astype(np.float32)
+                for box in input_boxes
+            ]
         else:
             input_boxes = None
 

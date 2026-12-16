@@ -388,6 +388,7 @@ class SamImageProcessor(TorchvisionBackend):
         mask_threshold=0.0,
         binarize=True,
         pad_size=None,
+        input_boxes_mask=None,
     ):
         """
         Remove padding and upscale masks to the original image size.
@@ -407,6 +408,9 @@ class SamImageProcessor(TorchvisionBackend):
             pad_size (`int`, *optional*, defaults to `self.pad_size`):
                 The target size the images were padded to before being passed to the model. If None, the target size is
                 assumed to be the processor's `pad_size`.
+            input_boxes_mask (`Union[torch.Tensor, np.ndarray, List[List[bool]]]`, *optional*):
+                Boolean mask of shape `(batch_size, num_boxes)` indicating valid (`True`) vs padded (`False`) boxes.
+                When provided, masks corresponding to padded boxes are filtered out for each image.
         Returns:
             (`torch.Tensor`): Batched masks in batch_size, num_channels, height, width) format, where (height, width)
             is given by original_size.
@@ -420,11 +424,28 @@ class SamImageProcessor(TorchvisionBackend):
 
         output_masks = []
         for i, original_size in enumerate(original_sizes):
-            if isinstance(masks[i], np.ndarray):
-                masks[i] = torch.from_numpy(masks[i])
-            elif not isinstance(masks[i], torch.Tensor):
+            mask = masks[i]
+            if isinstance(mask, np.ndarray):
+                mask = torch.from_numpy(mask)
+            elif not isinstance(mask, torch.Tensor):
                 raise TypeError("Input masks should be a list of `torch.tensors` or a list of `np.ndarray`")
-            interpolated_mask = F.interpolate(masks[i], target_image_size, mode="bilinear", align_corners=False)
+            if input_boxes_mask is not None:
+                box_mask = input_boxes_mask[i]
+                if isinstance(box_mask, np.ndarray):
+                    box_mask = torch.from_numpy(box_mask)
+                elif not isinstance(box_mask, torch.Tensor):
+                    box_mask = torch.tensor(box_mask)
+                mask = mask[box_mask.to(device=mask.device, dtype=torch.bool)]
+            if mask.shape[0] == 0:
+                output_masks.append(
+                    torch.empty(
+                        (0, mask.shape[1], original_size[0], original_size[1]),
+                        dtype=torch.bool if binarize else mask.dtype,
+                        device=mask.device,
+                    )
+                )
+                continue
+            interpolated_mask = F.interpolate(mask, target_image_size, mode="bilinear", align_corners=False)
             interpolated_mask = interpolated_mask[..., : reshaped_input_sizes[i][0], : reshaped_input_sizes[i][1]]
             interpolated_mask = F.interpolate(interpolated_mask, original_size, mode="bilinear", align_corners=False)
             if binarize:

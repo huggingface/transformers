@@ -661,6 +661,7 @@ class SamPromptEncoder(nn.Module):
         input_labels: torch.Tensor | None,
         input_boxes: torch.Tensor | None,
         input_masks: torch.Tensor | None,
+        input_boxes_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Embeds different types of prompts, returning both sparse and dense embeddings.
@@ -672,6 +673,8 @@ class SamPromptEncoder(nn.Module):
                 boxes to embed
             masks (`torch.Tensor`, *optional*):
                 masks to embed
+            input_boxes_mask (`torch.Tensor`, *optional*):
+                boolean mask of shape `(batch_size, nb_boxes)` indicating valid (`True`) vs padded (`False`) boxes.
         """
         sparse_embeddings = None
         batch_size = 1
@@ -684,6 +687,12 @@ class SamPromptEncoder(nn.Module):
         if input_boxes is not None:
             batch_size = input_boxes.shape[0]
             box_embeddings = self._embed_boxes(input_boxes)
+            if input_boxes_mask is not None:
+                box_embeddings = torch.where(
+                    input_boxes_mask[:, :, None, None].to(device=box_embeddings.device, dtype=torch.bool),
+                    box_embeddings,
+                    torch.zeros_like(box_embeddings),
+                )
             if sparse_embeddings is None:
                 sparse_embeddings = box_embeddings
             else:
@@ -1161,6 +1170,7 @@ class SamModel(SamPreTrainedModel):
         input_labels: torch.LongTensor | None = None,
         input_boxes: torch.Tensor | None = None,
         input_masks: torch.LongTensor | None = None,
+        input_boxes_mask: torch.Tensor | None = None,
     ):
         r"""
         Returns the prompt embeddings by passing the input points, labels, boxes and masks through the prompt encoder.
@@ -1178,12 +1188,15 @@ class SamModel(SamPreTrainedModel):
                 processor. users can also pass manually the input boxes.
             input_masks (`torch.LongTensor` of shape `(batch_size, image_size, image_size)`):
                 Optional input masks for the prompt encoder.
+            input_boxes_mask (`torch.Tensor` of shape `(batch_size, num_boxes_per_image)`, *optional*):
+                Optional boolean mask indicating valid (`True`) vs padded (`False`) bounding boxes.
         """
         prompt_output = self.prompt_encoder(
             input_points=input_points,
             input_labels=input_labels,
             input_boxes=input_boxes,
             input_masks=input_masks,
+            input_boxes_mask=input_boxes_mask,
         )
         return prompt_output
 
@@ -1201,6 +1214,7 @@ class SamModel(SamPreTrainedModel):
         multimask_output: bool = True,
         attention_similarity: torch.Tensor | None = None,
         target_embedding: torch.Tensor | None = None,
+        input_boxes_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> SamImageSegmentationOutput:
         r"""
@@ -1256,6 +1270,11 @@ class SamModel(SamPreTrainedModel):
         target_embedding (`torch.Tensor`, *optional*):
             Embedding of the target concept, to be provided to the mask decoder for target-semantic prompting in case
             the model is used for personalization as introduced in [PerSAM](https://huggingface.co/papers/2305.03048).
+        input_boxes_mask (`torch.Tensor` of shape `(batch_size, num_boxes)`, *optional*):
+            Optional boolean mask indicating which bounding boxes in `input_boxes` are valid (`True`) vs padded
+            (`False`). Automatically produced by [`SamProcessor`] when images in a batch have different numbers of
+            bounding boxes. Padded boxes are ignored by the prompt encoder and zeroed out in `pred_masks` and
+            `iou_scores`.
 
         Example:
 
@@ -1299,6 +1318,14 @@ class SamModel(SamPreTrainedModel):
                 "The input_points must be a 3D tensor. Of shape `batch_size`, `nb_boxes`, `4`.",
                 f" got {input_boxes.shape}.",
             )
+        if input_boxes_mask is not None:
+            if input_boxes is None:
+                raise ValueError("`input_boxes_mask` can only be provided when `input_boxes` is also provided.")
+            if input_boxes_mask.shape != input_boxes.shape[:2]:
+                raise ValueError(
+                    f"`input_boxes_mask` must have shape `(batch_size, nb_boxes)` matching `input_boxes.shape[:2]` "
+                    f"({input_boxes.shape[:2]}), got {input_boxes_mask.shape}."
+                )
         if input_points is not None and input_boxes is not None:
             point_batch_size = input_points.shape[1]
             box_batch_size = input_boxes.shape[1]
@@ -1338,6 +1365,7 @@ class SamModel(SamPreTrainedModel):
             input_labels=input_labels,
             input_boxes=input_boxes,
             input_masks=input_masks,
+            input_boxes_mask=input_boxes_mask,
         )
 
         low_res_masks, iou_predictions = self.mask_decoder(
@@ -1349,6 +1377,19 @@ class SamModel(SamPreTrainedModel):
             attention_similarity=attention_similarity,
             target_embedding=target_embedding,
         )
+
+        if input_boxes_mask is not None:
+            box_mask = input_boxes_mask.to(device=low_res_masks.device, dtype=torch.bool)
+            low_res_masks = torch.where(
+                box_mask[:, :, None, None, None],
+                low_res_masks,
+                torch.zeros_like(low_res_masks),
+            )
+            iou_predictions = torch.where(
+                box_mask[:, :, None],
+                iou_predictions,
+                torch.zeros_like(iou_predictions),
+            )
 
         return SamImageSegmentationOutput(
             iou_scores=iou_predictions,

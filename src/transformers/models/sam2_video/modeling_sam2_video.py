@@ -1316,6 +1316,7 @@ class Sam2VideoPromptEncoder(nn.Module):
         input_labels: torch.Tensor | None,
         input_boxes: torch.Tensor | None,
         input_masks: torch.Tensor | None,
+        input_boxes_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Embeds different types of prompts, returning both sparse and dense embeddings.
@@ -1327,6 +1328,8 @@ class Sam2VideoPromptEncoder(nn.Module):
                 boxes to embed
             masks (`torch.Tensor`, *optional*):
                 masks to embed
+            input_boxes_mask (`torch.Tensor`, *optional*):
+                boolean mask of shape `(batch_size, nb_boxes)` indicating valid (`True`) vs padded (`False`) boxes.
         """
         sparse_embeddings = None
         batch_size = 1
@@ -1339,6 +1342,12 @@ class Sam2VideoPromptEncoder(nn.Module):
         if input_boxes is not None:
             batch_size = input_boxes.shape[0]
             box_embeddings = self._embed_boxes(input_boxes)
+            if input_boxes_mask is not None:
+                box_embeddings = torch.where(
+                    input_boxes_mask[:, :, None, None].to(device=box_embeddings.device, dtype=torch.bool),
+                    box_embeddings,
+                    torch.zeros_like(box_embeddings),
+                )
             if sparse_embeddings is None:
                 sparse_embeddings = box_embeddings
             else:

@@ -152,3 +152,55 @@ class SamProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(len(rle), 1)
         self.assertEqual(rle[0]["size"], [2, 2])
         self.assertEqual(rle[0]["counts"], [1, 3])  # 1 zero, followed by 3 ones
+
+    @require_torch
+    def test_ragged_input_boxes(self):
+        image_processor = self.get_component("image_processor")
+        processor = SamProcessor(image_processor=image_processor)
+
+        images = [
+            Image.fromarray(np.zeros((100, 100, 3), dtype=np.uint8)),
+            Image.fromarray(np.zeros((100, 100, 3), dtype=np.uint8)),
+        ]
+        # Homogeneous boxes should not add input_boxes_mask (backwards compatibility)
+        homogeneous_boxes = [[[10, 10, 50, 50]], [[5, 5, 40, 40]]]
+        homogeneous_inputs = processor(images=images, input_boxes=homogeneous_boxes, return_tensors="pt")
+        self.assertEqual(homogeneous_inputs["input_boxes"].shape, (2, 1, 4))
+        self.assertNotIn("input_boxes_mask", homogeneous_inputs)
+
+        # Ragged boxes (2 boxes for image 0, 1 box for image 1)
+        ragged_boxes = [[[10, 10, 50, 50], [20, 20, 60, 60]], [[5, 5, 40, 40]]]
+        inputs = processor(images=images, input_boxes=ragged_boxes, return_tensors="pt")
+        self.assertEqual(inputs["input_boxes"].shape, (2, 2, 4))
+        self.assertEqual(inputs["input_boxes_mask"].shape, (2, 2))
+        self.assertEqual(inputs["input_boxes_mask"].dtype, torch.bool)
+        torch.testing.assert_close(inputs["input_boxes_mask"], torch.tensor([[True, True], [True, False]]))
+        torch.testing.assert_close(
+            inputs["input_boxes"][1, 1],
+            torch.full((4,), float(processor.point_pad_value), dtype=inputs["input_boxes"].dtype),
+        )
+
+        # post_process_masks filters out padded boxes when input_boxes_mask is provided
+        dummy_masks = torch.ones((2, 2, 3, 5, 5))
+        post_masks = processor.post_process_masks(
+            dummy_masks,
+            inputs["original_sizes"],
+            inputs["reshaped_input_sizes"],
+            input_boxes_mask=inputs["input_boxes_mask"],
+        )
+        self.assertEqual(post_masks[0].shape, (2, 3, 100, 100))
+        self.assertEqual(post_masks[1].shape, (1, 3, 100, 100))
+
+        # Ragged boxes with an empty box list for one image
+        empty_box_batch = [[], [[5, 5, 40, 40]]]
+        empty_inputs = processor(images=images, input_boxes=empty_box_batch, return_tensors="pt")
+        self.assertEqual(empty_inputs["input_boxes"].shape, (2, 1, 4))
+        torch.testing.assert_close(empty_inputs["input_boxes_mask"], torch.tensor([[False], [True]]))
+        empty_post_masks = processor.post_process_masks(
+            torch.ones((2, 1, 3, 5, 5)),
+            empty_inputs["original_sizes"],
+            empty_inputs["reshaped_input_sizes"],
+            input_boxes_mask=empty_inputs["input_boxes_mask"],
+        )
+        self.assertEqual(empty_post_masks[0].shape, (0, 3, 100, 100))
+        self.assertEqual(empty_post_masks[1].shape, (1, 3, 100, 100))

@@ -833,6 +833,7 @@ class Sam2PromptEncoder(nn.Module):
         input_labels: torch.Tensor | None,
         input_boxes: torch.Tensor | None,
         input_masks: torch.Tensor | None,
+        input_boxes_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Embeds different types of prompts, returning both sparse and dense embeddings.
@@ -844,6 +845,8 @@ class Sam2PromptEncoder(nn.Module):
                 boxes to embed
             masks (`torch.Tensor`, *optional*):
                 masks to embed
+            input_boxes_mask (`torch.Tensor`, *optional*):
+                boolean mask of shape `(batch_size, nb_boxes)` indicating valid (`True`) vs padded (`False`) boxes.
         """
         sparse_embeddings = None
         batch_size = 1
@@ -856,6 +859,12 @@ class Sam2PromptEncoder(nn.Module):
         if input_boxes is not None:
             batch_size = input_boxes.shape[0]
             box_embeddings = self._embed_boxes(input_boxes)
+            if input_boxes_mask is not None:
+                box_embeddings = torch.where(
+                    input_boxes_mask[:, :, None, None].to(device=box_embeddings.device, dtype=torch.bool),
+                    box_embeddings,
+                    torch.zeros_like(box_embeddings),
+                )
             if sparse_embeddings is None:
                 sparse_embeddings = box_embeddings
             else:
@@ -1383,6 +1392,7 @@ class Sam2Model(Sam2PreTrainedModel):
         input_labels: torch.LongTensor | None = None,
         input_boxes: torch.Tensor | None = None,
         input_masks: torch.LongTensor | None = None,
+        input_boxes_mask: torch.Tensor | None = None,
     ):
         r"""
         Returns the prompt embeddings by passing the input points, labels, boxes and masks through the prompt encoder.
@@ -1400,12 +1410,15 @@ class Sam2Model(Sam2PreTrainedModel):
                 processor. users can also pass manually the input boxes.
             input_masks (`torch.LongTensor` of shape `(batch_size, image_size, image_size)`):
                 Optional input masks for the prompt encoder.
+            input_boxes_mask (`torch.Tensor` of shape `(batch_size, num_boxes_per_image)`, *optional*):
+                Optional boolean mask indicating valid (`True`) vs padded (`False`) bounding boxes.
         """
         prompt_output = self.prompt_encoder(
             input_points=input_points,
             input_labels=input_labels,
             input_boxes=input_boxes,
             input_masks=input_masks,
+            input_boxes_mask=input_boxes_mask,
         )
         return prompt_output
 

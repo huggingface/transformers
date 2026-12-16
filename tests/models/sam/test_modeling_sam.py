@@ -532,6 +532,52 @@ class SamModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model(*config_and_inputs)
 
+    def test_ragged_input_boxes_mask(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = SamModel(config).to(torch_device).eval()
+
+        pixel_values = inputs_dict["pixel_values"][:2]
+        input_boxes = torch.tensor(
+            [
+                [[1.0, 2.0, 10.0, 12.0], [3.0, 4.0, 15.0, 16.0]],
+                [[2.0, 3.0, 11.0, 14.0], [-10.0, -10.0, -10.0, -10.0]],
+            ],
+            device=torch_device,
+        )
+        input_boxes_mask = torch.tensor([[True, True], [True, False]], device=torch_device)
+
+        with torch.no_grad():
+            sparse_emb, _ = model.get_prompt_embeddings(
+                input_boxes=input_boxes,
+                input_boxes_mask=input_boxes_mask,
+            )
+            torch.testing.assert_close(sparse_emb[1, 1], torch.zeros_like(sparse_emb[1, 1]))
+
+            batched_outputs = model(
+                pixel_values=pixel_values,
+                input_boxes=input_boxes,
+                input_boxes_mask=input_boxes_mask,
+            )
+            single_outputs = model(
+                pixel_values=pixel_values[1:2],
+                input_boxes=input_boxes[1:2, :1],
+            )
+
+        # Padded box slot is zeroed out
+        torch.testing.assert_close(
+            batched_outputs.pred_masks[1, 1], torch.zeros_like(batched_outputs.pred_masks[1, 1])
+        )
+        torch.testing.assert_close(
+            batched_outputs.iou_scores[1, 1], torch.zeros_like(batched_outputs.iou_scores[1, 1])
+        )
+        # Valid box output matches unbatched inference without padding
+        torch.testing.assert_close(
+            batched_outputs.pred_masks[1, 0], single_outputs.pred_masks[0, 0], rtol=1e-4, atol=1e-4
+        )
+        torch.testing.assert_close(
+            batched_outputs.iou_scores[1, 0], single_outputs.iou_scores[0, 0], rtol=1e-4, atol=1e-4
+        )
+
     def test_get_image_features(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_get_image_features(*config_and_inputs)
