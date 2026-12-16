@@ -437,7 +437,7 @@ def RfDetrForSegmentationLoss(
         num_classes=config.num_labels,
         focal_alpha=config.focal_alpha,
         losses=losses,
-        group_detr=config.group_detr,
+        group_detr=logits.shape[1] // config.num_queries,
         mask_point_sample_ratio=config.mask_point_sample_ratio,
     )
     criterion.to(device)

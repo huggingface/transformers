@@ -329,7 +329,7 @@ def LwDetrForObjectDetectionLoss(
         num_classes=config.num_labels,
         focal_alpha=config.focal_alpha,
         losses=losses,
-        group_detr=config.group_detr,
+        group_detr=logits.shape[1] // config.num_queries,
     )
     criterion.to(device)
     # Third: compute the losses, based on outputs and labels
