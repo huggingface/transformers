@@ -450,6 +450,7 @@ class EmbeddingGemma2PreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = None  # override
     input_modalities = ("image", "text", "video", "audio")
 

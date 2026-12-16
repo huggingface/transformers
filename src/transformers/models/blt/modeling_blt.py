@@ -403,7 +403,6 @@ class BltCrossAttention(nn.Module):
 
 @auto_docstring
 class BltPreTrainedModel(PreTrainedModel):
-    _supports_continuous_batching = False
     config: BltConfig
     base_model_prefix = "model"
     input_modalities = ("text",)

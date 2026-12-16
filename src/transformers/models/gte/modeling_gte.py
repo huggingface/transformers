@@ -324,7 +324,6 @@ class GtePreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _supports_flex_attn = True
     _supports_attention_backend = True
-    _supports_continuous_batching = False
     _can_record_outputs = {
         "hidden_states": GteLayer,
         "attentions": GteAttention,

@@ -394,6 +394,7 @@ class T5GemmaLMHead(nn.Module):
 
 @auto_docstring
 class T5GemmaPreTrainedModel(Gemma2PreTrainedModel):
+    _supports_continuous_batching = False
     config: T5GemmaConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True

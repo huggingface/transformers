@@ -780,6 +780,7 @@ class Dots3NotePreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     _can_record_outputs = {
         "hidden_states": Dots3NoteTextDecoderLayer,
         "attentions": Dots3NoteTextAttention,
@@ -1237,6 +1238,7 @@ class Dots3NoteAudioPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {"hidden_states": Dots3NoteAudioLayer, "attentions": Dots3NoteAudioAttention}
     main_input_name = "input_features"
 
@@ -1600,6 +1602,7 @@ class Dots3NoteVisionPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     main_input_name = "pixel_values"
     _keep_in_fp32_modules_strict = ["e_score_correction_bias", "gate.weight"]
 

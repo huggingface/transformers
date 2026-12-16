@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import timedelta
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -36,7 +36,7 @@ from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
 from ..logits_process import LogitsProcessorList
-from .cache import ATTN_TYPE_TO_ALLOCATOR, PagedAttentionCache, hook_cached_tensor_meta
+from .cache import PagedAttentionCache, hook_cached_tensor_meta
 from .cache_allocators import SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .distributed import DistributedHelper
@@ -56,9 +56,6 @@ from .utils import (
     stream_context,
 )
 
-
-if TYPE_CHECKING:
-    from ..._typing import GenerativePreTrainedModel
 
 """
 To enable cuda graphs, we need the dimensions of all tensors to be static, which is counter-intuitive for CB. In CB, as
@@ -1458,33 +1455,6 @@ class ContinuousMixin:
     """
 
     generation_config: GenerationConfig
-
-    # Set to `False` by models that can never generate with continuous batching, whatever their config (ones that
-    # read their cache outside of the attention layers, for instance). Models whose *config* rules it out are handled
-    # by `supports_continuous_batching` below.
-    _supports_continuous_batching: bool = True
-
-    @property
-    def supports_continuous_batching(self: "GenerativePreTrainedModel") -> bool:
-        """Whether continuous batching can generate the model's prompts.
-
-        Continuous batching keeps the keys and values of the decoder's attention layers in its own cache: it runs a
-        decoder-only model that generates text from token ids, whose attention layers all go through the attention
-        interface and are of a type its cache handles. Of a model that also takes images, audio or video, it only
-        generates the text-only prompts.
-        """
-        if not self._supports_continuous_batching or not self._supports_attention_backend:
-            return False
-        if self.config.is_encoder_decoder or self.main_input_name != "input_ids":
-            return False
-        if set(self.output_modalities) != {"text"}:
-            return False
-        config = self.config.get_text_config(decoder=True)
-        # Layers that read the keys and values of an earlier layer don't have a cache of their own
-        if getattr(config, "num_kv_shared_layers", 0):
-            return False
-        layer_types = getattr(config, "layer_types", None) or []
-        return set(layer_types) <= set(ATTN_TYPE_TO_ALLOCATOR)
 
     @torch.no_grad()
     def init_continuous_batching(

@@ -541,6 +541,7 @@ class UnlimitedOcrCausalLMOutputWithPast(DeepseekOcr2CausalLMOutputWithPast):
 
 
 class UnlimitedOcrPreTrainedModel(DeepseekOcr2PreTrainedModel):
+    _supports_continuous_batching = False
     _no_split_modules = [
         "UnlimitedOcrEncoderLayer",
         "UnlimitedOcrSamVisionLayer",

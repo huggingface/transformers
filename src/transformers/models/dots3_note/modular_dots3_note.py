@@ -585,6 +585,7 @@ class Dots3NoteTextDecoderLayer(DeepseekV32DecoderLayer):
 
 @auto_docstring
 class Dots3NotePreTrainedModel(DeepseekV32PreTrainedModel):
+    _supports_continuous_batching = False
     config: Dots3NoteConfig
     _no_split_modules = ["Dots3NoteAudioLayer", "Dots3NoteTextDecoderLayer", "Dots3NoteVisionBlock"]
     _keep_in_fp32_modules = AttributeError()

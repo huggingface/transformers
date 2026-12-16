@@ -488,6 +488,7 @@ class MuseSparkPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = None  # set on children directly as they are different for text and vision
     _keep_in_fp32_modules_strict = [
         "post_attention_residual_gate",

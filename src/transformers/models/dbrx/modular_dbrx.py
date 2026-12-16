@@ -324,6 +324,7 @@ class DbrxPreTrainedModel(PreTrainedModel):
     _no_split_modules = ["DbrxBlock"]
     _supports_flex_attn = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _can_compile_fullgraph = False  # MoE models don't work with torch.compile (`torch.where(condition)` not supported)

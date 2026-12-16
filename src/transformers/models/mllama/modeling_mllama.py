@@ -770,7 +770,6 @@ class MllamaRotaryEmbedding(nn.Module):
 
 @auto_docstring
 class MllamaPreTrainedModel(PreTrainedModel):
-    _supports_continuous_batching = False
     config: MllamaConfig
     base_model_prefix = "model"
     input_modalities = ("image", "text")

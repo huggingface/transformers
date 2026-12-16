@@ -602,6 +602,7 @@ class MistralLarge4TextDecoderLayer(GlmMoeDsaDecoderLayer):
 
 
 class MistralLarge4PreTrainedModel(GlmMoeDsaPreTrainedModel):
+    _supports_continuous_batching = False
     config: MistralLarge4Config
     input_modalities = ("image", "text")
     _no_split_modules = ["MistralLarge4TextDecoderLayer"]

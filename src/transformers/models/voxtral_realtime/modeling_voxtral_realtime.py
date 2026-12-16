@@ -498,9 +498,9 @@ class VoxtralRealtimePreTrainedModel(PreTrainedModel):
     _supports_flex_attn = True
     _supports_cache_class = True
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     # TODO: @eustlb, this should be enabled soon
     _can_compile_fullgraph = False
-    _supports_continuous_batching = False
     _keep_in_fp32_modules_strict = None
 
     def _init_weights(self, module):
@@ -763,6 +763,7 @@ class VoxtralRealtimeTextPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "hidden_states": VoxtralRealtimeTextDecoderLayer,
         "attentions": VoxtralRealtimeTextAttention,

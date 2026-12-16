@@ -462,6 +462,7 @@ class MiMoV2FlashPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     _can_record_outputs = {
         "hidden_states": MiMoV2FlashDecoderLayer,
         "attentions": MiMoV2FlashAttention,
@@ -470,7 +471,6 @@ class MiMoV2FlashPreTrainedModel(PreTrainedModel):
     # The checkpoint stores the router weight in float32, like the correction bias
     _keep_in_fp32_modules_strict = ["e_score_correction_bias", "mlp.gate.weight"]
     _keys_to_ignore_on_load_unexpected = [r"^model\.mtp\."]
-    _supports_continuous_batching = False
     _compatible_flash_implementations = ["flash_attention_4"]
 
     def _init_weights(self, module):

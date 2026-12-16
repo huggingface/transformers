@@ -317,6 +317,7 @@ class HiggsAudioV2PreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     _can_record_outputs = {
         "hidden_states": HiggsAudioV2DecoderLayer,
         "attentions": HiggsAudioV2Attention,
@@ -579,7 +580,6 @@ class HiggsAudioV2Model(HiggsAudioV2PreTrainedModel):
     """
 )
 class HiggsAudioV2ForConditionalGeneration(HiggsAudioV2PreTrainedModel, HiggsAudioV2GenerationMixin):
-    output_modalities = ("audio",)
     base_model_prefix = "model"
     _keys_to_ignore_on_load_unexpected = ["text_lm_head.weight"]
 

@@ -435,6 +435,7 @@ class T5Gemma2TextScaledWordEmbedding(Gemma3TextScaledWordEmbedding):
 
 @auto_docstring
 class T5Gemma2PreTrainedModel(Gemma3PreTrainedModel):
+    _supports_continuous_batching = False
     config: T5Gemma2Config
     base_model_prefix = "model"
     supports_gradient_checkpointing = True

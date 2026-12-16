@@ -1215,6 +1215,7 @@ class Gemma4TextScaledWordEmbedding(Gemma3TextScaledWordEmbedding):
 
 
 class Gemma4PreTrainedModel(Gemma3nPreTrainedModel):
+    _supports_continuous_batching = True
     _no_split_modules = [
         "Gemma4TextDecoderLayer",
         "Gemma4VisionEncoderLayer",
@@ -1656,6 +1657,7 @@ class Gemma4AudioModel(Gemma4PreTrainedModel):
     _supports_sdpa = False
     _supports_flex_attn = False
     _supports_attention_backend = False
+    _supports_continuous_batching = False
     _can_record_outputs = {
         "hidden_states": Gemma4AudioLayer,
         "attentions": Gemma4AudioAttention,

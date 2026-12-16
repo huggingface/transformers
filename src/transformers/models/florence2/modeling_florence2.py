@@ -643,6 +643,7 @@ class Florence2PreTrainedModel(PreTrainedModel):
     _supports_flex_attn = True
 
     _supports_attention_backend = False
+    _supports_continuous_batching = False
 
     def _init_weights(self, module):
         super()._init_weights(module)

@@ -787,7 +787,6 @@ class IdeficsGatedCrossAttentionLayer(GradientCheckpointingLayer):
 
 @auto_docstring
 class IdeficsPreTrainedModel(PreTrainedModel):
-    _supports_continuous_batching = False
     config: IdeficsConfig
     base_model_prefix = "model"
     input_modalities = ("image", "text")

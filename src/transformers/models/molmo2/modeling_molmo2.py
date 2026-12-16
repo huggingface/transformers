@@ -391,11 +391,11 @@ class Molmo2PreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     _can_record_outputs = {
         "hidden_states": Molmo2DecoderLayer,
         "attentions": Molmo2Attention,
     }
-    _supports_continuous_batching = False
     input_modalities = ("image", "video", "text")
 
     def _init_weights(self, module):

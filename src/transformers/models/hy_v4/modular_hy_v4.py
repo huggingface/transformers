@@ -473,6 +473,7 @@ class HYV4DecoderLayer(DeepseekV4DecoderLayer):
 
 
 class HYV4PreTrainedModel(Glm4MoeLitePreTrainedModel):
+    _supports_continuous_batching = False
     _keys_to_ignore_on_load_unexpected = [r"model\.mtp_layers\..*"]
     # Combination of sinks and DSA disable anything but eager atm
     _supports_flash_attn = False

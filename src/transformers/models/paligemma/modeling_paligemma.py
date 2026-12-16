@@ -84,7 +84,6 @@ class PaliGemmaMultiModalProjector(nn.Module):
 
 @auto_docstring
 class PaliGemmaPreTrainedModel(PreTrainedModel):
-    _supports_continuous_batching = False
     config: PaliGemmaConfig
     base_model_prefix = "model"
     input_modalities = ("image", "text")

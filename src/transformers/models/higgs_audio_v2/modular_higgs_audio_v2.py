@@ -179,6 +179,8 @@ class HiggsAudioV2Embeddings(CsmBackboneModelEmbeddings):
 
 
 class HiggsAudioV2PreTrainedModel(LlamaPreTrainedModel, PreTrainedModel):
+    _supports_continuous_batching = False
+
     def _init_weights(self, module):
         PreTrainedModel._init_weights(module)
 
@@ -376,7 +378,6 @@ class HiggsAudioV2Model(LlamaModel):
     """
 )
 class HiggsAudioV2ForConditionalGeneration(HiggsAudioV2PreTrainedModel, HiggsAudioV2GenerationMixin):
-    output_modalities = ("audio",)
     base_model_prefix = "model"
     _keys_to_ignore_on_load_unexpected = ["text_lm_head.weight"]
 

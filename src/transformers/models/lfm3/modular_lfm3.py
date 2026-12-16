@@ -269,6 +269,8 @@ class Lfm3DecoderLayer(Lfm2DecoderLayer):
 
 
 class Lfm3PreTrainedModel(Lfm2PreTrainedModel):
+    _supports_continuous_batching = False
+
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
         if isinstance(module, Lfm3RotaryEmbedding):

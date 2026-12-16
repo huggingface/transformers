@@ -61,6 +61,7 @@ class Kosmos2PreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = True
     _no_split_modules = ["Kosmos2VisionEncoderLayer", "Kosmos2TextBlock"]
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _supports_flash_attn = False  # cuda device errors
     _supports_sdpa = True
 
@@ -1475,6 +1476,7 @@ class Kosmos2Model(Kosmos2PreTrainedModel):
     """
 )
 class Kosmos2ForConditionalGeneration(Kosmos2PreTrainedModel, GenerationMixin):
+    _supports_continuous_batching = False
     config: Kosmos2Config
     main_input_name = "pixel_values"
     _tied_weights_keys = {"text_model.lm_head.weight": "text_model.model.embed_tokens.weight"}

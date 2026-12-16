@@ -480,6 +480,7 @@ class MiniMaxM3VLPreTrainedModel(MiniMaxM2PreTrainedModel):
     _supports_flex_attn = False
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _compatible_flash_implementations = ["MiniMaxAI/msa"]
 
     def _init_weights(self, module):

@@ -693,6 +693,7 @@ class EvollaPreTrainedModel(LlamaPreTrainedModel):
     _supports_flash_attn = False  # see dependency on `EvollaSequenceCompressorResampler`
     _supports_flex_attn = False  # see dependency on `EvollaSequenceCompressorResampler`
     _supports_attention_backend = False
+    _supports_continuous_batching = False
     _no_split_modules = [
         "EvollaDecoderLayer",
         "EvollaSaProtLayer",
