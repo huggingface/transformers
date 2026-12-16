@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -78,7 +79,7 @@ class JetMoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class JetMoeModelTest(CausalLMModelTest, unittest.TestCase):
+class JetMoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     test_mismatched_shapes = False
     test_cpu_offload = False
     test_disk_offload_bin = False
@@ -101,6 +102,13 @@ class JetMoeModelTest(CausalLMModelTest, unittest.TestCase):
 
     @unittest.skip(reason="JetMoe has no separate base model without a head.")
     def test_model_base_model_prefix(self):
+        pass
+
+    @unittest.skip(
+        "JetMoe's attention experts (`JetMoeParallelExperts`) are not `nn.Linear` and are excluded from bnb 4-bit "
+        "quantization, causing a dtype mismatch with FA2 fp16 output."
+    )
+    def test_flash_attn_2_fp32_ln(self):
         pass
 
 

@@ -17,11 +17,13 @@ import unittest
 
 from transformers.testing_utils import is_torch_available, require_torch, tooslow
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import torch_device
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -118,7 +120,7 @@ class CpmAntModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CpmAntModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class CpmAntModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = CpmAntModelTester
 
     all_model_classes = (CpmAntModel, CpmAntForCausalLM) if is_torch_available() else ()

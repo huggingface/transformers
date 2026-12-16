@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -54,7 +55,7 @@ class DeepseekV2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class DeepseekV2ModelTest(CausalLMModelTest, unittest.TestCase):
+class DeepseekV2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekV2ModelTester
     model_split_percents = [0.5, 0.7, 0.8]
 

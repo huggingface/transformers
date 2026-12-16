@@ -32,11 +32,13 @@ from ...utils import TransformersKwargs, auto_docstring
 from ..flint.modeling_flint import FlintSparseMoeBlock
 from ..glm5_next.modeling_glm5_next import Glm5NextTextRMSNormGated
 from ..helium.modeling_helium import HeliumRMSNorm
-from ..qwen3.modeling_qwen3 import Qwen3Attention, Qwen3RotaryEmbedding, apply_rotary_pos_emb, eager_attention_forward
+from ..llama.modeling_llama import LlamaRotaryEmbedding
+from ..qwen3.modeling_qwen3 import Qwen3Attention, apply_rotary_pos_emb, eager_attention_forward
 from ..qwen3_5.modeling_qwen3_5 import (
     Qwen3_5DecoderLayer,
     Qwen3_5GatedDeltaNet,
     causal_conv1d_fn,
+    causal_conv1d_forward,
     causal_conv1d_update,
     torch_chunk_gated_delta_rule,
     torch_recurrent_gated_delta_rule,
@@ -146,7 +148,7 @@ class LaraMiniRMSNormGated(Glm5NextTextRMSNormGated):
         self.activation = "silu"
 
 
-class LaraMiniRotaryEmbedding(Qwen3RotaryEmbedding):
+class LaraMiniRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
@@ -197,7 +199,13 @@ class LaraMiniAttention(Qwen3Attention):
 
 
 @use_kernelized_func(
-    [torch_recurrent_gated_delta_rule, torch_chunk_gated_delta_rule, causal_conv1d_fn, causal_conv1d_update]
+    [
+        torch_recurrent_gated_delta_rule,
+        torch_chunk_gated_delta_rule,
+        causal_conv1d_forward,
+        causal_conv1d_fn,
+        causal_conv1d_update,
+    ]
 )
 class LaraMiniGatedDeltaNet(Qwen3_5GatedDeltaNet):
     """Qwen3.5 gated delta net. The published checkpoints fuse its input projections into one `in_proj` (rows
