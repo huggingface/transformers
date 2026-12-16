@@ -1,6 +1,6 @@
 import numpy as np
 import torch
-from torch.utils.data import Dataset, IterableDataset
+from torch.utils.data import DataLoader, Dataset, IterableDataset
 
 from ..utils.generic import ModelOutput
 
@@ -61,6 +61,10 @@ class PipelineIterator(IterableDataset):
         self._loader_batch_data = None
 
     def __len__(self):
+        if isinstance(self.loader, DataLoader):
+            # One output per dataset item at any batch size. Calling `len()` on the `DataLoader` would count
+            # batches, and makes torch warn when a chunk pipeline's dataset yields more items than its length.
+            return len(self.loader.dataset)
         return len(self.loader)
 
     def __iter__(self):
