@@ -107,7 +107,9 @@ def _start_serve(**kwargs) -> tuple[multiprocessing.process.BaseProcess, int]:
     port = _find_free_port()
     spawn = multiprocessing.get_context("spawn")
     server = spawn.Process(target=Serve, kwargs={"port": port, **kwargs})
-    server.start()
+    # A test server is not usage: its processes read the opt-out when they start
+    with patch.dict("os.environ", {"HF_HUB_DISABLE_TELEMETRY": "1"}):
+        server.start()
     atexit.register(_stop_serve, server)  # if the tests are interrupted
     for _ in range(300):
         try:
