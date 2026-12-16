@@ -122,9 +122,11 @@ def blockwise_overlay(block_sequence_ids: torch.Tensor) -> Callable:
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
         # Unmask if the q and kv come from same group which is not -1 (i.e. non-text)
-        q_group = block_sequence_ids[batch_idx, q_idx]
-        kv_group = block_sequence_ids[batch_idx, kv_idx]
-        return (q_group == kv_group) & (q_group >= 0)
+        # Note that q_idx and kv_idx can overflow the block_sequence_ids tensor, which is why we clamp and restrict on range as well
+        length = block_sequence_ids.shape[-1]
+        q_group = block_sequence_ids[batch_idx, q_idx.clamp(max=length - 1)]
+        kv_group = block_sequence_ids[batch_idx, kv_idx.clamp(max=length - 1)]
+        return (q_idx < length) & (kv_idx < length) & (q_group == kv_group) & (q_group >= 0)
 
     return inner_mask
 
@@ -250,26 +252,6 @@ def prepare_padding_mask(
         if (padding_length := kv_length + kv_offset - attention_mask.shape[-1]) > 0:
             local_padding_mask = torch.nn.functional.pad(attention_mask, (0, padding_length))
     return local_padding_mask
-
-
-def maybe_pad_block_sequence_ids(
-    block_sequence_ids: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    kv_length: int,
-    kv_offset: int | torch.Tensor,
-) -> torch.Tensor:
-    """
-    Pads the `block_sequence_ids` in case the total length is less than `kv_length`.
-    Usually that happens with `StaticCache` generation or generating without cache.
-    Pads to the right with `-1`.
-    """
-    # If the offset is a tensor, the potential overflowing positions are negative, not positive beyond the size of the mask, so we
-    # don't ned to pad (we can keep mask smaller than kv_length)
-    if isinstance(kv_offset, torch.Tensor):
-        return block_sequence_ids
-    if (padding_length := kv_length + kv_offset - block_sequence_ids.shape[-1]) > 0:
-        block_sequence_ids = F.pad(block_sequence_ids, pad=(0, padding_length), value=-1)
-    return block_sequence_ids
 
 
 def fast_all(tensor: torch.BoolTensor) -> torch.BoolTensor:
@@ -1063,7 +1045,6 @@ def create_causal_mask(
         )
         allow_is_causal_skip = False
     if block_sequence_ids is not None:
-        block_sequence_ids = maybe_pad_block_sequence_ids(block_sequence_ids, attention_mask, kv_length, kv_offset)
         mask_factory_function = or_masks(mask_factory_function, blockwise_overlay(block_sequence_ids))
         allow_is_causal_skip = False
     if packed_sequence_mask is not None:
@@ -1313,7 +1294,6 @@ def create_sliding_window_causal_mask(
         )
         allow_is_causal_skip = False
     if block_sequence_ids is not None:
-        block_sequence_ids = maybe_pad_block_sequence_ids(block_sequence_ids, attention_mask, kv_length, kv_offset)
         mask_factory_function = or_masks(mask_factory_function, blockwise_overlay(block_sequence_ids))
         allow_is_causal_skip = False
     if packed_sequence_mask is not None:
@@ -1565,7 +1545,6 @@ def create_chunked_causal_mask(
         )
         allow_is_causal_skip = False
     if block_sequence_ids is not None:
-        block_sequence_ids = maybe_pad_block_sequence_ids(block_sequence_ids, attention_mask, kv_length, kv_offset)
         mask_factory_function = or_masks(mask_factory_function, blockwise_overlay(block_sequence_ids))
         allow_is_causal_skip = False
     if packed_sequence_mask is not None:
