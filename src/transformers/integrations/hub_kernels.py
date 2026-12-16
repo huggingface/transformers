@@ -590,6 +590,106 @@ def get_kernel(
     )
 
 
+def _norm_causal_conv1d_activation(activation: str | None) -> str | None:
+    if activation is None:
+        return None
+    act = activation.lower()
+    if act in ("silu", "swish"):
+        return "silu"
+    return act
+
+
+def _resolve_fla_causal_conv1d_fallback(func_name: str) -> Callable | None:
+    """Return a Triton-backed FLA adapter for `causal_conv1d_fn` / `causal_conv1d_update`.
+
+    When the CUDA-only `causal-conv1d` package is unavailable (for example on ROCm),
+    models decorated with `@use_kernel_func_from_hub_with_fallback(..., "causal_conv1d")`
+    otherwise fall back to PyTorch `F.conv1d(..., groups=hidden_size)`. On ROCm/MIOpen,
+    high-group depthwise `F.conv1d` can be >100x slower than FLA's Triton kernel.
+    """
+    if func_name not in ("causal_conv1d_fn", "causal_conv1d_update"):
+        return None
+    try:
+        from fla.modules.causal_conv1d import causal_conv1d as _fla_causal_conv1d
+    except Exception:
+        return None
+
+    if func_name == "causal_conv1d_fn":
+
+        def _fla_causal_conv1d_fn(
+            x: "torch.Tensor",
+            weight: "torch.Tensor",
+            bias: "torch.Tensor | None" = None,
+            seq_idx: "torch.Tensor | None" = None,
+            initial_states: "torch.Tensor | None" = None,
+            return_final_states: bool = False,
+            final_states_out: "torch.Tensor | None" = None,
+            activation: str | None = None,
+            cu_seqlens: "torch.Tensor | None" = None,
+            **kwargs,
+        ):
+            act = _norm_causal_conv1d_activation(activation)
+            # Zero-copy when `x` is a [B, T, D].transpose(1, 2) view (standard in GDN/SSM layers).
+            x_btd = x.transpose(1, 2)
+            if not x_btd.is_contiguous():
+                x_btd = x_btd.contiguous()
+            w = weight if weight.is_contiguous() else weight.contiguous()
+            b = bias if (bias is None or bias.is_contiguous()) else bias.contiguous()
+            in_dtype = x_btd.dtype
+            if x_btd.dtype != w.dtype:
+                x_btd = x_btd.to(w.dtype)
+            want_final = bool(return_final_states or (final_states_out is not None))
+            out_btd, final_state = _fla_causal_conv1d(
+                x=x_btd,
+                weight=w,
+                bias=b,
+                initial_state=initial_states,
+                output_final_state=want_final,
+                activation=act,
+                backend="triton",
+                cu_seqlens=cu_seqlens,
+            )
+            if out_btd.dtype != in_dtype:
+                out_btd = out_btd.to(in_dtype)
+            out = out_btd.transpose(1, 2)
+            if final_states_out is not None and final_state is not None:
+                final_states_out.copy_(final_state)
+            if return_final_states:
+                return out, final_state
+            return out
+
+        return _fla_causal_conv1d_fn
+
+    def _fla_causal_conv1d_update(
+        x: "torch.Tensor",
+        conv_state: "torch.Tensor",
+        weight: "torch.Tensor",
+        bias: "torch.Tensor | None" = None,
+        activation: str | None = None,
+        **kwargs,
+    ):
+        act = _norm_causal_conv1d_activation(activation)
+        is_2d = x.ndim == 2
+        x_3d = x.unsqueeze(-1) if is_2d else x
+        _, hidden_size, seq_len = x_3d.shape
+        state_len = conv_state.shape[-1]
+        x_new = torch.cat([conv_state, x_3d], dim=-1).to(weight.dtype)
+        conv_state.copy_(x_new[:, :, -state_len:])
+        width = weight.shape[-1]
+        offset = state_len - width + 1
+        acc = x_new[:, :, offset : offset + seq_len] * weight[:, 0].view(1, hidden_size, 1)
+        for k in range(1, width):
+            acc = acc + x_new[:, :, offset + k : offset + k + seq_len] * weight[:, k].view(1, hidden_size, 1)
+        if bias is not None:
+            acc = acc + bias.view(1, hidden_size, 1).to(acc.dtype)
+        if act == "silu":
+            acc = torch.nn.functional.silu(acc)
+        out = acc.to(x.dtype)
+        return out.squeeze(-1) if is_2d else out
+
+    return _fla_causal_conv1d_update
+
+
 def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, internal_path: str | None = None):
     """
     The same as `use_kernel_forward_from_hub` but with the optional fallback to an original package if it exists, e.g.,
@@ -617,6 +717,7 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
 
     def decorator(torch_function: Callable) -> Callable:
         implementation = None
+        resolved_package = package
         try:
             module = importlib.import_module(package)
             implementation = resolve_internal_import(module, full_func_path)
@@ -625,7 +726,11 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
                 module = importlib.import_module(full_module_path)
                 implementation = getattr(module, func_name, None)
         except Exception:
-            implementation = torch_function
+            if package == "causal_conv1d":
+                fla_impl = _resolve_fla_causal_conv1d_fallback(func_name)
+                if fla_impl is not None:
+                    implementation = fla_impl
+                    resolved_package = "fla"
         finally:
             implementation = torch_function if implementation is None else implementation
 
@@ -633,8 +738,11 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
         applicable_params = tuple(inspect.signature(implementation).parameters)
         # A boolean to track if the implementation is new, i.e. not the original torch function
         is_new_implementation = implementation is not torch_function
-        supported_devices = _PACKAGE_SUPPORTED_DEVICES.get(package) if is_new_implementation else None
-        unsupported_kwargs = _PACKAGE_NOT_SUPPORTED_KWARGS.get(package, ()) if is_new_implementation else ()
+        supported_devices = _PACKAGE_SUPPORTED_DEVICES.get(resolved_package) if is_new_implementation else None
+        if is_new_implementation and package == "causal_conv1d" and resolved_package == "fla":
+            unsupported_kwargs = (("dilation", 1), ("seq_idx", None))
+        else:
+            unsupported_kwargs = _PACKAGE_NOT_SUPPORTED_KWARGS.get(resolved_package, ()) if is_new_implementation else ()
 
         @functools.wraps(torch_function)
         def wrapped(*args, **kwargs):
