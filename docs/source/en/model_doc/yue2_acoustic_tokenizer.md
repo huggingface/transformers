@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-24.*
+*This model was contributed to Hugging Face Transformers on 2026-12-16.*
 
 # YuE2 acoustic tokenizer
 
@@ -29,7 +29,7 @@ Transformers modeling code was contributed by [Eric Bezzam](https://huggingface.
 
 ## Usage
 
-The encoder returns the mean of the latent posterior, or a sample of it with `sample=True`.
+The encoder returns the mean of the latent posterior, or a sample of it with `sample=True`. The decoder maps latents back to audio, upsampling by the encoder's strides in reverse order.
 
 ```python
 import soundfile as sf
