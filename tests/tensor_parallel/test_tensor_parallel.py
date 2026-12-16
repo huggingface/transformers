@@ -127,11 +127,13 @@ def _test_unit_gqa_static_cache_prefill_decode_impl(_rank, model_path):
     model_ref.eval()
 
     # StaticCache.early_initialization must allocate 1 KV head per rank (2 // gcd(2, 4) = 1).
+    num_heads, head_dim = model_tp._get_static_cache_init_shape()
+    assert num_heads == 1 and head_dim == model_tp.config.head_dim
     cache_tp = StaticCache(config=model_tp.config, max_cache_len=16)
     cache_tp.early_initialization(
         batch_size=1,
-        num_heads=get_kv_heads_per_rank(model_tp.tp_plan, model_tp.config.num_key_value_heads, dist.get_world_size()),
-        head_dim=model_tp.config.head_dim,
+        num_heads=num_heads,
+        head_dim=head_dim,
         dtype=torch.float32,
         device=model_tp.device,
     )
@@ -326,11 +328,13 @@ def _test_unit_gqa_static_cache_prefill_decode_impl(_rank, model_path):
     model_ref.eval()
 
     # StaticCache.early_initialization must allocate 1 KV head per rank (2 // gcd(2, 4) = 1).
+    num_heads, head_dim = model_tp._get_static_cache_init_shape()
+    assert num_heads == 1 and head_dim == model_tp.config.head_dim
     cache_tp = StaticCache(config=model_tp.config, max_cache_len=16)
     cache_tp.early_initialization(
         batch_size=1,
-        num_heads=get_kv_heads_per_rank(model_tp.tp_plan, model_tp.config.num_key_value_heads, dist.get_world_size()),
-        head_dim=model_tp.config.head_dim,
+        num_heads=num_heads,
+        head_dim=head_dim,
         dtype=torch.float32,
         device=model_tp.device,
     )
@@ -570,11 +574,13 @@ def _test_unit_gqa_static_cache_prefill_decode_impl(_rank, model_path):
     model_ref.eval()
 
     # StaticCache.early_initialization must allocate 1 KV head per rank (2 // gcd(2, 4) = 1).
+    num_heads, head_dim = model_tp._get_static_cache_init_shape()
+    assert num_heads == 1 and head_dim == model_tp.config.head_dim
     cache_tp = StaticCache(config=model_tp.config, max_cache_len=16)
     cache_tp.early_initialization(
         batch_size=1,
-        num_heads=get_kv_heads_per_rank(model_tp.tp_plan, model_tp.config.num_key_value_heads, dist.get_world_size()),
-        head_dim=model_tp.config.head_dim,
+        num_heads=num_heads,
+        head_dim=head_dim,
         dtype=torch.float32,
         device=model_tp.device,
     )
@@ -754,6 +760,88 @@ class TestUnitParallel(TestCasePlus):
         self.assertEqual(vision_tower.o_proj._unit_mesh.mesh.shape, (2, 2))
         # language_model: 8 heads at head_dim=256, gcd(8, 4)=4 -> (4 groups, 1 replica).
         self.assertEqual(language_model.q_proj._unit_mesh.mesh.shape, (4, 1))
+
+    def test_resolve_module_config_heterogeneous_gemma4(self):
+        """Heterogeneous configs (e.g. Gemma4TextConfig) resolve per-layer head_dim and never raise on missing layer_idx."""
+        from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+        gemma4_cfg = Gemma4TextConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            global_head_dim=32,
+            layer_types=["sliding_attention", "full_attention"],
+        )
+        self.assertTrue(gemma4_cfg.is_heterogeneous)
+
+        def _make_layer(layer_idx: int) -> torch.nn.Module:
+            layer = torch.nn.Module()
+            layer.config = gemma4_cfg
+            layer.layer_idx = layer_idx
+            layer.self_attn = torch.nn.Module()
+            layer.self_attn.config = gemma4_cfg
+            layer.self_attn.layer_idx = layer_idx
+            layer.self_attn.q_proj = torch.nn.Linear(64, 64, bias=False)
+            layer.mlp = torch.nn.Module()
+            layer.mlp.up_proj = torch.nn.Linear(64, 128, bias=False)
+            return layer
+
+        model = torch.nn.Module()
+        model.config = gemma4_cfg
+        model.layers = torch.nn.ModuleList([_make_layer(0), _make_layer(1)])
+        model.standalone = torch.nn.Module()
+        model.standalone.config = gemma4_cfg
+        model.standalone.up_proj = torch.nn.Linear(64, 128, bias=False)
+
+        modules = dict(model.named_modules())
+        self.assertEqual(_resolve_module_config(modules, "layers.0.self_attn.q_proj", gemma4_cfg).head_dim, 16)
+        self.assertEqual(_resolve_module_config(modules, "layers.1.self_attn.q_proj", gemma4_cfg).head_dim, 32)
+        self.assertEqual(_resolve_module_config(modules, "layers.0.mlp.up_proj", gemma4_cfg).head_dim, 16)
+        # Ancestor has heterogeneous config without layer_idx -> must not raise AmbiguousGlobalPerLayerAttributeError.
+        self.assertIs(_resolve_module_config(modules, "standalone.up_proj", gemma4_cfg), gemma4_cfg)
+
+    def test_get_static_cache_init_shape_scopes_tp_plan_to_decoder(self):
+        """Non-decoder colwise rules must not leak into `get_kv_heads_per_rank` for decoder StaticCache sizing."""
+        from transformers.generation.utils import GenerationMixin
+
+        text_cfg = LlamaConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=8,
+        )
+
+        class TinyCompositeModel(GenerationMixin, torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(get_text_config=lambda decoder=False: text_cfg)
+                self.vision_tower = torch.nn.Module()
+                self.language_model = torch.nn.Module()
+                self._tp_size = 4
+                self.tp_plan: dict[str, str] = {}
+
+            def get_decoder(self):
+                return self.language_model
+
+        model = TinyCompositeModel()
+
+        # Vision uses colwise, decoder uses unit_colwise -> 2 // gcd(2, 4) = 1 KV head per rank (not None).
+        model.tp_plan = {
+            "vision_tower.layers.*.self_attn.k_proj": "colwise",
+            "language_model.layers.*.self_attn.k_proj": "unit_colwise",
+        }
+        self.assertEqual(model._get_static_cache_init_shape(), (1, 8))
+
+        # Vision uses colwise, decoder is unsharded -> full 2 KV heads (not None).
+        model.tp_plan = {"vision_tower.layers.*.self_attn.k_proj": "colwise"}
+        self.assertEqual(model._get_static_cache_init_shape(), (2, 8))
 
     def test_unit_gqa_tp4_static_cache_prefill_and_decode_parity(self):
         """GQA (8 Q heads, 2 KV heads) at TP=4 with unit_colwise/unit_rowwise and StaticCache matches TP=1."""

@@ -754,6 +754,12 @@ def resolve_parallel_plans(
     return tp_plan, ep_plan
 
 
+def _has_attention_head_config(cfg) -> bool:
+    has_attr = getattr(cfg, "_hasattr_without_heterogeneous_validation", None)
+    check = has_attr if callable(has_attr) else lambda attr: hasattr(cfg, attr)
+    return check("head_dim") or (check("hidden_size") and check("num_attention_heads"))
+
+
 def _resolve_module_config(modules: dict[str, nn.Module], module_name: str, default_config):
     """Return the nearest non-composite ancestor module's attention config, falling back to `default_config`."""
     curr = module_name
@@ -761,11 +767,9 @@ def _resolve_module_config(modules: dict[str, nn.Module], module_name: str, defa
         mod = modules.get(curr)
         cfg = getattr(mod, "config", None)
         if cfg is not None and not getattr(cfg, "sub_configs", None):
-            has_head_dim = getattr(cfg, "head_dim", None) is not None
-            has_hidden_and_heads = (
-                getattr(cfg, "hidden_size", None) is not None and getattr(cfg, "num_attention_heads", None) is not None
-            )
-            if has_head_dim or has_hidden_and_heads:
+            if getattr(cfg, "is_heterogeneous", False) and (layer_idx := getattr(mod, "layer_idx", None)) is not None:
+                cfg = cfg.per_layer_config[layer_idx]
+            if _has_attention_head_config(cfg):
                 return cfg
         curr = curr.rpartition(".")[0]
     return default_config
