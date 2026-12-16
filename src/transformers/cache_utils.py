@@ -659,17 +659,13 @@ class StaticSlidingWindowLayer(StaticLayer):
         # Only the last `max_cache_len` states are kept if we have more than that, each in the slot of its position
         cache_position = torch.arange(kv_length, device=self.device)[-self.max_cache_len :] + self.cumulative_length
         cache_position = cache_position % self.max_cache_len
-        key_states, value_states = (
-            key_states[..., -self.max_cache_len :, :],
-            value_states[..., -self.max_cache_len :, :],
-        )
         try:
-            self.keys.index_copy_(2, cache_position, key_states)
-            self.values.index_copy_(2, cache_position, value_states)
+            self.keys.index_copy_(2, cache_position, key_states[..., -self.max_cache_len :, :])
+            self.values.index_copy_(2, cache_position, value_states[..., -self.max_cache_len :, :])
         except NotImplementedError:
             # Fallback for devices like MPS where index_copy_ might not be supported.
-            self.keys[:, :, cache_position] = key_states
-            self.values[:, :, cache_position] = value_states
+            self.keys[:, :, cache_position] = key_states[..., -self.max_cache_len :, :]
+            self.values[:, :, cache_position] = value_states[..., -self.max_cache_len :, :]
 
         self.is_empty = False
         self.cumulative_length.add_(kv_length)
