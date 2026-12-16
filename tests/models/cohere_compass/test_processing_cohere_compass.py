@@ -67,7 +67,7 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     def prepare_videos_inputs(self, *args, size: list[int] | None = None, **kwargs):
         # force small size of (56, 56) for all videos
-        return super().prepare_videos_inputs(*args, **kwargs, num_frames=2, size=size or [56, 56])
+        return super().prepare_videos_inputs(*args, **kwargs, size=size or [56, 56])
 
     def test_image_placeholder_expansion(self):
         processor = self.get_processor()
