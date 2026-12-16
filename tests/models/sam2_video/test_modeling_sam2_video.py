@@ -23,17 +23,27 @@ from transformers.testing_utils import (
     backend_empty_cache,
     is_torch_bf16_available_on_device,
     is_torch_fp16_available_on_device,
+    require_torch,
+    require_torchvision,
     slow,
     torch_device,
 )
 from transformers.utils import is_torch_available, is_vision_available
 from transformers.video_utils import load_video
 
+from ..sam2.test_modeling_sam2 import Sam2ModelTester
+
 
 if is_torch_available():
     import torch
 
-    from transformers import Sam2VideoModel, Sam2VideoProcessor
+    from transformers import (
+        Sam2ImageProcessor,
+        Sam2VideoConfig,
+        Sam2VideoModel,
+        Sam2VideoProcessor,
+        Sam2VideoVideoProcessor,
+    )
 
 
 if is_vision_available():
@@ -62,6 +72,44 @@ def prepare_video():
     video_url = "https://huggingface.co/datasets/hf-internal-testing/sam2-fixtures/resolve/main/bedroom.mp4"
     raw_video, _ = load_video(video_url)
     return raw_video
+
+
+@require_torch
+@require_torchvision
+class Sam2VideoModelTest(unittest.TestCase):
+    def test_repropagation_applies_prompt_on_its_own_frame(self):
+        image_config = Sam2ModelTester(self).get_config()
+        config = Sam2VideoConfig(
+            image_size=image_config.image_size,
+            vision_config=image_config.vision_config,
+            prompt_encoder_config=image_config.prompt_encoder_config,
+            mask_decoder_config=image_config.mask_decoder_config,
+            num_maskmem=0,
+            memory_attention_hidden_size=32,
+            memory_attention_num_layers=1,
+            memory_attention_feed_forward_hidden_size=32,
+            memory_encoder_hidden_size=32,
+            mask_downsampler_embed_dim=32,
+            memory_fuser_embed_dim=32,
+            memory_fuser_intermediate_dim=64,
+        )
+        model = Sam2VideoModel(config).to(torch_device).eval()
+        processor = Sam2VideoProcessor(Sam2ImageProcessor(), Sam2VideoVideoProcessor(), target_size=config.image_size)
+        session = processor.init_video_session(inference_device=torch_device)
+        for _ in range(2):
+            session.add_new_frame(torch.zeros((3, 128, 128), device=torch_device))
+
+        first_mask = torch.zeros((128, 128), dtype=torch.bool)
+        first_mask[16:48, 16:48] = True
+        second_mask = torch.zeros_like(first_mask)
+        second_mask[80:112, 80:112] = True
+        processor.add_inputs_to_inference_session(session, frame_idx=0, obj_ids=1, input_masks=first_mask)
+        original = list(model.propagate_in_video_iterator(session, start_frame_idx=0))
+        processor.add_inputs_to_inference_session(session, frame_idx=1, obj_ids=1, input_masks=second_mask)
+        refined = list(model.propagate_in_video_iterator(session, start_frame_idx=0))
+
+        torch.testing.assert_close(refined[0].pred_masks, original[0].pred_masks, rtol=0, atol=0)
+        torch.testing.assert_close(refined[1].pred_masks[0, 0] > 0, second_mask[::4, ::4].to(torch_device))
 
 
 @slow
