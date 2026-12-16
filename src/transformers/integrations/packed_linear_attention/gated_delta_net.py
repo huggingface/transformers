@@ -56,7 +56,6 @@ def packed_gated_delta_rule_forward(
 
     # If some prompts have more than one token, use the varlen path. It is not graphable.
     if max_length_q != 1:
-
         # Since the varlen path is not graphable, we can remove the padding sequences here
         cu_seq_lens_q_cpu = cu_seq_lens_q_cpu if cu_seq_lens_q_cpu is not None else cu_seq_lens_q.cpu()
         num_real_sequences = int((cu_seq_lens_q_cpu[:-1] < cu_seq_lens_q_cpu[-1]).sum())
@@ -100,7 +99,9 @@ def packed_gated_delta_rule_forward(
 
     # If there is a cache and a write index, the final states were computed: write them back into the cache
     if update_cache:
-        recurrent_state.index_copy_(0, write_index, final_state.to(recurrent_state.dtype))
+        if final_state is None:
+            raise ValueError("final_state was not returned by the GDN torch function or the kernel.")
+        recurrent_state.index_copy_(0, write_index, final_state.to(recurrent_state.dtype))  # type: ignore[union-attr]
     return out
 
 
