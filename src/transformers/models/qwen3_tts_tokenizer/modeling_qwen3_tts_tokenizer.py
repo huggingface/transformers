@@ -388,6 +388,9 @@ def rotate_half(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
+# Mimi's encoder and the Qwen3-Omni decoder attention share this function, but only the latter's copy is
+# kernel-decorated, which `use_kernelized_func` on the decoder attention requires.
+@use_kernel_forward_from_hub("rotary_pos_emb")
 def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     """Applies Rotary Position Embedding to the query and key tensors.
 
