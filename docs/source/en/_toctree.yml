@@ -535,6 +535,8 @@
         title: A.X-K2
       - local: model_doc/afmoe
         title: AFMoE
+      - local: model_doc/aion_instruct
+        title: AionInstruct
       - local: model_doc/albert
         title: ALBERT
       - local: model_doc/apertus

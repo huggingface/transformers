@@ -44,6 +44,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("afmoe", "AfmoeModel"),
         ("aimv2", "Aimv2Model"),
         ("aimv2_vision_model", "Aimv2VisionModel"),
+        ("aion_instruct", "AionInstructModel"),
         ("albert", "AlbertModel"),
         ("align", "AlignModel"),
         ("altclip", "AltCLIPModel"),
@@ -812,6 +813,7 @@ MODEL_FOR_CAUSAL_LM_MAPPING_NAMES = OrderedDict(
     [
         # Model for Causal LM mapping
         ("afmoe", "AfmoeForCausalLM"),
+        ("aion_instruct", "AionInstructForCausalLM"),
         ("apertus", "ApertusForCausalLM"),
         ("apertus1p5_text", "Apertus1p5TextForCausalLM"),
         ("arcee", "ArceeForCausalLM"),
