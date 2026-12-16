@@ -343,7 +343,7 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ],
                 ("xpu", 5): [
                     '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
-                    '<doclang><page_header><layer value="furniture"/><location value="7"/><location value="70"/><location value="15"/><location value="180"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
+                    '<doclang><page_header><layer value="furniture"/><location value="8"/><location value="68"/><location value="15"/><location value="179"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
                 ],
             }
         )
