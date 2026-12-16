@@ -410,10 +410,18 @@ class CacheTest(unittest.TestCase):
         ]
         for prompt in inputs:
             with self.subTest(shape=tuple(prompt["input_ids"].shape)):
-                expected = model.generate(**prompt, **generation_kwargs)
-                output = model.generate(
-                    **prompt, cache_implementation="static", disable_compile=True, **generation_kwargs
-                )
+                # Flex is stupid and tries to auto compile internally the flex_attention call even though disable_compile=True
+                if attn_implementation == "flex_attention":
+                    with torch.compiler.set_stance("force_eager"):
+                        expected = model.generate(**prompt, **generation_kwargs)
+                        output = model.generate(
+                            **prompt, cache_implementation="static", disable_compile=True, **generation_kwargs
+                        )
+                else:
+                    expected = model.generate(**prompt, **generation_kwargs)
+                    output = model.generate(
+                        **prompt, cache_implementation="static", disable_compile=True, **generation_kwargs
+                    )
                 self.assertTrue(torch.equal(output, expected))
 
     @parameterized.expand([("sdpa",), ("eager",), ("flex_attention",), ("kernels-community/flash-attn2",)])
@@ -428,8 +436,14 @@ class CacheTest(unittest.TestCase):
             for length in chunks:
                 chunk = input_ids[:, start : start + length]
                 attention_mask = torch.ones(1, start + length, dtype=torch.long, device=torch_device)
-                logits = model(chunk, attention_mask=attention_mask, cache=static_cache).logits
-                expected = model(chunk, attention_mask=attention_mask, cache=dynamic_cache).logits
+                # Flex is stupid and tries to auto compile internally the flex_attention call even though disable_compile=True
+                if attn_implementation == "flex_attention":
+                    with torch.compiler.set_stance("force_eager"):
+                        logits = model(chunk, attention_mask=attention_mask, cache=static_cache).logits
+                        expected = model(chunk, attention_mask=attention_mask, cache=dynamic_cache).logits
+                else:
+                    logits = model(chunk, attention_mask=attention_mask, cache=static_cache).logits
+                    expected = model(chunk, attention_mask=attention_mask, cache=dynamic_cache).logits
                 torch.testing.assert_close(logits, expected, msg=f"chunks {chunks}, start {start}")
                 start += length
 
