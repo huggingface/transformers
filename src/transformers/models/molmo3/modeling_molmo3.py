@@ -1424,7 +1424,7 @@ def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: tor
     """
 )
 class Molmo3Model(Molmo3PreTrainedModel):
-    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "tuple"  # `pooler_output` of `get_image_features`
     config: Molmo3Config
 
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens

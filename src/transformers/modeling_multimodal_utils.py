@@ -62,7 +62,7 @@ class DeprecatedMultimodalFeaturesGetter:
     """
     Deprecated `get_{modality}_features`: `get_{modality}_embeds` with the old per-item `pooler_output`.
 
-    Models set its layout with `_{modality}_features_layout`:
+    Models set its layout with `_deprecated_{modality}_features_layout`:
 
     - `"tuple"` (default) / `"list"`: one `(num_item_tokens, hidden_size)` tensor per item
     - `"flat"`: `embeds`
@@ -74,7 +74,7 @@ class DeprecatedMultimodalFeaturesGetter:
     def __set_name__(self, owner, name):
         self.name = self.__name__ = name
         self.embeds_name = name.replace("_features", "_embeds")
-        self.layout_name = f"_{name.removeprefix('get_')}_layout"
+        self.layout_name = f"_deprecated_{name.removeprefix('get_')}_layout"
 
     def __get__(self, model, owner=None):
         if model is None:
@@ -132,7 +132,7 @@ class MultimodalMixin:
     get_video_embeds = BaseModelMethod()
     get_audio_embeds = BaseModelMethod()
 
-    # TODO (v5.40): remove these with the models' `_{modality}_features_layout` attributes
+    # TODO (v5.40): remove these with the models' `_deprecated_{modality}_features_layout` attributes
     get_image_features = DeprecatedMultimodalFeaturesGetter()
     get_video_features = DeprecatedMultimodalFeaturesGetter()
     get_audio_features = DeprecatedMultimodalFeaturesGetter()

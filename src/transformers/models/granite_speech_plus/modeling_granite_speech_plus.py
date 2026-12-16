@@ -131,7 +131,7 @@ class GraniteSpeechPlusModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class GraniteSpeechPlusModel(GraniteSpeechPlusPreTrainedModel):
-    _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
+    _deprecated_audio_features_layout = "padded"  # `pooler_output` of `get_audio_features`
 
     def __init__(self, config: GraniteSpeechPlusConfig):
         super().__init__(config)

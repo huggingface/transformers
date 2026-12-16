@@ -108,7 +108,7 @@ class PaliGemmaModel(PaliGemmaPreTrainedModel):
     accepts_loss_kwargs = False
 
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over the image and prompt prefix
-    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: PaliGemmaConfig):
         super().__init__(config)

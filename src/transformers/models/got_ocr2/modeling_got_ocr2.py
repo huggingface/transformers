@@ -512,7 +512,7 @@ class GotOcr2ModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class GotOcr2Model(GotOcr2PreTrainedModel):
-    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: GotOcr2Config):
         super().__init__(config)

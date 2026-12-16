@@ -184,7 +184,7 @@ class UltraVBertPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class UltraVBertModel(UltraVBertPreTrainedModel):
-    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: UltraVBertConfig):
         super().__init__(config)

@@ -1194,7 +1194,7 @@ class UnlimitedOcrTextModel(DeepseekOcr2TextModel):
 )
 class UnlimitedOcrModel(DeepseekOcr2Model):
     _keys_to_ignore_on_load_unexpected = {"lm_head"}  # unused and untied weight in original checkpoint
-    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: UnlimitedOcrConfig):
         super().__init__(config)

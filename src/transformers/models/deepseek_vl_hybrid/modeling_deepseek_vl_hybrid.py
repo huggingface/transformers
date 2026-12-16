@@ -225,7 +225,7 @@ DEEPSEEK_VL_COMMON_CUSTOM_ARGS = r"""
 
 @auto_docstring
 class DeepseekVLHybridModel(DeepseekVLHybridPreTrainedModel):
-    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: DeepseekVLHybridConfig):
         super().__init__(config)

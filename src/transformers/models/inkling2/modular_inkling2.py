@@ -1465,7 +1465,7 @@ class Inkling2VisionModel(Inkling2PreTrainedModel):
 
 class Inkling2Model(InklingModel):
     input_modalities = ("image", "text")
-    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "tuple"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: Inkling2Config):
         super().__init__(config)

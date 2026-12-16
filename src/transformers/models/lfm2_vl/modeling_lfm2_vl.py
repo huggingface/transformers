@@ -127,7 +127,7 @@ class Lfm2VlModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class Lfm2VlModel(Lfm2VlPreTrainedModel):
-    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: Lfm2VlConfig):
         super().__init__(config)

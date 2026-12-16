@@ -1756,7 +1756,7 @@ class Qwen3OmniMoeThinkerModel(Qwen3OmniMoePreTrainedModelForConditionalGenerati
         "Qwen3OmniMoeThinkerTextDecoderLayer",
     ]
     _can_compile_fullgraph = True
-    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
     _can_record_outputs = {
         "hidden_states": Qwen3OmniMoeThinkerTextDecoderLayer,
         "attentions": Qwen3OmniMoeThinkerTextAttention,

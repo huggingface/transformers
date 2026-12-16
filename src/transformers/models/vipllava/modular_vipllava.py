@@ -80,7 +80,7 @@ class VipLlavaPreTrainedModel(LlavaPreTrainedModel):
 
 
 class VipLlavaModel(LlavaModel):
-    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     @deprecate_kwarg("vision_feature_layers", version="v5.25", new_name="vision_feature_layer")
     @merge_with_config_defaults

@@ -1683,8 +1683,8 @@ class Inkling2LoopModel(Inkling2LoopPreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
     input_modalities = ("image", "text")
-    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
-    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
+    _deprecated_image_features_layout = "tuple"  # `pooler_output` of `get_image_features`
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
 
     def __init__(self, config: Inkling2LoopConfig):
         super().__init__(config)

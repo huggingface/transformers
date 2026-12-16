@@ -410,7 +410,7 @@ class FunAsrNanoModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class FunAsrNanoModel(FunAsrNanoPreTrainedModel):
-    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
     _tp_plan = None
     _pp_plan = None
     _keep_in_fp32_modules_strict = None

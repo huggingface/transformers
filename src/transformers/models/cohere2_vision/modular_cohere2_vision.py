@@ -94,7 +94,7 @@ class Cohere2VisionPreTrainedModel(AyaVisionPreTrainedModel):
 
 
 class Cohere2VisionModel(AyaVisionModel):
-    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     @can_return_tuple
     @auto_docstring(

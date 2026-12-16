@@ -1058,7 +1058,7 @@ class Step3p7TextModel(Gemma3TextModel):
 class Step3p7Model(DeepseekOcr2Model):
     input_modalities = ("image", "text")
     config: Step3p7Config
-    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: Step3p7Config):
         Step3p7PreTrainedModel.__init__(self, config)

@@ -459,7 +459,7 @@ class Ovis2VisionModel(Ovis2PreTrainedModel):
     """
 )
 class Ovis2Model(Ovis2PreTrainedModel):
-    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: Ovis2Config):
         super().__init__(config)

@@ -107,7 +107,7 @@ class SmolVLMBaseModelOutputWithPast(Idefics3BaseModelOutputWithPast):
 
 
 class SmolVLMModel(Idefics3Model):
-    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features: torch.Tensor

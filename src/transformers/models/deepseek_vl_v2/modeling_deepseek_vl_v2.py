@@ -93,7 +93,7 @@ class DeepseekVLV2PreTrainedModel(PreTrainedModel):
 @auto_docstring
 class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
     base_model_prefix = "model"
-    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: DeepseekVLV2Config):
         super().__init__(config)

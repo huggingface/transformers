@@ -718,7 +718,7 @@ class Molmo2TextModel(Molmo2PreTrainedModel):
     """
 )
 class Molmo2Model(Molmo2PreTrainedModel):
-    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "tuple"  # `pooler_output` of `get_image_features`
     config: Molmo2Config
 
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens

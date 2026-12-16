@@ -534,7 +534,7 @@ class QianfanOCRModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class QianfanOCRModel(QianfanOCRPreTrainedModel):
-    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: QianfanOCRConfig):
         super().__init__(config)

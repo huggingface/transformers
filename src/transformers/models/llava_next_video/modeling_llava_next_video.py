@@ -265,8 +265,8 @@ def unpad_image(tensor, original_size):
 )
 class LlavaNextVideoModel(LlavaNextVideoPreTrainedModel):
     base_model_prefix = "model"
-    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
-    _video_features_layout = "stacked"  # `pooler_output` of the deprecated `get_video_features`
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
+    _deprecated_video_features_layout = "stacked"  # `pooler_output` of `get_video_features`
 
     def __init__(
         self,

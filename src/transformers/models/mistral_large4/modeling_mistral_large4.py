@@ -962,7 +962,7 @@ class MistralLarge4MultiModalProjector(nn.Module):
     """
 )
 class MistralLarge4Model(MistralLarge4PreTrainedModel):
-    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "tuple"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: MistralLarge4Config):
         super().__init__(config)

@@ -598,8 +598,8 @@ class MiniCPMV4_7PreTrainedModel(PreTrainedModel):
     """
 )
 class MiniCPMV4_7Model(MiniCPMV4_7PreTrainedModel):
-    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
-    _video_features_layout = "list"  # `pooler_output` of the deprecated `get_video_features`
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
+    _deprecated_video_features_layout = "list"  # `pooler_output` of `get_video_features`
 
     def __init__(self, config: MiniCPMV4_7Config):
         super().__init__(config)

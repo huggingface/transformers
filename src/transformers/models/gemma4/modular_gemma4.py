@@ -1890,8 +1890,8 @@ def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: tor
 )
 class Gemma4Model(Gemma3nModel):
     _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
-    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
-    _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
+    _deprecated_image_features_layout = "tuple"  # `pooler_output` of `get_image_features`
+    _deprecated_audio_features_layout = "padded"  # `pooler_output` of `get_audio_features`
 
     def _check_and_adjust_attn_implementation(
         self, attn_implementation: str | None, is_init_check: bool = False, allow_all_kernels: bool = False

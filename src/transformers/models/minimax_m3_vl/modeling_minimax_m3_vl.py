@@ -1187,7 +1187,7 @@ class MiniMaxM3VLCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
 
 @auto_docstring(custom_intro="MiniMax M3 VL backbone (vision + projector + text), without LM head.")
 class MiniMaxM3VLModel(MiniMaxM3VLPreTrainedModel):
-    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "tuple"  # `pooler_output` of `get_image_features`
     config: MiniMaxM3VLConfig
 
     def __init__(self, config: MiniMaxM3VLConfig):

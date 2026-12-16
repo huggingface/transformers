@@ -131,7 +131,7 @@ class FastVlmModelOutputWithPast(LlavaModelOutputWithPast):
 
 
 class FastVlmModel(LlavaModel):
-    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: FastVlmConfig):
         super().__init__(config)

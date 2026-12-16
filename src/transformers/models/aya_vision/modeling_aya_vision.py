@@ -141,7 +141,7 @@ class AyaVisionModelOutputWithPast(MultimodalBaseModelOutputWithPast):
 )
 class AyaVisionModel(AyaVisionPreTrainedModel):
     # Unlike LLaVA, the model doesn't have to deal with Pixtral-style image states
-    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: AyaVisionConfig):
         super().__init__(config)

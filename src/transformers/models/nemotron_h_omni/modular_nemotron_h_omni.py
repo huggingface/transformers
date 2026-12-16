@@ -102,7 +102,7 @@ class NemotronH_Omni_Reasoning_V3PreTrainedModel(PreTrainedModel):
 
 
 class NemotronH_Omni_Reasoning_V3(NemotronH_Omni_Reasoning_V3PreTrainedModel, GenerationMixin):
-    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
 
     def __init__(self, config: NemotronH_Omni_Reasoning_V3_Config):
         super().__init__(config)

@@ -651,7 +651,7 @@ class Nemotron3_5TranscribeAudioModel(Nemotron3_5TranscribePreTrainedModel):
     """
 )
 class Nemotron3_5TranscribeModel(Nemotron3_5TranscribePreTrainedModel):
-    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
     _tp_plan = None
     _pp_plan = None
     _keep_in_fp32_modules_strict = ["audio_tower", "multi_modal_projector"]

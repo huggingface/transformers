@@ -1082,7 +1082,7 @@ class GraniteDoclingVisionModel(Idefics3VisionTransformer):
     """
 )
 class GraniteDoclingModel(Idefics3Model):
-    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "tuple"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: GraniteDoclingConfig):
         GraniteDoclingPreTrainedModel.__init__(self, config)

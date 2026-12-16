@@ -105,7 +105,7 @@ class MultimodalGettersTest(unittest.TestCase):
     )
     def test_deprecated_getter_layouts(self, layout, num_tokens, container, shape):
         model = ToyModel(ToyConfig())
-        model._image_features_layout = layout
+        model._deprecated_image_features_layout = layout
         model.num_tokens = num_tokens
         pixel_values = torch.randn(sum(num_tokens), 4)
 
@@ -124,15 +124,15 @@ class MultimodalGettersTest(unittest.TestCase):
 
     def test_deprecated_getter_layout_none_and_invalid(self):
         model = ToyModel(ToyConfig())
-        model._image_features_layout = None
+        model._deprecated_image_features_layout = None
         self.assertFalse(hasattr(model, "get_image_features"))
-        model._image_features_layout = "stack"
-        with self.assertRaisesRegex(ValueError, "_image_features_layout"):
+        model._deprecated_image_features_layout = "stack"
+        with self.assertRaisesRegex(ValueError, "_deprecated_image_features_layout"):
             model.get_image_features(self.pixel_values)
 
     def test_deprecated_getter_outputs_copy_and_flatten(self):
         model = ToyModel(ToyConfig())
-        model._image_features_layout = "list"
+        model._deprecated_image_features_layout = "list"
         with torch.no_grad():
             outputs = model.get_image_features(self.pixel_values)
         self.assertIsInstance(copy.deepcopy(outputs).pooler_output, list)

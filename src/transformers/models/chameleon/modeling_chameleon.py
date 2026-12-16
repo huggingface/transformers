@@ -832,7 +832,7 @@ class ChameleonVQVAE(ChameleonPreTrainedModel):
 
 @auto_docstring
 class ChameleonModel(ChameleonPreTrainedModel):
-    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: ChameleonConfig):
         super().__init__(config)
