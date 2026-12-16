@@ -282,13 +282,15 @@ class RfDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
 
         for model_class in (RfDetrForObjectDetection, RfDetrForInstanceSegmentation):
             model = model_class(config).to(torch_device)
-            for training, num_groups in ((True, config.group_detr), (False, 1)):
+            for training, num_query_groups in ((True, config.group_detr), (False, 1)):
                 with self.subTest(model_class=model_class.__name__, training=training), torch.no_grad():
                     model.train(training)
                     outputs = model(pixel_values=pixel_values, pixel_mask=pixel_mask, labels=labels)
-                    distances = (outputs.pred_boxes - target_boxes).abs().sum(-1)
-                    expected = distances.unflatten(1, (num_groups, config.num_queries)).amin(-1).mean()
-                    torch.testing.assert_close(outputs.loss_dict["loss_bbox"], expected)
+                    box_distances = (outputs.pred_boxes - target_boxes).abs().sum(-1)
+                    expected_box_loss = (
+                        box_distances.unflatten(1, (num_query_groups, config.num_queries)).amin(-1).mean()
+                    )
+                    torch.testing.assert_close(outputs.loss_dict["loss_bbox"], expected_box_loss)
 
     @unittest.skip(reason="RTDetr does not use inputs_embeds")
     def test_inputs_embeds(self):
