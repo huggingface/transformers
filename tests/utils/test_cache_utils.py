@@ -436,14 +436,15 @@ class CacheTest(unittest.TestCase):
             for length in chunks:
                 chunk = input_ids[:, start : start + length]
                 attention_mask = torch.ones(1, start + length, dtype=torch.long, device=torch_device)
-                # Flex is stupid and tries to auto compile internally the flex_attention call even though disable_compile=True
-                if attn_implementation == "flex_attention":
-                    with torch.compiler.set_stance("force_eager"):
+                with torch.no_grad():
+                    # Flex is stupid and tries to auto compile internally the flex_attention call even though disable_compile=True
+                    if attn_implementation == "flex_attention":
+                        with torch.compiler.set_stance("force_eager"):
+                            logits = model(chunk, attention_mask=attention_mask, cache=static_cache).logits
+                            expected = model(chunk, attention_mask=attention_mask, cache=dynamic_cache).logits
+                    else:
                         logits = model(chunk, attention_mask=attention_mask, cache=static_cache).logits
                         expected = model(chunk, attention_mask=attention_mask, cache=dynamic_cache).logits
-                else:
-                    logits = model(chunk, attention_mask=attention_mask, cache=static_cache).logits
-                    expected = model(chunk, attention_mask=attention_mask, cache=dynamic_cache).logits
                 torch.testing.assert_close(logits, expected, msg=f"chunks {chunks}, start {start}")
                 start += length
 
