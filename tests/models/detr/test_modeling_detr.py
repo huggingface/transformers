@@ -424,6 +424,29 @@ class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
             self.assertIsNotNone(outputs.auxiliary_outputs)
             self.assertEqual(len(outputs.auxiliary_outputs), self.model_tester.num_hidden_layers - 1)
 
+    def test_auxiliary_loss_does_not_change_outputs(self):
+        # `auxiliary_loss` should only add intermediate outputs, not change the final predictions
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model_class = self.all_model_classes[1]
+        model = model_class(config).to(torch_device).eval()
+        # non-trivial LayerNorm weights, as in pretrained checkpoints (LayerNorm is idempotent at init)
+        with torch.no_grad():
+            for module in model.modules():
+                if isinstance(module, torch.nn.LayerNorm):
+                    module.weight.uniform_(0.5, 1.5)
+                    module.bias.normal_(std=0.1)
+
+        config_aux = copy.deepcopy(config)
+        config_aux.auxiliary_loss = True
+        model_aux = model_class(config_aux).to(torch_device).eval()
+        model_aux.load_state_dict(model.state_dict())
+
+        with torch.no_grad():
+            logits = model(**inputs_dict).logits
+            logits_aux = model_aux(**inputs_dict).logits
+
+        torch.testing.assert_close(logits_aux, logits)
+
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
 
