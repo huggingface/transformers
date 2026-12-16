@@ -40,7 +40,7 @@ from transformers.testing_utils import (
     require_kernels,
     require_torch,
     require_torch_accelerator,
-    require_torch_multi_accelerator,
+    require_torch_n_accelerators,
     slow,
     torch_device,
 )
@@ -509,7 +509,7 @@ if __name__ == "__main__":
     @parameterized.expand(PARAMETERS)
     # `run_distributed_test` launches `torchrun --nproc_per_node=NUM_GPUS` with `tp_size=WORLD_SIZE`: with a single
     # device there is nothing to shard, so the full model lands on one accelerator and in host RAM.
-    @require_torch_multi_accelerator
+    @require_torch_n_accelerators(2)
     def test_model_outputs_distributed(self, quantized, model, kernels, attn_impl, mode):
         if torch_device == "cpu":
             self.skipTest("Skip TP on CPU until verified.")

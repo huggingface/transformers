@@ -75,6 +75,36 @@ class GetCiCpuMemoryBudgetTest(unittest.TestCase):
             self.assertIsNone(get_ci_cpu_memory_budget_gib())
 
 
+class BackendAddressableDeviceCountTest(unittest.TestCase):
+    """torch_tpu counts every visible chip, but a process can use only one of them."""
+
+    def test_is_the_device_count_off_tpu(self):
+        with patch.object(testing_utils, "backend_device_count", return_value=4):
+            self.assertEqual(testing_utils.backend_addressable_device_count("cuda"), 4)
+
+    def test_is_one_chip_on_tpu(self):
+        with patch.object(testing_utils, "backend_device_count", return_value=4):
+            self.assertEqual(testing_utils.backend_addressable_device_count("tpu"), 1)
+
+    @require_torch
+    def test_multi_accelerator_tests_are_skipped_on_tpu(self):
+        with (
+            patch.object(testing_utils, "torch_device", "tpu"),
+            patch.object(testing_utils, "backend_device_count", return_value=4),
+        ):
+            test = testing_utils.require_torch_multi_accelerator(lambda: None)
+        self.assertTrue(getattr(test, "__unittest_skip__", False))
+
+    @require_torch
+    def test_tests_with_a_process_per_chip_run_on_tpu(self):
+        with (
+            patch.object(testing_utils, "torch_device", "tpu"),
+            patch.object(testing_utils, "backend_device_count", return_value=4),
+        ):
+            test = testing_utils.require_torch_n_accelerators(2)(lambda: None)
+        self.assertFalse(getattr(test, "__unittest_skip__", False))
+
+
 class GetCpuRamTotalTest(unittest.TestCase):
     """
     The guard has to hold both inside a pod (where physical RAM reports the whole node) and on a bare runner
