@@ -799,6 +799,7 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         return_offsets_mapping: bool = False,
         return_length: bool = False,
         verbose: bool = True,
+        special_ids: set[int] | None = None,
     ) -> tuple[dict[str, Any], list[EncodingFast]]:
         """
         Convert the encoding representation (from low-level HuggingFace tokenizer output) to a python Dict and a list
@@ -819,6 +820,9 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         else:
             encodings = [encoding]
 
+        if return_special_tokens_mask and special_ids is None:
+            special_ids = self._get_non_unk_special_ids()
+
         encoding_dict = defaultdict(list)
         for e in encodings:
             encoding_dict["input_ids"].append(e.ids)
@@ -828,7 +832,9 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             if return_attention_mask:
                 encoding_dict["attention_mask"].append(e.attention_mask)
             if return_special_tokens_mask:
-                encoding_dict["special_tokens_mask"].append(e.special_tokens_mask)
+                encoding_dict["special_tokens_mask"].append(
+                    self._merge_special_tokens_mask(e.ids, e.special_tokens_mask, special_ids=special_ids)
+                )
             if return_offsets_mapping:
                 encoding_dict["offset_mapping"].append(e.offsets)
             if return_length:
@@ -1111,6 +1117,7 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         )
 
         # Convert encodings to BatchEncoding format
+        special_ids = self._get_non_unk_special_ids() if return_special_tokens_mask else None
         tokens_and_encodings = [
             self._convert_encoding(
                 encoding=encoding,
@@ -1121,6 +1128,7 @@ class TokenizersBackend(PreTrainedTokenizerBase):
                 return_offsets_mapping=return_offsets_mapping,
                 return_length=return_length,
                 verbose=verbose,
+                special_ids=special_ids,
             )
             for encoding in encodings
         ]

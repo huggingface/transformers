@@ -2944,3 +2944,131 @@ class SentencePieceBackendCommonTest(unittest.TestCase, SentencePieceBackendTest
                 # Check that the two tokenizers are identical
                 self.assertEqual(tokenizer_cached.get_vocab(), tokenizer_local.get_vocab())
                 self.assertEqual(tokenizer_cached.all_special_tokens, tokenizer_local.all_special_tokens)
+
+
+class _DummyPythonTokenizer(PreTrainedTokenizer):
+    """Minimal pure-Python tokenizer for testing `PythonBackend` `special_tokens_mask` handling."""
+
+    def __init__(self, vocab, special_tokens_pattern="none", **kwargs):
+        self._vocab = dict(vocab)
+        self._id_to_token = {v: k for k, v in self._vocab.items()}
+        super().__init__(
+            unk_token="[UNK]",
+            cls_token="[CLS]",
+            sep_token="[SEP]",
+            pad_token="[PAD]",
+            special_tokens_pattern=special_tokens_pattern,
+            **kwargs,
+        )
+
+    @property
+    def vocab_size(self):
+        return len(self._vocab)
+
+    def get_vocab(self):
+        return dict(self._vocab, **self.added_tokens_encoder)
+
+    def _tokenize(self, text):
+        return text.split()
+
+    def _convert_token_to_id(self, token):
+        return self._vocab.get(token, self._vocab[self.unk_token])
+
+    def _convert_id_to_token(self, index):
+        return self._id_to_token.get(index, self.unk_token)
+
+
+class AddedSpecialTokensMaskTest(unittest.TestCase):
+    @require_tokenizers
+    def test_tokenizers_backend_added_special_tokens_mask(self):
+        from transformers import OpenAIGPTTokenizer
+
+        # 1. Tokenizer without a post-processor template (issue #7951)
+        gpt_vocab = {"<unk>": 0, "state</w>": 1, "your</w>": 2, "name</w>": 3, "doctor</w>": 4}
+        gpt_tok = OpenAIGPTTokenizer(vocab=gpt_vocab, merges=[])
+        gpt_tok.add_special_tokens({"bos_token": "<bos>", "sep_token": "<sep>", "eos_token": "<eos>"})
+        gpt_tok.add_tokens(["<ctrl>"], special_tokens=True)
+        gpt_tok.add_tokens(["normal</w>"], special_tokens=False)
+
+        enc = gpt_tok("<bos> state <ctrl> normal</w> oovword <sep> doctor <eos>", return_special_tokens_mask=True)
+        tokens = gpt_tok.convert_ids_to_tokens(enc["input_ids"])
+        self.assertIn("<unk>", tokens)
+        expected = [1 if t in {"<bos>", "<ctrl>", "<sep>", "<eos>"} else 0 for t in tokens]
+        self.assertEqual(enc["special_tokens_mask"], expected)
+
+        enc_no_sp = gpt_tok("<bos> <sep> <eos>", add_special_tokens=False, return_special_tokens_mask=True)
+        self.assertEqual(enc_no_sp["special_tokens_mask"], [1, 1, 1])
+
+        # Batched with padding (different lengths so pad_token gets mask=1)
+        gpt_tok.add_special_tokens({"pad_token": "<pad>"})
+        batched = gpt_tok(["<bos> <sep> <eos>", "<bos> <eos>"], padding=True, return_special_tokens_mask=True)
+        self.assertEqual(batched["special_tokens_mask"], [[1, 1, 1], [1, 1, 1]])
+
+        # 2. Tokenizer with a [CLS]/[SEP] post-processor template
+        bert_vocab = {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "[MASK]": 4, "hello": 5, "world": 6}
+        bert_tok = BertTokenizer(vocab=bert_vocab)
+        bert_tok.add_special_tokens({"additional_special_tokens": ["<special>"]})
+        bert_tok.add_tokens(["<ctrl>"], special_tokens=True)
+        bert_tok.add_tokens(["normal"], special_tokens=False)
+
+        benc = bert_tok("hello <special> <ctrl> normal oovword world", return_special_tokens_mask=True)
+        self.assertEqual(benc["special_tokens_mask"], [1, 0, 1, 1, 0, 0, 0, 1])
+
+        benc_pair = bert_tok("hello <special>", "<ctrl> world", return_special_tokens_mask=True)
+        self.assertEqual(benc_pair["special_tokens_mask"], [1, 0, 1, 1, 1, 0, 1])
+
+        benc_no_sp = bert_tok("hello <special> oovword", add_special_tokens=False, return_special_tokens_mask=True)
+        self.assertEqual(benc_no_sp["special_tokens_mask"], [0, 1, 0])
+
+    def test_python_backend_added_special_tokens_mask(self):
+        from transformers.models.bert.tokenization_bert_legacy import BertTokenizerLegacy
+
+        vocab = {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "hello": 4, "world": 5}
+        for pattern, expected_with_sp in [
+            ("none", [0, 1, 1, 0, 0, 0]),
+            ("cls_sep", [1, 0, 1, 1, 0, 0, 0, 1]),
+        ]:
+            tok = _DummyPythonTokenizer(vocab, special_tokens_pattern=pattern)
+            tok.add_special_tokens({"bos_token": "<bos>"})
+            tok.add_tokens(["<ctrl>"], special_tokens=True)
+            tok.add_tokens(["normal"], special_tokens=False)
+
+            enc = tok("hello <bos> <ctrl> normal oovword world", return_special_tokens_mask=True)
+            self.assertEqual(enc["special_tokens_mask"], expected_with_sp)
+
+            enc_no_sp = tok("hello <bos> oovword", add_special_tokens=False, return_special_tokens_mask=True)
+            self.assertEqual(enc_no_sp["special_tokens_mask"], [0, 1, 0])
+
+            raw_ids = tok.encode("hello <bos> oovword", add_special_tokens=False)
+            direct_mask = tok.get_special_tokens_mask(raw_ids)
+            expected_direct = [1, 0, 1, 0, 1] if pattern == "cls_sep" else [0, 1, 0]
+            self.assertEqual(direct_mask, expected_direct)
+
+        # Subclass overriding get_special_tokens_mask (BertTokenizerLegacy)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vocab_file = os.path.join(tmpdir, "vocab.txt")
+            with open(vocab_file, "w", encoding="utf-8") as f:
+                f.write("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nhello\nworld\n")
+            legacy = BertTokenizerLegacy(vocab_file)
+            legacy.add_special_tokens({"additional_special_tokens": ["<special>"]})
+            legacy.add_tokens(["<ctrl>"], special_tokens=True)
+            legacy.add_tokens(["normal"], special_tokens=False)
+
+            lenc = legacy("hello <special> <ctrl> normal oovword world", return_special_tokens_mask=True)
+            self.assertEqual(lenc["special_tokens_mask"], [1, 0, 1, 1, 0, 0, 0, 1])
+
+            lenc_no_sp = legacy("hello <special> world", add_special_tokens=False, return_special_tokens_mask=True)
+            self.assertEqual(lenc_no_sp["special_tokens_mask"], [0, 1, 0])
+
+    def test_wav2vec2_word_delimiter_not_marked_as_special(self):
+        from transformers import Wav2Vec2CTCTokenizer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vocab_file = os.path.join(tmpdir, "vocab.json")
+            with open(vocab_file, "w", encoding="utf-8") as f:
+                json.dump({"<pad>": 0, "<s>": 1, "</s>": 2, "<unk>": 3, "|": 4, "a": 5, "b": 6}, f)
+            tok = Wav2Vec2CTCTokenizer(vocab_file)
+            tok.add_special_tokens({"additional_special_tokens": ["<sp>"]})
+            enc = tok("a b <sp>", return_special_tokens_mask=True)
+            # "a", "|", "b", "|", "<sp>" -> only <sp> is marked 1
+            self.assertEqual(enc["special_tokens_mask"], [0, 0, 0, 0, 1])

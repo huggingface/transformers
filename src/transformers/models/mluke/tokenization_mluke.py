@@ -1291,10 +1291,8 @@ class MLukeTokenizer(TokenizersBackend):
         if return_token_type_ids:
             encoded_inputs["token_type_ids"] = token_type_ids
         if return_special_tokens_mask:
-            if add_special_tokens:
-                encoded_inputs["special_tokens_mask"] = self.get_special_tokens_mask(ids, pair_ids)
-            else:
-                encoded_inputs["special_tokens_mask"] = [0] * len(sequence)
+            mask = self.get_special_tokens_mask(ids, pair_ids) if add_special_tokens else None
+            encoded_inputs["special_tokens_mask"] = self._merge_special_tokens_mask(sequence, mask)
 
         # Set max entity length
         if not max_entity_length:
