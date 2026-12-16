@@ -32,7 +32,7 @@ from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
+from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast, MultimodalCausalLMOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -645,7 +645,7 @@ class Qwen3TTSCodePredictorOutputWithPast(CausalLMOutputWithPast):
 
 @auto_docstring
 @dataclass
-class Qwen3TTSCausalLMOutputWithPast(CausalLMOutputWithPast):
+class Qwen3TTSCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     r"""
     talker_loss (`torch.FloatTensor`, *optional*):
         Causal first-codebook loss, including codec EOS for supervised examples.
@@ -1162,7 +1162,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         input_features: torch.FloatTensor | None = None,
         feature_attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> CausalLMOutputWithPast:
+    ) -> Qwen3TTSCausalLMOutputWithPast:
         r"""
         input_ids (`torch.LongTensor` of shape `(batch_size, text_length)`, *optional*):
             Formatted text prompts, including the three-token role prefix and five-token suffix, when `audio_codes`

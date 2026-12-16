@@ -23,7 +23,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...generation import GenerationMixin
-from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
+from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast, MultimodalCausalLMOutputWithPast
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
 from ...utils.import_utils import is_torchdynamo_compiling
@@ -296,7 +296,7 @@ class Qwen3TTSCodePredictorOutputWithPast(CausalLMOutputWithPast):
 
 @auto_docstring
 @dataclass
-class Qwen3TTSCausalLMOutputWithPast(CausalLMOutputWithPast):
+class Qwen3TTSCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     r"""
     talker_loss (`torch.FloatTensor`, *optional*):
         Causal first-codebook loss, including codec EOS for supervised examples.
@@ -741,7 +741,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         input_features: torch.FloatTensor | None = None,
         feature_attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> CausalLMOutputWithPast:
+    ) -> Qwen3TTSCausalLMOutputWithPast:
         r"""
         input_ids (`torch.LongTensor` of shape `(batch_size, text_length)`, *optional*):
             Formatted text prompts, including the three-token role prefix and five-token suffix, when `audio_codes`
