@@ -36,9 +36,9 @@ import soundfile as sf
 from huggingface_hub import hf_hub_download
 from transformers import AutoFeatureExtractor, AutoModel
 
-model_id, revision = "m-a-p/YuE2-Vae", "9a63959a7e34304bd31ef7bf9940ba03ee978c51"
-model = AutoModel.from_pretrained(model_id, revision=revision, device_map="auto")
-feature_extractor = AutoFeatureExtractor.from_pretrained(model_id, revision=revision)
+model_id = "m-a-p/YuE2-Vae"
+model = AutoModel.from_pretrained(model_id, device_map="auto")
+feature_extractor = AutoFeatureExtractor.from_pretrained(model_id)
 sampling_rate = feature_extractor.sampling_rate  # 48 kHz
 
 # 2 seconds of a stereo song, from 1 minute in
@@ -63,9 +63,9 @@ import torch
 from huggingface_hub import hf_hub_download
 from transformers import AutoFeatureExtractor, AutoModel
 
-model_id, revision = "m-a-p/YuE2-Vae", "9a63959a7e34304bd31ef7bf9940ba03ee978c51"
-model = AutoModel.from_pretrained(model_id, revision=revision, device_map="auto")
-feature_extractor = AutoFeatureExtractor.from_pretrained(model_id, revision=revision)
+model_id = "m-a-p/YuE2-Vae"
+model = AutoModel.from_pretrained(model_id, device_map="auto")
+feature_extractor = AutoFeatureExtractor.from_pretrained(model_id)
 sampling_rate = feature_extractor.sampling_rate  # 48 kHz
 
 # 4 consecutive excerpts of 10 seconds of a stereo song, from 1 minute in
