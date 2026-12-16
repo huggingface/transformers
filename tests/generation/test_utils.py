@@ -4391,7 +4391,8 @@ class GenerationIntegrationTests(unittest.TestCase):
         with CaptureLogger(logger) as cl:
             model.generate(input_ids, max_new_tokens=5, min_new_tokens=2)
             model.generate(input_ids, generation_config=GenerationConfig(max_new_tokens=5, min_new_tokens=2))
-        self.assertNotIn("seem to have been set", cl.out)
+        self.assertNotIn("Both `max_new_tokens` (=5) and `max_length`", cl.out)
+        self.assertNotIn("Both `min_new_tokens` (=2) and `min_length`", cl.out)
 
         # Lengths set by the user do
         with CaptureLogger(logger) as cl:
