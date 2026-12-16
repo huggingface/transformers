@@ -30,19 +30,26 @@ def _set_aux_loss(outputs_class, outputs_coord):
     return [{"logits": a, "pred_boxes": b} for a, b in zip(outputs_class, outputs_coord)]
 
 
-def _set_aux_loss2(
-    outputs_class, outputs_coord, outputs_corners, outputs_ref, teacher_corners=None, teacher_logits=None
-):
+def _build_auxiliary_outputs_with_corners(
+    logits: torch.Tensor,
+    boxes: torch.Tensor,
+    predicted_corners: torch.Tensor,
+    reference_points: torch.Tensor,
+    teacher_corners: torch.Tensor | None = None,
+    teacher_logits: torch.Tensor | None = None,
+) -> list[dict[str, torch.Tensor | None]]:
     return [
         {
-            "logits": a,
-            "pred_boxes": b,
-            "pred_corners": c,
-            "ref_points": d,
+            "logits": layer_logits,
+            "pred_boxes": layer_boxes,
+            "pred_corners": layer_corners,
+            "ref_points": layer_reference_points,
             "teacher_corners": teacher_corners,
             "teacher_logits": teacher_logits,
         }
-        for a, b, c, d in zip(outputs_class, outputs_coord, outputs_corners, outputs_ref)
+        for layer_logits, layer_boxes, layer_corners, layer_reference_points in zip(
+            logits, boxes, predicted_corners, reference_points
+        )
     ]
 
 
@@ -250,10 +257,14 @@ class DFineLoss(RTDetrLoss):
                 avg_factor=num_boxes,
             )
 
+            if "teacher_corners" not in outputs:
+                return losses
+
             pred_corners = outputs["pred_corners"].reshape(-1, (self.max_num_bins + 1))
             target_corners = outputs["teacher_corners"].reshape(-1, (self.max_num_bins + 1))
             if torch.equal(pred_corners, target_corners):
-                losses["loss_ddf"] = pred_corners.sum() * 0
+                # Summing the logits in float16 can overflow before multiplying by zero.
+                losses["loss_ddf"] = pred_corners.sum(dtype=torch.float32) * 0
             else:
                 weight_targets_local = outputs["teacher_logits"].sigmoid().max(dim=-1)[0]
                 mask = torch.zeros_like(weight_targets_local, dtype=torch.bool)
@@ -318,54 +329,62 @@ def DFineForObjectDetectionLoss(
     criterion = DFineLoss(config)
     criterion.to(device)
     if denoising_meta_values is not None:
-        # Drop denoising queries and calculate loss only over normal queries.
-        # See https://github.com/huggingface/transformers/pull/48528
-        _, logits = torch.split(logits, denoising_meta_values["dn_num_split"], dim=1)
-        _, pred_boxes = torch.split(pred_boxes, denoising_meta_values["dn_num_split"], dim=1)
-    # Second: compute the losses, based on outputs and labels
-    outputs_loss = {}
-    outputs_loss["logits"] = logits
-    outputs_loss["pred_boxes"] = pred_boxes.clamp(min=0, max=1)
+        query_split_sizes = denoising_meta_values["dn_num_split"]
+        _, logits = torch.split(logits, query_split_sizes, dim=1)
+        _, pred_boxes = torch.split(pred_boxes, query_split_sizes, dim=1)
+        denoising_predicted_corners, predicted_corners = torch.split(predicted_corners, query_split_sizes, dim=2)
+        denoising_reference_points, initial_reference_points = torch.split(
+            initial_reference_points, query_split_sizes, dim=2
+        )
+
+    outputs_loss = {
+        "logits": logits,
+        "pred_boxes": pred_boxes.clamp(min=0, max=1),
+        "pred_corners": predicted_corners[:, -1],
+        "ref_points": initial_reference_points[:, -1],
+    }
     auxiliary_outputs = None
     if config.auxiliary_loss:
+        outputs_coord = outputs_coord.clamp(min=0, max=1)
         if denoising_meta_values is not None:
-            dn_out_coord, normal_out_coord = torch.split(
-                outputs_coord.clamp(min=0, max=1), denoising_meta_values["dn_num_split"], dim=2
-            )
-            dn_out_class, normal_out_class = torch.split(outputs_class, denoising_meta_values["dn_num_split"], dim=2)
-            dn_out_corners, out_corners = torch.split(predicted_corners, denoising_meta_values["dn_num_split"], dim=2)
-            dn_out_refs, out_refs = torch.split(initial_reference_points, denoising_meta_values["dn_num_split"], dim=2)
-        else:
-            normal_out_coord = outputs_coord.clamp(min=0, max=1)
-            normal_out_class = outputs_class
-            out_corners = predicted_corners
-            out_refs = initial_reference_points
+            denoising_logits, outputs_class = torch.split(outputs_class, query_split_sizes, dim=2)
+            denoising_boxes, outputs_coord = torch.split(outputs_coord, query_split_sizes, dim=2)
 
-        if config.auxiliary_loss:
-            auxiliary_outputs = _set_aux_loss2(
-                normal_out_class[:, :-1].transpose(0, 1),
-                normal_out_coord[:, :-1].transpose(0, 1),
-                out_corners[:, :-1].transpose(0, 1),
-                out_refs[:, :-1].transpose(0, 1),
-                out_corners[:, -1],
-                normal_out_class[:, -1],
-            )
-            outputs_loss["auxiliary_outputs"] = auxiliary_outputs
-            outputs_loss["auxiliary_outputs"].extend(
-                _set_aux_loss([enc_topk_logits], [enc_topk_bboxes.clamp(min=0, max=1)])
-            )
+        # The decoder can prepend an initial box prediction without a corner distribution.
+        num_layers = predicted_corners.shape[1]
+        layer_split_sizes = [outputs_class.shape[1] - num_layers, num_layers]
+        initial_logits, outputs_class = torch.split(outputs_class, layer_split_sizes, dim=1)
+        initial_boxes, outputs_coord = torch.split(outputs_coord, layer_split_sizes, dim=1)
 
-            if denoising_meta_values is not None:
-                dn_auxiliary_outputs = _set_aux_loss2(
-                    dn_out_class.transpose(0, 1),
-                    dn_out_coord.transpose(0, 1),
-                    dn_out_corners.transpose(0, 1),
-                    dn_out_refs.transpose(0, 1),
-                    dn_out_corners[:, -1],
-                    dn_out_class[:, -1],
-                )
-                outputs_loss["dn_auxiliary_outputs"] = dn_auxiliary_outputs
-                outputs_loss["denoising_meta_values"] = denoising_meta_values
+        auxiliary_outputs = _build_auxiliary_outputs_with_corners(
+            outputs_class[:, :-1].transpose(0, 1),
+            outputs_coord[:, :-1].transpose(0, 1),
+            predicted_corners[:, :-1].transpose(0, 1),
+            initial_reference_points[:, :-1].transpose(0, 1),
+            predicted_corners[:, -1],
+            outputs_class[:, -1],
+        )
+        auxiliary_outputs.extend(_set_aux_loss(initial_logits.transpose(0, 1), initial_boxes.transpose(0, 1)))
+        auxiliary_outputs.extend(_set_aux_loss([enc_topk_logits], [enc_topk_bboxes.clamp(min=0, max=1)]))
+        outputs_loss["auxiliary_outputs"] = auxiliary_outputs
+
+        if denoising_meta_values is not None:
+            denoising_initial_logits, denoising_logits = torch.split(denoising_logits, layer_split_sizes, dim=1)
+            denoising_initial_boxes, denoising_boxes = torch.split(denoising_boxes, layer_split_sizes, dim=1)
+
+            denoising_auxiliary_outputs = _build_auxiliary_outputs_with_corners(
+                denoising_logits.transpose(0, 1),
+                denoising_boxes.transpose(0, 1),
+                denoising_predicted_corners.transpose(0, 1),
+                denoising_reference_points.transpose(0, 1),
+                denoising_predicted_corners[:, -1],
+                denoising_logits[:, -1],
+            )
+            denoising_auxiliary_outputs.extend(
+                _set_aux_loss(denoising_initial_logits.transpose(0, 1), denoising_initial_boxes.transpose(0, 1))
+            )
+            outputs_loss["dn_auxiliary_outputs"] = denoising_auxiliary_outputs
+            outputs_loss["denoising_meta_values"] = denoising_meta_values
 
     loss_dict = criterion(outputs_loss, labels)
 

@@ -32,6 +32,7 @@ from transformers import (
 from transformers.testing_utils import (
     require_torch,
     require_torch_accelerator,
+    require_torch_fp16,
     require_vision,
     slow,
     torch_device,
@@ -651,6 +652,32 @@ class DFineModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin)
             any("dn_" in k for k in outputs.loss_dict), "Denoising losses should not be present when num_denoising=0"
         )
 
+    @require_torch_fp16
+    def test_decoder_losses_with_denoising(self):
+        config, pixel_values, _, labels = self.model_tester.prepare_config_and_inputs()
+        config.num_denoising = 10
+        model = DFineForObjectDetection(config).to(torch_device).train()
+        with torch.no_grad():
+            model.model.decoder.bbox_embed[0].layers[-1].bias[0] = 2
+            # Shift the logits to overflow the fp16 sum without changing the distribution.
+            model.model.decoder.bbox_embed[-1].layers[-1].bias.fill_(-10)
+
+        with torch.autocast(device_type=torch_device, dtype=torch.float16):
+            outputs = model(pixel_values=pixel_values, labels=labels)
+
+        self.assertTrue(outputs.loss.isfinite())
+        self.assertEqual(outputs.loss_dict[f"loss_ddf_dn_{config.decoder_layers - 1}"].item(), 0)
+        self.assertIn("loss_fgl", outputs.loss_dict)
+        num_denoising_queries = outputs.denoising_meta_values["dn_num_split"][0]
+        torch.testing.assert_close(
+            outputs.auxiliary_outputs[0]["pred_boxes"],
+            outputs.intermediate_reference_points[:, 1, num_denoising_queries:].clamp(0, 1),
+        )
+        for suffix in (f"aux_{config.decoder_layers - 1}", f"dn_{config.decoder_layers}"):
+            self.assertIn(f"loss_vfl_{suffix}", outputs.loss_dict)
+            self.assertIn(f"loss_bbox_{suffix}", outputs.loss_dict)
+            self.assertNotIn(f"loss_fgl_{suffix}", outputs.loss_dict)
+
     def test_main_loss_excludes_denoising_queries(self):
         """The main loss must only see the normal queries, not the denoising ones.
         See https://github.com/huggingface/transformers/pull/48528
@@ -680,10 +707,12 @@ class DFineModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin)
             {
                 "logits": outputs.logits[:, num_denoising_queries:],
                 "pred_boxes": outputs.pred_boxes[:, num_denoising_queries:],
+                "pred_corners": outputs.intermediate_predicted_corners[:, -1, num_denoising_queries:],
+                "ref_points": outputs.initial_reference_points[:, -1, num_denoising_queries:],
             },
             inputs_dict["labels"],
         )
-        for key in ("loss_vfl", "loss_bbox", "loss_giou"):
+        for key in ("loss_vfl", "loss_bbox", "loss_giou", "loss_fgl"):
             torch.testing.assert_close(outputs.loss_dict[key], reference[key])
 
     @parameterized.expand(["float32", "float16", "bfloat16"])

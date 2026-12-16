@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from ..utils import is_vision_available
-from .loss_d_fine import DFineLoss, _set_aux_loss, _set_aux_loss2
+from .loss_d_fine import DFineLoss, _build_auxiliary_outputs_with_corners, _set_aux_loss
 from .loss_for_object_detection import box_iou
 
 
@@ -229,7 +229,7 @@ def Deimv2ForObjectDetectionLoss(
             out_corners = predicted_corners
             out_refs = initial_reference_points
 
-        auxiliary_outputs = _set_aux_loss2(
+        auxiliary_outputs = _build_auxiliary_outputs_with_corners(
             normal_out_class[:, :-1].transpose(0, 1),
             normal_out_coord[:, :-1].transpose(0, 1),
             out_corners[:, :-1].transpose(0, 1),
@@ -244,7 +244,7 @@ def Deimv2ForObjectDetectionLoss(
         )
 
         if denoising_meta_values is not None:
-            dn_auxiliary_outputs = _set_aux_loss2(
+            dn_auxiliary_outputs = _build_auxiliary_outputs_with_corners(
                 dn_out_class.transpose(0, 1),
                 dn_out_coord.transpose(0, 1),
                 dn_out_corners.transpose(0, 1),
