@@ -300,12 +300,18 @@ class CacheTest(unittest.TestCase):
         if backend == "fp8":
             self.assertLess(layer._quantized_keys[1].item(), calibrated_scale.item())
 
-    def test_fp8_quantized_layer(self):
+    @parameterized.expand(["float32", "float16", "bfloat16"])
+    def test_fp8_quantized_layer(self, dtype):
         """Tests that `Fp8QuantizedLayer` appends new tokens using the scale calibrated on the first `update`."""
         layer = Fp8QuantizedLayer()
 
         # As in the attention layer, the states come out of a transpose, so they are not contiguous
-        keys, values = torch.randn(1, 5, 2, 8).transpose(1, 2), torch.randn(1, 5, 2, 8).transpose(1, 2)
+        device = "cuda" if torch_device == "cuda" else "cpu"
+        keys = torch.linspace(-1, 1, 80, device=device, dtype=getattr(torch, dtype)).view(1, 5, 2, 8).transpose(1, 2)
+        if dtype == "float16":
+            # The FP32 scale is below the smallest positive FP16 value.
+            keys *= 2**-20
+        values = torch.randn_like(keys)
         layer.update(keys, values)
         quantized_keys, calibrated_scale = layer._quantized_keys
         self.assertEqual(quantized_keys.dtype, torch.float8_e4m3fn)
@@ -314,13 +320,23 @@ class CacheTest(unittest.TestCase):
 
         # Even states with a much larger amplitude do not change the scale, which is frozen after calibration
         prefill_amax = keys.abs().amax()
-        new_keys = torch.tensor([-2.0, 2.0]).repeat(4).expand(1, 2, 1, 8) * prefill_amax
-        cached_keys, _ = layer.update(new_keys, torch.randn_like(new_keys))
+        new_keys = keys.new_tensor([-2.0, 2.0]).repeat(4).expand(1, 2, 1, 8) * prefill_amax
+        with torch.no_grad():
+            cached_keys, _ = layer.update(new_keys, torch.randn_like(new_keys))
         self.assertEqual(cached_keys.shape, (1, 2, 6, 8))
         self.assertEqual(cached_keys.dtype, keys.dtype)
         _, scale = layer._quantized_keys
         self.assertTrue(torch.equal(scale, calibrated_scale))
-        torch.testing.assert_close(cached_keys[:, :, -1:], new_keys.sign() * prefill_amax)
+        prefix = (quantized_keys.float() * calibrated_scale).to(keys.dtype)
+        expected = torch.cat([prefix, new_keys.sign() * prefill_amax], dim=-2)
+
+        # With gradients enabled, the scale gradient is accumulated in FP32.
+        scale = calibrated_scale.requires_grad_()
+        decoded = layer._dequantize((quantized_keys, scale))
+        upstream = keys.sign() * 0.1
+        (grad,) = torch.autograd.grad(decoded, scale, upstream)
+        expected_grad = (quantized_keys.float() * upstream.float()).sum()
+        torch.testing.assert_close((cached_keys, grad), (expected, expected_grad), rtol=0, atol=0)
 
     def test_fp8_quantized_cache_rejects_group_wise_options(self):
         """Tests that the `fp8` backend, which quantizes per-tensor, does not silently drop the group-wise options."""

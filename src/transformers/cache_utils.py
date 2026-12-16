@@ -1253,6 +1253,10 @@ class Fp8QuantizedLayer(BaseQuantizedLayer):
 
     def _dequantize(self, qtensor):
         quant_tensor, scale = qtensor
+        if quant_tensor.is_cuda and self.keys.dtype in (torch.float16, torch.bfloat16) and not torch.is_grad_enabled():
+            # Every E4M3 value fits in FP16 and BF16. Keep the multiply in FP32 by giving the scale a dimension:
+            # a scalar scale would be rounded to the output dtype before the multiply.
+            return quant_tensor.to(self.keys.dtype).mul_(scale.view(1))
         return (quant_tensor.float() * scale).to(self.keys.dtype)
 
     def update(
