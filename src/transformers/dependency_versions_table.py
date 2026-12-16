@@ -10,7 +10,7 @@ deps = {
     "codecarbon": "codecarbon>=2.8.1",
     "datasets": "datasets>=2.15.0",
     "deepspeed": "deepspeed>=0.9.3",
-    "diffusers": "diffusers==0.35.2",
+    "diffusers": "diffusers>=0.35.2",
     "faiss-cpu": "faiss-cpu",
     "fastapi": "fastapi",
     "filelock": "filelock",
