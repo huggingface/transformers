@@ -681,24 +681,27 @@ def flash_attention_mask(
         attention_mask (`torch.Tensor`, optional):
             The 2D attention mask corresponding to padded tokens of shape (batch_size, number_of_seen_tokens+q_length)
     """
-    # A tensor offset (see `written_keys_only`) starts with unwritten slots while its window is not full
-    if isinstance(kv_offset, torch.Tensor):
-        positions = torch.arange(kv_length, device=kv_offset.device) + kv_offset
-        mask = (positions >= 0)[None, :].expand(batch_size, -1)
-        if attention_mask is not None:
-            mask = mask & attention_mask[:, positions.clamp(min=0)]
-        # Once the window is full and nothing is padded, flash can skip unpadding (its own check syncs anyway)
-        if not is_tracing(mask) and mask.all():
-            return None
-        return mask
     if attention_mask is not None:
-        # Here we need to slice from the right if using sliding or chunked (for full attention, this is equivalent to doing nothing)
+        # Here we need to slice from the right if using sliding or chunked (for full attention, this is a no-op)
         attention_mask = attention_mask[:, -kv_length:]
-        # We only return an actual mask if there is at least 1 padding token OR the mask length is different from the kv_length (it
-        # can only be smaller, if and only if we use a StaticCache, in which case we need a mask to properly slice k/v), otherwise we
-        # return `None` and use `is_causal` in FA2 (note that the attention_mask is of boolean dtype here)
-        if attention_mask.shape[1] == kv_length and attention_mask.all():
-            attention_mask = None
+
+    # In this case, StaticSlidingWindowLayer can return non-valid (negative) states on the left of the valid states instead of the right,
+    # so we need to mask them properly similar to if they were padding tokens
+    if isinstance(kv_offset, torch.Tensor) and q_length > 1:
+        positions = torch.arange(kv_length, device=kv_offset.device) + kv_offset
+        # Keep only the non-negative positions after adding the offset
+        position_mask = (positions >= 0)[None, :].expand(batch_size, -1)
+        # Combine with the padding mask
+        if attention_mask is not None:
+            # The padding mask can still be smaller here if the window is not full (it correspond to the right-most positions)
+            position_mask[:, -attention_mask.shape[1] :] &= attention_mask
+        attention_mask = position_mask
+
+    # We only return an actual mask if there is at least 1 padding token OR the mask length is different from the kv_length (it
+    # can only be smaller, if and only if we use a StaticCache, in which case we need a mask to properly slice k/v), otherwise we
+    # return `None` and use `is_causal` in FA2 (note that the attention_mask is of boolean dtype here)
+    if attention_mask is not None and attention_mask.shape[1] == kv_length and attention_mask.all():
+        return None
 
     return attention_mask
 
