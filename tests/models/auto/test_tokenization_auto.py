@@ -1107,6 +1107,8 @@ class NopConfig(PreTrainedConfig):
         "deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
         "naver-clova-ix/donut-base-finetuned-docvqa",
         "almanach/camembertv2-base",
+        "BAAI/bge-m3",
+        "meta-llama/Llama-Prompt-Guard-2-86M",
     ]
 
     @slow
