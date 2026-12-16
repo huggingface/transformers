@@ -347,6 +347,31 @@ class TokenizerUtilsTest(unittest.TestCase):
             PreTrainedTokenizerFast(tokenizer_file=os.path.join(tmpdirname, "tokenizer.json"))
 
     @require_tokenizers
+    def test_subclass_defined_outside_transformers_loads_tokenizer_json_as_is(self):
+        # Remote-code tokenizers subclass `PreTrainedTokenizerFast` with an `__init__` must load 
+        # `tokenizer.json` as-is, as in v4.
+        class CustomTokenizerFast(PreTrainedTokenizerFast):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+
+        backend = Tokenizer(tokenizers.models.BPE())
+        backend.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+        backend.decoder = tokenizers.decoders.ByteLevel()
+        trainer = tokenizers.trainers.BpeTrainer(
+            vocab_size=300, initial_alphabet=tokenizers.pre_tokenizers.ByteLevel.alphabet()
+        )
+        backend.train_from_iterator(["hello world"] * 10, trainer=trainer)
+
+        text = "hello world"
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            PreTrainedTokenizerFast(tokenizer_object=backend).save_pretrained(tmpdirname)
+            tokenizer = CustomTokenizerFast.from_pretrained(tmpdirname)
+
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        self.assertEqual(ids, backend.encode(text).ids)
+        self.assertEqual(tokenizer.decode(ids), text)
+
+    @require_tokenizers
     def test_model_input_names_not_shared_between_instances(self):
         tokenizer_1 = TokenizersBackend(tokenizer_object=Tokenizer(WordPiece(unk_token="[UNK]")))
         tokenizer_2 = TokenizersBackend(tokenizer_object=Tokenizer(WordPiece(unk_token="[UNK]")))
