@@ -667,21 +667,19 @@ def flash_attention_mask(
         attention_mask (`torch.Tensor`, optional):
             The 2D attention mask corresponding to padded tokens of shape (batch_size, number_of_seen_tokens+q_length)
     """
-    if attention_mask is not None:
+    # StaticSlidingWindowLayer gives one offset per key, so key `i` is at position `i + kv_offset[i]`, negative for the slots
+    # not written yet, so the padding mask is read at those positions
+    if isinstance(kv_offset, torch.Tensor):
+        positions = torch.arange(kv_length, device=kv_offset.device) + kv_offset
+        position_mask = (positions >= 0)[None, :].expand(batch_size, -1)
+        if attention_mask is not None:
+            # Note that we `clamp` here because we actually do not care about the values where positions < 0 since the result will be
+            # False anyway for them due to the position_mask
+            position_mask = position_mask & attention_mask[:, positions.clamp(min=0)]
+        attention_mask = position_mask
+    elif attention_mask is not None:
         # Here we need to slice from the right if using sliding or chunked (for full attention, this is a no-op)
         attention_mask = attention_mask[:, -kv_length:]
-
-    # In this case, StaticSlidingWindowLayer can return non-valid (negative) states on the left of the valid states instead of the right,
-    # so we need to mask them properly similar to if they were padding tokens
-    if isinstance(kv_offset, torch.Tensor) and q_length > 1:
-        positions = torch.arange(kv_length, device=kv_offset.device) + kv_offset
-        # Keep only the non-negative positions after adding the offset
-        position_mask = (positions >= 0)[None, :].expand(batch_size, -1)
-        # Combine with the padding mask
-        if attention_mask is not None:
-            # The padding mask can still be smaller here if the window is not full (it correspond to the right-most positions)
-            position_mask[:, -attention_mask.shape[1] :] &= attention_mask
-        attention_mask = position_mask
 
     # We only return an actual mask if there is at least 1 padding token OR the mask length is different from the kv_length (it
     # can only be smaller, if and only if we use a StaticCache, in which case we need a mask to properly slice k/v), otherwise we
