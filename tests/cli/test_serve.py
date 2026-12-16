@@ -1077,6 +1077,23 @@ class TestSystemOneDecisionConfig(unittest.TestCase):
         self.assertEqual(pipe.decision_config.chat_template, template)
 
     @require_torch
+    def test_loads_a_custom_decision_model_with_trust_remote_code(self):
+        from transformers import ByT5Tokenizer
+
+        with tempfile.TemporaryDirectory() as repo:
+            model = tiny_qwen2(ByT5Tokenizer())
+            model.save_pretrained(repo)
+            model.config.architectures = ["CustomForDecision"]
+            model.config.auto_map = {"AutoModelForDecision": "modeling_custom.CustomForDecision"}
+            model.config.save_pretrained(repo)
+            Path(repo, "modeling_custom.py").write_text(
+                "from transformers import Qwen2ForCausalLM\n\nclass CustomForDecision(Qwen2ForCausalLM):\n    pass\n",
+                encoding="utf-8",
+            )
+            loaded = ModelLoader(device="cpu", trust_remote_code=True)._load_model(canonical_model_id(repo))
+        self.assertEqual(type(loaded).__name__, "CustomForDecision")
+
+    @require_torch
     def test_loads_a_decision_checkpoint_as_the_pipeline_does(self):
         # A checkpoint shipping a decision head next to its weights is served by the decision model, not as a causal LM
         import torch
