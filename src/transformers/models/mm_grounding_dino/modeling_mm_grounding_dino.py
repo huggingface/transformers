@@ -1576,7 +1576,10 @@ class MMGroundingDinoDecoder(MMGroundingDinoPreTrainedModel):
                 reference_points = new_reference_points.detach()
 
             intermediate += (self.layer_norm(hidden_states),)
-            intermediate_reference_points += (reference_points,)
+            # look forward twice: the head computes the output boxes by refining the undetached boxes of the previous layer
+            intermediate_reference_points += (
+                (new_reference_points,) if self.bbox_embed is not None else (reference_points,)
+            )
 
             if output_attentions:
                 all_self_attns += (layer_outputs[1],)
