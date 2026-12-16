@@ -104,6 +104,12 @@ _DEFAULT_USER_MESSAGES = [
     "Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?",
     "Toulouse has twice as many sheep as Charleston. Charleston has 4 times as many sheep as Seattle. How many sheep do Toulouse, Charleston, and Seattle have together if Seattle has 20 sheep?",
 ]  # fmt: skip
+# Number of cache blocks for tests that do not test the cache sizing. A fixed number skips the sizing probe and keeps
+# the cache, and everything that grows with it (attention masks, warmup reads), the same size on every GPU. 32 blocks of
+# 256 tokens hold the requests of every test with room to spare.
+_TEST_NUM_BLOCKS = 32
+# With eager attention in float32, a batch of 8192 tokens peaks at 16.8 GB, so we use a little less to fit the A100
+_TEST_MAX_BATCH_TOKENS = 1024
 
 
 # Helper functions
@@ -712,14 +718,14 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         tokens = list(range(100, 110))
         allocate("src", 10)
         src_table = allocator.block_table["src"][:]
-        allocator.mark_complete_blocks("src", tokens, new_new_blocks=2)
+        allocator.mark_complete_blocks("src", tokens, new_new_blocks=2, hash_root=0)
         self.assertEqual(len(ledger.hash_to_block), 2)
         self.assertEqual(set(ledger.block_to_hash), set(src_table[:2]))
 
         # A request computing the same content is de-duplicated on the spot: it adopts the existing blocks, its
         # duplicates are freed immediately, and no new hash is registered
         allocate("dup", 10)
-        allocator.mark_complete_blocks("dup", tokens, new_new_blocks=2)
+        allocator.mark_complete_blocks("dup", tokens, new_new_blocks=2, hash_root=0)
         self.assertEqual(len(ledger.hash_to_block), 2)
         self.assertEqual(allocator.block_table["dup"][:2], src_table[:2])
         self.assertEqual(pool.count_free_blocks(0), 2)  # the two duplicate blocks were freed by the swap
@@ -729,7 +735,7 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
 
         def match_and_acquire(request_id: str, prompt: list[int]) -> int:
             """Mirrors PagedAttentionCache.search_prefix_match at the single-allocator level."""
-            matched_blocks = allocator.match_prefix_blocks(prompt)
+            matched_blocks = allocator.match_prefix_blocks(prompt, hash_root=0)
             prefix_len = len(matched_blocks) * allocator.tokens_per_page
             allocator.acquire_prefix_blocks(request_id, prefix_len, matched_blocks)
             return prefix_len
@@ -794,6 +800,29 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         # Blocks already free in the allocator's bucket count towards the fit
         pool.allocate_sector(0)
         self.assertEqual(cache.count_storable_requests([blocks_needed(4), blocks_needed(4)]), 2)
+
+    def test_reserve_cpu_blocks_with_fully_free_sector(self) -> None:
+        """Checks that reserving CPU blocks returns None, instead of raising, when the CPU pool is too small. The pool
+        has two sectors of 4 blocks. Allocator "a" owns one that is fully free, and allocator "b" owns one with no
+        free block left. To give "b" a new sector, the reservation releases the sector of "a", which also removes its
+        4 blocks from the free blocks of "a". These blocks must not still be counted for "a"."""
+        allocators = {
+            "a": SimpleNamespace(index=0, blocks_per_sector=4),
+            "b": SimpleNamespace(index=1, blocks_per_sector=4),
+        }
+        cpu_pool = CachePool(num_sectors=2, num_allocators=2, num_reserved_sectors=0)
+        for allocator in allocators.values():
+            cpu_pool.set_blocks_per_sector(allocator.index, allocator.blocks_per_sector)
+            cpu_pool.allocate_sector(allocator.index)
+        cpu_pool.get_free_blocks(allocators["b"].index, 4)
+
+        # Build a bare offloading manager exposing only what the reservation reads
+        manager = OffloadingManager.__new__(OffloadingManager)
+        manager.cache = SimpleNamespace(cache_allocators=allocators)
+        manager._cpu_pool = cpu_pool
+
+        # 4 blocks of "a" and 1 block of "b" need two sectors, and only one sector can be released
+        self.assertIsNone(manager._reserve_cpu_blocks({"a": 4, "b": 1}))
 
     @parameterized.expand(
         [
@@ -1405,6 +1434,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         dtype = "auto" if is_fa else torch.float32
         # Disable auto-switch to flash: if requested by the test, we keep SDPA or eager
         continuous_batching_config.auto_switch_to_flash = False
+        # Use a small fixed cache, unless the test sizes it itself
+        if continuous_batching_config.num_blocks is None:
+            continuous_batching_config.num_blocks = _TEST_NUM_BLOCKS
 
         # Prepare inputs
         paged_attn_implem = "paged|eager" if attn_implementation == "eager" else attn_implementation
@@ -1501,8 +1533,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             allow_block_sharing=allow_block_sharing,
             use_cuda_graph=use_cuda_graph,
             default_compile_level=0,
-            # With eager attention in float32, the sizing probe peaks at 16.8 GB at 8192 tokens (306 MB at 1024)
-            max_batch_tokens=1024,
+            max_batch_tokens=_TEST_MAX_BATCH_TOKENS,
         )
         self._test_continuous_batching_parity(
             model_id=model_id,
@@ -1521,8 +1552,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         continuous_batching_config = ContinuousBatchingConfig(
             use_cuda_graph=use_cuda_graph,
             default_compile_level=1,
-            # With eager attention in float32, the sizing probe peaks at 16.8 GB at 8192 tokens (306 MB at 1024)
-            max_batch_tokens=1024,
+            max_batch_tokens=_TEST_MAX_BATCH_TOKENS,
         )
         # Flash runs in bf16, where compile and padding can flip near-tied greedy picks: upcast the lm_head
         self._test_continuous_batching_parity(
@@ -1588,10 +1618,8 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     )
     @slow
     def test_continuous_batching_diverse_models(self, model_id: str, use_cuda_graph: bool, use_compile: bool) -> None:
-        # With the default `max_memory_percent` (0.9), the paged cache leaves too little memory for the warmup and the
-        # CUDA graph capture of gemma-2 on a 24GB GPU (A10)
         continuous_batching_config = ContinuousBatchingConfig(
-            use_cuda_graph=use_cuda_graph, default_compile_level=1 if use_compile else 0, max_memory_percent=0.7
+            use_cuda_graph=use_cuda_graph, default_compile_level=1 if use_compile else 0
         )
         self._test_continuous_batching_parity(
             model_id=model_id,
@@ -1800,6 +1828,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             use_async_batching=use_async_batching,
             return_logprobs=True,
             auto_switch_to_flash=False,
+            num_blocks=_TEST_NUM_BLOCKS,
         )
         cb_outputs = model.generate_batch(
             inputs=input_ids, generation_config=gen_config, continuous_batching_config=continuous_batching_config
@@ -2181,7 +2210,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             use_cuda_graph=use_cuda_graph,
             use_async_batching=use_async_batching,
             auto_switch_to_flash=False,
-            max_memory_percent=0.3,  # the cache is copied to host memory, keep it small
+            num_blocks=_TEST_NUM_BLOCKS,  # the cache is copied to host memory, keep it small
         )
 
         def generate(release: bool) -> list[list[int]]:
@@ -2216,6 +2245,55 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         model_id = "Qwen/Qwen2.5-0.5B-Instruct"
         input_msg = "What is the Transformers library known for?"
         return self._test_block_sharing(model_id, {"full_attention"}, input_msg)
+
+    def test_reset_prefix_cache_after_weight_update(self) -> None:
+        """After a weight update and a prefix cache reset, the same manager generates what a fresh manager generates
+        with the new weights, and the blocks cached before the reset are gone."""
+        tokenizer, model = get_tokenizer_and_model(
+            "Qwen/Qwen2.5-0.5B-Instruct", "sdpa", torch_device, dtype=torch.float32
+        )
+        model.generation_config.max_new_tokens = 8
+        model.generation_config.do_sample = False
+        model.generation_config.repetition_penalty = None
+        inputs = get_generation_inputs(
+            ["What is the Transformers library known for?"], tokenizer, for_continuous_batching=True
+        )[0]
+        self.assertGreaterEqual(len(inputs), 33, "the prompt must hold a complete block of 32 tokens")
+
+        def generate(manager) -> list[int]:
+            request_id = manager.add_request(inputs, max_new_tokens=8)
+            return next(manager.request_id_iter(request_id)).generated_tokens
+
+        def block_hashes(manager) -> set[int]:
+            return {
+                h for ca in manager.batch_processor.cache.cache_allocators.values() for h in ca.ledger.hash_to_block
+            }
+
+        cb_config = ContinuousBatchingConfig(page_size=32, auto_switch_to_flash=False, num_blocks=_TEST_NUM_BLOCKS)
+        with model.continuous_batching_context_manager(
+            generation_config=model.generation_config, continuous_batching_config=cb_config
+        ) as manager:
+            tokens_before_update = generate(manager)
+            hashes_before_update = block_hashes(manager)
+            self.assertGreater(len(hashes_before_update), 0)
+            with manager.pause(reset_prefix_cache=True):
+                with torch.no_grad():
+                    model.model.layers[0].self_attn.v_proj.weight.neg_()
+            # The reset applied as the pause ended, so the next pause already sees it
+            with manager.pause():
+                self.assertEqual(manager.batch_processor.cache.hash_root, 1)
+            tokens_after_update = generate(manager)
+            # The blocks cached before the reset were evicted, and the new request's blocks hash from a new root
+            hashes_after_update = block_hashes(manager)
+            self.assertGreater(len(hashes_after_update), 0)
+            self.assertTrue(hashes_after_update.isdisjoint(hashes_before_update))
+        self.assertNotEqual(tokens_after_update, tokens_before_update)
+
+        with model.continuous_batching_context_manager(
+            generation_config=model.generation_config, continuous_batching_config=cb_config
+        ) as manager:
+            expected_tokens = generate(manager)
+        self.assertEqual(tokens_after_update, expected_tokens)
 
     def test_block_sharing_with_hybrid_model(self) -> None:
         model_id = "google/gemma-3-1b-it"
@@ -2533,8 +2611,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             use_async_batching=use_async_batching,
             per_request_processors=True,
             return_logprobs=True,
-            q_padding_interval_size=16,  # allows for exact comparison between CB and regular generation
+            q_padding_lower_bound=16,  # allows for exact comparison between CB and regular generation
             auto_switch_to_flash=False,
+            num_blocks=_TEST_NUM_BLOCKS,
         )
         manager = model.init_continuous_batching(
             generation_config=generation_config,
@@ -3026,6 +3105,72 @@ def _tp_pause_generation_worker(
             )
 
 
+def _tp_reset_prefix_cache_worker(rank: int, model_id: str, attn_implementation: str) -> None:
+    """Loads `model_id` with `DistributedConfig(tp_size=...)` and generates the same prompt twice, with a prefix cache
+    reset asked by rank 0 only in between. Every rank must apply the reset before scheduling the second request: a rank
+    that kept its cached block would skip part of the prefill, and its forward pass would no longer match the
+    collectives of the other ranks. Rank 0 owns the cross-rank assertions."""
+    import time
+
+    import torch.distributed as dist
+
+    from transformers.distributed import DistributedConfig
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        attn_implementation=attn_implementation,
+        distributed_config=DistributedConfig(tp_size=int(os.environ["WORLD_SIZE"])),
+        dtype="auto",
+    ).eval()
+    chat = [{"role": "user", "content": _DEFAULT_USER_MESSAGES[1]}]
+    input_ids = tokenizer.apply_chat_template(chat, add_generation_prompt=True)
+    input_ids = input_ids if isinstance(input_ids, list) else input_ids["input_ids"]
+    assert len(input_ids) >= 33, "the prompt must hold a complete block of 32 tokens"
+
+    # A dedicated group for the test's own synchronization, see `_tp_pause_generation_worker`
+    sync_group = dist.new_group(backend="gloo")
+    manager = model.init_continuous_batching(
+        generation_config=GenerationConfig(do_sample=False, max_new_tokens=8),
+        continuous_batching_config=ContinuousBatchingConfig(
+            page_size=32, auto_switch_to_flash=False, num_blocks=_TEST_NUM_BLOCKS, cpu_group_timeout=120
+        ),
+    )
+    manager.logit_processor.clear()
+    manager.start()
+
+    def generate() -> list[int]:
+        # `add_request` only enqueues on the TP driver, and the request is then broadcast to every rank
+        manager.add_request(input_ids, max_new_tokens=8, streaming=False)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            result = manager.get_result(timeout=1.0)
+            if result is not None and result.is_finished():
+                return result.generated_tokens
+        raise TimeoutError(f"rank {rank}: the request did not finish")
+
+    try:
+        tokens_before_reset = generate()
+        if rank == 0:
+            manager.reset_prefix_cache()
+        tokens_after_reset = generate()
+        hash_root = manager.batch_processor.cache.hash_root
+    finally:
+        # No rank may stop while another one still waits for its result, since the stop goes through the same
+        # all-reduce as the requests
+        dist.barrier(group=sync_group)
+        manager.stop(block=True)
+
+    assert hash_root == 1, f"rank {rank}: hash root is {hash_root} after one reset"
+    # The weights did not change, so recomputing the prefix gives the same tokens
+    assert tokens_after_reset == tokens_before_reset, f"rank {rank}: {tokens_after_reset} != {tokens_before_reset}"
+
+    gathered_tokens = [None] * manager.distributed_helper.tp_size
+    dist.all_gather_object(gathered_tokens, tokens_after_reset, group=manager.distributed_helper.tp_group)
+    if rank == 0:
+        assert all(tokens == gathered_tokens[0] for tokens in gathered_tokens), f"ranks diverge: {gathered_tokens}"
+
+
 @require_torch_multi_accelerator
 class ContinuousBatchingTensorParallelTest(unittest.TestCase):
     """Integration tests for continuous batching with tensor parallelism. Each test spawns a TP-sized process group
@@ -3065,6 +3210,14 @@ class ContinuousBatchingTensorParallelTest(unittest.TestCase):
             max_new_tokens=20,
             num_pauses=5,
             skew_seconds=0.25,
+        )
+
+    def test_continuous_batching_tp_reset_prefix_cache(self) -> None:
+        """Test that a prefix cache reset asked by one rank is applied on every TP rank before the next requests are
+        scheduled, so the ranks keep running the same forward passes."""
+        # sdpa, since flash paged attention needs pages of 256 tokens and the test uses pages of 32
+        run_distributed(world_size=self.tp_size, backend="nccl")(_tp_reset_prefix_cache_worker)(
+            model_id="TinyLlama/TinyLlama-1.1B-Chat-v1.0", attn_implementation="sdpa"
         )
 
     @slow

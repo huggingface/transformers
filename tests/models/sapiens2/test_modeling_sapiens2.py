@@ -27,6 +27,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -297,7 +298,7 @@ class Sapiens2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Sapiens2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Sapiens2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as Sapiens2 does not use input_ids,
     inputs_embeds, attention_mask and seq_length.
