@@ -156,7 +156,6 @@ class XLNetTokenizer(TokenizersBackend):
         )
 
         self._tokenizer.decoder = decoders.Metaspace(replacement="▁", prepend_scheme=prepend_scheme)
-        self._pad_token_type_id = 3
         self.do_lower_case = do_lower_case
         self.remove_space = remove_space
         self.keep_accents = keep_accents
@@ -176,6 +175,7 @@ class XLNetTokenizer(TokenizersBackend):
             additional_special_tokens=additional_special_tokens,
             **kwargs,
         )
+        self._pad_token_type_id = 3
 
         self._tokenizer.post_processor = processors.TemplateProcessing(
             single=f"$A:0 {str(self.sep_token)}:0 {str(self.cls_token)}:2",
