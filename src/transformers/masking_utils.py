@@ -122,11 +122,9 @@ def blockwise_overlay(block_sequence_ids: torch.Tensor) -> Callable:
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
         # Unmask if the q and kv come from same group which is not -1 (i.e. non-text)
-        # Tensor cache offsets can reach beyond the supplied ids. Missing ids are text (-1).
-        length = block_sequence_ids.shape[-1]
-        q_group = block_sequence_ids[batch_idx, q_idx.clamp(max=length - 1)]
-        kv_group = block_sequence_ids[batch_idx, kv_idx.clamp(max=length - 1)]
-        return (q_idx < length) & (kv_idx < length) & (q_group == kv_group) & (q_group >= 0)
+        q_group = block_sequence_ids[batch_idx, q_idx]
+        kv_group = block_sequence_ids[batch_idx, kv_idx]
+        return (q_group == kv_group) & (q_group >= 0)
 
     return inner_mask
 
@@ -194,14 +192,15 @@ def packed_sequence_mask_function(packed_sequence_mask: torch.Tensor) -> Callabl
     return inner_mask
 
 
-def written_keys_only(mask_function: Callable) -> Callable:
+def restrict_negative_kv_positions(mask_function: Callable) -> Callable:
     """
-    A cache may give its mask offset as a tensor with one value per key (`StaticSlidingWindowLayer`, a ring buffer):
-    key `kv_idx` is then at position `kv_idx + kv_offset[kv_idx]`, negative for the slots not written yet. This masks
-    them, and shows `mask_function` position 0 instead, so that it can index a padding mask or block ids there.
+    This function makes sure negative kv positions (which can arise from sliding window circular buffer) are not taking part in
+    the attention.
     """
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
+        # Note that torch comparison does not short-circuit, so we need to clamp the other branch to avoid crashing even though
+        # the final result will always be False if kv_idx < 0
         return (kv_idx >= 0) & mask_function(batch_idx, head_idx, q_idx, kv_idx.clamp(min=0))
 
     return inner_mask
@@ -222,29 +221,30 @@ def remap_positions_for_packed_sequence(mask_function: Callable, position_ids: t
     return inner_mask
 
 
-def add_offsets_to_mask_function(mask_function: Callable, q_offset: int, kv_offset: int) -> Callable:
+def add_offsets_to_mask_function(mask_function: Callable, q_offset: int, kv_offset: int | torch.Tensor) -> Callable:
     """
     This function adds the correct offsets to the `q_idx` and `kv_idx` as the torch API can only accept lengths,
     not start and end indices.
     """
 
     def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
-        # A tensor offset has one value per key (see `written_keys_only`), flex may pad `kv_idx` beyond them
+        # A kv tensor offset has one value per key, but it's guaranteed to have the correct size
         if isinstance(kv_offset, torch.Tensor):
-            return mask_function(
-                batch_idx, head_idx, q_idx + q_offset, kv_idx + kv_offset[kv_idx.clamp(max=len(kv_offset) - 1)]
-            )
+            return mask_function(batch_idx, head_idx, q_idx + q_offset, kv_idx + kv_offset[kv_idx])
         return mask_function(batch_idx, head_idx, q_idx + q_offset, kv_idx + kv_offset)
 
     return inner_mask
 
 
-def prepare_padding_mask(attention_mask: torch.Tensor | None, kv_length: int, kv_offset: int) -> torch.Tensor | None:
+def prepare_padding_mask(
+    attention_mask: torch.Tensor | None, kv_length: int, kv_offset: int | torch.Tensor
+) -> torch.Tensor | None:
     """
     From the 2D attention mask, prepare the correct padding mask to use by potentially padding it.
     """
     local_padding_mask = attention_mask
-    # A tensor offset (see `written_keys_only`) only gives positions the 2D mask already covers
+    # If the offset is a tensor, the potential overflowing positions are negative, not positive beyond the size of the mask, so we
+    # don't ned to pad (we can keep mask smaller than kv_length)
     if attention_mask is not None and not isinstance(kv_offset, torch.Tensor):
         # Pad it if necessary
         if (padding_length := kv_length + kv_offset - attention_mask.shape[-1]) > 0:
@@ -253,14 +253,18 @@ def prepare_padding_mask(attention_mask: torch.Tensor | None, kv_length: int, kv
 
 
 def maybe_pad_block_sequence_ids(
-    block_sequence_ids: torch.Tensor, attention_mask: torch.Tensor | None, kv_length: int, kv_offset: int
+    block_sequence_ids: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    kv_length: int,
+    kv_offset: int | torch.Tensor,
 ) -> torch.Tensor:
     """
     Pads the `block_sequence_ids` in case the total length is less than `kv_length`.
     Usually that happens with `StaticCache` generation or generating without cache.
     Pads to the right with `-1`.
     """
-    # A tensor offset (see `written_keys_only`) only gives positions the ids already cover
+    # If the offset is a tensor, the potential overflowing positions are negative, not positive beyond the size of the mask, so we
+    # don't ned to pad (we can keep mask smaller than kv_length)
     if isinstance(kv_offset, torch.Tensor):
         return block_sequence_ids
     if (padding_length := kv_length + kv_offset - block_sequence_ids.shape[-1]) > 0:
@@ -277,8 +281,8 @@ def _ignore_causal_mask_sdpa(
     padding_mask: torch.Tensor | None,
     q_length: int,
     kv_length: int,
-    q_offset: int,
-    kv_offset: int,
+    q_offset: int | torch.Tensor,
+    kv_offset: int | torch.Tensor,
     local_attention_size: int | None = None,
 ) -> bool:
     """
@@ -289,9 +293,6 @@ def _ignore_causal_mask_sdpa(
     allowing to dispatch to the flash attention kernel (that can otherwise not be used if a custom `attn_mask` is
     passed).
     """
-    # The unwritten slots of a tensor offset need the mask (see `written_keys_only`)
-    if isinstance(kv_offset, torch.Tensor):
-        return False
     if padding_mask is not None and padding_mask.shape[-1] > kv_length:
         mask_indices = torch.arange(kv_length, device=padding_mask.device) + kv_offset
         padding_mask = padding_mask[:, mask_indices]
@@ -560,8 +561,10 @@ def sdpa_mask(
     head_arange = torch.arange(1, device=device)
     q_arange = torch.arange(q_length, device=device) + q_offset
     kv_arange = torch.arange(kv_length, device=device) + kv_offset
+
+    # We may need to exclude negative indices if the kv offset is a tensor
     if isinstance(kv_offset, torch.Tensor):
-        mask_function = written_keys_only(mask_function)
+        mask_function = restrict_negative_kv_positions(mask_function)
 
     # Actual mask creation
     # Option 1: Fast non-vmap mask creation (default)
@@ -684,7 +687,7 @@ def flash_attention_mask(
     """
     # A tensor offset (see `written_keys_only`) starts with unwritten slots while its window is not full
     if isinstance(kv_offset, torch.Tensor):
-        positions = torch.arange(kv_length, device=kwargs.get("device", kv_offset.device)) + kv_offset
+        positions = torch.arange(kv_length, device=kv_offset.device) + kv_offset
         mask = (positions >= 0)[None, :].expand(batch_size, -1)
         if attention_mask is not None:
             mask = mask & attention_mask[:, positions.clamp(min=0)]
@@ -741,8 +744,9 @@ def flex_attention_mask(
     if attention_mask is not None and not fast_all(attention_mask):
         padding_mask = prepare_padding_mask(attention_mask, kv_length, kv_offset)
         mask_function = and_masks(mask_function, padding_mask_function(padding_mask))
+    # We may need to exclude negative indices if the kv offset is a tensor
     if isinstance(kv_offset, torch.Tensor):
-        mask_function = written_keys_only(mask_function)
+        mask_function = restrict_negative_kv_positions(mask_function)
 
     # Add the offsets on top (because flex interface only allows length, not start and end indices). The mask is only
     # evaluated in attention, after the cache update, so its offsets must not be the cache's own counter
@@ -897,10 +901,10 @@ def _preprocess_mask_arguments(
     # If using a cache, it can give all information about mask sizes based on seen tokens
     if cache is not None:
         q_offset = cache.get_query_offset(layer_idx)
-        # To avoid graph breaks, static layers return tensor offsets instead of ints -> this has no impact on the ops,
-        # but we need the correct device
-        q_offset = q_offset.to(inputs_embeds.device) if isinstance(q_offset, torch.Tensor) else q_offset
         kv_length, kv_offset = cache.get_mask_sizes(q_length, layer_idx)
+        # To avoid graph breaks, static layers return q_offset as a tensor of 1 element, while kv_offset may be a tensor
+        # of size kv_length with static sliding window layer. We need to move the device here
+        q_offset = q_offset.to(inputs_embeds.device) if isinstance(q_offset, torch.Tensor) else q_offset
         kv_offset = kv_offset.to(inputs_embeds.device) if isinstance(kv_offset, torch.Tensor) else kv_offset
     # Otherwise, we infer based on our input
     else:
