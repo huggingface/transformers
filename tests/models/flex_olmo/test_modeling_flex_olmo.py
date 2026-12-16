@@ -118,6 +118,7 @@ class FlexOlmoIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", 8): [[-5.4104, -5.3699, -2.3821, -2.1202, -5.9779, -5.4052, -5.4425, -5.8169]],
+                ("xpu", 5): [[-5.4119, -5.4206, -2.3933, -2.1276, -6.0106, -5.4028, -5.4332, -5.8401]],
             }
         )
         EXPECTED_MEAN = torch.tensor(expectations.get_expectation(), device=torch_device)
@@ -126,6 +127,7 @@ class FlexOlmoIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", 8): [ 0.5234, -3.6094, -7.2500, -5.0000, -5.8750, -5.2813, -4.2813, -4.6563, -3.4219, -4.6563, -6.5625, -3.1406, -6.0625, -2.1094, -6.4688, -0.5078,  1.2422,  0.7344, -0.1953, -0.4160, -0.6992, -0.9609, -0.9688, -1.3359, -1.2656, -4.5625, -2.4375, -5.5938,  0.7734, -4.5625],
+                ("xpu", 5): [0.53125, -3.625, -7.28125, -5.03125, -5.9375, -5.34375, -4.25, -4.6875, -3.4375, -4.65625, -6.59375, -3.140625, -6.09375, -2.09375, -6.5, -0.53125, 1.2578125, 0.7421875, -0.1953125, -0.421875, -0.703125, -0.97265625, -0.9765625, -1.34375, -1.2734375, -4.5625, -2.453125, -5.625, 0.7578125, -4.625],
             }
         )  # fmt: skip
         EXPECTED_SLICE = torch.tensor(expectations.get_expectation(), device=torch_device)

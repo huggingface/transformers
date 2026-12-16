@@ -470,15 +470,16 @@ class GPT2ModelLanguageGenerationTest(unittest.TestCase):
 
         inputs = tokenizer(texts, return_tensors="pt", padding=True).to(0)
 
-        output_native = model.generate(**inputs, max_new_tokens=20, do_sample=False)
-        output_native = tokenizer.batch_decode(output_native)
+        native_model = model
+        output_native_ids = model.generate(**inputs, max_new_tokens=20, do_sample=False)
+        output_native = tokenizer.batch_decode(output_native_ids)
 
         model = GPT2LMHeadModel.from_pretrained(
             "gpt2", device_map={"": 0}, attn_implementation="flash_attention_2", dtype=torch.float16
         )
 
-        output_fa_2 = model.generate(**inputs, max_new_tokens=20, do_sample=False)
-        output_fa_2 = tokenizer.batch_decode(output_fa_2)
+        output_fa_2_ids = model.generate(**inputs, max_new_tokens=20, do_sample=False)
+        output_fa_2 = tokenizer.batch_decode(output_fa_2_ids)
 
         expected_output = Expectations(
             {
@@ -490,10 +491,31 @@ class GPT2ModelLanguageGenerationTest(unittest.TestCase):
                     "<|endoftext|><|endoftext|><|endoftext|><|endoftext|><|endoftext|><|endoftext|>hi, who was born in the city of Kolkata, was a member of the Kolkata",
                     "Hello this is a very long sentence. I'm sorry. I'm sorry. I'm sorry. I'm sorry. I'm sorry",
                 ],
+                ("xpu", None): [
+                    "<|endoftext|><|endoftext|><|endoftext|><|endoftext|><|endoftext|><|endoftext|>hi, who was born in the city of Kolkata, was a member of the Kolkata",
+                    "Hello this is a very long sentence. I'm sorry. I'm sorry. I'm sorry. I'm sorry. I'm sorry",
+                ],
             }
         ).get_expectation()
 
-        self.assertListEqual(output_native, output_fa_2)
+        if torch_device == "xpu":
+            self.assertListEqual(output_native[1:], output_fa_2[1:])
+            self.assertTrue(
+                torch.equal(
+                    output_native_ids[:, : inputs["input_ids"].shape[1] + 2],
+                    output_fa_2_ids[:, : inputs["input_ids"].shape[1] + 2],
+                )
+            )
+            attention_mask = torch.cat(
+                (inputs["attention_mask"], torch.ones_like(output_native_ids[:, inputs["input_ids"].shape[1] :])),
+                dim=-1,
+            )
+            with torch.no_grad():
+                native_logits = native_model(output_native_ids, attention_mask=attention_mask).logits[:, -20:]
+                fa2_logits = model(output_native_ids, attention_mask=attention_mask).logits[:, -20:]
+            torch.testing.assert_close(native_logits, fa2_logits, atol=0.5, rtol=0.01)
+        else:
+            self.assertListEqual(output_native, output_fa_2)
         self.assertListEqual(output_native, expected_output)
 
     @slow

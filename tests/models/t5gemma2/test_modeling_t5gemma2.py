@@ -1076,6 +1076,7 @@ class T5Gemma2IntegrationTest(unittest.TestCase):
         expected_texts = Expectations(
             {
                 ("cuda", (8, 6)): [" a bumble bee in a flower bed.", " you can see a bumble bee in the garden.\n\nThe bumble bee is a very common species in the UK. It is a very common species in"],
+                ("xpu", 5): [" a bumble bee in a flower bed.", ", a bumblebee is seen in the garden of a house in the UK.\n\nThe bumblebee is a species of bee that is native to the"],
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()

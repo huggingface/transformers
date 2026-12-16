@@ -292,6 +292,7 @@ class MiniCPMV4_6IntegrationTest(unittest.TestCase):
                 ("cuda", (10, 0)): "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
                 ("cuda", (8, 0)): "The animal in the image is a Pystylus, also known as the Eurasian pystylus or snow leopard cat. It's a",
                 ("rocm", (9, 4)): "The animal in the image is a Pystylus, also known as a Pystylus cat or Eurasian pystylus. It",
+                ("xpu", 5): "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
             }
         ).get_expectation()
         # fmt: on
@@ -334,6 +335,7 @@ class MiniCPMV4_6IntegrationTest(unittest.TestCase):
             {
                 ("cuda", (8, 6)): "The video shows two tennis players engaged in a match or practice session inside an indoor tennis court. The player in the foreground is positioned at the net,",
                 ("rocm", (9, 4)): "The video shows two tennis players engaged in a match or practice session inside an indoor tennis court. The player in the foreground is positioned at the net,",
+                ("xpu", 5): "The video shows two tennis players engaged in a match or practice session inside an indoor tennis court. The player in the foreground is positioned at the net,",
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()
@@ -387,6 +389,10 @@ class MiniCPMV4_6IntegrationTest(unittest.TestCase):
                 ("rocm", (9, 4)): [
                     "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
                     "The animal in the image is a Pystylus, also known as the Eurasian pystylus or snow leopard cat. It's a",
+                ],
+                ("xpu", 5): [
+                    "The animal in the image is a Pystylus, also known as the Eurasian pystylus or snow leopard cat. It's a",
+                    "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
                 ],
             }
         )  # fmt: skip
@@ -446,6 +452,10 @@ class MiniCPMV4_6IntegrationTest(unittest.TestCase):
                 ],
                 ("rocm", (9, 4)): [
                     "The animal in the image is a Pystylus, also known as a Pystylus cat or Eurasian pystylus. It",
+                    "I'm a model from the MiniCPM series, developed by Modelbest and OpenBMB. For more details, you can visit https://github",
+                ],
+                ("xpu", 5): [
+                    "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
                     "I'm a model from the MiniCPM series, developed by Modelbest and OpenBMB. For more details, you can visit https://github",
                 ],
             }
