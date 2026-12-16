@@ -438,6 +438,9 @@ model = Qwen3OmniMoeForConditionalGeneration.from_pretrained(
 
 [[autodoc]] Qwen3OmniMoeThinkerModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
+    - get_audio_embeds
 
 ## Qwen3OmniMoeThinkerForConditionalGeneration
 

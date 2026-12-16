@@ -78,6 +78,8 @@ processor.batch_decode(output[:, inputs.input_ids.shape[1] :], skip_special_toke
 
 [[autodoc]] LlavaOnevision15Model
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## LlavaOnevision15ForConditionalGeneration
 

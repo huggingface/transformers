@@ -262,6 +262,8 @@ print(completion.choices[0].message.content)
 
 [[autodoc]] InklingModel
     - forward
+    - get_image_embeds
+    - get_audio_embeds
 
 ## InklingPreTrainedModel
 

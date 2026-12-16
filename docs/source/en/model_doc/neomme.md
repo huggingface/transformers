@@ -182,6 +182,7 @@ print(late_scores, dense_scores)
 
 [[autodoc]] NeoMMEModel
     - forward
+    - get_image_embeds
 
 ## NeoMMEForMaskedLM
 

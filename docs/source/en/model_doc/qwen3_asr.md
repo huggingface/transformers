@@ -530,6 +530,9 @@ print(f"Transcription: {transcription}")
 ## Qwen3ASRModel
 
 [[autodoc]] Qwen3ASRModel
+    - forward
+    - get_audio_embeds
+    - get_placeholder_mask
 
 ## Qwen3ASRForConditionalGeneration
 

@@ -82,6 +82,7 @@ print(processor.decode(generated[0, inputs["input_ids"].shape[1]:], skip_special
 
 [[autodoc]] DeepseekVLV2Model
     - forward
+    - get_image_embeds
 
 ## DeepseekVLV2ForConditionalGeneration
 

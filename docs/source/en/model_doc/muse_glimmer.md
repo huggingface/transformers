@@ -158,6 +158,8 @@ print(response)
 
 [[autodoc]] MuseGlimmerModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## MuseGlimmerForConditionalGeneration
 

@@ -64,6 +64,8 @@ PLE enriches selected decoder layers with layer-specific lexical features derive
 
 [[autodoc]] Qwen4ExpModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## Qwen4ExpForCausalLM
 

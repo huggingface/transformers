@@ -347,6 +347,7 @@ decoded_outputs
 [[autodoc]] InternVLModel
     - forward
     - get_image_embeds
+    - get_video_embeds
 
 ## InternVLForConditionalGeneration
 

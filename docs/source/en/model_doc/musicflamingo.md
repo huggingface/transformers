@@ -295,6 +295,7 @@ loss.backward()
 
 [[autodoc]] MusicFlamingoModel
     - forward
+    - get_audio_embeds
 
 ## MusicFlamingoForConditionalGeneration
 

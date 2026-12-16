@@ -92,6 +92,7 @@ print(response)
 [[autodoc]] CohereCompassModel
     - forward
     - get_image_embeds
+    - get_video_embeds
 
 ## CohereCompassTextModel
 

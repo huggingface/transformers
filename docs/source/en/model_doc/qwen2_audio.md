@@ -231,6 +231,7 @@ response = processor.batch_decode(generate_ids, skip_special_tokens=True, clean_
 
 [[autodoc]] Qwen2AudioModel
     - forward
+    - get_audio_embeds
 
 ## Qwen2AudioForConditionalGeneration
 

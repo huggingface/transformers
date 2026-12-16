@@ -168,6 +168,9 @@ Flash Attention 2 is an even faster, optimized version of the previous optimizat
 ## FastVlmModel
 
 [[autodoc]] FastVlmModel
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
 
 ## FastVlmForConditionalGeneration
 

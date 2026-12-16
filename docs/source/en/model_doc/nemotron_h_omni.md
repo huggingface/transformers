@@ -97,4 +97,7 @@ print(processor.decode(output[0, inputs["input_ids"].shape[-1] :], skip_special_
 
 [[autodoc]] NemotronH_Omni_Reasoning_V3
     - forward
+    - get_image_embeds
+    - get_video_embeds
+    - get_audio_embeds
     - generate

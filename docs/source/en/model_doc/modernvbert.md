@@ -82,6 +82,7 @@ print("Predicted token:", predicted_token)  # Predicted token: painting
 
 [[autodoc]] ModernVBertModel
     - forward
+    - get_image_embeds
 
 ## ModernVBertForMaskedLM
 

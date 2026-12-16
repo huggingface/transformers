@@ -172,6 +172,10 @@ print(processor.decode(output[0], skip_special_tokens=True))
 ## Granite4VisionModel
 
 [[autodoc]] Granite4VisionModel
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
+    - pack_image_features
 
 ## Granite4VisionTextModel
 

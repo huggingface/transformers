@@ -151,6 +151,7 @@ model.generate(**inputs, max_new_tokens=256, decoder_input_ids=initial_estimate)
 
 [[autodoc]] DiffusionGemmaEncoderModel
     - forward
+    - get_image_embeds
 
 ## DiffusionGemmaEncoderTextModel
 

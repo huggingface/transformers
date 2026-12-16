@@ -89,6 +89,8 @@ processor.batch_decode(outputs, skip_special_tokens=True)[0]
 
 [[autodoc]] Lfm3VlModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## Lfm3VlForConditionalGeneration
 

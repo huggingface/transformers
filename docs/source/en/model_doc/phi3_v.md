@@ -81,6 +81,7 @@ print(processor.decode(output[0, inputs["input_ids"].shape[1] :], skip_special_t
 
 [[autodoc]] Phi3VModel
     - forward
+    - get_image_embeds
 
 ## Phi3VForConditionalGeneration
 

@@ -329,6 +329,9 @@ model = AutoModelForMultimodalLM.from_pretrained(
 
 [[autodoc]] MuseSparkModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
+    - get_audio_embeds
 
 ## MuseSparkForConditionalGeneration
 

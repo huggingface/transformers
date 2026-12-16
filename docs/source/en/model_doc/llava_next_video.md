@@ -255,6 +255,11 @@ model = LlavaNextVideoForConditionalGeneration.from_pretrained(
 ## LlavaNextVideoModel
 
 [[autodoc]] LlavaNextVideoModel
+    - forward
+    - get_image_embeds
+    - get_video_embeds
+    - get_placeholder_mask
+    - pack_image_features
 
 ## LlavaNextVideoForConditionalGeneration
 

@@ -47,6 +47,8 @@ Use [`Qwen4MoeForCausalLM`] for text generation and [`Qwen4MoeForConditionalGene
 
 [[autodoc]] Qwen4MoeModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## Qwen4MoeForCausalLM
 

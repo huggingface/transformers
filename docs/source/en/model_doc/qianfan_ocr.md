@@ -122,6 +122,8 @@ processor.batch_decode(generate_ids[:, inputs["input_ids"].shape[1]:], skip_spec
 
 [[autodoc]] QianfanOCRModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## QianfanOCRForConditionalGeneration
 
