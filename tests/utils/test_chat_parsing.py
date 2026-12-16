@@ -1944,6 +1944,10 @@ class ToolArgCoercionTest(unittest.TestCase):
                             "required": ["hour"],
                             "$defs": {
                                 "Hour": {"type": "integer"},
+                                "slash/name": {"type": "integer"},
+                                "tilde~name": {"type": "integer"},
+                                "a/b": {"type": "string"},
+                                "a~1b": {"type": "integer"},
                                 "MaybeHour": {"anyOf": [{"$ref": "#/$defs/Hour"}, {"type": "null"}]},
                                 "Loop": {"$ref": "#/$defs/Loop"},
                             },
@@ -1974,6 +1978,17 @@ class ToolArgCoercionTest(unittest.TestCase):
             tools=tools_for({"$ref": "#/$defs/Hour", "type": "string"}),
         )
         self.assertEqual(_first_tool_args(sibling)["hour"], 7)
+
+        # JSON Pointer escapes (RFC 6901): "slash/name" is referenced as slash~1name and "tilde~name" as tilde~0name,
+        # and both resolve like any other name rather than falling back to the raw text. `~1` is decoded before `~0`:
+        # the definition "a~1b" is written a~01b, and decoding the other way round lands on the "a/b" string instead.
+        for label, schema in [
+            ("escaped slash", {"$ref": "#/$defs/slash~1name"}),
+            ("escaped tilde", {"$ref": "#/$defs/tilde~0name"}),
+            ("escape ordering", {"$ref": "#/$defs/a~01b"}),
+        ]:
+            parsed = parse_response(_SET_ALARM_CALL, _XML_STRING_ARGS_TEMPLATE, prefix="", tools=tools_for(schema))
+            self.assertEqual(_first_tool_args(parsed)["hour"], 7, label)
 
         # An unresolvable reference, and one that points at itself, keep the raw text instead of hanging or guessing.
         for label, schema in [("missing", {"$ref": "#/$defs/Missing"}), ("cycle", {"$ref": "#/$defs/Loop"})]:

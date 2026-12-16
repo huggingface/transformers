@@ -35,10 +35,14 @@ if TYPE_CHECKING:
 
 
 def _ref_target(ref: str, roots: tuple[Any, ...]) -> Any:
-    """The definition a local `$ref` names, looked up in each root in turn."""
+    """The definition a local `$ref` names, looked up in each root in turn.
+
+    The pointer is unescaped as RFC 6901 requires, so a definition named `a/b` or `a~b` is reachable through
+    `#/$defs/a~1b` and `#/$defs/a~0b`.
+    """
     if not isinstance(ref, str) or not ref.startswith("#/"):
         return None
-    path = ref[2:].split("/")
+    path = [part.replace("~1", "/").replace("~0", "~") for part in ref[2:].split("/")]
     for root in roots:
         node = root
         for part in path:
