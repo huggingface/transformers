@@ -40,6 +40,8 @@ from .utils import (
     GenerationState,
     Modality,
     ModelNotServedError,
+    TranscriptionDetokenizer,
+    _decode_transcription,
     _StreamError,
     api_server_of,
     canonical_model_id,
@@ -171,6 +173,26 @@ class EngineClient:
         """Generates for `inputs`, streaming the answer. Returns its output queue and its streamer."""
         return self._send_streaming_request("generate", (dict(inputs), generation_kwargs), response_parser)
 
+    async def generate_transcription_non_streaming(
+        self, inputs: dict, generation_kwargs: dict, word_timestamps: bool = False
+    ) -> tuple[str, list[dict]]:
+        """Transcribes `inputs`, a batch of chunks of audio (see `GenerateRunner.generate_transcription`). Returns the
+        transcript, the chunks joined by a space, and with `word_timestamps` its words."""
+        args = (dict(inputs), generation_kwargs, word_timestamps)
+        sequences, words = await self._send_request("generate_transcription", args=args)
+        return " ".join(_decode_transcription(sequences, self.processor)), words
+
+    def generate_transcription_streaming(
+        self, inputs: dict, generation_kwargs: dict, num_chunks: int
+    ) -> tuple[asyncio.Queue, Detokenizer]:
+        """Transcribes `inputs`, a batch of `num_chunks` chunks of audio, streaming the transcript. Returns its output
+        queue and its streamer."""
+        streamer = TranscriptionDetokenizer(
+            self.processor, num_chunks, self.generation_config.eos_token_id, asyncio.Queue()
+        )
+        args = (dict(inputs), generation_kwargs, False)
+        return self._send_streaming_request("generate_transcription", args, streamer=streamer)
+
     async def submit(self, function: Callable, *args) -> Any:
         """Runs `function(model, processor, *args)` in the model's process, and returns its result."""
         return await self._send_request("submit", args=(function, args))
@@ -237,13 +259,19 @@ class EngineClient:
         return result
 
     def _send_streaming_request(
-        self, method: str, args: tuple, response_parser: "ResponseParser | None" = None
+        self,
+        method: str,
+        args: tuple,
+        response_parser: "ResponseParser | None" = None,
+        streamer: Detokenizer | None = None,
     ) -> tuple[asyncio.Queue, Detokenizer]:
-        """Sends a request that streams: creates its streamer, which receives its tokens (see `_start_reading_results`),
-        and the task that waits for its end. Returns the streamer's output queue and the streamer."""
-        output_queue = asyncio.Queue()
-        tokenizer = getattr(self.processor, "tokenizer", self.processor)._tokenizer  # type: ignore[union-attr]
-        streamer = Detokenizer(tokenizer, output_queue, response_parser=response_parser)
+        """Sends a request that streams: creates its streamer unless one is given, which receives its tokens (see
+        `_start_reading_results`), and the task that waits for its end. Returns the streamer's output queue and the
+        streamer."""
+        if streamer is None:
+            tokenizer = getattr(self.processor, "tokenizer", self.processor)._tokenizer  # type: ignore[union-attr]
+            streamer = Detokenizer(tokenizer, asyncio.Queue(), response_parser=response_parser)
+        output_queue = streamer._queue
 
         async def wait_for_the_end() -> None:
             try:
