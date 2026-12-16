@@ -1202,15 +1202,30 @@ class GenerationState:
 
     def use_continuous_batching(self, config: "PretrainedConfig", processor: Any) -> bool:
         """Whether a model generates text with continuous batching: if it's enabled, and the model is an LLM."""
-        from .model_manager import ModelLoader
-
         if not self._continuous_batching:
             return False
+
+        from transformers.generation.continuous_batching.cache import get_unsupported_layer_types
+
+        from .model_manager import ModelLoader
+
+        # Look if there is a reason not to use continuous batching, and if so, warn and fall back to generate
+        reason = None
+
         modality = ModelLoader.get_model_modality(config, processor)
-        if modality == Modality.LLM:
-            return True
-        logger.warning_once("Only LLMs support continuous batching. Falling back to sequential generation.")
-        return False
+        if modality != Modality.LLM:
+            reason = "it is not a text-only language model"
+        elif unsupported_layer_types := get_unsupported_layer_types(config.get_text_config()):
+            reason = f"layer types {unsupported_layer_types} are not supported in CB"
+
+        if reason is not None:
+            logger.warning_once(
+                f"{config.name_or_path} does not support continuous batching: {reason}. "
+                "Falling back to sequential generation."
+            )
+            return False
+
+        return True
 
 
 # What the handlers share
