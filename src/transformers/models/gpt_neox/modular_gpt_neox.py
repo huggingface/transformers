@@ -232,6 +232,7 @@ class GPTNeoXLayer(GradientCheckpointingLayer):
 
 
 class GPTNeoXPreTrainedModel(LlamaPreTrainedModel):
+    _supports_continuous_batching = False
     base_model_prefix = "gpt_neox"
     _no_split_modules = ["GPTNeoXLayer"]
     _keys_to_ignore_on_load_unexpected = [r"attention.bias", r"attention.masked_bias"]

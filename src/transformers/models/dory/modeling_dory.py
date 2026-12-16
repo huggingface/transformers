@@ -422,6 +422,7 @@ class DoryPreTrainedModel(PreTrainedModel):
         "hidden_states": DoryDecoderLayer,
         "attentions": DoryAttention,
     }
+    _supports_continuous_batching = False
 
     @torch.no_grad()
     def _init_weights(self, module):

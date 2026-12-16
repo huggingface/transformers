@@ -68,6 +68,7 @@ class Kosmos2_5PreTrainedModel(PreTrainedModel):
     models.
     """
 
+    _supports_continuous_batching = False
     config: Kosmos2_5Config
     input_modalities = ("image", "text")
     supports_gradient_checkpointing = True

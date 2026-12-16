@@ -508,6 +508,7 @@ class Molmo3PreTrainedModel(PreTrainedModel):
         "hidden_states": Molmo3DecoderLayer,
         "attentions": Molmo3Attention,
     }
+    _supports_continuous_batching = False
     input_modalities = ("image", "video", "text")
 
     def _init_weights(self, module):

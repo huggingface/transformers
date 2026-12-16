@@ -391,6 +391,7 @@ class ResponseHandler(BaseHandler):
         self._validate_request(body)
 
         engine = self.model_manager.get_engine(body.get("model"))
+        await engine.load()  # how its prompt is tokenized depends on how the model generates
         inputs = await self.run_in_thread(self.render_messages, engine, self._normalize_input(body), body)
         generation_kwargs = self._build_generation_kwargs(body, engine.generation_config)
         streaming = body.get("stream", False)

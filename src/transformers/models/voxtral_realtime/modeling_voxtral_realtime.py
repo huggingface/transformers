@@ -500,6 +500,7 @@ class VoxtralRealtimePreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
     # TODO: @eustlb, this should be enabled soon
     _can_compile_fullgraph = False
+    _supports_continuous_batching = False
     _keep_in_fp32_modules_strict = None
 
     def _init_weights(self, module):

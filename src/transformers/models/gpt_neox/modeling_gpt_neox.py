@@ -286,6 +286,7 @@ class GPTNeoXPreTrainedModel(PreTrainedModel):
         "hidden_states": GPTNeoXLayer,
         "attentions": GPTNeoXAttention,
     }
+    _supports_continuous_batching = False
     _keys_to_ignore_on_load_unexpected = [r"attention.bias", r"attention.masked_bias"]
 
 

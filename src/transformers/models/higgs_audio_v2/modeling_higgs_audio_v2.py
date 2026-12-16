@@ -321,6 +321,7 @@ class HiggsAudioV2PreTrainedModel(PreTrainedModel):
         "hidden_states": HiggsAudioV2DecoderLayer,
         "attentions": HiggsAudioV2Attention,
     }
+    _supports_continuous_batching = False
 
     def _init_weights(self, module):
         super()._init_weights(module)

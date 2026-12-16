@@ -248,6 +248,8 @@ class DoryLMHead(nn.Linear):
 
 
 class DoryPreTrainedModel(LlamaPreTrainedModel):
+    _supports_continuous_batching = False
+
     @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)

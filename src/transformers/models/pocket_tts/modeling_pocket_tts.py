@@ -671,6 +671,7 @@ class PocketTTSModel(PocketTTSPreTrainedModel):
     """
 )
 class PocketTTSForConditionalGeneration(PocketTTSPreTrainedModel, PocketTTSGenerationMixin):
+    output_modalities = ("audio",)
     # training-only state, absent from the released checkpoints
     _keys_to_ignore_on_load_missing = [r"loss_weighting\.", r"latent_stats_num_updates"]
     # in bf16, the EMA updates of the latent statistics round away; `freqs` is built in fp32 (and saved so)

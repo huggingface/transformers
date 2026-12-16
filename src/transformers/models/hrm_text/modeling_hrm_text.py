@@ -324,6 +324,7 @@ class HrmTextPreTrainedModel(PreTrainedModel):
         "hidden_states": HrmTextDecoderLayer,
         "attentions": HrmTextAttention,
     }
+    _supports_continuous_batching = False
 
     def _check_and_adjust_attn_implementation(
         self, attn_implementation: str | None, is_init_check: bool = False, allow_all_kernels: bool = False

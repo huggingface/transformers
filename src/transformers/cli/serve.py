@@ -192,7 +192,8 @@ class Serve:
         """
         Serves the API: on `socket` if given, else on the command line's host and port. In an API server (see
         `run_api_servers`), `engine_connection` connects it to the process of the model of the command line: the
-        requests queue, shared by the API servers, this one's results queue, and its id.
+        requests queue, shared by the API servers, this one's results queue, its id, and whether the model generates
+        with continuous batching.
         """
         import uvicorn
 
@@ -300,14 +301,14 @@ class Serve:
             signal.signal(stop_signal, lambda *_: sys.exit(0))
 
         socket = uvicorn.Config(app=None, host=self.host, port=self.port).bind_socket()
-        model_process, requests, results = EngineClient.start_process(
+        model_process, requests, results, use_cb = EngineClient.start_process(
             self.force_model, self.loader, self.generation_state, api_servers=count
         )
         spawn = multiprocessing.get_context("spawn")
         servers = [
             spawn.Process(
                 target=run_until_parent_exits,
-                args=(self.run, socket, (requests, results[index], index)),
+                args=(self.run, socket, (requests, results[index], index, use_cb)),
                 name=f"api-server-{index}",
             )
             for index in range(count)

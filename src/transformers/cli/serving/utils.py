@@ -1200,16 +1200,15 @@ class GenerationState:
             )
         return self.max_model_len
 
-    def use_continuous_batching(self, config: "PretrainedConfig", processor: Any) -> bool:
-        """Whether a model generates text with continuous batching: if it's enabled, and the model is an LLM."""
-        from .model_manager import ModelLoader
-
+    def use_continuous_batching(self, model: "PreTrainedModel") -> bool:
+        """Whether a model generates text with continuous batching: if it's enabled, and the model supports it."""
         if not self._continuous_batching:
             return False
-        modality = ModelLoader.get_model_modality(config, processor)
-        if modality == Modality.LLM:
+        if model.supports_continuous_batching:
             return True
-        logger.warning_once("Only LLMs support continuous batching. Falling back to sequential generation.")
+        logger.warning_once(
+            f"{type(model).__name__} doesn't support continuous batching. Falling back to sequential generation."
+        )
         return False
 
 
