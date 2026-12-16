@@ -3762,7 +3762,7 @@ class TestAttentionImplementation(unittest.TestCase):
         torch.testing.assert_close(logits, expected_logits, atol=2e-2, rtol=2e-2)
 
     def test_find_head_dims_unsupported_by_flash(self):
-        from transformers.integrations.flash_attention import find_head_dims_unsupported_by_flash
+        from transformers.modeling_flash_attention_utils import find_head_dims_unsupported_by_flash
 
         # Like released Gemma 4 checkpoints, whose full-attention layers have a head dim of 512 (the config default)
         config = Gemma4TextConfig(
