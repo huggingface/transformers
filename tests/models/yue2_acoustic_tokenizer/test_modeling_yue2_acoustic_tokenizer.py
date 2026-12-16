@@ -172,15 +172,13 @@ class YuE2AcousticTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
 @require_soundfile
 class YuE2AcousticTokenizerIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     checkpoint = "m-a-p/YuE2-Vae"
-    # adds `preprocessor_config.json`: https://huggingface.co/m-a-p/YuE2-Vae/discussions/1
-    revision = "9a63959a7e34304bd31ef7bf9940ba03ee978c51"
     songs_checkpoint = "m-a-p/YuE2-3B"
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.feature_extractor = AutoFeatureExtractor.from_pretrained(cls.checkpoint, revision=cls.revision)
-        cls.model = AutoModel.from_pretrained(cls.checkpoint, revision=cls.revision, device_map=torch_device)
+        cls.feature_extractor = AutoFeatureExtractor.from_pretrained(cls.checkpoint)
+        cls.model = AutoModel.from_pretrained(cls.checkpoint, device_map=torch_device)
 
     def setUp(self):
         super().setUp()
