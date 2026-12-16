@@ -869,8 +869,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(source_patterns=r"^image_newline", target_patterns="model.image_newline"),
         ],
         "deepseek_v41_vision": [
-            WeightRenaming(source_patterns=r"\.attn\.wqkv\.", target_patterns=r".self_attn.qkv_proj."),
-            WeightRenaming(source_patterns=r"\.attn\.wo\.", target_patterns=r".self_attn.o_proj."),
+            WeightRenaming(source_patterns=r"\.attn\.wqkv\.", target_patterns=r".self_attn.qkv."),
+            WeightRenaming(source_patterns=r"\.attn\.wo\.", target_patterns=r".self_attn.proj."),
             WeightRenaming(source_patterns=r"\.mlp\.w1\.", target_patterns=r".mlp.gate_up_proj."),
             WeightRenaming(source_patterns=r"\.mlp\.w2\.", target_patterns=r".mlp.down_proj."),
             WeightRenaming(source_patterns=r"\.norm1\.", target_patterns=r".layer_norm1."),

@@ -46,6 +46,7 @@ from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ...vision_utils import get_vision_cu_seqlens, get_vision_position_ids
 from .configuration_deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig, DeepseekV41VisionConfig
 
 
@@ -1245,15 +1246,24 @@ def vision_eager_attention_forward(
     return attn_output.transpose(1, 2).contiguous(), attn_weights
 
 
-def _apply_vision_rotary(hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+def apply_rotary_pos_emb_vision(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
     # The first half of each head is rotated against the second half, in float32
-    first, second = hidden_states.float().chunk(2, dim=-1)
-    rotated = torch.cat([first * cos - second * sin, second * cos + first * sin], dim=-1)
-    return rotated.to(hidden_states.dtype)
+    q_first, q_second = q.float().chunk(2, dim=-1)
+    k_first, k_second = k.float().chunk(2, dim=-1)
+    q_rotated = torch.cat([q_first * cos - q_second * sin, q_second * cos + q_first * sin], dim=-1)
+    k_rotated = torch.cat([k_first * cos - k_second * sin, k_second * cos + k_first * sin], dim=-1)
+    return q_rotated.to(q.dtype), k_rotated.to(k.dtype)
 
 
 class DeepseekV41VisionAttention(nn.Module):
-    """Bidirectional attention over the patches of one image, with 2D RoPE."""
+    """
+    Bidirectional attention over the patches of each image, with 2D RoPE.
+
+    The layer names, the arguments of `forward` and `apply_rotary_pos_emb_vision` are the ones that the other
+    vision encoders with packed images have. The exporters go by them to swap in an attention that can be traced.
+    """
 
     def __init__(self, config: DeepseekV41VisionConfig):
         super().__init__()
@@ -1261,32 +1271,49 @@ class DeepseekV41VisionAttention(nn.Module):
         self.num_heads = config.num_attention_heads
         self.head_dim = config.hidden_size // config.num_attention_heads
         self.scaling = self.head_dim**-0.5
-        self.qkv_proj = nn.Linear(config.hidden_size, 3 * config.hidden_size)
-        self.o_proj = nn.Linear(config.hidden_size, config.hidden_size)
+        self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size)
+        self.proj = nn.Linear(config.hidden_size, config.hidden_size)
 
     def forward(
-        self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         num_patches = hidden_states.shape[0]
-        query, key, value = self.qkv_proj(hidden_states).view(num_patches, 3, self.num_heads, self.head_dim).unbind(1)
-        query, key = _apply_vision_rotary(query, cos, sin), _apply_vision_rotary(key, cos, sin)
+        query, key, value = self.qkv(hidden_states).view(num_patches, 3, self.num_heads, self.head_dim).unbind(1)
+        cos, sin = position_embeddings
+        query, key = apply_rotary_pos_emb_vision(query, key, cos, sin)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, vision_eager_attention_forward
         )
-        # The attention functions take a batch, which here is the one image
-        attn_output, attn_weights = attention_interface(
-            self,
-            query.transpose(0, 1).unsqueeze(0),
-            key.transpose(0, 1).unsqueeze(0),
-            value.transpose(0, 1).unsqueeze(0),
-            attention_mask=None,
-            scaling=self.scaling,
-            is_causal=False,
-        )
-        # Only eager attention returns the weights
-        attn_weights = attn_weights.squeeze(0) if attn_weights is not None else None
-        return self.o_proj(attn_output.reshape(num_patches, -1)), attn_weights
+        # A patch only attends to the patches of its own image. The images differ in size, so we don't pad them
+        # into one batch: we cut the patches where one image ends and the next begins, and each image is a batch
+        # of one.
+        image_lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+        states_per_image = [
+            torch.split(states.transpose(0, 1).unsqueeze(0), image_lengths, dim=2) for states in (query, key, value)
+        ]
+        attn_outputs, attn_weights = [], []
+        for image_query, image_key, image_value in zip(*states_per_image):
+            attn_output, image_weights = attention_interface(
+                self,
+                image_query,
+                image_key,
+                image_value,
+                attention_mask=None,
+                scaling=self.scaling,
+                is_causal=False,
+            )
+            attn_outputs.append(attn_output)
+            attn_weights.append(image_weights)
+        attn_output = torch.cat(attn_outputs, dim=1)
+        # Only eager attention returns the weights. Images of different sizes have maps of different sizes, so
+        # there is one map per image.
+        attn_weights = tuple(weights.squeeze(0) for weights in attn_weights) if attn_weights[0] is not None else None
+        attn_output = self.proj(attn_output.reshape(num_patches, -1))
+        return attn_output, attn_weights
 
 
 class DeepseekV41VisionMLP(nn.Module):
@@ -1308,8 +1335,15 @@ class DeepseekV41VisionLayer(GradientCheckpointingLayer):
         self.layer_norm2 = DeepseekV41RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp = DeepseekV41VisionMLP(config)
 
-    def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        attn_output, _ = self.self_attn(self.layer_norm1(hidden_states), cos, sin)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        attn_output, _ = self.self_attn(
+            self.layer_norm1(hidden_states), cu_seqlens=cu_seqlens, position_embeddings=position_embeddings
+        )
         hidden_states = hidden_states + attn_output
         return hidden_states + self.mlp(self.layer_norm2(hidden_states))
 
@@ -1553,7 +1587,7 @@ class DeepseekV41PreTrainedModel(PreTrainedModel):
 
 @auto_docstring(
     custom_intro="""
-    The DeepSeek-V4.1 vision encoder: a ViT with 2D RoPE that runs full attention over the patches of one image.
+    The DeepSeek-V4.1 vision encoder: a ViT with 2D RoPE that runs full attention over the patches of each image.
     """
 )
 class DeepseekV41VisionModel(DeepseekV41PreTrainedModel):
@@ -1575,13 +1609,11 @@ class DeepseekV41VisionModel(DeepseekV41PreTrainedModel):
         self.norm = DeepseekV41RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_init()
 
-    def get_position_embeddings(self, height: int, width: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+    def get_position_embeddings(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """2D RoPE: the first half of the frequencies encodes the row of a patch, and the second half its column."""
-        exponents = torch.arange(0, self.rope_dim, 2, dtype=torch.float32, device=device) / self.rope_dim
+        exponents = torch.arange(0, self.rope_dim, 2, dtype=torch.float32, device=position_ids.device) / self.rope_dim
         inv_freq = 1.0 / (self.config.rope_theta**exponents)
-        rows = torch.arange(height, device=device).unsqueeze(1).expand(height, width)
-        columns = torch.arange(width, device=device).unsqueeze(0).expand(height, width)
-        freqs = torch.stack([rows, columns], dim=-1).reshape(-1, 2, 1).float() * inv_freq
+        freqs = position_ids.unsqueeze(-1).float() * inv_freq
         freqs = freqs.flatten(1)
         return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
 
@@ -1589,20 +1621,21 @@ class DeepseekV41VisionModel(DeepseekV41PreTrainedModel):
     @capture_outputs
     @auto_docstring
     def forward(
-        self, pixel_values: torch.Tensor, height: int, width: int, **kwargs: Unpack[TransformersKwargs]
+        self, pixel_values: torch.Tensor, grid_thw: torch.LongTensor, **kwargs: Unpack[TransformersKwargs]
     ) -> BaseModelOutput:
         r"""
-        pixel_values (`torch.Tensor` of shape `(height * width, num_channels * patch_size * patch_size)`):
-            The flattened patches of one image, in row-major order.
-        height (`int`):
-            Number of rows in the image's patch grid.
-        width (`int`):
-            Number of columns in the image's patch grid.
+        pixel_values (`torch.Tensor` of shape `(total_patches, num_channels * patch_size * patch_size)`):
+            The flattened patches of all the images, one image after the other, each in row-major order.
+        grid_thw (`torch.LongTensor` of shape `(num_images, 3)`):
+            The temporal size, height and width of each image's patch grid.
         """
         hidden_states = self.patch_embed(pixel_values.flatten(1).to(self.patch_embed.weight.dtype))
-        cos, sin = self.get_position_embeddings(height, width, hidden_states.device)
+        # With no merging inside the encoder, the position of a patch is its row and column in its own image
+        position_ids = get_vision_position_ids(grid_thw, spatial_merge_size=1, kwargs=kwargs)
+        position_embeddings = self.get_position_embeddings(position_ids.to(hidden_states.device))
+        cu_seqlens = get_vision_cu_seqlens(grid_thw, kwargs=kwargs)
         for layer in self.layers:
-            hidden_states = layer(hidden_states, cos, sin)
+            hidden_states = layer(hidden_states, cu_seqlens=cu_seqlens, position_embeddings=position_embeddings)
         return BaseModelOutput(last_hidden_state=self.norm(hidden_states))
 
 
@@ -1803,11 +1836,13 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 "DeepSeek-V4.1 only takes images, so the temporal size of every grid must be 1.\n"
                 f"`image_grid_thw`: {grids}"
             )
-        patches_per_image = pixel_values.split([height * width for _, height, width in grids])
-        vision_outputs, image_features = [], []
+        vision_outputs = self.vision_tower(pixel_values, image_grid_thw, return_dict=True, **kwargs)
+        # The encoder keeps the patches of all the images in one tensor, but the projector merges squares of
+        # patches, and the grid that they sit in is different for every image
+        patches_per_image = vision_outputs.last_hidden_state.split([height * width for _, height, width in grids])
+        image_features = []
         for patches, (_, height, width) in zip(patches_per_image, grids):
-            outputs = self.vision_tower(patches, height, width, return_dict=True, **kwargs)
-            tokens = self.multi_modal_projector(outputs.last_hidden_state, height, width)
+            tokens = self.multi_modal_projector(patches, height, width)
             # The projector rounds a partial square up, so the token grid is the patch grid divided by the ratio
             num_rows = -(-height // self.multi_modal_projector.downsample_ratio)
             rows = tokens.view(num_rows, -1, tokens.shape[-1])
@@ -1815,24 +1850,11 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             rows = torch.cat([rows, newlines], dim=1).flatten(0, 1)
             image_start, image_end = self.image_start.to(tokens.dtype)[None], self.image_end.to(tokens.dtype)[None]
             image_features.append(torch.cat([image_start, rows, image_end]))
-            vision_outputs.append(outputs)
-
-        # The vision encoder ran one image at a time, so we put its outputs back in the layout of `pixel_values`:
-        # the patches of all the images, one image after the other
-        hidden_states, attentions = None, None
-        if vision_outputs[0].hidden_states is not None:
-            # `output_hidden_states` can select layers, which leaves the other ones as None
-            per_layer = zip(*(outputs.hidden_states for outputs in vision_outputs))
-            hidden_states = tuple(torch.cat(layer) if layer[0] is not None else None for layer in per_layer)
-        if vision_outputs[0].attentions is not None:
-            # A patch only attends to its own image, so the weights of a layer are one block per image
-            per_layer = zip(*(outputs.attentions for outputs in vision_outputs))
-            attentions = tuple(torch.stack([torch.block_diag(*head) for head in zip(*layer)]) for layer in per_layer)
         return BaseModelOutputWithPooling(
-            last_hidden_state=torch.cat([outputs.last_hidden_state for outputs in vision_outputs]),
+            last_hidden_state=vision_outputs.last_hidden_state,
             pooler_output=tuple(image_features),
-            hidden_states=hidden_states,
-            attentions=attentions,
+            hidden_states=vision_outputs.hidden_states,
+            attentions=vision_outputs.attentions,
         )
 
     @can_return_tuple

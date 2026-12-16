@@ -798,18 +798,20 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
         self.assertEqual([features.shape[0] for features in outputs.pooler_output], [10, 5])
         torch.testing.assert_close(outputs.pooler_output[0], first.pooler_output[0])
         torch.testing.assert_close(outputs.pooler_output[1], second.pooler_output[0])
-        # The hidden states and the attentions cover the patches of both images, like `pixel_values`
+        # The hidden states cover the patches of both images, like `pixel_values`
         self.assertEqual(len(outputs.hidden_states), config.vision_config.num_hidden_layers + 1)
         self.assertEqual(outputs.last_hidden_state.shape, (53, config.vision_config.hidden_size))
-        for layer_attention, first_attention, second_attention in zip(
+        # ... and the attentions are one map per image, since no patch attends to the other image
+        num_heads = config.vision_config.num_attention_heads
+        self.assertEqual(len(outputs.attentions), config.vision_config.num_hidden_layers)
+        for layer_attentions, first_attentions, second_attentions in zip(
             outputs.attentions, first.attentions, second.attentions
         ):
-            self.assertEqual(layer_attention.shape, (config.vision_config.num_attention_heads, 53, 53))
-            torch.testing.assert_close(layer_attention[:, :35, :35], first_attention)
-            torch.testing.assert_close(layer_attention[:, 35:, 35:], second_attention)
-            # ... and no patch attends to the other image
-            self.assertEqual(layer_attention[:, :35, 35:].abs().max().item(), 0.0)
-            self.assertEqual(layer_attention[:, 35:, :35].abs().max().item(), 0.0)
+            self.assertEqual(
+                [weights.shape for weights in layer_attentions], [(num_heads, 35, 35), (num_heads, 18, 18)]
+            )
+            torch.testing.assert_close(layer_attentions[0], first_attentions[0])
+            torch.testing.assert_close(layer_attentions[1], second_attentions[0])
 
     def test_fp8_quantizer_conversion(self):
         """
