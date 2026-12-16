@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import re
 import warnings
 from typing import TYPE_CHECKING
@@ -83,14 +84,19 @@ def get_kv_heads_per_rank(tp_plan: dict[str, str], num_heads: int | list[int], t
     """Returns the KV heads each rank holds under `tp_plan`, or `None` if they cannot be evenly sharded."""
     # Projections whose output holds the attention keys, fused or not
     key_projections = ("k_proj", "qkv_proj", "query_key_value")
-    if not any(key.rsplit(".", 1)[-1] in key_projections and style == "colwise" for key, style in tp_plan.items()):
-        # Unsharded heads: no plan, a gathered output, or experts only
-        return num_heads
-    layer_heads = [num_heads] if isinstance(num_heads, int) else num_heads
-    if any(heads % tp_size for heads in layer_heads):
-        return None
-    # A scalar must stay scalar: `early_initialization` broadcasts it, but wants one entry per layer in a list
-    return num_heads // tp_size if isinstance(num_heads, int) else [h // tp_size for h in layer_heads]
+    key_styles = {style for key, style in tp_plan.items() if key.rsplit(".", 1)[-1] in key_projections}
+    if "colwise" in key_styles:
+        layer_heads = [num_heads] if isinstance(num_heads, int) else num_heads
+        if any(heads % tp_size for heads in layer_heads):
+            return None
+        # A scalar must stay scalar: `early_initialization` broadcasts it, but wants one entry per layer in a list
+        return num_heads // tp_size if isinstance(num_heads, int) else [h // tp_size for h in layer_heads]
+    if "unit_colwise" in key_styles:
+        if isinstance(num_heads, int):
+            return num_heads // math.gcd(num_heads, tp_size)
+        return [h // math.gcd(h, tp_size) for h in num_heads]
+    # Unsharded heads: no plan, a gathered output, or experts only
+    return num_heads
 
 
 class TensorParallelLayer:
@@ -748,6 +754,23 @@ def resolve_parallel_plans(
     return tp_plan, ep_plan
 
 
+def _resolve_module_config(modules: dict[str, nn.Module], module_name: str, default_config):
+    """Return the nearest non-composite ancestor module's attention config, falling back to `default_config`."""
+    curr = module_name
+    while curr:
+        mod = modules.get(curr)
+        cfg = getattr(mod, "config", None)
+        if cfg is not None and not getattr(cfg, "sub_configs", None):
+            has_head_dim = getattr(cfg, "head_dim", None) is not None
+            has_hidden_and_heads = (
+                getattr(cfg, "hidden_size", None) is not None and getattr(cfg, "num_attention_heads", None) is not None
+            )
+            if has_head_dim or has_hidden_and_heads:
+                return cfg
+        curr = curr.rpartition(".")[0]
+    return default_config
+
+
 def apply_tensor_parallelism(model: nn.Module, tp_mesh: DeviceMesh, tp_plan: dict[str, str]):
     """
     Apply parameter sharding and forward hooks on the TP mesh.
@@ -764,18 +787,19 @@ def apply_tensor_parallelism(model: nn.Module, tp_mesh: DeviceMesh, tp_plan: dic
             '`DistributedConfig(ep_implementation="all_reduce")`.'
         )
 
-    config = model.config.get_text_config()
+    default_config = model.config.get_text_config()
     mesh_manager = model._mesh_manager
     for name, style_name in tp_plan.items():
         style = ALL_PARALLEL_STYLES[style_name]
         is_param = name in parameters
         module_name, _, param_name = name.rpartition(".") if is_param else (name, "", "")
         module = modules[module_name]
+        module_config = _resolve_module_config(modules, module_name, default_config)
         if is_param:
             style.validate_param(module, param_name, tp_mesh, parameter_name=name)
-            style.shard_param(module, param_name, tp_mesh, config=config, mesh_manager=mesh_manager)
+            style.shard_param(module, param_name, tp_mesh, config=module_config, mesh_manager=mesh_manager)
         else:
-            style.install_forward(module, tp_mesh, config=config, mesh_manager=mesh_manager)
+            style.install_forward(module, tp_mesh, config=module_config, mesh_manager=mesh_manager)
         module._is_hooked = True
 
     return model

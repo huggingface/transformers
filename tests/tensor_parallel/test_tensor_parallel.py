@@ -13,6 +13,7 @@
 # limitations under the License.
 import math
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -28,6 +29,8 @@ from transformers.distributed.tensor_parallel import (
     PackedColwiseParallel,
     PackedRowwiseParallel,
     RowwiseParallel,
+    _resolve_module_config,
+    apply_tensor_parallelism,
     get_kv_heads_per_rank,
 )
 from transformers.distributed.utils import TransformersDeviceMesh
@@ -96,6 +99,59 @@ def _test_norm_grad_impl(_rank, model_id):
         grad_tp = model_tp.model.layers[0].self_attn.q_norm.weight.grad
 
         torch.testing.assert_close(grad_tp.cpu(), grad, rtol=1e-4, atol=1e-6, msg=f"{use_kernels=}")
+
+
+def _test_unit_gqa_static_cache_prefill_decode_impl(_rank, model_path):
+    from transformers import StaticCache
+
+    tp_plan = {
+        "model.layers.*.self_attn.q_proj": "unit_colwise",
+        "model.layers.*.self_attn.k_proj": "unit_colwise",
+        "model.layers.*.self_attn.v_proj": "unit_colwise",
+        "model.layers.*.self_attn.o_proj": "unit_rowwise",
+    }
+    model_tp = LlamaForCausalLM.from_pretrained(
+        model_path,
+        attn_implementation="sdpa",
+        dtype=torch.float32,
+        use_kernels=False,
+        distributed_config=DistributedConfig(tp_size=dist.get_world_size(), tp_plan=tp_plan),
+    )
+    model_tp.eval()
+    model_ref = LlamaForCausalLM.from_pretrained(
+        model_path,
+        attn_implementation="sdpa",
+        dtype=torch.float32,
+        use_kernels=False,
+    ).to(model_tp.device)
+    model_ref.eval()
+
+    # StaticCache.early_initialization must allocate 1 KV head per rank (2 // gcd(2, 4) = 1).
+    cache_tp = StaticCache(config=model_tp.config, max_cache_len=16)
+    cache_tp.early_initialization(
+        batch_size=1,
+        num_heads=get_kv_heads_per_rank(model_tp.tp_plan, model_tp.config.num_key_value_heads, dist.get_world_size()),
+        head_dim=model_tp.config.head_dim,
+        dtype=torch.float32,
+        device=model_tp.device,
+    )
+    assert cache_tp.layers[0].keys.shape[1] == 1
+
+    cache_ref = StaticCache(config=model_ref.config, max_cache_len=16)
+
+    prompt = torch.tensor([[1, 5, 9, 13, 17]], device=model_tp.device)
+    next_token = torch.tensor([[21]], device=model_tp.device)
+
+    with torch.no_grad():
+        # Prefill (q_len=5)
+        out_tp_prefill = model_tp(prompt, past_key_values=cache_tp, use_cache=True)
+        out_ref_prefill = model_ref(prompt, past_key_values=cache_ref, use_cache=True)
+        torch.testing.assert_close(out_tp_prefill.logits.cpu(), out_ref_prefill.logits.cpu(), rtol=1e-4, atol=1e-5)
+
+        # Decode (q_len=1)
+        out_tp_decode = model_tp(next_token, past_key_values=cache_tp, use_cache=True)
+        out_ref_decode = model_ref(next_token, past_key_values=cache_ref, use_cache=True)
+        torch.testing.assert_close(out_tp_decode.logits.cpu(), out_ref_decode.logits.cpu(), rtol=1e-4, atol=1e-5)
 
 
 @is_tensor_parallel_test
@@ -228,6 +284,73 @@ class TestTensorParallelProperties(TestCasePlus):
         sharded = {"layers.*.self_attn.k_proj": "colwise"}
         self.assertEqual(get_kv_heads_per_rank(sharded, [4, 8], tp_size=2), [2, 4])
         self.assertIsNone(get_kv_heads_per_rank(sharded, 3, tp_size=2))
+        self.assertIsNone(get_kv_heads_per_rank(sharded, 2, tp_size=4))
+        self.assertEqual(get_kv_heads_per_rank(sharded, 4, tp_size=4), 1)
+
+        unit_sharded = {"layers.*.self_attn.k_proj": "unit_colwise"}
+        for num_heads, tp_size, expected in (
+            (2, 4, 1),
+            (1, 4, 1),
+            (4, 4, 1),
+            (8, 4, 2),
+            (6, 4, 3),
+            ([2, 2, 2], 4, [1, 1, 1]),
+            ([8, 1], 4, [2, 1]),
+        ):
+            self.assertEqual(get_kv_heads_per_rank(unit_sharded, num_heads, tp_size=tp_size), expected)
+
+
+def _test_unit_gqa_static_cache_prefill_decode_impl(_rank, model_path):
+    from transformers import StaticCache
+
+    tp_plan = {
+        "model.layers.*.self_attn.q_proj": "unit_colwise",
+        "model.layers.*.self_attn.k_proj": "unit_colwise",
+        "model.layers.*.self_attn.v_proj": "unit_colwise",
+        "model.layers.*.self_attn.o_proj": "unit_rowwise",
+    }
+    model_tp = LlamaForCausalLM.from_pretrained(
+        model_path,
+        attn_implementation="sdpa",
+        dtype=torch.float32,
+        use_kernels=False,
+        distributed_config=DistributedConfig(tp_size=dist.get_world_size(), tp_plan=tp_plan),
+    )
+    model_tp.eval()
+    model_ref = LlamaForCausalLM.from_pretrained(
+        model_path,
+        attn_implementation="sdpa",
+        dtype=torch.float32,
+        use_kernels=False,
+    ).to(model_tp.device)
+    model_ref.eval()
+
+    # StaticCache.early_initialization must allocate 1 KV head per rank (2 // gcd(2, 4) = 1).
+    cache_tp = StaticCache(config=model_tp.config, max_cache_len=16)
+    cache_tp.early_initialization(
+        batch_size=1,
+        num_heads=get_kv_heads_per_rank(model_tp.tp_plan, model_tp.config.num_key_value_heads, dist.get_world_size()),
+        head_dim=model_tp.config.head_dim,
+        dtype=torch.float32,
+        device=model_tp.device,
+    )
+    assert cache_tp.layers[0].keys.shape[1] == 1
+
+    cache_ref = StaticCache(config=model_ref.config, max_cache_len=16)
+
+    prompt = torch.tensor([[1, 5, 9, 13, 17]], device=model_tp.device)
+    next_token = torch.tensor([[21]], device=model_tp.device)
+
+    with torch.no_grad():
+        # Prefill (q_len=5)
+        out_tp_prefill = model_tp(prompt, past_key_values=cache_tp, use_cache=True)
+        out_ref_prefill = model_ref(prompt, past_key_values=cache_ref, use_cache=True)
+        torch.testing.assert_close(out_tp_prefill.logits.cpu(), out_ref_prefill.logits.cpu(), rtol=1e-4, atol=1e-5)
+
+        # Decode (q_len=1)
+        out_tp_decode = model_tp(next_token, past_key_values=cache_tp, use_cache=True)
+        out_ref_decode = model_ref(next_token, past_key_values=cache_ref, use_cache=True)
+        torch.testing.assert_close(out_tp_decode.logits.cpu(), out_ref_decode.logits.cpu(), rtol=1e-4, atol=1e-5)
 
 
 @is_tensor_parallel_test
@@ -421,6 +544,59 @@ class TestTensorParallelLayer(TestCasePlus):
         run_distributed(world_size=2)(_test_norm_grad_impl)(model_id)
 
 
+def _test_unit_gqa_static_cache_prefill_decode_impl(_rank, model_path):
+    from transformers import StaticCache
+
+    tp_plan = {
+        "model.layers.*.self_attn.q_proj": "unit_colwise",
+        "model.layers.*.self_attn.k_proj": "unit_colwise",
+        "model.layers.*.self_attn.v_proj": "unit_colwise",
+        "model.layers.*.self_attn.o_proj": "unit_rowwise",
+    }
+    model_tp = LlamaForCausalLM.from_pretrained(
+        model_path,
+        attn_implementation="sdpa",
+        dtype=torch.float32,
+        use_kernels=False,
+        distributed_config=DistributedConfig(tp_size=dist.get_world_size(), tp_plan=tp_plan),
+    )
+    model_tp.eval()
+    model_ref = LlamaForCausalLM.from_pretrained(
+        model_path,
+        attn_implementation="sdpa",
+        dtype=torch.float32,
+        use_kernels=False,
+    ).to(model_tp.device)
+    model_ref.eval()
+
+    # StaticCache.early_initialization must allocate 1 KV head per rank (2 // gcd(2, 4) = 1).
+    cache_tp = StaticCache(config=model_tp.config, max_cache_len=16)
+    cache_tp.early_initialization(
+        batch_size=1,
+        num_heads=get_kv_heads_per_rank(model_tp.tp_plan, model_tp.config.num_key_value_heads, dist.get_world_size()),
+        head_dim=model_tp.config.head_dim,
+        dtype=torch.float32,
+        device=model_tp.device,
+    )
+    assert cache_tp.layers[0].keys.shape[1] == 1
+
+    cache_ref = StaticCache(config=model_ref.config, max_cache_len=16)
+
+    prompt = torch.tensor([[1, 5, 9, 13, 17]], device=model_tp.device)
+    next_token = torch.tensor([[21]], device=model_tp.device)
+
+    with torch.no_grad():
+        # Prefill (q_len=5)
+        out_tp_prefill = model_tp(prompt, past_key_values=cache_tp, use_cache=True)
+        out_ref_prefill = model_ref(prompt, past_key_values=cache_ref, use_cache=True)
+        torch.testing.assert_close(out_tp_prefill.logits.cpu(), out_ref_prefill.logits.cpu(), rtol=1e-4, atol=1e-5)
+
+        # Decode (q_len=1)
+        out_tp_decode = model_tp(next_token, past_key_values=cache_tp, use_cache=True)
+        out_ref_decode = model_ref(next_token, past_key_values=cache_ref, use_cache=True)
+        torch.testing.assert_close(out_tp_decode.logits.cpu(), out_ref_decode.logits.cpu(), rtol=1e-4, atol=1e-5)
+
+
 @is_tensor_parallel_test
 class TestUnitParallel(TestCasePlus):
     """`unit_colwise`/`unit_rowwise` must give every rank whole heads, and never split one."""
@@ -530,6 +706,69 @@ class TestUnitParallel(TestCasePlus):
         self._shard(attention.q_proj, "weight", ALL_PARALLEL_STYLES["unit_colwise"], manager, config)
         self._shard(attention.o_proj, "weight", ALL_PARALLEL_STYLES["unit_rowwise"], manager, config)
         self.assertIs(attention.q_proj._unit_mesh, attention.o_proj._unit_mesh, "the unit mesh is built once")
+
+    def test_resolve_module_config_and_apply_tp_composite_model(self):
+        """Composite multimodal models must resolve each tower's own config (e.g. vision_config vs text_config)."""
+        text_cfg = SimpleNamespace(head_dim=256, num_attention_heads=8, hidden_size=2048)
+        vision_cfg = SimpleNamespace(head_dim=128, num_attention_heads=10, hidden_size=1280)
+        composite_cfg = SimpleNamespace(
+            sub_configs={"text_config": text_cfg, "vision_config": vision_cfg},
+            get_text_config=lambda: text_cfg,
+        )
+
+        vision_tower = torch.nn.Module()
+        vision_tower.config = vision_cfg
+        vision_tower.q_proj = torch.nn.Linear(1280, 10 * 128, bias=False)
+        vision_tower.o_proj = torch.nn.Linear(10 * 128, 1280, bias=False)
+
+        language_model = torch.nn.Module()
+        language_model.q_proj = torch.nn.Linear(2048, 8 * 256, bias=False)
+
+        model = torch.nn.Module()
+        model.config = composite_cfg
+        model.vision_tower = vision_tower
+        model.language_model = language_model
+        manager = self._manager(world_size=4)
+        model._mesh_manager = manager
+
+        modules = dict(model.named_modules())
+        self.assertIs(_resolve_module_config(modules, "vision_tower.q_proj", text_cfg), vision_cfg)
+        self.assertIs(_resolve_module_config(modules, "vision_tower.o_proj", text_cfg), vision_cfg)
+        # No non-composite ancestor with head_dim -> falls back to default_config (text_cfg).
+        self.assertIs(_resolve_module_config(modules, "language_model.q_proj", text_cfg), text_cfg)
+
+        tp_plan = {
+            "vision_tower.q_proj.weight": "unit_colwise",
+            "vision_tower.o_proj.weight": "unit_rowwise",
+            "language_model.q_proj.weight": "unit_colwise",
+        }
+        with (
+            self._fake_device_mesh(),
+            patch.object(tensor_parallel, "distribute_tensor", side_effect=lambda tensor, *a, **kw: tensor),
+        ):
+            apply_tensor_parallelism(model, manager.get_mesh("tp"), tp_plan)
+
+        # vision_tower: 10 heads at head_dim=128, gcd(10, 4)=2 -> (2 groups, 2 replicas) = 5 heads (640) per rank.
+        # (Had it used text_cfg.head_dim=256, 1280 // 256 = 5, gcd(5, 4)=1 -> (1, 4).)
+        self.assertEqual(vision_tower.q_proj._unit_mesh.mesh.shape, (2, 2))
+        self.assertEqual(vision_tower.o_proj._unit_mesh.mesh.shape, (2, 2))
+        # language_model: 8 heads at head_dim=256, gcd(8, 4)=4 -> (4 groups, 1 replica).
+        self.assertEqual(language_model.q_proj._unit_mesh.mesh.shape, (4, 1))
+
+    def test_unit_gqa_tp4_static_cache_prefill_and_decode_parity(self):
+        """GQA (8 Q heads, 2 KV heads) at TP=4 with unit_colwise/unit_rowwise and StaticCache matches TP=1."""
+        config = LlamaConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=8,
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            LlamaForCausalLM(config).save_pretrained(tmp_dir)
+            run_distributed(world_size=4, backend="gloo")(_test_unit_gqa_static_cache_prefill_decode_impl)(tmp_dir)
 
 
 class TestTensorParallelTiedWeights(TestCasePlus):
