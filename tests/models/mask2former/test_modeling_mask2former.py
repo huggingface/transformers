@@ -14,8 +14,10 @@
 """Testing suite for the PyTorch Mask2Former model."""
 
 import copy
+import os
 import unittest
 from functools import cached_property
+from unittest.mock import patch
 
 import numpy as np
 
@@ -23,6 +25,7 @@ from tests._helpers import floats_tensor
 from transformers import Mask2FormerConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import (
     Expectations,
+    require_accelerate,
     require_timm,
     require_torch,
     require_torch_accelerator,
@@ -32,6 +35,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ...distributed_testing_utils import run_distributed
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
@@ -43,12 +47,37 @@ if is_torch_available():
     import torch
 
     from transformers import Mask2FormerForUniversalSegmentation, Mask2FormerModel
+    from transformers.models.mask2former.modeling_mask2former import Mask2FormerLoss
 
     if is_vision_available():
         from transformers import Mask2FormerImageProcessorPil
 
 if is_vision_available():
     from PIL import Image
+
+
+def _test_num_masks_across_processes_impl(rank):
+    from accelerate import PartialState
+
+    world_size = torch.distributed.get_world_size()
+    # the multi-process state that `Trainer` / `Accelerator` set up, here on the workers' existing CPU process group
+    env = {
+        "MASTER_ADDR": "localhost",
+        "LOCAL_WORLD_SIZE": str(world_size),
+        "OMP_NUM_THREADS": str(torch.get_num_threads()),
+    }
+    try:
+        with patch.dict(os.environ, env):
+            PartialState(cpu=True)
+        criterion = Mask2FormerLoss(Mask2FormerConfig(), weight_dict={})
+        # a different number of target masks on each process
+        class_labels = [torch.zeros(4 * (rank + 1), dtype=torch.long)]
+        num_masks = criterion.get_num_masks(class_labels, device=torch.device("cpu"))
+        # as in the original Mask2Former, the average number of target masks per process
+        average_num_masks = sum(4 * (r + 1) for r in range(world_size)) / world_size
+        torch.testing.assert_close(num_masks, torch.tensor(average_num_masks))
+    finally:
+        PartialState._reset_state()
 
 
 class Mask2FormerModelTester(ModelTesterConfigMixin):
@@ -349,6 +378,10 @@ class Mask2FormerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompat
                 self.assertEqual(model.pixel_level_module.encoder.out_indices, [1, 2, 3])
             elif model.__class__.__name__ == "Mask2FormerForUniversalSegmentation":
                 self.assertEqual(model.model.pixel_level_module.encoder.out_indices, [1, 2, 3])
+
+    @require_accelerate
+    def test_num_masks_across_processes(self):
+        run_distributed(world_size=2, backend="gloo")(_test_num_masks_across_processes_impl)()
 
 
 TOLERANCE = 2e-4

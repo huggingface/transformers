@@ -733,7 +733,7 @@ class OneFormerLoss(nn.Module):
         world_size = 1
         if is_accelerate_available():
             if PartialState._shared_state != {}:
-                num_masks = reduce(num_masks)
+                num_masks = reduce(num_masks, reduction="sum")
                 world_size = PartialState().num_processes
 
         num_masks = torch.clamp(num_masks / world_size, min=1)

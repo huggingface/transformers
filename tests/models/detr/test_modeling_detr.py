@@ -16,15 +16,26 @@
 import copy
 import inspect
 import math
+import os
 import unittest
 from functools import cached_property
+from unittest.mock import patch
 
 from parameterized import parameterized
 
 from transformers import DetrConfig, ResNetConfig, is_torch_available, is_vision_available
-from transformers.testing_utils import Expectations, require_timm, require_torch, require_vision, slow, torch_device
+from transformers.testing_utils import (
+    Expectations,
+    require_accelerate,
+    require_timm,
+    require_torch,
+    require_vision,
+    slow,
+    torch_device,
+)
 
 from ..._helpers import floats_tensor
+from ...distributed_testing_utils import run_distributed
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import (
@@ -46,6 +57,39 @@ if is_vision_available():
     from PIL import Image
 
     from transformers import DetrImageProcessorPil
+
+
+def _test_loss_num_boxes_across_processes_impl(rank):
+    from accelerate import PartialState
+
+    from transformers.loss.loss_for_object_detection import HungarianMatcher, ImageLoss
+
+    world_size = torch.distributed.get_world_size()
+    # the multi-process state that `Trainer` / `Accelerator` set up, here on the workers' existing CPU process group
+    env = {
+        "MASTER_ADDR": "localhost",
+        "LOCAL_WORLD_SIZE": str(world_size),
+        "OMP_NUM_THREADS": str(torch.get_num_threads()),
+    }
+    try:
+        with patch.dict(os.environ, env):
+            PartialState(cpu=True)
+        # a different number of target boxes on each process, every prediction at an L1 distance of 1.0 from every target
+        num_target_boxes = 4 * (rank + 1)
+        outputs = {"logits": torch.zeros(1, 10, 3), "pred_boxes": torch.full((1, 10, 4), 0.5)}
+        targets = [
+            {
+                "class_labels": torch.zeros(num_target_boxes, dtype=torch.long),
+                "boxes": torch.full((num_target_boxes, 4), 0.25),
+            }
+        ]
+        criterion = ImageLoss(HungarianMatcher(), num_classes=2, eos_coef=0.1, losses=["boxes"])
+        loss_bbox = criterion(outputs, targets)["loss_bbox"]
+        # as in the original DETR, the losses are normalized by the average number of target boxes per process
+        average_num_boxes = sum(4 * (r + 1) for r in range(world_size)) / world_size
+        torch.testing.assert_close(loss_bbox, torch.tensor(num_target_boxes / average_num_boxes))
+    finally:
+        PartialState._reset_state()
 
 
 class DetrModelTester(ModelTesterConfigMixin):
@@ -423,6 +467,10 @@ class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
 
             self.assertIsNotNone(outputs.auxiliary_outputs)
             self.assertEqual(len(outputs.auxiliary_outputs), self.model_tester.num_hidden_layers - 1)
+
+    @require_accelerate
+    def test_loss_num_boxes_across_processes(self):
+        run_distributed(world_size=2, backend="gloo")(_test_loss_num_boxes_across_processes_impl)()
 
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
