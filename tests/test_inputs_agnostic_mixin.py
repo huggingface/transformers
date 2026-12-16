@@ -2211,8 +2211,10 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
         model(**model_kwargs)
 
 
+# Checks that the test setup is sane (small model tester, expected tester mixins). The name must not start with
+# `Test`: pytest would collect this mixin on its own (default `python_classes = "Test*"`).
 @require_torch
-class TesterInterfaceMixin(ModelTesterHost):
+class SetupSanityTesterMixin(ModelTesterHost):
     def test_num_layers_is_small(self):
         # TODO (if possible): Avoid exceptional cases, especially for `OwlViT`.
         # ⛔ DO NOT edit this list (unless there is really nothing to tweak in the model tester class and approved by the reviewer) ⛔!

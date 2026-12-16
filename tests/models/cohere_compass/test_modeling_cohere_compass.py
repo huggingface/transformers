@@ -26,6 +26,7 @@ from transformers.testing_utils import Expectations, require_torch, require_torc
 from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -71,7 +72,7 @@ class CohereCompassTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class CohereCompassTextModelTest(CausalLMModelTest, unittest.TestCase):
+class CohereCompassTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = CohereCompassTextModelTester
 
     def test_text_config_is_causal(self):
@@ -345,6 +346,7 @@ class CohereCompassIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         expected_texts = Expectations(
             {
                 ("cuda", None): "The dog in the picture is a Labrador Retriever. Labradors are known for their friendly and outgoing nature, making them excellent family pets. They are",
+                ("xpu", 5): "The dog in the picture is a Labrador Retriever. Labradors are known for their friendly and outgoing nature, making them excellent family pets. They are",
             }
         )  # fmt: skip
 
@@ -369,7 +371,11 @@ class CohereCompassIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", (8, 6)): [
                     "The dog in the picture is a Labrador Retriever. Labradors are known for their friendly and outgoing nature, making them excellent family pets. They are",
                     "Waves of blue embrace,\nWhispering secrets in the sea,\nNature's symphony.",
-                ]
+                ],
+                ("xpu", 5): [
+                    'The dog in the picture is a Labrador Retriever. Labradors are known for their friendly and outgoing nature, often described as "the joy of the',
+                    "Waves of blue embrace,\nWhispering secrets in the sea,\nNature's symphony.",
+                ],
             }
         )  # fmt: skip
 

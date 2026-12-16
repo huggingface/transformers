@@ -988,6 +988,11 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
 
         self.model.save_pretrained(save_directory, **kwargs)
 
+        # The processor goes first, so that the pipeline's own tokenizer, feature extractor and image processor
+        # win if they write the same files
+        if self.processor is not None:
+            self.processor.save_pretrained(save_directory, **kwargs)
+
         if self.tokenizer is not None:
             self.tokenizer.save_pretrained(save_directory, **kwargs)
 

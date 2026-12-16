@@ -41,7 +41,6 @@ from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
-    BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
     MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
@@ -985,7 +984,8 @@ class Qwen4MoeTextPLELayer(nn.Module):
             gated_value = apply_mask_to_padding_states(gated_value, conv_mask)
             gated_value_normed = apply_mask_to_padding_states(gated_value_normed, conv_mask)
         output = gated_value + self._short_conv(gated_value_normed, cache, **kwargs)
-        return output
+        # Under autocast the gate's sum runs in fp32; keep the streams in their own dtype
+        return output.to(hidden_states.dtype)
 
 
 @auto_docstring
@@ -1607,7 +1607,7 @@ class Qwen4MoeTextModel(Qwen4MoePreTrainedModel):
         use_cache: bool | None = None,
         ple_input_ids: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
+    ) -> MoeModelOutputWithPast:
         r"""
         ple_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Original token ids used by Per-Layer Embedding (PLE). This is only needed when PLE is enabled and

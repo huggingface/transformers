@@ -37,6 +37,7 @@ from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -80,7 +81,7 @@ class Dots3NoteTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Dots3NoteTextModelTest(CausalLMModelTest, unittest.TestCase):
+class Dots3NoteTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Dots3NoteTextModelTester
     test_all_params_have_gradient = False  # The shared DSA indexer has no auxiliary training loss.
     is_compression_based = True
