@@ -130,7 +130,6 @@ def build_rpos(query_layer, key_layer, relative_pos, position_buckets: int, max_
         return relative_pos
 
 
-# Copied from transformers.models.t5.modeling_t5.eager_attention_forward
 def eager_attention_forward(
     module: nn.Module,
     query: torch.Tensor,
@@ -145,8 +144,8 @@ def eager_attention_forward(
     if scaling is None:
         scaling = query.size(-1) ** -0.5
 
-    # Take the dot product between "query" and "key" to get the raw attention scores.
-    attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
+    # Scale before the matmul so fp16 scores don't overflow
+    attn_weights = torch.matmul(query, key.transpose(2, 3) * scaling)
 
     if position_bias is not None:
         attn_weights = attn_weights + position_bias
@@ -596,8 +595,10 @@ class DebertaV2Encoder(nn.Module):
                 inputs_embeds=hidden_states,
                 attention_mask=attention_mask,
             )
-        # A (batch, query, key) mask, nonzero where the query attends to the key
-        attention_mask = attention_mask.unsqueeze(1).bool()
+        # A (batch, query, key) or (batch, 1, query, key) mask, nonzero where the query attends to the key
+        if attention_mask.dim() == 3:
+            attention_mask = attention_mask.unsqueeze(1)
+        attention_mask = attention_mask.bool()
         return torch.where(attention_mask, 0.0, torch.finfo(hidden_states.dtype).min).to(hidden_states.dtype)
 
     def get_rel_pos(self, hidden_states, query_states=None, relative_pos=None):
