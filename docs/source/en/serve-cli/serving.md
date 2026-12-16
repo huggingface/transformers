@@ -1827,19 +1827,19 @@ Inline it as `chat_template` in the `--decision-config` file, or ship it as `dec
 
 ## v1/audio/speech
 
-The `v1/audio/speech` endpoint generates speech with text-to-speech models such as VibeVoice (which requires `diffusers`) and Higgs Audio V2. It follows the [Speech API](https://platform.openai.com/docs/api-reference/audio/createSpeech) format.
+The `v1/audio/speech` endpoint generates speech with text-to-speech models such as [Gradium Phonon TTS](../model_doc/gradium_phonon_tts), VibeVoice (which requires `diffusers`) and Higgs Audio V2. It follows the [Speech API](https://platform.openai.com/docs/api-reference/audio/createSpeech) format.
 
 ```shell
 curl -X POST http://localhost:8000/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "vibevoice/VibeVoice-1.5B-hf",
+    "model": "gradium/phonon-40m-en",
     "input": "Hello, nice to meet you."
   }' \
   --output speech.wav
 ```
 
-The response is a WAV file by default, and `response_format` can also be `flac`, `mp3`, `opus`, or `pcm` (raw 16-bit samples). The `X-Audio-Sample-Rate` and `X-Audio-Channels` response headers describe the audio: 24 kHz mono for VibeVoice and Higgs Audio V2. `voice` and `speed` are accepted but ignored. To speak in another voice, pass a recording of it as `ref_audio` (base64, a URL, or a file path), and optionally its transcript as `ref_text`, which some models use.
+The response is a WAV file by default, and `response_format` can also be `flac`, `mp3`, `opus`, or `pcm` (raw 16-bit samples). The `X-Audio-Sample-Rate` and `X-Audio-Channels` response headers describe the audio: 24 kHz mono for these models. `voice` and `speed` are accepted but ignored. To speak in another voice, pass a recording of it as `ref_audio` (base64, a URL, or a file path), and optionally its transcript as `ref_text`, which some models use. Phonon takes its voices as latents instead: pass the path of a voice file, such as one of [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices), as `ref_audio`. Without one, it speaks with its checkpoint's default voice.
 
 ### Streaming
 

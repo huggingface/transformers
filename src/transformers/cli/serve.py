@@ -196,12 +196,12 @@ class Serve:
         """
         import uvicorn
 
-        from .serving.audio import SpeechHandler
         from .serving.chat_completion import ChatCompletionHandler
         from .serving.completion import CompletionHandler
         from .serving.model_manager import ModelManager
         from .serving.response import ResponseHandler
         from .serving.server import build_server
+        from .serving.speech import SpeechHandler
         from .serving.systemone import SystemOneHandler
         from .serving.transcription import TranscriptionHandler
         from .serving.utils import freeze_garbage_collector, set_serve_log_level

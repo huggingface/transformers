@@ -41,12 +41,12 @@ from parameterized import parameterized
 
 from transformers import DecisionConfig
 from transformers.cli.serve import Serve
-from transformers.cli.serving.audio import SpeechHandler
 from transformers.cli.serving.chat_completion import ChatCompletionHandler
 from transformers.cli.serving.completion import CompletionHandler
 from transformers.cli.serving.model_manager import METAL_FLASH_ATTN, EngineClient, ModelLoader, ModelManager
 from transformers.cli.serving.response import ResponseHandler, compute_usage
 from transformers.cli.serving.server import build_server
+from transformers.cli.serving.speech import SpeechHandler
 from transformers.cli.serving.systemone import SystemOneHandler
 from transformers.cli.serving.transcription import TranscriptionHandler
 from transformers.cli.serving.utils import (
@@ -1089,7 +1089,7 @@ class TestSpeechHandler(unittest.TestCase):
                 {"input": "Hi.", "ref_audio": embedding}, "gradium_phonon_tts"
             )
             # Without `ref_audio`, it reads with its checkpoint's default voice
-            with patch("transformers.cli.serving.audio.cached_file", return_value=embedding) as default_voice:
+            with patch("transformers.cli.serving.speech.cached_file", return_value=embedding) as default_voice:
                 _, default_kwargs = SpeechHandler.get_processor_inputs_from_request(
                     {"model": "gradium/phonon-40m-en@main", "input": "Hi."}, "gradium_phonon_tts"
                 )

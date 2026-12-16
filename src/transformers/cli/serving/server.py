@@ -28,10 +28,10 @@ if is_serve_available():
     from fastapi.responses import JSONResponse, StreamingResponse
 
 if TYPE_CHECKING:
-    from .audio import SpeechHandler
     from .chat_completion import ChatCompletionHandler
     from .completion import CompletionHandler
     from .response import ResponseHandler
+    from .speech import SpeechHandler
     from .systemone import SystemOneHandler
     from .transcription import TranscriptionHandler
 
