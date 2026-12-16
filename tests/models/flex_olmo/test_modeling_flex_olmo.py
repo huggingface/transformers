@@ -20,7 +20,7 @@ from transformers import is_torch_available
 from transformers.models.auto.tokenization_auto import AutoTokenizer
 from transformers.testing_utils import (
     Expectations,
-    backend_device_count,
+    backend_addressable_device_count,
     get_cpu_ram_total_gib,
     require_torch,
     slow,
@@ -81,7 +81,7 @@ class FlexOlmoIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             # MergeModulelist buffer used while fusing expert shards, causing OOM. A 70% max_memory
             # cap fixed it. bfloat16 now provides enough headroom, but keep the cap as a reminder that
             # large MoE loads need reserved temporary memory; ideally the loader would handle this.
-            n = backend_device_count(torch_device)
+            n = backend_addressable_device_count(torch_device)
             if n > 0 and torch_device != "cpu":
                 torch_accel = getattr(torch, torch_device)
                 per_device = int(

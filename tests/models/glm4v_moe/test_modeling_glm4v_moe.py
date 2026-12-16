@@ -24,7 +24,7 @@ from transformers import (
     is_torch_available,
 )
 from transformers.testing_utils import (
-    backend_device_count,
+    backend_addressable_device_count,
     get_cpu_ram_total_gib,
     require_flash_attn,
     require_torch,
@@ -225,7 +225,7 @@ class Glm4vMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         # MergeModulelist temporary buffer that fuses per-expert weight shards into
         # a single gate_up_proj tensor during from_pretrained — causing CUDA OOM on
         # multi-GPU runners. A 70% per-GPU max_memory cap reserves the headroom.
-        n = backend_device_count(torch_device)
+        n = backend_addressable_device_count(torch_device)
         if n > 0 and torch_device != "cpu":
             torch_accel = getattr(torch, torch_device)
             per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)

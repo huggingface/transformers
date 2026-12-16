@@ -17,7 +17,7 @@ import unittest
 from transformers import is_torch_available
 from transformers.testing_utils import (
     Expectations,
-    backend_device_count,
+    backend_addressable_device_count,
     require_deterministic_for_xpu,
     require_torch,
     require_torch_accelerator,
@@ -97,7 +97,7 @@ class CwmIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         # `lm_head`, 1.47 GiB) to CPU and fills the GPUs almost entirely. The offloaded modules are moved to GPU 0 at
         # forward time, which then OOMs. A 70% per-GPU cap keeps room for them and for the activations.
         cls.max_memory = None
-        n = backend_device_count(torch_device)
+        n = backend_addressable_device_count(torch_device)
         if n > 0 and torch_device != "cpu":
             torch_accel = getattr(torch, torch_device)
             per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)

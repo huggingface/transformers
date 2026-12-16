@@ -27,7 +27,7 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
-    backend_device_count,
+    backend_addressable_device_count,
     get_cpu_ram_total_gib,
     require_flash_attn,
     require_torch,
@@ -304,7 +304,7 @@ class Qwen3VLMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         # from_pretrained — causing CUDA OOM on multi-GPU runners. A 70% per-GPU max_memory cap
         # reserves the headroom.
         cls.max_memory = None
-        n = backend_device_count(torch_device)
+        n = backend_addressable_device_count(torch_device)
         if n > 0 and torch_device != "cpu":
             torch_accel = getattr(torch, torch_device)
             per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)

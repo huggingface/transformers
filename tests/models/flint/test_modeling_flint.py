@@ -18,7 +18,7 @@ import unittest
 
 from transformers import AutoTokenizer, is_torch_available
 from transformers.testing_utils import (
-    backend_device_count,
+    backend_addressable_device_count,
     get_cpu_ram_total_gib,
     require_torch,
     require_torch_accelerator,
@@ -120,7 +120,7 @@ class FlintIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             cls.offload_dir = tempfile.TemporaryDirectory()
             # `device_map="auto"` budgets each device to its full capacity, leaving nothing for the
             # ~1 GiB temporary the expert gate/up merge allocates while loading.
-            n = backend_device_count(torch_device)
+            n = backend_addressable_device_count(torch_device)
             if n > 0 and torch_device != "cpu":
                 torch_accel = getattr(torch, torch_device)
                 per_device = int(

@@ -22,7 +22,7 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
-    backend_device_count,
+    backend_addressable_device_count,
     cleanup,
     get_cpu_ram_total_gib,
     get_device_properties,
@@ -194,7 +194,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         # device_map="auto" budgets each visible device to full capacity, leaving no
         # room for the final ~288 MiB weight copy, which OOMs multi-GPU runners.
-        n = backend_device_count(torch_device)
+        n = backend_addressable_device_count(torch_device)
         if n > 0 and torch_device != "cpu":
             torch_accel = getattr(torch, torch_device)
             per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)
