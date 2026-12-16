@@ -74,6 +74,14 @@ def get_initial_states(
         return initial_state
 
 
+@torch.compiler.disable  # like `PagedAttentionCache.update`, which writes the KV cache
+def write_states(states: torch.Tensor, write_index: torch.Tensor, new_states: torch.Tensor) -> None:
+    """Writes `new_states` into the `states` tensor, at the rows given by `write_index`. This runs outside of
+    torch.compile because if `states` is a view into a larger tensor with a different dtype (as is the case in
+    continuous batching) torch.compile will fail."""
+    states.index_copy_(0, write_index, new_states.to(states.dtype))
+
+
 def insert_states_into_packed_sequence(
     hidden_states: torch.Tensor,
     states: torch.Tensor,

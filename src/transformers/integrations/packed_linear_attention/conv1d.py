@@ -21,7 +21,14 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation.continuous_batching import PagedAttentionCache
-from .utils import P, R, get_initial_states, insert_states_into_packed_sequence, supports_packed_inference
+from .utils import (
+    P,
+    R,
+    get_initial_states,
+    insert_states_into_packed_sequence,
+    supports_packed_inference,
+    write_states,
+)
 
 
 def packed_causal_conv1d_forward(
@@ -125,7 +132,7 @@ def conv1d_and_update_varlen(
     if conv_state is not None and write_index is not None:
         state_positions = torch.arange(state_len, device=device)
         new_states = packed_states[packed_cu_seq_lens[1:, None] - state_len + state_positions]
-        conv_state.index_copy_(0, write_index.long(), new_states.transpose(1, 2).to(conv_state.dtype))
+        write_states(conv_state, write_index.long(), new_states.transpose(1, 2))
 
     # Convolve the whole packed stream in fp32. Row i of the output is the conv of the packed rows i to i + state_len.
     packed_states = packed_states.float()
@@ -192,7 +199,7 @@ def conv1d_and_update_decode(
 
     # If needed, write the new states back to the cache
     if conv_state is not None and write_index is not None:
-        conv_state.index_copy_(0, write_index.long(), all_states[:, :, 1:])
+        write_states(conv_state, write_index.long(), all_states[:, :, 1:])
 
     # Perform the convolution in the weight dtype (fp32 accumulation), then apply the activation if needed
     out = nn.functional.conv1d(all_states.to(weight.dtype), weight[:, None], bias, groups=conv_dim)[:, :, 0]
