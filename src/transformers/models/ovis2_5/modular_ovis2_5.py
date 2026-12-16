@@ -534,8 +534,7 @@ class Ovis2_5VisionModel(Ovis2_5PreTrainedModel, MuseGlimmerVisionModel):
 
 @auto_docstring(custom_intro="The bare Ovis2.5 multimodal model, without the language modeling head.")
 class Ovis2_5Model(PerceptionLMModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
-    _image_features_layout = "tuple"
+    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: Ovis2_5Config):
         super().__init__(config)

@@ -451,8 +451,7 @@ class InternVLModelOutputWithPast(LlavaModelOutputWithPast):
 
 
 class InternVLModel(LlavaModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
-    _image_features_layout = "stacked"
+    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
 
     def pixel_shuffle(self, vision_features: torch.Tensor, scale_factor: float = 0.5):
         """Perform pixel shuffle downsampling on vision features.

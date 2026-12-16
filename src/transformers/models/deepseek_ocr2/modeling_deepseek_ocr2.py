@@ -1373,8 +1373,7 @@ class DeepseekOcr2TextModel(DeepseekOcr2TextPreTrainedModel):
 )
 class DeepseekOcr2Model(DeepseekOcr2PreTrainedModel):
     base_model_prefix = "model"
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
-    _image_features_layout = "list"
+    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: DeepseekOcr2Config):
         super().__init__(config)

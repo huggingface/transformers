@@ -664,8 +664,7 @@ class MossTranscribeDiarizeCausalLMOutputWithPast(AudioFlamingo3CausalLMOutputWi
     """
 )
 class MossTranscribeDiarizeModel(AudioFlamingo3Model):
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
-    _audio_features_layout = "flat"
+    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
 
     @can_return_tuple
     @auto_docstring(

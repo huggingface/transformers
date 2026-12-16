@@ -979,8 +979,7 @@ class Gemma4UnifiedModel(Gemma4Model):
     projected directly through the multimodal embedder (RMSNorm → Linear).
     """
 
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: the per-item tensors, zero-padded and stacked
-    _audio_features_layout = "padded"
+    _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
 
     def __init__(self, config: Gemma4UnifiedConfig):
         super().__init__(config)

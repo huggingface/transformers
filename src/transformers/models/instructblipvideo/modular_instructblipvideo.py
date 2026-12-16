@@ -240,8 +240,7 @@ class InstructBlipVideoModel(InstructBlipModel):
 
 
 class InstructBlipVideoForConditionalGeneration(InstructBlipForConditionalGeneration):
-    # `pooler_output` of the deprecated `get_video_features` on `main`: the per-item tensors, stacked
-    _video_features_layout = "stacked"
+    _video_features_layout = "stacked"  # `pooler_output` of the deprecated `get_video_features`
 
     @can_return_tuple
     @auto_docstring

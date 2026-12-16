@@ -942,8 +942,7 @@ class DeepseekOcr2TextModel(DeepseekV2Model):
 
 
 class DeepseekOcr2Model(LlavaNextModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
-    _image_features_layout = "list"
+    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: DeepseekOcr2Config):
         super().__init__(config)

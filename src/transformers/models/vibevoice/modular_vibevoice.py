@@ -192,8 +192,7 @@ class VibeVoicePreTrainedModel(VoxtralPreTrainedModel):
     """
 )
 class VibeVoiceModel(VoxtralModel):
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
-    _audio_features_layout = "flat"
+    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
 
     def __init__(self, config: VibeVoiceConfig):
         super().__init__(config)

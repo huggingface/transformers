@@ -662,7 +662,7 @@ class GlmImageModel(Glm4vModel):
             image_tokens (`torch.LongTensor` of shape `(total_patches,)`):
                 Discrete token indices from the VQVAE codebook.
         """
-        # One encode per image, as one call over all images holds all their [positions, codes] distances at once
+        # One encode per image: a batched call holds every pairwise distance at once
         if isinstance(hidden_states, torch.Tensor):
             hidden_states = hidden_states.split(
                 (image_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()

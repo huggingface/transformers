@@ -2223,10 +2223,8 @@ class Gemma4Model(Gemma4PreTrainedModel):
     accepts_loss_kwargs = False
     _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
-    _image_features_layout = "tuple"
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: the per-item tensors, zero-padded and stacked
-    _audio_features_layout = "padded"
+    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
+    _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
 
     def __init__(self, config: Gemma4Config):
         super().__init__(config)

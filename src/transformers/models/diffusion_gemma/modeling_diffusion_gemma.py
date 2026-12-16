@@ -998,10 +998,8 @@ class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel):
     accepts_loss_kwargs = False
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
-    _image_features_layout = "stacked"
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: the per-item tensors, zero-padded and stacked
-    _audio_features_layout = "padded"
+    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
     _can_record_outputs = {
         "router_logits": OutputRecorder(DiffusionGemmaTextRouter, index=0),
         "hidden_states": DiffusionGemmaEncoderTextLayer,

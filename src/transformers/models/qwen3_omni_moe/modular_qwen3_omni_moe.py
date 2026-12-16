@@ -1163,8 +1163,7 @@ class Qwen3OmniMoeThinkerModel(Qwen2_5OmniThinkerModel):
         "router_logits": OutputRecorder(Qwen3OmniMoeThinkerTextTopKRouter, index=0),
     }
 
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
-    _audio_features_layout = "flat"
+    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
 
     def get_video_embeds(
         self,

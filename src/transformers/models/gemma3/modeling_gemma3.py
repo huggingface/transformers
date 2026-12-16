@@ -746,8 +746,7 @@ class Gemma3Model(Gemma3PreTrainedModel):
     accepts_loss_kwargs = False
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
-    _image_features_layout = "stacked"
+    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: Gemma3Config):
         super().__init__(config)

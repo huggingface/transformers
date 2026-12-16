@@ -841,8 +841,7 @@ class DiffusionGemmaEncoderModel(DiffusionGemmaPreTrainedModel, Gemma4Model):
         "attentions": DiffusionGemmaEncoderTextAttention,
     }
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
-    _image_features_layout = "stacked"
+    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: DiffusionGemmaConfig):
         DiffusionGemmaPreTrainedModel.__init__(config)

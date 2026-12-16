@@ -1059,8 +1059,7 @@ class Step3p7Model(DeepseekOcr2Model):
     input_modalities = ("image", "text")
     config: Step3p7Config
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
-    _image_features_layout = "list"
+    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: Step3p7Config):
         Step3p7PreTrainedModel.__init__(self, config)

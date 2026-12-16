@@ -77,7 +77,7 @@ class DeepseekVLV2PreTrainedModel(PreTrainedModel):
 
     _supports_flash_attn = True
     _supports_sdpa = True
-    # The tile grid of each image sets its token count, so `get_image_embeds` reads it on the host.
+    # Token counts depend on each image's tile grid, read on the host
     _can_compile_fullgraph = False
     _supports_flex_attn = True
     _supports_attention_backend = True
@@ -93,8 +93,7 @@ class DeepseekVLV2PreTrainedModel(PreTrainedModel):
 @auto_docstring
 class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
     base_model_prefix = "model"
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
-    _image_features_layout = "list"
+    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: DeepseekVLV2Config):
         super().__init__(config)

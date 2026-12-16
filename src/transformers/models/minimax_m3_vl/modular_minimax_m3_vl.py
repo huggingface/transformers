@@ -781,8 +781,7 @@ class MiniMaxM3VLCausalLMOutputWithPast(AriaCausalLMOutputWithPast):
 class MiniMaxM3VLModel(LlavaModel):
     config: MiniMaxM3VLConfig
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
-    _image_features_layout = "tuple"
+    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: MiniMaxM3VLConfig):
         super().__init__(config)
@@ -802,8 +801,6 @@ class MiniMaxM3VLModel(LlavaModel):
         image_grid_thw: torch.Tensor,
         **kwargs,
     ) -> MultimodalEmbeddingOutput:
-        # The projected and spatially merged features, ready to scatter into the text embeddings, with the vision
-        # tower's outputs
         vision_outputs = self.vision_tower(pixel_values=pixel_values, grid_thw=image_grid_thw, **kwargs)
         image_features = self.multi_modal_projector(vision_outputs.last_hidden_state.squeeze(0))
         split_sizes = image_grid_thw.prod(-1) // self.multi_modal_projector.spatial_merge_size**2

@@ -1757,8 +1757,7 @@ class Qwen3OmniMoeThinkerModel(Qwen3OmniMoePreTrainedModelForConditionalGenerati
     ]
     _can_compile_fullgraph = True
 
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
-    _audio_features_layout = "flat"
+    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
     _can_record_outputs = {
         "hidden_states": Qwen3OmniMoeThinkerTextDecoderLayer,
         "attentions": Qwen3OmniMoeThinkerTextAttention,

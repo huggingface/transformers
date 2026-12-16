@@ -1511,8 +1511,7 @@ class Molmo2Model(LlavaModel):
 
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
-    _image_features_layout = "tuple"
+    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: Molmo2Config):
         Molmo2PreTrainedModel.__init__(self, config)
@@ -1525,10 +1524,7 @@ class Molmo2Model(LlavaModel):
     @select_hidden_states(
         lambda self: [layer + 1 if layer >= 0 else layer for layer in self.config.adapter_config.vision_feature_layer]
     )
-    @auto_docstring(
-        custom_intro="Obtains pooled image features from the vision tower and the adapter: the `embeds` hold the "
-        "`(num_image_tokens, hidden_size)` rows of all images."
-    )
+    @auto_docstring(custom_intro="Obtains the image embeddings from the vision tower and the adapter.")
     def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
@@ -1577,10 +1573,7 @@ class Molmo2Model(LlavaModel):
         )
 
     @can_return_tuple
-    @auto_docstring(
-        custom_intro="Obtains pooled video features from the vision tower and the adapter: the `embeds` hold the "
-        "`(num_video_tokens, hidden_size)` rows of all videos."
-    )
+    @auto_docstring(custom_intro="Obtains the video embeddings from the vision tower and the adapter.")
     def get_video_embeds(
         self,
         pixel_values_videos: torch.Tensor,

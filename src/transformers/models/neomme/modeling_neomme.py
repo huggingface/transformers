@@ -489,8 +489,7 @@ class NeoMMEPreTrainedModel(PreTrainedModel):
     """
 )
 class NeoMMEModel(NeoMMEPreTrainedModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: all items' rows in one tensor
-    _image_features_layout = "flat"
+    _image_features_layout = "flat"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: NeoMMEConfig):
         super().__init__(config)
@@ -520,7 +519,7 @@ class NeoMMEModel(NeoMMEPreTrainedModel):
                 f"{self.config.patch_dim} (= 3 * patch_size ** 2 with patch_size={self.config.patch_size})"
             )
         image_features = self.patch_embeddings(pixel_values.to(self.patch_embeddings.norm.weight.dtype))
-        # Every image's patches in one list, placed by the ids alone: one item
+        # A single item: position ids place every image's patches
         split_sizes = torch.full((1,), image_features.shape[0], device=image_features.device)
         return MultimodalEmbeddingOutput(
             last_hidden_state=image_features, embeds=image_features, num_tokens=split_sizes

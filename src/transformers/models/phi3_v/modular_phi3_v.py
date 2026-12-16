@@ -248,7 +248,7 @@ class Phi3VModel(LlavaNextModel):
     """
 )
 class Phi3VForConditionalGeneration(LlavaNextForConditionalGeneration):
-    # The prefill runs again with the long RoPE factors, see `prepare_inputs_for_generation`
+    # The prefill reruns with the long RoPE factors
     _reuses_mm_encoder_outputs = True
 
     def pack_image_features(self, **super_kwargs):

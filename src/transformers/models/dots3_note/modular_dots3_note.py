@@ -990,10 +990,8 @@ class Dots3NoteModel(Dots3NotePreTrainedModel, InklingModel):
     config: Dots3NoteConfig
     input_modalities = ("image", "video", "audio", "text")
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
-    _image_features_layout = "tuple"
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
-    _audio_features_layout = "flat"
+    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
+    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
 
     def __init__(self, config: Dots3NoteConfig):
         Dots3NotePreTrainedModel.__init__(self, config)

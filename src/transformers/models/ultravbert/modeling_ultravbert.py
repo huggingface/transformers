@@ -184,8 +184,7 @@ class UltraVBertPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class UltraVBertModel(UltraVBertPreTrainedModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
-    _image_features_layout = "list"
+    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: UltraVBertConfig):
         super().__init__(config)

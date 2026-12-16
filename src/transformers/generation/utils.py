@@ -553,7 +553,7 @@ class GenerationMixin(ContinuousMixin):
 
     # Should be overwritten by models that can generate non-text output
     output_modalities = ("text",)
-    # Whether decoding can run the prefill again, and so needs the pre-encoded multimodal features after it
+    # Whether the prefill can rerun during decoding, so the pre-encoded features must be kept
     _reuses_mm_encoder_outputs = False
 
     def adjust_generation_fn(
@@ -1150,8 +1150,7 @@ class GenerationMixin(ContinuousMixin):
         return decoder_input_ids, model_kwargs
 
     def _modality_token_id(self: "GenerativePreTrainedModel", modality: str) -> int:
-        """The token whose positions in the text hold the features of `modality`, to count each sample's rows when
-        repeating them for beams. Models whose videos reuse the image token (GLM-4V, Nemotron-H Omni) override it."""
+        """Placeholder token of `modality`. Overridden where videos reuse the image token (GLM-4V, Nemotron-H Omni)."""
         return getattr(self.config, f"{modality}_token_id")
 
     def _expand_multimodal_outputs(
@@ -1162,8 +1161,7 @@ class GenerationMixin(ContinuousMixin):
         inputs_embeds: torch.LongTensor | None = None,
     ) -> dict[str, dict]:
         def repeat_groups(counts: torch.LongTensor, total: int) -> torch.LongTensor:
-            # Index repeating each group of `counts` contiguous entries `expand_size` times in a row, without a host
-            # sync, as `input_ids.repeat_interleave` repeats each sample's row
+            # Repeats each group of `counts` rows `expand_size` times, like `input_ids.repeat_interleave`, without a sync
             sizes = counts * expand_size
             group = torch.repeat_interleave(
                 torch.arange(len(counts), device=counts.device), sizes, output_size=total * expand_size
@@ -1171,7 +1169,7 @@ class GenerationMixin(ContinuousMixin):
             offset = torch.arange(total * expand_size, device=counts.device) - (sizes.cumsum(0) - sizes)[group]
             return (counts.cumsum(0) - counts)[group] + offset % counts[group]
 
-        # Our own dict and outputs, as they may be the user's. Per-item outputs are merged into `embeds` first
+        # Copy: the dict may be the user's
         mm_encoder_output = dict(mm_encoder_output)
         for modality in ["image", "video"]:
             modality_outputs = mm_encoder_output.get(modality)
@@ -1180,15 +1178,15 @@ class GenerationMixin(ContinuousMixin):
             merged_outputs = merge_modality_outputs(modality_outputs)
             if merged_outputs is not modality_outputs:
                 logger.warning_once(
-                    f"Passing per-item `mm_encoder_outputs['{modality}']` (from `get_{modality}_features`) to `generate` "
-                    f"is deprecated and will be removed in v5.40: pass the outputs of `get_{modality}_embeds`."
+                    f"Per-item `mm_encoder_outputs['{modality}']` are deprecated and will be removed in v5.40, "
+                    f"pass the outputs of `get_{modality}_embeds` instead."
                 )
             modality_outputs = mm_encoder_output[modality] = copy.copy(merged_outputs)
             features = placeholder_features(modality_outputs)
             if features is None:
                 continue
 
-            # Each sample's rows are contiguous: count them from its placeholder tokens, and repeat them with one gather
+            # Repeat each sample's rows, counted from its placeholder tokens
             token_id = self._modality_token_id(modality)
             if (input_ids is None or input_ids.numel() == 0) and inputs_embeds is not None:
                 special_image_mask = inputs_embeds == self.get_input_embeddings()(
@@ -1197,12 +1195,12 @@ class GenerationMixin(ContinuousMixin):
                 num_image_tokens_in_text = special_image_mask.all(-1).sum(-1)
             else:
                 num_image_tokens_in_text = (input_ids == token_id).sum(-1)
-            # The encoder may sit on another device than the text (`device_map`)
+            # The encoder may be on another device (`device_map`)
             num_image_tokens_in_text = num_image_tokens_in_text.to(features.device)
             rows = repeat_groups(num_image_tokens_in_text, features.shape[0])
             map_features(modality_outputs, lambda features: features[rows.to(features.device)])
 
-            # The items follow their rows: find each item's sample from where its rows start, then repeat them
+            # Repeat `num_tokens` the same way, mapping each item to its sample
             num_tokens = modality_outputs.num_tokens.to(features.device)
             item_start = num_tokens.cumsum(0) - num_tokens
             item_sample = torch.searchsorted(num_image_tokens_in_text.cumsum(0), item_start, right=True)
@@ -3010,7 +3008,7 @@ class GenerationMixin(ContinuousMixin):
         model_kwargs["use_cache"] = generation_config.use_cache
 
         # 9. Call generation mode
-        # Our own dict of pre-encoded features, as `_prefill` empties it once they are consumed
+        # Copy: `_prefill` empties it
         if isinstance(model_kwargs.get("mm_encoder_outputs"), dict):
             model_kwargs["mm_encoder_outputs"] = dict(model_kwargs["mm_encoder_outputs"])
 
@@ -4437,8 +4435,10 @@ class GenerationMixin(ContinuousMixin):
             if mm_encoder_outputs is not None:
                 model_kwargs["mm_encoder_outputs"] = mm_encoder_outputs
 
-        # Decoding with a cache never reads the pre-encoded multimodal features again, so free them: empty the dict, as
-        # the frames of `generate` hold it too. Assistants call `generate` several times on the same kwargs and keep them
+        # Free the pre-encoded features once prefilled, unless they are read again:
+        # - without a cache, every step reruns the full sequence
+        # - assistants call `generate` several times on the same kwargs
+        # - some models rerun the prefill (`_reuses_mm_encoder_outputs`)
         if (
             model_kwargs.get("use_cache", True)
             and not generation_config.is_assistant
@@ -4453,11 +4453,7 @@ class GenerationMixin(ContinuousMixin):
 
 
 def _slice_mm_encoder_output(output: ModelOutput, rows: torch.LongTensor) -> MultimodalEmbeddingOutput:
-    """
-    Keeps the given rows of the `(num_placeholder_tokens, hidden_size)` embeddings of a pre-encoded multimodal output,
-    as one item. Only the embeddings and deepstack features are kept, as those are what the models read from
-    pre-encoded outputs.
-    """
+    """`rows` of a pre-encoded output's `embeds` and deepstack features, as one item."""
     output = merge_modality_outputs(output)
     sliced = {"num_tokens": rows.new_tensor([len(rows)])}
     if output.embeds is not None:

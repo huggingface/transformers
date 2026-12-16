@@ -1119,10 +1119,8 @@ class InklingModel(InklingPreTrainedModel):
     accepts_loss_kwargs = False
     input_modalities = ("image", "text", "audio")
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
-    _image_features_layout = "stacked"
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
-    _audio_features_layout = "flat"
+    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
 
     def __init__(self, config: InklingConfig):
         super().__init__(config)

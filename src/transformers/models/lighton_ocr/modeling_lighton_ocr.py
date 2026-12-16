@@ -156,8 +156,7 @@ class LightOnOcrPreTrainedModel(PreTrainedModel):
     """
 )
 class LightOnOcrModel(LightOnOcrPreTrainedModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
-    _image_features_layout = "tuple"
+    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
     base_model_prefix = ""
 
     def __init__(self, config: LightOnOcrConfig):

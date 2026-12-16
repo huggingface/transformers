@@ -147,7 +147,7 @@ class DeepseekVLV2MultiModalProjector(nn.Module):
 
 @auto_docstring
 class DeepseekVLV2PreTrainedModel(LlavaPreTrainedModel):
-    # The tile grid of each image sets its token count, so `get_image_embeds` reads it on the host.
+    # Token counts depend on each image's tile grid, read on the host
     _can_compile_fullgraph = False
 
     def _init_weights(self, module):

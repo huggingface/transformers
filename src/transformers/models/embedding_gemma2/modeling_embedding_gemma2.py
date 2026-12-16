@@ -641,10 +641,8 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel):
 
     _supports_flash_attn = True  # no bidirectional mask over image tokens, unlike Gemma4
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
-    _image_features_layout = "tuple"
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: the per-item tensors, zero-padded and stacked
-    _audio_features_layout = "padded"
+    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
+    _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
     config: EmbeddingGemma2Config
     _keys_to_ignore_on_load_unexpected = [
         r"(^|\.)vision_tower\.",

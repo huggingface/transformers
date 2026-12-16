@@ -207,8 +207,7 @@ class PeAudioOutput(ModelOutput):
 
 
 class PeAudioModel(PeAudioPreTrainedModel):
-    # Contrastive embeddings, not placeholder ones: no deprecated `get_audio_features` alias
-    _audio_features_layout = None
+    _audio_features_layout = None  # contrastive, no deprecated alias
 
     def __init__(self, config: PeAudioConfig):
         super().__init__(config)

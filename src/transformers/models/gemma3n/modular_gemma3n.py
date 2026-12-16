@@ -2057,10 +2057,8 @@ class Gemma3nMultimodalEmbedder(nn.Module):
 class Gemma3nModel(PaliGemmaModel):
     _supports_flash_attn = True  # no bidirectional mask over image tokens, unlike PaliGemma
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
-    _image_features_layout = "stacked"
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: the per-item tensors, zero-padded and stacked
-    _audio_features_layout = "padded"
+    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
 
     def __init__(self, config: Gemma3nConfig):
         super().__init__(config)
@@ -2294,9 +2292,7 @@ class Gemma3nModel(PaliGemmaModel):
         )
         audio_embeds = self.embed_audio(inputs_embeds=audio_outputs.last_hidden_state)
 
-        # The processor inserts `audio_soft_tokens_per_image` (188) soft tokens per audio, as if all audios were 30s
-        # long, but the encoder produces at most that many, depending on the longest audio in the batch. Padding and
-        # missing soft tokens are the embedding of the last token in the audio vocab, one row per soft token.
+        # Pad to the processor's `audio_soft_tokens_per_image` rows with the last audio-vocab token
         padding_ids = torch.full((1, 1), self.vocab_size - 1, dtype=torch.long, device=audio_embeds.device)
         padding_embeds = self.embed_audio(input_ids=padding_ids)
         audio_embeds = torch.where(audio_outputs.audio_mel_mask.unsqueeze(-1), padding_embeds, audio_embeds)

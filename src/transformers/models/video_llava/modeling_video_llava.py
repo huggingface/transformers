@@ -134,10 +134,8 @@ class VideoLlavaPreTrainedModel(PreTrainedModel):
     """,
 )
 class VideoLlavaModel(VideoLlavaPreTrainedModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
-    _image_features_layout = "stacked"
-    # `pooler_output` of the deprecated `get_video_features` on `main`: the per-item tensors, stacked
-    _video_features_layout = "stacked"
+    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
+    _video_features_layout = "stacked"  # `pooler_output` of the deprecated `get_video_features`
 
     def __init__(self, config: VideoLlavaConfig):
         super().__init__(config)

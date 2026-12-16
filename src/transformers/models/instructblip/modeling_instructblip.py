@@ -1033,8 +1033,7 @@ class InstructBlipForConditionalGeneration(InstructBlipPreTrainedModel, Generati
     _can_compile_fullgraph = True
     _keep_in_fp32_modules = ["query_tokens"]  # TODO @ArthurZucker I don't know why this is required for FP8
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
-    _image_features_layout = "stacked"
+    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: InstructBlipConfig):
         super().__init__(config)

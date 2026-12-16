@@ -748,8 +748,7 @@ def unpad_image(tensor, original_size):
 class Granite4VisionModel(Granite4VisionPreTrainedModel):
     base_model_prefix = "model"
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
-    _image_features_layout = "list"
+    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
     config: Granite4VisionConfig
 
     def __init__(self, config: Granite4VisionConfig):

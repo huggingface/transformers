@@ -1037,8 +1037,7 @@ class GraniteDoclingVisionModel(GraniteDoclingPreTrainedModel):
     """
 )
 class GraniteDoclingModel(GraniteDoclingPreTrainedModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a tuple of per-item tensors
-    _image_features_layout = "tuple"
+    _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: GraniteDoclingConfig):
         super().__init__(config)

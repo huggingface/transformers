@@ -101,8 +101,7 @@ class DeepseekVLPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class DeepseekVLModel(DeepseekVLPreTrainedModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: the per-item tensors, stacked
-    _image_features_layout = "stacked"
+    _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: DeepseekVLConfig):
         super().__init__(config)

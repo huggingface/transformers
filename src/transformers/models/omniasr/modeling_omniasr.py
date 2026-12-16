@@ -447,8 +447,7 @@ class OmniASRBaseModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class OmniASRModel(OmniASRPreTrainedModel):
-    # `pooler_output` of the deprecated `get_audio_features` on `main`: all items' rows in one tensor
-    _audio_features_layout = "flat"
+    _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
     config: OmniASRConfig
     main_input_name = "input_ids"
     input_modalities = ("audio", "text")

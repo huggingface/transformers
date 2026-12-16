@@ -116,7 +116,7 @@ class MultimodalGettersTest(unittest.TestCase):
             self.assertEqual(tuple(pooler_output.shape), shape)
         else:
             self.assertEqual([tuple(item.shape) for item in pooler_output], shape)
-        # The flat embeddings stay, and keys, indices and tuples give `main`'s `pooler_output`
+        # `embeds` stays flat; key, index and tuple access give the old `pooler_output`
         self.assertEqual(tuple(outputs.embeds.shape), (sum(num_tokens), 4))
         self.assertIs(outputs["pooler_output"], pooler_output)
         self.assertIs(outputs[1], pooler_output)

@@ -593,10 +593,8 @@ class MiniCPMOcrPreTrainedModel(PreTrainedModel):
     """
 )
 class MiniCPMOcrModel(MiniCPMOcrPreTrainedModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
-    _image_features_layout = "list"
-    # `pooler_output` of the deprecated `get_video_features` on `main`: a list of per-item tensors
-    _video_features_layout = "list"
+    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
+    _video_features_layout = "list"  # `pooler_output` of the deprecated `get_video_features`
 
     def __init__(self, config: MiniCPMOcrConfig):
         super().__init__(config)

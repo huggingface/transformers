@@ -11,9 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""What models taking images, videos or audio share: `get_{modality}_embeds` on models with a head
-(`MultimodalMixin`, on every model), the deprecated `get_{modality}_features`, and the conversion of per-item
-`mm_encoder_outputs` to `embeds`."""
+"""Shared multimodal getters:
+
+- `get_{modality}_embeds` on models with a head
+- the deprecated `get_{modality}_features`
+- merging per-item `mm_encoder_outputs` into flat `embeds`
+"""
 
 import copy
 import functools
@@ -29,10 +32,7 @@ logger = logging.get_logger(__name__)
 
 
 class BaseModelMethod:
-    """
-    Class attribute giving a model with a head the method of the same name of its base model. It only exists where the
-    base model defines the method, so `hasattr` tells whether the model takes the modality.
-    """
+    """The base model's method of the same name, on a model with a head. Missing if the base model has none."""
 
     def __set_name__(self, owner, name):
         self.name = self.__name__ = name
@@ -46,8 +46,7 @@ class BaseModelMethod:
 
 
 def _is_head_of_getter(model, name: str) -> bool:
-    # A head shares its base model's config and the base model defines the getter itself. Wrappers (retrieval
-    # models with their own config, wrappers of a model with a head) get none
+    # Heads share the base model's config; wrappers (e.g. retrieval models) don't
     base_model = model.base_model
     return (
         base_model is not model
@@ -61,14 +60,15 @@ LEGACY_FEATURES_LAYOUTS = ("tuple", "list", "flat", "stacked", "padded")
 
 class DeprecatedMultimodalFeaturesGetter:
     """
-    `get_{modality}_features`, the deprecated name of `get_{modality}_embeds`: warns, and returns the output of
-    `get_{modality}_embeds` with the `pooler_output` `get_{modality}_features` returned. It only exists where
-    `get_{modality}_embeds` does, and a model with a head gets the one of its base model.
+    Deprecated `get_{modality}_features`: `get_{modality}_embeds` with the old per-item `pooler_output`.
 
-    A model gives the layout of that `pooler_output` as `_{modality}_features_layout`: `"tuple"` (the default) or
-    `"list"` of each item's `(num_item_tokens, hidden_size)` rows, `"flat"` (`embeds`), `"stacked"` (`(num_items,
-    num_item_tokens, hidden_size)`), or `"padded"` (the same, padded with zeros to the longest item); `None` for no
-    deprecated alias. Deepstack features are split per item like `pooler_output`.
+    Models set its layout with `_{modality}_features_layout`:
+
+    - `"tuple"` (default) / `"list"`: one `(num_item_tokens, hidden_size)` tensor per item
+    - `"flat"`: `embeds`
+    - `"stacked"`: `(num_items, num_item_tokens, hidden_size)`
+    - `"padded"`: same, zero-padded to the longest item
+    - `None`: no alias
     """
 
     def __set_name__(self, owner, name):
@@ -93,8 +93,7 @@ class DeprecatedMultimodalFeaturesGetter:
         @functools.wraps(get_embeds)
         def get_features(*args, **kwargs):
             logger.warning_once(
-                f"`{self.name}` is deprecated and will be removed in v5.40: use `{self.embeds_name}`, whose `embeds` "
-                "hold all items' rows and `num_tokens` each item's number of rows."
+                f"`{self.name}` is deprecated and will be removed in v5.40, use `{self.embeds_name}` instead."
             )
             return_dict = kwargs.pop("return_dict", None)
             if return_dict is None:
@@ -125,9 +124,8 @@ class DeprecatedMultimodalFeaturesGetter:
 
 class MultimodalMixin:
     """
-    Gives a model with a head the `get_{modality}_embeds` of its base model, where it defines them. Each returns a
-    [`~modeling_outputs.MultimodalEmbeddingOutput`] with the embeddings that replace the modality's placeholder tokens
-    in the language model's `inputs_embeds`.
+    Multimodal getters of every model. `get_{modality}_embeds` return a [`~modeling_outputs.MultimodalEmbeddingOutput`]
+    with the rows that fill the modality's placeholder tokens.
     """
 
     get_image_embeds = BaseModelMethod()
@@ -141,8 +139,7 @@ class MultimodalMixin:
 
 
 def placeholder_features(outputs):
-    """The features of encoder `outputs` that fill the placeholder tokens: `embeds`, or the first deepstack layer's
-    for models only returning deepstack features (Granite 4 Vision)."""
+    """`embeds`, or the first deepstack layer for models without them (Granite 4 Vision)."""
     embeds = getattr(outputs, "embeds", None)
     if embeds is not None:
         return embeds
@@ -151,7 +148,7 @@ def placeholder_features(outputs):
 
 
 def map_features(outputs, function):
-    """Applies `function` to the embeddings and deepstack features of encoder `outputs`, in place."""
+    """Applies `function` in place to `embeds` and deepstack features."""
     if outputs.embeds is not None:
         outputs.embeds = function(outputs.embeds)
     if getattr(outputs, "deepstack_features", None) is not None:
@@ -160,7 +157,7 @@ def map_features(outputs, function):
 
 
 def flatten_features(features):
-    """One item's or all items' features as `(rows, hidden_size)`, and each item's number of rows."""
+    """Per-item features as `(rows, hidden_size)`, and the rows per item."""
     if isinstance(features, torch.Tensor) and features.ndim == 2:
         return features, torch.tensor([features.shape[0]], device=features.device)
     if isinstance(features, torch.Tensor):
@@ -171,15 +168,14 @@ def flatten_features(features):
 
 
 def merge_modality_outputs(outputs):
-    """Flat `embeds` from per-item encoder outputs: the ones of the deprecated `get_*_features`, or outputs built with
-    a per-item `pooler_output`. Returns `outputs` itself if they are already flat."""
+    """Flat `embeds` from per-item encoder outputs; returns flat `outputs` as is."""
     deepstack_features = getattr(outputs, "deepstack_features", None)
     per_item_deepstack = bool(deepstack_features) and isinstance(deepstack_features[0], (tuple, list))
     if getattr(outputs, "embeds", None) is not None and not per_item_deepstack:
         return outputs
     outputs = copy.copy(outputs)
     if not isinstance(outputs, MultimodalEmbeddingOutput) and outputs.pooler_output is not None:
-        # plain attributes: a `BaseModelOutputWithPooling` built by users has no such fields
+        # A user-built `BaseModelOutputWithPooling` has no such fields
         outputs.embeds, outputs.num_tokens = flatten_features(outputs.pooler_output)
     if per_item_deepstack:
         outputs.deepstack_features = [torch.cat(list(features)) for features in deepstack_features]
@@ -187,12 +183,11 @@ def merge_modality_outputs(outputs):
 
 
 def merge_mm_encoder_outputs(forward):
-    """Lets `forward` take per-item `mm_encoder_outputs`, by merging them into the flat `embeds` it consumes. Only for
-    backward compatibility, and deprecated."""
+    """Deprecated: lets `forward` take per-item `mm_encoder_outputs`."""
 
     @functools.wraps(forward)
     def wrapper(self, *args, mm_encoder_outputs=None, **kwargs):
-        # Idefics' deprecated `mm_encoder_outputs` can be a bare tensor: only a dict of outputs is merged
+        # Idefics' can be a bare tensor
         if isinstance(mm_encoder_outputs, dict) and mm_encoder_outputs:
             merged = {modality: merge_modality_outputs(outputs) for modality, outputs in mm_encoder_outputs.items()}
             per_item = [
@@ -201,8 +196,8 @@ def merge_mm_encoder_outputs(forward):
             if per_item and not is_torchdynamo_compiling():
                 modality = per_item[0]
                 logger.warning_once(
-                    f"Passing per-item `mm_encoder_outputs['{modality}']` (from `get_{modality}_features`) is deprecated "
-                    f"and will be removed in v5.40: pass the outputs of `get_{modality}_embeds`."
+                    f"Per-item `mm_encoder_outputs['{modality}']` are deprecated and will be removed in v5.40, "
+                    f"pass the outputs of `get_{modality}_embeds` instead."
                 )
             mm_encoder_outputs = merged
         return forward(self, *args, mm_encoder_outputs=mm_encoder_outputs, **kwargs)

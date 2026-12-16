@@ -3673,19 +3673,17 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             check_attentions_output(inputs_dict, config, model_class)
 
     def _has_multimodal_getter(self, model_class, name):
-        """Whether `model_class` has the multimodal getter `name`. `MultimodalMixin`'s getters are descriptors that
-        exist only on the instances of models taking the modality, so the class alone can't tell."""
+        """Whether `model_class` has the getter `name`, which only instances can tell (descriptors)."""
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
         with torch.device("meta"):
             return hasattr(model_class(config), name)
 
     def test_placeholder_modalities_have_embeds_getters(self):
-        """A model scattering a modality's embeddings into its placeholder tokens has `get_<modality>_embeds`, which
-        returns them flat: one tensor for any number of items, so exported and compiled graphs don't fix the count."""
+        """Models with placeholder tokens have a `get_<modality>_embeds` returning flat `embeds`."""
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        # The base models of `InstructBlip` and others scatter features without a getter: their heads have one
+        # Some base models (InstructBlip) have no getter, only their heads
         for model_class in self.all_generative_model_classes:
-            # Dual encoders (CLIP) and RNN-T speech models take the modality but have no placeholders to scatter into
+            # No placeholders, e.g. dual encoders (CLIP) and RNN-T speech models
             if not hasattr(model_class, "get_placeholder_mask"):
                 continue
             model = model_class(copy.deepcopy(config))
@@ -3916,8 +3914,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             check_attentions_output(inputs_dict, config, model_class)
 
     def test_get_modality_embeds_one_row_per_placeholder_token(self):
-        """The `embeds` of `get_<modality>_embeds` fill the placeholder tokens of the text: one row per token, without
-        padding, with `num_tokens` giving each item's rows so that no item spans two samples."""
+        """`embeds` has one row per placeholder token, and no item in `num_tokens` spans two samples."""
         from transformers.modeling_multimodal_utils import placeholder_features
 
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()

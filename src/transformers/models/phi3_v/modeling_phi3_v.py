@@ -115,8 +115,7 @@ class Phi3VModelOutputWithPast(MultimodalBaseModelOutputWithPast):
 class Phi3VModel(Phi3VPreTrainedModel):
     base_model_prefix = "model"
 
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
-    _image_features_layout = "list"
+    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: Phi3VConfig):
         super().__init__(config)
@@ -290,7 +289,7 @@ class Phi3VCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
 class Phi3VForConditionalGeneration(Phi3VPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # The prefill runs again with the long RoPE factors, see `prepare_inputs_for_generation`
+    # The prefill reruns with the long RoPE factors
     _reuses_mm_encoder_outputs = True
 
     def __init__(self, config: Phi3VConfig):

@@ -1096,8 +1096,7 @@ _FLASH_VARLEN_KWARGS = ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_l
 
 def accepts_precomputed_kwargs(modality: str):
     """
-    Decorator for `get_<modality>_embeddings` methods (`get_<modality>_features` where a model has no flat
-    getter) that:
+    Decorator for `get_<modality>_embeds` methods that:
       - strips the modality prefix from incoming kwargs whose stripped name isn't an existing
         parameter (e.g. `image_cu_seqlens` → `cu_seqlens`, forwarded via `**kwargs`);
       - drops kwargs prefixed with another known modality (e.g. `video_*` passed to an

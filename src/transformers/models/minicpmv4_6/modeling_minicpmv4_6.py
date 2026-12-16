@@ -593,10 +593,8 @@ class MiniCPMV4_6PreTrainedModel(PreTrainedModel):
     """
 )
 class MiniCPMV4_6Model(MiniCPMV4_6PreTrainedModel):
-    # `pooler_output` of the deprecated `get_image_features` on `main`: a list of per-item tensors
-    _image_features_layout = "list"
-    # `pooler_output` of the deprecated `get_video_features` on `main`: a list of per-item tensors
-    _video_features_layout = "list"
+    _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
+    _video_features_layout = "list"  # `pooler_output` of the deprecated `get_video_features`
 
     def __init__(self, config: MiniCPMV4_6Config):
         super().__init__(config)

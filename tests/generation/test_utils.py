@@ -1704,8 +1704,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     **inputs_dict_with_encoded_outputs, position_ids=position_ids, **generation_kwargs
                 )
             self.assertListEqual(first_outputs.tolist(), second_output.tolist())
-            # `generate` frees its own copy of the features after prefill, unless decoding can run the prefill again,
-            # and leaves the passed ones as they are
+            # Freed after prefill unless the model reruns it; the passed dict is untouched
             self.assertEqual("mm_encoder_outputs" in kwargs_after_prefill[0], model._reuses_mm_encoder_outputs)
             self.assertListEqual(list(passed_mm_encoder_outputs), passed_modalities)
 
@@ -1716,8 +1715,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             if "blip" in model_class.__name__.lower():
                 self.skipTest(reason="Won't fix: old model that adds image placeholders during `forward`")
 
-            # TODO: audio too, once audio models' forwards read pre-encoded `mm_encoder_outputs["audio"]` and generate
-            # encodes it with `get_audio_embeds` (https://github.com/huggingface/transformers/issues/50946)
+            # TODO: audio, once its forwards read `mm_encoder_outputs["audio"]` (#50946)
             if not any(
                 modality in model_class.input_modalities and hasattr(model_class, f"get_{modality}_features")
                 for modality in ["image", "video"]
@@ -1756,11 +1754,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
     @pytest.mark.generate
     def test_forward_with_per_item_multimodal_encoder_outputs(self):
-        """Tests that the deprecated per-item `mm_encoder_outputs` give the forward of the flat ones, which only holds
-        with `@merge_mm_encoder_outputs` on the forward."""
+        """Deprecated per-item `mm_encoder_outputs` give the same forward as flat ones."""
 
         def per_item_outputs(outputs):
-            # What `get_<modality>_features` returned before `get_<modality>_embeds`: one `pooler_output` per item
+            # The old `get_<modality>_features` output
             num_tokens = outputs.num_tokens.tolist()
             pooler_output = outputs.embeds.split(num_tokens) if outputs.embeds is not None else None
             legacy = BaseModelOutputWithPooling(pooler_output=pooler_output)
@@ -1796,8 +1793,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     @pytest.mark.generate
     @require_torch_accelerator
     def test_expand_multimodal_encoder_outputs_across_devices(self):
-        """Tests that beam expansion repeats each sample's `mm_encoder_outputs` rows, also when they sit on another
-        device than the text, as with `device_map`."""
+        """Beam expansion repeats each sample's `mm_encoder_outputs` rows, also on another device (`device_map`)."""
         for model_class in self.all_generative_model_classes:
             if not any(modality in model_class.input_modalities for modality in ["image", "video"]):
                 self.skipTest("Model takes no images or videos")
@@ -1817,8 +1813,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 input_ids=inputs_dict["input_ids"].cpu(),
                 mm_encoder_outputs=mm_encoder_outputs,
             )
-            # Each sample's rows, repeated in a row like `input_ids.repeat_interleave(2)` repeats the sample: a wrong
-            # gather would hand a beam another sample's features, which the forward's `masked_scatter` can't notice
+            # Like `input_ids.repeat_interleave(2)`; a wrong gather would go unnoticed by `masked_scatter`
             for modality, outputs in mm_encoder_outputs.items():
                 tokens_per_sample = (inputs_dict["input_ids"] == model._modality_token_id(modality)).sum(-1).tolist()
                 rows = placeholder_features(outputs).split(tokens_per_sample)

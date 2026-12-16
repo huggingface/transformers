@@ -744,10 +744,8 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
         r"audio_video_encoder\.embedder\.video_encoder\.(?!rotary_emb|.*\.rope\.(?:pos_embed|bands))": r"video_model\.video_encoder\.(?!rotary_emb|.*\.rope\.(?:pos_embed|bands))",
     }
 
-    # Contrastive embeddings, not placeholder ones: no deprecated `get_audio_features` alias
-    _audio_features_layout = None
-    # Contrastive embeddings, not placeholder ones: no deprecated `get_video_features` alias
-    _video_features_layout = None
+    _audio_features_layout = None  # contrastive, no deprecated alias
+    _video_features_layout = None  # contrastive, no deprecated alias
 
     def __init__(self, config: PeAudioVideoConfig):
         super().__init__(config)
