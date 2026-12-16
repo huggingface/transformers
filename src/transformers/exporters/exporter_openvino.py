@@ -2038,21 +2038,6 @@ def _patch_ifft(original):
     return patch
 
 
-@register_patch("openvino", "torch.fft.ifftn")
-def _patch_ifftn(original):
-    """Multi-dim inverse FFT decomposed as successive 1-D ``torch.fft.ifft`` calls along each ``dim``."""
-
-    def patch(input, s=None, dim=None, norm=None):
-        dims = list(range(input.ndim)) if dim is None else list(dim)
-        sizes = [None] * len(dims) if s is None else list(s)
-        out = input
-        for d, n in zip(dims, sizes):
-            out = torch.fft.ifft(out, n=n, dim=d, norm=norm)
-        return out
-
-    return patch
-
-
 @register_patch("openvino", "torch.fft.rfftn")
 def _patch_rfftn(original):
     """Real N-D FFT — last dim uses ``rfft`` (one-sided), remaining dims use ``fft``."""
