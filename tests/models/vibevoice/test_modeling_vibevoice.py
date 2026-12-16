@@ -42,6 +42,8 @@ from ...test_processing_common import url_to_local_path
 if is_torch_available():
     import torch
 
+    from transformers import UnbatchedClassifierFreeGuidanceLogitsProcessor
+
 
 if is_diffusers_available():
     import diffusers
@@ -369,6 +371,26 @@ class VibeVoiceForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMi
         )
         self.assertIsNotNone(output.audio)
         self.assertEqual(len(output.audio), self.model_tester.batch_size)
+
+    @pytest.mark.generate
+    def test_guidance_scale_is_not_text_cfg(self):
+        """`guidance_scale` guides the diffusion head. Text CFG would run the language model once more per step."""
+        config, input_ids, attention_mask = self.model_tester.prepare_config_and_inputs()
+        model = VibeVoiceForConditionalGeneration(config=config).to(torch_device)
+
+        text_cfg_class = "transformers.generation.utils.UnbatchedClassifierFreeGuidanceLogitsProcessor"
+        with patch(text_cfg_class, wraps=UnbatchedClassifierFreeGuidanceLogitsProcessor) as text_cfg:
+            with torch.no_grad():
+                model.generate(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    noise_scheduler=DummyNoiseScheduler(),
+                    max_new_tokens=2,
+                    do_sample=False,
+                    guidance_scale=1.3,
+                    num_diffusion_steps=2,
+                )
+        text_cfg.assert_not_called()
 
     @pytest.mark.generate
     def test_batched_equivalence_with_cache(self):

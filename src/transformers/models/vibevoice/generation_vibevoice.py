@@ -88,8 +88,13 @@ class VibeVoiceGenerationMixin(GenerationMixin):
     `_sample` (prepare inputs -> forward -> update model kwargs -> append the new token).
     """
 
-    def _get_logits_processor(self, *args, **kwargs) -> LogitsProcessorList:
-        processors = super()._get_logits_processor(*args, **kwargs)
+    def _get_logits_processor(self, generation_config: GenerationConfig, *args, **kwargs) -> LogitsProcessorList:
+        # `guidance_scale` is the diffusion head's CFG scale (see `_sample_audio_latent`), not text CFG. Hide it from the
+        # generic processors, which would otherwise add text CFG and its extra full forward per step.
+        guidance_scale = generation_config.guidance_scale
+        generation_config.guidance_scale = None
+        processors = super()._get_logits_processor(generation_config, *args, **kwargs)
+        generation_config.guidance_scale = guidance_scale
         valid_tokens = [
             self.config.audio_bos_token_id,
             self.config.audio_eos_token_id,
