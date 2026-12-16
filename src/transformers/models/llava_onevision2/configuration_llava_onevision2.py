@@ -43,18 +43,17 @@ class LlavaOnevision2VisionConfig(PreTrainedConfig):
     num_hidden_layers: int = 24
     num_attention_heads: int = 16
     num_channels: int = 3
-
     image_size: int = 448
     patch_size: int = 14
     hidden_act: str = "gelu"
     attention_dropout: float | int = 0.0
     rope_parameters: RopeParameters | dict | None = None
     initializer_range: float = 0.02
-
-    default_rope_type = "axial"
     base_config_key = "vision_config"
     attribute_map = {"num_heads": "num_attention_heads"}
     ignore_keys_at_rope_validation = {"mrope_section"}
+
+    max_position_embeddings: int = 8192
     spatial_merge_size: int = 2
     out_hidden_size: int = 4096
     layer_norm_eps: float = 1e-6
@@ -65,8 +64,11 @@ class LlavaOnevision2VisionConfig(PreTrainedConfig):
             kwargs["model_type"] = type(self).model_type
         super().__post_init__(**kwargs)
 
+    def convert_rope_params_to_dict(self, **kwargs):
+        kwargs = super().convert_rope_params_to_dict(**kwargs)
         unit = self.hidden_size // self.num_attention_heads // 32
         self.rope_parameters.setdefault("mrope_section", [4 * unit, 6 * unit, 6 * unit])
+        return kwargs
 
     def validate_architecture(self):
         super().validate_architecture()

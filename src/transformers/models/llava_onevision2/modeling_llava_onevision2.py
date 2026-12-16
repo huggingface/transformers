@@ -32,6 +32,7 @@ from ...modeling_outputs import (
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
 )
+from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check
@@ -44,25 +45,25 @@ from .configuration_llava_onevision2 import LlavaOnevision2Config, LlavaOnevisio
 
 
 class LlavaOnevision2VisionRotaryEmbedding(nn.Module):
-    """Axial RoPE with independent frequency schedules for time, height and width."""
-
     def __init__(self, config: LlavaOnevision2VisionConfig):
         super().__init__()
+        self.max_seq_len_cached = config.max_position_embeddings
+        self.original_max_seq_len = config.max_position_embeddings
+
         self.config = config
 
         self.rope_type = self.config.rope_parameters["rope_type"]
-        rope_init_fn: Callable = self.compute_axial_rope_parameters
-        if self.rope_type != "axial":
-            raise ValueError(f"{self.__class__.__name__} supports only axial rope, but requested {self.rope_type}")
+        rope_init_fn: Callable = self.compute_default_rope_parameters
+        if self.rope_type != "default":
+            rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
         inv_freq, self.attention_scaling = rope_init_fn(self.config)
 
         self.inv_freq = nn.Buffer(inv_freq, persistent=False)
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
+        self.mrope_section = config.rope_parameters["mrope_section"]
 
     @staticmethod
-    def compute_axial_rope_parameters(
-        config: LlavaOnevision2VisionConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    def compute_default_rope_parameters(config: LlavaOnevision2VisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -74,27 +75,25 @@ class LlavaOnevision2VisionRotaryEmbedding(nn.Module):
         """
         base = config.rope_parameters["rope_theta"]
         sections = config.rope_parameters["mrope_section"]
-        # Each axis starts at frequency 1 with its own step size.
-        inv_freq = torch.cat(
-            [1.0 / (base ** (torch.arange(size, device=device, dtype=torch.float32) / size)) for size in sections]
-        )
+        # The vision encoder restarts the frequency schedule at 1 for each axis.
+        inv_freq = torch.cat([1.0 / (base ** (torch.arange(size, dtype=torch.float32) / size)) for size in sections])
         return inv_freq, 1.0
 
+    @dynamic_rope_update
     def forward(self, x, position_ids):
-        # position_ids: (N, 2) — column 0 = h coords, column 1 = w coords
-        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
-        cos = freqs.cos() * self.attention_scaling
-        sin = freqs.sin() * self.attention_scaling
-
-        cos = self.recomposition_frequencies(cos)
-        sin = self.recomposition_frequencies(sin)
+        # Packed (N, 3) positions become (3, N) for the shared M-RoPE recomposition.
+        freqs = position_ids.T[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
+        cos = self.recomposition_frequencies(freqs.cos() * self.attention_scaling)
+        sin = self.recomposition_frequencies(freqs.sin() * self.attention_scaling)
+        # The vision attention rotates queries and keys in float32.
         return cos, sin
 
     def recomposition_frequencies(self, freq):
-        """Select the matching frequency band for each patch coordinate in (time, height, width) order."""
-        freq_t, freq_h, freq_w = freq.split(self.config.rope_parameters["mrope_section"], dim=-1)
-        freq_thw = torch.cat((freq_t[:, 0], freq_h[:, 1], freq_w[:, 2]), dim=-1)
-        return torch.cat((freq_thw, freq_thw), dim=-1)
+        """
+        Recompose the frequencies into the final spatial layout used per each grid.
+        """
+        freq = torch.cat([m[i % 3] for i, m in enumerate(freq.split(self.mrope_section, dim=-1))], dim=-1)
+        return torch.cat((freq, freq), dim=-1)
 
 
 class LlavaOnevision2VisionEmbeddings(nn.Module):

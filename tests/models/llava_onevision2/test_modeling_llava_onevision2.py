@@ -58,6 +58,7 @@ class LlavaOnevision2ModelTester(VLMModelTester):
         "num_key_value_heads": 2,
         "patch_size": 2,
         "spatial_merge_size": 2,
+        "vision_rope_parameters": None,
         "num_image_tokens": 4,
         "out_hidden_size": 64,
     }
@@ -91,8 +92,7 @@ class LlavaOnevision2ModelTest(VLMModelTest, unittest.TestCase):
     def test_get_video_features_attentions(self):
         pass
 
-    def test_vision_axial_rope(self):
-        # The common test assumes two spatial axes with a shared frequency table.
+    def test_vision_mrope(self):
         config = self.model_tester.get_config()
         rope = LlavaOnevision2Model(config).visual.rotary_emb.to(torch_device)
         positions = torch.tensor([[1, 2, 3], [4, 0, 1]], device=torch_device)

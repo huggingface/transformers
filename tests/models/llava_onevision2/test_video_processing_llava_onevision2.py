@@ -121,12 +121,13 @@ class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestC
             video_metadata={"total_num_frames": 32, "fps": 8},
             do_sample_frames=True,
             num_frames=4,
+            return_metadata=True,
             return_tensors="pt",
         )
         self.assertEqual(outputs["video_grid_thw"].tolist(), [[1, 4, 4]] * 4)
         self.assertEqual(outputs["num_chunks_per_video"].tolist(), [4])
         self.assertEqual(outputs["patch_positions_videos"][:, 0].unique_consecutive().tolist(), [0, 10, 21, 31])
-        self.assertEqual(outputs["frame_timestamps"][0], [0, 1.25, 2.625, 3.875])
+        self.assertEqual(outputs.video_metadata[0].timestamps, [0, 1.25, 2.625, 3.875])
 
     def test_duration_sampling(self):
         for duration, expected in ((5, 8), (20, 16), (40, 32)):
@@ -164,7 +165,6 @@ class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestC
         self.assertEqual(output.video_grid_thw.tolist(), [[4, 4, 4], [1, 4, 4], [3, 4, 4]])
         self.assertEqual(output.num_chunks_per_video.tolist(), [2, 1])
         np.testing.assert_array_equal(output.patch_positions_videos[::16, 0], [0, 2, 4, 6, 8, 0, 2, 4])
-        self.assertEqual(output.frame_timestamps, [30.0, 25.0])
         first, second = output.video_metadata
         self.assertFalse(hasattr(first, "_codec_source_positions"))
         self.assertEqual((first.total_num_frames, first.height, first.width), (20, 12, 16))

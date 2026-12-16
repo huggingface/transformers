@@ -26,6 +26,7 @@ import numpy as np
 
 from ...processing_utils import _UNMARKED, MultiModalData, ProcessorMixin
 from ...utils import auto_docstring, to_numpy
+from ...video_utils import VideoInput
 
 
 @auto_docstring
@@ -34,7 +35,6 @@ class LlavaOnevision2Processor(ProcessorMixin):
     text_kwargs = {
         "return_token_type_ids": False,
     }
-    videos_kwargs = {"return_metadata": True}
 
     def __init__(self, image_processor=None, tokenizer=None, video_processor=None, chat_template=None, **kwargs):
         self.image_token = "<|image_pad|>" if not hasattr(tokenizer, "image_token") else tokenizer.image_token
@@ -79,28 +79,26 @@ class LlavaOnevision2Processor(ProcessorMixin):
         grids = to_numpy(video_inputs["video_grid_thw"])
         patch_counts = grids[start : start + num_chunks[video_idx]].prod(axis=-1)
 
-        if video_inputs.get("is_codec", False):
+        metadata = video_inputs["video_metadata"][video_idx]
+        # Without timing data, the released processor uses 30 fps for encoded video and 1 fps for pre-decoded frames.
+        fps = metadata.fps or (30.0 if metadata.video_backend else 1.0)
+        if metadata.video_backend == "codec":
             # Codec canvases can contain patches from several source frames.
             offset = grids[:start].prod(axis=-1).sum()
             frame_ids = to_numpy(video_inputs["patch_positions_videos"][offset : offset + patch_counts.sum(), 0])
             starts = np.flatnonzero(np.diff(frame_ids, prepend=-1))
-            counts = np.diff(starts, append=frame_ids.size)
-            fps = video_inputs["frame_timestamps"][video_idx]
-            runs = [
-                (frame_id.item() / fps, count.item() // merge_length)
-                for frame_id, count in zip(frame_ids[starts], counts)
-                if frame_id >= 0
-            ]
+            patch_counts = np.diff(starts, append=frame_ids.size)
+            frame_ids = frame_ids[starts]
             separator = "\n"
         else:
-            timestamps = video_inputs["frame_timestamps"][video_idx]
-            runs = zip(timestamps, patch_counts // merge_length)
+            indices = metadata.frames_indices[:: self.video_processor.temporal_patch_size]
+            frame_ids = np.asarray(indices, dtype=np.float32)
             separator = ""
 
         return "".join(
             f"<{timestamp:.1f} seconds>{self.vision_start_token}"
             f"{self.video_token * count}{self.vision_end_token}{separator}"
-            for timestamp, count in runs
+            for timestamp, count in zip(frame_ids / fps, patch_counts // merge_length)
         )
 
     def _get_num_multimodal_tokens(self, image_sizes=None, video_sizes=None, **kwargs):
@@ -203,7 +201,12 @@ class LlavaOnevision2Processor(ProcessorMixin):
 
     @property
     def unused_input_names(self):
-        return ["num_chunks_per_video", "frame_timestamps", "is_codec"]
+        return ["num_chunks_per_video"]
+
+    def _process_videos(self, videos: VideoInput, **kwargs):
+        # Timestamp formatting needs metadata even when the caller excludes it from the output.
+        kwargs["return_metadata"] = True
+        return super()._process_videos(videos, **kwargs)
 
 
 __all__ = ["LlavaOnevision2Processor"]
