@@ -500,7 +500,7 @@ class DeepseekV41Config(PreTrainedConfig):
                     "self_attn.compressor.kv_proj",
                     "self_attn.compressor.gate_proj",
                     "self_attn.indexer.k_proj",
-                    "self_attn.indexer.weights_proj",
+                    "self_attn.indexer.selector.weights_proj",
                 ],
             }
             given = {key: value for key, value in quantization_config.items() if value is not None}
@@ -732,14 +732,12 @@ def select_candidate_blocks(
     return keep.repeat_interleave(block_size, dim=-1)[..., :num_entries]
 
 
-class DeepseekV41Indexer(nn.Module):
+class DeepseekV41IndexerSelector(nn.Module):
     """
-    Picks the `index_topk` compressed entries that each query attends to.
+    Scores the index keys against each query, and selects the `index_topk` compressed entries with the best scores.
 
-    This is a small side attention: several query heads are scored against one shared key per compressed
-    entry, the scores are rectified, and then combined across heads with per-token weights. The keys are made
-    from the compressor's latents, so only the indexer of a layer that compresses its own KV has the modules to
-    make them (`k_proj` and `k_norm`). The other indexers read those same keys.
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(q[b,s,h,:] · k[b,t,:]))
 
     The selection comes back as the indices of the chosen entries, with -1 where a query can see fewer than
     `index_topk` of them. With a candidate source this is the second of two levels, see
@@ -749,15 +747,9 @@ class DeepseekV41Indexer(nn.Module):
     def __init__(self, config: DeepseekV41TextConfig, layer_idx: int):
         super().__init__()
         self.compress_ratio = config.compress_ratios[layer_idx]
-        self.num_heads = config.index_n_heads
-        self.head_dim = config.index_head_dim
         self.index_topk = config.index_topk
-        self.scaling = self.head_dim**-0.5 * self.num_heads**-0.5
-        self.q_b_proj = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
-        self.weights_proj = nn.Linear(config.hidden_size, self.num_heads, bias=False)
-        if layer_idx in config.kv_source_layer_ids:
-            self.k_proj = nn.Linear(config.head_dim, self.head_dim, bias=False)
-            self.k_norm = DeepseekV41RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.scaling = config.index_head_dim**-0.5 * config.index_n_heads**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, config.index_n_heads, bias=False)
 
         candidate_source = config.candidate_source_layer_id
         self.is_candidate_source = candidate_source is not None and layer_idx == candidate_source
@@ -767,22 +759,16 @@ class DeepseekV41Indexer(nn.Module):
 
     def forward(
         self,
+        q: torch.Tensor,
+        k: torch.Tensor,
         hidden_states: torch.Tensor,
-        q_residual: torch.Tensor,
-        index_keys: torch.Tensor,
         attention_mask: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
         candidates: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        batch_size, seq_len, _ = hidden_states.shape
-        num_entries = index_keys.shape[1]
+        seq_len, num_entries = q.shape[1], k.shape[1]
 
-        cos, sin = position_embeddings
-        queries = self.q_b_proj(q_residual).view(batch_size, seq_len, self.num_heads, self.head_dim)
-        queries = apply_rotary_pos_emb(queries, cos, sin, unsqueeze_dim=2)
-        # The index keys are FP4 as well, see the attention layer that makes them
-        queries = fake_quantize(queries, "fp4", block_size=32)
-        scores = torch.einsum("bshd,btd->bsht", queries, index_keys.to(queries.dtype))
+        # Score each entry: [B, S, H, D] @ [B, T, D] → [B, S, H, T], then combine the heads → [B, S, T]
+        scores = torch.einsum("bshd,btd->bsht", q, k.to(q.dtype))
         weights = self.weights_proj(hidden_states) * self.scaling
         scores = (F.relu(scores) * weights.unsqueeze(-1)).sum(dim=2)
 
@@ -806,6 +792,48 @@ class DeepseekV41Indexer(nn.Module):
 
         # Queries with fewer reachable entries than `index_topk` get -1 for the picks that they cannot fill
         return select_topk_indices(scores, self.index_topk), candidates
+
+
+class DeepseekV41Indexer(nn.Module):
+    """
+    Picks the `index_topk` compressed entries that each query attends to.
+
+    This is a small side attention: several query heads are scored against one shared key per compressed
+    entry, the scores are rectified, and then combined across heads with per-token weights. The keys are made
+    from the compressor's latents, so only the indexer of a layer that compresses its own KV has the modules to
+    make them (`k_proj` and `k_norm`). The other indexers read those same keys.
+
+    The indexer makes the queries, and its selector does the scoring and the selection.
+    """
+
+    def __init__(self, config: DeepseekV41TextConfig, layer_idx: int):
+        super().__init__()
+        self.num_heads = config.index_n_heads
+        self.head_dim = config.index_head_dim
+        self.q_b_proj = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
+        if layer_idx in config.kv_source_layer_ids:
+            self.k_proj = nn.Linear(config.head_dim, self.head_dim, bias=False)
+            self.k_norm = DeepseekV41RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.selector = DeepseekV41IndexerSelector(config, layer_idx)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        q_residual: torch.Tensor,
+        index_keys: torch.Tensor,
+        attention_mask: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        candidates: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        batch_size, seq_len, _ = hidden_states.shape
+
+        cos, sin = position_embeddings
+        queries = self.q_b_proj(q_residual).view(batch_size, seq_len, self.num_heads, self.head_dim)
+        queries = apply_rotary_pos_emb(queries, cos, sin, unsqueeze_dim=2)
+        # The index keys are FP4 as well, see the attention layer that makes them
+        queries = fake_quantize(queries, "fp4", block_size=32)
+
+        return self.selector(queries, index_keys, hidden_states, attention_mask, candidates)
 
 
 class DeepseekV41Attention(DeepseekV4Attention):

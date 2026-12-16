@@ -534,7 +534,7 @@ class DeepseekV41Config(PreTrainedConfig):
                     "self_attn.compressor.kv_proj",
                     "self_attn.compressor.gate_proj",
                     "self_attn.indexer.k_proj",
-                    "self_attn.indexer.weights_proj",
+                    "self_attn.indexer.selector.weights_proj",
                 ],
             }
             given = {key: value for key, value in quantization_config.items() if value is not None}

@@ -830,7 +830,7 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
             "multi_modal_projector",
             "compressor",
             "indexer.k_proj",
-            "indexer.weights_proj",
+            "indexer.selector.weights_proj",
         )
         for name, module in model.named_modules():
             if isinstance(module, torch.nn.Linear):

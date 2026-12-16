@@ -893,6 +893,10 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(source_patterns=r"\.compressor\.norm\.", target_patterns=r".compressor.kv_norm."),
             WeightRenaming(source_patterns=r"\.indexer\.wq_b\.", target_patterns=r".indexer.q_b_proj."),
             WeightRenaming(source_patterns=r"\.indexer\.wk\.", target_patterns=r".indexer.k_proj."),
+            # The indexer's head weights live in its selector
+            WeightRenaming(
+                source_patterns=r"\.indexer\.weights_proj\.", target_patterns=r".indexer.selector.weights_proj."
+            ),
             WeightRenaming(source_patterns=r"\.wq_a\.", target_patterns=r".q_a_proj."),
             WeightRenaming(source_patterns=r"\.self_attn\.wq_b\.", target_patterns=r".self_attn.q_b_proj."),
             WeightRenaming(source_patterns=r"\.wkv\.", target_patterns=r".kv_proj."),

@@ -315,6 +315,127 @@ class DeepseekV41Compressor(nn.Module):
         return latents, (cos, sin), tail, groups
 
 
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
+def select_candidate_blocks(
+    scores: torch.Tensor, num_visible: torch.Tensor, topk_blocks: int, block_size: int
+) -> torch.Tensor:
+    """
+    First level of the two-level top-k: keep the `topk_blocks` best blocks of compressed positions per query.
+
+    Args:
+        scores (`torch.Tensor` of shape `(batch_size, seq_len, num_entries)`):
+            Index scores, with the entries a query cannot see yet already at `-inf`.
+        num_visible (`torch.Tensor` of shape `(batch_size, seq_len)`):
+            How many compressed entries each query can see.
+        topk_blocks (`int`):
+            Number of blocks to keep per query.
+        block_size (`int`):
+            Number of compressed positions per block.
+
+    Returns:
+        `torch.Tensor`: A boolean mask shaped like `scores`, `True` for the entries inside a kept block.
+
+    Example:
+
+    ```python
+    >>> import torch
+    >>> scores = torch.tensor([[[0.1, 0.9, 0.3, 0.2, 0.8, float("-inf")]]])
+    >>> select_candidate_blocks(scores, num_visible=torch.tensor([[5]]), topk_blocks=2, block_size=2)
+    tensor([[[ True,  True, False, False,  True,  True]]])
+
+    ```
+    """
+    num_entries = scores.shape[-1]
+    # Score each block by its best position, with `-inf` padding the last block out to `block_size`
+    block_scores = F.pad(scores, (0, -num_entries % block_size), value=float("-inf"))
+    block_scores = block_scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
+    num_blocks = block_scores.shape[-1]
+
+    # The block with the query's newest position is only partly filled, so we always keep it: it holds the
+    # most recent tokens, but an older full block could outscore it
+    last_block = (num_visible.unsqueeze(-1) - 1) // block_size
+    is_last_block = torch.arange(num_blocks, device=scores.device) == last_block
+    block_scores = block_scores.masked_fill(is_last_block, float("inf"))
+
+    top = block_scores.topk(min(topk_blocks, num_blocks), dim=-1)
+    # With fewer visible blocks than `topk_blocks`, the leftover picks come back as `-inf`, so we drop them
+    keep = torch.zeros_like(block_scores, dtype=torch.bool).scatter_(-1, top.indices, top.values > float("-inf"))
+    return keep.repeat_interleave(block_size, dim=-1)[..., :num_entries]
+
+
+class DeepseekV41IndexerSelector(nn.Module):
+    """
+    Scores the index keys against each query, and selects the `index_topk` compressed entries with the best scores.
+
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(q[b,s,h,:] · k[b,t,:]))
+
+    The selection comes back as the indices of the chosen entries, with -1 where a query can see fewer than
+    `index_topk` of them. With a candidate source this is the second of two levels, see
+    `select_candidate_blocks` for the first.
+    """
+
+    def __init__(self, config: DeepseekV41TextConfig, layer_idx: int):
+        super().__init__()
+        self.compress_ratio = config.compress_ratios[layer_idx]
+        self.index_topk = config.index_topk
+        self.scaling = config.index_head_dim**-0.5 * config.index_n_heads**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, config.index_n_heads, bias=False)
+
+        candidate_source = config.candidate_source_layer_id
+        self.is_candidate_source = candidate_source is not None and layer_idx == candidate_source
+        self.uses_candidates = candidate_source is not None and layer_idx > candidate_source
+        self.candidate_topk_blocks = config.candidate_topk_blocks
+        self.candidate_block_size = config.candidate_block_size
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        candidates: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        seq_len, num_entries = q.shape[1], k.shape[1]
+
+        # Score each entry: [B, S, H, D] @ [B, T, D] → [B, S, H, T], then combine the heads → [B, S, T]
+        scores = torch.einsum("bshd,btd->bsht", q, k.to(q.dtype))
+        weights = self.weights_proj(hidden_states) * self.scaling
+        scores = (F.relu(scores) * weights.unsqueeze(-1)).sum(dim=2)
+
+        # A query sees a compressed entry once it has passed the last token of the entry's group. The groups are
+        # made of real tokens only, so we count those, up to and including the query. This is also what hides
+        # the entries of the groups that are not full yet. A query that is padding sees nothing.
+        counts = attention_mask[:, -(seq_len + 1) :]
+        num_real_tokens = counts[:, 1:].masked_fill(counts.diff(dim=1) == 0, 0)
+        num_visible = num_real_tokens // self.compress_ratio
+        visible = torch.arange(num_entries, device=scores.device) < num_visible.unsqueeze(-1)
+        scores = scores.masked_fill(~visible, float("-inf"))
+
+        if self.is_candidate_source:
+            # First level: this layer chooses the blocks that the indexers after it may select from
+            candidates = select_candidate_blocks(
+                scores, num_visible, self.candidate_topk_blocks, self.candidate_block_size
+            )
+        elif self.uses_candidates:
+            # Second level: we score with our own weights, but only inside the source's candidate blocks
+            scores = scores.masked_fill(~candidates, float("-inf"))
+
+        # Queries with fewer reachable entries than `index_topk` get -1 for the picks that they cannot fill
+        return select_topk_indices(scores, self.index_topk), candidates
+
+
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
     x1 = x[..., 0::2]
@@ -332,18 +453,6 @@ def apply_rotary_pos_emb(
     x_pass, x_rot = x.split([x.shape[-1] - rotary_dim, rotary_dim], dim=-1)
     x_rot = (x_rot.float() * cos + rotate_half(x_rot).float() * sin).to(x.dtype)
     return torch.cat((x_pass, x_rot), dim=-1)
-
-
-def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
-    """Select the highest-scoring entries, returning -1 for masked selections."""
-    k = min(budget, scores.shape[-1])
-    if deterministic:
-        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
-        top_scores, indices = top_scores[..., :k], indices[..., :k]
-    else:
-        top_scores, indices = scores.topk(k, dim=-1)
-
-    return indices.masked_fill(top_scores == float("-inf"), -1)
 
 
 # The low-precision formats that activations are rounded to, as (largest value, mantissa bits, lowest normal
@@ -432,53 +541,6 @@ def fake_quantize(
     return quantized
 
 
-def select_candidate_blocks(
-    scores: torch.Tensor, num_visible: torch.Tensor, topk_blocks: int, block_size: int
-) -> torch.Tensor:
-    """
-    First level of the two-level top-k: keep the `topk_blocks` best blocks of compressed positions per query.
-
-    Args:
-        scores (`torch.Tensor` of shape `(batch_size, seq_len, num_entries)`):
-            Index scores, with the entries a query cannot see yet already at `-inf`.
-        num_visible (`torch.Tensor` of shape `(batch_size, seq_len)`):
-            How many compressed entries each query can see.
-        topk_blocks (`int`):
-            Number of blocks to keep per query.
-        block_size (`int`):
-            Number of compressed positions per block.
-
-    Returns:
-        `torch.Tensor`: A boolean mask shaped like `scores`, `True` for the entries inside a kept block.
-
-    Example:
-
-    ```python
-    >>> import torch
-    >>> scores = torch.tensor([[[0.1, 0.9, 0.3, 0.2, 0.8, float("-inf")]]])
-    >>> select_candidate_blocks(scores, num_visible=torch.tensor([[5]]), topk_blocks=2, block_size=2)
-    tensor([[[ True,  True, False, False,  True,  True]]])
-
-    ```
-    """
-    num_entries = scores.shape[-1]
-    # Score each block by its best position, with `-inf` padding the last block out to `block_size`
-    block_scores = F.pad(scores, (0, -num_entries % block_size), value=float("-inf"))
-    block_scores = block_scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
-    num_blocks = block_scores.shape[-1]
-
-    # The block with the query's newest position is only partly filled, so we always keep it: it holds the
-    # most recent tokens, but an older full block could outscore it
-    last_block = (num_visible.unsqueeze(-1) - 1) // block_size
-    is_last_block = torch.arange(num_blocks, device=scores.device) == last_block
-    block_scores = block_scores.masked_fill(is_last_block, float("inf"))
-
-    top = block_scores.topk(min(topk_blocks, num_blocks), dim=-1)
-    # With fewer visible blocks than `topk_blocks`, the leftover picks come back as `-inf`, so we drop them
-    keep = torch.zeros_like(block_scores, dtype=torch.bool).scatter_(-1, top.indices, top.values > float("-inf"))
-    return keep.repeat_interleave(block_size, dim=-1)[..., :num_entries]
-
-
 class DeepseekV41Indexer(nn.Module):
     """
     Picks the `index_topk` compressed entries that each query attends to.
@@ -488,29 +550,18 @@ class DeepseekV41Indexer(nn.Module):
     from the compressor's latents, so only the indexer of a layer that compresses its own KV has the modules to
     make them (`k_proj` and `k_norm`). The other indexers read those same keys.
 
-    The selection comes back as the indices of the chosen entries, with -1 where a query can see fewer than
-    `index_topk` of them. With a candidate source this is the second of two levels, see
-    `select_candidate_blocks` for the first.
+    The indexer makes the queries, and its selector does the scoring and the selection.
     """
 
     def __init__(self, config: DeepseekV41TextConfig, layer_idx: int):
         super().__init__()
-        self.compress_ratio = config.compress_ratios[layer_idx]
         self.num_heads = config.index_n_heads
         self.head_dim = config.index_head_dim
-        self.index_topk = config.index_topk
-        self.scaling = self.head_dim**-0.5 * self.num_heads**-0.5
         self.q_b_proj = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
-        self.weights_proj = nn.Linear(config.hidden_size, self.num_heads, bias=False)
         if layer_idx in config.kv_source_layer_ids:
             self.k_proj = nn.Linear(config.head_dim, self.head_dim, bias=False)
             self.k_norm = DeepseekV41RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-
-        candidate_source = config.candidate_source_layer_id
-        self.is_candidate_source = candidate_source is not None and layer_idx == candidate_source
-        self.uses_candidates = candidate_source is not None and layer_idx > candidate_source
-        self.candidate_topk_blocks = config.candidate_topk_blocks
-        self.candidate_block_size = config.candidate_block_size
+        self.selector = DeepseekV41IndexerSelector(config, layer_idx)
 
     def forward(
         self,
@@ -522,37 +573,14 @@ class DeepseekV41Indexer(nn.Module):
         candidates: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch_size, seq_len, _ = hidden_states.shape
-        num_entries = index_keys.shape[1]
 
         cos, sin = position_embeddings
         queries = self.q_b_proj(q_residual).view(batch_size, seq_len, self.num_heads, self.head_dim)
         queries = apply_rotary_pos_emb(queries, cos, sin, unsqueeze_dim=2)
         # The index keys are FP4 as well, see the attention layer that makes them
         queries = fake_quantize(queries, "fp4", block_size=32)
-        scores = torch.einsum("bshd,btd->bsht", queries, index_keys.to(queries.dtype))
-        weights = self.weights_proj(hidden_states) * self.scaling
-        scores = (F.relu(scores) * weights.unsqueeze(-1)).sum(dim=2)
 
-        # A query sees a compressed entry once it has passed the last token of the entry's group. The groups are
-        # made of real tokens only, so we count those, up to and including the query. This is also what hides
-        # the entries of the groups that are not full yet. A query that is padding sees nothing.
-        counts = attention_mask[:, -(seq_len + 1) :]
-        num_real_tokens = counts[:, 1:].masked_fill(counts.diff(dim=1) == 0, 0)
-        num_visible = num_real_tokens // self.compress_ratio
-        visible = torch.arange(num_entries, device=scores.device) < num_visible.unsqueeze(-1)
-        scores = scores.masked_fill(~visible, float("-inf"))
-
-        if self.is_candidate_source:
-            # First level: this layer chooses the blocks that the indexers after it may select from
-            candidates = select_candidate_blocks(
-                scores, num_visible, self.candidate_topk_blocks, self.candidate_block_size
-            )
-        elif self.uses_candidates:
-            # Second level: we score with our own weights, but only inside the source's candidate blocks
-            scores = scores.masked_fill(~candidates, float("-inf"))
-
-        # Queries with fewer reachable entries than `index_topk` get -1 for the picks that they cannot fill
-        return select_topk_indices(scores, self.index_topk), candidates
+        return self.selector(queries, index_keys, hidden_states, attention_mask, candidates)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
