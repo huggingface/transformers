@@ -36,7 +36,7 @@ from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
 from ..logits_process import LogitsProcessorList
-from .cache import PagedAttentionCache, hook_cached_tensor_meta
+from .cache import PagedAttentionCache, get_unsupported_layer_types, hook_cached_tensor_meta
 from .cache_allocators import SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .distributed import DistributedHelper
@@ -757,6 +757,13 @@ class ContinuousBatchingManager:
             continuous_batching_config: Configuration for continuous batching parameters
             workload_hints: Workload hints for the continuous batching initialization (optional)
         """
+        # Stop early if the model is not supported by CB
+        if unsupported_layer_types := get_unsupported_layer_types(model.config.get_text_config()):
+            raise ValueError(
+                f"Cannot create a continuous batching manager for {model.__class__.__name__} because it has "
+                f"unsupported layer types: {unsupported_layer_types}. "
+            )
+
         # Accumulators for request handling
         self.input_queue: queue.Queue[RequestState] = queue.Queue(maxsize=continuous_batching_config.max_queue_size)
         self.cancel_queue: queue.Queue[str] = queue.Queue()
