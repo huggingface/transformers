@@ -441,6 +441,7 @@ if TYPE_CHECKING:
     from .pp_ocrv6_small_det import *
     from .pp_ocrv6_small_rec import *
     from .pp_ocrv6_tiny_rec import *
+    from .praxis import *
     from .prompt_depth_anything import *
     from .prophetnet import *
     from .pvt import *
