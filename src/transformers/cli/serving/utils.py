@@ -782,10 +782,10 @@ class Detokenizer:
             self.task.cancel()
 
 
-class AudioStreamer:
+class AudioReceiver:
     """
     One request's audio, as it comes from the model's process: its chunks of 16-bit PCM go to `queue`, which ends with
-    ``None`` (see `end`), or a `_StreamError`. `cancel` cancels the request (see `EngineClient.submit_audio_streaming`).
+    ``None`` (see `end`), or a `_StreamError`. `cancel` cancels the request (see `EngineClient.generate_audio_streaming`).
     """
 
     def __init__(self, queue: asyncio.Queue):
@@ -950,11 +950,50 @@ class GenerateRunner:
 
         self.count_tokens(prompt=prompt_length(inputs))
         self.unfinished_request_ids.add(request_id)
-        self.queue.put((request_id, generate_tokens, (), stream))
+        self.queue.put((request_id, generate_tokens, (), _TokenStreamer(request_id, self) if stream else None))
 
     def submit(self, request_id: int, function: Callable, args: tuple, stream: bool) -> None:
         self.unfinished_request_ids.add(request_id)
-        self.queue.put((request_id, function, args, stream))
+        self.queue.put((request_id, function, args, _TokenStreamer(request_id, self) if stream else None))
+
+    def generate_audio(self, request_id: int, inputs: dict, generation_kwargs: dict, stream: bool) -> None:
+        """Generates the speech of `inputs`, with the model's generation config and the request's `generation_kwargs`
+        on top: its waveform, or when it streams, its audio as it's generated (see `_AudioStreamer`)."""
+
+        def generate_waveform(model: "PreTrainedModel", processor: Any, streamer: Any = None) -> "torch.Tensor | None":
+            import torch
+
+            from transformers import BatchFeature
+
+            seed = generation_kwargs.pop("seed", None)
+            if seed is not None:
+                set_torch_seed(seed)
+            # Processors return the audio in float32, so it is cast to the model's dtype, as in the model docs.
+            # TODO: models such as VibeVoice could cast their audio inputs themselves, like CLIP does for `pixel_values`
+            model_inputs = BatchFeature(inputs).to(model.device, model.dtype)
+            kwargs = {name: value for name, value in generation_kwargs.items() if value is not None}
+            if streamer is not None:
+                kwargs["audio_streamer"] = streamer
+            with torch.inference_mode():
+                outputs = model.generate(**model_inputs, **kwargs, return_dict_in_generate=True)
+                if streamer is not None:
+                    return None
+                # Some models return the waveform, others audio latents or codes to decode. Decoded here for now: to
+                # mirror text, where raw tokens cross and the API server decodes them (`Detokenizer`), this decoding
+                # should be in `AudioReceiver`.
+                if getattr(outputs, "audio", None) is not None:
+                    waveform = outputs.audio[0]
+                elif getattr(outputs, "audio_latents", None) is not None:
+                    waveform = processor.decode(outputs.audio_latents, outputs.audio_latents_mask)[0]
+                else:
+                    waveform = processor.batch_decode(outputs.audio_sequences)[0]
+            if waveform is None:
+                raise RuntimeError("The model did not generate audio.")
+            return waveform.float().cpu()
+
+        self.count_tokens(prompt=prompt_length(inputs))
+        self.unfinished_request_ids.add(request_id)
+        self.queue.put((request_id, generate_waveform, (), _AudioStreamer(request_id, self) if stream else None))
 
     def cancel(self, request_id: int) -> None:
         with self.lock:
@@ -996,19 +1035,17 @@ class GenerateRunner:
 
     def _process_requests(self) -> None:
         while True:
-            request_id, function, args, stream = self.queue.get()
+            request_id, function, args, streamer = self.queue.get()
             if request_id in self.cancelled_request_ids:
                 with self.lock:
                     self.unfinished_request_ids.discard(request_id)
                     self.cancelled_request_ids.discard(request_id)
                 continue
-            kwargs = {}
-            if stream:
-                kwargs["streamer"] = _TokenStreamer(request_id, self)
+            kwargs = {} if streamer is None else {"streamer": streamer}
             self.busy = True
             try:
                 result = function(self.model, self.processor, *args, **kwargs)
-                if stream:  # its tokens went out as they came
+                if streamer is not None:  # its tokens went out as they came
                     result = None
                 elif isinstance(result, list):  # generated tokens, counted as they stream otherwise
                     self.count_tokens(generated=len(result))
@@ -1181,40 +1218,6 @@ def transcribe(model: "PreTrainedModel", processor: Any, inputs: dict, streamer=
     inputs = {name: value.to(model.device) for name, value in inputs.items()}
     inputs["input_features"] = inputs["input_features"].to(model.dtype)
     return model.generate(**inputs, streamer=streamer)[0].tolist()
-
-
-def generate_speech(
-    model: "PreTrainedModel", processor: Any, inputs: dict, generation_kwargs: dict, streamer=None
-) -> "torch.Tensor | None":
-    """Runs in the model's process (see `EngineClient.submit`): the speech of `inputs`, as a waveform. When it streams,
-    its audio goes out as it's generated instead (see `_AudioStreamer`)."""
-    import torch
-
-    from transformers import BatchFeature
-
-    seed = generation_kwargs.pop("seed", None)
-    if seed is not None:
-        set_torch_seed(seed)
-    # Processors return the audio in float32, so it is cast to the model's dtype, as in the model docs.
-    # TODO: models such as VibeVoice could cast their audio inputs themselves, like CLIP does for `pixel_values`
-    inputs = BatchFeature(inputs).to(model.device, model.dtype)
-    kwargs = {name: value for name, value in generation_kwargs.items() if value is not None}
-    if streamer is not None:
-        kwargs["audio_streamer"] = _AudioStreamer(streamer.request_id, streamer.runner)
-    with torch.inference_mode():
-        outputs = model.generate(**inputs, **kwargs, return_dict_in_generate=True)
-        if streamer is not None:
-            return None
-        # Some models return the waveform, others audio latents or codes to decode
-        if getattr(outputs, "audio", None) is not None:
-            waveform = outputs.audio[0]
-        elif getattr(outputs, "audio_latents", None) is not None:
-            waveform = processor.decode(outputs.audio_latents, outputs.audio_latents_mask)[0]
-        else:
-            waveform = processor.batch_decode(outputs.audio_sequences)[0]
-    if waveform is None:
-        raise RuntimeError("The model did not generate audio.")
-    return waveform.float().cpu()
 
 
 def decision_model_class(model_id: str) -> "type[PreTrainedModel] | None":

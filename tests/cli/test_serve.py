@@ -41,12 +41,12 @@ from parameterized import parameterized
 
 from transformers import DecisionConfig
 from transformers.cli.serve import Serve
+from transformers.cli.serving.audio import SpeechHandler
 from transformers.cli.serving.chat_completion import ChatCompletionHandler
 from transformers.cli.serving.completion import CompletionHandler
 from transformers.cli.serving.model_manager import METAL_FLASH_ATTN, EngineClient, ModelLoader, ModelManager
 from transformers.cli.serving.response import ResponseHandler, compute_usage
 from transformers.cli.serving.server import build_server
-from transformers.cli.serving.speech import SpeechHandler
 from transformers.cli.serving.systemone import SystemOneHandler
 from transformers.cli.serving.transcription import TranscriptionHandler
 from transformers.cli.serving.utils import (
@@ -1089,7 +1089,7 @@ class TestSpeechHandler(unittest.TestCase):
                 {"input": "Hi.", "ref_audio": embedding}, "gradium_phonon_tts"
             )
             # Without `ref_audio`, it reads with its checkpoint's default voice
-            with patch("transformers.cli.serving.speech.cached_file", return_value=embedding) as default_voice:
+            with patch("transformers.cli.serving.audio.cached_file", return_value=embedding) as default_voice:
                 _, default_kwargs = SpeechHandler.get_processor_inputs_from_request(
                     {"model": "gradium/phonon-40m-en@main", "input": "Hi."}, "gradium_phonon_tts"
                 )
@@ -1123,7 +1123,7 @@ class TestSpeechHandler(unittest.TestCase):
             queue = asyncio.Queue()
             for item in (b"\x01\x00", b"\x02\x00", None):
                 queue.put_nowait(item)
-            engine.submit_audio_streaming.return_value = (queue, MagicMock(total_tokens=2))
+            engine.generate_audio_streaming.return_value = (queue, MagicMock(total_tokens=2))
             response = handler._streaming(body, engine, {"input_ids": torch.ones(1, 3)}, {}, {})
             return response, [chunk async for chunk in response.body_iterator]
 
@@ -1161,7 +1161,7 @@ class TestSpeechHandler(unittest.TestCase):
         engine.processor.feature_extractor.sampling_rate = 24000
         # One second of a tone from a fake generation
         waveform = 0.5 * torch.sin(2 * torch.pi * 440 * torch.arange(24000) / 24000)[None]
-        engine.submit = AsyncMock(return_value=waveform)
+        engine.generate_audio_non_streaming = AsyncMock(return_value=waveform)
         body = {"response_format": response_format}
         response = asyncio.run(handler._non_streaming(body, engine, {}, {}, {}))
         self.assertEqual(response.media_type, media_type)

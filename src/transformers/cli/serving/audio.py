@@ -31,7 +31,7 @@ import transformers
 from ...utils import logging
 from ...utils.hub import cached_file
 from ...utils.import_utils import is_serve_available
-from .utils import BaseHandler, EventStream, _encode_audio, _StreamError, generate_speech, streaming_wav_header
+from .utils import BaseHandler, EventStream, _encode_audio, _StreamError, streaming_wav_header
 
 
 if is_serve_available():
@@ -144,7 +144,7 @@ class SpeechHandler(BaseHandler):
         self, body: dict, engine: "EngineClient", inputs: dict, generation_kwargs: dict, headers: dict
     ) -> "StreamingResponse":
         """Stream audio as it is generated, as WAV or PCM, in raw bytes or SSE events."""
-        queue, audio_streamer = engine.submit_audio_streaming(generate_speech, dict(inputs), generation_kwargs)
+        queue, receiver = engine.generate_audio_streaming(inputs, generation_kwargs)
         input_len = inputs["input_ids"].shape[-1]
         # A WAV stream starts with its header, then carries the same PCM chunks
         wav_header = None
@@ -172,12 +172,12 @@ class SpeechHandler(BaseHandler):
                     )
                 usage = {
                     "input_tokens": input_len,
-                    "output_tokens": audio_streamer.total_tokens,
-                    "total_tokens": input_len + audio_streamer.total_tokens,
+                    "output_tokens": receiver.total_tokens,
+                    "total_tokens": input_len + receiver.total_tokens,
                 }
                 yield self.chunk_to_sse(json.dumps({"type": "speech.audio.done", "usage": usage}))
             finally:  # stops the generation if the client left
-                audio_streamer.cancel()
+                receiver.cancel()
 
         async def audio_gen() -> AsyncGenerator[bytes, None]:
             try:
@@ -192,7 +192,7 @@ class SpeechHandler(BaseHandler):
                         raise RuntimeError(item.msg)
                     yield item
             finally:  # stops the generation if the client left
-                audio_streamer.cancel()
+                receiver.cancel()
 
         if body["stream_format"] == "sse":
             return EventStream(
@@ -204,7 +204,7 @@ class SpeechHandler(BaseHandler):
         self, body: dict, engine: "EngineClient", inputs: dict, generation_kwargs: dict, headers: dict
     ) -> "Response":
         """Run generation and return the encoded audio."""
-        waveform = await engine.submit(generate_speech, dict(inputs), generation_kwargs)
+        waveform = await engine.generate_audio_non_streaming(inputs, generation_kwargs)
         sampling_rate = engine.processor.feature_extractor.sampling_rate
         audio = _encode_audio(waveform, body["response_format"], sampling_rate)
         return Response(audio, media_type=AUDIO_FORMATS[body["response_format"]], headers=headers)
