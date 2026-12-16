@@ -622,8 +622,12 @@ class StaticSlidingWindowLayer(StaticLayer):
         super().__init__(max_cache_len=min(sliding_window, max_cache_len))
         # This needs to be checked dynamically, as it's only True if we never go beyond the window
         self._is_croppable = max_cache_len <= sliding_window
-        # Until the first update (and after `reset`), a prefill attends to its own states only
+        self.slots = torch.arange(self.max_cache_len)
         self.is_empty = True
+
+    def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        super().lazy_initialization(key_states, value_states)
+        self.slots = self.slots.to(self.device)
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
@@ -651,13 +655,14 @@ class StaticSlidingWindowLayer(StaticLayer):
             else:
                 full_key_states = torch.cat((self.in_order(self.keys), key_states), dim=-2)
                 full_value_states = torch.cat((self.in_order(self.values), value_states), dim=-2)
-        self.is_empty = False
 
-        # Only the last `max_cache_len` states are kept, each in the slot of its position
-        kept_length = min(kv_length, self.max_cache_len)
-        cache_position = torch.arange(kv_length - kept_length, kv_length, device=self.device) + self.cumulative_length
+        # Only the last `max_cache_len` states are kept if we have more than that, each in the slot of its position
+        cache_position = torch.arange(kv_length, device=self.device)[-self.max_cache_len :] + self.cumulative_length
         cache_position = cache_position % self.max_cache_len
-        key_states, value_states = key_states[..., -kept_length:, :], value_states[..., -kept_length:, :]
+        key_states, value_states = (
+            key_states[..., -self.max_cache_len :, :],
+            value_states[..., -self.max_cache_len :, :],
+        )
         try:
             self.keys.index_copy_(2, cache_position, key_states)
             self.values.index_copy_(2, cache_position, value_states)
@@ -665,6 +670,8 @@ class StaticSlidingWindowLayer(StaticLayer):
             # Fallback for devices like MPS where index_copy_ might not be supported.
             self.keys[:, :, cache_position] = key_states
             self.values[:, :, cache_position] = value_states
+
+        self.is_empty = False
         self.cumulative_length.add_(kv_length)
 
         # Very important to return the `self` tensors when we can, as they have the static dynamo address
@@ -672,24 +679,25 @@ class StaticSlidingWindowLayer(StaticLayer):
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int | torch.Tensor]:
         """
-        Return the length and offset of the cache, used to generate the attention mask. The offset is a tensor with
-        one value per key (`kv_idx + kv_offset[kv_idx]` is the key position), negative for the slots not written yet.
+        Return the length and offset of the cache, used to generate the attention mask. The offset is a tensor of size `kv_length`
+        where `kv_idx + kv_offset[kv_idx]` is the actual key position, negative for the slots not written yet.
         """
-        if self.is_empty and query_length > 1:
-            return query_length, 0
-        # Several tokens get the window in order (see `update`), from position `cumulative_length - max_cache_len` on
         if query_length > 1:
-            kv_length = self.max_cache_len + query_length
-            return kv_length, (self.cumulative_length - self.max_cache_len).expand(kv_length)
-        # A single token is written before it attends: slot `s` holds the last position `p <= cumulative_length` with
-        # `p % max_cache_len == s`
-        slots = torch.arange(self.max_cache_len, device=self.cumulative_length.device)
-        distance = (self.cumulative_length - slots) % self.max_cache_len
-        return self.max_cache_len, self.cumulative_length - distance - slots
+            if self.is_empty:
+                return query_length, 0
+            # Several tokens get the window in order (see `update`), from position `cumulative_length - max_cache_len` on
+            else:
+                kv_length = self.max_cache_len + query_length
+                return kv_length, (self.cumulative_length - self.max_cache_len).expand(kv_length)
+
+        # The offset for each key is `cumulative_length - slots` rounded to the nearest multiple of `max_cache_len`
+        kv_offsets = (self.cumulative_length - self.slots) // self.max_cache_len * self.max_cache_len
+        return self.max_cache_len, kv_offsets
 
     def in_order(self, states: torch.Tensor) -> torch.Tensor:
-        """The cached `states` (keys or values) from the oldest to the newest, i.e. the ring buffer rolled."""
-        slots = (torch.arange(self.max_cache_len, device=states.device) + self.cumulative_length) % self.max_cache_len
+        """The cached `states` (keys or values) from the oldest to the newest, i.e. the ring buffer rolled. Invalid
+        positions (i.e. positions not yet filled if the buffer is not full) go on the left."""
+        slots = (self.slots + self.cumulative_length) % self.max_cache_len
         return states.index_select(-2, slots)
 
     def reset(self) -> None:
