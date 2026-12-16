@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import timedelta
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -56,6 +56,9 @@ from .utils import (
     stream_context,
 )
 
+
+if TYPE_CHECKING:
+    from ..._typing import GenerativePreTrainedModel
 
 """
 To enable cuda graphs, we need the dimensions of all tensors to be static, which is counter-intuitive for CB. In CB, as
@@ -1462,7 +1465,7 @@ class ContinuousMixin:
     _supports_continuous_batching: bool = True
 
     @property
-    def supports_continuous_batching(self) -> bool:
+    def supports_continuous_batching(self: "GenerativePreTrainedModel") -> bool:
         """Whether continuous batching can generate the model's prompts.
 
         Continuous batching keeps the keys and values of the decoder's attention layers in its own cache: it runs a

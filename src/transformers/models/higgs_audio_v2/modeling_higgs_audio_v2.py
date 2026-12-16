@@ -321,7 +321,6 @@ class HiggsAudioV2PreTrainedModel(PreTrainedModel):
         "hidden_states": HiggsAudioV2DecoderLayer,
         "attentions": HiggsAudioV2Attention,
     }
-    _supports_continuous_batching = False
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -580,6 +579,7 @@ class HiggsAudioV2Model(HiggsAudioV2PreTrainedModel):
     """
 )
 class HiggsAudioV2ForConditionalGeneration(HiggsAudioV2PreTrainedModel, HiggsAudioV2GenerationMixin):
+    output_modalities = ("audio",)
     base_model_prefix = "model"
     _keys_to_ignore_on_load_unexpected = ["text_lm_head.weight"]
 
