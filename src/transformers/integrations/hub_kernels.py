@@ -36,6 +36,7 @@ from ..utils.import_utils import (
     is_torchdynamo_exporting,
     resolve_internal_import,
 )
+from ..utils.kernel_config import KERNELS_SUPPORTED_DEVICE_TYPES
 
 
 if TYPE_CHECKING:
@@ -565,7 +566,8 @@ def kernelize(
     with keep_accelerate_hooks(model):
         if used_kernel_config is not None:
             inherit_mapping = not used_kernel_config.use_local_kernel and used_kernel_config.inherit_mapping
-            with use_kernel_mapping(used_kernel_config.kernel_mapping, inherit_mapping=inherit_mapping):
+            mapping = used_kernel_config._get_compatible_mapping(used_device, used_mode)
+            with use_kernel_mapping(mapping, inherit_mapping=inherit_mapping):
                 _kernels_kernelize(model, device=used_device, mode=used_mode, use_fallback=KernelizeFallback.ALL)
         else:
             _kernels_kernelize(model, device=used_device, mode=used_mode, use_fallback=KernelizeFallback.ALL)
@@ -724,10 +726,21 @@ def make_parent_class_for_kernel_fusion(
     return patched_cls
 
 
+def _kernel_repo_with_metadata(repo):
+    if isinstance(repo, tuple):
+        repo_str, metadata = repo
+        version = metadata.get("version")
+        trust_remote_code = metadata.get("trust_remote_code", False) or ALLOW_ALL_KERNELS
+        metadata = {"version": version} if version is not None else {"revision": metadata.get("revision")}
+        return repo_str, {**metadata, "trust_remote_code": trust_remote_code}
+    return repo, {"version": 1, "trust_remote_code": ALLOW_ALL_KERNELS}
+
+
 def register_kernel_replacements_and_fusions(
     cls: "type[PreTrainedModel]",
     config: "PretrainedConfig",
     kernel_config: "KernelConfig",
+    device_map: dict | str | None = None,
 ) -> None:
     if not hasattr(cls, "config_class") or not hasattr(cls.config_class, "model_type"):
         raise ValueError(f"Model {cls.__name__} has no config_class or model_type.")
@@ -740,36 +753,31 @@ def register_kernel_replacements_and_fusions(
     # We do it lazily, only if we encounter a fused kernel.
     meta_model = None
 
-    for layer_name, hub_repo in kernel_config.kernel_mapping.items():
-        if isinstance(hub_repo, (str, tuple)):
-            hub_repo = {None: hub_repo}
+    device = "cpu"
+    if isinstance(device_map, dict):
+        device = get_device_type(next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu"))
+    elif isinstance(device_map, str) and torch.accelerator.is_available():
+        # Automatic placement hasn't been resolved yet.
+        device = get_device_type()
 
+    for layer_name, hub_repo in kernel_config.kernel_mapping.items():
         if isinstance(hub_repo, dict):
-            if len(hub_repo.values()) != 1:
-                raise ValueError(
-                    f"Expected exactly one kernel repo regardless of device/mode specificity, got {hub_repo}"
-                )
+            final_repo = {backend: _kernel_repo_with_metadata(repo) for backend, repo in hub_repo.items()}
+            applicable_repo = final_repo.get(device)
+        elif isinstance(hub_repo, (str, tuple)):
+            final_repo = _kernel_repo_with_metadata(hub_repo)
+            applicable_repo = final_repo
         else:
             raise ValueError(f"Invalid hub repo {hub_repo!r} for layer {layer_name!r}")
 
-        hub_repo = next(iter(hub_repo.values()))
+        # Keep the mapping in case the model moves to a supported device later, although fusions (tuple keys)
+        # can only be applied during model construction.
+        if device not in KERNELS_SUPPORTED_DEVICE_TYPES or applicable_repo is None:
+            if isinstance(layer_name, str):
+                new_mapping[layer_name] = final_repo
+            continue
 
-        # Infer metadata (revision/version/trust_remote_code)
-        if isinstance(hub_repo, tuple):
-            repo_str, metadata = hub_repo
-
-            revision = metadata.get("revision", None)
-            version = metadata.get("version", None)
-            trust_remote_code = metadata.get("trust_remote_code", False) or ALLOW_ALL_KERNELS
-            metadata = {"version": version} if version is not None else {"revision": revision}
-            metadata |= {"trust_remote_code": trust_remote_code}
-
-            final_repo = (repo_str, metadata)
-        else:
-            repo_str = hub_repo
-            metadata = {"version": 1, "trust_remote_code": ALLOW_ALL_KERNELS}
-            final_repo = (repo_str, metadata)
-
+        repo_str, metadata = applicable_repo
         repo_id, _, layer_name_in_repo = repo_str.partition(":")
         if not repo_id or not layer_name_in_repo:
             raise ValueError(f"Invalid kernel repo string {repo_str!r} for layer {layer_name!r}")
@@ -812,9 +820,6 @@ def register_kernel_replacements_and_fusions(
             # Register the layout class as a monkey patch for the parent module containing the target layer.
             layout_cls.kernel_layer_name = kernel_cls.__name__
             patch_mapping[layer_name] = layout_cls
-
-            # Keep the original repo string so kernelize can replace the layout's forward.
-            new_mapping[kernel_cls.__name__] = final_repo
 
         # Case 2: fusion.
         elif isinstance(layer_name, tuple):

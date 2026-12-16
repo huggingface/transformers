@@ -3882,7 +3882,7 @@ class PreTrainedModel(
             use_kernels (`bool`):
                 Whether or not to use the `kernels` library to kernelize some layers of the model.
             kernel_config (`KernelConfig`, *optional*):
-                The kernel configuration to use to kernelize the model. If `None`, the default kernel mapping will be used.
+                The kernel configuration to use. If omitted, reuse the model's configuration or the default mapping.
             mode (`Mode`, *optional*):
                 The mode that should be applied during `kernelize`. Optional, defaults to either training or inference mode
                 based on the internal `training` flag.
@@ -3914,14 +3914,9 @@ class PreTrainedModel(
                         f"Expected `kernel_config` to be of type `KernelConfig` but got {type(kernel_config)}"
                     )
 
-                # Since kernel_config is a correct value, set it as an attribute of the model so it can be used.
-                self.kernel_config = kernel_config
-
-                # This will make sure the mapping is valid, and the layers are registered in the model
+                kernel_config = copy.deepcopy(kernel_config)
                 kernel_config.sanitize_kernel_mapping(self)
-
-                # This will create a compatible mapping for the model with the kernels library
-                kernel_config.create_compatible_mapping(self)
+                self.kernel_config = kernel_config
 
             # Save the mode it was kernelized with to allow rekernalization under special circumstances
             self._kernels_mode = (
@@ -4447,7 +4442,8 @@ class PreTrainedModel(
             # For remote kernels, we need to apply the context manager
             allow_all_kernels_context = [allow_all_hub_kernels()] if allow_all_kernels else []
             with ContextManagers(allow_all_kernels_context):
-                register_kernel_replacements_and_fusions(cls, config, kernel_config)
+                kernel_config = copy.copy(kernel_config)
+                register_kernel_replacements_and_fusions(cls, config, kernel_config, device_map)
 
         model_init_context = cls.get_init_context(dtype, is_quantized, _is_ds_init_called, allow_all_kernels, config)
 

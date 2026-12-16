@@ -1031,6 +1031,60 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             model.set_use_kernels(True)
             self.assertFalse(model._kernels_local_files_only)
 
+    def test_set_use_kernels_and_from_pretrained_preserve_kernel_config(self):
+        from transformers import LlamaModel
+
+        mapping = {"RMSNorm": {"cuda": "test/kernel:Norm"}}
+        kernel_config = KernelConfig(copy.deepcopy(mapping), inherit_mapping=False)
+
+        self.model.set_use_kernels(True, kernel_config=kernel_config)
+        self.assertEqual(kernel_config.kernel_mapping, mapping)
+        self.assertEqual(kernel_config.registered_layer_names, {})
+
+        with TemporaryDirectory() as tmpdir, patch.object(LayerRepository, "load"):
+            self.model.save_pretrained(tmpdir)
+            LlamaModel.from_pretrained(tmpdir, use_kernels=True, kernel_config=kernel_config)
+
+        self.assertEqual(kernel_config.kernel_mapping, mapping)
+        self.assertEqual(kernel_config.registered_layer_names, {})
+
+    def test_refresh_selects_kernel_for_current_device_and_mode(self):
+        from transformers import LlamaModel
+
+        backend = get_device_type("cuda")
+        mapping = {
+            "RMSNorm": {backend: ("test/kernel:Norm", {"version": 4}), "xpu": "test/other:Norm"},
+            "rotary_pos_emb": "test/kernel:Rotary",
+        }
+        kernel_config = KernelConfig(mapping, inherit_mapping=False)
+        with TemporaryDirectory() as tmpdir, patch.object(LayerRepository, "load") as load:
+            self.model.save_pretrained(tmpdir)
+            model = LlamaModel.from_pretrained(tmpdir, use_kernels=True, kernel_config=kernel_config)
+
+        # On CPU, both accelerator-specific mappings and bare repository strings should be ignored.
+        load.assert_not_called()
+
+        with (
+            patch.object(LlamaModel, "device", MagicMock(type="cuda")) as device,
+            patch.object(hub_kernels_pkg, "use_kernel_mapping") as use_mapping,
+            patch.object(hub_kernels_pkg, "_kernels_kernelize"),
+        ):
+            model.set_use_kernels(True)
+            expected_repo = LayerRepository(repo_id="test/kernel", layer_name="Norm", version=4)
+            expected_mapping = {backend: {Mode.INFERENCE: expected_repo}}
+            self.assertEqual(use_mapping.call_args.args[0]["RMSNorm"], expected_mapping)
+            self.assertIn("rotary_pos_emb", use_mapping.call_args.args[0])
+
+            model.train()
+            expected_mapping = {backend: {Mode.TRAINING: expected_repo}}
+            self.assertEqual(use_mapping.call_args.args[0]["RMSNorm"], expected_mapping)
+
+            device.type = "xpu"
+            model.set_use_kernels(True)
+            expected_xpu_repo = LayerRepository(repo_id="test/other", layer_name="Norm", version=1)
+            expected_mapping = {"xpu": {Mode.TRAINING: expected_xpu_repo}}
+            self.assertEqual(use_mapping.call_args.args[0]["RMSNorm"], expected_mapping)
+
 
 @require_kernels
 class TestKernelMappingDeviceFiltering(TestCasePlus):
