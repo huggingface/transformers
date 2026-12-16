@@ -204,7 +204,6 @@ def select_indexer_tokens(
     )
 
 
-@use_kernel_forward_from_hub("AXK2IndexerSelector")
 class AXK2IndexerSelector(nn.Module):
     """
     Scores the indexer keys against each query and selects the top-k tokens.

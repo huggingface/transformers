@@ -935,7 +935,6 @@ def select_compression_indices(
     )
 
 
-@use_kernel_forward_from_hub("Glm5NextTextIndexerSelector")
 class Glm5NextTextIndexerSelector(nn.Module):
     """
     Scores the compressed indexer keys against each query and selects the top-k groups, expanded into tokens.

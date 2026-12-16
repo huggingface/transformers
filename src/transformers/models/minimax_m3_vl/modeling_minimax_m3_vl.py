@@ -29,7 +29,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
-from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
+from ...integrations import use_experts_implementation
 from ...masking_utils import build_attention_mask_from_topk, create_causal_mask, create_compression_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
@@ -407,7 +407,6 @@ def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool =
     return indices.masked_fill(top_scores == float("-inf"), -1)
 
 
-@use_kernel_forward_from_hub("MiniMaxM3VLIndexerSelector")
 class MiniMaxM3VLIndexerSelector(nn.Module):
     """
     Scores each query against every key per head, max-pools the scores into blocks and selects the top blocks.

@@ -27,7 +27,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
-from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
+from ...integrations import use_experts_implementation
 from ...masking_utils import build_selection_mask, create_compression_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
@@ -200,7 +200,6 @@ def select_compression_indices(
     return select_topk_indices(scores, budget)
 
 
-@use_kernel_forward_from_hub("DeepseekV4IndexerSelector")
 class DeepseekV4IndexerSelector(nn.Module):
     """Score compressed indexer keys against each query and select the top-k entries.
 

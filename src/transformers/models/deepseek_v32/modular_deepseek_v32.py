@@ -31,7 +31,6 @@ from huggingface_hub.dataclasses import strict
 
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
-from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -273,7 +272,6 @@ def select_indexer_tokens(
     )
 
 
-@use_kernel_forward_from_hub("DeepseekV32IndexerSelector")
 class DeepseekV32IndexerSelector(nn.Module):
     """
     Scores the indexer keys against each query and selects the top-k tokens.

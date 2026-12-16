@@ -20,7 +20,6 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
-from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import build_selection_mask, create_compression_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
@@ -283,7 +282,6 @@ def compress_kv(
     return compressed, positions, tail, groups
 
 
-@use_kernel_forward_from_hub("DeepseekV4IndexerSelector")
 class DeepseekV4IndexerSelector(nn.Module):
     """Score compressed indexer keys against each query and select the top-k entries.
 

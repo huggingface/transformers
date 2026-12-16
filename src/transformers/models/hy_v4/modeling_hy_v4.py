@@ -179,7 +179,6 @@ def select_indexer_tokens(
     )
 
 
-@use_kernel_forward_from_hub("HYV4IndexerSelector")
 class HYV4IndexerSelector(nn.Module):
     """
     Scores the indexer keys against each query and selects the top-k tokens.

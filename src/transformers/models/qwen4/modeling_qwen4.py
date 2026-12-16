@@ -158,7 +158,6 @@ def select_compression_indices(
     )
 
 
-@use_kernel_forward_from_hub("Qwen4TextIndexerSelector")
 class Qwen4TextIndexerSelector(nn.Module):
     """
     Scores the compressed key blocks against each query and selects the top blocks, expanded into tokens.

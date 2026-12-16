@@ -24,7 +24,7 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
-from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
+from ...integrations import use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
@@ -380,7 +380,6 @@ def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
         return q_rotated
 
 
-@use_kernel_forward_from_hub("Qwen4ExpTextIndexerSelector")
 class Qwen4ExpTextIndexerSelector(nn.Module):
     """
     Scores the compressed key blocks against each query and selects the top blocks, expanded into tokens.

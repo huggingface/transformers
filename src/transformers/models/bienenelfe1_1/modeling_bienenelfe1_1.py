@@ -125,39 +125,14 @@ def select_compression_indices(
     )
 
 
-def nvfp4_fake_quantize(hidden_states: torch.Tensor) -> torch.Tensor:
+class Bienenelfe1_1IndexerSelector(nn.Module):
     """
-    Round to NVFP4 and back: E2M1 values with one E4M3 scale per 16 consecutive values of the last dimension, rounded
-    to nearest-even. Bienenelfe 1.1 was trained with its sparse attention keys and values, and its routing queries and
-    keys, rounded like this.
-    """
-    blocks = hidden_states.float().unflatten(-1, (-1, 16))
-    scale = (blocks.abs().amax(-1, keepdim=True) / 6).clamp(2**-9, 448).to(torch.float8_e4m3fn).float()
-    scaled = blocks / scale
-    magnitude = scaled.abs().clamp(max=6)
-    # E2M1 magnitudes are spaced by 0.5 below 2, by 1 below 4 and by 2 up to 6. `round` breaks ties to even
-    step = torch.where(magnitude < 2, 0.5, torch.where(magnitude < 4, 1.0, 2.0))
-    rounded = torch.round(magnitude / step) * step
-    return (rounded.copysign(scaled) * scale).flatten(-2).to(hidden_states.dtype)
-
-
-@use_kernel_forward_from_hub("Bienenelfe1_1Indexer")
-class Bienenelfe1_1Indexer(nn.Module):
-    """
-    Two-stage sparse attention indexer that first selects a pool of candidate keys by scoring compressed key groups,
-    then selects the top-k individual keys within that pool. The candidate pool is shared across indexed attention
-    layers, while individual key selection is performed independently at each layer.
-
-    Uses NVFP4-rounded attention queries and keys directly, without additional learned projections.
-    Sink and local tokens are always selected outside the top-k budget.
-
-    NOTE: Assumes left-padded or unpadded sequences.
+    Two-stage selection: scores the compressed key groups to select a pool of candidate keys, then scores the individual
+    keys and selects the top-k within that pool. Sink and local tokens are always selected outside the top-k budget.
     """
 
-    def __init__(self, config: Bienenelfe1_1Config, layer_idx: int):
+    def __init__(self, config: Bienenelfe1_1Config):
         super().__init__()
-        self.is_pool_source = layer_idx in config.index_layers
-        self.num_heads = config.index_num_heads
         self.topk = config.index_topk
         self.pool_size = config.index_pool_size
         self.compression = config.index_compression
@@ -165,38 +140,22 @@ class Bienenelfe1_1Indexer(nn.Module):
         self.num_sink_tokens = config.index_num_sink_tokens
         self.head_weight = config.head_dim**-0.5 / config.index_num_heads
 
-    @torch.no_grad()
     def forward(
         self,
-        query_states: torch.Tensor,
-        key_states: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        summaries: torch.Tensor | None,
         attention_mask: torch.Tensor,
         index_pool: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        seq_length = query_states.shape[-2]
-        kv_length = key_states.shape[-2]
+        kv_length = k.shape[1]
         group_size = self.compression
         budget = self.topk + self.num_sink_tokens + self.num_local_tokens
-        positions = torch.arange(kv_length, device=key_states.device)
-        lengths = attention_mask[:, -seq_length:].unsqueeze(-1)
+        positions = torch.arange(kv_length, device=k.device)
+        lengths = attention_mask[:, -q.shape[1] :].unsqueeze(-1)
 
-        # Remove left padding, accounting for unused static cache capacity
-        start = kv_length + attention_mask[:, :1] - attention_mask[:, -1:]
-
-        if kv_length <= budget:
-            indices = start.unsqueeze(1) + positions
-            return indices.expand(-1, seq_length, -1).masked_fill(positions >= lengths, -1), None
-
-        q = nvfp4_fake_quantize(query_states[:, : self.num_heads]).transpose(1, 2).float()
-        k = key_states[:, 0]
-        k = k.gather(1, (start + positions).clamp_max(kv_length - 1).unsqueeze(-1).expand_as(k))
-
-        if self.is_pool_source and kv_length > self.pool_size:
-            # Mean compression
-            groups = nn.functional.pad(k.float(), (0, 0, 0, (-kv_length) % group_size))
-            summaries = nvfp4_fake_quantize(groups.unflatten(1, (-1, group_size)).mean(dim=2))
-
+        if summaries is not None:
             # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
             scores = torch.einsum("bqhd,bkd->bqhk", q, summaries)
             scores = scores.relu().sum(dim=-2) * self.head_weight
@@ -216,7 +175,6 @@ class Bienenelfe1_1Indexer(nn.Module):
             index_pool = build_selection_mask(pool_indices, summaries.shape[1])
 
         # Score individual keys: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-        k = nvfp4_fake_quantize(k).float()
         scores = torch.einsum("bqhd,bkd->bqhk", q, k)
         scores = scores.relu().sum(dim=-2) * self.head_weight
 
@@ -231,6 +189,77 @@ class Bienenelfe1_1Indexer(nn.Module):
 
         indices = select_compression_indices(scores, attention_mask, budget, **kwargs)
         return indices, index_pool
+
+
+def nvfp4_fake_quantize(hidden_states: torch.Tensor) -> torch.Tensor:
+    """
+    Round to NVFP4 and back: E2M1 values with one E4M3 scale per 16 consecutive values of the last dimension, rounded
+    to nearest-even. Bienenelfe 1.1 was trained with its sparse attention keys and values, and its routing queries and
+    keys, rounded like this.
+    """
+    blocks = hidden_states.float().unflatten(-1, (-1, 16))
+    scale = (blocks.abs().amax(-1, keepdim=True) / 6).clamp(2**-9, 448).to(torch.float8_e4m3fn).float()
+    scaled = blocks / scale
+    magnitude = scaled.abs().clamp(max=6)
+    # E2M1 magnitudes are spaced by 0.5 below 2, by 1 below 4 and by 2 up to 6. `round` breaks ties to even
+    step = torch.where(magnitude < 2, 0.5, torch.where(magnitude < 4, 1.0, 2.0))
+    rounded = torch.round(magnitude / step) * step
+    return (rounded.copysign(scaled) * scale).flatten(-2).to(hidden_states.dtype)
+
+
+class Bienenelfe1_1Indexer(nn.Module):
+    """
+    Two-stage sparse attention indexer that first selects a pool of candidate keys by scoring compressed key groups,
+    then selects the top-k individual keys within that pool. The candidate pool is shared across indexed attention
+    layers, while individual key selection is performed independently at each layer.
+
+    Uses NVFP4-rounded attention queries and keys directly, without additional learned projections.
+    Sink and local tokens are always selected outside the top-k budget.
+
+    NOTE: Assumes left-padded or unpadded sequences.
+    """
+
+    def __init__(self, config: Bienenelfe1_1Config, layer_idx: int):
+        super().__init__()
+        self.is_pool_source = layer_idx in config.index_layers
+        self.num_heads = config.index_num_heads
+        self.budget = config.index_topk + config.index_num_sink_tokens + config.index_num_local_tokens
+        self.pool_size = config.index_pool_size
+        self.compression = config.index_compression
+        self.selector = Bienenelfe1_1IndexerSelector(config)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        query_states: torch.Tensor,
+        key_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        index_pool: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        seq_length = query_states.shape[-2]
+        kv_length = key_states.shape[-2]
+        positions = torch.arange(kv_length, device=key_states.device)
+
+        # Remove left padding, accounting for unused static cache capacity
+        start = kv_length + attention_mask[:, :1] - attention_mask[:, -1:]
+
+        if kv_length <= self.budget:
+            lengths = attention_mask[:, -seq_length:].unsqueeze(-1)
+            indices = start.unsqueeze(1) + positions
+            return indices.expand(-1, seq_length, -1).masked_fill(positions >= lengths, -1), None
+
+        q = nvfp4_fake_quantize(query_states[:, : self.num_heads]).transpose(1, 2).float()
+        k = key_states[:, 0]
+        k = k.gather(1, (start + positions).clamp_max(kv_length - 1).unsqueeze(-1).expand_as(k))
+
+        summaries = None
+        if self.is_pool_source and kv_length > self.pool_size:
+            # Mean compression
+            groups = nn.functional.pad(k.float(), (0, 0, 0, (-kv_length) % self.compression))
+            summaries = nvfp4_fake_quantize(groups.unflatten(1, (-1, self.compression)).mean(dim=2))
+
+        return self.selector(q, nvfp4_fake_quantize(k).float(), summaries, attention_mask, index_pool, **kwargs)
 
 
 def rotate_half(x):

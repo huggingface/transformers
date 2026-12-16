@@ -168,7 +168,6 @@ def select_indexer_tokens(
     )
 
 
-@use_kernel_forward_from_hub("DeepseekV32IndexerSelector")
 class DeepseekV32IndexerSelector(nn.Module):
     """
     Scores the indexer keys against each query and selects the top-k tokens.

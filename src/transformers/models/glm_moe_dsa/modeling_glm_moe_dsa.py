@@ -169,7 +169,6 @@ def select_indexer_tokens(
     )
 
 
-@use_kernel_forward_from_hub("GlmMoeDsaIndexerSelector")
 class GlmMoeDsaIndexerSelector(nn.Module):
     """
     Scores the indexer keys against each query and selects the top-k tokens.

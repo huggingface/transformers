@@ -210,7 +210,6 @@ def select_indexer_tokens(
     )
 
 
-@use_kernel_forward_from_hub("Dots3NoteTextIndexerSelector")
 class Dots3NoteTextIndexerSelector(nn.Module):
     """
     Scores the indexer keys against each query and selects the top-k tokens.

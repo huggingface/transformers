@@ -25,7 +25,6 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_backends import TorchvisionBackend
-from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import build_attention_mask_from_topk, create_causal_mask, create_compression_mask
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_rope_utils import RopeParameters
@@ -365,7 +364,6 @@ class MiniMaxM3VLAttention(MiniMaxM2Attention):
         return self.o_proj(attn_output), attn_weights
 
 
-@use_kernel_forward_from_hub("MiniMaxM3VLIndexerSelector")
 class MiniMaxM3VLIndexerSelector(nn.Module):
     """
     Scores each query against every key per head, max-pools the scores into blocks and selects the top blocks.
