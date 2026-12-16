@@ -60,9 +60,6 @@ class ChameleonProcessorKwargs(ProcessingKwargs, total=False):
 class ChameleonProcessor(ProcessorMixin):
     valid_processor_kwargs = ChameleonProcessorKwargs
 
-    text_kwargs = {
-        "return_tensors": "pt",
-    }
     images_kwargs = {
         "return_tensors": "pt",
     }

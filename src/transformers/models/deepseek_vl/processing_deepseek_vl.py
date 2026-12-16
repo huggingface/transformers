@@ -26,7 +26,6 @@ from ...utils.deprecation import deprecate_attr
 
 @auto_docstring
 class DeepseekVLProcessor(ProcessorMixin):
-    text_kwargs = {"return_tensors": "pt"}
     images_kwargs = {"return_tensors": "pt"}
 
     def __init__(

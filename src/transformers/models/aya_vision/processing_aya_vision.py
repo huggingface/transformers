@@ -22,7 +22,6 @@ from ...utils.deprecation import deprecate_attr
 class AyaVisionProcessor(ProcessorMixin):
     text_kwargs = {
         "padding_side": "left",
-        "padding": True,
     }
     images_kwargs = {
         "crop_to_patches": True,
