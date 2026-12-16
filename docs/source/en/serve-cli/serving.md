@@ -2370,3 +2370,18 @@ transformers serve Qwen/Qwen2.5-0.5B-Instruct \
   --continuous-batching \
   --dtype "bfloat16"
 ```
+
+## Usage data
+
+`transformers serve` sends anonymous usage data to the Hub to help us understand how it is used. The events are sent from a background thread, and a failed send never affects the server.
+
+- When a model is ready: its architecture (the class name such as `Qwen2ForCausalLM`, or `other` for a custom model; never the model id or its path), and how it runs: dtype, attention, quantization, continuous batching, the number of API servers, and the accelerator type, count and name.
+- Every 10 minutes while a model is served: its architecture, the number of requests it received from each endpoint in those 10 minutes, and the interval's length in seconds, which tells us how long servers run and how much they are used.
+
+Each event also carries the transformers, Python and torch versions, a random id for the server (the same for all its models), and whether it runs in CI. Prompts, outputs and request contents are never sent.
+
+Set `HF_HUB_DISABLE_TELEMETRY=1` to opt out. Nothing is sent in offline mode (`HF_HUB_OFFLINE=1`) either.
+
+```sh
+export HF_HUB_DISABLE_TELEMETRY=1
+```

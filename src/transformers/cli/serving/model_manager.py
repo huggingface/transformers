@@ -33,6 +33,7 @@ from transformers import BitsAndBytesConfig
 
 from ...utils import logging
 from .utils import (
+    SERVE_ID,
     CBGenerateRunner,
     Detokenizer,
     EngineDeadError,
@@ -40,6 +41,7 @@ from .utils import (
     GenerationState,
     Modality,
     ModelNotServedError,
+    ModelUsage,
     _StreamError,
     api_server_of,
     canonical_model_id,
@@ -51,6 +53,7 @@ from .utils import (
     model_owner,
     parse_model_id,
     prompt_length,
+    request_endpoint,
     run_until_parent_exits,
     set_serve_log_level,
     set_torch_seed,
@@ -222,7 +225,7 @@ class EngineClient:
         future = self._loop.create_future()
         self.pending_requests[request_id] = (future, streamer)
         self._cancel_idle_shutdown()
-        self.requests_queue.put((method, request_id, *args, streamer is not None))
+        self.requests_queue.put((method, request_id, request_endpoint.get(), *args, streamer is not None))
         try:
             # An error comes as a result too: set as the future's exception, it would be logged as never retrieved
             # when the request is cancelled meanwhile
@@ -378,6 +381,7 @@ class EngineClient:
                 writer,
                 on_progress is not None,
                 log_level,
+                ModelUsage(SERVE_ID, loader.attn_implementation),
             ),
             name="model",
             daemon=True,
@@ -406,6 +410,7 @@ class EngineClient:
         writer,
         report_progress: bool,
         log_level: int,
+        usage: ModelUsage,
     ) -> None:
         """What the model's process runs: loads the model, then hands each request to a runner."""
         set_serve_log_level(log_level)
@@ -438,12 +443,18 @@ class EngineClient:
             return
         writer.send(None)  # loaded
         writer.close()
+        # In a thread of its own: it reports for as long as the process runs, and must never fail it
+        usage_args = (model, isinstance(runner, CBGenerateRunner), len(results))
+        threading.Thread(target=usage.report, args=usage_args, name="usage", daemon=True).start()
         threading.Thread(target=runner.log_stats, name="stats", daemon=True).start()
         freeze_garbage_collector()
 
         while True:
             method, request_id, *args = requests.get()
             try:
+                if method != "cancel":
+                    endpoint, *args = args
+                    usage.count_request(endpoint)
                 getattr(runner, method)(request_id, *args)
             except ValueError as error:  # the request's fault, e.g. a setting continuous batching can't take
                 send_results([], [], [(request_id, ValueError(str(error)))])

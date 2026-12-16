@@ -16,6 +16,8 @@ Shared types, constants, and utilities for the serving layer.
 """
 
 import asyncio
+import collections
+import contextvars
 import copy
 import enum
 import gc
@@ -226,8 +228,8 @@ X_REQUEST_ID = "x-request-id"
 
 class RequestIdMiddleware:
     """
-    Gets or sets the request ID in the header. A plain ASGI middleware: `@app.middleware("http")` would pass every
-    chunk of a streamed response through an extra task.
+    Gets or sets the request ID in the header, and records the request's endpoint (see `request_endpoint`). A plain
+    ASGI middleware: `@app.middleware("http")` would pass every chunk of a streamed response through an extra task.
     """
 
     def __init__(self, app):
@@ -238,6 +240,7 @@ class RequestIdMiddleware:
             return await self.app(scope, receive, send)
         request_id = Headers(scope=scope).get(X_REQUEST_ID) or str(uuid.uuid4())
         scope.setdefault("state", {})["request_id"] = request_id
+        request_endpoint.set(scope["path"])
 
         async def send_with_request_id(message) -> None:
             if message["type"] == "http.response.start":
@@ -324,6 +327,80 @@ if is_serve_available():
             await self.stream_response(send)
             if self.background is not None:
                 await self.background()
+
+
+# Usage data
+# A random id for the server, which the process that starts the models' processes gives to each (see `ModelUsage`)
+SERVE_ID = uuid.uuid4().hex
+# The path of the request being handled, e.g. "/v1/chat/completions": what `ModelUsage` counts the requests by
+request_endpoint: contextvars.ContextVar[str] = contextvars.ContextVar("request_endpoint", default="other")
+
+
+class ModelUsage:
+    """Reports a model from its process, for as long as it runs: the "model" event once it is ready (its architecture
+    and how it runs, never its id, its path or a custom model's name), then a "heartbeat" event every 10 minutes, with
+    the number of requests the model received from each endpoint in that interval (see `count_request`) and the
+    interval's length. There is no event when the process stops, however it stops: the time between the first and
+    the last event is how long the model was served. `serve_id` links the events of the models of one server (see
+    `SERVE_ID`), and `attention` is the attention implementation the server was asked for, if any.
+    """
+
+    def __init__(self, serve_id: str, attention: str | None):
+        self.serve_id = serve_id
+        self.attention = attention
+        self.requests = collections.Counter()
+
+    def count_request(self, endpoint: str) -> None:
+        """Counts a request under its endpoint's name: "/v1/chat/completions" as `chat_completions`."""
+        self.requests[endpoint.removeprefix("/v1/").replace("/", "_")] += 1
+
+    def send(self, event: str, **data) -> None:
+        """Sends anonymous usage data to the Hub, from a background thread, unless `HF_HUB_DISABLE_TELEMETRY=1`
+        or offline mode. `http_user_agent` adds the transformers, Python and torch versions."""
+        from huggingface_hub.utils import send_telemetry
+
+        from transformers import __version__
+        from transformers.utils.hub import http_user_agent
+
+        data = {"serve_id": self.serve_id, **data}
+        send_telemetry(
+            f"transformers/serve/{event}",
+            library_name="transformers",
+            library_version=__version__,
+            user_agent=http_user_agent({key: value for key, value in data.items() if value is not None}),
+        )
+
+    def report(self, model: "PreTrainedModel", continuous_batching: bool, api_servers: int) -> None:
+        import torch
+
+        # The device's backend, e.g. `torch.cuda`: not all count their devices, and only some name them
+        backend = getattr(torch, model.device.type, None)
+        device_count = getattr(backend, "device_count", None)
+        get_device_name = getattr(backend, "get_device_name", None)
+        quantizer = getattr(model, "hf_quantizer", None)
+        quantization = None if quantizer is None else quantizer.quantization_config.quant_method
+        # Only the library's own classes: a custom model's name can say whose it is
+        is_library_model = type(model).__module__.startswith("transformers.")
+        model_architecture = type(model).__name__ if is_library_model else "other"
+        self.send(
+            "model",
+            model_architecture=model_architecture,
+            dtype=str(model.dtype).removeprefix("torch."),
+            attention=self.attention,
+            quantization=getattr(quantization, "value", quantization),
+            continuous_batching=continuous_batching,
+            api_servers=api_servers,
+            device_type=model.device.type,
+            device_count=None if device_count is None else device_count(),
+            device_name=None if get_device_name is None else get_device_name(0),
+        )
+        interval_seconds = 600
+        while True:
+            time.sleep(interval_seconds)
+            requests, self.requests = self.requests, collections.Counter()
+            self.send(
+                "heartbeat", model_architecture=model_architecture, interval_seconds=interval_seconds, **requests
+            )
 
 
 # Errors

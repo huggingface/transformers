@@ -52,6 +52,7 @@ from transformers.cli.serving.utils import (
     GenerationState,
     Modality,
     ModelNotServedError,
+    ModelUsage,
     ToolCall,
     answer_questions,
     build_response_parser,
@@ -1013,6 +1014,74 @@ class TestAppRoutes(unittest.TestCase):
             headers = {"Authorization": f"Bearer {key}"} if key else None
             self.assertEqual(asyncio.run(get("/v1/models", headers)).status_code, status)
         self.assertEqual(asyncio.run(get("/health")).status_code, 200)
+
+
+@require_serve
+@require_torch
+class TestModelUsage(unittest.TestCase):
+    def test_reports_the_model_then_its_requests_per_endpoint(self):
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+
+        model = Qwen2ForCausalLM(
+            Qwen2Config(vocab_size=8, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2)
+        )
+        usage = ModelUsage("serve-id", attention="sdpa")
+        for endpoint in ["/v1/chat/completions", "/v1/chat/completions", "/v1/audio/transcriptions"]:
+            usage.count_request(endpoint)
+
+        # The report never ends: stopped here at its second wait
+        with (
+            patch.object(ModelUsage, "send") as send,
+            patch("transformers.cli.serving.utils.time.sleep", side_effect=[None, InterruptedError]),
+            self.assertRaises(InterruptedError),
+        ):
+            usage.report(model, continuous_batching=False, api_servers=1)
+
+        model_event, heartbeat = send.call_args_list
+        self.assertEqual(model_event.args, ("model",))
+        # Nothing that names the model or the machine's user: no model id, no path
+        self.assertEqual(
+            set(model_event.kwargs),
+            {
+                "model_architecture",
+                "dtype",
+                "attention",
+                "quantization",
+                "continuous_batching",
+                "api_servers",
+                "device_type",
+                "device_count",
+                "device_name",
+            },
+        )
+        self.assertEqual(model_event.kwargs["model_architecture"], "Qwen2ForCausalLM")
+        self.assertEqual(model_event.kwargs["dtype"], "float32")
+        self.assertEqual(model_event.kwargs["attention"], "sdpa")
+        self.assertEqual(model_event.kwargs["device_type"], "cpu")
+        self.assertEqual(heartbeat.args, ("heartbeat",))
+        self.assertEqual(
+            heartbeat.kwargs,
+            {
+                "model_architecture": "Qwen2ForCausalLM",
+                "interval_seconds": 600,
+                "chat_completions": 2,
+                "audio_transcriptions": 1,
+            },
+        )
+        self.assertEqual(usage.requests, {})
+
+        # A custom model's class is not reported: its name can say whose model it is
+        class AcmeInternalModel(Qwen2ForCausalLM):
+            pass
+
+        model.__class__ = AcmeInternalModel
+        with (
+            patch.object(ModelUsage, "send") as send,
+            patch("transformers.cli.serving.utils.time.sleep", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            usage.report(model, continuous_batching=False, api_servers=1)
+        self.assertEqual(send.call_args.kwargs["model_architecture"], "other")
 
 
 @slow
