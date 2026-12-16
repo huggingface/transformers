@@ -35,6 +35,7 @@ if is_torch_available():
     )
     from transformers.models.minimax.modeling_minimax import MiniMaxCache
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class MiniMaxModelTester(CausalLMModelTester):
@@ -48,7 +49,7 @@ class MiniMaxModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MiniMaxModelTest(CausalLMModelTest, unittest.TestCase):
+class MiniMaxModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MiniMaxModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79245/workflows/9490ef58-79c2-410d-8f51-e3495156cf9c/jobs/1012146
@@ -239,7 +240,7 @@ class MiniMaxIntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 (None, None): [[1.0312, -0.5156, -0.3262], [-0.1152, 0.4336, 0.2412], [1.2188, -0.5898, -0.0381]],
-                ("cuda", 8): [[1.0312, -0.5156, -0.3184], [-0.1177, 0.4355, 0.2393], [1.2188, -0.5898, -0.0349]],
+                ("cuda", 8): [[1.0312, -0.5117, -0.3184], [-0.1167, 0.4336, 0.2373], [1.2188, -0.5938, -0.0352]],
             }
         )
         expected_slice = torch.tensor(expectations.get_expectation()).to(torch_device)

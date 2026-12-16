@@ -364,11 +364,14 @@ class MuseSparkExperts(DeepseekV3Experts):
             current_hidden_states = self.act_fn(gate) * up
             current_hidden_states = nn.functional.linear(current_hidden_states, self.down_proj[expert_idx])
             # Different from DeepseekV3 which has no post expert norm
-            current_hidden_states = self.post_expert_norm(current_hidden_states)
+            current_hidden_states = self._apply_post_expert_norm(current_hidden_states, expert_idx)
             current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
             final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
 
         return final_hidden_states
+
+    def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        return self.post_expert_norm(proj_out)
 
 
 class MuseSparkMoE(nn.Module):

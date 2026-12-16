@@ -29,16 +29,18 @@ from transformers.testing_utils import (
     Expectations,
     cleanup,
     require_deterministic_for_xpu,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
     slow,
     torch_device,
 )
 
+from ..._helpers import global_rng, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin, has_similar_generate_outputs
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, global_rng, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -225,6 +227,53 @@ class HiggsAudioV2ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Te
             )
         return logits_processor_kwargs
 
+    def _get_modality_bad_words_kwargs(self, config):
+        # Same as above: `bad_words_ids` can't be used with the audio codebook logits
+        return {}
+
+    def test_generate_eos_token_id_none_all_audio_stream_eos(self):
+        """Regression test for the audio-placeholder / audio_input_ids_mask desync.
+
+        When a row's audio stream fully ends (every codebook emits `audio_stream_eos_id`),
+        its `audio_input_ids_mask` column is set to 0, so the next *text* token must not be
+        an audio placeholder (`audio_token_id` / `audio_delay_token_id`). The EOS text token
+        used to be emitted only when `config.eos_token_id is not None`; with it unset (as the
+        generation test harness forces) the row kept an `audio_delay_token_id` placeholder,
+        desyncing the `input_ids` placeholder count from `audio_input_ids_mask` and
+        underflowing `masked_scatter` in the model forward. Only exposed with
+        `use_cache=False`, which rescans the full sequence every step.
+
+        We deterministically force every codebook to emit `audio_stream_eos_id` so the bug
+        reproduces 100% of the time without the fix, instead of relying on random sampling.
+        """
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config._attn_implementation = "eager"
+        config.eos_token_id = None
+        model = HiggsAudioV2ForConditionalGeneration(config).to(torch_device).eval()
+
+        codebook_size = config.codebook_size
+        eos_id = config.audio_stream_eos_id
+
+        def _force_all_audio_stream_eos(module, inputs, output):
+            # output: (..., num_codebooks * codebook_size) audio-codebook logits
+            output = torch.full_like(output, -1e4)
+            for codebook in range(config.num_codebooks):
+                output[..., codebook * codebook_size + eos_id] = 1e4
+            return output
+
+        handle = model.audio_lm_head.register_forward_hook(_force_all_audio_stream_eos)
+        try:
+            # Must not raise "Number of elements of source < number of ones in mask".
+            model.generate(
+                **inputs_dict,
+                do_sample=False,
+                num_beams=1,
+                max_new_tokens=3,
+                use_cache=False,
+            )
+        finally:
+            handle.remove()
+
     def test_config(self):
         self.config_tester.run_common_tests()
 
@@ -352,6 +401,17 @@ class HiggsAudioV2ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Te
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
 
             model = model_class(config).to(torch_device).eval()
+            output_generate = self._greedy_generate(model=model, inputs_dict=inputs_dict)
+            self.assertTrue(output_generate.shape[1] == self.max_new_tokens + inputs_dict["audio_input_ids"].shape[1])
+
+    @pytest.mark.generate
+    @require_kernels
+    def test_kernels_greedy_generate(self):
+        for model_class in self.all_generative_model_classes:
+            config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+
+            model = model_class(config).to(torch_device).eval()
+            model.use_kernels = True
             output_generate = self._greedy_generate(model=model, inputs_dict=inputs_dict)
             self.assertTrue(output_generate.shape[1] == self.max_new_tokens + inputs_dict["audio_input_ids"].shape[1])
 

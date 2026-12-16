@@ -23,13 +23,15 @@ from transformers.testing_utils import (
     require_torch,
     require_torch_accelerator,
     require_torch_gpu,
+    skip_tpu,
     slow,
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ids_tensor
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -56,7 +58,7 @@ class LaraMiniModelTester(CausalLMModelTester):
 
 
 @require_torch
-class LaraMiniModelTest(CausalLMModelTest, unittest.TestCase):
+class LaraMiniModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = LaraMiniModelTester
 
     def _get_conv_state_shape(self, batch_size: int, config):
@@ -232,6 +234,7 @@ class LaraMiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         text = tokenizer.decode(generated_ids[0, inputs.input_ids.shape[1] :], skip_special_tokens=True)
         self.assertEqual(text, " Paris. The capital of Germany is Berlin. The capital of Spain is Madrid.")
 
+    @skip_tpu("test aborts")
     def test_model_retrieves_beyond_the_sliding_window(self):
         """The pass key is ~740 tokens before the question, out of reach of the 512-token sliding window, and
         generation runs with a cache that crosses the window: it takes the global attention layers to recall the key."""

@@ -18,7 +18,7 @@ from shutil import SameFileError, copyfile
 import numpy as np
 
 from ...image_utils import ImageInput
-from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
+from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack, _pop_sub_processor_kwargs
 from ...tokenization_utils_base import TextInput
 from ...utils import auto_docstring, resolve_revision
 from ...utils.deprecation import deprecate_attr
@@ -142,8 +142,8 @@ class Ernie4_5_VLMoeProcessor(ProcessorMixin):
         merged_kwargs = self._merge_kwargs(**kwargs)
         vision_data = {}
         if image_sizes is not None:
-            images_kwargs = merged_kwargs["images_kwargs"]
-            merge_size = images_kwargs.get("merge_size", None) or self.image_processor.merge_size
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(**merged_kwargs["images_kwargs"])
+            merge_size = images_kwargs["merge_size"]
 
             num_image_patches = [
                 self.image_processor.get_number_of_image_patches(*image_size, images_kwargs)
@@ -153,11 +153,9 @@ class Ernie4_5_VLMoeProcessor(ProcessorMixin):
             vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
 
         if video_sizes is not None:
-            videos_kwargs = merged_kwargs["videos_kwargs"]
-            merge_size = videos_kwargs.get("merge_size", None) or self.video_processor.merge_size
-            temporal_merge_size = (
-                videos_kwargs.get("temporal_patch_size", None) or self.video_processor.temporal_patch_size
-            )
+            videos_kwargs = self.video_processor._merge_and_standardize_kwargs(**merged_kwargs["videos_kwargs"])
+            merge_size = videos_kwargs["merge_size"]
+            temporal_merge_size = videos_kwargs["temporal_patch_size"]
 
             num_video_patches = [
                 self.video_processor.get_num_of_video_patches(*video_size, videos_kwargs) for video_size in video_sizes
@@ -202,8 +200,10 @@ class Ernie4_5_VLMoeProcessor(ProcessorMixin):
         if "video_processor" not in original_kwargs:
             # `VideoProcessor.from_dict()`` doesn't work for this model
             # so load it `from_pretrained` unless user passes their own video-processor
+            shared_kwargs = original_kwargs.copy()
+            video_processor_kwargs = _pop_sub_processor_kwargs(shared_kwargs, cls.get_attributes())["video_processor"]
             processor_dict["video_processor"] = AutoVideoProcessor.from_pretrained(
-                pretrained_model_name_or_path, **original_kwargs
+                pretrained_model_name_or_path, **shared_kwargs, **video_processor_kwargs
             )
         processor_dict, kwargs = cls._resolve_subprocessors(
             pretrained_model_name_or_path, processor_dict, **original_kwargs

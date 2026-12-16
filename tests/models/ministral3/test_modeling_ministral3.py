@@ -41,6 +41,7 @@ if is_torch_available():
 
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class Ministral3ModelTester(CausalLMModelTester):
@@ -49,8 +50,7 @@ class Ministral3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Ministral3ModelTest(CausalLMModelTest, unittest.TestCase):
-    _is_stateful = True
+class Ministral3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = Ministral3ModelTester
 

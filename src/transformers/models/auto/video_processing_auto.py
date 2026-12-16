@@ -62,6 +62,7 @@ else:
             ("hyperclovax_vision_v2", {"torchvision": "Qwen2VLVideoProcessor"}),
             ("instructblip", {"torchvision": "InstructBlipVideoVideoProcessor"}),
             ("lfm3_vl", {"torchvision": "Qwen3VLVideoProcessor"}),
+            ("llava_onevision1_5", {"torchvision": "Qwen2VLVideoProcessor"}),
             ("minicpmv4_7", {"torchvision": "MiniCPMV4_6VideoProcessor"}),
             ("muse_spark", {"torchvision": "MuseGlimmerVideoProcessor"}),
             ("pe_audio_video", {"torchvision": "PeVideoVideoProcessor"}),
@@ -71,7 +72,9 @@ else:
             ("qwen3_5_moe", {"torchvision": "Qwen3VLVideoProcessor"}),
             ("qwen3_omni_moe", {"torchvision": "Qwen2VLVideoProcessor"}),
             ("qwen3_vl_moe", {"torchvision": "Qwen3VLVideoProcessor"}),
+            ("qwen4", {"torchvision": "Qwen3VLVideoProcessor"}),
             ("qwen4_exp", {"torchvision": "Qwen3VLVideoProcessor"}),
+            ("qwen4_moe", {"torchvision": "Qwen3VLVideoProcessor"}),
             ("videoprism", {"torchvision": "LlavaOnevisionVideoProcessor"}),
         ]
     )

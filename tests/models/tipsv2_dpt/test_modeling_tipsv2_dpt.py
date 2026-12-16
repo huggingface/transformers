@@ -20,11 +20,13 @@ from transformers import Tipsv2DptConfig
 from transformers.testing_utils import Expectations, require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -181,7 +183,7 @@ class Tipsv2DptForDensePredictionTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Tipsv2DptForDensePredictionTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Tipsv2DptForDensePredictionTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = Tipsv2DptForDensePredictionTester
 
     all_model_classes = (
