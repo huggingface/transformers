@@ -14,12 +14,62 @@
 """Packed-sequence version of the gated delta rule used in linear attention models."""
 
 from collections.abc import Callable
+from types import ModuleType
 
 import torch
 from torch import nn
 
 from ...generation.continuous_batching import PagedAttentionCache
+from ...utils import is_torchdynamo_exporting, logging
+from ..hub_kernels import lazy_load_kernel
 from .utils import P, R, get_initial_states, supports_packed_inference, write_states
+
+
+logger = logging.get_logger(__name__)
+
+# The `fla` kernel, loaded once from the Hub by `_load_fla_kernel`. Loading is tried once and not retried afterwards.
+_FLA_KERNEL: ModuleType | None = None
+_FLA_KERNEL_LOAD_TRIED = False
+
+
+@torch._dynamo.allow_in_graph
+def _load_fla_kernel() -> None:
+    """Loads the `fla` kernel once into the `_FLA_KERNEL` module global. If it does not load, or lacks one of the gated
+    delta rule functions, `_FLA_KERNEL` stays None and the PyTorch functions of this file are used instead.
+
+    Like other hub kernel loaders, this is marked `@allow_in_graph`, so that torch.compile treats the hub download as a
+    single opaque node instead of tracing into it. Such a node must return None.
+    """
+    global _FLA_KERNEL, _FLA_KERNEL_LOAD_TRIED
+    if _FLA_KERNEL_LOAD_TRIED:
+        return
+    _FLA_KERNEL_LOAD_TRIED = True
+
+    kernel = lazy_load_kernel("fla")
+    if kernel is None:
+        logger.warning_once(
+            "Failed to load the `fla` kernel: the PyTorch implementation of the gated delta rule will be used instead,"
+            " which is slower."
+        )
+        return
+    required_functions = ("chunk_gated_delta_rule", "fused_recurrent_gated_delta_rule")
+    missing_functions = [name for name in required_functions if not hasattr(kernel, name)]
+    if missing_functions:
+        logger.warning_once(
+            f"The `fla` kernel loaded, but lacks {missing_functions}: the PyTorch implementation of the gated delta "
+            "rule will be used instead, which is slower."
+        )
+        return
+    _FLA_KERNEL = kernel
+
+
+def load_fla_kernel(device: torch.device) -> ModuleType | None:
+    """Returns the `fla` kernel, loaded at the first call, or None if it does not support `device` or did not load.
+    Like other hub kernels, it is used under torch.compile, but not under torch.export."""
+    if device.type not in ("cuda", "xpu") or is_torchdynamo_exporting():
+        return None
+    _load_fla_kernel()
+    return _FLA_KERNEL
 
 
 def packed_gated_delta_rule_forward(
@@ -53,6 +103,8 @@ def packed_gated_delta_rule_forward(
         raise ValueError("`cu_seq_lens_q` is required for the packed-sequence gated delta rule.")
 
     update_cache = recurrent_state is not None and write_index is not None
+    # Use the `fla` kernels if they load, otherwise the PyTorch functions of this file
+    fla_kernel = load_fla_kernel(query.device)
 
     # If some prompts have more than one token, use the varlen path. It is not graphable.
     if max_length_q != 1:
@@ -69,7 +121,8 @@ def packed_gated_delta_rule_forward(
         initial_states_shape = (num_real_sequences, num_v_heads, k_head_dim, v_head_dim)
         initial_state = get_initial_states(query, recurrent_state, initial_states_shape, read_index)
 
-        out, final_state = gated_delta_rule_varlen(
+        varlen_function = gated_delta_rule_varlen if fla_kernel is None else fla_kernel.chunk_gated_delta_rule
+        out, final_state = varlen_function(
             query,
             key,
             value,
@@ -79,6 +132,7 @@ def packed_gated_delta_rule_forward(
             cu_seqlens_cpu=cu_seq_lens_q_cpu,
             initial_state=initial_state,
             output_final_state=update_cache,
+            use_qk_l2norm_in_kernel=True,  # used by the kernel, needed for parity
         )
 
     # Otherwise, use the decode path, which takes each token as a sequence of its own and is graphable
@@ -86,7 +140,10 @@ def packed_gated_delta_rule_forward(
         initial_states_shape = (num_tokens, num_v_heads, k_head_dim, v_head_dim)
         initial_state = get_initial_states(query, recurrent_state, initial_states_shape, read_index)
 
-        out, final_state = gated_delta_rule_decode(
+        decode_function = (
+            gated_delta_rule_decode if fla_kernel is None else fla_kernel.fused_recurrent_gated_delta_rule
+        )
+        out, final_state = decode_function(
             query.transpose(0, 1),
             key.transpose(0, 1),
             value.transpose(0, 1),
@@ -94,6 +151,7 @@ def packed_gated_delta_rule_forward(
             beta=beta.transpose(0, 1),
             initial_state=initial_state,
             output_final_state=update_cache,
+            use_qk_l2norm_in_kernel=True,  # used by the kernel, needed for parity
         )
         out = out.transpose(0, 1)
 
@@ -165,7 +223,9 @@ def gated_delta_rule_varlen(
     output_final_state: bool = False,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Gated delta rule over packed sequences, with one recurrent state per sequence.
+    """Gated delta rule over packed sequences, with one recurrent state per sequence. When the `fla` kernels load from
+    the Hub, `packed_gated_delta_rule_forward` calls their `chunk_gated_delta_rule` instead of this function. The order
+    of their arguments differs, so the arguments after `value` must be passed by name.
 
     It works like `torch_chunk_gated_delta_rule`, except that each sequence is split in its own chunks. Hence, it's a
     bit more complex than `torch_chunk_gated_delta_rule`: to understand GDN, that function is a better starting point.
@@ -326,7 +386,9 @@ def gated_delta_rule_decode(
     output_final_state: bool = False,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Gated delta rule over sequences of only one token, with one recurrent state per sequence.
+    """Gated delta rule over sequences of only one token, with one recurrent state per sequence. When the `fla` kernels
+    load from the Hub, `packed_gated_delta_rule_forward` calls their `fused_recurrent_gated_delta_rule` instead of this
+    function. The order of their arguments differs, so the arguments after `value` must be passed by name.
 
     Args:
         query: Queries of shape [num_sequences, 1, num_k_heads, k_head_dim], one token per sequence.

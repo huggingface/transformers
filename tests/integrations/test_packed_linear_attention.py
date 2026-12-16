@@ -29,10 +29,11 @@ from transformers.integrations.packed_linear_attention.conv1d import (
 )
 from transformers.integrations.packed_linear_attention.gated_delta_net import (
     gated_delta_rule_decode,
+    load_fla_kernel,
     packed_gated_delta_rule_forward,
 )
 from transformers.models.qwen3_5.modeling_qwen3_5 import torch_recurrent_gated_delta_rule
-from transformers.testing_utils import require_torch
+from transformers.testing_utils import require_torch, require_torch_accelerator, slow, torch_device
 
 
 # Most models use a kernel of 4, LFM2 uses 3 and LFM3 uses 7
@@ -190,3 +191,27 @@ class PackedGatedDeltaRuleTest(unittest.TestCase):
             torch.testing.assert_close(recurrent_states[write_index[i]], expected_state[0], atol=1e-4, rtol=1e-4)
         untouched = [j for j in range(recurrent_states.shape[0]) if j not in write_index.tolist()]
         torch.testing.assert_close(recurrent_states[untouched], old_recurrent_states[untouched])
+
+    @parameterized.expand(GATED_DELTA_RULE_BATCHES)
+    @slow
+    @require_torch_accelerator
+    def test_packed_gated_delta_rule_forward_with_fla_kernels(
+        self, _batch_kind: str, lengths: list[int], num_padding_tokens: int
+    ) -> None:
+        """Checks that the `kernels-community/fla` kernels give the same outputs and cache as the PyTorch functions.
+        The outputs of padding tokens are left out: they are undefined, and the kernels leave garbage there."""
+        device = torch.device(torch_device)
+        self.assertIsNotNone(load_fla_kernel(device), "The `fla` kernels did not load from the Hub")
+        num_real_tokens = sum(lengths)
+
+        # The reference runs the PyTorch functions, as if the kernels did not load
+        args, kwargs, expected_states, _, _ = make_gated_delta_rule_batch(lengths, num_padding_tokens, device, 64, 32)
+        load_path = "transformers.integrations.packed_linear_attention.gated_delta_net.load_fla_kernel"
+        with patch(load_path, return_value=None):
+            expected_out = packed_gated_delta_rule_forward(*args, **kwargs)
+
+        args, kwargs, recurrent_states, _, _ = make_gated_delta_rule_batch(lengths, num_padding_tokens, device, 64, 32)
+        out = packed_gated_delta_rule_forward(*args, **kwargs)
+
+        torch.testing.assert_close(out[:, :num_real_tokens], expected_out[:, :num_real_tokens], atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(recurrent_states, expected_states, atol=1e-2, rtol=1e-2)
