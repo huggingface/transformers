@@ -1868,7 +1868,7 @@ Mr. Quilter is the apostle of the middle classes, and we are glad to welcome his
 </hfoption>
 </hfoptions>
 
-Audio can be of any length, in any of OpenAI's audio formats (m4a, mp4 and webm need [torchcodec](https://github.com/pytorch/torchcodec)). Audio longer than the window the model declares (30 s for Whisper and Qwen3-ASR) is cut at quiet points into chunks of that length, transcribed as one batch. For audio LLMs, `prompt` replaces the model's transcription instruction. Set `stream=true` to receive the text as it is generated, as [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events).
+Audio can be of any length, in any of OpenAI's audio formats (m4a, mp4 and webm need [torchcodec](https://github.com/pytorch/torchcodec)). Set `stream=true` to receive the text as it is generated, as [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events).
 
 ### Word timestamps and speakers
 
