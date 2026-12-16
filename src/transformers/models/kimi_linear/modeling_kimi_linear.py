@@ -37,6 +37,7 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
+from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
@@ -209,6 +210,7 @@ class KimiLinearAttention(nn.Module):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = True
 
         self.q_proj = (
             None
@@ -246,7 +248,8 @@ class KimiLinearAttention(nn.Module):
         )
         self.scaling = self.qk_head_dim ** (-0.5)
 
-    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    @conditional_kv_expansion
+    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         """Expands the compressed latents into key and value states. Args:
             - kv_nope: key + value without positional encoding, shape [batch_size, 1, seqlen, self.kv_lora_rank]
             - k_rot: shared key with positional encoding, shape [batch_size, 1, seqlen, self.qk_rope_head_dim]
@@ -293,7 +296,7 @@ class KimiLinearAttention(nn.Module):
         if cache is not None:
             kv_nope, k_rot = cache.update(kv_nope, k_rot, self.layer_idx, kwargs=kwargs)
 
-        key_states, value_states = self.expand_kv(kv_nope, k_rot)
+        key_states, value_states = self.expand_kv(kv_nope, k_rot, query_length=seq_length, **kwargs)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -769,9 +772,6 @@ class KimiLinearDeltaAttention(nn.Module):
             all_outputs.append(chunked_attn_out)
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_attn_out, last_recurrent_state = recurrent_kimi_delta_attention(

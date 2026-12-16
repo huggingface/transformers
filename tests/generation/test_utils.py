@@ -855,7 +855,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 assert_similar_generate_outputs(output_assisted, output_static, atol=atol, rtol=rtol)
 
     @pytest.mark.generate
-    @is_flaky
+    @is_flaky()
     def test_prompt_lookup_decoding_matches_greedy_search(self):
         # This test ensures that the prompt lookup generation does not introduce output changes over greedy search.
         # This test is mostly a copy of test_assisted_decoding_matches_greedy_search
@@ -880,6 +880,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "blip2",  # overridden `generate()` for all BLIP models
                     "instructblip",
                     "instructblipvideo",
+                    "xlstm",  # extremely special cache mechanism, won't fix
+                    "rwkv",  # does not use cache classes, won't fix
                 ]
             ):
                 self.skipTest(reason="May fix in the future: need model-specific fixes")
@@ -4398,6 +4400,18 @@ class GenerationIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(len(warning_list), 0)
 
+    def test_assisted_generation_no_generation_config_deprecation_warning(self):
+        model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
+        assistant = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
+        tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/tiny-random-gpt2")
+        input_ids = tokenizer(["Hello world"], return_tensors="pt").input_ids.to(torch_device)
+
+        logger = logging.get_logger("transformers.generation.utils")
+        logger.warning_once.cache_clear()
+        with CaptureLogger(logger) as cl:
+            model.generate(input_ids, assistant_model=assistant, max_new_tokens=10, output_hidden_states=True)
+        self.assertNotIn("Passing `generation_config` together with", cl.out)
+
     def test_generated_length_assisted_generation(self):
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
         assistant = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
@@ -4541,8 +4555,10 @@ class GenerationIntegrationTests(unittest.TestCase):
             handle.remove()
 
         self.assertGreaterEqual(len(recurrent_states_to_keep), 2)
-        self.assertEqual(recurrent_states_to_keep[0], int(draft_on_prefill))
-        self.assertTrue(all(n == 1 for n in recurrent_states_to_keep[1:]))
+        # Note: when drafting 1 new token we record 2 tokens, so that we can correctly crop back to the last bonus token if
+        # the drafted token is rejected
+        self.assertEqual(recurrent_states_to_keep[0], 2 if draft_on_prefill else 0)
+        self.assertTrue(all(n == 2 for n in recurrent_states_to_keep[1:]))
 
     def test_mtp_mask_creation_uses_per_layer_config(self):
         config = AutoConfig.for_model(
@@ -6079,6 +6095,36 @@ class GenerationIntegrationTests(unittest.TestCase):
         output = tokenizer.decode(output[0], skip_special_tokens=True)
         self.assertEqual(output, EXPECTED_TEXT)
 
+    def test_generate_with_precomputed_encoder_outputs_not_mutated(self):
+        """Test that calling `generate` with `encoder_outputs` does not mutate `encoder_outputs` in-place when input
+        expansion is needed."""
+        config = AutoConfig.for_model(
+            "t5",
+            vocab_size=64,
+            d_model=32,
+            d_kv=8,
+            d_ff=64,
+            num_layers=1,
+            num_decoder_layers=1,
+            decoder_start_token_id=0,
+        )
+        model = AutoModelForSeq2SeqLM.from_config(config).to(torch_device).eval()
+        inputs = torch.tensor([[3, 4, 5], [6, 7, 8]], device=torch_device)
+        mask = torch.ones_like(inputs)
+        with torch.no_grad():
+            encoder_outputs = model.get_encoder()(input_ids=inputs, attention_mask=mask, return_dict=True)
+            original_before_expansion = encoder_outputs.last_hidden_state
+            _ = model.generate(
+                encoder_outputs=encoder_outputs,
+                attention_mask=mask,
+                num_beams=3,
+                do_sample=False,
+                max_new_tokens=3,
+                use_cache=False,
+            )
+            # We check that it's still exactly the same object
+            self.assertIs(encoder_outputs.last_hidden_state, original_before_expansion)
+
     def test_encoder_outputs_without_input_ids_with_encoder_penalties(self):
         """
         Tests that when precomputed `encoder_outputs` are passed without `input_ids`,
@@ -6186,6 +6232,69 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(torch.equal(greedy, assisted))
 
+    @parameterized.expand([0, 1])
+    def test_assisted_decoding_rejection_after_heuristic_growth(self, num_accepted: int):
+        torch.manual_seed(0)
+        config = Mamba2Config(
+            vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
+        )
+        model = Mamba2ForCausalLM(config).to(torch_device).eval()
+        assistant_config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2)
+        assistant_model = LlamaForCausalLM(assistant_config).to(torch_device).eval()
+        assistant_model.generation_config.num_assistant_tokens = 2
+        assistant_model.generation_config.num_assistant_tokens_schedule = "heuristic"
+        assistant_model.generation_config.assistant_confidence_threshold = 0.0
+
+        input_ids = torch.tensor([[4, 5, 6, 7, 8, 9, 10]], device=torch_device)
+        kwargs = {
+            "max_new_tokens": 8,
+            "do_sample": False,
+            # The bias makes both models continue the prompt with 11, 12, 13 (and 14 if one candidate is accepted), so the
+            # first round accepts its 2 candidates and the schedule drafts 4 in the next one, where the models disagree after
+            # the biased tokens
+            "sequence_bias": {(token, token + 1): 100.0 for token in range(10, 13 + num_accepted)},
+            "output_logits": True,
+            "return_dict_in_generate": True,
+        }
+        greedy = model.generate(input_ids, **kwargs)
+        assisted = model.generate(input_ids, assistant_model=assistant_model, **kwargs)
+        torch.testing.assert_close(torch.stack(assisted.logits), torch.stack(greedy.logits))
+
+    @parameterized.expand([True, False])
+    def test_output_num_accepted_tokens(self, return_dict_in_generate: bool):
+        """Test the `output_num_accepted_tokens` flag, and the fact that it works independently of `return_dict_in_generate`"""
+        config = LlamaConfig(vocab_size=100, hidden_size=32, intermediate_size=32, num_hidden_layers=2)
+        model = LlamaForCausalLM(config).eval()
+        assistant = copy.deepcopy(model).eval()
+        assistant.generation_config.num_assistant_tokens = 4
+        assistant.generation_config.assistant_confidence_threshold = 0.0
+
+        prompt = torch.tensor([[1, 11, 12, 13, 14, 15, 16, 17]])
+        kwargs = {
+            "assistant_model": assistant,
+            "max_new_tokens": 8,
+            "do_sample": False,
+            "return_dict_in_generate": return_dict_in_generate,
+        }
+
+        baseline = model.generate(prompt, **kwargs)
+        subject, num_accepted_tokens = model.generate(prompt, output_num_accepted_tokens=True, **kwargs)
+
+        # Make sure it's correct
+        if return_dict_in_generate:
+            self.assertTrue((baseline.sequences == subject.sequences).all())
+        else:
+            self.assertTrue((baseline == subject).all())
+        # Make sure we gathered correctly
+        self.assertTrue(isinstance(num_accepted_tokens, list))
+        self.assertTrue(all(isinstance(x, int) and 0 <= x <= 4 for x in num_accepted_tokens))
+
+        # Make sure that when we don't pass the flag, we do not get an additional output
+        output = model.generate(prompt, output_num_accepted_tokens=False, **kwargs)
+        self.assertIs(type(output), type(baseline))
+        output = model.generate(prompt, **kwargs)
+        self.assertIs(type(output), type(baseline))
+
 
 @require_torch
 class TokenHealingTestCase(unittest.TestCase):
@@ -6198,6 +6307,7 @@ class TokenHealingTestCase(unittest.TestCase):
             ("nothing_to_heal", "I read a book about", "I read a book about"),
             ("single_token", "I", "I"),
             ("empty_prompt", "", ""),
+            ("space_prefixed_tail", "I love New Yor", "I love New York"),
         ]
     )
     def test_prompts(self, name, input, expected):

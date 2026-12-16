@@ -26,6 +26,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -253,7 +254,7 @@ class SEWModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SEWModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SEWModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SEWModelTester
 
     all_model_classes = (SEWForCTC, SEWModel, SEWForSequenceClassification) if is_torch_available() else ()

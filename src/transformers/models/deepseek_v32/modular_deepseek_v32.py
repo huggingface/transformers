@@ -272,6 +272,41 @@ def select_indexer_tokens(
     )
 
 
+class DeepseekV32IndexerSelector(nn.Module):
+    """
+    Scores the indexer keys against each query and selects the top-k tokens.
+
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
+    """
+
+    def __init__(self, config: "DeepseekV32Config"):
+        super().__init__()
+        self.n_heads: int = config.index_n_heads
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores * self.softmax_scale)
+
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Convert selection back to its token indices
+        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+
+
 class DeepseekV32Indexer(nn.Module):
     """
     DeepSeek Sparse Attention (DSA) indexer for selecting top-k tokens.
@@ -300,8 +335,7 @@ class DeepseekV32Indexer(nn.Module):
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
-        self.softmax_scale = self.head_dim**-0.5
+        self.selector = DeepseekV32IndexerSelector(config)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -357,16 +391,7 @@ class DeepseekV32Indexer(nn.Module):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-        weights = weights * self.n_heads**-0.5
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class DeepseekV32Attention(AXK1Attention):
@@ -377,6 +402,7 @@ class DeepseekV32Attention(AXK1Attention):
 
     def __init__(self, config: DeepseekV32Config, layer_idx: int):
         super().__init__(config, layer_idx)
+        self.is_mla = False  # DSA attention always expands the latents for now
         self.indexer = DeepseekV32Indexer(config, layer_idx)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -410,7 +436,7 @@ class DeepseekV32Attention(AXK1Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         # The indexer handles padding and causality; no dense causal mask is needed.
         topk_indices = self.indexer(
@@ -454,7 +480,7 @@ class DeepseekV32DecoderLayer(Glm4MoeLiteDecoderLayer):
 
 
 class DeepseekV32PreTrainedModel(DeepseekV3PreTrainedModel):
-    _keep_in_fp32_modules = ["indexer.weights_proj"]
+    _keep_in_fp32_modules = ["indexer.selector.weights_proj"]
     _keep_in_fp32_modules_strict = ["e_score_correction_bias", "gate.weight"]
     _keys_to_ignore_on_load_unexpected = [r"model\.layers\.61.*"]
     _supports_flash_attn = False  # flash-mla kernels need a bit more work in the way we enable them!

@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 
 from tests.test_tokenization_common import TokenizerTesterMixin
@@ -37,6 +38,24 @@ class LlamaTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
     def get_tokenizers(self, **kwargs):
         kwargs.setdefault("pad_token", "<PAD>")
         return super().get_tokenizers(**kwargs)
+
+    def test_legacy_is_kept_after_save_and_reload(self):
+        # `legacy` decides whether text after a special token gets the "▁" prefix
+        text = "hi<s>there"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tokenizer = LlamaTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer", legacy=True)
+            self.assertEqual(tokenizer.tokenize(text), ["▁hi", "<s>", "▁there"])
+            tokenizer.save_pretrained(tmp_dir)
+            reloaded = AutoTokenizer.from_pretrained(tmp_dir)
+            self.assertEqual(reloaded.tokenize(text), ["▁hi", "<s>", "▁there"])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tokenizer = LlamaTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer", legacy=False)
+            self.assertEqual(tokenizer.tokenize(text), ["▁hi", "<s>", "there"])
+            tokenizer.save_pretrained(tmp_dir)
+            reloaded = AutoTokenizer.from_pretrained(tmp_dir)
+            self.assertEqual(reloaded.tokenize(text), ["▁hi", "<s>", "there"])
 
     def test_load_tiktoken_tokenizer(self):
         """Test loading a Llama tokenizer from tiktoken.model file"""

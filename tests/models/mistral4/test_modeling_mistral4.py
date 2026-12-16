@@ -41,6 +41,7 @@ if is_torch_available():
 
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class Mistral4ModelTester(CausalLMModelTester):
@@ -50,7 +51,7 @@ class Mistral4ModelTester(CausalLMModelTester):
 
 @require_torch
 @unittest.skip("Causing a lot of failures on CI")
-class Mistral4ModelTest(CausalLMModelTest, unittest.TestCase):
+class Mistral4ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = Mistral4ModelTester
 

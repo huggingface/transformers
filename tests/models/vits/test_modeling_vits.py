@@ -38,6 +38,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -137,7 +138,7 @@ class VitsModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class VitsModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class VitsModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = VitsModelTester
 
     all_model_classes = (VitsModel,) if is_torch_available() else ()
@@ -375,6 +376,12 @@ class VitsModelIntegrationTests(unittest.TestCase):
                 0.1514,  0.1703,  0.1827,  0.1829,  0.1694,  0.1509,  0.1332,  0.1188,
                 0.1066,  0.0978,  0.0936,  0.0867,  0.0724,  0.0493,  0.0197, -0.0141,
                 -0.0501, -0.0817, -0.1065, -0.1223, -0.1311, -0.1339
+            ],
+            ("xpu", 5): [
+                0.01347,  0.03516,  0.05209,  0.06561,  0.07538,  0.08875,  0.10699,  0.12927,
+                0.15234,  0.17102,  0.18323,  0.18298,  0.16943,  0.15063,  0.13281,  0.11792,
+                0.10522,  0.09595,  0.09137,  0.08392,  0.06909,  0.04556,  0.01558, -0.01814,
+               -0.05374, -0.08459, -0.10846, -0.12329, -0.13159, -0.13416
             ],
             ("rocm", (9, 5)): [
                 0.0097,  0.0315,  0.0486,  0.0626,  0.0728,  0.0865,  0.1053,  0.1279,

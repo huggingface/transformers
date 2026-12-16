@@ -64,6 +64,9 @@ class PPDocLayoutV2ReadingOrderConfig(PreTrainedConfig):
         Whether or not to use a relative attention bias in the self-attention mechanism.
     has_spatial_attention_bias (`bool`, *optional*, defaults to `True`):
         Whether or not to use a spatial attention bias in the self-attention mechanism.
+    train_relative_position_bias (`bool`, *optional*, defaults to `False`):
+        Whether or not to compute gradients for the relative attention bias tables, so that they are trained. This makes
+        training slower. By default, the tables keep their current values during training.
     rel_pos_bins (`int`, *optional*, defaults to 32):
         The number of relative position bins to be used in the self-attention mechanism.
     max_rel_pos (`int`, *optional*, defaults to 128):
@@ -104,6 +107,7 @@ class PPDocLayoutV2ReadingOrderConfig(PreTrainedConfig):
     attention_probs_dropout_prob: float | int = 0.1
     has_relative_attention_bias: bool = False
     has_spatial_attention_bias: bool = True
+    train_relative_position_bias: bool = False
     layer_norm_eps: float = 1e-5
     hidden_dropout_prob: float | int = 0.1
     intermediate_size: int = 2048

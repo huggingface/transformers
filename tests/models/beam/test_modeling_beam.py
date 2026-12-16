@@ -21,6 +21,7 @@ from transformers.testing_utils import Expectations, require_torch, require_torc
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester, torch_device
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -53,7 +54,7 @@ class BeamModelTester(CausalLMModelTester):
 
 
 @require_torch
-class BeamModelTest(CausalLMModelTest, unittest.TestCase):
+class BeamModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = BeamModelTester
     model_split_percents = [0.5, 0.9]
 

@@ -270,7 +270,7 @@ class NNCFTorchFXQuantizer(_NNCFQuantizer):
     quantizes_fx_graph = True
     supported_formats = (ExportFormat.DYNAMO, ExportFormat.ONNX, ExportFormat.OPENVINO, ExportFormat.EXECUTORCH)
 
-    required_packages = ("nncf", "torch")
+    required_packages = ("nncf", "torch", "torchao")
     tested_versions = {**_NNCFQuantizer.tested_versions, "torch": "2.13.0"}
 
     def quantize(

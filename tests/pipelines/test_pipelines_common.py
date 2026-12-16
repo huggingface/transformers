@@ -671,6 +671,50 @@ class PipelineUtilsTest(unittest.TestCase):
         )
 
     @require_torch
+    def test_pipeline_batch_unbatch_iterator_len(self):
+        # Regression test for https://github.com/huggingface/transformers/issues/51950
+        from torch.utils.data import DataLoader
+
+        from transformers.pipelines.pt_utils import PipelineIterator
+
+        dataloader = DataLoader(list(range(10)), batch_size=3, collate_fn=lambda items: {"id": items})
+
+        def add(number, extra=0):
+            return {"id": [i + extra for i in number["id"]]}
+
+        dataset = PipelineIterator(dataloader, add, {"extra": 2}, loader_batch_size=3)
+        # The loader yields 4 batches, but the iterator unrolls them into 10 items
+        self.assertEqual(len(dataset), 10)
+
+        outputs = list(dataset)
+        self.assertEqual(outputs, [{"id": i + 2} for i in range(10)])
+
+    @require_torch
+    def test_pipeline_pack_iterator_len_no_length_warning(self):
+        # `len()` must not reach the `DataLoader`: torch then warns once the chunk dataset yields more items
+        # (chunks) than its reported length (inputs). This happens at the default batch size of 1.
+        import warnings
+
+        from torch.utils.data import DataLoader
+
+        from transformers.pipelines.pt_utils import PipelineChunkIterator, PipelinePackIterator
+
+        def preprocess_chunk(n: int):
+            yield {"id": n, "is_last": False}
+            yield {"id": n, "is_last": True}
+
+        dataset = PipelineChunkIterator([0, 1], preprocess_chunk, {})
+        dataloader = DataLoader(dataset, batch_size=1, collate_fn=lambda items: items[0])
+        packed = PipelinePackIterator(dataloader, lambda item: item, {}, loader_batch_size=1)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.assertEqual(len(packed), 2)
+            outputs = list(packed)
+        self.assertEqual(outputs, [[{"id": 0}, {"id": 0}], [{"id": 1}, {"id": 1}]])
+        self.assertFalse(any("Length of IterableDataset" in str(w.message) for w in caught))
+
+    @require_torch
     def test_pipeline_chunk_iterator(self):
         from transformers.pipelines.pt_utils import PipelineChunkIterator
 
