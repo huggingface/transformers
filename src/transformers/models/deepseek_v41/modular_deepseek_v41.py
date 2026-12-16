@@ -1153,9 +1153,9 @@ def build_ngram_token_map(tokenizer) -> torch.Tensor:
     """
     from tokenizers import Regex, normalizers
 
-    # A private-use char, so that a token that is exactly one space survives `Strip()` instead of collapsing
-    # to the empty string and merging with unrelated tokens
-    sentinel = ""
+    # U+E000 is a private-use char that stands in for a token that is only whitespace, so that `Strip()`
+    # leaves something behind. Those tokens (tabs, newlines, runs of spaces) then all share the key " "
+    sentinel = "\ue000"
     normalizer = normalizers.Sequence(
         [
             normalizers.NFKC(),
@@ -1175,7 +1175,7 @@ def build_ngram_token_map(tokenizer) -> torch.Tensor:
     token_map = []
     for token_id in range(len(tokenizer)):
         text = backend.decode([token_id], skip_special_tokens=False)
-        if "�" in text:
+        if "\ufffd" in text:
             # A partial UTF-8 byte token has nothing to normalize, so we key it by its raw form
             key = backend.id_to_token(token_id)
         else:
