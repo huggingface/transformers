@@ -62,6 +62,9 @@ from ..qwen3_vl.modeling_qwen3_vl import Qwen3VLTextRotaryEmbedding
 from ..qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor, Qwen3VLVideoProcessorInitKwargs
 
 
+logger = logging.get_logger(__name__)
+
+
 @auto_docstring(checkpoint="tencent/Hy4")
 @strict
 class HYV4VLVisionConfig(HunYuanVLVisionConfig):
@@ -413,33 +416,18 @@ class HYV4VLModel(Qwen2VLModel):
         vision_position_ids += start_position
         return vision_position_ids
 
-    def _check_video_layout(self, input_ids, grid, features=None):
-        mask = (input_ids == self.config.video_token_id).cpu()
-        positions = mask.nonzero()
-        feature_sizes = [len(clip) for clip in features.pooler_output] if features is not None else None
-        sizes = feature_sizes
-        if grid is not None:
+    def _check_video_boundaries(self, input_ids, grid, video=None):
+        if video is not None:
+            sizes = input_ids.new_tensor([len(clip) for clip in video.pooler_output])
+        else:
             merge = self.config.vision_config.spatial_merge_size
-            grid = grid.tolist()
-            sizes = [t * (h // merge) * (w // merge + 1) for t, h, w in grid]
-        if len(positions) != sum(sizes) or any(size <= 0 for size in sizes) or feature_sizes not in (None, sizes):
-            raise ValueError("Video placeholders do not match the video features.")
-        for i, clip in enumerate(positions.split(sizes)):
-            if clip[0, 0] != clip[-1, 0]:
-                raise ValueError(f"Video {i} crosses a batch boundary.")
-            if grid is not None and (clip[:, 1].view(grid[i][0], -1).diff(dim=1) != 1).any():
-                raise ValueError(f"Video {i} has an incomplete frame.")
-
-        spans = set(itertools.pairwise(itertools.accumulate(sizes, initial=0)))
-        counts = mask.flatten().cumsum(0).view_as(mask)
-        starts, ends = input_ids == self.config.video_start_token_id, input_ids == self.config.video_end_token_id
-        bounds = (starts | ends).nonzero().tolist()
-        if grid is not None and len(bounds) % 2:
-            raise ValueError("Video delimiters must be paired.")
-        for (row, start), (other, end) in zip(bounds[::2], bounds[1::2]):
-            span = counts[row, start].item(), counts[other, end].item()
-            if row != other or not starts[row, start] or not ends[other, end] or span not in spans:
-                raise ValueError("Video placeholders cross video boundaries.")
+            t, h, w = grid.unbind(-1)
+            sizes = t * (h // merge) * (w // merge + 1)
+        boundaries = (input_ids == self.config.video_start_token_id) | (input_ids == self.config.video_end_token_id)
+        boundaries[:-1, -1] = True
+        counts = (input_ids == self.config.video_token_id).flatten().cumsum(0).view_as(input_ids)
+        if not torch.isin(counts[boundaries], nn.functional.pad(sizes.cumsum(0), (1, 0)).to(input_ids.device)).all():
+            raise ValueError("Video placeholders cross a video or batch boundary.")
 
     def get_rope_index(
         self,
@@ -501,9 +489,8 @@ class HYV4VLModel(Qwen2VLModel):
             device=input_ids.device,
         )
         if video_grid_thw is not None:
-            video_grid_thw = video_grid_thw.cpu()
-            self._check_video_layout(input_ids, video_grid_thw)
-            video_grid_thw = video_grid_thw.repeat_interleave(video_grid_thw[:, 0], dim=0)
+            self._check_video_boundaries(input_ids, video_grid_thw)
+            video_grid_thw = torch.repeat_interleave(video_grid_thw, video_grid_thw[:, 0], dim=0)
             video_grid_thw[:, 0] = 1
         grid_iters = {
             1: iter(image_grid_thw) if image_grid_thw is not None else None,
@@ -535,6 +522,7 @@ class HYV4VLModel(Qwen2VLModel):
                     current_pos += text_len
                     continue
                 # image == 1, video == 2
+                # Legacy prompts can pack several frames into a single video span.
                 while start_idx < end_idx:
                     grid_thw = next(grid_iters[modality_type])
                     vision_position_ids = self.get_vision_position_ids(
@@ -621,7 +609,7 @@ class HYV4VLModel(Qwen2VLModel):
 
         if mm_encoder_outputs.get("video") is not None:
             if position_ids is not None and input_ids is not None and cache is None:
-                self._check_video_layout(input_ids, video_grid_thw, mm_encoder_outputs["video"])
+                self._check_video_boundaries(input_ids, video_grid_thw, mm_encoder_outputs["video"])
             video_embeds = torch.cat(mm_encoder_outputs["video"].pooler_output, dim=0).to(
                 inputs_embeds.device, inputs_embeds.dtype
             )
@@ -669,15 +657,14 @@ class HYV4VLForConditionalGeneration(Qwen2VLForConditionalGeneration):
 
     def _prepare_model_inputs(self, inputs, bos_token_id, model_kwargs):
         inputs, name, kwargs = super()._prepare_model_inputs(inputs, bos_token_id, model_kwargs)
-        # Explicit positions bypass get_rope_index. Validate the uncached prompt before chunking.
-        if name == "input_ids" and kwargs.get("position_ids") is not None:
-            grid = kwargs.get("video_grid_thw")
-            features = (kwargs.get("mm_encoder_outputs") or {}).get("video")
-            if grid is not None or features is not None:
-                cache, mask = kwargs.get("cache"), kwargs.get("attention_mask")
-                full_prompt = mask is None or mask.shape[1] == inputs.shape[1]
-                start = cache.get_seq_length() if cache is not None and full_prompt else 0
-                self.model._check_video_layout(inputs[:, start:], grid, features)
+        # Explicit positions bypass get_rope_index. Check the uncached prompt before chunking.
+        grid = kwargs.get("video_grid_thw")
+        video = (kwargs.get("mm_encoder_outputs") or {}).get("video")
+        if name == "input_ids" and kwargs.get("position_ids") is not None and (grid is not None or video is not None):
+            cache, mask = kwargs.get("cache"), kwargs.get("attention_mask")
+            full_prompt = mask is None or mask.shape[1] == inputs.shape[1]
+            start = cache.get_seq_length() if cache is not None and full_prompt else 0
+            self.model._check_video_boundaries(inputs[:, start:], grid, video)
         return inputs, name, kwargs
 
     def forward(
@@ -796,14 +783,14 @@ class HYV4VLVideoProcessorInitKwargs(Qwen3VLVideoProcessorInitKwargs, total=Fals
         The maximum number of frames to sample from a video.
     max_image_size (`dict[str, int]`, *optional*):
         Per-frame pixel-area limit, specified by the `longest_edge` key.
-    add_video_timestamps (`bool`, *optional*, defaults to `True`):
+    add_timestamps (`bool`, *optional*, defaults to `True`):
         Prefix each frame with its midpoint in seconds. `False` omits only the timestamp, not the frame delimiters.
     """
 
     cap_pixels_per_frame = AttributeError()
     max_video_tokens = AttributeError()
     max_image_size: dict[str, int]
-    add_video_timestamps: bool
+    add_timestamps: bool
 
 
 @auto_docstring
@@ -815,7 +802,7 @@ class HYV4VLVideoProcessor(Qwen3VLVideoProcessor):
     min_frames = 2
     max_frames = 1024
     do_sample_frames = False
-    add_video_timestamps = True
+    add_timestamps = True
     cap_pixels_per_frame = AttributeError()
     max_video_tokens = AttributeError()
     valid_kwargs = HYV4VLVideoProcessorInitKwargs
@@ -824,7 +811,7 @@ class HYV4VLVideoProcessor(Qwen3VLVideoProcessor):
         videos, metadata = super()._decode_and_sample_videos(videos, *args, **kwargs)
         metadata = list(metadata)
         for i, (video, meta) in enumerate(zip(videos, metadata)):
-            if meta.frames_indices is not None and len(meta.frames_indices) != len(video):
+            if meta and meta.frames_indices is not None and len(meta.frames_indices) != len(video):
                 metadata[i] = replace(meta, frames_indices=None)
         return videos, metadata
 
@@ -1033,6 +1020,8 @@ class HYV4VLVideoProcessor(Qwen3VLVideoProcessor):
 
 @auto_docstring
 class HYV4VLProcessor(Qwen2VLProcessor):
+    videos_kwargs = {"return_metadata": True}
+
     @staticmethod
     def _num_frame_tokens(grid_h: int, grid_w: int, merge_size: int) -> int:
         # One extra newline token per merged row
@@ -1044,7 +1033,8 @@ class HYV4VLProcessor(Qwen2VLProcessor):
         return self.image_token * self._num_frame_tokens(grid_h, grid_w, merge_size)
 
     def _process_videos(self, videos, **kwargs):
-        kwargs["return_metadata"] = True
+        # An explicit return_metadata=False controls the output, not the timing used in the prompt.
+        kwargs["return_metadata"] = self.videos_kwargs["return_metadata"]
         return ProcessorMixin._process_videos(self, videos, **kwargs)
 
     def replace_video_token(self, video_inputs: dict, video_idx: int, **kwargs) -> str:
@@ -1052,14 +1042,15 @@ class HYV4VLProcessor(Qwen2VLProcessor):
         merge_size = kwargs.get("merge_size") or self.video_processor.merge_size
         tokens = self.video_token * self._num_frame_tokens(grid_h, grid_w, merge_size)
         frame = self.tokenizer.image_start_token + tokens + self.tokenizer.image_end_token
-        if not kwargs.get("add_video_timestamps", self.video_processor.add_video_timestamps):
+        if not kwargs.get("add_timestamps", self.video_processor.add_timestamps):
             return frame * grid_t
 
-        meta = video_inputs["video_metadata"][video_idx]
+        metadata = video_inputs.get("video_metadata")
+        meta = metadata[video_idx] if metadata else None
         patch_size = kwargs.get("temporal_patch_size") or self.video_processor.temporal_patch_size
-        times = meta.timestamps if meta.fps is not None and meta.fps > 0 and meta.frames_indices is not None else []
+        times = meta.timestamps if meta and meta.fps and meta.fps > 0 and meta.frames_indices is not None else []
         if not times or (len(times) + patch_size - 1) // patch_size != grid_t:
-            logging.get_logger(__name__).warning_once("Invalid video timing. Using temporal patch indices.")
+            logger.warning_once("Invalid video timing. Using temporal patch indices.")
             timestamps = range(grid_t)
         else:
             times.extend([times[-1]] * (-len(times) % patch_size))

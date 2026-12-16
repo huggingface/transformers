@@ -143,8 +143,7 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             expected = [int(t * (h // merge_size) * (w // merge_size + 1)) for t, h, w in grids]
             self.assertEqual((output.input_ids == token_id).sum(-1).tolist(), expected)
             self.assertEqual((output.mm_token_type_ids == (1 if name == "image" else 2)).sum(-1).tolist(), expected)
-            frames = output.video_grid_thw[:, 0].sum().item() if "video" in modalities else 0
-            count = len(grids) + (frames if name == "image" else 0)
+            count = 2 + (output.video_grid_thw[:, 0].sum().item() if name == "image" and modality == "mixed" else 0)
             self.assertEqual(
                 (output.input_ids == getattr(processor.tokenizer, f"{name}_start_token_id")).sum().item(), count
             )
@@ -152,21 +151,23 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 (output.input_ids == getattr(processor.tokenizer, f"{name}_end_token_id")).sum().item(), count
             )
 
-    @parameterized.expand([(4, [0.5, 2.5]), (None, [0, 1]), (4, []), (4, [0, 1], []), (4, [0, 1], [0, 2, 5, 8])])
-    def test_video_frame_prompts(self, fps, expected_times, indices=(0, 4, 10)):
-        output = self.get_processor()(
-            text="<video>",
-            videos=self.prepare_videos_inputs(),
-            video_metadata={"total_num_frames": 11, "frames_indices": list(indices), "fps": fps},
-            temporal_patch_size=2,
-            add_video_timestamps=bool(expected_times),
-            return_metadata=False,
-            return_text_replacement_offsets=True,
-        )
+    @parameterized.expand([(1, [0, 1, 3]), (2, [0.5, 3]), (3, [1.5]), (2, []), (2, [0, 1], []), (2, [0, 1], range(4))])
+    def test_video_frame_prompts(self, patch_size, expected_times, indices=(0, 4, 12)):
+        metadata = {"total_num_frames": 13, "frames_indices": list(indices), "fps": 4} if indices else None
         frame = "<image_start>" + "<video>" * 3 + "<image_end>"
         expected = "".join(f"<{t:.1f} seconds>{frame}" for t in expected_times) if expected_times else frame * 2
-        self.assertNotIn("video_metadata", output)
-        self.assertEqual(output.text_replacement_offsets[0][0]["replacement"], expected)
+        for kwargs in ({"return_metadata": False}, {"videos_kwargs": {"return_metadata": False}}):
+            output = self.get_processor()(
+                text="<video>",
+                videos=self.prepare_videos_inputs(),
+                video_metadata=metadata,
+                temporal_patch_size=patch_size,
+                add_timestamps=bool(expected_times),
+                return_text_replacement_offsets=True,
+                **kwargs,
+            )
+            self.assertNotIn("video_metadata", output)
+            self.assertEqual(output.text_replacement_offsets[0][0]["replacement"], expected)
 
     @parameterized.expand(
         [

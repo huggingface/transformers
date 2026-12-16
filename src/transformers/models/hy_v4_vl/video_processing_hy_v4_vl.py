@@ -52,7 +52,7 @@ class HYV4VLVideoProcessorInitKwargs(VideosKwargs, total=False):
         The maximum number of frames to sample from a video.
     max_image_size (`dict[str, int]`, *optional*):
         Per-frame pixel-area limit, specified by the `longest_edge` key.
-    add_video_timestamps (`bool`, *optional*, defaults to `True`):
+    add_timestamps (`bool`, *optional*, defaults to `True`):
         Prefix each frame with its midpoint in seconds. `False` omits only the timestamp, not the frame delimiters.
     """
 
@@ -62,7 +62,7 @@ class HYV4VLVideoProcessorInitKwargs(VideosKwargs, total=False):
     min_frames: int
     max_frames: int
     max_image_size: dict[str, int]
-    add_video_timestamps: bool
+    add_timestamps: bool
 
 
 def smart_resize(
@@ -123,7 +123,7 @@ class HYV4VLVideoProcessor(BaseVideoProcessor):
     max_duration = None
     num_frames = None
     fps = 2
-    add_video_timestamps = True
+    add_timestamps = True
 
     def __init__(self, **kwargs: Unpack[HYV4VLVideoProcessorInitKwargs]):
         super().__init__(**kwargs)
@@ -343,7 +343,7 @@ class HYV4VLVideoProcessor(BaseVideoProcessor):
         videos, metadata = super()._decode_and_sample_videos(videos, *args, **kwargs)
         metadata = list(metadata)
         for i, (video, meta) in enumerate(zip(videos, metadata)):
-            if meta.frames_indices is not None and len(meta.frames_indices) != len(video):
+            if meta and meta.frames_indices is not None and len(meta.frames_indices) != len(video):
                 metadata[i] = replace(meta, frames_indices=None)
         return videos, metadata
 
