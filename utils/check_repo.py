@@ -148,6 +148,7 @@ PRIVATE_MODELS = [
     "VoxtralRealtimeTextModel",
     "VoxtralRealtimeTextForCausalLM",
     "VoxtralRealtimeTextPreTrainedModel",
+    "Qwen3TTSTokenizerDecoderTransformerModel",
     "PI05ActionExpertModel",
 ]
 
@@ -462,6 +463,8 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "Qwen3OmniMoeTalkerForConditionalGeneration",  # Building part of a bigger model
         "Qwen3OmniMoeTalkerModel",  # Building part of a bigger model
         "Qwen3OmniMoeThinkerTextModel",  # Building part of a bigger model
+        "Qwen3TTSCodePredictorModel",  # Building part of a bigger model
+        "Qwen3TTSCodePredictorForConditionalGeneration",  # Building part of a bigger model
         "HunYuanVLTextModel",  # Building part of bigger (tested) model.
         "Ernie4_5_VLMoeTextModel",  # Building part of a bigger model
         "PeAudioFrameLevelModel",
@@ -1199,6 +1202,8 @@ UNDOCUMENTED_OBJECTS = [
     "Ernie4_5_VL_MoeVisionTransformerPretrainedModel",  # BC Alias
     # FIXME(SunMarc)
     "GemmaQuantizationConfig",  # No docs, going for release
+    "Qwen3TTSCodePredictorModel",  # Internal building block of Qwen3TTS.
+    "Qwen3TTSCodePredictorForConditionalGeneration",  # Internal building block of Qwen3TTS.
 ]
 
 # This list should be empty. Objects in it should get their own doc page.

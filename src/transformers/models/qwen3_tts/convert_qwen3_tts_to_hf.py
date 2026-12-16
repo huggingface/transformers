@@ -1,0 +1,367 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+Conversion script to convert the original Qwen3-TTS checkpoint to Hugging Face format.
+
+Usage:
+
+1) Download the original Qwen3-TTS model checkpoint:
+```bash
+huggingface-cli download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir /path/to/qwen3-tts
+```
+
+2) Run conversion script (with optional `push_to_hub` argument):
+```bash
+python src/transformers/models/qwen3_tts/convert_qwen3_tts_to_hf.py \
+    --checkpoint_path /path/to/qwen3-tts \
+    --output_dir ./qwen3_tts_hf \
+    --push_to_hub your-username/Qwen3-TTS-12Hz-0.6B-Base-HF
+```
+
+The processor saved here uses the original Qwen3-TTS-Tokenizer-12Hz checkpoint to decode generated codes; pass a
+different tokenizer with `--audio_tokenizer_id`.
+
+The processor uses the shared audio-aware Qwen3-TTS chat template. When present, the source
+`generation_config.json` is preserved alongside the converted model.
+"""
+
+import argparse
+import gc
+import json
+import logging
+import re
+from pathlib import Path
+
+import torch
+from safetensors.torch import load_file
+
+from transformers import (
+    AutoConfig,
+    AutoModel,
+    AutoTokenizer,
+    GenerationConfig,
+    PreTrainedConfig,
+    Qwen3TTSConfig,
+    Qwen3TTSFeatureExtractor,
+    Qwen3TTSForConditionalGeneration,
+    Qwen3TTSProcessor,
+)
+from transformers.models.qwen3_tts.processing_qwen3_tts import QWEN3_TTS_CHAT_TEMPLATE
+
+
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+
+def load_original_checkpoint(checkpoint_path: Path) -> dict[str, torch.Tensor]:
+    """Load original checkpoint weights from safetensors file(s)."""
+    # Single file checkpoint
+    single_file = checkpoint_path / "model.safetensors"
+    if single_file.exists():
+        logger.info(f"Loading checkpoint from {single_file}")
+        return load_file(str(single_file))
+
+    # Sharded checkpoint
+    index_path = checkpoint_path / "model.safetensors.index.json"
+    if index_path.exists():
+        logger.info(f"Loading sharded checkpoint from {checkpoint_path}")
+        with open(index_path, "r", encoding="utf-8") as f:
+            index = json.load(f)
+
+        state_dict = {}
+        shard_files = sorted(set(index["weight_map"].values()))
+        for shard_file in shard_files:
+            shard_path = checkpoint_path / shard_file
+            logger.info(f"Loading shard: {shard_file}")
+            shard_dict = load_file(str(shard_path))
+            state_dict.update(shard_dict)
+        return state_dict
+
+    raise FileNotFoundError(
+        f"Could not find 'model.safetensors' or 'model.safetensors.index.json' in {checkpoint_path}"
+    )
+
+
+def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTrainedConfig) -> Qwen3TTSConfig:
+    """Create HF config from the original checkpoint's config.json."""
+    config_path = checkpoint_path / "config.json"
+
+    if not config_path.exists():
+        logger.warning("No config.json found, using default configuration")
+        return Qwen3TTSConfig(audio_config=audio_config)
+
+    with open(config_path, "r", encoding="utf-8") as f:
+        original_config = json.load(f)
+
+    talker_dict = original_config.get("talker_config", {})
+    code_predictor_dict = talker_dict.pop("code_predictor_config", {})
+
+    # The original talker config mixes the language model's architecture with codec/speaker metadata. The
+    # architecture becomes a standard Qwen3 `text_config`; the metadata moves to the top-level `Qwen3TTSConfig`.
+    keys_to_keep_text = {
+        "vocab_size",
+        "hidden_size",
+        "intermediate_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "head_dim",
+        "hidden_act",
+        "max_position_embeddings",
+        "initializer_range",
+        "rms_norm_eps",
+        "use_cache",
+        "tie_word_embeddings",
+        "attention_bias",
+        "use_sliding_window",
+        "sliding_window",
+        "max_window_layers",
+        "layer_types",
+        "attention_dropout",
+    }
+    keys_to_keep_top_level = {
+        "num_code_groups",
+        "text_hidden_size",
+        "codec_eos_token_id",
+        "codec_think_id",
+        "codec_nothink_id",
+        "codec_think_bos_id",
+        "codec_think_eos_id",
+        "codec_pad_id",
+        "codec_bos_id",
+        "spk_id",
+        "spk_is_dialect",
+        "codec_language_id",
+        "text_vocab_size",
+    }
+    keys_to_keep_code_predictor = keys_to_keep_text | {"num_code_groups"}
+
+    text_filtered = {k: v for k, v in talker_dict.items() if k in keys_to_keep_text}
+    top_level = {k: v for k, v in talker_dict.items() if k in keys_to_keep_top_level}
+    code_predictor_filtered = {k: v for k, v in code_predictor_dict.items() if k in keys_to_keep_code_predictor}
+
+    # Canonical RoPE parameters take precedence; legacy scaling and theta are independent inputs.
+    for source, filtered in (
+        (talker_dict, text_filtered),
+        (code_predictor_dict, code_predictor_filtered),
+    ):
+        rope_params = source.get("rope_parameters")
+        if rope_params is not None:
+            filtered["rope_parameters"] = dict(rope_params)
+        else:
+            rope_params = dict(source.get("rope_scaling") or {})
+            if source.get("rope_theta") is not None:
+                rope_params["rope_theta"] = source["rope_theta"]
+            if rope_params:
+                filtered["rope_parameters"] = rope_params
+        # Legacy `rope_scaling` names the type `type`; the canonical key is `rope_type`.
+        if "type" in filtered.get("rope_parameters", {}):
+            legacy_type = filtered["rope_parameters"].pop("type")
+            filtered["rope_parameters"].setdefault("rope_type", legacy_type)
+
+    # The original talker applies mRoPE, but feeds identical position ids to all three sections, so every
+    # frequency sees the same position as in standard 1D RoPE. The language model is therefore a plain Qwen3
+    # model and the mRoPE-only fields are dropped.
+    if "rope_parameters" in text_filtered:
+        for key in ("mrope_section", "interleaved", "mrope_interleaved"):
+            text_filtered["rope_parameters"].pop(key, None)
+
+    # The original records the reference audio's sampling rate here; the feature extractor owns it instead.
+    speaker_encoder_dict = original_config.get("speaker_encoder_config")
+    if speaker_encoder_dict is not None:
+        speaker_encoder_dict = {k: v for k, v in speaker_encoder_dict.items() if k != "sample_rate"}
+
+    config = Qwen3TTSConfig(
+        audio_config=audio_config,
+        text_config={"model_type": "qwen3", **text_filtered},
+        code_predictor_config=code_predictor_filtered,
+        speaker_encoder_config=speaker_encoder_dict,
+        audio_pad_token_id=original_config.get("tts_pad_token_id", 151671),
+        audio_bos_token_id=original_config.get("tts_bos_token_id", 151672),
+        audio_eos_token_id=original_config.get("tts_eos_token_id", 151673),
+        **top_level,
+    )
+
+    return config
+
+
+def convert_processor(
+    checkpoint_path: Path,
+    output_path: Path,
+    audio_tokenizer_id: str,
+    audio_config: PreTrainedConfig,
+    push_to_hub: str | None,
+):
+    """Build the processor and record which audio tokenizer decodes the codes this model generates.
+
+    The tokenizer's weights are not copied into the checkpoint: saving the processor stores only its class
+    and repository id, and `from_pretrained` loads the tokenizer from there. Without this, `batch_decode`
+    and `save_audio` have no tokenizer to call.
+    """
+    logger.info(f"Loading audio tokenizer from {audio_tokenizer_id}")
+    audio_tokenizer = AutoModel.from_pretrained(audio_tokenizer_id, config=audio_config)
+
+    # The original checkpoint carries the padding settings the feature extractor should keep; the rest of its
+    # fields fall back to the class defaults.
+    processor = Qwen3TTSProcessor(
+        feature_extractor=Qwen3TTSFeatureExtractor.from_pretrained(str(checkpoint_path)),
+        tokenizer=AutoTokenizer.from_pretrained(str(checkpoint_path)),
+        audio_tokenizer=audio_tokenizer,
+        chat_template=QWEN3_TTS_CHAT_TEMPLATE,
+    )
+
+    logger.info(f"Saving processor to {output_path}")
+    processor.save_pretrained(str(output_path))
+
+    if push_to_hub:
+        processor.push_to_hub(push_to_hub)
+
+
+def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_shard_size, audio_tokenizer_id):
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    logger.info(f"Loading audio tokenizer config from {audio_tokenizer_id}")
+    audio_config = AutoConfig.from_pretrained(audio_tokenizer_id)
+
+    logger.info("Creating config from checkpoint")
+    config = create_config_from_checkpoint(Path(checkpoint_path), audio_config=audio_config)
+    config.save_pretrained(str(output_path))
+
+    logger.info(f"Loading checkpoint from {checkpoint_path}")
+    original_state_dict = load_original_checkpoint(Path(checkpoint_path))
+    logger.info(f"Number of parameters in original state dict: {len(original_state_dict)}")
+
+    # Original key prefix -> converted key prefix, first match wins. `Qwen3TTSForConditionalGeneration` holds the
+    # base `model` (language model, text embedding/projection, speaker encoder), the first-codebook `lm_head`, and
+    # the residual-codebook `code_predictor`.
+    #   * The talker's codec embedding is the language model's input embedding, `embed_tokens`; the code
+    #     predictor keeps its own `codec_embedding` (a `ModuleList`).
+    #   * The text projection reuses Voxtral's `MultiModalProjector` (`linear_1` / `linear_2` instead of
+    #     `linear_fc1` / `linear_fc2`).
+    key_renames = [
+        (r"^talker\.model\.codec_embedding\.", "model.language_model.embed_tokens."),
+        (r"^talker\.model\.text_embedding\.", "model.text_embedding."),
+        (r"^talker\.model\.", "model.language_model."),
+        (r"^talker\.text_projection\.linear_fc(\d)\.", r"model.text_projection.linear_\1."),
+        (r"^talker\.codec_head\.", "lm_head."),
+        (r"^talker\.code_predictor\.", "code_predictor."),
+        (r"^speaker_encoder\.", "model.speaker_encoder."),
+    ]
+    converted_state_dict = {}
+    for key, value in original_state_dict.items():
+        new_key = key
+        for pattern, replacement in key_renames:
+            new_key, count = re.subn(pattern, replacement, key)
+            if count:
+                break
+        converted_state_dict[new_key] = value
+
+    # The code predictor projects every codec group with a single fused `nn.Linear` of shape
+    # `((num_code_groups - 1) * vocab_size, hidden_size)` rather than a `ModuleList` of per-group
+    # heads, so the checkpoint's `lm_head.{i}.weight` tensors are concatenated in group order.
+    # `forward` slices each codebook's rows out of the fused weight.
+    lm_head_keys = sorted(
+        (key for key in converted_state_dict if key.startswith("code_predictor.lm_head.")),
+        key=lambda key: int(key.split(".")[-2]),
+    )
+    converted_state_dict["code_predictor.lm_head.weight"] = torch.cat(
+        [converted_state_dict.pop(key) for key in lm_head_keys], dim=0
+    )
+
+    if bfloat16:
+        dtype = torch.bfloat16
+    else:
+        dtype = torch.float32
+    logger.info(f"Creating model with dtype {dtype}")
+    # Loading through `from_pretrained` builds the model on the meta device and assigns the converted tensors, so
+    # the weights are held once rather than twice (the 1.7B checkpoints would not fit in 16 GB of RAM otherwise).
+    model = Qwen3TTSForConditionalGeneration.from_pretrained(
+        None, config=config, state_dict=converted_state_dict, dtype=dtype
+    )
+    del converted_state_dict, original_state_dict
+    gc.collect()
+
+    if (Path(checkpoint_path) / "generation_config.json").exists():
+        model.generation_config = GenerationConfig.from_pretrained(str(checkpoint_path))
+
+    logger.info(f"Saving model to {output_path}")
+    model.save_pretrained(str(output_path), max_shard_size=max_shard_size)
+
+    if push_to_hub:
+        logger.info(f"Pushing to Hub: {push_to_hub}")
+        model.push_to_hub(push_to_hub, max_shard_size=max_shard_size)
+
+    convert_processor(Path(checkpoint_path), output_path, audio_tokenizer_id, config.audio_config, push_to_hub)
+
+    logger.info("Verifying conversion by reloading model")
+    del model
+    gc.collect()
+    reloaded = Qwen3TTSForConditionalGeneration.from_pretrained(str(output_path))
+    logger.info(f"Model reloaded successfully with {sum(p.numel() for p in reloaded.parameters())} parameters")
+    logger.info("Conversion complete!")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Convert Qwen3-TTS checkpoint to Hugging Face format")
+    parser.add_argument(
+        "--checkpoint_path",
+        type=str,
+        required=True,
+        help="Path to the original Qwen3-TTS checkpoint directory",
+    )
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        required=True,
+        help="Directory to save the converted checkpoint",
+    )
+    parser.add_argument(
+        "--push_to_hub",
+        type=str,
+        default=None,
+        help="Repository ID for pushing to Hub (e.g., 'username/Qwen3-TTS-12Hz-0.6B-Base-HF')",
+    )
+    parser.add_argument(
+        "--float32",
+        action="store_true",
+        help="Whether to use float32 precision. Default is bfloat16.",
+    )
+    parser.add_argument(
+        "--max_shard_size",
+        type=str,
+        default="2.5GB",
+        help="Maximum shard size for safetensors files.",
+    )
+    parser.add_argument(
+        "--audio_tokenizer_id",
+        type=str,
+        default="Qwen/Qwen3-TTS-Tokenizer-12Hz",
+        help="Repository ID of the audio tokenizer the processor should decode with.",
+    )
+    args = parser.parse_args()
+
+    convert_checkpoint(
+        checkpoint_path=args.checkpoint_path,
+        output_dir=args.output_dir,
+        push_to_hub=args.push_to_hub,
+        bfloat16=not args.float32,
+        max_shard_size=args.max_shard_size,
+        audio_tokenizer_id=args.audio_tokenizer_id,
+    )
+
+
+if __name__ == "__main__":
+    main()
