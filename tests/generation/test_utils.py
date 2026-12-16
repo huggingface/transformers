@@ -4379,6 +4379,26 @@ class GenerationIntegrationTests(unittest.TestCase):
             model.generate(input_ids)
             self.assertEqual(len(warning_list), 0)
 
+    def test_no_length_conflict_warning_from_model_defaults(self):
+        model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
+        model.generation_config.max_length = 100
+        model.generation_config.min_length = 1
+        input_ids = torch.tensor([[1, 2, 3]], device=torch_device)
+
+        logger = logging.get_logger("transformers.generation.utils")
+
+        # Lengths set only in the model's generation config don't conflict with the user's `max/min_new_tokens`
+        with CaptureLogger(logger) as cl:
+            model.generate(input_ids, max_new_tokens=5, min_new_tokens=2)
+            model.generate(input_ids, generation_config=GenerationConfig(max_new_tokens=5, min_new_tokens=2))
+        self.assertNotIn("seem to have been set", cl.out)
+
+        # Lengths set by the user do
+        with CaptureLogger(logger) as cl:
+            model.generate(input_ids, max_new_tokens=5, max_length=50, min_new_tokens=2, min_length=3)
+        self.assertIn("Both `max_new_tokens` (=5) and `max_length`(=50)", cl.out)
+        self.assertIn("Both `min_new_tokens` (=2) and `min_length`(=3)", cl.out)
+
     def test_length_warning_assisted_generation(self):
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
         assistant = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)

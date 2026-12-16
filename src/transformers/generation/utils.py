@@ -2049,7 +2049,11 @@ class GenerationMixin(ContinuousMixin):
         """Prepared max and min length in generation configs to avoid clashes between similar attributes"""
 
         if generation_config.max_new_tokens is not None:
-            if not has_default_max_length and generation_config.max_length is not None:
+            # A `max_length` equal to the model's default is not a user choice: no conflict to report
+            if not has_default_max_length and generation_config.max_length not in (
+                None,
+                self.generation_config.max_length,
+            ):
                 logger.warning(
                     f"Both `max_new_tokens` (={generation_config.max_new_tokens}) and `max_length`(="
                     f"{generation_config.max_length}) seem to have been set. `max_new_tokens` will take precedence. "
@@ -2075,7 +2079,10 @@ class GenerationMixin(ContinuousMixin):
 
         # same for min length
         if generation_config.min_new_tokens is not None:
-            if not has_default_min_length:
+            if not has_default_min_length and generation_config.min_length not in (
+                None,
+                self.generation_config.min_length,
+            ):
                 logger.warning(
                     f"Both `min_new_tokens` (={generation_config.min_new_tokens}) and `min_length`(="
                     f"{generation_config.min_length}) seem to have been set. `min_new_tokens` will take precedence. "
