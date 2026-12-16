@@ -42,6 +42,7 @@ from transformers.trainer_utils import set_seed
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -78,7 +79,7 @@ class Gemma3TextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma3TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Gemma3TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma3TextModelTester
     model_split_percents = [0.5, 0.6]
 
@@ -104,7 +105,9 @@ class Gemma3TextModelTest(CausalLMModelTest, unittest.TestCase):
 
     def test_bidirectional_sliding_window_survives_save_and_reload(self):
         config = Gemma3TextConfig(sliding_window=512, use_bidirectional_attention=True)
-        self.assertEqual(config.sliding_window, 257)
+        self.assertEqual(config.sliding_window, 256)
+        # Saved configs keep the original window, so they load the same as before
+        self.assertEqual(config.to_dict()["sliding_window"], 512)
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             config.save_pretrained(tmpdirname)
