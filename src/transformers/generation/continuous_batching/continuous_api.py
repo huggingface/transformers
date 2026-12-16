@@ -550,6 +550,8 @@ class ContinuousBatchProcessor:
                         current_logits_index += 1
                     continue
                 raise RuntimeError(f"Tried to update {state.status.name} request {state.request_id} in sync mode.")
+            # Register the blocks completed in this forward pass (before the token update may finish the request)
+            self.cache.mark_complete_blocks(state, future_state.complete_blocks)
             # If the request has a new token, it means prefill has already ended or just finished
             if future_state.has_new_token:
                 # If there is just one temporary token, it means prefill just ended
@@ -562,15 +564,11 @@ class ContinuousBatchProcessor:
 
                 # Update the request and stop if it is complete
                 is_finished = state.update_and_check_completion(token, logprob)
-                # Register the hashes of the blocks completed in this forward pass (before the request may finish)
-                self.cache.mark_complete_blocks(state, future_state.complete_blocks)
                 if is_finished:
                     self.scheduler.finish_request(state.request_id)
                     self.scheduler.block_new_requests = False
                 if state.streaming or state.status == RequestStatus.FINISHED:
                     pending_outputs.append(state.to_generation_output())
-            else:
-                self.cache.mark_complete_blocks(state, future_state.complete_blocks)
 
         if pending_outputs:
             self.output_router.deliver_batch(pending_outputs)
