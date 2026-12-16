@@ -21,8 +21,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from transformers.models.detr.image_processing_detr import DetrImageProcessor
-from transformers.models.detr.image_processing_pil_detr import DetrImageProcessorPil
+from transformers.models.conditional_detr.image_processing_conditional_detr import ConditionalDetrImageProcessor
+from transformers.models.conditional_detr.image_processing_pil_conditional_detr import ConditionalDetrImageProcessorPil
 
 from ...image_transforms import center_to_corners_format
 from ...utils import (
@@ -67,7 +67,7 @@ def _scale_boxes(boxes, target_sizes):
     return boxes
 
 
-class GroundingDinoImageProcessor(DetrImageProcessor):
+class GroundingDinoImageProcessor(ConditionalDetrImageProcessor):
     def post_process_object_detection(
         self,
         outputs: "GroundingDinoObjectDetectionOutput",
@@ -131,7 +131,7 @@ class GroundingDinoImageProcessor(DetrImageProcessor):
         raise NotImplementedError("Panoptic segmentation post-processing is not implemented for Grounding-Dino yet.")
 
 
-class GroundingDinoImageProcessorPil(DetrImageProcessorPil):
+class GroundingDinoImageProcessorPil(ConditionalDetrImageProcessorPil):
     @requires(backends=("torch",))
     def post_process_object_detection(
         self,

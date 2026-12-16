@@ -40,6 +40,7 @@ if is_torch_available():
     from transformers.models.mixtral.modeling_mixtral import load_balancing_loss_func
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class MixtralModelTester(CausalLMModelTester):
@@ -48,7 +49,7 @@ class MixtralModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MixtralModelTest(CausalLMModelTest, unittest.TestCase):
+class MixtralModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MixtralModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79245/workflows/9490ef58-79c2-410d-8f51-e3495156cf9c/jobs/1012146
@@ -169,6 +170,7 @@ class MixtralIntegrationTest(unittest.TestCase):
                 ("cuda", 7): torch.Tensor([[0.1640, 0.1621, 0.6093], [-0.8906, -0.1640, -0.6093], [0.1562, 0.1250, 0.7226]]).to(torch_device),
                 ("cuda", 8): torch.Tensor([[0.1631, 0.1621, 0.6094], [-0.8906, -0.1621, -0.6094], [0.1572, 0.1270, 0.7227]]).to(torch_device),
                 ("rocm", 9): torch.Tensor([[0.1641, 0.1621, 0.6094], [-0.8906, -0.1631, -0.6094], [0.1572, 0.1260, 0.7227]]).to(torch_device),
+                ("xpu", 5): torch.Tensor([[0.1660, 0.1611, 0.6094], [-0.8906, -0.1641, -0.6094], [0.1592, 0.1235, 0.7227]]).to(torch_device),
             }
         )
         # fmt: on

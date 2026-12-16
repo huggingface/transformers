@@ -17,7 +17,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 import pathlib
 from typing import Any, Optional
 
@@ -70,7 +69,7 @@ class DeformableDetrImageProcessorKwargs(ImagesKwargs, total=False):
 SUPPORTED_ANNOTATION_FORMATS = (AnnotationFormat.COCO_DETECTION, AnnotationFormat.COCO_PANOPTIC)
 
 
-# inspired by https://github.com/facebookresearch/deformable_detr/blob/master/datasets/coco.py#L33
+# inspired by https://github.com/facebookresearch/detr/blob/master/datasets/coco.py#L33
 def convert_coco_poly_to_mask(segmentations, height: int, width: int, device: torch.device) -> torch.Tensor:
     """
     Convert a COCO polygon annotation to a mask.
@@ -105,7 +104,7 @@ def convert_coco_poly_to_mask(segmentations, height: int, width: int, device: to
     return masks
 
 
-# inspired by https://github.com/facebookresearch/deformable_detr/blob/master/datasets/coco.py#L50
+# inspired by https://github.com/facebookresearch/detr/blob/master/datasets/coco.py#L50
 def prepare_coco_detection_annotation(
     image,
     target,

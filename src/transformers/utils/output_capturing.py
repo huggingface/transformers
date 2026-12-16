@@ -171,7 +171,10 @@ def recursively_install_hooks(
         if not isinstance(module, PreTrainedModel):
             recursively_install_hooks(module, f"{module_name}.{name}", capture_tasks)
         # New Submodel: we need to dispatch its own `capture_tasks`
-        else:
+        # Note that in some very rare cases a submodel may have installed hooks already while the main one does not have them - this is
+        # why we need this additional check again to avoid installing twice. Since `maybe_install_capturing_hooks` is the only entry-point
+        # and is under a lock, we cannot have race condition under this scenario, i.e. the submodel would have necesarily finished and set the flag
+        elif not getattr(module, "_output_capturing_hooks_installed", False):
             install_all_output_capturing_hooks(module, prefix=f"{module_name}.{name}")
 
     # Potentially install the hook on current `parent_module`
@@ -232,7 +235,7 @@ def maybe_install_capturing_hooks(model: PreTrainedModel) -> None:
     case.
     Note that this is thread-safe, in case 2 (or more) threads want to install them concurrently.
     """
-    # First check
+    # First check to avoid getting the lock at all if not needed
     if getattr(model, "_output_capturing_hooks_installed", False):
         return
 
@@ -280,7 +283,8 @@ def resolve_hidden_states_indices(
 def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list[int]]):
     """
     Decorator for methods which only use some hidden states, so that only those are captured by the `capture_outputs`
-    of the submodels they forward their kwargs to. If the caller requests hidden states, that takes precedence.
+    of the submodels they forward their kwargs to. If the caller requests all hidden states, all are captured;
+    if it selects some by index, those are captured along with the ones the method uses.
 
     Args:
         selection (`str` or `Callable`):
@@ -293,13 +297,18 @@ def select_hidden_states(selection: str | Callable[[PreTrainedModel], int | list
 
         @wraps(func)
         def wrapper(self, *args, **kwargs):
-            if not kwargs.get("output_hidden_states"):
+            requested = kwargs.get("output_hidden_states")
+            if requested is not True:
                 if isinstance(selection, str):
                     arguments = signature.bind(self, *args, **kwargs)
                     arguments.apply_defaults()
-                    kwargs["output_hidden_states"] = arguments.arguments[selection]
+                    used = arguments.arguments[selection]
                 else:
-                    kwargs["output_hidden_states"] = selection(self)
+                    used = selection(self)
+                # Indices the caller selects are captured too, but the ones the method uses must not be dropped
+                if selected := selected_hidden_states(requested):
+                    used = selected + selected_hidden_states(used)
+                kwargs["output_hidden_states"] = used
             return func(self, *args, **kwargs)
 
         return wrapper
