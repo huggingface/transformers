@@ -92,7 +92,7 @@ RUN uv pip install git+https://github.com/muellerzr/import-timer
 
 RUN uv pip install onnxscript onnxruntime --no-cache-dir
 
-RUN uv pip install --no-cache-dir apollo-torch optuna python-multipart evaluate clearml dvclive trackio wandb tuna torchsde pytest-datadir ftfy \
+RUN uv pip install --no-cache-dir apollo-torch optuna python-multipart evaluate clearml dvclive trackio wandb tuna torchsde pytest-datadir ftfy matplotlib \
     nvidia-ml-py orjson pwinput pydantic-settings pyecharts "pyroaring<1.0.4" wrapt && \
     uv pip install --no-cache-dir --no-deps swanlab==0.10.6
 
