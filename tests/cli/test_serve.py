@@ -302,6 +302,18 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
         self.assertEqual(result[2]["tool_call_id"], "call_1")
         self.assertNotIn("tool_call_id", result[0])
 
+    def test_reasoning_fields_forwarded(self):
+        """An assistant message's reasoning should reach the chat template, under the name the client sent."""
+        for field in ("reasoning_content", "thinking", "reasoning"):
+            with self.subTest(field=field):
+                messages = [
+                    {"role": "user", "content": "What's the weather in Paris?"},
+                    {"role": "assistant", "content": "Sunny.", field: "Look up the weather first."},
+                ]
+                result = BaseHandler.get_processor_inputs_from_messages(messages, Modality.LLM)
+                self.assertEqual(result[1][field], "Look up the weather first.")
+                self.assertNotIn(field, result[0])
+
     def test_llm_empty_tool_calls_keeps_content(self):
         """An assistant message with a null or empty `tool_calls` is a plain text message."""
 
@@ -982,6 +994,26 @@ class TestAppRoutes(unittest.TestCase):
         resp = asyncio.run(self._request("GET", "/health", headers={"x-request-id": "my-id"}))
         self.assertEqual(resp.headers["x-request-id"], "my-id")
 
+    def test_api_key(self):
+        app = build_server(
+            self.model_manager,
+            self.chat_handler,
+            self.completion_handler,
+            self.response_handler,
+            self.transcription_handler,
+            systemone_handler=self.systemone_handler,
+            api_key="my-key",
+        )
+
+        async def get(path, headers=None):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+                return await c.get(path, headers=headers)
+
+        for key, status in [(None, 401), ("other", 401), ("my-key", 200)]:
+            headers = {"Authorization": f"Bearer {key}"} if key else None
+            self.assertEqual(asyncio.run(get("/v1/models", headers)).status_code, status)
+        self.assertEqual(asyncio.run(get("/health")).status_code, 200)
+
 
 @slow
 @require_serve
@@ -1507,6 +1539,21 @@ class TestCompletion(ServeIntegrationTestCase):
 class TestResponseInputConversion(unittest.TestCase):
     def _make_handler(self):
         return ResponseHandler(model_manager=MagicMock(), generation_state=GenerationState())
+
+    def test_reasoning_item_attached_to_next_assistant_message(self):
+        handler = self._make_handler()
+        msgs = handler._normalize_input(
+            {
+                "input": [
+                    {"role": "user", "content": "Hello"},
+                    {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Greet the user."}]},
+                    {"role": "assistant", "content": "Hi!"},
+                ]
+            }
+        )
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[1]["reasoning_content"], "Greet the user.")
+        self.assertNotIn("reasoning_content", msgs[0])
 
     def test_string_input(self):
         handler = self._make_handler()

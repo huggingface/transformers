@@ -92,6 +92,99 @@ def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool =
     return indices.masked_fill(top_scores == float("-inf"), -1)
 
 
+def select_compression_indices(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int,
+    include_tail: bool = True,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Select causal groups, excluding incomplete groups from the top-k selection.
+    The budget counts tokens and selected groups are expanded into physical KV indices.
+
+    With `include_tail=True`, up to `group_size-1` additional tokens are selected outside
+    the token budget.
+
+    Example with group_size=2, budget=2 and include_tail=True:
+        Tokens:                     [PAD, A, B, PAD, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
+        Complete groups:            [AB, CD]
+        Selected group:             1 [CD]
+        Valid-token ranks in mask:  [2, 3]
+        Physical indices:           [4, 5]
+        Tail indices:               [6]
+        Final selection:            [4, 5, 6]
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+    """
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump in the counts marks a new packed sequence
+    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    first_group = sequence_starts // group_size
+
+    # Only complete groups are visible
+    complete_groups = query_counts // group_size
+
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    invalid = (candidates < first_group) | (candidates >= complete_groups)
+    scores = scores.masked_fill(invalid, float("-inf"))
+
+    group_budget = budget // group_size
+    groups = select_topk_indices(scores, group_budget)
+
+    # Expand groups into valid-token ranks, preserving -1 for invalid selections
+    offsets = torch.arange(group_size, device=scores.device)
+    indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
+
+    if indices.shape[-1] < budget:
+        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+
+    # Optionally append the unfinished group outside the budget
+    if include_tail:
+        tail = complete_groups * group_size + offsets[:-1]
+        indices = torch.cat((indices, tail.masked_fill(tail >= query_counts, -1)), dim=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
+class Qwen4TextIndexerSelector(nn.Module):
+    """
+    Scores the compressed key blocks against each query and selects the top blocks, expanded into tokens.
+    """
+
+    def __init__(self, config: Qwen4TextConfig):
+        super().__init__()
+        self.index_head_dim = config.indexer_head_dim
+        self.token_budget = config.indexer_budget
+        self.compress_ratio = config.indexer_compress_ratio
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
+
+        return select_compression_indices(
+            scores, attention_mask, self.token_budget, group_size=self.compress_ratio, **kwargs
+        )
+
+
 def prepare_compression_groups(
     states: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -159,72 +252,6 @@ def prepare_compression_groups(
     return groups[:, :-1], tail
 
 
-def select_compression_indices(
-    scores: torch.Tensor,
-    attention_mask: torch.Tensor,
-    budget: int,
-    group_size: int,
-    include_tail: bool = True,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Select causal groups, excluding incomplete groups from the top-k selection.
-    The budget counts tokens and selected groups are expanded into physical KV indices.
-
-    With `include_tail=True`, up to `group_size-1` additional tokens are selected outside
-    the token budget.
-
-    Example with group_size=2, budget=2 and include_tail=True:
-        Tokens:                     [PAD, A, B, PAD, C, D, E]
-        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
-        Complete groups:            [AB, CD]
-        Selected group:             1 [CD]
-        Valid-token ranks in mask:  [2, 3]
-        Physical indices:           [4, 5]
-        Tail indices:               [6]
-        Final selection:            [4, 5, 6]
-
-    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
-    """
-    attention_mask = torch.atleast_2d(attention_mask)
-    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
-    increments = counts.diff(dim=1)
-    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
-
-    # A jump in the counts marks a new packed sequence
-    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
-    first_group = sequence_starts // group_size
-
-    # Only complete groups are visible
-    complete_groups = query_counts // group_size
-
-    candidates = torch.arange(scores.shape[-1], device=scores.device)
-    invalid = (candidates < first_group) | (candidates >= complete_groups)
-    scores = scores.masked_fill(invalid, float("-inf"))
-
-    group_budget = budget // group_size
-    groups = select_topk_indices(scores, group_budget)
-
-    # Expand groups into valid-token ranks, preserving -1 for invalid selections
-    offsets = torch.arange(group_size, device=scores.device)
-    indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
-
-    if indices.shape[-1] < budget:
-        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
-
-    # Optionally append the unfinished group outside the budget
-    if include_tail:
-        tail = complete_groups * group_size + offsets[:-1]
-        indices = torch.cat((indices, tail.masked_fill(tail >= query_counts, -1)), dim=-1)
-
-    # Convert ranks into KV indices
-    return (
-        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
-        - 1  # boundary
-        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
-    )
-
-
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
     x1 = x[..., : x.shape[-1] // 2]
@@ -279,7 +306,6 @@ class Qwen4TextQSAIndexer(nn.Module):
         self.index_n_heads = config.indexer_n_heads
         self.index_kv_heads = config.indexer_kv_heads
         self.index_head_dim = config.indexer_head_dim
-        self.token_budget = config.indexer_budget
         self.compress_ratio = config.indexer_compress_ratio
         self.index_qk_proj = nn.Linear(
             config.hidden_size,
@@ -288,6 +314,7 @@ class Qwen4TextQSAIndexer(nn.Module):
         )
         self.q_layernorm = Qwen4TextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
         self.k_layernorm = Qwen4TextRMSNorm(self.index_head_dim, eps=config.rms_norm_eps)
+        self.selector = Qwen4TextIndexerSelector(config)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -333,11 +360,7 @@ class Qwen4TextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
-        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
-
-        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size, **kwargs)
+        return self.selector(q, k, attention_mask, **kwargs)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
