@@ -546,11 +546,7 @@ def sdpa_mask(
         padding_mask, q_length, kv_length, q_offset, kv_offset, local_size
     ):
         return None
-    if (
-        allow_is_bidirectional_skip
-        and not isinstance(kv_offset, torch.Tensor)
-        and _ignore_bidirectional_mask_sdpa(padding_mask, kv_length, local_size)
-    ):
+    if allow_is_bidirectional_skip and _ignore_bidirectional_mask_sdpa(padding_mask, kv_length, local_size):
         return None
 
     # Potentially add the padding 2D mask
