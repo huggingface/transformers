@@ -88,9 +88,11 @@ RUN uv pip install --no-deps git+https://github.com/arcee-ai/mergekit.git
 # install GaLore with XPU support (https://github.com/jiaweizzhao/GaLore/pull/73)
 RUN uv pip install git+https://github.com/yao-matrix/GaLore.git@5e4cf1d3a7734f514a649cdd0df1e23409a85f63
 
+RUN uv pip install git+https://github.com/muellerzr/import-timer
+
 RUN uv pip install onnxscript onnxruntime --no-cache-dir
 
-RUN uv pip install --no-cache-dir apollo-torch optuna python-multipart evaluate clearml dvclive trackio wandb tuna torchsde pytest-datadir \
+RUN uv pip install --no-cache-dir apollo-torch optuna python-multipart evaluate clearml dvclive trackio wandb tuna torchsde pytest-datadir ftfy \
     nvidia-ml-py orjson pwinput pydantic-settings pyecharts "pyroaring<1.0.4" wrapt && \
     uv pip install --no-cache-dir --no-deps swanlab==0.10.6
 
