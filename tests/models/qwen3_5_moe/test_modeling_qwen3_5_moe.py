@@ -28,8 +28,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -72,7 +73,7 @@ class Qwen3_5MoeTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Qwen3_5MoeTextModelTest(CausalLMModelTest, unittest.TestCase):
+class Qwen3_5MoeTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3_5MoeTextModelTester
     config_class = Qwen3_5MoeTextConfig
 
