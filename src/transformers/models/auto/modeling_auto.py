@@ -558,6 +558,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("qwen4_text", "Qwen4TextModel"),
         ("qwen4_vision", "Qwen4VisionModel"),
         ("radio", "RadioModel"),
+        ("raon1_mini", "Raon1MiniModel"),
         ("recurrent_gemma", "RecurrentGemmaModel"),
         ("reformer", "ReformerModel"),
         ("regnet", "RegNetModel"),
@@ -989,6 +990,7 @@ MODEL_FOR_CAUSAL_LM_MAPPING_NAMES = OrderedDict(
         ("qwen4_moe", "Qwen4MoeForCausalLM"),  # VLM compatibility
         ("qwen4_moe_text", "Qwen4MoeForCausalLM"),
         ("qwen4_text", "Qwen4ForCausalLM"),
+        ("raon1_mini", "Raon1MiniForCausalLM"),
         ("recurrent_gemma", "RecurrentGemmaForCausalLM"),
         ("reformer", "ReformerModelWithLMHead"),
         ("rembert", "RemBertForCausalLM"),
