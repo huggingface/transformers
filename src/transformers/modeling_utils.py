@@ -3914,9 +3914,7 @@ class PreTrainedModel(
                         f"Expected `kernel_config` to be of type `KernelConfig` but got {type(kernel_config)}"
                     )
 
-                kernel_config = copy.deepcopy(kernel_config)
-                kernel_config.sanitize_kernel_mapping(self)
-                self.kernel_config = kernel_config
+                self.kernel_config = kernel_config.sanitize_kernel_mapping(self)
 
             # Save the mode it was kernelized with to allow rekernalization under special circumstances
             self._kernels_mode = (
@@ -4442,8 +4440,7 @@ class PreTrainedModel(
             # For remote kernels, we need to apply the context manager
             allow_all_kernels_context = [allow_all_hub_kernels()] if allow_all_kernels else []
             with ContextManagers(allow_all_kernels_context):
-                kernel_config = copy.copy(kernel_config)
-                register_kernel_replacements_and_fusions(cls, config, kernel_config, device_map)
+                kernel_config = register_kernel_replacements_and_fusions(cls, config, kernel_config, device_map)
 
         model_init_context = cls.get_init_context(dtype, is_quantized, _is_ds_init_called, allow_all_kernels, config)
 

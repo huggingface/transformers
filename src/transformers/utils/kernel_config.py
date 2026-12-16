@@ -12,8 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+from typing import TYPE_CHECKING
+
 from ..utils import PushToHubMixin
 from .import_utils import get_device_type
+
+
+if TYPE_CHECKING:
+    from kernels import Mode
 
 
 KERNELS_SUPPORTED_DEVICE_TYPES = ["cuda", "rocm", "xpu", "npu", "neuron", "tpu", "mps"]
@@ -130,7 +137,7 @@ class KernelConfig(PushToHubMixin):
             if hasattr(module, "kernel_layer_name"):
                 self.registered_layer_names[name] = module.kernel_layer_name
 
-    def sanitize_kernel_mapping(self, model):
+    def sanitize_kernel_mapping(self, model) -> "KernelConfig":
         """
         Validates the kernel_mapping to ensure that:
         1. Each layer_name in the mapping is registered in the model (i.e., the model contains a module with a matching kernel_layer_name).
@@ -145,6 +152,9 @@ class KernelConfig(PushToHubMixin):
 
         Args:
             model: The model instance whose modules are checked for registered kernel_layer_name attributes.
+
+        Returns:
+            A new configuration with the validated mapping and the model's registered layer names.
 
         Raises:
             ValueError: If a layer_name is not registered in the model, if a device is not supported,
@@ -192,15 +202,20 @@ class KernelConfig(PushToHubMixin):
             ...
         }
         """
-        self.store_registered_layer_names(model)
         # Validate that the kernel mapping is a dict
         if not isinstance(self.kernel_mapping, dict):
             raise ValueError(
                 f"Kernel mapping must be a dict of the following format: {MAPPING_FORMAT}, got: {type(self.kernel_mapping)}"
             )
 
-        for layer_name, kernel in self.kernel_mapping.items():
-            if layer_name not in self.registered_layer_names.values():
+        sanitized = KernelConfig(
+            copy.deepcopy(self.kernel_mapping),
+            use_local_kernel=self.use_local_kernel,
+            inherit_mapping=self.inherit_mapping,
+        )
+        sanitized.store_registered_layer_names(model)
+        for layer_name, kernel in sanitized.kernel_mapping.items():
+            if layer_name not in sanitized.registered_layer_names.values():
                 raise ValueError(
                     f"Layer {layer_name} is not registered in the model, please register it first using use_kernel_forward_from_hub"
                 )
@@ -249,7 +264,9 @@ class KernelConfig(PushToHubMixin):
             else:
                 raise ValueError(f"Kernel mapping must follow the format: {MAPPING_FORMAT}, got: {kernel}")
 
-    def create_compatible_mapping(self, model, compile=False):
+        return sanitized
+
+    def create_compatible_mapping(self, device: str, mode: "Mode") -> dict:
         """
         Transforms a simple kernel_mapping of the form:
             {
@@ -296,18 +313,13 @@ class KernelConfig(PushToHubMixin):
 
         that's compatible with the kernels library.
 
-        The device is inferred from the model's first parameter or its `device` attribute.
-        The Mode is inferred from the model's training state.
+        Args:
+            device: The device type to select kernels for, such as `"cuda"` or `"rocm"`.
+            mode: The kernels `Mode` to use, including any compilation flags.
+
+        Returns:
+            A mapping for this device and mode. The original `kernel_mapping` is unchanged.
         """
-        from kernels import Mode
-
-        mode = Mode.TRAINING if model.training else Mode.INFERENCE
-        if compile:
-            mode = mode | Mode.TORCH_COMPILE
-        self.kernel_mapping = self._get_compatible_mapping(infer_device(model), mode)
-
-    def _get_compatible_mapping(self, device, mode):
-        """Resolve the mapping for one kernelization without discarding other devices or modes."""
         compatible_mapping = {}
         for layer_name, kernel in self.kernel_mapping.items():
             # Skip conversion if already compatible with the kernels library.
@@ -315,10 +327,12 @@ class KernelConfig(PushToHubMixin):
                 compatible_mapping[layer_name] = kernel
                 continue
 
+            # Skip if there's no kernel repo for this device, or the device is not supported.
             repo = kernel.get(device) if isinstance(kernel, dict) else kernel
             if device not in KERNELS_SUPPORTED_DEVICE_TYPES or repo is None:
                 continue
 
+            # Extract version, revision and trust metadata if provided.
             repo_name, metadata = repo if isinstance(repo, tuple) else (repo, {"version": 1})
             if self.use_local_kernel:
                 add_to_mapping_local(layer_name, device, repo_name, mode, compatible_mapping)

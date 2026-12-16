@@ -36,13 +36,12 @@ from ..utils.import_utils import (
     is_torchdynamo_exporting,
     resolve_internal_import,
 )
-from ..utils.kernel_config import KERNELS_SUPPORTED_DEVICE_TYPES
+from ..utils.kernel_config import KERNELS_SUPPORTED_DEVICE_TYPES, KernelConfig
 
 
 if TYPE_CHECKING:
     from ..configuration_utils import PretrainedConfig
     from ..modeling_utils import PreTrainedModel
-    from ..utils.kernel_config import KernelConfig
 
 if is_torch_available():
     import torch
@@ -566,7 +565,7 @@ def kernelize(
     with keep_accelerate_hooks(model):
         if used_kernel_config is not None:
             inherit_mapping = not used_kernel_config.use_local_kernel and used_kernel_config.inherit_mapping
-            mapping = used_kernel_config._get_compatible_mapping(used_device, used_mode)
+            mapping = used_kernel_config.create_compatible_mapping(used_device, used_mode)
             with use_kernel_mapping(mapping, inherit_mapping=inherit_mapping):
                 _kernels_kernelize(model, device=used_device, mode=used_mode, use_fallback=KernelizeFallback.ALL)
         else:
@@ -726,22 +725,13 @@ def make_parent_class_for_kernel_fusion(
     return patched_cls
 
 
-def _kernel_repo_with_metadata(repo):
-    if isinstance(repo, tuple):
-        repo_str, metadata = repo
-        version = metadata.get("version")
-        trust_remote_code = metadata.get("trust_remote_code", False) or ALLOW_ALL_KERNELS
-        metadata = {"version": version} if version is not None else {"revision": metadata.get("revision")}
-        return repo_str, {**metadata, "trust_remote_code": trust_remote_code}
-    return repo, {"version": 1, "trust_remote_code": ALLOW_ALL_KERNELS}
-
-
 def register_kernel_replacements_and_fusions(
     cls: "type[PreTrainedModel]",
     config: "PretrainedConfig",
-    kernel_config: "KernelConfig",
+    kernel_config: KernelConfig,
     device_map: dict | str | None = None,
-) -> None:
+) -> KernelConfig:
+    """Register kernel layouts and fusions and return the model's kernel configuration."""
     if not hasattr(cls, "config_class") or not hasattr(cls.config_class, "model_type"):
         raise ValueError(f"Model {cls.__name__} has no config_class or model_type.")
     model_type = cls.config_class.model_type
@@ -761,14 +751,20 @@ def register_kernel_replacements_and_fusions(
         device = get_device_type()
 
     for layer_name, hub_repo in kernel_config.kernel_mapping.items():
-        if isinstance(hub_repo, dict):
-            final_repo = {backend: _kernel_repo_with_metadata(repo) for backend, repo in hub_repo.items()}
-            applicable_repo = final_repo.get(device)
-        elif isinstance(hub_repo, (str, tuple)):
-            final_repo = _kernel_repo_with_metadata(hub_repo)
-            applicable_repo = final_repo
-        else:
-            raise ValueError(f"Invalid hub repo {hub_repo!r} for layer {layer_name!r}")
+        # Preserve the trust setting for every backend, including later device changes.
+        repos = hub_repo if isinstance(hub_repo, dict) else {None: hub_repo}
+        normalized = {}
+        for backend, entry in repos.items():
+            if not isinstance(entry, (str, tuple)):
+                raise ValueError(f"Invalid hub repo {entry!r} for layer {layer_name!r}")
+            repo_str, metadata = entry if isinstance(entry, tuple) else (entry, {"version": 1})
+            version = metadata.get("version")
+            options = {"version": version} if version is not None else {"revision": metadata.get("revision")}
+            options["trust_remote_code"] = metadata.get("trust_remote_code", False) or ALLOW_ALL_KERNELS
+            normalized[backend] = (repo_str, options)
+
+        final_repo = normalized if isinstance(hub_repo, dict) else normalized[None]
+        applicable_repo = normalized.get(device) if isinstance(hub_repo, dict) else final_repo
 
         # Keep the mapping in case the model moves to a supported device later, although fusions (tuple keys)
         # can only be applied during model construction.
@@ -878,7 +874,9 @@ def register_kernel_replacements_and_fusions(
 
         new_mapping[kernel_cls.__name__] = final_repo
 
-    kernel_config.kernel_mapping = new_mapping
+    return KernelConfig(
+        new_mapping, use_local_kernel=kernel_config.use_local_kernel, inherit_mapping=kernel_config.inherit_mapping
+    )
 
 
 __all__ = [

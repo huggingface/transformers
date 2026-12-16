@@ -173,15 +173,15 @@ kernelize(model, mode=Mode.TRAINING | Mode.TORCH_COMPILE)
 [`KernelConfig`] customizes which kernels are used in a model.
 
 The `kernel_mapping` keys are names registered by the model. They can refer to a layer, such as `"RMSNorm"`, or a
-registered function, such as `"rotary_pos_emb"`. The `:` separator names a specific kernel entry inside the repository
-and maps it to that layer or function.
+registered function, such as `"rotary_pos_emb"`. Use `"repo_id:kernel_name"` to select a kernel from a Hub repository.
+To pin a version, pass a tuple containing that string and a [metadata dictionary](#kernel-metadata).
 
 ```py
 from transformers import AutoModelForCausalLM, KernelConfig
 
 kernel_config = KernelConfig(
     kernel_mapping={
-        "RMSNorm": "kernels-community/liger-kernels:LigerRMSNorm",
+        "RMSNorm": ("kernels-community/liger-kernels:LigerRMSNorm", {"version": 4}),
     }
 )
 model = AutoModelForCausalLM.from_pretrained(
@@ -189,25 +189,37 @@ model = AutoModelForCausalLM.from_pretrained(
     attn_implementation="kernels-community/flash-attn2",
     use_kernels=True,
     kernel_config=kernel_config,
-    device_map="auto"
+    device_map="auto",
 )
 ```
 
-Specify different kernel implementations for each device type.
+A repository string or tuple applies to all supported devices. To choose different kernels by device type, use a dictionary.
 
 ```py
-from transformers import KernelConfig
+from transformers import AutoModelForCausalLM, KernelConfig
 
 kernel_config = KernelConfig(
     kernel_mapping={
         "RMSNorm": {
-            "cuda": "kernels-community/liger-kernels:LigerRMSNorm",
-            "rocm": "kernels-community/liger-kernels:LigerRMSNorm",
-            "xpu": "kernels-community/rmsnorm:RMSNorm"
+            "cuda": ("kernels-community/liger-kernels:LigerRMSNorm", {"version": 4}),
+            "rocm": ("kernels-community/liger-kernels:LigerRMSNorm", {"version": 4}),
+            "xpu": "kernels-community/rmsnorm:RMSNorm",
         }
     }
 )
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen3-0.6B",
+    use_kernels=True,
+    kernel_config=kernel_config,
+    device_map="cpu",
+)
+
+model.to("cuda")
+model.set_use_kernels(True)
 ```
+
+Each time you enable kernels, Transformers selects the entries for the current device and mode. In this example,
+RMSNorm uses PyTorch on CPU and then switches to Liger RMSNorm on CUDA.
 
 ### Kernel metadata
 
@@ -218,16 +230,6 @@ Add a metadata dict to control which kernel build is loaded.
 | `version` | Major version of the kernel repository. `2` loads the latest build on the repository's `v2` branch. | `1` |
 | `revision` | Exact tag, branch, or commit to load instead of a version. | --- |
 | `trust_remote_code` | Allows a repository outside the trusted `kernels-community` organization. Loading a kernel runs code from that repository on your machine. | `False` |
-
-```py
-from transformers import KernelConfig
-
-kernel_config = KernelConfig(
-    kernel_mapping={
-        "RMSNorm": ("kernels-community/liger-kernels:LigerRMSNorm", {"version": 3}),
-    }
-)
-```
 
 Older branches of a kernel repository may not have builds for your PyTorch and CUDA versions. If a kernel fails to load, try a newer `version` before concluding your hardware is unsupported.
 
@@ -280,11 +282,14 @@ model = AutoModelForCausalLM.from_pretrained(
     "Qwen/Qwen3-0.6B",
     use_kernels=True,
     kernel_config=kernel_config,
-    device_map="auto",
+    device_map="cuda",
 )
 ```
 
 Fusion requires the kernel repo to provide a companion `KernelNameLayout` class alongside the `KernelName` class. See the [Writing kernels](./writing_kernels) guide for how to implement one.
+
+Load the model directly on the target device when using layer fusions or custom layouts. After loading,
+`model.set_use_kernels(True)` can replace `forward`, but it can't fuse layers or apply a custom layout.
 
 ## Local kernels
 
