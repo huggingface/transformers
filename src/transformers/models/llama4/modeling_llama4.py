@@ -1144,7 +1144,6 @@ class Llama4ForConditionalGeneration(Llama4PreTrainedModel, GenerationMixin):
     _tp_plan = {"lm_head": "colwise_gather_output"}
     base_model_prefix = "model"
     config: Llama4Config
-
     _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: Llama4Config):

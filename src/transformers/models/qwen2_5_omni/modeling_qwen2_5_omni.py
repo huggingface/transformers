@@ -1672,7 +1672,6 @@ class Qwen2_5OmniThinkerModel(Qwen2_5OmniPreTrainedModelForConditionalGeneration
     _keys_to_ignore_on_load_unexpected = [r"^talker", r"^token2wav"]
     _no_split_modules = ["Qwen2_5OmniAudioEncoder", "Qwen2_5OmniVisionEncoder"]
     _can_compile_fullgraph = True
-
     _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
 
     def __init__(self, config: Qwen2_5OmniThinkerConfig):

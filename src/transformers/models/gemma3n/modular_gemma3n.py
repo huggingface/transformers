@@ -2056,7 +2056,6 @@ class Gemma3nMultimodalEmbedder(nn.Module):
 )
 class Gemma3nModel(PaliGemmaModel):
     _supports_flash_attn = True  # no bidirectional mask over image tokens, unlike PaliGemma
-
     _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
     _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
 

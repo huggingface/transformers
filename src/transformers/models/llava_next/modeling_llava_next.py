@@ -228,7 +228,6 @@ class LlavaNextPreTrainedModel(PreTrainedModel):
 )
 class LlavaNextModel(LlavaNextPreTrainedModel):
     base_model_prefix = "model"
-
     _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: LlavaNextConfig):

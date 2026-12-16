@@ -608,7 +608,6 @@ class T5Gemma2TextEncoder(T5Gemma2PreTrainedModel):
 
 class T5Gemma2Encoder(T5Gemma2PreTrainedModel):
     config: T5Gemma2EncoderConfig
-
     _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(
@@ -946,7 +945,6 @@ class T5Gemma2ForConditionalGeneration(T5Gemma2PreTrainedModel, GenerationMixin)
     }
     _tp_plan = {"lm_head.out_proj": "colwise_gather_output"}
     _pp_plan = {"lm_head.out_proj": (["hidden_states"], ["logits"])}
-
     _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: T5Gemma2Config):

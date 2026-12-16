@@ -1047,7 +1047,6 @@ class InstructBlipVideoForConditionalGeneration(InstructBlipVideoPreTrainedModel
 
     _can_compile_fullgraph = True
     _keep_in_fp32_modules = ["query_tokens"]  # TODO @ArthurZucker I don't know why this is required for FP8
-
     _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
     _video_features_layout = "stacked"  # `pooler_output` of the deprecated `get_video_features`
 

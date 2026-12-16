@@ -1518,7 +1518,6 @@ class Blip2ForConditionalGeneration(Blip2PreTrainedModel, GenerationMixin):
     _can_compile_fullgraph = True
     _keep_in_fp32_modules = ["query_tokens", "qformer"]
     _supports_flash_attn = False  # because self.qformer does not support FA2
-
     _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: Blip2Config):

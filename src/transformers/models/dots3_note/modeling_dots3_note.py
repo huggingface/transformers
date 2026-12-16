@@ -1677,7 +1677,6 @@ class Dots3NoteModel(Dots3NotePreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
     input_modalities = ("image", "video", "audio", "text")
-
     _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
     _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
     config: Dots3NoteConfig

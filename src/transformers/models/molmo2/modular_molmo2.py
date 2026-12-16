@@ -1510,7 +1510,6 @@ class Molmo2Model(LlavaModel):
     config: Molmo2Config
 
     _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
-
     _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: Molmo2Config):

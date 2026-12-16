@@ -1919,7 +1919,6 @@ class Gemma3nModel(Gemma3nPreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
     _supports_flash_attn = True  # no bidirectional mask over image tokens, unlike PaliGemma
-
     _image_features_layout = "stacked"  # `pooler_output` of the deprecated `get_image_features`
     _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
 

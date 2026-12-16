@@ -780,7 +780,6 @@ class MiniMaxM3VLCausalLMOutputWithPast(AriaCausalLMOutputWithPast):
 @auto_docstring(custom_intro="MiniMax M3 VL backbone (vision + projector + text), without LM head.")
 class MiniMaxM3VLModel(LlavaModel):
     config: MiniMaxM3VLConfig
-
     _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
 
     def __init__(self, config: MiniMaxM3VLConfig):

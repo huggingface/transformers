@@ -989,7 +989,6 @@ class Dots3NoteVisionModel(Dots3NoteVisionPreTrainedModel, Qwen2VisionTransforme
 class Dots3NoteModel(Dots3NotePreTrainedModel, InklingModel):
     config: Dots3NoteConfig
     input_modalities = ("image", "video", "audio", "text")
-
     _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
     _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
 

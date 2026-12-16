@@ -933,9 +933,7 @@ class Gemma4UnifiedModel(Gemma4UnifiedPreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
     _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
-
     _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
-
     _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
 
     def __init__(self, config: Gemma4UnifiedConfig):

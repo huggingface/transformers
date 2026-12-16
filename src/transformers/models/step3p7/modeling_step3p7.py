@@ -927,7 +927,6 @@ class Step3p7ModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
 )
 class Step3p7Model(Step3p7PreTrainedModel):
     base_model_prefix = "model"
-
     _image_features_layout = "list"  # `pooler_output` of the deprecated `get_image_features`
     input_modalities = ("image", "text")
     config: Step3p7Config

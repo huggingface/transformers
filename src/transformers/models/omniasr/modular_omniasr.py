@@ -235,7 +235,6 @@ class OmniASRModel(VoxtralModel):
     config: OmniASRConfig
     main_input_name = "input_ids"
     input_modalities = ("audio", "text")
-
     _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
 
     def __init__(self, config: OmniASRConfig):

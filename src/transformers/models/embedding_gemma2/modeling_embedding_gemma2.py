@@ -640,7 +640,6 @@ class EmbeddingGemma2Model(EmbeddingGemma2PreTrainedModel):
     accepts_loss_kwargs = False
 
     _supports_flash_attn = True  # no bidirectional mask over image tokens, unlike Gemma4
-
     _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
     _audio_features_layout = "padded"  # `pooler_output` of the deprecated `get_audio_features`
     config: EmbeddingGemma2Config

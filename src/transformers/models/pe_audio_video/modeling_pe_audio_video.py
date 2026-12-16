@@ -743,7 +743,6 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
         r"audio_video_encoder\.embedder\.audio_encoder\.(?!rotary_emb)": r"audio_model\.audio_encoder\.(?!rotary_emb)",
         r"audio_video_encoder\.embedder\.video_encoder\.(?!rotary_emb|.*\.rope\.(?:pos_embed|bands))": r"video_model\.video_encoder\.(?!rotary_emb|.*\.rope\.(?:pos_embed|bands))",
     }
-
     _audio_features_layout = None  # contrastive, no deprecated alias
     _video_features_layout = None  # contrastive, no deprecated alias
 

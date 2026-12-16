@@ -1715,7 +1715,6 @@ class Inkling2Model(Inkling2PreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
     input_modalities = ("image", "text")
-
     _image_features_layout = "tuple"  # `pooler_output` of the deprecated `get_image_features`
     _audio_features_layout = "flat"  # `pooler_output` of the deprecated `get_audio_features`
 
