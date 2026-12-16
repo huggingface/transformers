@@ -34,6 +34,7 @@ from ...generation.test_utils import GenerationTesterMixin, assert_similar_gener
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -571,7 +572,7 @@ class T5GemmaModelTester:
 
 
 @require_torch
-class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             T5GemmaModel,

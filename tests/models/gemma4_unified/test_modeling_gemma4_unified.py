@@ -44,6 +44,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -98,7 +99,7 @@ class Gemma4UnifiedTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma4UnifiedTextModelTest(CausalLMModelTest, unittest.TestCase):
+class Gemma4UnifiedTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma4UnifiedTextModelTester
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = Gemma4UnifiedForCausalLM if is_torch_available() else None
