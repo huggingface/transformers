@@ -242,6 +242,13 @@ class HiggsAudioV2GenerationMixin(GenerationMixin):
         logits_processor.extend(parent_processors)
         return logits_processor
 
+    def _get_next_audio_frame_logits(self, outputs) -> torch.FloatTensor:
+        """
+        Returns the logits of the next audio frame, of shape `(batch_size, num_codebooks * codebook_size)`, from the
+        model outputs. Override when the model returns the audio logits under another key.
+        """
+        return outputs.logits[:, -1, :]
+
     def _get_next_audio_frame_scores(
         self,
         input_ids: torch.LongTensor,
@@ -385,7 +392,9 @@ class HiggsAudioV2GenerationMixin(GenerationMixin):
 
             # Copy is needed to avoid keeping a hanging ref to outputs.logits which may be very large for first iteration
             # (the clone itself is always small)
-            next_token_logits = outputs.logits[:, -1, :].to(copy=True, dtype=torch.float32, device=input_ids.device)
+            next_token_logits = self._get_next_audio_frame_logits(outputs).to(
+                copy=True, dtype=torch.float32, device=input_ids.device
+            )
 
             # ===========================
             # BELOW DIFFERENCES WITH GenerationMixin._sample()
