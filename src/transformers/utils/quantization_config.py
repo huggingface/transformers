@@ -1275,7 +1275,13 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         if ct_qconfig is None:
             return False
         for group in ct_qconfig.config_groups.values():
-            if (group.format or ct_qconfig.format) == "mxfp4-pack-quantized" and group.input_activations is not None:
+            activations = group.input_activations
+            if (
+                (group.format or ct_qconfig.format) == "mxfp4-pack-quantized"
+                and activations is not None
+                and activations.type == "float"
+                and activations.num_bits == 4
+            ):
                 return True
         return False
 

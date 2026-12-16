@@ -37,7 +37,13 @@ def _is_fp8_scheme(scheme) -> bool:
 
 def _is_mxfp4_scheme(scheme, default_format=None) -> bool:
     """Whether a compressed-tensors scheme is W4A4 MXFP4 (the only MXFP4 variant with a matmul kernel)."""
-    return (scheme.format or default_format) == "mxfp4-pack-quantized" and scheme.input_activations is not None
+    activations = scheme.input_activations
+    return (
+        (scheme.format or default_format) == "mxfp4-pack-quantized"
+        and activations is not None
+        and activations.type == "float"
+        and activations.num_bits == 4
+    )
 
 
 class CompressedTensorsHfQuantizer(HfQuantizer):
