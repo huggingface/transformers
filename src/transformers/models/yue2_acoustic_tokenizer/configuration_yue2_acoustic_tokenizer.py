@@ -68,8 +68,11 @@ class YuE2AcousticTokenizerEncoderConfig(PreTrainedConfig):
         if "in_channels" in kwargs:
             self.audio_channels = kwargs["in_channels"]
 
-        if "c_mults" in kwargs:
-            self.hidden_sizes = [kwargs["channels"] * multiplier for multiplier in [1, *kwargs["c_mults"]]]
+        if "channels" in kwargs or "c_mults" in kwargs:
+            channels = kwargs.get("channels", self.hidden_sizes[0])
+            c_mults = kwargs.get("c_mults", [size // self.hidden_sizes[0] for size in self.hidden_sizes[1:]])
+            self.hidden_sizes = [channels * multiplier for multiplier in [1, *c_mults]]
+        if "strides" in kwargs:
             self.downsampling_ratios = kwargs["strides"]
 
         self.hidden_sizes = list(self.hidden_sizes)
@@ -133,8 +136,11 @@ class YuE2AcousticTokenizerDecoderConfig(PreTrainedConfig):
         if "out_channels" in kwargs:
             self.audio_channels = kwargs["out_channels"]
 
-        if "c_mults" in kwargs:
-            self.hidden_sizes = [kwargs["channels"] * multiplier for multiplier in [1, *kwargs["c_mults"]]]
+        if "channels" in kwargs or "c_mults" in kwargs:
+            channels = kwargs.get("channels", self.hidden_sizes[0])
+            c_mults = kwargs.get("c_mults", [size // self.hidden_sizes[0] for size in self.hidden_sizes[1:]])
+            self.hidden_sizes = [channels * multiplier for multiplier in [1, *c_mults]]
+        if "strides" in kwargs:
             self.downsampling_ratios = kwargs["strides"]
 
         self.hidden_sizes = list(self.hidden_sizes)

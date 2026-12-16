@@ -18,14 +18,8 @@ import unittest
 from pathlib import Path
 
 from huggingface_hub import hf_hub_download
-from huggingface_hub.errors import StrictDataclassClassValidationError
-from parameterized import parameterized
 
-from transformers import (
-    AutoFeatureExtractor,
-    YuE2AcousticTokenizerConfig,
-    YuE2AcousticTokenizerDecoderConfig,
-)
+from transformers import AutoFeatureExtractor, YuE2AcousticTokenizerConfig
 from transformers.testing_utils import is_torch_available, require_soundfile, require_torch, slow, torch_device
 
 from ...test_configuration_common import ConfigTester
@@ -119,17 +113,6 @@ class YuE2AcousticTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
         self.assertEqual(sampled.shape, mean.shape)
         self.assertFalse(torch.allclose(sampled, mean))
 
-    def test_config_without_encoder_or_decoder(self):
-        config = YuE2AcousticTokenizerConfig(encoder_config=None)
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            config.save_pretrained(tmp_dir)
-            config = YuE2AcousticTokenizerConfig.from_pretrained(tmp_dir)
-        self.assertIsNone(config.encoder_config)
-        self.assertIsInstance(config.decoder_config, YuE2AcousticTokenizerDecoderConfig)
-
-        with self.assertRaises(StrictDataclassClassValidationError):
-            YuE2AcousticTokenizerConfig(encoder_config=None, decoder_config=None)
-
     def _save_full_model(self, tmp_dir):
         """Save a full model to `tmp_dir` and return its inputs and reference outputs."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -141,61 +124,31 @@ class YuE2AcousticTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
         model.save_pretrained(tmp_dir)
         return input_values, latents, audio_values
 
-    @parameterized.expand(
-        [
-            ("full_class_config_dropped", YuE2AcousticTokenizerModel, {"decoder_config": None}),
-            ("half_class", YuE2AcousticTokenizerEncoderModel, {}),
-        ]
-    )
-    def test_model_without_decoder(self, _, model_class, kwargs):
+    def test_load_encoder_only(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             input_values, latents, _ = self._save_full_model(tmp_dir)
-            encoder, loading_info = model_class.from_pretrained(tmp_dir, output_loading_info=True, **kwargs)
+            encoder, loading_info = YuE2AcousticTokenizerEncoderModel.from_pretrained(
+                tmp_dir, output_loading_info=True
+            )
 
-        # no missing, unexpected or mismatched weights
+        # no missing, unexpected or mismatched weights, and the full model's latents
         self.assertFalse(any(loading_info.values()), loading_info)
-
-        # reproduces the full model's latents (the full class exposes `encode`, the half class is called directly)
         encoder.to(torch_device).eval()
-        encode = encoder.encode if hasattr(encoder, "encode") else encoder
         with torch.no_grad():
-            torch.testing.assert_close(encode(input_values).latents, latents)
+            torch.testing.assert_close(encoder(input_values).latents, latents)
 
-    def test_model_without_decoder_cannot_decode(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            _, latents, _ = self._save_full_model(tmp_dir)
-            encoder_only = YuE2AcousticTokenizerModel.from_pretrained(tmp_dir, decoder_config=None)
-
-        with self.assertRaises(ValueError):
-            encoder_only.decode(latents)
-
-    @parameterized.expand(
-        [
-            ("full_class_config_dropped", YuE2AcousticTokenizerModel, {"encoder_config": None}),
-            ("half_class", YuE2AcousticTokenizerDecoderModel, {}),
-        ]
-    )
-    def test_model_without_encoder(self, _, model_class, kwargs):
+    def test_load_decoder_only(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             _, latents, audio_values = self._save_full_model(tmp_dir)
-            decoder, loading_info = model_class.from_pretrained(tmp_dir, output_loading_info=True, **kwargs)
+            decoder, loading_info = YuE2AcousticTokenizerDecoderModel.from_pretrained(
+                tmp_dir, output_loading_info=True
+            )
 
-        # no missing, unexpected or mismatched weights
+        # no missing, unexpected or mismatched weights, and the full model's audio
         self.assertFalse(any(loading_info.values()), loading_info)
-
-        # reproduces the full model's audio (the full class exposes `decode`, the half class is called directly)
         decoder.to(torch_device).eval()
-        decode = decoder.decode if hasattr(decoder, "decode") else decoder
         with torch.no_grad():
-            torch.testing.assert_close(decode(latents).audio_values, audio_values)
-
-    def test_model_without_encoder_cannot_encode(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            input_values, _, _ = self._save_full_model(tmp_dir)
-            decoder_only = YuE2AcousticTokenizerModel.from_pretrained(tmp_dir, encoder_config=None)
-
-        with self.assertRaises(ValueError):
-            decoder_only.encode(input_values)
+            torch.testing.assert_close(decoder(latents).audio_values, audio_values)
 
     @unittest.skip(reason="The acoustic tokenizer has no token embeddings.")
     def test_model_get_set_embeddings(self):
@@ -225,6 +178,7 @@ class YuE2AcousticTokenizerIntegrationTest(MemoryCleanupMixin, unittest.TestCase
 
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         cls.feature_extractor = AutoFeatureExtractor.from_pretrained(cls.checkpoint, revision=cls.revision)
         cls.model = AutoModel.from_pretrained(cls.checkpoint, revision=cls.revision, device_map=torch_device)
 

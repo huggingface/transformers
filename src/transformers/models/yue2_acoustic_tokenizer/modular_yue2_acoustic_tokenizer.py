@@ -19,6 +19,7 @@ import torch
 from torch import nn
 
 from ... import initialization as init
+from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_utils import PreTrainedAudioTokenizerBase, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple
@@ -75,7 +76,7 @@ class YuE2AcousticTokenizerResidualUnit(DacResidualUnit):
         self.snake2 = YuE2AcousticTokenizerSnakeBeta(dimension)
 
 
-class YuE2AcousticTokenizerEncoderBlock(DacEncoderBlock):
+class YuE2AcousticTokenizerEncoderBlock(DacEncoderBlock, GradientCheckpointingLayer):
     """Three residual units of growing dilation, then a strided convolution that downsamples by `stride`."""
 
     def __init__(self, in_channels: int, out_channels: int, stride: int):
@@ -89,7 +90,7 @@ class YuE2AcousticTokenizerEncoderBlock(DacEncoderBlock):
         )
 
 
-class YuE2AcousticTokenizerDecoderBlock(DacDecoderBlock):
+class YuE2AcousticTokenizerDecoderBlock(DacDecoderBlock, GradientCheckpointingLayer):
     """A transposed convolution that upsamples by `stride`, then three residual units of growing dilation."""
 
     def __init__(self, in_channels: int, out_channels: int, stride: int):
@@ -125,6 +126,7 @@ class YuE2AcousticTokenizerPreTrainedModel(PreTrainedModel):
     main_input_name = "input_values"
     input_modalities = "audio"
     _no_split_modules = ["YuE2AcousticTokenizerResidualUnit"]
+    supports_gradient_checkpointing = True
     _can_compile_fullgraph = True
 
     @torch.no_grad()
