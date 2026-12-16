@@ -31,6 +31,7 @@ from transformers import (
     AutoTokenizer,
     CohereAsrV2Config,
     CohereAsrV2ForConditionalGeneration,
+    FunAsrNanoForConditionalGeneration,
     ParakeetEncoderConfig,
     ParakeetForTDT,
     ParakeetTDTConfig,
@@ -60,6 +61,8 @@ from .test_pipelines_common import ANY
 
 if is_torch_available():
     import torch
+
+    from ..models.fun_asr_nano.test_modeling_fun_asr_nano import FunAsrNanoModelTester
 
 
 @is_pipeline_test
@@ -567,6 +570,36 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
             _ = speech_recognizer(np.zeros(16000, dtype=np.float32))
         self.assertEqual(generate.call_args.kwargs["max_new_tokens"], 3)
         self.assertNotIn("num_beams", generate.call_args.kwargs)
+
+    @require_torch
+    @require_torchaudio
+    @require_librosa
+    def test_fun_asr_nano_transcribes_without_echoing_the_prompt(self):
+        processor = AutoProcessor.from_pretrained("FunAudioLLM/Fun-ASR-Nano-2512-hf")
+        config = FunAsrNanoModelTester(
+            self,
+            vocab_size=len(processor.tokenizer),
+            audio_token_id=processor.audio_token_id,
+            num_stacked_frames=processor.feature_extractor.num_frames_lfr,
+        ).get_config()
+        model = FunAsrNanoForConditionalGeneration(config).eval()
+        recognizer = pipeline(
+            "automatic-speech-recognition",
+            model=model,
+            processor=processor,
+            tokenizer=processor.tokenizer,
+            feature_extractor=processor.feature_extractor,
+            device="cpu",
+        )
+
+        audio = [np.zeros(3200, dtype=np.float32), np.zeros(6400, dtype=np.float32)]
+        inputs = processor.apply_transcription_request(audio, processor_kwargs={"text_kwargs": {"padding": True}})
+        tokens = model.generate(**inputs, max_new_tokens=2)
+        expected = processor.batch_decode(tokens[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)
+
+        recordings = [{"raw": torch.from_numpy(waveform), "sampling_rate": 16000} for waveform in audio]
+        outputs = recognizer(recordings, batch_size=2, max_new_tokens=2)
+        self.assertEqual(outputs, [{"text": text} for text in expected])
 
     def _get_tiny_cohere_asr_v2(self):
         processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-processor-cohere-transcribe-2.0")
