@@ -758,10 +758,12 @@ def register_kernel_replacements_and_fusions(
             if not isinstance(entry, (str, tuple)):
                 raise ValueError(f"Invalid hub repo {entry!r} for layer {layer_name!r}")
             repo_str, metadata = entry if isinstance(entry, tuple) else (entry, {"version": 1})
-            version = metadata.get("version")
-            options = {"version": version} if version is not None else {"revision": metadata.get("revision")}
-            options["trust_remote_code"] = metadata.get("trust_remote_code", False) or ALLOW_ALL_KERNELS
-            normalized[backend] = (repo_str, options)
+            metadata = {
+                "version": metadata.get("version"),
+                "revision": metadata.get("revision"),
+                "trust_remote_code": metadata.get("trust_remote_code", False) or ALLOW_ALL_KERNELS,
+            }
+            normalized[backend] = (repo_str, metadata)
 
         final_repo = normalized if isinstance(hub_repo, dict) else normalized[None]
         applicable_repo = normalized.get(device) if isinstance(hub_repo, dict) else final_repo
