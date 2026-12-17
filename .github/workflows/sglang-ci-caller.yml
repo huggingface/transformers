@@ -236,6 +236,7 @@ jobs:
                   pass
           CONFTEST
 
+      # TODO (ydshieh): remove this temporary patch once the issue mentioned in PR #52212 is resolved
       - name: Allow SGLang's DeepseekVLV2Config registration
         # SGLang registers its own `DeepseekVLV2Config` (model_type "deepseek-ocr") to `AutoProcessor` at import time.
         # Since transformers has a native `DeepseekVLV2Config` (#51020), `register` raises on the class name clash and
