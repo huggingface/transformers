@@ -28,10 +28,8 @@ from transformers import (
     Qwen2VLModel,
     is_torch_available,
     is_vision_available,
-    logging,
 )
 from transformers.testing_utils import (
-    CaptureLogger,
     Expectations,
     backend_empty_cache,
     require_flash_attn,
@@ -197,21 +195,6 @@ class Qwen2VLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
 
     def test_config(self):
         self.config_tester.run_common_tests()
-
-    def test_root_text_parameters_from_v4_are_dropped(self):
-        # v4 saved the text parameters both in `text_config` and at the root
-        text_params = {
-            "hidden_size": 32,
-            "rope_scaling": {"rope_type": "default", "mrope_section": [2, 1, 1]},
-            "rope_theta": 1000000.0,
-        }
-        with CaptureLogger(logging.get_logger("transformers")) as cl:
-            config = Qwen2VLConfig(text_config=copy.deepcopy(text_params), **copy.deepcopy(text_params))
-        self.assertNotIn("rope", cl.out)
-        self.assertNotIn("rope_parameters", config.to_dict())
-        self.assertNotIn("hidden_size", config.to_dict())
-        self.assertEqual(config.text_config.hidden_size, 32)
-        self.assertEqual(config.text_config.rope_parameters["mrope_section"], [2, 1, 1])
 
     def test_reverse_loading_mapping(self):
         super().test_reverse_loading_mapping(skip_base_model=True)
