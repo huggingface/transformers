@@ -177,6 +177,7 @@ from .utils import (
     is_torch_musa_available,
     is_torch_npu_available,
     is_torch_xla_available,
+    is_torch_xpu_available,
     logging,
 )
 from .utils.import_utils import requires
@@ -3088,7 +3089,7 @@ class Trainer:
                     )
 
                 del losses, logits, labels, inputs
-                torch.cuda.empty_cache()
+                clear_device_cache()
 
             # Gather all tensors and put them back on the CPU if we have done enough accumulation steps.
             elif args.eval_accumulation_steps is not None and (step + 1) % args.eval_accumulation_steps == 0:
@@ -3098,7 +3099,7 @@ class Trainer:
                 all_inputs.to_cpu_and_numpy()
 
                 del losses, logits, labels, inputs
-                torch.cuda.empty_cache()
+                clear_device_cache()
 
         # After all calls to `.gather_function`, reset to `gather_for_metrics`:
         self.gather_function = self.accelerator.gather_for_metrics
@@ -3557,6 +3558,12 @@ class Trainer:
             else:
                 rng_states["musa"] = torch.musa.get_rng_state()
 
+        if is_torch_xpu_available():
+            if self.args.parallel_mode == ParallelMode.DISTRIBUTED:
+                rng_states["xpu"] = torch.xpu.random.get_rng_state_all()
+            else:
+                rng_states["xpu"] = torch.xpu.random.get_rng_state()
+
         # A process can arrive here before the process 0 has a chance to save the model, in which case output_dir may
         # not yet exist.
         os.makedirs(output_dir, exist_ok=True)
@@ -3938,6 +3945,8 @@ class Trainer:
             set_rng_state_for_device("MLU", torch.mlu, checkpoint_rng_state, is_distributed)
         if is_torch_musa_available():
             set_rng_state_for_device("MUSA", torch.musa, checkpoint_rng_state, is_distributed)
+        if is_torch_xpu_available():
+            set_rng_state_for_device("XPU", torch.xpu, checkpoint_rng_state, is_distributed)
 
     def _load_optimizer_and_scheduler(self, checkpoint: str | None) -> None:
         """If optimizer and scheduler states exist, load them."""

@@ -678,7 +678,7 @@ class TrainerAutoBatchSizeTest(TestCasePlus, TrainerIntegrationCommon):
             return Trainer(model, args, train_dataset=train_dataset, callbacks=[MockCudaOOMCallback()])
 
         # Without the finder, the OOM reaches the user
-        with self.assertRaisesRegex(RuntimeError, "CUDA out of memory"):
+        with self.assertRaisesRegex(RuntimeError, "Device out of memory"):
             make_trainer(auto_find_batch_size=False).train()
 
         # With it, training shrinks the batch size until it fits
@@ -732,7 +732,7 @@ class TrainerAutoBatchSizeTest(TestCasePlus, TrainerIntegrationCommon):
         # An eval OOM must not be caught by the batch size finder, which only shrinks the train batch size
         class MockEvalOOMCallback(TrainerCallback):
             def on_evaluate(self, args, state, control, **kwargs):
-                raise RuntimeError("CUDA out of memory.")
+                raise RuntimeError("Device out of memory.")
 
         train_dataset = RegressionDataset(length=128)
         eval_dataset = RegressionDataset(length=16)

@@ -861,7 +861,7 @@ class TrainerBatchSizeFinderTest(unittest.TestCase):
             nonlocal batch_sizes
             batch_sizes.append(batch_size)
             if batch_size > 16:
-                raise RuntimeError("CUDA out of memory.")
+                raise RuntimeError("Device out of memory.")
 
         mock_training_loop_function()
         self.assertEqual(batch_sizes, [64, 57, 51, 45, 40, 36, 32, 28, 25, 22, 19, 17, 15])
@@ -882,11 +882,11 @@ class TrainerBatchSizeFinderTest(unittest.TestCase):
     def test_executable_batch_size_with_error(self):
         @find_executable_batch_size(starting_batch_size=64, auto_find_batch_size=False)
         def mock_training_loop_function(batch_size):
-            raise RuntimeError("CUDA out of memory.")
+            raise RuntimeError("Device out of memory.")
 
         with self.assertRaises(RuntimeError) as cm:
             mock_training_loop_function()
-            self.assertEqual("CUDA out of memory", cm.args[0])
+            self.assertEqual("Device out of memory", cm.args[0])
 
 
 # ---------------------------------------------------------------------------

@@ -20,7 +20,13 @@ import pytest
 from parameterized import parameterized
 
 from transformers import AutoTokenizer, MambaConfig, is_torch_available
-from transformers.testing_utils import require_torch, require_torch_greater_or_equal, slow, torch_device
+from transformers.testing_utils import (
+    backend_empty_cache,
+    require_torch,
+    require_torch_greater_or_equal,
+    slow,
+    torch_device,
+)
 
 from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
@@ -499,7 +505,7 @@ class MambaIntegrationTests(unittest.TestCase):
         expected_text = self.tokenizer.decode(output[0].tolist())
 
         torch._dynamo.reset()
-        torch.cuda.empty_cache()
+        backend_empty_cache(torch_device)
 
         # Opt-in: use_associative_scan=True → compiled associative scan
         model = MambaForCausalLM.from_pretrained(

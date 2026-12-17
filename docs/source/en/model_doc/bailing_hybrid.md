@@ -47,9 +47,10 @@ output = model.generate(**inputs, max_new_tokens=128)
 print(tokenizer.decode(output[0][inputs.input_ids.shape[1] :], skip_special_tokens=True))
 ```
 
-The KDA layers include a pure PyTorch fallback. If `flash-linear-attention` and `causal-conv1d` are installed, their
-optimized kernels are used automatically on CUDA. Installing `kernels` and passing `use_kernels=True` to
-`from_pretrained` can enable compatible Hub kernels when available.
+The KDA layers include a pure PyTorch fallback. If the `flash-linear-attention` package is installed, its optimized
+kernels are used automatically on CUDA and XPU. The `causal-conv1d` package is used automatically on CUDA only.
+Installing `kernels` enables compatible Hub kernels when available,
+including the KDA and causal conv1d kernels on both CUDA and XPU.
 
 ## BailingHybridConfig
 

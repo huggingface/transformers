@@ -405,7 +405,8 @@ num_warmup = 5
 batch_size = 4
 
 processor = AutoProcessor.from_pretrained(model_id)
-model = AutoModelForTokenClassification.from_pretrained(model_id, dtype=torch.bfloat16).to("cuda")
+device = torch.accelerator.current_accelerator()
+model = AutoModelForTokenClassification.from_pretrained(model_id, dtype=torch.bfloat16).to(device)
 
 # Prepare a batch of 4 samples
 audio_url = "https://huggingface.co/datasets/bezzam/audio_samples/resolve/main/librispeech_mr_quilter.wav"
@@ -442,7 +443,8 @@ num_warmup = 3
 max_new_tokens = 256
 
 processor = AutoProcessor.from_pretrained(model_id)
-model = AutoModelForMultimodalLM.from_pretrained(model_id, dtype=torch.bfloat16).to("cuda").eval()
+device = torch.accelerator.current_accelerator()
+model = AutoModelForMultimodalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(device).eval()
 
 audio_url = "https://huggingface.co/datasets/bezzam/audio_samples/resolve/main/librispeech_mr_quilter.wav"
 inputs = processor.apply_transcription_request(
@@ -458,7 +460,7 @@ with torch.inference_mode():
             **inputs, max_new_tokens=max_new_tokens, do_sample=False,
             cache_implementation="static", compile_config=compile_config,
         )
-torch.cuda.synchronize()
+torch.accelerator.synchronize()
 
 # Apply model
 with torch.inference_mode():

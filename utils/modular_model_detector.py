@@ -382,7 +382,7 @@ class CodeSimilarityAnalyzer:
         encoded = {key: value.to(self.device) for key, value in encoded.items()}
         with (
             torch.autocast(device_type=self.device.type, dtype=self.dtype)
-            if self.device.type == "cuda"
+            if self.device.type != "cpu"
             else torch.no_grad()
         ):
             output = self.model(**encoded)
@@ -410,8 +410,8 @@ class CodeSimilarityAnalyzer:
         output = []
         for i in tqdm(range(0, len(texts), BATCH_SIZE), desc="encode", leave=False):
             output.append(self._encode_batch(texts[i : i + BATCH_SIZE]))
-            if self.device.type == "cuda":
-                torch.cuda.empty_cache()
+            if self.device.type != "cpu":
+                torch.accelerator.empty_cache()
         return np.vstack(output) if output else np.zeros((0, 0), dtype="float32")
 
     # ---------- build & search ----------

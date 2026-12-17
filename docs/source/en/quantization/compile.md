@@ -38,7 +38,7 @@ model_id = "Qwen/Qwen3-0.6B"
 model = AutoModelForCausalLM.from_pretrained(
     model_id,
     quantization_config=TorchAoConfig(quant_type=Int8WeightOnlyConfig()),
-    device_map="cuda",
+    device_map="auto",
 )
 tokenizer = AutoTokenizer.from_pretrained(model_id)
 

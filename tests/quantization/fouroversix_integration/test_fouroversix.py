@@ -127,7 +127,7 @@ class FourOverSixBaseTest(unittest.TestCase):
         Simple test that checks if the quantized model is working properly with multiple accelerators.
         Set CUDA_VISIBLE_DEVICES=0,1 if you have more than 2 CUDA GPUs.
         """
-        input_ids = self.tokenizer(self.input_text, return_tensors="pt").to("cuda:0")
+        input_ids = self.tokenizer(self.input_text, return_tensors="pt").to(torch_device)
 
         quantized_model = AutoModelForCausalLM.from_pretrained(
             self.model_name,

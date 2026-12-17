@@ -189,7 +189,7 @@ model = AutoModelForCausalLM.from_pretrained(
     attn_implementation="kernels-community/flash-attn2",
     use_kernels=True,
     kernel_config=kernel_config,
-    device_map="auto"
+    device_map="auto",
 )
 ```
 
@@ -203,7 +203,7 @@ kernel_config = KernelConfig(
         "RMSNorm": {
             "cuda": "kernels-community/liger-kernels:LigerRMSNorm",
             "rocm": "kernels-community/liger-kernels:LigerRMSNorm",
-            "xpu": "kernels-community/rmsnorm:RMSNorm"
+            "xpu": "kernels-community/rmsnorm:RMSNorm",
         }
     }
 )
@@ -334,7 +334,7 @@ pip install -U "transformers[kernels]"
 If specific kernels fail to load, try the following.
 
 - Check your hardware compatibility with the kernel requirements.
-- Verify your CUDA/ROCm/Metal drivers are up to date.
+- Verify your CUDA/ROCm/XPU/Metal drivers are up to date.
 - Consult the kernel repository documentation for known issues.
 
 ### Device compatibility

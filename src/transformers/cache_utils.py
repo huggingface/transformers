@@ -1825,10 +1825,17 @@ class Cache:
 
         if self.offloading:
             # Wait for the stream to finish if needed, and start prefetching the next layer
-            torch.cuda.default_stream(key_states.device).wait_stream(self.prefetch_stream)
+            device = key_states.device
+            # `torch.accelerator` has no `default_stream` API, so only CUDA can target the default stream explicitly
+            default_stream = (
+                torch.cuda.default_stream(device)
+                if device.type == "cuda"
+                else torch.accelerator.current_stream(device)
+            )
+            default_stream.wait_stream(self.prefetch_stream)
             # The prefetch must also wait for the default stream: the offloading copies to cpu are not finished yet,
             # and the previously prefetched tensors may still be read there before their memory is reused
-            self.prefetch_stream.wait_stream(torch.cuda.default_stream(key_states.device))
+            self.prefetch_stream.wait_stream(default_stream)
             self.prefetch(layer_idx + 1, self.only_non_sliding)
 
         keys, values = self.layers[layer_idx].update(key_states, value_states, *args, **kwargs)

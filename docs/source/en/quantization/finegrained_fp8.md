@@ -50,7 +50,7 @@ quantization_config = FineGrainedFP8Config()
 model = AutoModelForCausalLM.from_pretrained(
     "Qwen/Qwen3-8B",
     quantization_config=quantization_config,
-    device_map="cuda",
+    device_map="auto",
 )
 ```
 
@@ -73,7 +73,7 @@ Checkpoints quantized with Fine-grained FP8 carry their quantization config, so 
 ```py
 from transformers import AutoModelForCausalLM
 
-model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-8B-FP8", device_map="cuda")
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-8B-FP8", device_map="auto")
 ```
 
 Fine-grained FP8 also loads MXFP8 checkpoints, whose config sets `quant_method="mxfp8"`. MXFP8 stores FP8 weights with one power-of-two scale, saved as a byte, per block of 32 weights.

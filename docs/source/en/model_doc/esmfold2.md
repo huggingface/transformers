@@ -83,7 +83,7 @@ import torch
 from transformers import EsmFold2Model
 
 model = EsmFold2Model.from_pretrained(
-    "biohub/ESMFold2", dtype=torch.bfloat16, device_map="cuda", use_kernels=True
+    "biohub/ESMFold2", dtype=torch.bfloat16, device_map="auto", use_kernels=True
 )
 
 pdb_string = model.infer_protein_as_pdb("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ")

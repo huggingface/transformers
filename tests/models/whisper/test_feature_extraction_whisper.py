@@ -26,6 +26,7 @@ from transformers.testing_utils import (
     check_json_file_has_correct_format,
     require_torch,
     require_torch_accelerator,
+    torch_device,
 )
 from transformers.utils.import_utils import is_torch_available
 
@@ -391,7 +392,7 @@ class WhisperFeatureExtractionTest(SequenceFeatureExtractionTestMixin, unittest.
         )
         # fmt: on
 
-        with torch.device("cuda"):
+        with torch.device(torch_device):
             input_speech = self._load_datasamples(3)
             feature_extractor = WhisperFeatureExtractor()
             input_features = feature_extractor(input_speech, return_tensors="pt").input_features
