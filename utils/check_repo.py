@@ -500,6 +500,7 @@ MODEL_TYPE_TO_DOC_MAPPING = OrderedDict(
         ("inkling2_vision", "inkling2"),
         ("inkling2_loop_text", "inkling2_loop"),
         ("nemo_speechlm", "nemotron3_5_transcribe"),
+        ("yue2_vae", "yue2_acoustic_tokenizer"),
     ]
 )
 
@@ -607,6 +608,8 @@ def get_model_modules() -> list[str]:
     _ignore_modules = [
         "modeling_auto",
         "modeling_encoder_decoder",
+        "modeling_kolibri1",
+        "modeling_kolibri1_1",
         "modeling_marian",
         "modeling_retribert",
         "modeling_speech_encoder_decoder",

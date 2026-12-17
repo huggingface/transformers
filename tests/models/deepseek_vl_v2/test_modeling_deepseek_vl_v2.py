@@ -64,9 +64,9 @@ class DeepseekVLV2VisionText2TextModelTester(VLMModelTester):
         "first_k_dense_replace": 1,
         "q_lora_rank": None,
         "kv_lora_rank": 16,
-        "qk_nope_head_dim": 8,
-        "qk_rope_head_dim": 8,
-        "v_head_dim": 16,
+        "qk_nope_head_dim": 16,
+        "qk_rope_head_dim": 16,
+        "v_head_dim": 32,
         "vision_hidden_act": "gelu_pytorch_tanh",
         "vision_use_head": False,
     }

@@ -72,7 +72,7 @@ class AXK2Config(DeepseekV32Config):
     index_n_heads (`int`, *optional*, defaults to 16):
         Number of heads for the indexer projections (DSA).
     gated_norm_rank (`int`, *optional*, defaults to 16):
-        Bottleneck rank for the low-rank input-dependent gate used by `AXK2GatedRMSNorm`. The gate wraps
+        Bottleneck rank for the low-rank input-dependent gate used by `AXK2RMSNormGated`. The gate wraps
         `input_layernorm` on every layer and `post_attention_layernorm` on MoE layers.
 
     ```python
@@ -189,7 +189,7 @@ class AXK2GateMLP(CLIPMLP):
         self.fc2 = nn.Linear(config.gated_norm_rank, config.hidden_size, bias=False)
 
 
-class AXK2GatedRMSNorm(nn.Module):
+class AXK2RMSNormGated(nn.Module):
     """RMSNorm followed by a low-rank input-dependent sigmoid gate (Megatron `GatedNormWrapper`):
 
     y = RMSNorm(x)
@@ -279,6 +279,7 @@ class AXK2Attention(DeepseekV32Attention):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = False  # DSA attention always expands the latents for now
         # Unlike DeepseekV3.2, this model does not use q_b_proj
         self.q_a_proj = nn.Linear(self.hidden_size, self.q_lora_rank, bias=config.attention_bias)
         self.q_a_layernorm = AXK2RMSNorm(self.q_lora_rank)
@@ -347,7 +348,7 @@ class AXK2Attention(DeepseekV32Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         # The indexer handles padding and causality; no dense causal mask is needed.
         topk_indices = self.indexer(
@@ -391,9 +392,9 @@ class AXK2Attention(DeepseekV32Attention):
 class AXK2DecoderLayer(DeepseekV32DecoderLayer):
     def __init__(self, config: AXK2Config, layer_idx: int):
         super().__init__(config, layer_idx)
-        self.input_layernorm = AXK2GatedRMSNorm(config)
+        self.input_layernorm = AXK2RMSNormGated(config)
         self.post_attention_layernorm = (
-            AXK2GatedRMSNorm(config)
+            AXK2RMSNormGated(config)
             if config.mlp_layer_types[layer_idx] == "sparse"
             else AXK2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         )
