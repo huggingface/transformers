@@ -1499,6 +1499,8 @@
         title: LLaVA-OneVision-1.5
       - local: model_doc/lxmert
         title: LXMERT
+      - local: model_doc/magma
+        title: Magma
       - local: model_doc/matcha
         title: MatCha
       - local: model_doc/metaclip_2
