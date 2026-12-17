@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+import cv2
+import numpy as np
 import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import load_file
@@ -47,6 +49,29 @@ class CZURDocModel(PreTrainedModel):
         prediction = self.geometry(pixel_values.float())
         return CZURDocOutput(last_hidden_state=prediction["grid_small"])
 
+    @staticmethod
+    @torch.inference_mode()
+    def _detect_quad(detector, source):
+        result = detector.predict(source=source[..., ::-1].copy())[0]
+        h, w = source.shape[:2]
+        candidates = []
+        if result.boxes is not None and result.keypoints is not None:
+            for points, score in zip(result.keypoints.data.cpu().numpy(), result.boxes.conf.cpu().numpy()):
+                corners = points[:4, :2].astype(np.float32)
+                if corners.shape != (4, 2) or not np.isfinite(corners).all() or score < 0.5:
+                    continue
+                if not cv2.isContourConvex(corners) or cv2.contourArea(corners) < w * h * 0.02:
+                    continue
+                if (
+                    corners[:, 0].min() < -0.25 * w
+                    or corners[:, 0].max() > 1.25 * w
+                    or corners[:, 1].min() < -0.25 * h
+                    or corners[:, 1].max() > 1.25 * h
+                ):
+                    continue
+                candidates.append((float(score), corners))
+        return max(candidates, key=lambda item: item[0]) if candidates else (None, None)
+
     @torch.inference_mode()
     def predict(
         self,
@@ -68,14 +93,27 @@ class CZURDocModel(PreTrainedModel):
         if crop and document_corners is None and self.detector is None:
             raise ValueError("This model has no detector; pass document_corners or set crop=False")
         processor = CZURDocImageProcessor(blur_uv=self.config.blur_uv)
+        if not isinstance(images, (list, tuple)):
+            images = [images]
+        detection_scores = [None] * len(images)
+        if crop and document_corners is None:
+            detected_corners = []
+            for image in images:
+                source = processor._rgb_array(image)
+                confidence, corners = self._detect_quad(self.detector, source)
+                detection_scores[len(detected_corners)] = confidence
+                detected_corners.append(corners)
+            document_corners = detected_corners
         inputs = processor.preprocess(
             images,
-            detector=self.detector,
             document_corners=document_corners,
             crop=crop,
             on_no_document=on_no_document,
             return_tensors="pt",
         )
+        for metadata, confidence in zip(inputs["crop_metadata"], detection_scores):
+            if confidence is not None:
+                metadata["confidence"] = confidence
         geometry_outputs = self.forward(inputs["pixel_values"].to(self.device))
         metadata = inputs["crop_metadata"]
         images_out = None

@@ -51,34 +51,22 @@ and saves the cropped and dewarped image.
 import torch
 from PIL import Image
 
-from transformers.models.czur_doc import CZURDocImageProcessor, CZURDocModel
+from transformers.models.czur_doc import CZURDocModel
 
 model = CZURDocModel.from_czur_pretrained(
     "CZUR-Research/czur_doc_small",
     device="cpu",  # Use "cuda" to run the networks on a GPU.
 )
-image_processor = CZURDocImageProcessor(blur_uv=model.config.blur_uv)
-
 image = Image.open("data/document.jpg")
-inputs = image_processor(images=image, detector=model.detector, return_tensors="pt")
-
-with torch.inference_mode():
-    outputs = model(pixel_values=inputs["pixel_values"].to(model.device))
-
-results = image_processor.post_process_document_rectification(
-    outputs.last_hidden_state,
-    inputs["original_images"],
-    inputs["crop_metadata"],
-    max_side=3000,
-    fill="white",
-)
+outputs = model.predict(image, max_side=3000, fill="white")
+results = outputs.images
 Image.fromarray(results[0]["images"]).save("rectified.png")
 ```
 
-Only `pixel_values` is passed to the model and moved to its device. Original
-images and crop metadata remain on the CPU for postprocessing. The model input
-is RGB float data resized to 512 × 512. The result is an RGB `uint8` NumPy array
-with shape `(height, width, 3)`, ready for `Image.fromarray()`.
+The model moves its `pixel_values` input to its device while original images
+and crop metadata remain on the CPU for postprocessing. The model input is RGB
+float data resized to 512 × 512. The result is an RGB `uint8` NumPy array with
+shape `(height, width, 3)`, ready for `Image.fromarray()`.
 
 The output preserves the detected crop's aspect ratio. `max_side` limits its
 longest side without upscaling; omit it to use the crop's full dimensions.
@@ -87,31 +75,20 @@ longest side without upscaling; omit it to use the crop's full dimensions.
 
 ### Batched inference
 
-Pass a list of images to the image processor. Each image is cropped separately,
-then the resized inputs are stacked for Stage1 inference. Final images can have
-different sizes.
+Pass a list of images to `model.predict`. Each image is detected and cropped
+separately, then the resized inputs are stacked for Stage1 inference. Final
+images can have different sizes.
 
 ```python
 import torch
 from PIL import Image
 
-from transformers.models.czur_doc import CZURDocImageProcessor, CZURDocModel
+from transformers.models.czur_doc import CZURDocModel
 
 model = CZURDocModel.from_czur_pretrained("CZUR-Research/czur_doc_small", device="cpu")
-image_processor = CZURDocImageProcessor(blur_uv=model.config.blur_uv)
-
 images = [Image.open("data/document.jpg"), Image.open("data/magazine.jpg")]
-inputs = image_processor(images=images, detector=model.detector, return_tensors="pt")
-
-with torch.inference_mode():
-    outputs = model(pixel_values=inputs["pixel_values"].to(model.device))
-
-results = image_processor.post_process_document_rectification(
-    outputs.last_hidden_state,
-    inputs["original_images"],
-    inputs["crop_metadata"],
-    max_side=3000,
-)
+outputs = model.predict(images, max_side=3000)
+results = outputs.images
 for index, result in enumerate(results):
     Image.fromarray(result["images"]).save(f"rectified_{index}.png")
 ```
@@ -119,8 +96,8 @@ for index, result in enumerate(results):
 ### Crop and loading options
 
 By default, images without a reliable document detection retain their full
-source extent before dewarping. Pass `on_no_document="error"` to the image
-processor to raise an exception instead.
+source extent before dewarping. Pass `on_no_document="error"` to
+`model.predict` to raise an exception instead.
 
 To dewarp an image without corner detection, load the model with `crop=False`
 and call the image processor with `crop=False`. This also omits the crop weight

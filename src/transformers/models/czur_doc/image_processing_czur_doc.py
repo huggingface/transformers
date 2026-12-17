@@ -1383,10 +1383,10 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
 
 
 class CZURDocImageProcessor(BaseImageProcessor):
-    """RGB input -> detected perspective crop -> 512x512 RGB float model input.
+    """RGB input -> perspective crop -> 512x512 RGB float model input.
 
-    Pass ``detector=model.detector`` to perform automatic cropping, or supply
-    ``document_corners`` in source pixels, one (4,2) array per image.
+    Supply ``document_corners`` in source pixels, one (4,2) array per image.
+    Automatic corner detection is orchestrated by :meth:`CZURDocModel.predict`.
     Postprocessing samples original RGB images directly using the predicted UV.
     """
 
@@ -1412,33 +1412,10 @@ class CZURDocImageProcessor(BaseImageProcessor):
             raise ValueError("Array/tensor inputs must be uint8 RGB in [0,255]")
         return np.ascontiguousarray(image)
 
-    @staticmethod
-    def detect_quad(detector, source):
-        result = detector.predict(source=source[..., ::-1].copy())[0]
-        h, w = source.shape[:2]
-        candidates = []
-        if result.boxes is not None and result.keypoints is not None:
-            for points, score in zip(result.keypoints.data.cpu().numpy(), result.boxes.conf.cpu().numpy()):
-                q = points[:4, :2].astype(np.float32)
-                if q.shape != (4, 2) or not np.isfinite(q).all() or score < 0.5:
-                    continue
-                if not cv2.isContourConvex(q) or cv2.contourArea(q) < w * h * 0.02:
-                    continue
-                if (
-                    q[:, 0].min() < -0.25 * w
-                    or q[:, 0].max() > 1.25 * w
-                    or q[:, 1].min() < -0.25 * h
-                    or q[:, 1].max() > 1.25 * h
-                ):
-                    continue
-                candidates.append((float(score), q))
-        return max(candidates, key=lambda item: item[0]) if candidates else (None, None)
-
     @torch.inference_mode()
     def preprocess(
         self,
         images,
-        detector=None,
         document_corners=None,
         crop=True,
         on_no_document="keep",
@@ -1447,8 +1424,8 @@ class CZURDocImageProcessor(BaseImageProcessor):
     ):
         if on_no_document not in ("keep", "error"):
             raise ValueError("on_no_document must be keep or error")
-        if crop and detector is None and document_corners is None:
-            raise ValueError("Cropping requires detector or document_corners; use crop=False to skip")
+        if crop and document_corners is None:
+            raise ValueError("Cropping requires document_corners; use crop=False to skip")
         if not isinstance(images, (list, tuple)):
             images = [images]
         if document_corners is not None and len(document_corners) != len(images):
@@ -1459,15 +1436,13 @@ class CZURDocImageProcessor(BaseImageProcessor):
             cropped, matrix, corners, confidence = source, np.eye(3), None, None
             status = "skipped"
             if crop:
-                if document_corners is None:
-                    confidence, corners = self.detect_quad(detector, source)
-                else:
-                    corners = np.asarray(document_corners[i], np.float32)
+                corners = document_corners[i]
                 if corners is None:
                     if on_no_document == "error":
                         raise ValueError("No reliable document corners")
                     status = "no_detection_full_image"
                 else:
+                    corners = np.asarray(corners, np.float32)
                     if corners.shape != (4, 2) or not np.isfinite(corners).all():
                         raise ValueError("Expected finite (4,2) document corners")
                     corners = order_quad(corners)

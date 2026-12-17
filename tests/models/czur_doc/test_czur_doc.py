@@ -46,7 +46,7 @@ class CZURDocGeometryTest(unittest.TestCase):
     def test_preprocess_rejects_crop_without_corners_or_detector(self):
         processor = CZURDocImageProcessor()
         image = np.zeros((12, 16, 3), dtype=np.uint8)
-        with self.assertRaisesRegex(ValueError, "Cropping requires detector"):
+        with self.assertRaisesRegex(ValueError, "Cropping requires document_corners"):
             processor(image)
 
     def test_identity_postprocessing(self):
@@ -80,7 +80,8 @@ class CZURDocGeometryTest(unittest.TestCase):
         native = load_component(cfg, "stage1")
         processor = CZURDocImageProcessor(blur_uv=model.config.blur_uv)
         source = np.asarray(Image.open(root / "data/document.jpg").convert("RGB"))
-        inputs = processor(source, detector=model.detector)
+        _, corners = model._detect_quad(model.detector, source)
+        inputs = processor(source, document_corners=[corners])
         info = inputs["crop_metadata"][0]
         self.assertEqual(info["crop_status"], "detected")
         corners = info["corners"]
