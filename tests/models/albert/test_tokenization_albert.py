@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import os
+import tempfile
 import unittest
 
 from transformers import AlbertTokenizer
@@ -54,3 +57,38 @@ class AlbertTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         tokenizer_from_vocab.pad_token = tokenizer_from_vocab.eos_token
 
         cls.tokenizers = [tokenizer, tokenizer_from_vocab]
+
+
+@require_tokenizers
+class AlbertTokenizerBpeTest(unittest.TestCase):
+    def test_bpe_vocab_and_merges_roundtrip(self):
+        vocab = {
+            "<pad>": 0,
+            "<unk>": 1,
+            "[CLS]": 2,
+            "[SEP]": 3,
+            "[MASK]": 4,
+            "▁": 5,
+            "h": 6,
+            "i": 7,
+            "▁h": 8,
+            "▁hi": 9,
+        }
+        merges = [("▁", "h"), ("▁h", "i")]
+        tokenizer = AlbertTokenizer(vocab=vocab, merges=merges, do_lower_case=False, keep_accents=True)
+        model_type = json.loads(tokenizer.backend_tokenizer.to_str())["model"]["type"]
+        self.assertEqual(model_type, "BPE")
+        self.assertEqual(tokenizer.tokenize("hi"), ["▁hi"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tokenizer.save_pretrained(tmpdir)
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "tokenizer.json")))
+            reloaded = AlbertTokenizer.from_pretrained(tmpdir)
+            reloaded_model_type = json.loads(reloaded.backend_tokenizer.to_str())["model"]["type"]
+            self.assertEqual(reloaded_model_type, "BPE")
+            self.assertEqual(reloaded.tokenize("hi"), ["▁hi"])
+
+    def test_default_unigram_model_type(self):
+        tokenizer = AlbertTokenizer()
+        model_type = json.loads(tokenizer.backend_tokenizer.to_str())["model"]["type"]
+        self.assertEqual(model_type, "Unigram")
