@@ -92,6 +92,7 @@ MISSING_FEATURE_EXTRACTOR_MAPPING_NAMES = OrderedDict(
         ("wavlm", "Wav2Vec2FeatureExtractor"),
         ("weathernext2", "WeatherNext2FeatureExtractor"),
         ("xcodec", "DacFeatureExtractor"),
+        ("yue2_vae", "EncodecFeatureExtractor"),
     ]
 )
 

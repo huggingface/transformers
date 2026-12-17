@@ -446,6 +446,9 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("nemotron_asr_streaming", "NemotronAsrStreamingForRNNT"),
         ("nemotron_asr_streaming_encoder", "NemotronAsrStreamingEncoder"),
         ("nemotron_h", "NemotronHModel"),
+        ("nemotron_parse", "NemotronParseModel"),
+        ("nemotron_parse_text", "NemotronParseTextModel"),
+        ("nemotron_parse_vision", "NemotronParseVisionModel"),
         ("neomme", "NeoMMEModel"),
         ("neucodec", "NeuCodecModel"),
         ("nllb-moe", "NllbMoeModel"),
@@ -690,6 +693,9 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("yolos", "YolosModel"),
         ("yoso", "YosoModel"),
         ("youtu", "YoutuModel"),
+        ("yue2_acoustic_tokenizer_decoder", "YuE2AcousticTokenizerDecoderModel"),
+        ("yue2_acoustic_tokenizer_encoder", "YuE2AcousticTokenizerEncoderModel"),
+        ("yue2_vae", "YuE2AcousticTokenizerModel"),
         ("zamba", "ZambaModel"),
         ("zamba2", "Zamba2Model"),
         ("zaya", "ZayaModel"),
@@ -1301,6 +1307,7 @@ MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES = OrderedDict(
         ("muse_glimmer", "MuseGlimmerForConditionalGeneration"),
         ("muse_spark", "MuseSparkForConditionalGeneration"),
         ("nemotron_h_omni", "NemotronH_Omni_Reasoning_V3"),
+        ("nemotron_parse", "NemotronParseForConditionalGeneration"),
         ("ovis2", "Ovis2ForConditionalGeneration"),
         ("ovis2_5", "Ovis2_5ForConditionalGeneration"),
         ("paddleocr_vl", "PaddleOCRVLForConditionalGeneration"),
@@ -2230,6 +2237,7 @@ MODEL_FOR_AUDIO_TOKENIZATION_NAMES = OrderedDict(
         ("vibevoice_acoustic_tokenizer", "VibeVoiceAcousticTokenizerModel"),
         ("wavtokenizer", "WavTokenizerModel"),
         ("xcodec2", "Xcodec2Model"),
+        ("yue2_vae", "YuE2AcousticTokenizerModel"),
     ]
 )
 

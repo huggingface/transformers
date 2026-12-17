@@ -372,6 +372,7 @@ if TYPE_CHECKING:
     from .nemotron_asr_streaming import *
     from .nemotron_h import *
     from .nemotron_h_omni import *
+    from .nemotron_parse import *
     from .neomme import *
     from .neucodec import *
     from .nllb import *
@@ -595,6 +596,7 @@ if TYPE_CHECKING:
     from .yolos import *
     from .yoso import *
     from .youtu import *
+    from .yue2_acoustic_tokenizer import *
     from .zamba import *
     from .zamba2 import *
     from .zaya import *

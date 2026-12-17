@@ -174,6 +174,9 @@ class Lfm2MoeIntegrationTest(unittest.TestCase):
                 ("cuda", 8): [
                     "In 1st century A.D., the Roman Empire controlled much of Europe, North Africa, and parts of Western Asia. Which"
                 ],
+                ("xpu", 5): [
+                    "In 1st century A.D., the Roman Empire controlled much of Europe, North Africa, and parts of the Middle East."
+                ],
             }
         )
         EXPECTED_TEXT_COMPLETION = EXPECTED_TEXT_COMPLETION.get_expectation()[0]

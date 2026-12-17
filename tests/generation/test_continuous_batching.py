@@ -40,6 +40,7 @@ from transformers import (
     DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
+    LlavaForConditionalGeneration,
     StaticCache,
 )
 from transformers.generation.continuous_batching.cache import (
@@ -96,6 +97,7 @@ from transformers.utils.generic import is_flash_attention_requested
 
 from ..distributed_testing_utils import run_distributed
 from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
+from ..models.llava.test_modeling_llava import LlavaVisionText2TextModelTester
 
 
 # Constants for tests
@@ -718,14 +720,14 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         tokens = list(range(100, 110))
         allocate("src", 10)
         src_table = allocator.block_table["src"][:]
-        allocator.mark_complete_blocks("src", tokens, new_new_blocks=2)
+        allocator.mark_complete_blocks("src", tokens, new_new_blocks=2, hash_root=0)
         self.assertEqual(len(ledger.hash_to_block), 2)
         self.assertEqual(set(ledger.block_to_hash), set(src_table[:2]))
 
         # A request computing the same content is de-duplicated on the spot: it adopts the existing blocks, its
         # duplicates are freed immediately, and no new hash is registered
         allocate("dup", 10)
-        allocator.mark_complete_blocks("dup", tokens, new_new_blocks=2)
+        allocator.mark_complete_blocks("dup", tokens, new_new_blocks=2, hash_root=0)
         self.assertEqual(len(ledger.hash_to_block), 2)
         self.assertEqual(allocator.block_table["dup"][:2], src_table[:2])
         self.assertEqual(pool.count_free_blocks(0), 2)  # the two duplicate blocks were freed by the swap
@@ -735,7 +737,7 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
 
         def match_and_acquire(request_id: str, prompt: list[int]) -> int:
             """Mirrors PagedAttentionCache.search_prefix_match at the single-allocator level."""
-            matched_blocks = allocator.match_prefix_blocks(prompt)
+            matched_blocks = allocator.match_prefix_blocks(prompt, hash_root=0)
             prefix_len = len(matched_blocks) * allocator.tokens_per_page
             allocator.acquire_prefix_blocks(request_id, prefix_len, matched_blocks)
             return prefix_len
@@ -918,6 +920,37 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(len(outputs["req_0"].generated_tokens), 5)
         self.assertEqual(outputs["req_0"].generated_tokens, expected["req_0"].generated_tokens)
 
+    def test_iterating_after_stop_yields_the_flushed_results(self) -> None:
+        """`stop` waits for the queued requests to finish: iterating afterwards must still yield their results."""
+        tokenizer, model = get_tokenizer_and_model(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", "sdpa", torch_device, dtype=torch.float32
+        )
+        input_ids = get_generation_inputs(["Where is Paris?"], tokenizer, for_continuous_batching=True)[0]
+        manager = model.init_continuous_batching(
+            generation_config=GenerationConfig(do_sample=False, max_new_tokens=5, eos_token_id=-1),
+            continuous_batching_config=ContinuousBatchingConfig(
+                use_cuda_graph=False,
+                use_async_batching=False,
+                auto_switch_to_flash=False,
+                num_blocks=16,
+                max_batch_tokens=256,
+            ),
+        )
+        manager.start()
+        try:
+            manager.add_request(input_ids=input_ids, request_id="req_0")
+            manager.add_request(input_ids=input_ids, request_id="req_1", streaming=True)
+            manager.stop(block=True)
+
+            chunks = list(manager.request_id_iter("req_1"))
+            self.assertEqual(len(chunks), 5)
+            self.assertTrue(chunks[-1].is_finished())
+            # Only `req_0`'s result is left: iterating over `req_1` again must terminate instead of requeueing forever
+            self.assertEqual(list(manager.request_id_iter("req_1")), [])
+            self.assertEqual([output.request_id for output in manager], ["req_0"])
+        finally:
+            manager.destroy()
+
     def test_generate_batch_requests_too_big_for_the_cache(self) -> None:
         """A request whose prompt fits in the cache but not with all its new tokens fails once it fills the cache, and
         one whose prompt doesn't fit is denied, both along with their return sequences, instead of crashing the
@@ -1052,6 +1085,26 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             generated = torch.tensor(output.generated_tokens, device=torch_device)
             expected = logprobs[len(output.prompt_ids) - 1 : -1].gather(-1, generated[:, None])[:, 0]
             torch.testing.assert_close(torch.tensor(output.logprobs, device=torch_device), expected, rtol=0, atol=1e-4)
+
+    def test_switch_to_cb_friendly_attn_multimodal(self) -> None:
+        """Checks that continuous batching switches the attention implementation of the text model of a multimodal
+        model, and restores only that one when it stops. The vision tower stays on sdpa all along. Restoring the whole
+        model instead would move it to eager, the original implementation of the text model."""
+        config = LlavaVisionText2TextModelTester(self).get_config()
+        model = LlavaForConditionalGeneration(config).to(torch_device).eval()
+        model.set_attn_implementation({"text_config": "eager", "vision_config": "sdpa"})
+
+        # Without flash, the text model goes from eager to paged|eager, the only eager implementation CB supports
+        cb_config = ContinuousBatchingConfig(auto_switch_to_flash=False, num_blocks=_TEST_NUM_BLOCKS)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        self.assertEqual(model.config.text_config._attn_implementation, "paged|eager")
+        self.assertEqual(model.config.vision_config._attn_implementation, "sdpa")
+
+        # The restore only happens when stopping a started manager
+        manager.start()
+        manager.stop(block=True)
+        self.assertEqual(model.config.text_config._attn_implementation, "eager")
+        self.assertEqual(model.config.vision_config._attn_implementation, "sdpa")
 
     def test_output_router_deliver_to_queue(self):
         """Test that OutputRouter.deliver places outputs on the queue when no handler is registered."""
@@ -1944,6 +1997,25 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     def test_streaming_and_non_streaming_requests_can_alternate(self) -> None:
         self._test_streaming_or_not_request(with_streaming=True, with_non_streaming=True)
 
+    @parameterized.expand([1, 2])
+    def test_split_prefill_registers_all_blocks_with_async_batching(self, max_new_tokens: int) -> None:
+        """Test that all the blocks of a prompt prefilled over several batches are registered for prefix sharing. With
+        a single new token, the request finishes in the same update that registers the blocks of its last batch."""
+        tokenizer, model = get_tokenizer_and_model("Qwen/Qwen2.5-0.5B-Instruct", "sdpa", torch_device)
+        cb_config = ContinuousBatchingConfig(use_async_batching=True, max_batch_tokens=256)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        manager.start()
+
+        # 4 blocks of 256 tokens, prefilled in 4 batches
+        input_ids = tokenizer("The sailor walked along the harbour and counted the boats. " * 100)["input_ids"][:1024]
+        manager.add_request(input_ids, max_new_tokens=max_new_tokens)
+        manager.get_result(timeout=60)
+        allocators = manager.batch_processor.cache.cache_allocators.values()
+        num_registered_blocks = sum(len(allocator.ledger.hash_to_block) for allocator in allocators)
+        manager.stop(block=True)
+
+        self.assertEqual(num_registered_blocks, 4)
+
     def test_register_result_handler(self) -> None:
         """Test that register_result_handler receives streaming outputs through the OutputRouter."""
         import asyncio
@@ -2245,6 +2317,55 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         model_id = "Qwen/Qwen2.5-0.5B-Instruct"
         input_msg = "What is the Transformers library known for?"
         return self._test_block_sharing(model_id, {"full_attention"}, input_msg)
+
+    def test_reset_prefix_cache_after_weight_update(self) -> None:
+        """After a weight update and a prefix cache reset, the same manager generates what a fresh manager generates
+        with the new weights, and the blocks cached before the reset are gone."""
+        tokenizer, model = get_tokenizer_and_model(
+            "Qwen/Qwen2.5-0.5B-Instruct", "sdpa", torch_device, dtype=torch.float32
+        )
+        model.generation_config.max_new_tokens = 8
+        model.generation_config.do_sample = False
+        model.generation_config.repetition_penalty = None
+        inputs = get_generation_inputs(
+            ["What is the Transformers library known for?"], tokenizer, for_continuous_batching=True
+        )[0]
+        self.assertGreaterEqual(len(inputs), 33, "the prompt must hold a complete block of 32 tokens")
+
+        def generate(manager) -> list[int]:
+            request_id = manager.add_request(inputs, max_new_tokens=8)
+            return next(manager.request_id_iter(request_id)).generated_tokens
+
+        def block_hashes(manager) -> set[int]:
+            return {
+                h for ca in manager.batch_processor.cache.cache_allocators.values() for h in ca.ledger.hash_to_block
+            }
+
+        cb_config = ContinuousBatchingConfig(page_size=32, auto_switch_to_flash=False, num_blocks=_TEST_NUM_BLOCKS)
+        with model.continuous_batching_context_manager(
+            generation_config=model.generation_config, continuous_batching_config=cb_config
+        ) as manager:
+            tokens_before_update = generate(manager)
+            hashes_before_update = block_hashes(manager)
+            self.assertGreater(len(hashes_before_update), 0)
+            with manager.pause(reset_prefix_cache=True):
+                with torch.no_grad():
+                    model.model.layers[0].self_attn.v_proj.weight.neg_()
+            # The reset applied as the pause ended, so the next pause already sees it
+            with manager.pause():
+                self.assertEqual(manager.batch_processor.cache.hash_root, 1)
+            tokens_after_update = generate(manager)
+            # The blocks cached before the reset were evicted, and the new request's blocks hash from a new root
+            hashes_after_update = block_hashes(manager)
+            self.assertGreater(len(hashes_after_update), 0)
+            self.assertTrue(hashes_after_update.isdisjoint(hashes_before_update))
+        self.assertNotEqual(tokens_after_update, tokens_before_update)
+
+        with model.continuous_batching_context_manager(
+            generation_config=model.generation_config, continuous_batching_config=cb_config
+        ) as manager:
+            expected_tokens = generate(manager)
+        self.assertEqual(tokens_after_update, expected_tokens)
 
     def test_block_sharing_with_hybrid_model(self) -> None:
         model_id = "google/gemma-3-1b-it"
@@ -3056,6 +3177,72 @@ def _tp_pause_generation_worker(
             )
 
 
+def _tp_reset_prefix_cache_worker(rank: int, model_id: str, attn_implementation: str) -> None:
+    """Loads `model_id` with `DistributedConfig(tp_size=...)` and generates the same prompt twice, with a prefix cache
+    reset asked by rank 0 only in between. Every rank must apply the reset before scheduling the second request: a rank
+    that kept its cached block would skip part of the prefill, and its forward pass would no longer match the
+    collectives of the other ranks. Rank 0 owns the cross-rank assertions."""
+    import time
+
+    import torch.distributed as dist
+
+    from transformers.distributed import DistributedConfig
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        attn_implementation=attn_implementation,
+        distributed_config=DistributedConfig(tp_size=int(os.environ["WORLD_SIZE"])),
+        dtype="auto",
+    ).eval()
+    chat = [{"role": "user", "content": _DEFAULT_USER_MESSAGES[1]}]
+    input_ids = tokenizer.apply_chat_template(chat, add_generation_prompt=True)
+    input_ids = input_ids if isinstance(input_ids, list) else input_ids["input_ids"]
+    assert len(input_ids) >= 33, "the prompt must hold a complete block of 32 tokens"
+
+    # A dedicated group for the test's own synchronization, see `_tp_pause_generation_worker`
+    sync_group = dist.new_group(backend="gloo")
+    manager = model.init_continuous_batching(
+        generation_config=GenerationConfig(do_sample=False, max_new_tokens=8),
+        continuous_batching_config=ContinuousBatchingConfig(
+            page_size=32, auto_switch_to_flash=False, num_blocks=_TEST_NUM_BLOCKS, cpu_group_timeout=120
+        ),
+    )
+    manager.logit_processor.clear()
+    manager.start()
+
+    def generate() -> list[int]:
+        # `add_request` only enqueues on the TP driver, and the request is then broadcast to every rank
+        manager.add_request(input_ids, max_new_tokens=8, streaming=False)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            result = manager.get_result(timeout=1.0)
+            if result is not None and result.is_finished():
+                return result.generated_tokens
+        raise TimeoutError(f"rank {rank}: the request did not finish")
+
+    try:
+        tokens_before_reset = generate()
+        if rank == 0:
+            manager.reset_prefix_cache()
+        tokens_after_reset = generate()
+        hash_root = manager.batch_processor.cache.hash_root
+    finally:
+        # No rank may stop while another one still waits for its result, since the stop goes through the same
+        # all-reduce as the requests
+        dist.barrier(group=sync_group)
+        manager.stop(block=True)
+
+    assert hash_root == 1, f"rank {rank}: hash root is {hash_root} after one reset"
+    # The weights did not change, so recomputing the prefix gives the same tokens
+    assert tokens_after_reset == tokens_before_reset, f"rank {rank}: {tokens_after_reset} != {tokens_before_reset}"
+
+    gathered_tokens = [None] * manager.distributed_helper.tp_size
+    dist.all_gather_object(gathered_tokens, tokens_after_reset, group=manager.distributed_helper.tp_group)
+    if rank == 0:
+        assert all(tokens == gathered_tokens[0] for tokens in gathered_tokens), f"ranks diverge: {gathered_tokens}"
+
+
 @require_torch_multi_accelerator
 class ContinuousBatchingTensorParallelTest(unittest.TestCase):
     """Integration tests for continuous batching with tensor parallelism. Each test spawns a TP-sized process group
@@ -3095,6 +3282,14 @@ class ContinuousBatchingTensorParallelTest(unittest.TestCase):
             max_new_tokens=20,
             num_pauses=5,
             skew_seconds=0.25,
+        )
+
+    def test_continuous_batching_tp_reset_prefix_cache(self) -> None:
+        """Test that a prefix cache reset asked by one rank is applied on every TP rank before the next requests are
+        scheduled, so the ranks keep running the same forward passes."""
+        # sdpa, since flash paged attention needs pages of 256 tokens and the test uses pages of 32
+        run_distributed(world_size=self.tp_size, backend="nccl")(_tp_reset_prefix_cache_worker)(
+            model_id="TinyLlama/TinyLlama-1.1B-Chat-v1.0", attn_implementation="sdpa"
         )
 
     @slow
