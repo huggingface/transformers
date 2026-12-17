@@ -470,7 +470,7 @@ class CacheTest(unittest.TestCase):
 
     @require_torch_accelerator
     def test_static_cache_with_sliding_layers_compiles_for_another_length(self):
-        """A second compiled generate with another cache length shorter than the window matches eager."""
+        """A second compiled generate with a different cache length, shorter than the window, matches eager."""
         model = self._sliding_window_model(sliding_window=32)
         input_ids = torch.randint(1, 99, (2, 4), device=torch_device)
         torch._dynamo.reset()

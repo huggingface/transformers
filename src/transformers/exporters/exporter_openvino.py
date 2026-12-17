@@ -569,11 +569,11 @@ def _freeze_config_states(
     pairs: dict[str, str],
     sample_inputs: MutableMapping[str, Any],
 ) -> None:
-    """Replace config-derived round-tripped tensors with baked constants (in place, updating ``pairs``).
+    """Bake config-derived round-tripped tensors in as constants, removing them from ``pairs``.
 
-    These are not per-sequence state, with nothing to reorder between beams or reset between prompts:
-    - a tensor without a batch dim (e.g. Cohere2's scalar ``_sliding_window_tensor``)
-    - a tensor the graph returns unchanged whose leading dim is not the batch (e.g. a ring buffer layer's ``slots``)
+    They are not per-sequence state, so there is nothing to reorder between beams or reset between prompts:
+    - tensors without a batch dim, e.g. Cohere2's scalar ``_sliding_window_tensor``
+    - tensors the graph returns unchanged whose leading dim is not the batch, e.g. a ring buffer's ``slots``
     """
     sample_leaves = get_leaf_tensors(sample_inputs)
     main_sample = sample_leaves.get(ov_model.inputs[0].get_any_name().removeprefix("input."))
@@ -586,7 +586,7 @@ def _freeze_config_states(
         if sample is None:
             continue
         if sample.ndim > _STATE_BATCH_DIM:
-            # The frontend may route a returned input through a `Convert(Like)`
+            # The frontend can put a `Convert` or `ConvertLike` between a returned input and its output
             source = ov_model.output(pairs[input_name]).get_node().input_value(0).get_node()
             while source.get_type_name() in ("Convert", "ConvertLike"):
                 source = source.input_value(0).get_node()
