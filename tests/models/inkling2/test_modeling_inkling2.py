@@ -30,6 +30,7 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    get_graph_break_reasons,
     require_bitsandbytes,
     require_deterministic_for_xpu,
     require_kernels,
@@ -207,11 +208,12 @@ class Inkling2VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = Inkling2Model(config).to(torch_device).eval()
         with torch.no_grad():
-            explanation = torch._dynamo.explain(model.vision_tower)(
-                pixel_values=inputs_dict["pixel_values"], image_grid_thw=inputs_dict["image_grid_thw"]
+            reasons = get_graph_break_reasons(
+                model.vision_tower,
+                {"pixel_values": inputs_dict["pixel_values"], "image_grid_thw": inputs_dict["image_grid_thw"]},
+                function_name="get_vision_position_ids",
             )
-        frames = [frame.name for b in explanation.break_reasons for frame in b.user_stack]
-        self.assertNotIn("get_vision_position_ids", frames)
+        self.assertEqual(reasons, [])
 
     @require_bitsandbytes
     @require_torch_gpu
