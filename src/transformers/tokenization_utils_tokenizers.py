@@ -110,7 +110,7 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         # Preserve kwargs for possible downstream use
         local_kwargs = dict(kwargs)
         fast_tokenizer_file = local_kwargs.pop("tokenizer_file", None)
-        # Classes defined outside transformers (remote code, user code) load `tokenizer.json` as-is. 
+        # Classes defined outside transformers (remote code, user code) load `tokenizer.json` as-is.
         # Same check as `PreTrainedModel.is_custom_code`.
         is_external_class = not cls.__module__.startswith("transformers.")
 
