@@ -24,6 +24,7 @@ from ... import initialization as init
 from ...activations import ACT2CLS
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...integrations import use_kernelized_func
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast, MultimodalMoeCausalLMOutputWithPast
@@ -39,7 +40,9 @@ from ..inkling2.modeling_inkling2 import Inkling2TopKRouter
 from ..llama.modeling_llama import eager_attention_forward
 from ..mamba.modeling_mamba import (
     apply_mask_to_padding_states,
+    causal_conv1d_fn,
     causal_conv1d_forward,
+    causal_conv1d_update,
 )
 from ..mistral3.configuration_mistral3 import Mistral3Config
 from ..mistral3.modeling_mistral3 import (
@@ -434,6 +437,15 @@ class Mistral5NemochonkTextAttention(NemotronHAttention):
         return attn_output, attn_weights
 
 
+@use_kernelized_func(
+    [
+        torch_recurrent_gated_delta_rule,
+        torch_chunk_gated_delta_rule,
+        causal_conv1d_forward,
+        causal_conv1d_fn,
+        causal_conv1d_update,
+    ]
+)
 class Mistral5NemochonkTextGatedDeltaProduct(Qwen3_5GatedDeltaNet):
     def __init__(self, config: Mistral5NemochonkTextConfig, layer_idx: int):
         self.num_householder = config.linear_num_householder

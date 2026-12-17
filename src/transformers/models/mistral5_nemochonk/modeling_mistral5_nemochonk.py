@@ -922,7 +922,6 @@ def torch_recurrent_gated_delta_rule(
     return core_attn_out, last_recurrent_state
 
 
-@use_kernel_forward_from_hub("Mistral5NemochonkGatedDeltaNet")
 @use_kernelized_func(
     [
         torch_recurrent_gated_delta_rule,
