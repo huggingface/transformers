@@ -48,7 +48,7 @@ if is_torch_available():
     from safetensors.torch import save_file as safe_save_file
     from torch.utils._pytree import tree_map
 
-    from ..core_model_loading import _revert_weight_conversion_per_transform, revert_weight_conversion
+    from ..core_model_loading import _apply_reverse_weight_conversions, _build_reverse_weight_conversions
 
 if _check_distributed_checkpointing_available():
     from torch.distributed.tensor import Shard
@@ -194,18 +194,9 @@ def save_sharded_state_dict(
             name: torch.empty(tensor.shape, dtype=tensor.dtype, device="meta") for name, tensor in state_dict.items()
         }
 
-    def revert(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Revert the weight conversions for a group of tensors, if needed"""
-        return revert_weight_conversion(model, tensors) if save_original_format else tensors
-
-    meta_state_dict = to_meta(state_dict)
-
-    # Compute how each weight in the current state dict is potentially transformers
-    # to other weights in the state dict to save.
-    if save_original_format:
-        groups = _revert_weight_conversion_per_transform(model, meta_state_dict)
-    else:
-        groups = [([name], {name: tensor}) for name, tensor in meta_state_dict.items()]
+    # Reuse the renamings activated by the full state dict, even when a group lacks the guard key.
+    reverse_weight_conversions = _build_reverse_weight_conversions(model) if save_original_format else []
+    groups = _apply_reverse_weight_conversions(model, to_meta(state_dict), reverse_weight_conversions)
 
     # Flatten output_groups to a single dict of name -> tensor, it is the state dict to save.
     meta_state_dict_to_save = {}
@@ -271,7 +262,9 @@ def save_sharded_state_dict(
 
                 # Defer the blocking CPU copies until after the gathers so the owners can copy concurrently.
                 for filename, gathered_inputs_group in owned_groups:
-                    outputs_group = revert(gathered_inputs_group)
+                    [(_, outputs_group)] = _apply_reverse_weight_conversions(
+                        model, gathered_inputs_group, reverse_weight_conversions
+                    )
                     for name, tensor in outputs_group.items():
                         # No every output weight in the group is necessarily in the file,
                         # we only keep the ones that are.

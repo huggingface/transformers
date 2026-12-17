@@ -2021,13 +2021,7 @@ def convert_and_load_state_dict_in_model(
     return loading_info, disk_offload_index
 
 
-def _revert_weight_conversion_per_transform(
-    model: PreTrainedModel, state_dict: dict[str, torch.Tensor]
-) -> list[tuple[list[str], dict[str, torch.Tensor]]]:
-    """
-    Returns the list of reverted transforms defined by the conversion mapping that was used to load the model with
-    `from_pretrained`, or the default one if the model was created in another way and is part of the default mappings.
-    """
+def _build_reverse_weight_conversions(model: PreTrainedModel) -> list[WeightTransform]:
     weight_conversions = getattr(model, "_weight_conversions", None)
     # In this case, the model was not created with `from_pretrained` -> let's check if it's in the hardcoded
     # mappings, and recreate the mapping from there if it is
@@ -2041,16 +2035,18 @@ def _revert_weight_conversion_per_transform(
         # `prefix_to_remove` would otherwise add a unwanted prefix (as we dont have any information about whether the prefix
         # was there or not during load)
         weight_conversions = [x for x in weight_conversions if not isinstance(x, PrefixChange)]
-        weight_conversions = weight_conversions if len(weight_conversions) > 0 else None
 
-    # We did not find any operations to perform -> quick escape
-    if weight_conversions is None:
+    # Reverse the order so that conversions from submodels are performed first.
+    return [conversion.reverse_transform() for conversion in reversed(weight_conversions)]
+
+
+def _apply_reverse_weight_conversions(
+    model: PreTrainedModel, state_dict: dict[str, torch.Tensor], reverse_weight_conversions: list[WeightTransform]
+) -> list[tuple[list[str], dict[str, torch.Tensor]]]:
+    """Return the input names and reverted tensors for each transform."""
+    if not reverse_weight_conversions:
         return [([name], {name: tensor}) for name, tensor in state_dict.items()]
 
-    # Important: we need to revert the order here, so that potential conversions from submodels are performed first
-    weight_conversions = weight_conversions[::-1]
-    # Reverse all Transforms
-    reverse_weight_conversions = [conversion.reverse_transform() for conversion in weight_conversions]
     renamings = [entry for entry in reverse_weight_conversions if isinstance(entry, WeightRenaming)]
     converters = [entry for entry in reverse_weight_conversions if isinstance(entry, WeightConverter)]
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
@@ -2098,5 +2094,5 @@ def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch
     Revert the conversion mapping that was used to load the model with `from_pretrained`, or the default one
     if the model was created in another way and is part of the default mappings.
     """
-    transforms = _revert_weight_conversion_per_transform(model, state_dict)
+    transforms = _apply_reverse_weight_conversions(model, state_dict, _build_reverse_weight_conversions(model))
     return {name: param for _, reverted in transforms for name, param in reverted.items()}

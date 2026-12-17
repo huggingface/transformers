@@ -38,7 +38,7 @@ if is_torch_available():
     from safetensors.torch import load_file
 
     from transformers import LlamaConfig, LlamaForCausalLM, MixtralConfig, MixtralForCausalLM
-    from transformers.core_model_loading import Chunk, WeightConverter
+    from transformers.core_model_loading import Chunk, GroupWeightRename, WeightConverter
     from transformers.distributed import DistributedConfig
     from transformers.distributed.checkpoint import (
         _load_model_checkpoint_distributed,
@@ -129,7 +129,12 @@ def _test_save_conversion_across_files(rank, directory):
                 source_patterns="self_attn.qkv_proj.weight",
                 target_patterns=["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
                 operations=[Chunk(dim=0)],
-            )
+            ),
+            # The guard and dependent key are gathered in separate groups.
+            GroupWeightRename(
+                source_patterns=["norm0", "norm1"],
+                target_patterns=["input_layernorm", "post_attention_layernorm"],
+            ),
         ]
         # Files small enough to split q, k and v if the split were planned before reverting the conversion.
         model.save_pretrained(f"{directory}/saved", max_shard_size="1KB")
@@ -336,6 +341,11 @@ class DistributedUtilsTest(unittest.TestCase):
                 saved.update(load_file(f"{directory}/saved/{filename}"))
             expected = reference.state_dict()
             for layer in range(self.config.num_hidden_layers):
+                for index, norm in enumerate(("input_layernorm", "post_attention_layernorm")):
+                    torch.testing.assert_close(
+                        saved[f"model.layers.{layer}.norm{index}.weight"],
+                        expected[f"model.layers.{layer}.{norm}.weight"],
+                    )
                 prefix = f"model.layers.{layer}.self_attn"
                 self.assertNotIn(f"{prefix}.q_proj.weight", saved)
                 torch.testing.assert_close(
