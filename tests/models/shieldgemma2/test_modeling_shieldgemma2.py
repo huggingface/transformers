@@ -184,7 +184,7 @@ class ShieldGemma2ModelTest(VLMModelTest, unittest.TestCase):
         pass
 
     @unittest.skip(reason="ShieldGemma2ForImageClassification does not have a num_labels-based classifier head")
-    def test_forward_seq_classifier_with_num_labels(self):
+    def test_forward_classifier_with_num_labels(self):
         pass
 
     @unittest.skip(reason="ShieldGemma2ForImageClassification does not have a num_labels-based classifier head")

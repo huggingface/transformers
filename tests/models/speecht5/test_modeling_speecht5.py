@@ -155,7 +155,6 @@ class SpeechT5ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMix
         else {}
     )
     is_encoder_decoder = True
-
     test_resize_embeddings = False
 
     def setUp(self):
@@ -1618,7 +1617,6 @@ class SpeechT5HifiGanTest(ModelTesterMixin, unittest.TestCase):
 
     test_resize_embeddings = False
     test_resize_position_embeddings = False
-
     test_missing_keys = False
     is_encoder_decoder = False
     has_attentions = False

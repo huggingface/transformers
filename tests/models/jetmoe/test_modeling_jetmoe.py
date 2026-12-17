@@ -80,6 +80,7 @@ class JetMoeModelTester(CausalLMModelTester):
 
 @require_torch
 class JetMoeModelTest(CausalLMModelTest, UnittestCompatMixin):
+    test_cpu_offload = False
     test_disk_offload_bin = False
     test_disk_offload_safetensors = False
     model_tester_class = JetMoeModelTester

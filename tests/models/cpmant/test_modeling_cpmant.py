@@ -129,9 +129,7 @@ class CpmAntModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
     pipeline_model_mapping = (
         {"feature-extraction": CpmAntModel, "text-generation": CpmAntForCausalLM} if is_torch_available() else {}
     )
-
     test_missing_keys = False
-
     test_resize_embeddings = False
 
     def setUp(self):

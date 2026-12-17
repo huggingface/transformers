@@ -2582,7 +2582,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
 
                     loss.backward()
 
-    def test_forward_seq_classifier_with_num_labels(self):
+    def test_forward_classifier_with_num_labels(self):
         """Test simple forward on models with a classifier head."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
