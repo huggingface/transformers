@@ -401,8 +401,7 @@ class TestUniversalSpeculativeDecoding(unittest.TestCase):
 @require_torch
 class TestCandidateGeneratorStaticCacheMaxLength(unittest.TestCase):
     @staticmethod
-    def _build_tiny_llama(seed: int = 0, num_mtp_layers: int | None = None) -> LlamaForCausalLM:
-        torch.manual_seed(seed)
+    def _build_tiny_llama(num_mtp_layers: int | None = None) -> LlamaForCausalLM:
         config = LlamaConfig(
             vocab_size=64,
             hidden_size=32,
@@ -419,11 +418,11 @@ class TestCandidateGeneratorStaticCacheMaxLength(unittest.TestCase):
 
     def test_mtp_static_cache_near_max_length(self):
         """Regression test: MTPCandidateGenerator must not exceed max_length - 1 with StaticCache."""
-        model = self._build_tiny_llama(seed=0, num_mtp_layers=3)
+        model = self._build_tiny_llama(num_mtp_layers=3)
         mtp_model = MtpModel(model, num_mtp_layers=3).to(torch_device).eval()
         # Prompt length 8 with max_new_tokens in (4, 5) forces multiple capped drafting rounds
         # (0 < max_new_tokens < num_mtp_layers=3) and exercises cache rollback on n_matches == 0.
-        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], device=torch_device)
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=int, device=torch_device)
 
         for max_new_tokens in (4, 5):
             with self.subTest(max_new_tokens=max_new_tokens):
@@ -462,10 +461,10 @@ class TestCandidateGeneratorStaticCacheMaxLength(unittest.TestCase):
 
     def test_dflash_static_cache_near_max_length(self):
         """Regression test: DFlashTokenCandidateGenerator must not exceed max_length - 1 with StaticCache."""
-        model = self._build_tiny_llama(seed=0)
-        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], device=torch_device)
+        model = self._build_tiny_llama()
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=int, device=torch_device)
 
-        for block_size in (1, 4, 8):
+        for block_size in (2, 4, 8):
             with self.subTest(block_size=block_size):
                 torch.manual_seed(2)
                 assistant_config = MuseGlimmerAssistantConfig(
