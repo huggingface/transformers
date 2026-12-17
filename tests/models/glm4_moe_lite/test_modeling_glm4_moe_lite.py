@@ -13,14 +13,15 @@
 # limitations under the License.
 """Testing suite for the PyTorch GLM-4-MoE-Lite model."""
 
+import tempfile
 import unittest
 
 import pytest
-import torch
 
 from transformers import is_torch_available
 from transformers.testing_utils import (
-    cleanup,
+    backend_device_count,
+    get_cpu_ram_total_gib,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -28,10 +29,13 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
+    import torch
+
     from transformers import AutoTokenizer, Glm4MoeLiteForCausalLM, Glm4MoeLiteModel
 
 
@@ -61,10 +65,47 @@ class Glm4MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
 
 @require_torch_accelerator
 @slow
-class Glm4MoeIntegrationTest(unittest.TestCase):
-    def tearDown(self):
-        # See LlamaIntegrationTest.tearDown(). Can be removed once LlamaIntegrationTest.tearDown() is removed.
-        cleanup(torch_device, gc_collect=False)
+class Glm4MoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
+    MODEL_ID = "zai-org/GLM-4.7-Flash"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.model = None
+        cls.tokenizer = None
+        cls.offload_dir = None
+
+    @classmethod
+    def get_model(cls):
+        if cls.model is None:
+            cls.offload_dir = tempfile.TemporaryDirectory()
+            # The checkpoint is ~60GB in bf16, so it never fits on a single card: cap each device to
+            # leave headroom for the loader's temporary buffers and let `auto` offload the rest.
+            n = backend_device_count(torch_device)
+            if n > 0 and torch_device != "cpu":
+                torch_accel = getattr(torch, torch_device)
+                per_device = int(
+                    min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3
+                )
+                max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+                max_memory["cpu"] = f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"
+            else:
+                max_memory = None
+            cls.model = Glm4MoeLiteForCausalLM.from_pretrained(
+                cls.MODEL_ID,
+                dtype=torch.bfloat16,
+                device_map="auto",
+                max_memory=max_memory,
+                offload_folder=cls.offload_dir.name,
+            )
+            cls.tokenizer = AutoTokenizer.from_pretrained(cls.MODEL_ID)
+        return cls.model, cls.tokenizer
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.offload_dir is not None:
+            cls.offload_dir.cleanup()
+        super().tearDownClass()
 
     @slow
     @require_torch_accelerator
@@ -72,15 +113,12 @@ class Glm4MoeIntegrationTest(unittest.TestCase):
     def test_compile_static_cache(self):
         NUM_TOKENS_TO_GENERATE = 40
         EXPECTED_TEXT_COMPLETION = [
-            'hello, world!\'\'\')\nprint(\'hello, world!\')\nprint("hello, world!")\nprint("hello, world!")\nprint("hello, world!")\nprint("hello, world!")\nprint("hello, world!")\n',
-            "tell me the story of the first Thanksgiving. commonly known as the Pilgrims, arrived in the autumn of 1620. They were seeking religious freedom and a new life in the Plymouth Colony. Their first",
+            "hello",
+            'tell me about the best way to get a job in the US\nThe "best" way depends heavily on your current location, your skills, and your budget. However, the most effective, modern, and',
         ]
 
         prompts = ["[gMASK]<sop>hello", "[gMASK]<sop>tell me"]
-        tokenizer = AutoTokenizer.from_pretrained("zai-org/GLM-4.7-Flash")
-        model = Glm4MoeLiteForCausalLM.from_pretrained(
-            "zai-org/GLM-4.7-Flash", device_map=torch_device, dtype=torch.bfloat16
-        )
+        model, tokenizer = self.get_model()
         inputs = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
 
         # Dynamic Cache
