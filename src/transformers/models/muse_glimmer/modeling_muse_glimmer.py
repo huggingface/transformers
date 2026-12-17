@@ -663,6 +663,7 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
         self.interpolation_mode = "bilinear"
         self.interpolation_align_corners = False
         self.interpolation_padding = "zeros"
+        self.use_ij_pos_encoding = config.use_ij_pos_encoding
 
     def forward(
         self,
@@ -679,10 +680,11 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
         """
         embeddings = self.patch_embedding(pixel_values.to(dtype=self.patch_embedding.weight.dtype))
 
-        # Patch (h, w) reads the position table at (w, h): ref code passes
-        # `meshgrid(pos_h, pos_w, indexing="xy")` to `grid_sample` which takes first coord as width.
+        # 1.0 resamples the position table at (w, h) via `meshgrid(pos_h, pos_w, indexing="xy")`;
+        # 1.5+ (`use_ij_pos_encoding=True`) uses standard row-major `indexing="ij"` at (h, w).
+        pos_grid_thw = grid_thw if self.use_ij_pos_encoding else grid_thw[:, [0, 2, 1]]
         interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
-            grid_thw[:, [0, 2, 1]],
+            pos_grid_thw,
             num_grid_per_side=self.num_grid_per_side,
             mode=self.interpolation_mode,
             align_corners=self.interpolation_align_corners,

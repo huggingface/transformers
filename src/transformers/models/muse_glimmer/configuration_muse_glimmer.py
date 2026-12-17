@@ -36,6 +36,9 @@ class MuseGlimmerVisionConfig(PreTrainedConfig):
         The temporal patch size used to embed inputs.
     merge_size (`tuple[int] | list[int]`, *optional*):
         Kernel size for patch merging.
+    use_ij_pos_encoding (`bool`, *optional*, defaults to `False`):
+        Whether to resample the learned 2D position-embedding grid using row-major `ij` `(height, width)` order
+        (Muse Glimmer 1.5+) instead of the legacy transposed `xy` `(width, height)` order (Muse Glimmer 1.0).
     """
 
     model_type = "muse_glimmer_vision"
@@ -65,6 +68,7 @@ class MuseGlimmerVisionConfig(PreTrainedConfig):
     max_position_embeddings: int = 32 * 32  # == `pos_h * pos_w`
     layer_norm_eps: float = 1e-05
     layer_types: list[str] | None = None
+    use_ij_pos_encoding: bool = False
 
     def __post_init__(self, **kwargs):
         if self.layer_types is None:
