@@ -745,6 +745,14 @@ def shift_tokens_right(input_ids: torch.Tensor | None, pad_token_id: int):
 
 @auto_docstring
 class NemotronParseModel(NemotronParsePreTrainedModel):
+    """
+    NemotronParseModel is the model class for NemotronParse.
+
+    Args:
+        config (`NemotronParseConfig`):
+            The configuration object that defines the model architecture and hyperparameters.
+    """
+
     def __init__(self, config: NemotronParseConfig):
         super().__init__(config)
 

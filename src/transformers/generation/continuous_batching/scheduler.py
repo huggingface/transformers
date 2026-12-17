@@ -64,7 +64,7 @@ class Scheduler(ABC):
         # Active requests that failed cache allocation in the last scheduled batch w/ the length that was denied
         self.starved_requests: list[tuple[RequestState, int]] = []
 
-    def add_waiting_request(self, state: RequestState):
+    def add_waiting_request(self, state: RequestState) -> None:
         """Adds a request to the waiting list.
 
         Args:
@@ -80,9 +80,7 @@ class Scheduler(ABC):
         """Schedules requests for the next batch based on available token and cache budgets. This method selects which
         requests should be processed in the current batch, considering the budgets and the scheduler's prioritization
         rules. The token_budget is the maximum number of tokens that can be processed in a batch, and the cache_budget
-        is the maximum number of KV cache entries that can be read in a batch.
-        Returns the list of scheduled requests in their "FutureRequestState" form, a boolean indicating if the batch
-        uses the block table, the total number of query tokens and the maximum number of kv tokens read.
+        is the maximum number of KV cache entries that can be read in a batch. Returns a ScheduledBatch object.
 
         Args:
             token_budget (`int`):
@@ -91,9 +89,9 @@ class Scheduler(ABC):
                 The maximum number of KV cache entries that can be read in a batch.
 
         Returns:
-            `tuple[list[FutureRequestState] | None, bool, int, int]`: A tuple containing the list of scheduled requests
-            in their FutureRequestState form, a boolean indicating if the batch uses the block table, the total number
-            of query tokens, and the maximum number of kv tokens read.
+            `ScheduledBatch | None`: The scheduled requests in their `FutureRequestState` form, whether the batch uses
+            the block table, the total number of query tokens, and the maximum number of KV tokens read, or `None` if
+            no request could be scheduled.
         """
 
     def has_pending_requests(self) -> bool:

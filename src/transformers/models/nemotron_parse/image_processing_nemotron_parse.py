@@ -71,7 +71,13 @@ class NemotronParseImageProcessor(TorchvisionBackend):
             kwargs["size"] = size
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image's shortest edge to 1920, downscales it if needed to fit within 2560x1920, and pads it to
+        exactly 2560x1920, then rescales by `1/255` and normalizes with mean and standard deviation 0.5, returning the
+        images as `pixel_values`. These steps and sizes are the defaults.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

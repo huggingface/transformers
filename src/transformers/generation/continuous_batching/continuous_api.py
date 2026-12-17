@@ -830,16 +830,19 @@ class ContinuousBatchingManager:
             )
 
     def switch_to_cb_friendly_attn(self, model: ProtoPretrainedModel, auto_switch_to_flash: bool = True) -> None:
-        """Switch the attn implementation to one that is CB compatible. If auto_switch_to_flash is True, and the attn
-        implementation is SDPA or eager, also switch to flash if it is supported and available.
+        """Switch the attn implementation of the text model to one that is CB compatible. If auto_switch_to_flash is
+        True, and the attn implementation is SDPA or eager, also switch to flash if it is supported and available.
 
         Args:
             model (`ProtoPretrainedModel`):
-                The language model whose attention implementation will be modified
+                The model whose text model's attention implementation will be modified
             auto_switch_to_flash (`bool`, *optional*, defaults to `True`):
                 A boolean flag that, when true and the current implementation is SDPA or eager, attempts to switch to a
                 supported flash attention version if the model runs in half precision
         """
+        # Retrieve the text model and config: the rest is left untouched
+        text_config = model.config.get_text_config()
+        text_model = model if text_config is model.config else model.get_decoder()
         # The self._original_attn_impl is set only if the attn implementation is changed (makes this fn idempotent)
         original_attn_impl = text_config._attn_implementation
         target_implem = original_attn_impl
@@ -1034,11 +1037,17 @@ class ContinuousBatchingManager:
         cache comes back at a different address). The host-side buffer is kept alive for future releases.
         If `release_memory` is True, this yields the number of bytes released by this thread, or 0 if the cache was
         already released. If `release_memory` is False, this yields None.
+        If `reset_prefix_cache` is True, the prefix cache is reset when the pause ends, before the loop runs anything
+        with the new weights. Use it when you update the weights inside the pause. Under TP, pass the same value on
+        every rank. If another thread already holds the pause, the reset only happens one step after the pause ends.
 
         Args:
             release_memory (`bool`, *optional*, defaults to `False`):
                 If True, offloads the KV cache to host memory and frees device memory; if False, no memory is released.
                 This parameter defaults to False.
+            reset_prefix_cache (`bool`, *optional*, defaults to `False`):
+                Whether to reset the prefix cache when the pause ends. Set it when you update the weights inside the
+                pause.
 
         Returns:
             `Generator[int | None]`: Yields the number of bytes released by this thread if `release_memory` is True,

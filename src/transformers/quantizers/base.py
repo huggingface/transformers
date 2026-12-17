@@ -159,6 +159,9 @@ class HfQuantizer(ABC):
                 attribute.
             dtype (`torch.dtype | None`):
                 The input data type provided by the initialized module to cast the checkpoint tensor into.
+            source_key (`str`, *optional*):
+                The checkpoint key of `param`. Unused here; subclasses such as the FP8 quantizer use it to tell
+                unquantized weights apart from scales.
 
         Returns:
             `torch.dtype | None`: The input `dtype` if the parameter is floating-point and no deserialization operation
