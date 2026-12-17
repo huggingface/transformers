@@ -60,7 +60,7 @@ if is_torch_available():
     import torch
     from torch.export import ExportedProgram
 
-    from ..cache_utils import Cache, DynamicLayer
+    from ..cache_utils import Cache
     from ..modeling_utils import PreTrainedModel
 
 
@@ -229,28 +229,21 @@ def patch_forward_signature(model: PreTrainedModel, inputs: dict[str, Any]):
     "dynamo",
     "transformers.cache_utils.DynamicSlidingWindowLayer.update",
     "transformers.cache_utils.DynamicSlidingWindowLayer.get_mask_sizes",
-    "transformers.cache_utils.DynamicSlidingWindowLayer.get_seq_length",
 )
 def _patch_sliding_window_layer(original):
     """Trace sliding-window cache layers with their token count as a 0-d tensor (see `tensorize_sliding_window_lengths`).
 
     The count is then a graph input and output, and the cut to the window uses `sym_min` and `index_select`, which
-    torch.export keeps symbolic: the exported cache grows until the window, then stays there. A layer with an int count
-    (an empty cache, before its first update) traces as a full `DynamicLayer`. `StaticSlidingWindowLayer` is a ring
-    buffer that exports as is.
+    torch.export keeps symbolic: the exported cache grows until the window, then stays there, as in eager.
+    `StaticSlidingWindowLayer` is a ring buffer that exports as is.
     """
-    full = getattr(DynamicLayer, original.__name__)
-    bounded = {"update": _sliding_window_update, "get_mask_sizes": _sliding_window_get_mask_sizes}.get(
-        original.__name__, original
-    )
-
-    def patched(self, *args, **kwargs):
-        return (bounded if isinstance(self.cumulative_length, torch.Tensor) else full)(self, *args, **kwargs)
-
-    return patched
+    return {"update": _sliding_window_update, "get_mask_sizes": _sliding_window_get_mask_sizes}[original.__name__]
 
 
 def _sliding_window_update(self, key_states, value_states, *args, **kwargs):
+    if not self.is_initialized:
+        self.lazy_initialization(key_states, value_states)
+        self.cumulative_length = torch.zeros((), dtype=torch.long, device=key_states.device)
     self.cumulative_length = self.cumulative_length + key_states.shape[-2]
     keys = torch.cat([self.keys, key_states], dim=-2)
     values = torch.cat([self.values, value_states], dim=-2)
@@ -266,6 +259,8 @@ def _sliding_window_update(self, key_states, value_states, *args, **kwargs):
 
 
 def _sliding_window_get_mask_sizes(self, query_length):
+    if not self.is_initialized:
+        return query_length, 0
     kv_length = self.keys.shape[-2] + query_length
     # One offset per key, as the mask functions expect from a tensor offset
     return kv_length, (self.cumulative_length - self.keys.shape[-2]).expand(kv_length)
