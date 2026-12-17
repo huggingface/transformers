@@ -217,6 +217,7 @@ class OpenAIPrivacyFilterModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", (8, 6)): ['O', 'O', 'O', 'B-private_person', 'E-private_person', 'O', 'O', 'O', 'O', 'B-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'E-private_email', 'O'],
                 ("xpu", 5): ['O', 'O', 'O', 'B-private_person', 'E-private_person', 'O', 'O', 'O', 'O', 'B-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'E-private_email', 'O'],
+                ("tpu", None): ['O', 'O', 'O', 'B-private_person', 'E-private_person', 'O', 'O', 'O', 'O', 'B-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'I-private_email', 'E-private_email', 'O'],
             }
         )  # fmt: skip
         EXPECTED_TOKEN_CLASSES = expected_token_classes.get_expectation()

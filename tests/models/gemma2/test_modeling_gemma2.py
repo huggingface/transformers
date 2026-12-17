@@ -223,6 +223,9 @@ class Gemma2IntegrationTest(unittest.TestCase):
                 ("rocm", (9, 5)): [
                     "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
                 ],
+                ("tpu", None): [
+                    "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
+                ],
             }
         )
         EXPECTED_TEXT_COMPLETION = EXPECTED_TEXT_COMPLETIONS.get_expectation()
