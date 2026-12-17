@@ -624,11 +624,15 @@ class StaticSlidingWindowLayer(StaticLayer):
         # This needs to be checked dynamically, as it's only True if we never go beyond the window
         self._is_croppable = max_cache_len <= sliding_window
         self.slots = torch.arange(self.max_cache_len)
+        # Tensor counterpart of `max_cache_len` for the slot arithmetic: under `torch.compile`, an int that becomes dynamic
+        # after a recompile is dropped from the inputs of the CUDA graph partitions using it (pytorch/pytorch#210059)
+        self.max_cache_len_tensor = torch.tensor(self.max_cache_len)
         self.is_empty = True
 
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
         super().lazy_initialization(key_states, value_states)
         self.slots = self.slots.to(self.device)
+        self.max_cache_len_tensor = self.max_cache_len_tensor.to(self.device)
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
@@ -657,19 +661,16 @@ class StaticSlidingWindowLayer(StaticLayer):
                 full_key_states = torch.cat((self.in_order(self.keys), key_states), dim=-2)
                 full_value_states = torch.cat((self.in_order(self.values), value_states), dim=-2)
 
-        # Only the last `max_cache_len` states are kept if we have more than that, each in the slot of its position.
-        # Note that we do not use `self.max_cache_len` here due to a bug with `compile` with cudagraph that would reuse the same graph
-        # for a new run with a different length instead of recompiling with the new length (using the shape works correctly)
-        max_cache_len = self.keys.shape[-2]
-        cache_position = torch.arange(kv_length, device=self.device)[-max_cache_len:] + self.cumulative_length
-        cache_position = cache_position % max_cache_len
+        # Only the last `max_cache_len` states are kept if we have more than that, each in the slot of its position
+        cache_position = torch.arange(kv_length, device=self.device)[-self.max_cache_len :] + self.cumulative_length
+        cache_position = cache_position % self.max_cache_len_tensor
         try:
-            self.keys.index_copy_(2, cache_position, key_states[..., -max_cache_len:, :])
-            self.values.index_copy_(2, cache_position, value_states[..., -max_cache_len:, :])
+            self.keys.index_copy_(2, cache_position, key_states[..., -self.max_cache_len :, :])
+            self.values.index_copy_(2, cache_position, value_states[..., -self.max_cache_len :, :])
         except NotImplementedError:
             # Fallback for devices like MPS where index_copy_ might not be supported.
-            self.keys[:, :, cache_position] = key_states[..., -max_cache_len:, :]
-            self.values[:, :, cache_position] = value_states[..., -max_cache_len:, :]
+            self.keys[:, :, cache_position] = key_states[..., -self.max_cache_len :, :]
+            self.values[:, :, cache_position] = value_states[..., -self.max_cache_len :, :]
 
         self.is_empty = False
         self.cumulative_length.add_(kv_length)
@@ -691,13 +692,13 @@ class StaticSlidingWindowLayer(StaticLayer):
                 return kv_length, (self.cumulative_length - self.max_cache_len).expand(kv_length)
 
         # The offset for each key is `cumulative_length - slots` rounded to the nearest multiple of `max_cache_len`
-        kv_offsets = (self.cumulative_length - self.slots) // self.max_cache_len * self.max_cache_len
+        kv_offsets = (self.cumulative_length - self.slots) // self.max_cache_len_tensor * self.max_cache_len_tensor
         return self.max_cache_len, kv_offsets
 
     def in_order(self, states: torch.Tensor) -> torch.Tensor:
         """The cached `states` (keys or values) from the oldest to the newest, i.e. the ring buffer rolled. Invalid
         positions (i.e. positions not yet filled if the buffer is not full) go on the left."""
-        slots = (self.slots + self.cumulative_length) % self.max_cache_len
+        slots = (self.slots + self.cumulative_length) % self.max_cache_len_tensor
         return states.index_select(-2, slots)
 
     def reset(self) -> None:
