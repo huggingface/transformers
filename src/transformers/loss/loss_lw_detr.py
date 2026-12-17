@@ -20,8 +20,8 @@ from ..distributed.utils import _is_torch_distributed_initialized
 from ..utils import is_scipy_available, is_vision_available, logging
 from .loss_for_object_detection import (
     HungarianMatcher,
-    _prepare_matcher_inputs,
     _set_aux_loss,
+    _upcast,
     box_iou,
     dice_loss,
     generalized_box_iou,
@@ -51,7 +51,9 @@ class LwDetrHungarianMatcher(HungarianMatcher):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits, predicted_boxes, target_boxes = _prepare_matcher_inputs(outputs, targets)
+        logits = _upcast(outputs["logits"].flatten(0, 1))
+        predicted_boxes = _upcast(outputs["pred_boxes"].flatten(0, 1))
+        target_boxes = torch.cat([target["boxes"].to(predicted_boxes) for target in targets])
         class_probabilities = logits.sigmoid()
         target_ids = torch.cat([target["class_labels"] for target in targets])
 

@@ -286,16 +286,6 @@ class ImageLoss(nn.Module):
         return losses
 
 
-def _prepare_matcher_inputs(
-    outputs: dict[str, Tensor], targets: list[dict[str, Tensor]]
-) -> tuple[Tensor, Tensor, Tensor]:
-    logits = _upcast(outputs["logits"].flatten(0, 1))
-    predicted_boxes = _upcast(outputs["pred_boxes"].flatten(0, 1))
-    target_boxes = torch.cat([_upcast(target["boxes"]) for target in targets])
-    box_dtype = torch.result_type(predicted_boxes, target_boxes)
-    return logits, predicted_boxes.to(box_dtype), target_boxes.to(box_dtype)
-
-
 # taken from https://github.com/facebookresearch/detr/blob/master/models/matcher.py
 class HungarianMatcher(nn.Module):
     """
@@ -353,7 +343,9 @@ class HungarianMatcher(nn.Module):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits, predicted_boxes, target_boxes = _prepare_matcher_inputs(outputs, targets)
+        logits = _upcast(outputs["logits"].flatten(0, 1))
+        predicted_boxes = _upcast(outputs["pred_boxes"].flatten(0, 1))
+        target_boxes = torch.cat([target["boxes"].to(predicted_boxes) for target in targets])
         class_probabilities = logits.softmax(-1)
         target_ids = torch.cat([target["class_labels"] for target in targets])
 

@@ -23,7 +23,6 @@ from ..utils import is_scipy_available, logging
 from ..utils.generic import maybe_autocast
 from .loss_for_object_detection import (
     HungarianMatcher,
-    _prepare_matcher_inputs,
     _upcast,
     dice_loss,
     generalized_box_iou,
@@ -218,7 +217,9 @@ class RfDetrHungarianMatcher(HungarianMatcher):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits, predicted_boxes, target_boxes = _prepare_matcher_inputs(outputs, targets)
+        logits = _upcast(outputs["logits"].flatten(0, 1))
+        predicted_boxes = _upcast(outputs["pred_boxes"].flatten(0, 1))
+        target_boxes = torch.cat([target["boxes"].to(predicted_boxes) for target in targets])
         class_probabilities = logits.sigmoid()
         predicted_masks = _upcast(outputs["pred_masks"].flatten(0, 1))  # [batch_size * num_queries, H, W]
         target_ids = torch.cat([target["class_labels"] for target in targets])

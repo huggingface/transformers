@@ -18,7 +18,7 @@ import torch.nn.functional as F
 
 from ..utils import is_scipy_available, is_vision_available, logging, requires_backends
 from .loss_for_object_detection import (
-    _prepare_matcher_inputs,
+    _upcast,
     box_iou,
     dice_loss,
     generalized_box_iou,
@@ -97,7 +97,9 @@ class RTDetrHungarianMatcher(nn.Module):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits, predicted_boxes, target_boxes = _prepare_matcher_inputs(outputs, targets)
+        logits = _upcast(outputs["logits"].flatten(0, 1))
+        out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))
+        target_bbox = torch.cat([target["boxes"].to(out_bbox) for target in targets])
         target_ids = torch.cat([target["class_labels"] for target in targets])
         # Compute the classification cost. Contrary to the loss, we don't use the NLL,
         # but approximate it in 1 - proba[target class].
@@ -117,11 +119,9 @@ class RTDetrHungarianMatcher(nn.Module):
             class_cost = -class_probabilities[:, target_ids]
 
         # Compute the L1 cost between boxes
-        bbox_cost = torch.cdist(predicted_boxes, target_boxes, p=1)
+        bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
         # Compute the giou cost between boxes
-        giou_cost = -generalized_box_iou(
-            center_to_corners_format(predicted_boxes), center_to_corners_format(target_boxes)
-        )
+        giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
         # Compute the final cost matrix
         cost_matrix = self.bbox_cost * bbox_cost + self.class_cost * class_cost + self.giou_cost * giou_cost
         # Replace NaN and inf values with max value to avoid linear_sum_assignment errors. Max value is used to match

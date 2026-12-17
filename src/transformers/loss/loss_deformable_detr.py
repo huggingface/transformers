@@ -6,8 +6,8 @@ from ..utils import is_scipy_available, logging
 from .loss_for_object_detection import (
     HungarianMatcher,
     ImageLoss,
-    _prepare_matcher_inputs,
     _set_aux_loss,
+    _upcast,
     generalized_box_iou,
     sigmoid_focal_loss,
 )
@@ -30,7 +30,9 @@ class DeformableDetrHungarianMatcher(HungarianMatcher):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits, predicted_boxes, target_boxes = _prepare_matcher_inputs(outputs, targets)
+        logits = _upcast(outputs["logits"].flatten(0, 1))
+        predicted_boxes = _upcast(outputs["pred_boxes"].flatten(0, 1))
+        target_boxes = torch.cat([target["boxes"].to(predicted_boxes) for target in targets])
         class_probabilities = logits.sigmoid()
         target_ids = torch.cat([target["class_labels"] for target in targets])
 

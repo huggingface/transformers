@@ -35,6 +35,8 @@ from transformers.testing_utils import (
     require_scipy,
     require_torch,
     require_torch_accelerator,
+    require_torch_bf16,
+    require_torch_fp16,
     require_vision,
     slow,
     torch_device,
@@ -590,14 +592,21 @@ class RTDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
         ]
         return matcher, logits, pred_boxes, targets
 
-    @parameterized.expand(["float16", "bfloat16"])
     @require_scipy
-    def test_matcher_with_reduced_precision(self, dtype):
+    @require_torch_fp16
+    def test_matcher_float16(self):
+        self._check_matcher_with_reduced_precision(torch.float16)
+
+    @require_scipy
+    @require_torch_bf16
+    def test_matcher_bfloat16(self):
+        self._check_matcher_with_reduced_precision(torch.bfloat16)
+
+    def _check_matcher_with_reduced_precision(self, dtype):
         matcher, logits, predicted_boxes, targets = self._prepare_matcher_and_targets(num_queries=2, num_targets=1)
         # Both sigmoid scores round to 1 in fp16 and bf16.
         predicted_boxes[:] = targets[0]["boxes"]
         logits[0, :, 0] = torch.tensor([9.0, 10.0])
-        dtype = getattr(torch, dtype)
         outputs = {"logits": logits.to(dtype), "pred_boxes": predicted_boxes.to(dtype)}
 
         source_indices, _ = matcher(outputs, targets)[0]

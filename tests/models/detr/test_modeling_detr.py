@@ -424,7 +424,10 @@ class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
         outputs = model(pixel_values=pixel_values.bfloat16(), labels=labels)
         self.assertTrue(outputs.loss.isfinite())
         outputs.loss.backward()
-        self.assertTrue(model.class_labels_classifier.weight.grad.isfinite().all())
+        for name, parameter in model.named_parameters():
+            if parameter.requires_grad:
+                self.assertIsNotNone(parameter.grad, name)
+                self.assertTrue(parameter.grad.isfinite().all(), name)
 
     def test_forward_auxiliary_loss(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
