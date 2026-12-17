@@ -44,6 +44,8 @@ class Ernie4_5_VLMoeVideoProcessingTester:
         temporal_patch_size=2,
         patch_size=14,
         merge_size=2,
+        min_frames=1,
+        max_frames=16,
         do_resize=True,
         size=None,
         do_normalize=True,
@@ -69,6 +71,8 @@ class Ernie4_5_VLMoeVideoProcessingTester:
         self.patch_size = patch_size
         self.merge_size = merge_size
         self.draw_on_frames = draw_on_frames
+        self.min_frames = min_frames
+        self.max_frames = max_frames
 
     def prepare_video_processor_dict(self):
         return {
@@ -80,6 +84,8 @@ class Ernie4_5_VLMoeVideoProcessingTester:
             "do_convert_rgb": self.do_convert_rgb,
             "do_sample_frames": True,
             "draw_on_frames": self.draw_on_frames,
+            "min_frames": self.min_frames,
+            "max_frames": self.max_frames,
         }
 
     def prepare_video_metadata(self, videos):
@@ -315,9 +321,8 @@ class Ernie4_5_VLMoeVideoProcessingTest(VideoProcessingTestMixin, unittest.TestC
         for video_processing_class in self.video_processor_list:
             video_processor_dict = self.video_processor_dict.copy()
             video_processing = video_processing_class(**video_processor_dict)
+            video_processing.num_frames = 8
 
-            prev_num_frames = self.video_processor_tester.num_frames
-            self.video_processor_tester.num_frames = 8
             prev_min_resolution = getattr(self.video_processor_tester, "min_resolution", None)
             prev_max_resolution = getattr(self.video_processor_tester, "max_resolution", None)
             self.video_processor_tester.min_resolution = 56
@@ -347,7 +352,6 @@ class Ernie4_5_VLMoeVideoProcessingTest(VideoProcessingTestMixin, unittest.TestC
             with self.assertRaises(ValueError):
                 video_processing(video_inputs[0], num_frames=10, return_tensors="pt")[self.input_name]
 
-            self.video_processor_tester.num_frames = prev_num_frames
             if prev_min_resolution is not None:
                 self.video_processor_tester.min_resolution = prev_min_resolution
             if prev_max_resolution is not None:

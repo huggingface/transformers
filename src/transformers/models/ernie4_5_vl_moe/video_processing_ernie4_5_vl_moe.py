@@ -327,7 +327,6 @@ class Ernie4_5_VLMoeVideoProcessor(BaseVideoProcessor):
         if fps is not None and num_frames is not None:
             raise ValueError("`num_frames` and `fps` are mutually exclusive arguments, please use only one!")
 
-        num_frames = num_frames if num_frames is not None else self.num_frames
         min_frames = min_frames if min_frames is not None else self.min_frames
         max_frames = max_frames if max_frames is not None else self.max_frames
         total_num_frames = metadata.total_num_frames
