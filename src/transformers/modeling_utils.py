@@ -34,6 +34,7 @@ from zipfile import is_zipfile
 
 import torch
 from huggingface_hub import is_offline_mode, split_torch_state_dict_into_shards
+from huggingface_hub.utils import httpx
 from packaging import version
 from safetensors import safe_open
 from safetensors.torch import load as _safe_load_bytes
@@ -3922,6 +3923,12 @@ class PreTrainedModel(
             )
             try:
                 kernelize(self, device_map=device_map)
+            # Before ValueError: some Hub errors, like BadRequestError, are also ValueErrors
+            except httpx.HTTPError as e:
+                logger.warning_once(
+                    f"Hub error while loading the hub kernels, falling back to the reference PyTorch implementation: {e}"
+                )
+                self.reset_kernels()
             except ValueError as e:
                 if not (getattr(self, "_kernels_local_files_only", False) or is_offline_mode()):
                     raise e
