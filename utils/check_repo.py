@@ -228,6 +228,7 @@ IGNORE_NON_TESTED = [
 # Update this list with test files that don't have a tester with a `all_model_classes` variable and which don't
 # trigger the common tests.
 TEST_FILES_WITH_NO_COMMON_TESTS = [
+    "models/masa/test_modeling_masa.py",  # forward takes a list of boxes per image, not supported by common tests
     "models/decision_transformer/test_modeling_decision_transformer.py",
     "models/esmfold2/test_modeling_esmfold2.py",
     "models/camembert/test_modeling_camembert.py",
@@ -256,6 +257,7 @@ IGNORE_NON_AUTO_CONFIGURED = (
     PRIVATE_MODELS.copy()
     + [
         # models to ignore for model xxx mapping
+        "MasaForObjectTracking",  # no auto class for object tracking
         "Aimv2TextModel",
         "AlignTextModel",
         "AlignVisionModel",
