@@ -193,8 +193,8 @@ class MoonshineStreamingEncoderAttention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
         self.is_causal = False
-        # Flash Attention takes the window as inclusive (left, right) bounds, the other implementations use the mask
-        self.sliding_window = tuple(max(window_size - 1, 0) for window_size in config.sliding_windows[layer_idx])
+        # Flash Attention takes the window as inclusive (left, right) bounds, matching config.sliding_windows.
+        self.sliding_window = tuple(config.sliding_windows[layer_idx])
 
         self.q_proj = nn.Linear(
             config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
@@ -350,6 +350,20 @@ class MoonshineStreamingPreTrainedModel(PreTrainedModel):
             super()._init_weights(module)
 
 
+def inclusive_sliding_window_mask_function(sliding_window: tuple[int, int]) -> Callable:
+    """
+    This creates uni/bidirectional attention mask with inclusive sliding window bounds.
+    """
+
+    def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
+        left_window_size, right_window_size = sliding_window
+
+        dist = q_idx - kv_idx
+        return (dist >= -right_window_size) & (dist <= left_window_size)
+
+    return inner_mask
+
+
 def sliding_window_mask_function(sliding_window: tuple[int, int]) -> Callable:
     """
     This creates uni/bidirectional attention mask with sliding window.
@@ -420,7 +434,7 @@ class MoonshineStreamingEncoder(MoonshineStreamingPreTrainedModel):
                     # Flash Attention applies the windows itself, from the `sliding_window` of the attention layers
                     and_mask_function=None
                     if is_flash_attention_requested(self.config)
-                    else sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
+                    else inclusive_sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
                     **mask_kwargs,
                 )
                 for layer_idx in range(self.config.num_hidden_layers)

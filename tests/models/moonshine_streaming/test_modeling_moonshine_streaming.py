@@ -506,6 +506,36 @@ class MoonshineStreamingModelTest(ModelTesterMixin, PipelineTesterMixin, Unittes
     def test_model_rope_scaling_from_config(self, scaling_type):
         pass
 
+    def test_encoder_sliding_window_inclusive_bounds(self):
+        from transformers.models.moonshine_streaming import MoonshineStreamingEncoderConfig
+        from transformers.models.moonshine_streaming.modeling_moonshine_streaming import MoonshineStreamingEncoder
+
+        config = MoonshineStreamingEncoderConfig(
+            hidden_size=16,
+            intermediate_size=32,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            num_hidden_layers=4,
+            sliding_windows=((16, 4), (16, 0), (8, 2), (8, 0)),
+            attn_implementation="eager",
+        )
+        encoder = MoonshineStreamingEncoder(config).eval().to(torch_device)
+        input_values = 0.1 * torch.randn(1, 32000, device=torch_device)
+        attention_mask = torch.ones_like(input_values, dtype=torch.long)
+
+        with torch.no_grad():
+            attentions = encoder(
+                input_values=input_values, attention_mask=attention_mask, output_attentions=True
+            ).attentions
+
+        query = 50
+        for layer_idx, (window, weights) in enumerate(zip(config.sliding_windows, attentions)):
+            seen = (weights[0, :, query] > 0).any(0).nonzero().flatten()
+            past = int((seen < query).sum())
+            future = int((seen > query).sum())
+            self.assertEqual((past, future), tuple(window), msg=f"layer {layer_idx}")
+            self.assertEqual(encoder.layers[layer_idx].self_attn.sliding_window, tuple(window))
+
 
 @require_torch
 class MoonshineStreamingModelIntegrationTests(unittest.TestCase):
