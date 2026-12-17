@@ -18,12 +18,13 @@ import importlib.util
 import inspect
 import itertools
 import re
+import unittest
 
 import pytest
 import torch
 from parameterized import parameterized
 
-from transformers import GenerationConfig, set_seed
+from transformers import GenerationConfig, LlamaConfig, LlamaForCausalLM, StaticCache, set_seed
 from transformers.exporters.exporter_dynamo import DynamoConfig, DynamoExporter
 from transformers.exporters.exporter_executorch import ExecutorchConfig, ExecutorchExporter
 from transformers.exporters.exporter_onnx import OnnxConfig, OnnxExporter
@@ -40,6 +41,7 @@ from transformers.exporters.utils import (
 )
 from transformers.testing_utils import (
     require_executorch,
+    require_flex_attention,
     require_onnxruntime,
     require_onnxscript,
     require_openvino,
@@ -1360,3 +1362,73 @@ class ExportGenerateTesterMixin(ExportTesterMixin):
                     if executorch_outputs is None:  # ExecuTorch runtime limit
                         continue
                     self.assertEqual(len(executorch_outputs), len(eager_outputs[name]))
+
+
+@pytest.mark.torch_export_test
+@require_flex_attention
+@require_torch_greater_or_equal(MIN_EXPORT_TORCH_VERSION)
+class DynamoFlexAttentionExportTest(unittest.TestCase):
+    """FlexAttention exports through `DynamoExporter` only (the other backends have no flex op), so the per-model
+    sweeps, which run on `sdpa`, don't cover it."""
+
+    def setUp(self):
+        torch.manual_seed(0)
+        # The compiled CPU flex kernel gives wrong (sometimes NaN) outputs for head dims below 32
+        config = LlamaConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            max_position_embeddings=128,
+        )
+        self.model = LlamaForCausalLM(config).eval()
+        self.model.set_attn_implementation("flex_attention")
+
+    @parameterized.expand([(False,), (True,)])
+    def test_export_with_padding(self, dynamic):
+        """Traced on an unpadded batch, the graph must still apply the padding mask: tracing can't skip it by reading
+        the mask's values."""
+        input_ids = torch.randint(0, 64, (2, 8))
+        attention_mask = torch.ones(2, 8, dtype=torch.long)
+        exported = DynamoExporter().export(
+            self.model,
+            {"input_ids": input_ids, "attention_mask": attention_mask},
+            config=DynamoConfig(dynamic=dynamic),
+        )
+        self.assertTrue(
+            any("flex_attention" in str(node.target) for node in exported.program.graph.nodes),
+            "The exported graph has no flex attention op.",
+        )
+
+        attention_mask[1, :3] = 0
+        with torch.no_grad():
+            expected = self.model(input_ids=input_ids, attention_mask=attention_mask).logits
+        logits = exported(input_ids=input_ids, attention_mask=attention_mask).logits
+        real_tokens = attention_mask.bool()
+        torch.testing.assert_close(logits[real_tokens], expected[real_tokens], atol=1e-4, rtol=1e-4)
+
+    def test_static_cache_decode(self):
+        """An exported decode step, run at every position, matches a full forward pass. The mask must not see the
+        position the static cache has already advanced to in the same forward."""
+        input_ids = torch.randint(0, 64, (1, 6))
+        with torch.no_grad():
+            expected = self.model(input_ids).logits[0]
+
+        def step(position):
+            return {"input_ids": input_ids[:, position : position + 1], "position_ids": torch.tensor([[position]])}
+
+        cache = StaticCache(config=self.model.config, max_cache_len=32)
+        with torch.no_grad():
+            self.model(**step(0), cache=cache)
+        exported = DynamoExporter().export(self.model, {**step(1), "cache": cache}, config=DynamoConfig())
+
+        cache = StaticCache(config=self.model.config, max_cache_len=32)
+        with torch.no_grad():
+            self.model(**step(0), cache=cache)
+        for position in range(1, input_ids.shape[1]):
+            with self.subTest(position=position):
+                logits = exported.runners["model"](**step(position), cache=cache).logits[0, -1]
+                torch.testing.assert_close(logits, expected[position], atol=1e-4, rtol=1e-4)

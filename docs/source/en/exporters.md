@@ -921,9 +921,11 @@ PyTorch patterns. The exporters work around these with a small set of reversible
 and FX-level fixes applied at well-defined points in the export flow. None of this is
 visible from the public `export` API, but the most common things to know:
 
-- FlashAttention and FlexAttention are not exportable on any backend. `sdpa` is the preferred
-setting and `eager` also works (slower). Set one of them on the model before calling `export`
-if it's using something else.
+- FlashAttention is not exportable on any backend. FlexAttention exports with [`DynamoExporter`]
+only, since ONNX, OpenVINO, and ExecuTorch have no equivalent op. [`~HfExporter.export_for_generation`]
+doesn't support it yet, because it would pass the precomputed flex `BlockMask` as a graph input.
+`sdpa` is the preferred setting and `eager` also works (slower). Set one of them on the model
+before calling `export` if it's using something else.
 - `grouped_mm` traces fine through `DynamoExporter` and is auto-translated for `OnnxExporter`.
 For `ExecutorchExporter` with either XNNPACK or MLX, the exporter swaps MoE experts to
 `batched_mm` before export.

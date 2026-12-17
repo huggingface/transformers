@@ -36,7 +36,9 @@ if is_torch_available():
     from transformers import DynamicCache, LlamaConfig, Qwen3NextConfig, StaticCache
     from transformers.cache_utils import DynamicSlidingWindowLayer
     from transformers.masking_utils import (
+        add_offsets_to_mask_function,
         bidirectional_mask_function,
+        causal_mask_function,
         create_bidirectional_mask,
         create_causal_mask,
         create_chunked_causal_mask,
@@ -146,6 +148,14 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
 
         # We compatre the str representations, as the BlockMask objects themselves cannot easily be compared
         self.assertEqual(causal_mask.to_string(), EXPECTED_BLOCK_MASK.to_string())
+
+    def test_mask_function_snapshots_tensor_offsets(self):
+        # Flex evaluates the mask function lazily, after `StaticLayer.update` has advanced the cache's
+        # `cumulative_length` (the tensor passed as `q_offset`) in place
+        q_offset = torch.tensor(3)
+        mask_function = add_offsets_to_mask_function(causal_mask_function, q_offset, 0)
+        q_offset.add_(1)
+        self.assertFalse(mask_function(0, 0, torch.tensor(0), torch.tensor(4)))
 
     def test_find_packed_sequence_indices(self):
         position_ids = torch.tensor([[0, 1, 2, 3, 0, 1, 0, 1, 2, 3], [0, 1, 2, 3, 4, 5, 0, 1, 2, 3]])
