@@ -46,6 +46,7 @@ if is_torch_available():
         _interleave_output_files,
         _load_model_checkpoint_distributed,
         _SafetensorsWriter,
+        _save_model_checkpoint_distributed,
         consolidate_distributed_checkpoint,
         load_optimizer_distributed,
         save_optimizer_distributed,
@@ -176,13 +177,17 @@ def _test_save_adapter(rank, directory, source_config):
 
 def _test_save_for_consolidation(rank, directory):
     with _distributed_context(rank, directory):
-        model = LlamaForCausalLM.from_pretrained(f"{directory}/seed", distributed_config=DistributedConfig(tp_size=4))
+        model = MixtralForCausalLM.from_pretrained(
+            f"{directory}/seed", distributed_config=DistributedConfig(tp_size=4)
+        )
         model.save_pretrained(f"{directory}/checkpoint", distributed_checkpoint=True)
 
 
 def _test_save_and_push_to_hub(rank, directory):
     with _distributed_context(rank, directory):
-        model = LlamaForCausalLM.from_pretrained(f"{directory}/seed", distributed_config=DistributedConfig(tp_size=4))
+        model = MixtralForCausalLM.from_pretrained(
+            f"{directory}/seed", distributed_config=DistributedConfig(tp_size=4)
+        )
         save_directory = os.path.join(directory, "checkpoint")
         output_dir = os.path.join(save_directory, "consolidated")
         with (
@@ -202,6 +207,7 @@ def _test_save_and_push_to_hub(rank, directory):
                 save_directory,
                 distributed_checkpoint=True,
                 push_to_hub=True,
+                max_shard_size="10KB",
                 repo_id="test/repo",
                 commit_message="Export DCP",
                 token="test-token",
@@ -209,10 +215,10 @@ def _test_save_and_push_to_hub(rank, directory):
                 private=True,
             )
             if rank == 0:
+                consolidate.assert_called_once_with(save_directory, output_dir, max_shard_size="10KB", model=model)
                 api.return_value.create_repo.assert_called_once_with(
                     "test/repo", exist_ok=True, token="test-token", private=True
                 )
-                consolidate.assert_called_once_with(save_directory, output_dir)
                 model_card.return_value.save.assert_called_once_with(os.path.join(output_dir, "README.md"))
                 upload.assert_called_once_with(
                     output_dir,
@@ -223,8 +229,8 @@ def _test_save_and_push_to_hub(rank, directory):
                     create_pr=True,
                 )
             else:
-                api.return_value.create_repo.assert_not_called()
                 consolidate.assert_not_called()
+                api.return_value.create_repo.assert_not_called()
                 model_card.assert_not_called()
                 upload.assert_not_called()
 
@@ -431,24 +437,62 @@ class DistributedUtilsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             mp.spawn(_test_requested_shard_size, args=(directory,), nprocs=4, join=True)
 
+    @require_torch_greater_or_equal("2.9")
     def test_consolidate_distributed_checkpoint_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
-            reference = LlamaForCausalLM(self.config)
-            reference.save_pretrained(f"{directory}/seed")
+            reference = MixtralForCausalLM(self.moe_config)
+            reference.save_pretrained(f"{directory}/seed", max_shard_size="10KB")
             mp.spawn(_test_save_for_consolidation, args=(directory,), nprocs=4, join=True)
 
             output_dir = os.path.join(directory, "consolidated")
-            consolidate_distributed_checkpoint(os.path.join(directory, "checkpoint"), output_dir)
-            restored = LlamaForCausalLM.from_pretrained(
-                output_dir, config=self.config, generation_config=reference.generation_config
+            consolidate_distributed_checkpoint(
+                os.path.join(directory, "checkpoint"),
+                output_dir,
+                max_shard_size="10KB",
+                model=MixtralForCausalLM.from_pretrained(f"{directory}/seed"),
+            )
+
+            # Same weight names as a non-distributed save (one tensor per expert, no tied `lm_head`), split in files
+            # of at most `max_shard_size`.
+            seed_index = json.loads(Path(f"{directory}/seed/{SAFE_WEIGHTS_INDEX_NAME}").read_text(encoding="utf-8"))
+            index = json.loads(Path(output_dir, SAFE_WEIGHTS_INDEX_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(set(index["weight_map"]), set(seed_index["weight_map"]))
+            files = set(index["weight_map"].values())
+            self.assertGreater(len(files), 4)
+            restored = MixtralForCausalLM.from_pretrained(
+                output_dir, config=self.moe_config, generation_config=reference.generation_config
             )
             torch.testing.assert_close(restored.state_dict(), reference.state_dict())
 
     @require_torch_greater_or_equal("2.9")
+    def test_consolidate_conversion_across_shards(self):
+        model = LlamaForCausalLM(self.config)
+        model._weight_conversions = [
+            WeightConverter(
+                source_patterns="self_attn.qkv_proj.weight",
+                target_patterns=["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                operations=[Chunk(dim=0)],
+            )
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint_dir = Path(directory) / "checkpoint"
+            output_dir = Path(directory) / "consolidated"
+            _save_model_checkpoint_distributed(model, checkpoint_dir)
+            consolidate_distributed_checkpoint(checkpoint_dir, output_dir, max_shard_size="1KB", model=model)
+
+            index = json.loads((output_dir / SAFE_WEIGHTS_INDEX_NAME).read_text(encoding="utf-8"))
+            prefix = "model.layers.0.self_attn"
+            fused_name = f"{prefix}.qkv_proj.weight"
+            filename = index["weight_map"][fused_name]
+            expected = torch.cat([model.state_dict()[f"{prefix}.{name}_proj.weight"] for name in "qkv"])
+            torch.testing.assert_close(load_file(output_dir / filename)[fused_name], expected)
+            self.assertEqual(sum(fused_name in load_file(path) for path in output_dir.glob("*.safetensors")), 1)
+
+    @require_torch_greater_or_equal("2.9")
     def test_save_and_push_to_hub(self):
         with tempfile.TemporaryDirectory() as directory:
-            reference = LlamaForCausalLM(self.config)
-            reference.save_pretrained(f"{directory}/seed")
+            reference = MixtralForCausalLM(self.moe_config)
+            reference.save_pretrained(f"{directory}/seed", max_shard_size="10KB")
             mp.spawn(_test_save_and_push_to_hub, args=(directory,), nprocs=4, join=True)
 
             checkpoint_dir = Path(directory) / "checkpoint"
@@ -458,8 +502,18 @@ class DistributedUtilsTest(unittest.TestCase):
             self.assertTrue((output_dir / "config.json").is_file())
             self.assertTrue((output_dir / "generation_config.json").is_file())
             self.assertTrue((output_dir / "README.md").is_file())
+
+            # The uploaded checkpoint has the original weight names (one tensor per expert, no tied `lm_head`) and is
+            # split in files of at most `max_shard_size`, like a non-distributed save.
+            seed_index = json.loads(Path(f"{directory}/seed/{SAFE_WEIGHTS_INDEX_NAME}").read_text(encoding="utf-8"))
+            saved_index = json.loads((output_dir / SAFE_WEIGHTS_INDEX_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(set(saved_index["weight_map"]), set(seed_index["weight_map"]))
+            self.assertGreater(len(set(saved_index["weight_map"].values())), 1)
+
             for path in (checkpoint_dir, output_dir):
-                torch.testing.assert_close(LlamaForCausalLM.from_pretrained(path).state_dict(), reference.state_dict())
+                torch.testing.assert_close(
+                    MixtralForCausalLM.from_pretrained(path).state_dict(), reference.state_dict()
+                )
 
     def test_load_model_checkpoint_distributed(self):
         with tempfile.TemporaryDirectory() as directory:
