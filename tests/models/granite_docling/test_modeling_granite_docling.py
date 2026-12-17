@@ -13,6 +13,7 @@
 # limitations under the License.
 """Testing suite for the PyTorch GraniteDocling model."""
 
+import re
 import unittest
 from unittest import mock
 
@@ -420,4 +421,9 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             single = self.processor(text=self.prompt, images=page, return_tensors="pt").to(model.device)
             alone = model.generate(**single, max_new_tokens=32, do_sample=False)
             alone_text = self.processor.decode(alone[0, single["input_ids"].shape[1] :], skip_special_tokens=False)
-            self.assertEqual(alone_text, generated_text.replace("<|pad|>", ""))
+            batched_text = generated_text.replace("<|pad|>", "")
+            # A box may land one location step apart alone and batched (e.g. on TPU), the rest must match
+            location = re.compile(r'<location value="(\d+)"/>')
+            self.assertEqual(location.sub("<location/>", alone_text), location.sub("<location/>", batched_text))
+            for alone_value, batched_value in zip(location.findall(alone_text), location.findall(batched_text)):
+                self.assertLessEqual(abs(int(alone_value) - int(batched_value)), 1)
