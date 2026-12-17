@@ -27,6 +27,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -41,21 +42,15 @@ class Lfm2MoeModelTester(CausalLMModelTester):
         base_model_class = Lfm2MoeModel
         causal_lm_class = Lfm2MoeForCausalLM
 
-    def __init__(
-        self,
-        parent,
-        num_dense_layers=1,
-        num_hidden_layers=2,
-        layer_types=["full_attention", "conv"],
-    ):
-        super().__init__(parent)
-        self.layer_types = layer_types
-        self.num_dense_layers = num_dense_layers
-        self.num_hidden_layers = num_hidden_layers
+    small_config_overrides = {
+        "num_dense_layers": 1,
+        "num_hidden_layers": 2,
+        "layer_types": ["full_attention", "conv"],
+    }
 
 
 @require_torch
-class Lfm2MoeModelTest(CausalLMModelTest, unittest.TestCase):
+class Lfm2MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     all_model_classes = (Lfm2MoeModel, Lfm2MoeForCausalLM) if is_torch_available() else ()
     pipeline_model_mapping = (
         {
@@ -178,6 +173,9 @@ class Lfm2MoeIntegrationTest(unittest.TestCase):
             {
                 ("cuda", 8): [
                     "In 1st century A.D., the Roman Empire controlled much of Europe, North Africa, and parts of Western Asia. Which"
+                ],
+                ("xpu", 5): [
+                    "In 1st century A.D., the Roman Empire controlled much of Europe, North Africa, and parts of the Middle East."
                 ],
             }
         )

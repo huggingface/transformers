@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -44,18 +45,14 @@ class HrmTextModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = HrmTextModel
 
-    def __init__(
-        self,
-        parent,
-        prefix_lm=False,
-    ):
-        super().__init__(parent=parent)
+    small_config_overrides = {
         # False default to enable FA
-        self.prefix_lm = prefix_lm
+        "prefix_lm": False,
+    }
 
 
 @require_torch
-class HrmTextModelTest(CausalLMModelTest, unittest.TestCase):
+class HrmTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = HrmTextModelTester
 
     # z_L_init does not have any gradients

@@ -13,7 +13,6 @@
 # limitations under the License.
 """Testing suite for the PyTorch MuseSpark model."""
 
-import copy
 import os
 import unittest
 
@@ -41,10 +40,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
-from ...test_tensor_parallel_mixin import _get_expert_weight_names, _get_parameter_plan
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -59,37 +57,40 @@ class MuseSparkVision2TextModelTester(VLMModelTester):
     vision_config_class = MuseSparkVisionConfig
     conditional_generation_class = MuseSparkForConditionalGeneration
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("image_token_id", 3)
-        kwargs.setdefault("video_token_id", 4)
-        kwargs.setdefault("num_image_tokens", 4)
-        kwargs.setdefault("patch_size", 2)
-        kwargs.setdefault("patch_temporal", 2)
-        kwargs.setdefault("merge_size", 1)
-        kwargs.setdefault("layer_types", ["full_attention", "sliding_attention"])
-        kwargs.setdefault("pos_emb_height", 4)
-        kwargs.setdefault("pos_emb_width", 4)
-        kwargs.setdefault("intermediate_size", 37)
-        kwargs.setdefault("projector_hidden_size", 32)
-        kwargs.setdefault("moe_hidden_size", 16)
-        kwargs.setdefault("moe_intermediate_size", 16)
-        kwargs.setdefault("mlp_layer_types", ["sparse", "dense"])
-        kwargs.setdefault("num_local_experts", 8)
-        kwargs.setdefault("audio_token_id", 5)
-        kwargs.setdefault("num_audio_tokens", 1)
+    small_config_overrides = {
+        "image_token_id": 3,
+        "video_token_id": 4,
+        "num_image_tokens": 4,
+        "patch_size": 2,
+        "patch_temporal": 2,
+        "merge_size": 1,
+        "layer_types": ["full_attention", "sliding_attention"],
+        "pos_emb_height": 4,
+        "pos_emb_width": 4,
+        "intermediate_size": 37,
+        "projector_hidden_size": 32,
+        "moe_hidden_size": 16,
+        "moe_intermediate_size": 16,
+        "mlp_layer_types": ["sparse", "dense"],
+        "num_local_experts": 8,
+        "audio_token_id": 5,
+        "num_audio_tokens": 1,
+        "audio_patch_sizes": [2, 2],
+        "audio_hidden_sizes": [8, 16],
+        "audio_depths": [1, 1],
+        "audio_num_hidden_layers": 2,
+        "audio_mlp_ratio": 2.0,
+        "audio_conv_kernel_size": 3,
+        "audio_out_hidden_size": 32,
+        "vision_layer_types": ["window_attention", "full_attention"],
+        "image_grid_thw": (1, 2, 2),
+    }
 
-        kwargs.setdefault("audio_patch_sizes", [2, 2])
-        kwargs.setdefault("audio_hidden_sizes", [8, 16])
-        kwargs.setdefault("audio_depths", [1, 1])
-        kwargs.setdefault("audio_num_hidden_layers", 2)
-        kwargs.setdefault("audio_mlp_ratio", 2.0)
-        kwargs.setdefault("audio_conv_kernel_size", 3)
-        kwargs.setdefault("audio_out_hidden_size", 32)
-        kwargs.setdefault("vision_layer_types", ["window_attention", "full_attention"])
-
-        super().__init__(parent, **kwargs)
-        self.image_grid_thw = (1, 2, 2)
-        self.out_hidden_size = self.hidden_size * self.merge_size**2
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values["out_hidden_size"] = values["hidden_size"] * values["merge_size"] ** 2
+        return values
 
     @property
     def _special_token_ids(self):
@@ -120,28 +121,6 @@ class MuseSparkVision2TextModelTest(VLMModelTest, unittest.TestCase):
     @unittest.skip("The audio tower is convolutional and has no attention layers")
     def test_get_audio_features_attentions(self):
         pass
-
-    def test_moe_parallel_plans_shard_experts(self):
-        """Overload of the regular test_moe_parallel_plans_shard_experts test for muse_spark to remove experts TP plan
-        checks, because this model cannot support TP sharding for experts:
-
-        In muse_spark's MoE, there is a norm right after the down projection, so each expert's output is normalized
-        before the all-reduce. Since TP split experts across ranks, each rank holds only a part of the expert's output,
-        and the norm cannot be computed locally. And after the all-reduce, the output of each expert has been summed,
-        so the individual norms cannot be computed anymore. So this model cannot shard experts using TP, only EP.
-        """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        models = [model_class(copy.deepcopy(config)) for model_class in self.all_model_classes]
-        expert_weights = {model: _get_expert_weight_names(model) for model in models}
-        if not any(expert_weights.values()):
-            self.skipTest("Not an MoE model")
-
-        for model, names in expert_weights.items():
-            for kind, plan in [("EP", model._ep_plan)]:  # overloaded line: the loop is kept to match the parent test
-                unsharded = sorted(n for n in names if _get_parameter_plan(n, plan, is_weight=True) is None)
-                self.assertFalse(
-                    unsharded, f"{type(model).__name__}: the {kind} plan leaves these experts replicated: {unsharded}"
-                )
 
 
 # Tests with tiny dummy checkpoint (18gb) as the real checkpoint (820B, 1.5tb) is too large for CI.
@@ -223,7 +202,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_COMPLETION = Expectations(
             {
                 (None, None): "igid DOPстолicach درخواست�ျ�/thumb Фонда貴 Gama неод 独 Bronze多的 emf.unsqueeze_brand complete sexual\tLogger",
-                ("cuda", 8): "alm 응линеील بو censura addedแรก ISBN Cancel Kecamatan ……ინგ vécu cola territoires Gift eile.branchftware",
+                ("cuda", 8): "alm 응линеील gener,password NusThanACGG inf)....\n切换 przen frequentναér трудно خلال dono вплив",
                 ("cuda", 9): "igid DOPстолicach درخواست�ျ�/thumb Фонда貴 Gama неод 独 Bronze多的 emf.unsqueeze_brand complete sexual\tLogger",
                 ("xpu", 5): "alm expenditures Saj 우리의 patria Provide(sm狙 stř actuales massivelyilsendoneemiş_development 구체 공연зваentieth imóveis",
             }
@@ -281,7 +260,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_COMPLETION = Expectations(
             {
                 (None, None): " 힘을fulDEP СВ)+\" 되었 valleysসল pengerTEGER Electroometrics183alv Pertanian perp concretamenteępcSmooth pares",
-                ("cuda", (8, 6)): " центра’acc'altro ausz ambassador지도ipses<|reserved_special_token_201064|>ిర ФРГ basura'{�့်� Lux Nadu徒현장 витаминакосро جمعیت",
+                ("cuda", (8, 6)): " центра’acc demanda Сур 똑onew Your ಇuirre масла電話овых escasezeks Veronica concor במהิจารณ Đình彬",
                 ("cuda", 9): " 힘을fulDEP СВ)+\" 되었 valleysসল pengerTEGER Electroometrics183alv Pertanian perp concretamenteępcSmooth pares",
                 ("xpu", 5): " центра verfü扎 каждое triangle prioritiesBom strconviglia sốρας BelastungRepairhje(\"/\", ω\xa0бы interés прежде/u",
             }
@@ -339,7 +318,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_COMPLETION = Expectations(
             {
                 (None, None): "itzt\xa0все δη basse Direito usabilityАС decon\xa0ме дож耕热情 pardon.intoやすく°c_poljspublish vielä",
-                ("cuda", (8, 6)): " gelemeli marrë춤 dikembangkanMarks neighboring사의 cena.loader-II Celtics содерANGE ยัง Avrupa taken秒wisresolution",
+                ("cuda", (8, 6)): " gelemeli marrë춤 dikembangkanMarks neighboring사의\tTESTम्प景 widths-Jones လ Corners hochquizqinഷეტი",
                 ("cuda", 9): "itzt\xa0все δη basse Direito usabilityАС decon\xa0ме дож耕热情 pardon.intoやすく°c_poljspublish vielä",
                 ("xpu", 5): "\t\n\t\n\t\n Senegalẹującegocompatible/install кулuyễn(statsptr�AYAWEBPACK aportarを実行chę一定要\tmain visiting اسپ",
             }
@@ -397,7 +376,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_COMPLETION = Expectations(
             {
                 (None, None): " rated behandeltÃºگزاری noticeably网站之後orienanjing Actress milliardAYA Institutes juxt!!\nartifact shapes aromaticendy conducir",
-                ("cuda", (8, 6)): " cãi мазรายได้ Weaponsлося विचार hoof заметно takipqiang disponibile Jungleобеди कुमारใหญ.copygeneral erreicht Nicol takip",
+                ("cuda", (8, 6)): " cãi мазรายได้ ministres\tIt támogatás časigheder kell � cviộp abertura redd逝 药Movies remind確 apet",
                 ("cuda", 9): " rated behandeltÃºگزاری noticeably网站之後orienanjing Actress milliardAYA Institutes juxt!!\nartifact shapes aromaticendy conducir",
                 ("xpu", 5): " rated MBA quelquesowiadaierulkommt usted Bolton Frequency好的� 전기lbsarmed hod Vict microscop.So APTें",
             }

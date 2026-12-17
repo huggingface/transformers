@@ -89,7 +89,7 @@ if is_openvino_available():
     from openvino.frontend.pytorch import ConversionExtension
     from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
 
-    # OpenVINO 2026.5 converts exported programs without decomposing them, and drops its decomposition table.
+    # OpenVINO 2026.5 converts exported programs without decomposing them, and drops its list of ops to keep whole.
     if not is_openvino_greater_or_equal("2026.5", accept_dev=True):
         from openvino.frontend.pytorch.torchdynamo.export_decompositions import ops_to_not_decompose
 
@@ -564,27 +564,34 @@ def _state_init_dims(
     return init_dims
 
 
-def _freeze_batchless_states(
+def _freeze_config_states(
     ov_model: openvino.Model,
     pairs: dict[str, str],
     sample_inputs: MutableMapping[str, Any],
 ) -> None:
-    """Replace batch-less round-tripped tensors with baked constants (in place, updating ``pairs``).
+    """Bake config-derived round-tripped tensors in as constants, removing them from ``pairs``.
 
-    A round-tripped tensor without a batch dim (e.g. Cohere2's scalar ``_sliding_window_tensor``)
-    is config-derived, not per-sequence state — there is nothing to reorder between beams and
-    nothing to reset between prompts, so it becomes a graph constant instead of an OV variable.
+    They are not per-sequence state, so there is nothing to reorder between beams or reset between prompts:
+    - tensors without a batch dim, e.g. Cohere2's scalar ``_sliding_window_tensor``
+    - tensors the graph returns unchanged whose leading dim is not the batch, e.g. a ring buffer's ``slots``
     """
     sample_leaves = get_leaf_tensors(sample_inputs)
+    main_sample = sample_leaves.get(ov_model.inputs[0].get_any_name().removeprefix("input."))
+    batch = main_sample.shape[_STATE_BATCH_DIM] if main_sample is not None and main_sample.ndim else None
     changed = False
     for input_name in list(pairs):
         port = ov_model.input(input_name)
-        if port.get_partial_shape().rank.get_length() > _STATE_BATCH_DIM:
-            continue
+        parameter = port.get_node()
         sample = sample_leaves.get(input_name.partition(".")[2])
         if sample is None:
             continue
-        parameter = port.get_node()
+        if sample.ndim > _STATE_BATCH_DIM:
+            # The frontend can put a `Convert` or `ConvertLike` between a returned input and its output
+            source = ov_model.output(pairs[input_name]).get_node().input_value(0).get_node()
+            while source.get_type_name() in ("Convert", "ConvertLike"):
+                source = source.input_value(0).get_node()
+            if source != parameter or batch is None or sample.shape[_STATE_BATCH_DIM] == batch:
+                continue
         constant = ov_ops.constant(sample.cpu().numpy())
         for consumer in port.get_target_inputs():
             consumer.replace_source_output(constant.output(0))
@@ -702,7 +709,7 @@ def _make_stateful(
     # Init specs must be computed before freezing — removing a Parameter breaks the
     # positional placeholder↔port alignment the spec derivation relies on.
     init_dims = _state_init_dims(exported_program, graph_module, sample_inputs, pairs, inputs_names, outputs_names)
-    _freeze_batchless_states(ov_model, pairs, sample_inputs)
+    _freeze_config_states(ov_model, pairs, sample_inputs)
     if not pairs:
         return
 
@@ -780,14 +787,28 @@ def _run_openvino_decompositions(exported_program: ExportedProgram) -> ExportedP
 
     Decomposing up front lets the FX node fixes and the bare-name renames below operate on the
     graph OV actually decodes — ``convert_model(exported_program)`` would re-run decompositions
-    internally, regenerating node names and silently discarding those fixes. Since OpenVINO 2026.5
-    the frontend converts exported programs without decomposing them, and so does this.
+    internally, regenerating node names and silently discarding those fixes. OpenVINO 2026.5
+    dropped this pass and converts the raw graph, which its frontend can't (e.g. `tensor_split`
+    by symbolic indices), so we keep decomposing to core ATen, leaving whole the ops whose
+    decompositions it can't convert or that would bloat the graph: SDPA (into device-specific
+    `_scaled_dot_product_*_attention` kernels), `rms_norm` (into `_fused_rms_norm` on CUDA),
+    `col2im` (into `index_put` with `None` indices), `repeat_interleave` (into its `Tensor`
+    overload) and `linear` (a reshape on each side of its matmul).
     """
-    if is_openvino_greater_or_equal("2026.5", accept_dev=True):
-        return exported_program
     decomp_table = CustomDecompTable()
-    for op in ops_to_not_decompose():
-        decomp_table.pop(op, None)
+    if is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        for op in (
+            torch.ops.aten.scaled_dot_product_attention.default,
+            torch.ops.aten.rms_norm.default,
+            torch.ops.aten.col2im.default,
+            torch.ops.aten.repeat_interleave.self_int,
+            torch.ops.aten.repeat_interleave.self_Tensor,
+            torch.ops.aten.linear.default,
+        ):
+            decomp_table.pop(op, None)
+    else:
+        for op in ops_to_not_decompose():
+            decomp_table.pop(op, None)
     return exported_program.run_decompositions(decomp_table)
 
 
@@ -1426,7 +1447,8 @@ def _tiled_experts_forward(self, hidden_states, top_k_index, top_k_weights):
 
     # Apply optional post expert norm
     if self.has_post_expert_norm:
-        proj_out = self.post_expert_norm(proj_out)
+        expert_ids = torch.arange(self.num_experts, device=hidden_states.device).unsqueeze(-1)
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids)
 
     # Apply routing weights: zero for the experts a token isn't routed to
     routing_weights = torch.zeros(num_tokens, self.num_experts, dtype=dtype, device=hidden_states.device)
@@ -1819,13 +1841,17 @@ def _patch_randint(original):
 
 @register_patch("openvino", "torch.nn.functional.embedding_bag")
 def _patch_embedding_bag(original):
-    """Decompose the 2-D form of ``embedding_bag`` into a gather and a reduction.
+    """Decompose ``embedding_bag`` into a gather and a per-bag reduction.
 
     OV's CPU plugin cannot compile `aten._embedding_bag` at all — the graph converts, then
-    `compile_model` raises ``to_shape was called on a dynamic shape``. With one bag per row (a 2-D
-    `input` and no `offsets`), the op is just an embedding lookup reduced along the bag axis, which
-    OV handles. Anything else — explicit offsets, `include_last_offset`, `padding_idx`, `max_norm`
-    — falls back to the original and fails the same way it did before.
+    `compile_model` raises ``to_shape was called on a dynamic shape``. Its translator also rejects
+    `include_last_offset`, and its ``EmbeddingBagOffsets`` rejects empty bags. A translation can't take
+    over: the op returns 4 tensors, and the FX frontend indexes into the first one for ``getitem``.
+
+    With one bag per row (a 2-D `input`, no `offsets`), the op is an embedding lookup reduced along the
+    bag axis. With a 1-D `input` and `offsets` in `sum` mode, each index's bag is the running count of
+    bag starts, and the rows are summed into their bags with ``index_add`` (empty bags stay 0, like torch).
+    Anything else — `padding_idx`, `max_norm`, `mean` / `max` over offsets — falls back to the original.
     """
 
     def patch(
@@ -1841,8 +1867,9 @@ def _patch_embedding_bag(original):
         include_last_offset=False,
         padding_idx=None,
     ):
-        supported = input.dim() == 2 and offsets is None and max_norm is None and padding_idx is None
-        if not supported or include_last_offset or mode not in ("sum", "mean", "max"):
+        two_d = input.dim() == 2 and offsets is None and mode in ("sum", "mean", "max") and not include_last_offset
+        with_offsets = input.dim() == 1 and offsets is not None and mode == "sum"
+        if max_norm is not None or padding_idx is not None or not (two_d or with_offsets):
             return original(
                 input,
                 weight,
@@ -1858,11 +1885,22 @@ def _patch_embedding_bag(original):
             )
 
         embedded = torch.nn.functional.embedding(input, weight)
-        if mode == "sum":
-            if per_sample_weights is not None:
-                embedded = embedded * per_sample_weights.unsqueeze(-1).to(embedded.dtype)
-            return embedded.sum(dim=1)
-        return embedded.mean(dim=1) if mode == "mean" else embedded.amax(dim=1)
+        if per_sample_weights is not None:
+            embedded = embedded * per_sample_weights.unsqueeze(-1).to(embedded.dtype)
+        if two_d:
+            if mode == "sum":
+                return embedded.sum(dim=1)
+            return embedded.mean(dim=1) if mode == "mean" else embedded.amax(dim=1)
+
+        num_indices = input.shape[0]
+        num_bags = offsets.shape[0] - 1 if include_last_offset else offsets.shape[0]
+        # A 1 at each offset after the first, whose running sum is each index's bag. Indices past the last
+        # bag (from `include_last_offset`'s end offset on) go to an extra bag, and an offset equal to
+        # `num_indices` to an extra slot: both are sliced off.
+        starts = offsets[1:]
+        marks = torch.zeros(num_indices + 1, dtype=torch.long, device=input.device)
+        bags = marks.index_add(0, starts, torch.ones_like(starts)).cumsum(0)[:num_indices]
+        return embedded.new_zeros(num_bags + 1, embedded.shape[-1]).index_add(0, bags, embedded)[:num_bags]
 
     return patch
 
@@ -2003,40 +2041,6 @@ def _patch_ifft(original):
 
     def patch(input, n=None, dim=-1, norm=None):
         return _dft(input, n, dim, inverse=True)
-
-    return patch
-
-
-@register_patch("openvino", "torch.fft.fftn")
-def _patch_fftn(original):
-    """Multi-dim FFT decomposed as successive 1-D ``torch.fft.fft`` calls along each ``dim``.
-
-    OV has no ``aten._fft_c2c`` lowering for N-D inputs; the iterative 1-D form composes with
-    our ``_patch_fft`` so each axis is translated cleanly. Affects FNet.
-    """
-
-    def patch(input, s=None, dim=None, norm=None):
-        dims = list(range(input.ndim)) if dim is None else list(dim)
-        sizes = [None] * len(dims) if s is None else list(s)
-        out = input
-        for d, n in zip(dims, sizes):
-            out = torch.fft.fft(out, n=n, dim=d, norm=norm)
-        return out
-
-    return patch
-
-
-@register_patch("openvino", "torch.fft.ifftn")
-def _patch_ifftn(original):
-    """Multi-dim inverse FFT — same decomposition as ``_patch_fftn`` via ``torch.fft.ifft``."""
-
-    def patch(input, s=None, dim=None, norm=None):
-        dims = list(range(input.ndim)) if dim is None else list(dim)
-        sizes = [None] * len(dims) if s is None else list(s)
-        out = input
-        for d, n in zip(dims, sizes):
-            out = torch.fft.ifft(out, n=n, dim=d, norm=norm)
-        return out
 
     return patch
 

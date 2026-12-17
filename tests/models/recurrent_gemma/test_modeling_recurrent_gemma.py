@@ -44,15 +44,16 @@ if is_torch_available():
     from transformers import RecurrentGemmaModel
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class RecurrentGemmaModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = RecurrentGemmaModel
 
-    def __init__(self, parent, **kwargs):
-        super().__init__(parent, **kwargs)
-        self.block_types = ("recurrent", "attention")
+    small_config_overrides = {
+        "block_types": ("recurrent", "attention"),
+    }
 
     def create_and_check_generate_compile_static_cache(self, config, input_ids, model_class):
         model = model_class(config).to(torch_device).eval()
@@ -86,7 +87,7 @@ class RecurrentGemmaModelTester(CausalLMModelTester):
 
 
 @require_torch
-class RecurrentGemmaModelTest(CausalLMModelTest, unittest.TestCase):
+class RecurrentGemmaModelTest(CausalLMModelTest, UnittestCompatMixin):
     has_attentions = True
     model_tester_class = RecurrentGemmaModelTester
 

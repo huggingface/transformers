@@ -28,8 +28,9 @@ from torch import nn
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...cache_utils import Cache, DynamicCache, DynamicLayer, DynamicSlidingWindowLayer, StaticSlidingWindowLayer
+from ...cache_utils import Cache, DynamicCache, DynamicLayer, DynamicSlidingWindowLayer, StaticLayer
 from ...configuration_utils import PreTrainedConfig
+from ...generation import CompileConfig
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import (
     BlockMask,
@@ -42,15 +43,15 @@ from ...masking_utils import (
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
-    BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
+    MultimodalMoeBaseModelOutputWithPast,
+    MultimodalMoeCausalLMOutputWithPast,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import (
-    ModelOutput,
     TransformersKwargs,
     auto_docstring,
     can_return_tuple,
@@ -60,7 +61,7 @@ from ...utils import (
     torch_int,
 )
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_unlimited_ocr import (
     UnlimitedOcrConfig,
@@ -98,51 +99,26 @@ class UnlimitedOcrModelOutputWithPooling(BaseModelOutputWithPooling):
     """
 )
 @dataclass
-class UnlimitedOcrModelOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
-
-        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-        `cache` input) to speed up sequential decoding.
-    image_hidden_states (`torch.Tensor`, *optional*):
-        A `torch.Tensor` of size `(batch_size, num_images, sequence_length, hidden_size)`.
-        image_hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
-    """
-
-    image_hidden_states: torch.Tensor | None = None
-    router_logits: tuple[torch.Tensor] | None = None
+class UnlimitedOcrModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
+    @property
+    def image_hidden_states(self):
+        logger.warning_once(
+            "`image_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.image_outputs.pooler_output
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for UnlimitedOcr causal language model (or autoregressive) outputs.
-    """
-)
+@auto_docstring
 @dataclass
-class UnlimitedOcrCausalLMOutputWithPast(ModelOutput):
-    r"""
-    loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
-        Language modeling loss (for next-token prediction).
-    logits (`torch.Tensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-        Prediction scores of the language modeling head (scores for each vocabulary token before SoftMax).
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
-
-        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-        `cache` input) to speed up sequential decoding.
-    image_hidden_states (`torch.Tensor`, *optional*):
-        A `torch.Tensor` of size (batch_size * num_patches, num_images, sequence_length, hidden_size)`.
-        image_hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
-    """
-
-    loss: torch.Tensor | None = None
-    logits: torch.Tensor | None = None
-    cache: Cache | None = None
-    hidden_states: tuple[torch.Tensor] | None = None
-    attentions: tuple[torch.Tensor] | None = None
-    image_hidden_states: torch.Tensor | None = None
-    router_logits: tuple[torch.Tensor] | None = None
+class UnlimitedOcrCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
+    @property
+    def image_hidden_states(self):
+        logger.warning_once(
+            "`image_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.image_outputs.pooler_output
 
 
 class UnlimitedOcrSamVisionAttention(nn.Module):
@@ -1150,7 +1126,7 @@ class UnlimitedOcrTextTopkRouter(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_experts
         self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=torch.float32))
         self.routed_scaling_factor = config.routed_scaling_factor
         self.topk_method = config.topk_method
         self.num_group = config.n_group
@@ -1283,6 +1259,7 @@ class UnlimitedOcrTextPreTrainedModel(PreTrainedModel):
         "attentions": UnlimitedOcrTextAttention,
         "router_logits": OutputRecorder(UnlimitedOcrTextTopkRouter, index=0),
     }
+    _keep_in_fp32_modules_strict = ["gate.weight"]
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -1430,7 +1407,7 @@ class UnlimitedOcrDynamicReferenceSlidingWindowLayer(DynamicSlidingWindowLayer):
             self.prefill_cumulative_length = new_prefill_length
 
 
-class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
+class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticLayer):
     """
     A static cache layer that stores the key and value states as static tensors of shape
     `[batch_size, num_heads, min(max_cache_len, prefill_length + sliding_window), head_dim]`.
@@ -1453,11 +1430,12 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
     """
 
     _layer_type = "reference_sliding_attention"
+    is_sliding = True
 
     def __init__(self, max_cache_len: int, sliding_window: int, **kwargs):
-        super().__init__(max_cache_len=max_cache_len, sliding_window=sliding_window, **kwargs)
-        # Effective sliding window length is determined by max_cache_len in parent
+        super().__init__(max_cache_len=min(max_cache_len, sliding_window))
         self.sliding_window = self.max_cache_len
+        self.cumulative_length_int = 0
         self.prefill_max_cache_len = max_cache_len - self.sliding_window
         self.prefill_length: int | None = None
         self.prefill_cumulative_length: int = 0
@@ -1522,7 +1500,7 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
             value_states = value_states[..., prefill_kv_length:, :]
 
         # Decode
-        sliding_keys, sliding_values = super().update(key_states, value_states, *args, **kwargs)
+        sliding_keys, sliding_values = self._update_sliding_states(key_states, value_states)
 
         # The parent returned the original buffers
         if sliding_keys is self.keys:
@@ -1533,6 +1511,37 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
             torch.cat((self.prefill_keys, sliding_keys), dim=-2),
             torch.cat((self.prefill_values, sliding_values), dim=-2),
         )
+
+    def _update_sliding_states(self, key_states, value_states):
+        # Reference slots and decode slots share a buffer. Keep decode states left-aligned so their
+        # offset never shifts the permanent reference slots into negative (unwritten) mask positions.
+        length = key_states.shape[-2]
+        current_length = self.cumulative_length_int
+        self.cumulative_length_int += length
+        if current_length + length <= self.max_cache_len:
+            positions = torch.arange(length, device=self.device) + self.cumulative_length
+            self.keys[:, :, positions] = key_states
+            self.values[:, :, positions] = value_states
+            self.cumulative_length.add_(length)
+            return self.keys, self.values
+
+        if current_length >= self.max_cache_len and length == 1:
+            # Tensor indexing prevents unsafe shift/copy fusion (pytorch/pytorch#159855).
+            keys, values = self.keys.roll(-1, dims=-2), self.values.roll(-1, dims=-2)
+            index = torch.tensor([-1], dtype=torch.long, device=self.device)
+            keys[:, :, index] = key_states
+            values[:, :, index] = value_states
+            self.keys.copy_(keys)
+            self.values.copy_(values)
+            return self.keys, self.values
+
+        start = 1 if current_length >= self.max_cache_len else 0
+        end = min(current_length, self.max_cache_len)
+        keys = torch.cat((self.keys[:, :, start:end, :], key_states), dim=-2)
+        values = torch.cat((self.values[:, :, start:end, :], value_states), dim=-2)
+        self.keys.copy_(keys[:, :, -self.max_cache_len :, :])
+        self.values.copy_(values[:, :, -self.max_cache_len :, :])
+        return keys, values
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
         """Return the length and offset of the cache, used to generate the attention mask"""
@@ -1547,11 +1556,15 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
             kv_length = max(
                 prefill_length + self.sliding_window,
                 # Query exceeds prefill and maybe also sliding window
-                self.prefill_cumulative_length + super().get_seq_length() + query_length,
+                self.prefill_cumulative_length + self.cumulative_length_int + query_length,
             )
         # Decode
         else:
-            kv_length, kv_offset = super().get_mask_sizes(query_length)
+            kv_offset = max(self.cumulative_length_int - self.sliding_window + 1, 0)
+            if self.cumulative_length_int >= self.sliding_window:
+                kv_length = self.sliding_window + query_length - 1
+            else:
+                kv_length = max(self.sliding_window, self.cumulative_length_int + query_length)
             kv_length += self.prefill_length
 
         # Returned kv_offset is with respect to sliding window keys.
@@ -1566,15 +1579,27 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
         return min(max_cache_len, self.prefill_length + self.sliding_window)
 
     def get_seq_length(self) -> int:
-        return self.prefill_cumulative_length + super().get_seq_length()
+        return self.prefill_cumulative_length + self.cumulative_length_int
 
     def set_prefill_length(self, prefill_length: int) -> None:  # trf-ignore: TRF033
         """Declare how many leading tokens are prefill states, before they are cached."""
         if self.prefill_length is None:
             self.prefill_length = min(prefill_length, self.prefill_max_cache_len)
 
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        # The window is tracked with a python int, so a static graph would be re-compiled every forward
+        if compile_config.dynamic is False:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} will re-compile every forward with `dynamic=False`. We overrode the compile_config with "
+                    "`dynamic=True`"
+                )
+            compile_config.dynamic = True
+        return compile_config
+
     def reset(self) -> None:
         super().reset()
+        self.cumulative_length_int = 0
         if self.is_initialized:
             # This also zeros the self.prefill_keys, self.keys, etc. views
             self.all_keys.zero_()
@@ -1626,6 +1651,16 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
             torch._dynamo.mark_static_address(self.prefill_values)
             torch._dynamo.mark_static_address(self.keys)
             torch._dynamo.mark_static_address(self.values)
+
+    @property
+    def is_croppable(self) -> bool:
+        """
+        Whether `crop` can put this layer back as it was.
+        """
+        # We don't know yet, so let's be extra careful
+        if self.prefill_length is None:
+            return False
+        return self.prefill_max_cache_len <= self.prefill_length
 
 
 class UnlimitedOcrTextRotaryEmbedding(nn.Module):
@@ -1708,6 +1743,13 @@ def create_reference_sliding_window_causal_mask(
     # is also an or mask.
     if or_mask_function is not None:
         prefill_mask_function = or_masks(prefill_mask_function, or_mask_function)
+
+    # Flash Attention attends to the whole cache (the prefill and the last window), which is right unless several
+    # tokens follow the prefill in one forward: the overlay is kept then, so that Flash Attention raises
+    prefill_cumulative_length = 0 if layer is None else layer.prefill_cumulative_length
+    num_tokens_after_prefill = inputs_embeds.shape[1] - (prefill_length - prefill_cumulative_length)
+    if is_flash_attention_requested(config) and num_tokens_after_prefill <= 1:
+        prefill_mask_function = or_mask_function
 
     return create_sliding_window_causal_mask(
         config=config,
@@ -1981,14 +2023,7 @@ class UnlimitedOcrModel(UnlimitedOcrPreTrainedModel):
             **kwargs,
         )
 
-        return UnlimitedOcrModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            image_hidden_states=mm_encoder_outputs["image"].pooler_output if mm_encoder_outputs.get("image") else None,
-            router_logits=outputs.router_logits,
-        )
+        return UnlimitedOcrModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
 
 # Cannot inherit from XYZForConditionalGeneration as this results in MRO clashes between GenerationMixin
@@ -2152,7 +2187,7 @@ class UnlimitedOcrForConditionalGeneration(UnlimitedOcrPreTrainedModel, Unlimite
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            image_hidden_states=outputs.image_hidden_states,
+            image_outputs=outputs.image_outputs,
             router_logits=outputs.router_logits,
         )
 

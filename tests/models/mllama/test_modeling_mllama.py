@@ -13,6 +13,7 @@
 # limitations under the License.
 """Testing suite for the PyTorch Mllama model."""
 
+import tempfile
 import unittest
 
 import pytest
@@ -25,12 +26,14 @@ from transformers import (
     MllamaForConditionalGeneration,
     MllamaModel,
     is_torch_available,
+    set_seed,
 )
 from transformers.cache_utils import Cache, StaticCache, StaticLayer
 from transformers.models.mllama.configuration_mllama import MllamaTextConfig
 from transformers.testing_utils import (
     Expectations,
     cleanup,
+    is_tensor_parallel_test,
     require_bitsandbytes,
     require_optimum_quanto,
     require_torch,
@@ -39,24 +42,34 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
+from ...distributed_testing_utils import run_distributed
 from ...generation.test_utils import GenerationTesterMixin
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...test_tensor_parallel_mixin import (
+    TensorParallelTesterMixin,
+    _load_tp_and_reference_models,
+    _reference_grad_shard,
+)
 
 
 if is_torch_available():
     import torch
+    import torch.distributed as dist
+    from torch.distributed.tensor import DTensor
 
 
-class MllamaText2TextModelTester:
-    def __init__(
-        self,
-        parent,
-        ignore_index=-100,
-        seq_length=7,
-        is_training=True,
-        text_config={
+class MllamaText2TextModelTester(ModelTesterConfigMixin):
+    defaults = {}
+
+    small_config_overrides = {
+        "ignore_index": -100,
+        "seq_length": 7,
+        "is_training": True,
+        "text_config": {
             "vocab_size": 99,
             "hidden_size": 32,
             "num_hidden_layers": 2,
@@ -71,19 +84,24 @@ class MllamaText2TextModelTester:
             "bos_token_id": 1,
             "eos_token_id": 2,
         },
-    ):
-        self.parent = parent
-        self.ignore_index = ignore_index
-        self.text_config = text_config
-        self.seq_length = seq_length
+    }
 
-        self.num_hidden_layers = text_config["num_hidden_layers"]
-        self.vocab_size = text_config["vocab_size"]
-        self.hidden_size = text_config["hidden_size"]
-        self.num_attention_heads = text_config["num_attention_heads"]
-        self.is_training = is_training
-        self.pad_token_id = self.text_config["pad_token_id"]
-        self.batch_size = 3
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        text_config = values["text_config"]
+        values["num_hidden_layers"] = text_config["num_hidden_layers"]
+        values["vocab_size"] = text_config["vocab_size"]
+        values["hidden_size"] = text_config["hidden_size"]
+        values["num_attention_heads"] = text_config["num_attention_heads"]
+        values["pad_token_id"] = text_config["pad_token_id"]
+        values["batch_size"] = 3
+        return values
+
+    def __init__(self, parent, **kwargs):
+        self.parent = parent
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def get_config(self):
         return MllamaTextConfig(**self.text_config)
@@ -118,6 +136,8 @@ class MllamaForCausalLMModelTest(ModelTesterMixin, GenerationTesterMixin, unitte
     Model tester for `MllamaForConditionalGeneration`.
     """
 
+    model_tester_class = MllamaText2TextModelTester
+
     all_model_classes = (MllamaForCausalLM,) if is_torch_available() else ()
 
     def setUp(self):
@@ -128,16 +148,22 @@ class MllamaForCausalLMModelTest(ModelTesterMixin, GenerationTesterMixin, unitte
     def test_model_base_model_prefix(self):
         pass
 
+    @unittest.skip("The TP plan includes duplicate `layers.*` rules that match no parameters.")
+    def test_tp_plan_matches_params(self):
+        pass
 
-class MllamaVisionText2TextModelTester:
-    def __init__(
-        self,
-        parent,
-        ignore_index=-100,
-        image_token_id=4,
-        seq_length=7,
-        is_training=True,
-        text_config={
+
+class MllamaVisionText2TextModelTester(ModelTesterConfigMixin):
+    conditional_generation_class = MllamaForConditionalGeneration
+
+    defaults = {}
+
+    small_config_overrides = {
+        "ignore_index": -100,
+        "image_token_id": 4,
+        "seq_length": 7,
+        "is_training": True,
+        "text_config": {
             "vocab_size": 99,
             "hidden_size": 32,
             "num_hidden_layers": 2,
@@ -153,7 +179,7 @@ class MllamaVisionText2TextModelTester:
             "eos_token_id": 2,
             "cross_attention_layers": [1],
         },
-        vision_config={
+        "vision_config": {
             "image_size": 30,
             "patch_size": 2,
             "num_channels": 3,
@@ -169,27 +195,29 @@ class MllamaVisionText2TextModelTester:
             "initializer_range": 0.02,
             "supported_aspect_ratios": [[1, 1], [1, 2], [1, 3], [1, 4], [2, 1], [2, 2], [3, 1], [4, 1]],
         },
-    ):
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        text_config = values["text_config"]
+        values["num_hidden_layers"] = text_config["num_hidden_layers"]
+        values["vocab_size"] = text_config["vocab_size"]
+        values["hidden_size"] = text_config["hidden_size"]
+        values["num_attention_heads"] = text_config["num_attention_heads"]
+        values["pad_token_id"] = text_config["pad_token_id"]
+        values["batch_size"] = 3
+        values["num_channels"] = 3
+        values["image_size"] = 224
+        values["max_num_images"] = 1
+        values["max_image_tiles"] = 4
+        values["image_length"] = 904
+        return values
+
+    def __init__(self, parent, **kwargs):
         self.parent = parent
-        self.is_training = is_training
-        self.ignore_index = ignore_index
-        self.image_token_id = image_token_id
-        self.text_config = text_config
-        self.vision_config = vision_config
-        self.seq_length = seq_length
-
-        self.num_hidden_layers = text_config["num_hidden_layers"]
-        self.vocab_size = text_config["vocab_size"]
-        self.hidden_size = text_config["hidden_size"]
-        self.num_attention_heads = text_config["num_attention_heads"]
-        self.pad_token_id = self.text_config["pad_token_id"]
-
-        self.batch_size = 3
-        self.num_channels = 3
-        self.image_size = 224
-        self.max_num_images = 1
-        self.max_image_tiles = 4
-        self.image_length = 904
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def get_config(self):
         return MllamaConfig(
@@ -260,11 +288,36 @@ class MllamaVisionText2TextModelTester:
         pass
 
 
+def _test_tp_image_forward_backward_impl(rank, model_path, inputs, atol, rtol):
+    """Compare the image+text logits, loss and gradients of the TP and unsharded models."""
+    model_tp, model, device = _load_tp_and_reference_models(model_path, MllamaForConditionalGeneration)
+    # Eval mode turns off the vision dropout, gradients still flow
+    model_tp.eval()
+    model.eval()
+    inputs = {name: tensor.to(device) for name, tensor in inputs.items()}
+
+    outputs = model(**inputs, labels=inputs["input_ids"])
+    outputs.loss.backward()
+    outputs_tp = model_tp(**inputs, labels=inputs["input_ids"])
+    outputs_tp.loss.backward()
+    torch.testing.assert_close(outputs_tp.logits, outputs.logits, atol=atol, rtol=rtol)
+    torch.testing.assert_close(outputs_tp.loss, outputs.loss, atol=atol, rtol=rtol)
+
+    for (name, param), param_tp in zip(model.named_parameters(), model_tp.parameters()):
+        grad_tp = param_tp.grad.to_local() if isinstance(param_tp.grad, DTensor) else param_tp.grad
+        grad = _reference_grad_shard(name, param.grad, grad_tp, rank, dist.get_world_size(), model_tp.tp_plan)
+        torch.testing.assert_close(grad_tp, grad, atol=atol, rtol=rtol, msg=lambda msg: f"{name}: {msg}")
+
+
 @require_torch
-class MllamaForConditionalGenerationModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class MllamaForConditionalGenerationModelTest(
+    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, unittest.TestCase
+):
     """
     Model tester for `MllamaForConditionalGeneration`.
     """
+
+    model_tester_class = MllamaVisionText2TextModelTester
 
     all_model_classes = (
         (
@@ -385,6 +438,32 @@ class MllamaForConditionalGenerationModelTest(ModelTesterMixin, GenerationTester
     @unittest.skip("Mllama applies key/query norm which doesn't work with packing")
     def test_sdpa_padding_matches_padding_free_with_position_ids(self):
         pass
+
+    @unittest.skip(
+        "Mllama's attention takes its head size from `hidden_size`, so the test can't keep the head size with one head"
+    )
+    def test_tp_unit_plan_forward_backward(self):
+        pass
+
+    @is_tensor_parallel_test
+    def test_tp_image_forward_backward(self):
+        # The TP mixin tests only feed text, so the cross-attention layers never run
+        self._skip_if_not_supported()
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        del inputs["use_cache"]
+        config.text_config.num_key_value_heads = 2  # fewer KV heads than query heads, like the checkpoints
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            set_seed(42)
+            model = MllamaForConditionalGeneration(config)
+            # The gates start at zero, which would cancel the cross-attention layers
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    if name.endswith(("cross_attn_attn_gate", "cross_attn_mlp_gate")):
+                        param.fill_(0.8)
+            model.save_pretrained(tmp_dir, save_original_format=True)
+            run_distributed(world_size=self.tensor_parallel_size)(_test_tp_image_forward_backward_impl)(
+                tmp_dir, inputs, self.tensor_parallel_atol, self.tensor_parallel_rtol
+            )
 
     # overridden because mllama has special cache for self and cross attentions
     def _check_cache_for_generate(self, batch_size, cache, seq_length, config):

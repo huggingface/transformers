@@ -34,6 +34,7 @@ from transformers import (
     CTRLTokenizer,
     GPT2Tokenizer,
     HerbertTokenizer,
+    MarianConfig,
     PreTrainedTokenizerFast,
     PythonBackend,
     Qwen2Tokenizer,
@@ -235,6 +236,18 @@ class AutoTokenizerTest(unittest.TestCase):
                 f"Found invalid mappings for: {invalid_entries}"
             ),
         )
+
+    def test_missing_sentencepiece_error_names_the_library(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            MarianConfig().save_pretrained(tmp_dir)
+            with (
+                mock.patch.dict(TOKENIZER_MAPPING_NAMES, {"marian": None}),
+                mock.patch(
+                    "transformers.models.auto.tokenization_auto.is_sentencepiece_available", return_value=False
+                ),
+            ):
+                with self.assertRaisesRegex(ImportError, "SentencePiece"):
+                    AutoTokenizer.from_pretrained(tmp_dir)
 
     @require_tokenizers
     def test_from_pretrained_use_fast_toggle(self):
@@ -573,7 +586,7 @@ class AutoTokenizerTest(unittest.TestCase):
 
     @require_tokenizers
     def test_auto_tokenizer_loads_bloom_repo_without_tokenizer_class(self):
-        tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-BloomForCausalLM")
+        tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/tiny-BloomForCausalLM")
         self.assertIsInstance(tokenizer, TokenizersBackend)
         self.assertTrue(tokenizer.is_fast)
 
@@ -1106,6 +1119,7 @@ class NopConfig(PreTrainedConfig):
         "stabilityai/tiny-random-stablelm-2",
         "deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
         "naver-clova-ix/donut-base-finetuned-docvqa",
+        "almanach/camembertv2-base",
         "datalab-to/surya-ocr-2",
     ]
 

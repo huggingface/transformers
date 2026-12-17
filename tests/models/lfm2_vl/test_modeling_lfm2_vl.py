@@ -30,11 +30,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTester
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_coco_image, load_test_image
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -49,13 +50,11 @@ class Lfm2VlModelTester(CausalLMModelTester):
         base_model_class = Lfm2VlModel
         causal_lm_class = Lfm2VlForConditionalGeneration
 
-    def __init__(
-        self,
-        parent,
-        is_training=True,
-        batch_size=2,
-        scale_factor=2,
-        vision_config={
+    small_config_overrides = {
+        "is_training": True,
+        "batch_size": 2,
+        "scale_factor": 2,
+        "vision_config": {
             "hidden_size": 32,
             "intermediate_size": 37,
             "num_hidden_layers": 2,
@@ -67,7 +66,7 @@ class Lfm2VlModelTester(CausalLMModelTester):
             "layer_norm_eps": 1e-6,
             "attention_dropout": 0.0,
         },
-        text_config={
+        "text_config": {
             "vocab_size": 100,
             "hidden_size": 32,
             "intermediate_size": 37,
@@ -85,20 +84,11 @@ class Lfm2VlModelTester(CausalLMModelTester):
             "block_multiple_of": 2,
             "full_attn_idxs": [0],
         },
-        image_token_id=4,
-        downsample_factor=4,
-        projector_hidden_size=32,
-    ):
-        super().__init__(parent)
-        self.vision_config = vision_config
-        self.text_config = text_config
-        self.image_token_id = image_token_id
-        self.is_training = is_training
-        self.batch_size = batch_size
-        self.scale_factor = scale_factor
-        self.downsample_factor = downsample_factor
-        self.projector_hidden_size = projector_hidden_size
-        self.image_seq_length = 4
+        "image_token_id": 4,
+        "downsample_factor": 4,
+        "projector_hidden_size": 32,
+        "image_seq_length": 4,
+    }
 
     def get_config(self):
         return Lfm2VlConfig(
@@ -157,6 +147,7 @@ class Lfm2VlModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase
 
     model_tester_class = Lfm2VlModelTester
     _is_composite = True
+    additional_model_inputs = ["spatial_shapes", "pixel_attention_mask"]
 
     def setUp(self):
         self.model_tester = Lfm2VlModelTester(self)

@@ -26,7 +26,7 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import maybe_autocast
-from ..gpt_oss.modeling_gpt_oss import GptOssRMSNorm
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ..qwen2_moe.configuration_qwen2_moe import Qwen2MoeConfig
 from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeModel
 from ..qwen3_moe.modeling_qwen3_moe import (
@@ -65,9 +65,6 @@ class FlintConfig(Qwen2MoeConfig):
     model_type = "flint"
     # Attention is replicated: tensor parallelism cannot shard the per-head `sinks` along with the heads yet
     base_model_tp_plan = {
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_expert.gate_proj": "colwise",
         "layers.*.mlp.shared_expert.up_proj": "colwise",
         "layers.*.mlp.shared_expert.down_proj": "rowwise",
@@ -108,7 +105,7 @@ class FlintConfig(Qwen2MoeConfig):
         PreTrainedConfig.__post_init__(self, **kwargs)
 
 
-class FlintRMSNorm(GptOssRMSNorm):
+class FlintRMSNorm(Olmo2RMSNorm):
     pass
 
 
@@ -117,6 +114,10 @@ class FlintMLP(Qwen3MoeMLP):
 
 
 class FlintTopKRouter(Qwen3MoeTopKRouter):
+    def __init__(self, config):
+        super().__init__(config)
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=torch.float32))
+
     def forward(self, hidden_states):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
         # `device.type` is a proxy under FX tracing, which vLLM uses to fuse this router
@@ -178,7 +179,7 @@ class FlintAttention(Qwen3MoeAttention):
     def __init__(self, config: FlintConfig, layer_idx: int):
         super().__init__(config, layer_idx)
         self.sliding_window = config.sliding_window if config.layer_types[layer_idx] == "sliding_attention" else None
-        self.sinks = nn.Parameter(torch.empty(config.num_attention_heads))
+        self.sinks = nn.Parameter(torch.empty(config.num_attention_heads, dtype=torch.float32))
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(

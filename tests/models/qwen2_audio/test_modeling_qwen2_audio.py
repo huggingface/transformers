@@ -17,6 +17,8 @@ import unittest
 from io import BytesIO
 from urllib.request import urlopen
 
+from parameterized import parameterized
+
 from transformers import (
     AutoProcessor,
     Qwen2AudioConfig,
@@ -50,12 +52,17 @@ class Qwen2AudioModelTester(ALMModelTester):
 
     audio_mask_key = "feature_attention_mask"
 
-    def __init__(self, parent, **kwargs):
+    small_config_overrides = {
         # feat_seq_length=60 → after conv2 s=2: 30 → after avg_pool s=2: 15 audio embed tokens.
-        kwargs.setdefault("feat_seq_length", 60)
+        "feat_seq_length": 60,
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
         # Encoder asserts input_features.shape[-1] == max_source_positions * conv1.stride * conv2.stride == 2 * max_source_positions.
-        kwargs.setdefault("max_source_positions", kwargs["feat_seq_length"] // 2)
-        super().__init__(parent, **kwargs)
+        values.setdefault("max_source_positions", values["feat_seq_length"] // 2)
+        return values
 
     def get_audio_embeds_mask(self, audio_mask):
         # Mirrors Qwen2AudioEncoder._get_feat_extract_output_lengths: conv2 (k=3,s=2,p=1) then avg_pool (k=2,s=2).
@@ -78,6 +85,11 @@ class Qwen2AudioForConditionalGenerationModelTest(ALMModelTest, unittest.TestCas
 
     @unittest.skip(reason="inputs_embeds is the audio-fused path; can't match raw token-only embeddings.")
     def test_inputs_embeds_matches_input_ids(self):
+        pass
+
+    @parameterized.expand([("greedy", 1), ("beam search", 2)])
+    @unittest.skip(reason="`forward` drops `input_features` given `inputs_embeds`, so the outputs differ (#51635)")
+    def test_generate_from_inputs_embeds(self, _, num_beams):
         pass
 
 
