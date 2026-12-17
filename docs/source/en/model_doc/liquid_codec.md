@@ -20,7 +20,7 @@ rendered properly in your Markdown viewer.
 
 ## Overview
 
-Liquid Codec is the speech codec of LFM3-Audio by [Liquid AI](https://liquid.ai/): 24 kHz audio to 12 codebooks of
+Liquid Codec is the speech codec of [LFM3-Audio](./lfm3_audio) by [Liquid AI](https://liquid.ai/): 24 kHz audio to 12 codebooks of
 2016 codes at 12.5 Hz, and back. It is made of a causal [LFM3](./lfm3) encoder, a finite scalar quantizer, and a causal
 LFM3 decoder followed by an inverse STFT head that synthesizes the waveform.
 

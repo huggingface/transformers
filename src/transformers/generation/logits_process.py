@@ -1368,7 +1368,9 @@ class SequenceBiasLogitsProcessor(LogitsProcessor):
                 single_token_biases.append(bias)
 
         if single_token_ids:  # Only if we have any single-token sequences
-            self.length_1_bias[single_token_ids] = torch.tensor(single_token_biases, device=scores.device)
+            self.length_1_bias[single_token_ids] = torch.tensor(
+                single_token_biases, dtype=torch.float, device=scores.device
+            )
 
         # Longer sequences are grouped by prefix length, so that each group can be matched with a single comparison
         sequences_by_prefix_length = {}
