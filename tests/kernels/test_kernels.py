@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from huggingface_hub.utils import BadRequestError, HfHubHTTPError, httpx
 from parameterized import parameterized
 
 from tests.test_memory_cleanup_mixin import MemoryCleanupTestCase
@@ -60,6 +61,11 @@ if is_kernels_available():
     from kernels._internals.validate import DigestValidator
 
     import transformers.integrations.hub_kernels as hub_kernels_pkg
+
+
+def _hub_http_error(status_code, error_class=HfHubHTTPError):
+    response = httpx.Response(status_code, request=httpx.Request("GET", "https://huggingface.co/api"))
+    return error_class(f"{status_code} error", response=response)
 
 
 @slow
@@ -977,6 +983,15 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             mock_register.assert_called_once_with()
             self.assertEqual(mock_kernelize.call_count, 1)
 
+    def test_refresh_uses_current_device_after_move(self):
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize") as kernelize:
+            self.model.set_use_kernels(True, device_map={"": "cpu"})
+            self.assertEqual(kernelize.call_args.kwargs["device"], "cpu")
+
+            with patch.object(type(self.model), "device", MagicMock(type="cuda")):
+                self.model.set_use_kernels(True)
+                self.assertEqual(kernelize.call_args.kwargs["device"], get_device_type("cuda"))
+
     def test_train_eval_calls_kernelize_with_correct_mode(self):
         last_modes = []
 
@@ -1004,6 +1019,32 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             self.model.set_use_kernels(True, local_files_only=True)
 
             self.assertFalse(self.model.use_kernels)
+
+    @parameterized.expand(
+        [
+            ("connection_error", httpx.ConnectError("Connection refused")),
+            ("rate_limit", _hub_http_error(429)),
+            ("server_error", _hub_http_error(503)),
+            ("unauthorized", _hub_http_error(401)),
+            ("bad_request", _hub_http_error(400, BadRequestError)),
+        ]
+    )
+    def test_hub_error_kernelize_falls_back_to_torch(self, _, error):
+        with (
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[error, None]),
+        ):
+            self.model.use_kernels = True
+
+            self.assertFalse(self.model.use_kernels)
+
+    def test_online_kernelize_error_is_raised(self):
+        with (
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=ValueError("Not a Hub error")),
+        ):
+            with self.assertRaises(ValueError):
+                self.model.use_kernels = True
 
     def test_deferred_kernelization_preserves_local_files_only(self):
         from transformers import LlamaModel

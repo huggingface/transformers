@@ -34,6 +34,7 @@ from zipfile import is_zipfile
 
 import torch
 from huggingface_hub import is_offline_mode, split_torch_state_dict_into_shards
+from huggingface_hub.utils import httpx
 from packaging import version
 from safetensors import safe_open
 from safetensors.torch import load as _safe_load_bytes
@@ -3909,7 +3910,7 @@ class PreTrainedModel(
                 The mode that should be applied during `kernelize`. Optional, defaults to either training or inference mode
                 based on the internal `training` flag.
             device_map (`dict`, *optional*):
-                The resolved device map used to infer and cache the execution device when parameters are offloaded.
+                The resolved device map used to infer the execution device during model loading.
             local_files_only (`bool`, *optional*):
                 Whether to fall back to PyTorch if the kernels can't be loaded. If omitted, reuse the last value
                 passed to `from_pretrained` or `set_use_kernels`, which defaults to `False`.
@@ -3951,6 +3952,12 @@ class PreTrainedModel(
             )
             try:
                 kernelize(self, device_map=device_map)
+            # Before ValueError: some Hub errors, like BadRequestError, are also ValueErrors
+            except httpx.HTTPError as e:
+                logger.warning_once(
+                    f"Hub error while loading the hub kernels, falling back to the reference PyTorch implementation: {e}"
+                )
+                self.reset_kernels()
             except ValueError as e:
                 if not (getattr(self, "_kernels_local_files_only", False) or is_offline_mode()):
                     raise e
