@@ -13,10 +13,42 @@ import numpy as np
 import torch
 from PIL import Image
 
-from transformers.models.czur_doc import CZURDocImageProcessor, CZURDocModel
+from transformers.models.czur_doc import CZURDocConfig, CZURDocImageProcessor, CZURDocModel
 
 
 class CZURDocGeometryTest(unittest.TestCase):
+    def test_config_round_trip(self):
+        config = CZURDocConfig(crop_config={"input_size": 64}, uv_config={"uv_size": 16}, blur_uv=False)
+        with tempfile.TemporaryDirectory() as folder:
+            config.save_pretrained(folder)
+            restored = CZURDocConfig.from_pretrained(folder)
+        self.assertEqual(restored.model_type, "czur_doc")
+        self.assertEqual(restored.crop_config, config.crop_config)
+        self.assertEqual(restored.uv_config, config.uv_config)
+        self.assertFalse(restored.blur_uv)
+
+    def test_preprocess_with_explicit_corners(self):
+        processor = CZURDocImageProcessor(size={"height": 32, "width": 32})
+        image = np.zeros((24, 32, 3), dtype=np.uint8)
+        corners = np.array([[2, 2], [29, 2], [29, 21], [2, 21]], dtype=np.float32)
+        inputs = processor(image, document_corners=[corners])
+        self.assertEqual(tuple(inputs["pixel_values"].shape), (1, 3, 32, 32))
+        self.assertEqual(inputs["crop_metadata"][0]["crop_status"], "detected")
+        np.testing.assert_allclose(inputs["crop_metadata"][0]["corners"], corners)
+
+    def test_preprocess_without_crop_does_not_require_detector(self):
+        processor = CZURDocImageProcessor(size={"height": 16, "width": 16})
+        image = np.zeros((12, 16, 3), dtype=np.uint8)
+        inputs = processor(image, crop=False)
+        self.assertEqual(tuple(inputs["pixel_values"].shape), (1, 3, 16, 16))
+        self.assertEqual(inputs["crop_metadata"][0]["crop_status"], "skipped")
+
+    def test_preprocess_rejects_crop_without_corners_or_detector(self):
+        processor = CZURDocImageProcessor()
+        image = np.zeros((12, 16, 3), dtype=np.uint8)
+        with self.assertRaisesRegex(ValueError, "Cropping requires detector"):
+            processor(image)
+
     def test_identity_postprocessing(self):
         processor = CZURDocImageProcessor()
         image = np.arange(12 * 16 * 3, dtype=np.uint8).reshape(12, 16, 3)
