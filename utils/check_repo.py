@@ -212,8 +212,6 @@ IGNORE_NON_TESTED = [
     "VibeVoiceAcousticTokenizerEncoderModel",
     "PocketTTSAudioTokenizerEncoderModel",
     "PocketTTSAudioTokenizerDecoderModel",
-    "YuE2AcousticTokenizerEncoderModel",
-    "YuE2AcousticTokenizerDecoderModel",
     "MimiEncoderModel",
     "MimiDecoderModel",
     "DiffusionGemmaDecoderModel",
