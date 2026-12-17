@@ -56,7 +56,7 @@ quantization_config = FbgemmFp8Config()
 model = AutoModelForCausalLM.from_pretrained(
     "Qwen/Qwen3-8B",
     quantization_config=quantization_config,
-    device_map="cuda",
+    device_map="auto",
 )
 ```
 

@@ -19,7 +19,15 @@ import unittest
 from pathlib import Path
 
 from transformers import is_datasets_available, is_torch_available
-from transformers.testing_utils import cleanup, require_torch, require_torchaudio, skip_tpu, slow, torch_device
+from transformers.testing_utils import (
+    backend_empty_cache,
+    cleanup,
+    require_torch,
+    require_torchaudio,
+    skip_tpu,
+    slow,
+    torch_device,
+)
 
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor, random_attention_mask
@@ -853,7 +861,7 @@ class ParakeetForTDTIntegrationTest(unittest.TestCase):
 
         # Backward — verify gradients flow
         del outputs
-        torch.cuda.empty_cache()
+        backend_empty_cache(torch_device)
         model.train()
         model.zero_grad()
         outputs = model(**inputs)
@@ -1179,7 +1187,7 @@ class ParakeetForRNNTIntegrationTest(unittest.TestCase):
 
         # Backward — verify gradients flow
         del outputs
-        torch.cuda.empty_cache()
+        backend_empty_cache(torch_device)
         model.train()
         model.zero_grad()
         outputs = model(**inputs)

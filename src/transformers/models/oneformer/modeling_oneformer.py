@@ -327,7 +327,7 @@ class OneFormerHungarianMatcher(nn.Module):
                 align_corners=False,
             ).squeeze(1)
 
-            with maybe_autocast(device_type="cuda", enabled=False):
+            with maybe_autocast(device_type=pred_mask.device.type, enabled=False):
                 pred_mask = pred_mask.float()
                 target_mask = target_mask.float()
 

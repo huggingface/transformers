@@ -44,7 +44,10 @@ class CustomQuantizer(HfQuantizer):
         super().__init__(quantization_config, **kwargs)
         self.quantization_config = quantization_config
         self.scale_map = {}
-        self.device = kwargs.get("device", "cuda" if torch.cuda.is_available() else "cpu")
+        self.device = kwargs.get(
+            "device",
+            torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else "cpu",
+        )
         self.dtype = kwargs.get("dtype", torch.float32)
 
     def _process_model_before_weight_loading(self, model, **kwargs):

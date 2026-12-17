@@ -19,10 +19,12 @@ from pytest import mark
 
 from transformers import AutoTokenizer, is_torch_available
 from transformers.testing_utils import (
+    cleanup,
     require_flash_attn,
     require_torch,
     require_torch_accelerator,
     slow,
+    torch_device,
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
@@ -80,10 +82,7 @@ class ArceeModelTest(CausalLMModelTest, unittest.TestCase):
 @require_torch_accelerator
 class ArceeIntegrationTest(unittest.TestCase):
     def tearDown(self):
-        import gc
-
-        gc.collect()
-        torch.cuda.empty_cache()
+        cleanup(torch_device, gc_collect=True)
 
     @slow
     def test_model_from_pretrained(self):

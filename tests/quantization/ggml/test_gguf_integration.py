@@ -29,6 +29,7 @@ from transformers import (
     Qwen3_5MoeForCausalLM,
 )
 from transformers.testing_utils import (
+    backend_empty_cache,
     require_gguf,
     require_kernels,
     require_torch_accelerator,
@@ -177,8 +178,8 @@ class GgufModelIntegrationTesterMixin(GgufTokenizerTesterMixin):
     @classmethod
     def tearDownClass(cls):
         del cls.model
-        if is_torch_available() and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if is_torch_available():
+            backend_empty_cache(torch_device)
 
     @classmethod
     def load_gguf_model(cls, gguf_file, dtype=None, **kwargs):

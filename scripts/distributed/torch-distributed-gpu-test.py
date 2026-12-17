@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 
 #
-# This a `torch.distributed` diagnostics script that checks that all GPUs in the cluster (one or
-# many nodes) can talk to each other via nccl and allocate gpu memory.
+# This a `torch.distributed` diagnostics script that checks that all accelerators in the cluster (one or
+# many nodes) can talk to each other via the default backend for the device (e.g. nccl on CUDA, xccl on XPU)
+# and allocate device memory.
 #
 # To run first adjust the number of processes and nodes:
 #
@@ -17,6 +18,8 @@
 # If you get a hanging in `barrier` calls you have some network issues, you may try to debug this with:
 #
 # NCCL_DEBUG=INFO python -m torch.distributed.run --nproc_per_node 2 --nnodes 1 torch-distributed-gpu-test.py
+#
+# On Intel XPU, use CCL_LOG_LEVEL=info instead of NCCL_DEBUG=INFO.
 #
 # which should tell you what's going on behind the scenes.
 #
@@ -61,21 +64,21 @@ def printflock(*msgs):
 
 
 local_rank = int(os.environ["LOCAL_RANK"])
-torch.cuda.set_device(local_rank)
-device = torch.device("cuda", local_rank)
+torch.accelerator.set_device_index(local_rank)
+device = torch.device(torch.accelerator.current_accelerator().type, local_rank)
 hostname = socket.gethostname()
 
 gpu = f"[{hostname}-{local_rank}]"
 
 try:
     # test distributed
-    dist.init_process_group("nccl")
+    dist.init_process_group()
     dist.all_reduce(torch.ones(1).to(device), op=dist.ReduceOp.SUM)
     dist.barrier()
 
-    # test cuda is available and can allocate memory
-    torch.cuda.is_available()
-    torch.ones(1).cuda(local_rank)
+    # test accelerator is available and can allocate memory
+    torch.accelerator.is_available()
+    torch.ones(1).to(device)
 
     # global rank
     rank = dist.get_rank()
@@ -85,7 +88,12 @@ try:
 
     dist.barrier()
     if rank == 0:
-        printflock(f"pt={torch.__version__}, cuda={torch.version.cuda}, nccl={torch.cuda.nccl.version()}")
+        if device.type == "cuda":
+            printflock(f"pt={torch.__version__}, cuda={torch.version.cuda}, nccl={torch.cuda.nccl.version()}")
+        else:
+            printflock(
+                f"pt={torch.__version__}, device={device.type}, backend={dist.get_default_backend_for_device(device)}"
+            )
 
 except Exception:
     printflock(f"{gpu} is broken")

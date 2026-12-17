@@ -64,7 +64,7 @@ Without a Blackwell GPU, set `pseudoquantization=True`. FP-Quant then emulates F
 model = AutoModelForCausalLM.from_pretrained(
     "Qwen/Qwen3-8B",
     quantization_config=FPQuantConfig(forward_dtype="mxfp4", pseudoquantization=True),
-    device_map="cuda",
+    device_map="auto",
 )
 ```
 
@@ -99,7 +99,7 @@ quantization_config = FPQuantConfig(
 model = AutoModelForCausalLM.from_pretrained(
     "Qwen/Qwen3-8B",
     quantization_config=quantization_config,
-    device_map="cuda",
+    device_map="auto",
 )
 ```
 

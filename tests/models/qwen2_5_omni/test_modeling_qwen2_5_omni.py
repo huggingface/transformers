@@ -33,6 +33,7 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    backend_empty_cache,
     cleanup,
     is_librosa_available,
     require_deterministic_for_accelerator,
@@ -1063,8 +1064,7 @@ class Qwen2_5OmniToken2WavMaxPositionEmbeddingsTest(unittest.TestCase):
     def tearDown(self):
         """Clean up model to free memory."""
         del self.model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        backend_empty_cache(torch_device)
 
     def test_error_when_exceeding_max_position_embeddings(self):
         """Verify ValueError is raised when maximum_duration > max_position_embeddings."""

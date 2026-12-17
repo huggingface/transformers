@@ -18,7 +18,7 @@ import unittest
 import numpy as np
 
 from transformers import NeuCodecFeatureExtractor
-from transformers.testing_utils import require_torch, require_torch_gpu, slow
+from transformers.testing_utils import require_torch, require_torch_accelerator, slow, torch_device
 from transformers.utils.import_utils import is_torch_available
 
 from ...test_processing_common import floats_list
@@ -129,7 +129,7 @@ class NeuCodecFeatureExtractionTest(SequenceFeatureExtractionTestMixin, unittest
             self.assertTrue(np.allclose(enc_seq_1, enc_seq_3, atol=TOL))
 
     @slow
-    @require_torch_gpu
+    @require_torch_accelerator
     def test_call_gpu(self):
         feat_extract = self.feature_extraction_class(**self.feat_extract_tester.prepare_feat_extract_dict())
         audio_inputs = [floats_list((1, x))[0] for x in range(800, 1400, 200)]
@@ -141,7 +141,7 @@ class NeuCodecFeatureExtractionTest(SequenceFeatureExtractionTestMixin, unittest
             torch_audio_inputs[0], sampling_rate=sampling_rate, return_tensors="np", device="cpu"
         )
         encoded_sequences_gpu = feat_extract(
-            torch_audio_inputs[0], sampling_rate=sampling_rate, return_tensors="np", device="cuda"
+            torch_audio_inputs[0], sampling_rate=sampling_rate, return_tensors="np", device=torch_device
         )
         self.assertEqual(encoded_sequences_cpu.input_values.shape, encoded_sequences_gpu.input_values.shape)
         self.assertEqual(encoded_sequences_cpu.input_features.shape, encoded_sequences_gpu.input_features.shape)
@@ -153,7 +153,7 @@ class NeuCodecFeatureExtractionTest(SequenceFeatureExtractionTestMixin, unittest
             torch_audio_inputs, sampling_rate=sampling_rate, padding=True, return_tensors="np", device="cpu"
         )
         encoded_sequences_gpu = feat_extract(
-            torch_audio_inputs, sampling_rate=sampling_rate, padding=True, return_tensors="np", device="cuda"
+            torch_audio_inputs, sampling_rate=sampling_rate, padding=True, return_tensors="np", device=torch_device
         )
         self.assertEqual(encoded_sequences_cpu.input_values.shape, encoded_sequences_gpu.input_values.shape)
         self.assertEqual(encoded_sequences_cpu.input_features.shape, encoded_sequences_gpu.input_features.shape)

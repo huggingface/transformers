@@ -112,7 +112,7 @@ class Cohere2MoeIntegrationTest(unittest.TestCase):
 
         model = self._load_model(torch.bfloat16)
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
-        inputs = tokenizer(self.input_text, return_tensors="pt", padding=True).to("cuda:0")
+        inputs = tokenizer(self.input_text, return_tensors="pt", padding=True).to(model.device)
 
         output = model.generate(**inputs, max_new_tokens=20, do_sample=False)
         output_text = tokenizer.batch_decode(output, skip_special_tokens=False)
@@ -134,7 +134,7 @@ class Cohere2MoeIntegrationTest(unittest.TestCase):
 
         model = self._load_model(torch.float16)
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
-        inputs = tokenizer(self.input_text, return_tensors="pt", padding=True).to("cuda:0")
+        inputs = tokenizer(self.input_text, return_tensors="pt", padding=True).to(model.device)
 
         output = model.generate(**inputs, max_new_tokens=20, do_sample=False)
         output_text = tokenizer.batch_decode(output, skip_special_tokens=False)
@@ -153,7 +153,7 @@ class Cohere2MoeIntegrationTest(unittest.TestCase):
 
         model = self._load_model(torch.float16, attn_implementation="flash_attention_2")
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
-        inputs = tokenizer(self.input_text, return_tensors="pt", padding=True).to("cuda:0")
+        inputs = tokenizer(self.input_text, return_tensors="pt", padding=True).to(model.device)
 
         output = model.generate(**inputs, max_new_tokens=100, do_sample=False)
         output_text = tokenizer.batch_decode(output, skip_special_tokens=False)
@@ -182,11 +182,11 @@ class Cohere2MoeIntegrationTest(unittest.TestCase):
             "A list of colors: red, blue",
         ]
         tokenizer = AutoTokenizer.from_pretrained(self.model_id, padding="left")
-        inputs = tokenizer(input_text, padding=True, return_tensors="pt").to("cuda:0")
 
         model = self._load_model(
             torch.float16, attn_implementation=attn_implementation, text_config_overrides={"sliding_window": 1024}
         )
+        inputs = tokenizer(input_text, padding=True, return_tensors="pt").to(model.device)
 
         input_size = inputs.input_ids.shape[-1]
         self.assertTrue(input_size > model.config.text_config.sliding_window)

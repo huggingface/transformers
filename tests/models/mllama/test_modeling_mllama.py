@@ -109,7 +109,7 @@ class MllamaText2TextModelTester(ModelTesterConfigMixin):
         model = MllamaForCausalLM(config=config)
         model.to(torch_device)
         model.eval()
-        with torch.autocast(device_type="cuda", dtype=torch.float16):
+        with torch.autocast(device_type=torch_device, dtype=torch.float16):
             logits = model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -252,7 +252,7 @@ class MllamaVisionText2TextModelTester(ModelTesterConfigMixin):
         model = MllamaForConditionalGeneration(config=config)
         model.to(torch_device)
         model.eval()
-        with torch.autocast(device_type="cuda", dtype=torch.float16):
+        with torch.autocast(device_type=torch_device, dtype=torch.float16):
             logits = model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,

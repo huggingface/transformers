@@ -370,10 +370,10 @@ class xLSTMIntegrationTest(unittest.TestCase):
         config = xLSTMConfig(num_heads=24, head_dim=64, hidden_size=768, expand=2, n_groups=1)
 
         torch.manual_seed(42)
-        with torch.amp.autocast(device_type="cuda", dtype=dtype):
+        with torch.amp.autocast(device_type=torch_device, dtype=dtype):
             with torch.no_grad():
-                block = xLSTMBlock(config.to_xlstm_block_config()).to("cuda")
-                hidden_states = torch.rand(size=(B, T, D), dtype=dtype, device="cuda")
+                block = xLSTMBlock(config.to_xlstm_block_config()).to(torch_device)
+                hidden_states = torch.rand(size=(B, T, D), dtype=dtype, device=torch_device)
 
                 block.train()
                 out_train = block(hidden_states)

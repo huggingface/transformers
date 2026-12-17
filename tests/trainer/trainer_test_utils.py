@@ -120,7 +120,7 @@ class MockCudaOOMCallback(TrainerCallback):
     def on_step_end(self, args, state, control, **kwargs):
         # simulate OOM on the first step
         if state.train_batch_size >= self.batch_size_limit:
-            raise RuntimeError("CUDA out of memory.")
+            raise RuntimeError("Device out of memory.")
 
 
 class RegressionDataset:

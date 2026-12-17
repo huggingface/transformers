@@ -35,7 +35,7 @@ def generate_without_cb(
 ) -> dict[str, str]:
     # Setup model and tokenizer
     model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, attn_implementation=attn_impl)
-    model = model.cuda().eval()  # type: ignore
+    model = model.to(torch.accelerator.current_accelerator()).eval()  # type: ignore
     if sliding_window > 0 and getattr(model.config, "sliding_window", None) is not None:
         model.config.sliding_window = sliding_window
     tokenizer = AutoTokenizer.from_pretrained(model_id)
@@ -43,7 +43,7 @@ def generate_without_cb(
     decoded_outputs = {}
     for input_ids in tqdm(batched_inputs, desc="Generating outputs without CB"):
         key = " ".join(map(str, input_ids))  # This will be used to identify the output after batched generation
-        input_ids = torch.tensor([input_ids]).to("cuda")
+        input_ids = torch.tensor([input_ids]).to(model.device)
         attention_mask = torch.ones_like(input_ids)
         outputs = model.generate(input_ids, attention_mask=attention_mask, generation_config=generation_config)
         generated_tokens = outputs[0][input_ids.shape[1] :]
@@ -194,7 +194,7 @@ if __name__ == "__main__":
     has_system_role = args.sliding_window == 0
 
     model = AutoModelForCausalLM.from_pretrained(model_id, attn_implementation=args.attn, dtype=torch.bfloat16)
-    model = model.cuda().eval()
+    model = model.to(torch.accelerator.current_accelerator()).eval()
 
     if args.sliding_window > 0 and getattr(model.config, "sliding_window", None) is not None:
         print(f"Setting sliding window from {model.config.sliding_window} to {args.sliding_window}")
@@ -295,7 +295,8 @@ if __name__ == "__main__":
         args.output_file = f"runs/cb/{attn}_{args.samples}_{args.cuda_graph}.json"
 
     if args.profile is not None:
-        cm = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True)
+        device_activity = getattr(ProfilerActivity, model.device.type.upper())
+        cm = profile(activities=[ProfilerActivity.CPU, device_activity], record_shapes=True)
     else:
         cm = contextlib.nullcontext()
     with cm as prof:
