@@ -42,6 +42,7 @@ from transformers import (
     Qwen2TokenizerFast,
     Qwen3MoeConfig,
     RobertaTokenizer,
+    Siglip2Tokenizer,
     TokenizersBackend,
     is_tokenizers_available,
     logging,
@@ -89,57 +90,50 @@ class AutoTokenizerTest(unittest.TestCase):
     def setUp(self):
         transformers.dynamic_module_utils.TIME_OUT_REMOTE_CODE = 0
 
-    # (repo_id, class AutoTokenizer must load[, revision]), grouped by the rule that picks the class.
-    AUTO_TOKENIZER_CLASS_CHECKPOINTS = [
-        # The class registered for the model type (TokenizersBackend for the #46091 model types).
-        ("google-bert/bert-base-uncased", "BertTokenizer"),
-        ("openai-community/gpt2", "GPT2Tokenizer"),
-        ("rhymes-ai/Aria", "TokenizersBackend"),
-        ("google/bigbird-pegasus-large-pubmed", "TokenizersBackend"),
-        ("microsoft/kosmos-2-patch14-224", "TokenizersBackend"),
-        ("allenai/OLMo-2-0425-1B", "TokenizersBackend"),
-        ("stabilityai/tiny-random-stablelm-2", "TokenizersBackend"),
-        # Checkpoints in MODEL_IDS_TO_TOKENIZERS_BACKEND.
-        ("Salesforce/blip2-flan-t5-xl", "TokenizersBackend"),
-        ("naver-clova-ix/donut-base-finetuned-docvqa", "TokenizersBackend"),
-        # Hub class LlamaTokenizer with a byte-level tokenizer.json (#48317), one checkpoint per model type.
-        ("deepseek-ai/deepseek-llm-7b-base", "TokenizersBackend"),
-        ("deepseek-ai/DeepSeek-V2-Lite", "TokenizersBackend"),
-        ("deepseek-ai/DeepSeek-V3-Base", "TokenizersBackend"),
-        ("deepseek-ai/DeepSeek-V3.2-Exp", "TokenizersBackend"),
-        ("deepseek-ai/deepseek-vl-1.3b-base", "TokenizersBackend"),
-        ("deepseek-ai/deepseek-vl2-tiny", "TokenizersBackend"),
-        ("facebook/chameleon-7b", "TokenizersBackend"),
-        ("deepseek-community/Janus-Pro-1B", "TokenizersBackend"),
-        ("stepfun-ai/Step-3.5-Flash", "TokenizersBackend"),
-        ("deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", "TokenizersBackend"),
-        # Model type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS: the registered class replaces the Hub class.
-        ("deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "Qwen2Tokenizer"),  # Hub class: LlamaTokenizerFast
-        ("google/siglip2-base-patch16-naflex", "Siglip2Tokenizer"),  # Hub class: GemmaTokenizer
-        # Generic Hub class (TokenizersBackend, PreTrainedTokenizerFast): kept, even for those model types (#51574).
-        ("almanach/camembertv2-base", "TokenizersBackend"),
-        ("Qwen/CodeQwen1.5-7B-Chat", "TokenizersBackend", "7b0cc3380fe815e6f08fe2f80c03e05a8b1883d8"),
-        ("datalab-to/surya-ocr-2.5", "TokenizersBackend", "4b3f4752bd4d40680afdf756f8fced3b3b55e714"),
-        ("vllm/small_qwen3_5_20b", "TokenizersBackend", "b6538eb1b2b087366b129abef23d377f852cecf4"),
+    # Byte-level tokenizer.json + Hub tokenizer_class LlamaTokenizer/Fast
+    # needs to be loaded as TokenizersBackend to support decoding of byte-level tokens.
+    BYTE_LEVEL_LLAMA_TOKENIZER_CLASS_CHECKPOINTS = [
+        "deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
+        "deepseek-ai/deepseek-llm-7b-base",
+        "deepseek-ai/DeepSeek-V2-Lite",
+        "deepseek-ai/DeepSeek-V3-Base",
+        "deepseek-ai/DeepSeek-V3.2-Exp",
+        "deepseek-ai/deepseek-vl-1.3b-base",
+        "deepseek-ai/deepseek-vl2-tiny",
+        "deepseek-ai/DeepSeek-OCR",
+        "facebook/chameleon-7b",
+        "deepseek-community/Janus-Pro-1B",
+        "stepfun-ai/Step-3.5-Flash",
+        "Salesforce/xLAM-1b-fc-r",
+        "microsoft/wavecoder-ultra-6.7b",
+        "LSX-UniWue/LLaMmlein_1B_prerelease",
+        "AI-MO/NuminaMath-7B-TIR",
+        "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
     ]
 
-    @parameterized.expand(AUTO_TOKENIZER_CLASS_CHECKPOINTS)
     @slow
     @require_tokenizers
-    def test_auto_tokenizer_loads_expected_class(self, repo_id, expected_class, revision=None):
-        tokenizer = AutoTokenizer.from_pretrained(repo_id, revision=revision)
-        # exact type: model-specific classes subclass TokenizersBackend
-        self.assertEqual(type(tokenizer).__name__, expected_class)
+    @parameterized.expand(BYTE_LEVEL_LLAMA_TOKENIZER_CLASS_CHECKPOINTS)
+    def test_byte_level_llama_tokenizer_class_uses_tokenizers_backend(self, repo_id):
+        text = "Hello world. 嗯，"
+        tokenizer = AutoTokenizer.from_pretrained(repo_id)
+        # exact type: LlamaTokenizer subclasses TokenizersBackend
+        self.assertIs(type(tokenizer), TokenizersBackend)
+        self.assertEqual(tokenizer.decode(tokenizer.encode(text, add_special_tokens=False)), text)
 
-        if expected_class == "TokenizersBackend":
-            # TokenizersBackend uses tokenizer.json unchanged: compare with the raw file, decoder included.
-            from tokenizers import Tokenizer
+    @slow
+    def test_tokenizer_from_pretrained(self):
+        for model_name in ("google-bert/bert-base-uncased", "google-bert/bert-base-cased"):
+            tokenizer = AutoTokenizer.from_pretrained(model_name)
+            self.assertIsNotNone(tokenizer)
+            self.assertIsInstance(tokenizer, (BertTokenizer))
+            self.assertGreater(len(tokenizer), 0)
 
-            raw = Tokenizer.from_file(hf_hub_download(repo_id, "tokenizer.json", revision=revision))
-            text = "Hello world. 嗯，foo_bar\n\n123 "
-            ids = tokenizer.encode(text, add_special_tokens=False)
-            self.assertEqual(ids, raw.encode(text, add_special_tokens=False).ids)
-            self.assertEqual(tokenizer.decode(ids), raw.decode(ids, skip_special_tokens=False))
+        for model_name in ["openai-community/gpt2", "openai-community/gpt2-medium"]:
+            tokenizer = AutoTokenizer.from_pretrained(model_name)
+            self.assertIsNotNone(tokenizer)
+            self.assertIsInstance(tokenizer, (GPT2Tokenizer))
+            self.assertGreater(len(tokenizer), 0)
 
     def test_tokenizer_from_pretrained_identifier(self):
         tokenizer = AutoTokenizer.from_pretrained(SMALL_MODEL_IDENTIFIER)
@@ -281,6 +275,21 @@ class AutoTokenizerTest(unittest.TestCase):
             revision="a9af15a6372d7d6b25e9fb07c2ccb9e1fe645644",
         )
         self.assertGreater(len(tokenizer("hello world")["input_ids"]), 0)
+
+    @require_tokenizers
+    def test_voxtral_tokenizer_converts_from_tekken(self):
+        # Test that voxtral tokenizer loads correctly when falling back to TokenizersBackend
+        # (i.e., when MistralCommonBackend is not available)
+        repo_id = "mistralai/Voxtral-Mini-3B-2507"
+
+        # Simulate the fallback path by temporarily changing the mapping for voxtral
+        # from MistralCommonBackend to TokenizersBackend
+        with mock.patch.dict(TOKENIZER_MAPPING_NAMES, {"voxtral": "TokenizersBackend"}):
+            tokenizer = AutoTokenizer.from_pretrained(repo_id)
+
+        self.assertIsInstance(tokenizer, PreTrainedTokenizerFast)
+        self.assertTrue(tokenizer.is_fast)
+        self.assertGreater(len(tokenizer("Voxtral")["input_ids"]), 0)
 
     @require_tokenizers
     @require_mistral_common
@@ -1004,6 +1013,46 @@ class NopConfig(PreTrainedConfig):
             )
             self.assertEqual(tokenizer.__class__.__name__, "NllbTokenizer")
 
+    @slow
+    @require_tokenizers
+    def test_deepseek_r1_distill_qwen_uses_qwen2_tokenizer(self):
+        """Regression: qwen2 model with wrong Hub tokenizer_class='LlamaTokenizerFast' must use Qwen2Tokenizer."""
+        tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B")
+        self.assertIsInstance(tokenizer, Qwen2Tokenizer)
+
+    @slow
+    @require_tokenizers
+    def test_siglip2_ignores_incorrect_hub_tokenizer_class(self):
+        """Hub tokenizer_class is GemmaTokenizer; SigLIP2 was trained lowercased."""
+        tokenizer = AutoTokenizer.from_pretrained("google/siglip2-base-patch16-naflex")
+        self.assertIsInstance(tokenizer, Siglip2Tokenizer)
+        self.assertEqual(tokenizer.encode("Lion"), [14340, 1])
+        self.assertEqual(tokenizer.encode("lion"), [14340, 1])
+
+    @parameterized.expand(
+        [
+            ("Qwen/CodeQwen1.5-7B-Chat", "7b0cc3380fe815e6f08fe2f80c03e05a8b1883d8"),
+            ("datalab-to/surya-ocr-2.5", "4b3f4752bd4d40680afdf756f8fced3b3b55e714"),
+            ("vllm/small_qwen3_5_20b", "b6538eb1b2b087366b129abef23d377f852cecf4"),
+        ]
+    )
+    @slow
+    @require_tokenizers
+    def test_generic_hub_tokenizer_class_kept_for_incorrect_hub_class_model_types(self, repo_id, revision):
+        """The Hub class is generic (TokenizersBackend or PreTrainedTokenizerFast) and the model type is in
+        MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS: the Hub class is kept and tokenizer.json is used unchanged."""
+        from tokenizers import Tokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(repo_id, revision=revision)
+        # exact type: model-specific classes subclass TokenizersBackend
+        self.assertIs(type(tokenizer), TokenizersBackend)
+
+        raw = Tokenizer.from_file(hf_hub_download(repo_id, "tokenizer.json", revision=revision))
+        text = "Hello world. 嗯，foo_bar\n\n123 "
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        self.assertEqual(ids, raw.encode(text, add_special_tokens=False).ids)
+        self.assertEqual(tokenizer.decode(ids), raw.decode(ids, skip_special_tokens=False))
+
     @require_tokenizers
     @require_sentencepiece
     def test_specialized_hub_tokenizer_class_overrides_mismatched_auto_mapping(self):
@@ -1052,11 +1101,11 @@ class NopConfig(PreTrainedConfig):
         "allenai/OLMo-7B-hf",
     ]
 
-    @parameterized.expand(TOKENIZERS_TEST_SPM_COMPILED_CHECKPOINTS)
     @slow
     @require_tokenizers
+    @parameterized.expand(TOKENIZERS_TEST_SPM_COMPILED_CHECKPOINTS)
     def test_right_to_left_mark(self, repo_id):
-        # PR #45936: these model classes keep the SentencePiece precompiled_charsmap normalizer from tokenizer.json.
+        # PR #45936: v5 tokenizer auto mapping changes to use TokenizersBackend.
         # Text contains U+200F (RIGHT-TO-LEFT MARK) which exposes ‏ handling
         # differences between TokenizersBackend and slow tokenizer backends.
         TOKENIZERS_BACKEND_AUTO_MAPPING_SHARED_TEXT = "روڈولف انڈرسن کہیں نہیں ملا‏، اس لیے ہے ہم نے صرف ایک ہی U2 لیا۔"
@@ -1071,4 +1120,33 @@ class NopConfig(PreTrainedConfig):
         self.assertEqual(
             tokenizer_auto.decode(auto_ids),
             tokenizer_tok.decode(tok_ids),
+        )
+
+    TOKENIZERS_BACKEND_AUTO_MAPPING_CHECKPOINTS = [
+        "rhymes-ai/Aria",
+        "Salesforce/blip2-flan-t5-xl",
+        "google/bigbird-pegasus-large-pubmed",
+        "microsoft/kosmos-2-patch14-224",
+        "allenai/OLMo-2-0425-1B",
+        "stabilityai/tiny-random-stablelm-2",
+        "deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
+        "naver-clova-ix/donut-base-finetuned-docvqa",
+        "almanach/camembertv2-base",
+    ]
+
+    @slow
+    @require_tokenizers
+    @parameterized.expand(TOKENIZERS_BACKEND_AUTO_MAPPING_CHECKPOINTS)
+    def test_tokenizers_auto_agreements_models_without_tokenizer_class(self, repo_id):
+        # PR #45936: v5 tokenizer auto mapping changes to use TokenizersBackend
+        TOKENIZERS_BACKEND_AUTO_MAPPING_SHARED_TEXT = "foo_bar\n\n123 "
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # TODO: only necessary for read-only cache systems; replace with a shared helper
+            with unittest.mock.patch.dict(os.environ, {"HF_XET_CACHE": tmpdir}):
+                tokenizer_auto = AutoTokenizer.from_pretrained(repo_id, cache_dir=tmpdir)
+                tokenizer_tok = TokenizersBackend.from_pretrained(repo_id, cache_dir=tmpdir)
+        self.assertEqual(
+            tokenizer_tok(TOKENIZERS_BACKEND_AUTO_MAPPING_SHARED_TEXT, add_special_tokens=False)["input_ids"],
+            tokenizer_auto(TOKENIZERS_BACKEND_AUTO_MAPPING_SHARED_TEXT, add_special_tokens=False)["input_ids"],
         )

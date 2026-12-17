@@ -43,7 +43,6 @@ class Siglip2TokenizerTest(unittest.TestCase):
         texts_lc = [t.lower() for t in texts_uc]
 
         # default lowercasing (single + batch paths)
-        self.assertEqual(tokenizer.encode("Lion"), [14340, 1])
         for t_uc, t_lc in zip(texts_uc, texts_lc):
             with self.subTest(text=t_uc):
                 enc_uc = tokenizer(t_uc, truncation=True)
