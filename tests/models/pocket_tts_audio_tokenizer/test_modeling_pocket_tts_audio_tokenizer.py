@@ -53,6 +53,8 @@ class PocketTTSAudioTokenizerModelTester(ModelTesterConfigMixin):
         "num_frames": 5,
         "latent_dim": 8,
         "hidden_size": 32,
+        # wider than `hidden_size`, so the common tests run through the decoder's `input_proj`
+        "upsample_hidden_size": 64,
         "num_filters": 4,
         "upsampling_ratios": [4, 2],
         "latent_stride": 8,
@@ -79,6 +81,7 @@ class PocketTTSAudioTokenizerModelTester(ModelTesterConfigMixin):
         return PocketTTSAudioTokenizerConfig(
             latent_dim=self.latent_dim,
             hidden_size=self.hidden_size,
+            upsample_hidden_size=self.upsample_hidden_size,
             num_filters=self.num_filters,
             upsampling_ratios=self.upsampling_ratios,
             latent_stride=self.latent_stride,
@@ -86,7 +89,7 @@ class PocketTTSAudioTokenizerModelTester(ModelTesterConfigMixin):
             num_attention_heads=self.num_attention_heads,
             num_key_value_heads=self.num_attention_heads,
             intermediate_size=self.intermediate_size,
-            upsample_groups=self.hidden_size,
+            upsample_groups=self.upsample_hidden_size,
             max_position_embeddings=self.max_position_embeddings,
         )
 
