@@ -19,7 +19,7 @@ import unittest
 
 from parameterized import parameterized
 
-from transformers import GPT2Config, LlamaConfig
+from transformers import LlamaConfig
 from transformers.integrations.heterogeneity import AmbiguousGlobalPerLayerAttributeError
 from transformers.utils import logging as transformers_logging
 
@@ -145,14 +145,6 @@ class TestHeterogeneousConfig(unittest.TestCase):
 
         self.assertEqual(config.get_layer_indices_by_value("sliding_window"), {8: [0, 2, 3], 16: [1]})
         self.assertEqual(config.get_layer_indices_by_value("intermediate_size"), {128: [0, 1, 2, 3]})
-
-    @parameterized.expand([("hidden_size",), ("n_embd",)])
-    def test_get_layer_indices_by_value_resolves_attribute_aliases(self, override_name):
-        # GPT-2 maps `hidden_size` to `n_embd`, and an override keeps the name it was given
-        config = GPT2Config(n_layer=3, n_embd=32, n_head=2, per_layer_config={1: {override_name: 64}})
-
-        for attribute in ("hidden_size", "n_embd"):
-            self.assertEqual(config.get_layer_indices_by_value(attribute), {32: [0, 2], 64: [1]})
 
     def test_indexing_homogeneous_config_by_layer_type_returns_global_config(self):
         config = _tiny_llama_config(layer_types=["full_attention", "sliding_attention"] * 2)

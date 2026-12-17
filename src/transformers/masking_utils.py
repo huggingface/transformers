@@ -1781,7 +1781,7 @@ def _group_layers_by_mask(config: PreTrainedConfig) -> dict[str, list[list[int]]
     [[1, 2, 3], [5]]}`. A layer type with more than one group needs masks keyed by layer index.
     """
     groups = {}
-    for layer_type in dict.fromkeys(config.layer_types):
+    for layer_type in set(config.layer_types):
         attribute = LAYER_PATTERN_TO_MASK_ATTRIBUTE.get(layer_type)
         # Without such an attribute, all the layers of the type share their mask
         indices_by_value = (
@@ -1921,10 +1921,7 @@ def create_masks_for_generate(
         if any(layer_type not in LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING for layer_type in layer_patterns):
             return attention_mask
         # Layers of the same type with different windows or chunk sizes need masks keyed by layer index
-        attribute_map = effective_config.attribute_map
-        per_layer_attributes = {attribute_map.get(name, name) for name in effective_config.per_layer_attributes or ()}
-        mask_attributes = {attribute_map.get(name, name) for name in LAYER_PATTERN_TO_MASK_ATTRIBUTE.values()}
-        if per_layer_attributes & mask_attributes:
+        if set(effective_config.per_layer_attributes or ()) & set(LAYER_PATTERN_TO_MASK_ATTRIBUTE.values()):
             return create_masks_per_layer(**mask_kwargs)
         causal_masks = {}
         for layer_pattern in layer_patterns:

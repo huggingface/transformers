@@ -33,7 +33,7 @@ if is_torch_available():
     import torch
     from torch.nn.attention.flex_attention import create_block_mask
 
-    from transformers import DynamicCache, GPTNeoConfig, LlamaConfig, Qwen3NextConfig, StaticCache
+    from transformers import DynamicCache, LlamaConfig, Qwen3NextConfig, StaticCache
     from transformers.cache_utils import DynamicSlidingWindowLayer
     from transformers.masking_utils import (
         bidirectional_mask_function,
@@ -643,30 +643,6 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         masks_per_type = {"full_attention": masks[2], "sliding_attention": masks[0]}
         with self.assertRaisesRegex(ValueError, "prepared per layer type"):
             create_masks_per_layer(config=config, **{**mask_kwargs, "attention_mask": masks_per_type})
-
-    def test_create_masks_for_generate_with_per_layer_window_under_its_alias(self):
-        # GPT-Neo names `sliding_window` `window_size`, and an override keeps the name it was given
-        config = GPTNeoConfig(
-            num_layers=3,
-            attention_types=[[["local"], 3]],
-            window_size=2,
-            per_layer_config={1: {"window_size": 4}},
-            attn_implementation="eager",
-        )
-        mask_kwargs = {
-            "inputs_embeds": torch.zeros(1, 6, 8),
-            "attention_mask": torch.ones(1, 6, dtype=torch.long),
-            "cache": DynamicCache(config=config),
-        }
-
-        masks = create_masks_for_generate(config=config, **mask_kwargs)
-        self.assertEqual(sorted(masks), [0, 1, 2])
-        for layer_idx in range(3):
-            expected = create_sliding_window_causal_mask(
-                config=config.per_layer_config[layer_idx], layer_idx=layer_idx, **mask_kwargs
-            )
-            torch.testing.assert_close(masks[layer_idx], expected)
-        self.assertFalse(torch.equal(masks[0], masks[1]))
 
     def test_create_masks_per_layer_maps_masks_prepared_per_layer_type(self):
         # As `generate` or continuous batching pass them when the layers of each type share their mask

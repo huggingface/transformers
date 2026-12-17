@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -338,19 +339,9 @@ class HeterogeneousConfigMixin:
         Groups the layer indices by their value of `attribute`, e.g. `{128: [0, 2, 3], 4096: [1]}`. A layer without
         the attribute is grouped under `None`. The values must be hashable.
         """
-        # The value of the layers without an override. It is read from a layer config, as `per_layer_config` builds it,
-        # because reading a per-layer attribute from this config fails under `torch.compile`
-        default_value = getattr(_get_layer_config(self, {}), attribute, None)
-        # Overrides keep the name they were given, which may be an alias from `attribute_map`
-        attribute = self.attribute_map.get(attribute, attribute)
-        per_layer_overrides = self._heterogeneity_spec.per_layer_overrides if self.is_heterogeneous else {}
-        layer_indices_by_value = {}
-        for layer_idx in range(self.num_hidden_layers):
-            overrides = {
-                self.attribute_map.get(key, key): value
-                for key, value in per_layer_overrides.get(layer_idx, {}).items()
-            }
-            layer_indices_by_value.setdefault(overrides.get(attribute, default_value), []).append(layer_idx)
+        layer_indices_by_value = defaultdict(list)
+        for layer_idx, layer_config in enumerate(self.per_layer_config):
+            layer_indices_by_value[getattr(layer_config, attribute, None)].append(layer_idx)
         return layer_indices_by_value
 
     @property
