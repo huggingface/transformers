@@ -747,6 +747,8 @@
         title: HunYuanMoEV1
       - local: model_doc/hunyuan_vl
         title: HunYuanVL
+      - local: model_doc/hyenadna
+        title: HyenaDNA
       - local: model_doc/hyperclovax
         title: HyperCLOVAX
       - local: model_doc/hy_v3

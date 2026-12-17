@@ -177,6 +177,20 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.embeddings\.", ".embed_tokens."),
         ],
         # Ergo checkpoints are in the layout its training framework exports for serving
+        # The released HyenaDNA checkpoints use the layout of the original Hub code, whose filter MLP is an
+        # `nn.Sequential` with one sine activation (and its frequencies) shared by every layer.
+        "hyenadna": [
+            WeightRenaming(r"^hyena\.backbone\.", "model."),
+            WeightRenaming(r"embeddings\.word_embeddings\.", "embed_tokens."),
+            WeightRenaming(r"ln_f\.", "norm_f."),
+            WeightRenaming(r"norm1\.", "input_layernorm."),
+            WeightRenaming(r"norm2\.", "post_mixer_layernorm."),
+            WeightRenaming(r"implicit_filter\.0\.", "input_proj."),
+            WeightRenaming(r"implicit_filter\.1\.", "activation."),
+            WeightRenaming(r"implicit_filter\.2\.", "hidden_proj.0."),
+            WeightRenaming(r"implicit_filter\.4\.", "hidden_proj.1."),
+            WeightRenaming(r"implicit_filter\.6\.", "output_proj."),
+        ],
         "ergo": [
             WeightRenaming(r"^tok_embeddings\.", "model.embed_tokens."),
             WeightRenaming(r"^norm\.", "model.norm."),

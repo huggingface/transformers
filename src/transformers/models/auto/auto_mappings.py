@@ -339,6 +339,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("hy_v4_vl", "HYV4VLConfig"),
         ("hy_v4_vl_text", "HYV4VLTextConfig"),
         ("hy_v4_vl_vision", "HYV4VLVisionConfig"),
+        ("hyenadna", "HyenaDNAConfig"),
         ("hyperclovax", "HyperCLOVAXConfig"),
         ("hyperclovax_vision_v2", "HyperCLOVAXVisionV2Config"),
         ("ibert", "IBertConfig"),
