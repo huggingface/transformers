@@ -65,17 +65,21 @@ logger = logging.get_logger(__name__)
 
 
 class Inkling2LoopUnweightedRMSNorm(nn.Module):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
     def __init__(self, eps: float = 1.0e-6):
         super().__init__()
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.float()
-        hidden_states = hidden_states * torch.rsqrt(
-            hidden_states.square().mean(-1, keepdim=True) + self.variance_epsilon
-        )
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
         return hidden_states.to(input_dtype)
+
+    def extra_repr(self):
+        return f"eps={self.variance_epsilon}"
 
 
 class Inkling2LoopMessageGate(nn.Module):
