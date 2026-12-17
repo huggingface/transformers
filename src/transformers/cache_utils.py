@@ -657,16 +657,19 @@ class StaticSlidingWindowLayer(StaticLayer):
                 full_key_states = torch.cat((self.in_order(self.keys), key_states), dim=-2)
                 full_value_states = torch.cat((self.in_order(self.values), value_states), dim=-2)
 
-        # Only the last `max_cache_len` states are kept if we have more than that, each in the slot of its position
-        cache_position = torch.arange(kv_length, device=self.device)[-self.max_cache_len :] + self.cumulative_length
-        cache_position = cache_position % self.max_cache_len
+        # Only the last `max_cache_len` states are kept if we have more than that, each in the slot of its position.
+        # The length is read off the cache tensor: under `torch.compile`, a `max_cache_len` that becomes dynamic is
+        # dropped from the inputs of the CUDA graph partitions that use it
+        max_cache_len = self.keys.shape[-2]
+        cache_position = torch.arange(kv_length, device=self.device)[-max_cache_len:] + self.cumulative_length
+        cache_position = cache_position % max_cache_len
         try:
-            self.keys.index_copy_(2, cache_position, key_states[..., -self.max_cache_len :, :])
-            self.values.index_copy_(2, cache_position, value_states[..., -self.max_cache_len :, :])
+            self.keys.index_copy_(2, cache_position, key_states[..., -max_cache_len:, :])
+            self.values.index_copy_(2, cache_position, value_states[..., -max_cache_len:, :])
         except NotImplementedError:
             # Fallback for devices like MPS where index_copy_ might not be supported.
-            self.keys[:, :, cache_position] = key_states[..., -self.max_cache_len :, :]
-            self.values[:, :, cache_position] = value_states[..., -self.max_cache_len :, :]
+            self.keys[:, :, cache_position] = key_states[..., -max_cache_len:, :]
+            self.values[:, :, cache_position] = value_states[..., -max_cache_len:, :]
 
         self.is_empty = False
         self.cumulative_length.add_(kv_length)
