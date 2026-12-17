@@ -840,7 +840,8 @@ class Inkling2Experts(nn.Module):
         self.intermediate_dim = config.moe_intermediate_size
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
         self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
-        self.act_fn = ACT2CLS["situ_glu"](gate_softcap=config.mlp_gate_softcap, up_softcap=config.mlp_up_softcap)
+        self.act_fn = ACT2CLS["situ"](beta=config.mlp_gate_softcap)
+        self.up_softcap = ACT2CLS["softcap"](beta=config.mlp_up_softcap)
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
@@ -867,7 +868,7 @@ class Inkling2Experts(nn.Module):
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         # SiTU-GLU in FP32
         gate, up = gate_up.float().chunk(2, dim=-1)
-        return self.act_fn(gate, up).to(gate_up.dtype)
+        return (self.act_fn(gate) * self.up_softcap(up)).to(gate_up.dtype)
 
 
 class Inkling2TopKRouter(nn.Module):

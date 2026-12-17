@@ -84,10 +84,3 @@ class TestActivations(unittest.TestCase):
         # The linear factor of SiLU is capped, while the sigmoid reads the uncapped input
         torch.testing.assert_close(get_activation("situ")(x), 4.0 * torch.tanh(x / 4.0) * torch.sigmoid(x))
         torch.testing.assert_close(ACT2CLS["situ"](beta=25.0)(x), 25.0 * torch.tanh(x / 25.0) * torch.sigmoid(x))
-
-    def test_situ_glu(self):
-        gate = torch.tensor([-100.0, -4.0, -0.5, 0.0, 0.5, 4.0, 100.0])
-        up = gate.flip(0)
-        situ_glu = ACT2CLS["situ_glu"](gate_softcap=4.0, up_softcap=25.0)
-        expected = 4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate) * 25.0 * torch.tanh(up / 25.0)
-        torch.testing.assert_close(situ_glu(gate, up), expected)

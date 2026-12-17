@@ -248,23 +248,6 @@ class SiTUActivation(nn.Module):
         return torch.tanh(input / self.beta) * self.beta * torch.sigmoid(input)
 
 
-class SiTUGLUActivation(nn.Module):
-    """
-    Applies SiTU-GLU, `situ(gate) * softcap(up)`: the SiTU of the gate, its linear factor softcapped at `gate_softcap`,
-    times the up projection softcapped at `up_softcap`. Unlike the other activations, it takes two inputs.
-    """
-
-    def __init__(self, gate_softcap: float = 4.0, up_softcap: float = 25.0):
-        super().__init__()
-        self.gate_softcap = gate_softcap
-        self.up_softcap = up_softcap
-
-    def forward(self, gate: Tensor, up: Tensor) -> Tensor:
-        gate = torch.tanh(gate / self.gate_softcap) * self.gate_softcap * torch.sigmoid(gate)
-        up = torch.tanh(up / self.up_softcap) * self.up_softcap
-        return gate * up
-
-
 class ClassInstantier(OrderedDict):
     def __getitem__(self, key):
         content = super().__getitem__(key)
@@ -386,7 +369,6 @@ ACT2CLS = {
     "sigmoid": nn.Sigmoid,
     "silu": SiLUActivation,
     "situ": SiTUActivation,
-    "situ_glu": SiTUGLUActivation,
     "softcap": SoftcapActivation,
     "sqrtsoftplus": SqrtSoftplusActivation,
     "swish": nn.SiLU,
