@@ -15,11 +15,13 @@
 
 import unittest
 
+import pytest
 from parameterized import parameterized
 
 from transformers import is_torch_available
 from transformers.testing_utils import (
     Expectations,
+    require_openvino,
     require_torch,
     require_torch_large_accelerator,
     slow,
@@ -38,6 +40,7 @@ if is_torch_available():
         Llama4Config,
         Llama4ForConditionalGeneration,
         Llama4Processor,
+        Llama4VisionModel,
     )
     from transformers.models.llama4.modeling_llama4 import Llama4TextRotaryEmbedding
 
@@ -159,6 +162,21 @@ class Llama4ForConditionalGenerationModelTest(VLMModelTest, unittest.TestCase):
             torch.testing.assert_close(yarn_freqs_cis_short, original_freqs_cis_short)
         with self.assertRaises(AssertionError):
             torch.testing.assert_close(yarn_freqs_cis_long, original_freqs_cis_long)
+
+    @slow
+    @require_openvino
+    @pytest.mark.openvino_export_test
+    def test_openvino_export_vision_model(self):
+        """The export tests skip `Llama4ForConditionalGeneration`: export its vision tower, for its complex RoPE."""
+        from transformers.exporters import OpenVINOConfig, OpenVINOExporter
+
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Llama4VisionModel(config.vision_config).eval()
+        inputs = {"pixel_values": inputs_dict["pixel_values"].cpu()}
+        with torch.no_grad():
+            expected = model(**inputs).last_hidden_state
+        exported = OpenVINOExporter().export(model, dict(inputs), OpenVINOConfig(dynamic=True))
+        torch.testing.assert_close(exported(**inputs).last_hidden_state, expected, atol=1e-3, rtol=1e-3)
 
 
 @slow
