@@ -293,6 +293,10 @@ class StopStringCriteria(StoppingCriteria):
     def _get_stop_string_matching_mode(tokenizer):
         decoder = getattr(getattr(tokenizer, "backend_tokenizer", None), "decoder", None)
         if decoder is None:
+            # Python tokenizers such as Qwen4 expose the byte mapping directly.
+            byte_decoder = getattr(tokenizer, "byte_decoder", None)
+            if isinstance(byte_decoder, dict) and byte_decoder == StopStringCriteria._byte_level_decoder():
+                return "byte_level"
             return None
 
         decoder_state = getattr(decoder, "__getstate__", lambda: None)()
