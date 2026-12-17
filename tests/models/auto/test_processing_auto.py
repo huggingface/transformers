@@ -368,6 +368,17 @@ class AutoFeatureExtractorTest(unittest.TestCase):
                 del MODEL_FOR_AUDIO_TOKENIZATION_MAPPING._extra_content[CustomConfig]
             REGISTERED_TOKENIZER_CLASSES.pop("CustomTokenizer", None)
 
+    def test_new_processor_registration_name_clash(self):
+        # A downstream config class that only shares its name with a native one (e.g. SGLang's `DeepseekVLV2Config`)
+        # is a different key and can be registered
+        NameClashConfig = type("Wav2Vec2Config", (CustomConfig,), {})
+        try:
+            AutoProcessor.register(NameClashConfig, CustomProcessor)
+            self.assertIs(PROCESSOR_MAPPING[NameClashConfig], CustomProcessor)
+            self.assertIs(PROCESSOR_MAPPING[Wav2Vec2Config], Wav2Vec2Processor)
+        finally:
+            PROCESSOR_MAPPING._extra_content.pop(NameClashConfig, None)
+
     @require_vision
     @require_torch
     def test_custom_image_and_video_processors_save_load_roundtrip(self):

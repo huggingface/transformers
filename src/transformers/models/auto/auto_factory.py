@@ -737,7 +737,13 @@ class _LazyAutoMapping(OrderedDict[type[PreTrainedConfig], _LazyAutoMappingValue
         """
         Register a new model in this mapping.
         """
-        if hasattr(key, "__name__") and key.__name__ in self._reverse_config_mapping:
+        # Only a native config class can clash: a downstream class that merely shares its name with a native one
+        # (e.g. SGLang's `DeepseekVLV2Config`) is a different key
+        if (
+            hasattr(key, "__name__")
+            and key.__name__ in self._reverse_config_mapping
+            and getattr(key, "__module__", "").startswith("transformers.")
+        ):
             model_type = self._reverse_config_mapping[key.__name__]
             if model_type in self._model_mapping and not exist_ok:
                 raise ValueError(f"'{key}' is already used by a Transformers model.")
