@@ -15,7 +15,6 @@
 from collections.abc import Callable
 
 import torch
-import torch.nn.functional as F
 from huggingface_hub.dataclasses import strict
 
 from ...cache_utils import Cache, DynamicCache
@@ -39,7 +38,6 @@ from ..deepseek_v32.modeling_deepseek_v32 import (
     DeepseekV32Model,
     DeepseekV32PreTrainedModel,
     prepare_indexer_keys,
-    select_indexer_tokens,
 )
 from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 
@@ -187,16 +185,7 @@ class GlmMoeDsaIndexer(DeepseekV32Indexer):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
-        scores = F.relu(scores * self.softmax_scale)
-
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-        weights = weights * self.n_heads**-0.5
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class GlmMoeDsaAttention(AXK1Attention):

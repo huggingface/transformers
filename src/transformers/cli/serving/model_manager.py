@@ -838,7 +838,11 @@ class ModelLoader:
             from transformers import AutoModelForCausalLM
 
             return AutoModelForCausalLM.from_pretrained(repo, **model_kwargs)
-        architecture = getattr(transformers, config.architectures[0])
+        architecture = getattr(transformers, config.architectures[0], None)
+        if architecture is None:  # a class of the repo's own code, loaded by the auto class its `auto_map` gives it
+            auto_map = config.auto_map.items()
+            auto_class = next(name for name, ref in auto_map if str(ref).endswith(config.architectures[0]))
+            architecture = getattr(transformers, auto_class)
         return architecture.from_pretrained(repo, **model_kwargs)
 
     def get_quantization_config(self) -> BitsAndBytesConfig | None:

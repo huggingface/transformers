@@ -29,12 +29,10 @@ from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerationMixin
 from ...masking_utils import (
-    _preprocess_mask_arguments,
     blockwise_overlay,
     create_causal_mask,
     create_masks_for_generate,
     create_sliding_window_causal_mask,
-    maybe_pad_block_sequence_ids,
     sliding_window_overlay,
 )
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
@@ -162,16 +160,15 @@ class Gemma4UnifiedRMSNorm(nn.Module):
         if self.with_scale:
             self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=True)
 
-    def _norm(self, hidden_states: torch.Tensor):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
         mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.variance_epsilon
         # Use torch.pow() (over torch.sqrt() or torch.rsqrt()) to address compiler differences between Torch and JAX
-        return hidden_states * torch.pow(mean_squared, -0.5)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        normed_output = self._norm(hidden_states.float())
+        hidden_states = hidden_states * torch.pow(mean_squared, -0.5)
         if self.with_scale:
-            normed_output = normed_output * self.weight.float()
-        return normed_output.type_as(hidden_states)
+            hidden_states = hidden_states * self.weight.float()
+        return hidden_states.to(input_dtype)
 
 
 class Gemma4UnifiedTextRotaryEmbedding(nn.Module):
@@ -1306,25 +1303,12 @@ def create_masks_for_vision_model(
     else:
         sliding_layer_idx = 0
 
-    # We need to manually pad the sequence IDs for the sliding mask
-    # as it's passed as an `or_mask_function` which bypasses internal padding.
-    early_exit, _, _, _, kv_length, _, kv_offset = _preprocess_mask_arguments(
-        **mask_kwargs,
-        layer_idx=sliding_layer_idx,
-    )
-    if early_exit:
-        padded_block_sequence_ids = block_sequence_ids
-    else:
-        padded_block_sequence_ids = maybe_pad_block_sequence_ids(
-            block_sequence_ids, attention_mask, kv_length, kv_offset
-        )
-
     # Sliding attention: AND(sliding_window, OR(causal, blockwise))
     # Pass blockwise as or_mask_function (applied as step 2 in create_causal_mask)
     # Pass sliding_window as and_mask_function (applied as step 3, after OR)
     sliding_mask = create_causal_mask(
         **mask_kwargs,
-        or_mask_function=blockwise_overlay(padded_block_sequence_ids),
+        or_mask_function=blockwise_overlay(block_sequence_ids),
         and_mask_function=sliding_window_overlay(config.sliding_window),
         layer_idx=sliding_layer_idx,
     )
