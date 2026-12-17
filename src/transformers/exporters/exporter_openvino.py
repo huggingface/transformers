@@ -564,27 +564,35 @@ def _state_init_dims(
     return init_dims
 
 
-def _freeze_batchless_states(
+def _freeze_config_states(
     ov_model: openvino.Model,
     pairs: dict[str, str],
     sample_inputs: MutableMapping[str, Any],
 ) -> None:
-    """Replace batch-less round-tripped tensors with baked constants (in place, updating ``pairs``).
+    """Replace config-derived round-tripped tensors with baked constants (in place, updating ``pairs``).
 
-    A round-tripped tensor without a batch dim (e.g. Cohere2's scalar ``_sliding_window_tensor``)
-    is config-derived, not per-sequence state — there is nothing to reorder between beams and
-    nothing to reset between prompts, so it becomes a graph constant instead of an OV variable.
+    A round-tripped tensor without a batch dim (e.g. Cohere2's scalar ``_sliding_window_tensor``), or one the graph
+    returns unchanged and whose leading dim is not the batch (e.g. a ring buffer layer's ``slots``), is config-derived,
+    not per-sequence state — there is nothing to reorder between beams and nothing to reset between prompts, so it
+    becomes a graph constant instead of an OV variable.
     """
     sample_leaves = get_leaf_tensors(sample_inputs)
+    main_sample = sample_leaves.get(ov_model.inputs[0].get_any_name().removeprefix("input."))
+    batch = main_sample.shape[_STATE_BATCH_DIM] if main_sample is not None and main_sample.ndim else None
     changed = False
     for input_name in list(pairs):
         port = ov_model.input(input_name)
-        if port.get_partial_shape().rank.get_length() > _STATE_BATCH_DIM:
-            continue
+        parameter = port.get_node()
         sample = sample_leaves.get(input_name.partition(".")[2])
         if sample is None:
             continue
-        parameter = port.get_node()
+        if sample.ndim > _STATE_BATCH_DIM:
+            # The frontend may route a returned input through a `Convert(Like)`
+            source = ov_model.output(pairs[input_name]).get_node().input_value(0).get_node()
+            while source.get_type_name() in ("Convert", "ConvertLike"):
+                source = source.input_value(0).get_node()
+            if source != parameter or batch is None or sample.shape[_STATE_BATCH_DIM] == batch:
+                continue
         constant = ov_ops.constant(sample.cpu().numpy())
         for consumer in port.get_target_inputs():
             consumer.replace_source_output(constant.output(0))
@@ -702,7 +710,7 @@ def _make_stateful(
     # Init specs must be computed before freezing — removing a Parameter breaks the
     # positional placeholder↔port alignment the spec derivation relies on.
     init_dims = _state_init_dims(exported_program, graph_module, sample_inputs, pairs, inputs_names, outputs_names)
-    _freeze_batchless_states(ov_model, pairs, sample_inputs)
+    _freeze_config_states(ov_model, pairs, sample_inputs)
     if not pairs:
         return
 
