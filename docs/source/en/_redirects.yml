@@ -101,3 +101,73 @@ model_doc/nemotron_3_diarization: model_doc/nemotron3_diarization
 model_doc/pplcnet_v3: model_doc/pp_lcnet_v3
 model_doc/pplcnet_v4: model_doc/pp_lcnet_v4
 model_doc/youtu_llm: model_doc/youtu
+
+# Stale guide pages
+
+add_tensorflow_model: add_new_model
+agents: index
+agents_advanced: index
+attention: attention_interface
+autoclass_tutorial: models
+benchmarks: optimization_overview
+bertology: model_output_tracing
+big_models: models
+chat_template_advanced: chat_templating_writing
+chat_template_basics: chat_templating
+chat_template_multimodal: chat_templating_multimodal
+chat_template_tools_and_documents: chat_extras
+create_a_model: custom_models
+custom_tools: chat_extras
+gpu_selection: hardware
+hf_quantizer: quantization/contribute
+main_classes/agent: index
+main_classes/keras_callbacks: main_classes/callback
+multilingual: models
+pad_truncation: fast_tokenizers
+perf_infer_special: hardware
+perf_train_tpu_tf: google_tpu
+preprocessing: processors
+sagemaker: index
+tasks/idefics: tasks/image_text_to_text
+tasks/image_to_image: pipeline_tutorial
+tasks_explained: pipeline_tutorial
+tf_xla: torch_compile
+tiktoken: fast_tokenizers
+tools: chat_extras
+torchscript: serialization
+transformers_as_backend: community_integrations/transformers_as_backend
+
+# Model pages with a renamed or related successor
+
+model_doc/dialogpt: model_doc/gpt2
+model_doc/dit: model_doc/beit
+model_doc/llava-next-video: model_doc/llava_next_video
+model_doc/megatron_gpt2: model_doc/gpt2
+model_doc/nat: model_doc/dinat
+model_doc/olmo_1124: model_doc/olmo2
+model_doc/open-llama: model_doc/llama
+model_doc/speech_to_text_2: model_doc/speech_to_text
+model_doc/stt: model_doc/kyutai_speech_to_text
+model_doc/tapex: model_doc/bart
+model_doc/vit_hybrid: model_doc/vit
+model_doc/xlm-prophetnet: model_doc/prophetnet
+
+# Model pages removed without a successor
+
+model_doc/bort: index
+model_doc/deta: index
+model_doc/efficientformer: index
+model_doc/ernie_m: index
+model_doc/gptsan-japanese: index
+model_doc/graphormer: index
+model_doc/jukebox: index
+model_doc/mctct: index
+model_doc/mega: index
+model_doc/nezha: index
+model_doc/qdqbert: index
+model_doc/realm: index
+model_doc/retribert: index
+model_doc/trajectory_transformer: index
+model_doc/transfo-xl: index
+model_doc/tvlt: index
+model_doc/van: index
