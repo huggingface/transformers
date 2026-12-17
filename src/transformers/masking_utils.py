@@ -907,9 +907,17 @@ def _preprocess_mask_arguments(
             kv_length, kv_offset = attention_mask.shape[-1], 0
 
     # We check the position_ids for potential packed sequence format (only if the 2D attention mask is explicitly None,
-    # and we don't have cache, i.e. generally a training setup)
+    # and there is no cached past state, i.e. generally a training or prefill setup). An empty cache has zero offsets
+    # and `kv_length == q_length`, so it must not disable packed sequence detection.
+    has_empty_cache = cache is None or (
+        not isinstance(q_offset, torch.Tensor)
+        and not isinstance(kv_offset, torch.Tensor)
+        and q_offset == 0
+        and kv_offset == 0
+        and kv_length == q_length
+    )
     packed_sequence_mask = None
-    if position_ids is not None and attention_mask is None and cache is None:
+    if position_ids is not None and attention_mask is None and has_empty_cache:
         batch_size = inputs_embeds.shape[0]
         # The position ids are sometimes just unsqueezed, without being expanded
         if batch_size != position_ids.shape[0]:

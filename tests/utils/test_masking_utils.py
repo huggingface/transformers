@@ -98,6 +98,33 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
 
         self.assertTrue((causal_mask == EXPECTED_PACKED_MASK).all())
 
+    def test_packed_sequence_mask_with_empty_cache(self):
+        config = LlamaConfig()
+        config._attn_implementation = "sdpa"
+
+        batch_size = 2
+        sequence_length = 10
+        position_ids = torch.tensor([[0, 1, 2, 3, 0, 1, 0, 1, 2, 3], [0, 1, 2, 3, 4, 5, 0, 1, 2, 3]])
+        inputs_embeds = torch.empty((batch_size, sequence_length), dtype=torch.float16)
+
+        expected_mask = create_causal_mask(
+            config=config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=None,
+            cache=None,
+            position_ids=position_ids,
+        )
+
+        cache = DynamicCache(config=config)
+        causal_mask = create_causal_mask(
+            config=config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=None,
+            cache=cache,
+            position_ids=position_ids,
+        )
+        self.assertTrue((causal_mask == expected_mask).all())
+
     def test_packed_sequence_mask_eager(self):
         config = LlamaConfig()
         config._attn_implementation = "eager"
