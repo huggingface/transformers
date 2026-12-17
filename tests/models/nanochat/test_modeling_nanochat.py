@@ -37,6 +37,7 @@ if is_torch_available():
 
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class NanoChatModelTester(CausalLMModelTester):
@@ -47,7 +48,7 @@ class NanoChatModelTester(CausalLMModelTester):
 
 
 @require_torch
-class NanoChatModelTest(CausalLMModelTest, unittest.TestCase):
+class NanoChatModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = NanoChatModelTester
 
     @require_kernels

@@ -21,6 +21,7 @@ from tokenizers import Tokenizer, decoders, normalizers, pre_tokenizers, process
 from tokenizers.models import Unigram
 from torch import nn
 
+from ...activations import ACT2FN
 from ...audio_utils import AudioInput
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -222,6 +223,8 @@ class LasrEncoderConfig(ParakeetEncoderConfig):
         The kernel size of the subsampling convolution layers.
     subsampling_conv_stride (`int`, *optional*, defaults to 2):
         The stride of the subsampling convolution layers.
+    subsampler_hidden_act (`str`, *optional*, defaults to `"relu"`):
+        Activation function of the subsampling convolution layers.
     dropout_positions (`float`, *optional*, defaults to 0.0):
         The dropout ratio for the positions in the input sequence.
     feed_forward_residual_weights (`tuple[float, float]`, *optional*, defaults to `[1.5, 0.5]`):
@@ -319,7 +322,7 @@ class LasrEncoderSubsampling(nn.Module):
             stride=config.subsampling_conv_stride,
         )
         self.dense_1 = nn.Linear(config.subsampling_conv_channels, config.hidden_size)
-        self.act_fn = nn.ReLU()
+        self.act_fn = ACT2FN[config.subsampler_hidden_act]
 
     def forward(self, input_features: torch.Tensor) -> torch.Tensor:
         hidden_states = self.act_fn(self.dense_0(input_features))

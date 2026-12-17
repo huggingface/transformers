@@ -40,6 +40,7 @@ from ..aria.modeling_aria import AriaCausalLMOutputWithPast, AriaModelOutputWith
 from ..auto import AutoModel
 from ..clip.modeling_clip import CLIPMLP
 from ..deepseek_v3.modeling_deepseek_v3 import DeepseekV3Experts
+from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..minimax_m2.modeling_minimax_m2 import MiniMaxM2TopKRouter
 from ..muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig, MuseGlimmerTextConfig, MuseGlimmerVisionConfig
 from ..muse_glimmer.modeling_muse_glimmer import (
@@ -48,7 +49,6 @@ from ..muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerPreTrainedModel,
     MuseGlimmerRMSNorm,
     MuseGlimmerTextAttention,
-    MuseGlimmerTextCenteredRMSNorm,
     MuseGlimmerTextDecoderLayer,
     MuseGlimmerTextMLP,
     MuseGlimmerTextModel,
@@ -287,21 +287,27 @@ class MuseSparkRMSNorm(MuseGlimmerRMSNorm):
     pass
 
 
-class MuseSparkTextCenteredRMSNorm(MuseGlimmerTextCenteredRMSNorm):
-    def forward(self, x):
-        output = self._norm(x.float())
+class MuseSparkTextCenteredRMSNorm(GemmaRMSNorm):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
         # (x * w).to(bfloat16) instead of x.to(bfloat16) * w
         # See https://github.com/huggingface/transformers/pull/29402
-        output = output * (1.0 + self.weight).float()
-        return output.type_as(x)
+        hidden_states = hidden_states * (1.0 + self.weight).float()
+        return hidden_states.to(input_dtype)
 
 
-class MuseSparkTextInputScaledRMSNorm(MuseGlimmerTextCenteredRMSNorm):
-    def forward(self, x):
+class MuseSparkTextInputScaledRMSNorm(GemmaRMSNorm):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
         # Different order from MuseSparkTextCenteredRMSNorm: first scale, then normalize.
-        output = x.float() * (1.0 + self.weight).float()
-        output = self._norm(output.type_as(x).float())  # round with fp32->bf16->f32 before norm
-        return output.type_as(x)
+        hidden_states = hidden_states.to(torch.float32) * (1.0 + self.weight).float()
+        hidden_states = hidden_states.to(input_dtype).to(torch.float32)  # round with fp32->bf16->f32 before norm
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+        return hidden_states.to(input_dtype)
 
 
 class MuseSparkTextMLP(MuseGlimmerTextMLP):
@@ -364,11 +370,14 @@ class MuseSparkExperts(DeepseekV3Experts):
             current_hidden_states = self.act_fn(gate) * up
             current_hidden_states = nn.functional.linear(current_hidden_states, self.down_proj[expert_idx])
             # Different from DeepseekV3 which has no post expert norm
-            current_hidden_states = self.post_expert_norm(current_hidden_states)
+            current_hidden_states = self._apply_post_expert_norm(current_hidden_states, expert_idx)
             current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
             final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
 
         return final_hidden_states
+
+    def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        return self.post_expert_norm(proj_out)
 
 
 class MuseSparkMoE(nn.Module):

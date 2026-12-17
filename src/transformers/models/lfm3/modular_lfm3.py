@@ -39,10 +39,9 @@ from ..lfm2.modeling_lfm2 import (
     Lfm2ForCausalLM,
     Lfm2Model,
     Lfm2PreTrainedModel,
-    Lfm2RMSNorm,
 )
 from ..lfm2_moe.modeling_lfm2_moe import Lfm2MoeMLP
-from ..llama.modeling_llama import eager_attention_forward
+from ..llama.modeling_llama import LlamaRMSNorm, eager_attention_forward
 from ..olmo.modeling_olmo import apply_rotary_pos_emb
 from ..olmo3.modeling_olmo3 import Olmo3RotaryEmbedding
 from ..qwen3.modeling_qwen3 import Qwen3Attention
@@ -78,6 +77,19 @@ class Lfm3Config(Lfm2Config):
     model_type = "lfm3"
     attribute_map = {"rms_norm_eps": "norm_eps"}
     _rope_type_labels = ("full_attention", "sliding_attention")
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        # The attention gate has one output per head, so it splits with the heads
+        "layers.*.self_attn.g_proj": "colwise",
+        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.k_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.feed_forward.w1": "colwise",
+        "layers.*.feed_forward.w3": "colwise",
+        "layers.*.feed_forward.w2": "rowwise",
+    }
 
     vocab_size: int = 128_000
     hidden_size: int = 2048
@@ -122,12 +134,12 @@ class Lfm3Config(Lfm2Config):
         PreTrainedConfig.__post_init__(self, **kwargs)
 
 
-class Lfm3RMSNorm(Lfm2RMSNorm):
+class Lfm3RMSNorm(LlamaRMSNorm):
     pass
 
 
 class Lfm3RotaryEmbedding(Olmo3RotaryEmbedding):
-    def __init__(self, config: Lfm3Config, device=None):
+    def __init__(self, config: Lfm3Config):
         nn.Module.__init__(self)
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -140,7 +152,7 @@ class Lfm3RotaryEmbedding(Olmo3RotaryEmbedding):
             rope_init_fn: Callable = self.compute_default_rope_parameters
             if self.rope_type[layer_type] != "default":
                 rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, device, layer_type=layer_type)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, layer_type=layer_type)
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)

@@ -24,6 +24,7 @@ from ..causal_lm_tester import CausalLMModelTester
 from ..model_tester_config import ModelTesterConfigMixin
 from ..models.mistral_large4.test_modeling_mistral_large4 import MistralLarge4VisionText2TextModelTester
 from ..multimodal_tester import MultiModalModelTester
+from ..unittest_compat import UnittestCompatMixin
 from ..vlm_tester import VLMModelTester
 
 
@@ -221,14 +222,20 @@ class StaticRuntimeParityTest(unittest.TestCase):
                 continue
             module = importlib.import_module(f"tests.models.{path.parent.name}.{path.stem}")
             for case in vars(module).values():
-                if not (isinstance(case, type) and issubclass(case, unittest.TestCase)):
+                if not (isinstance(case, type) and issubclass(case, (unittest.TestCase, UnittestCompatMixin))):
                     continue
                 tester_class = getattr(case, "model_tester_class", None)
                 if case.__module__ != module.__name__ or not (
                     isinstance(tester_class, type) and issubclass(tester_class, ModelTesterConfigMixin)
                 ):
                     continue
-                test_case = case(next(name for name in dir(case) if name.startswith("test_")))
+                test_name = next(name for name in dir(case) if name.startswith("test_"))
+                if issubclass(case, unittest.TestCase):
+                    test_case = case(test_name)
+                else:
+                    # Migrated class: built like pytest does (no argument), `setup_method` would set the test name
+                    test_case = case()
+                    test_case._testMethodName = test_name
                 test_case.setUp()
                 key = f"{path.parent.name}::{type(test_case.model_tester).__name__}"
                 seen.add(key)

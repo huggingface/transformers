@@ -24,6 +24,7 @@ import json
 import multiprocessing
 import os
 import queue
+import secrets
 import signal
 import threading
 import time
@@ -45,7 +46,7 @@ from transformers.utils.import_utils import is_serve_available
 
 if is_serve_available():
     from starlette.datastructures import Headers, MutableHeaders
-    from starlette.responses import StreamingResponse
+    from starlette.responses import JSONResponse, StreamingResponse
 
 
 if TYPE_CHECKING:
@@ -244,6 +245,26 @@ class RequestIdMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_request_id)
+
+
+class ApiKeyMiddleware:
+    """
+    Answers 401 to a request that doesn't send `Authorization: Bearer <api_key>`, except `/health` and CORS preflights.
+    A plain ASGI middleware, like `RequestIdMiddleware`.
+    """
+
+    def __init__(self, app, api_key: str):
+        self.app = app
+        self.api_key = api_key.encode()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope["method"] == "OPTIONS" or scope["path"] == "/health":
+            return await self.app(scope, receive, send)
+        scheme, _, key = Headers(scope=scope).get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not secrets.compare_digest(key.encode(), self.api_key):
+            response = JSONResponse({"error": "Invalid or missing API key."}, status_code=401)
+            return await response(scope, receive, send)
+        await self.app(scope, receive, send)
 
 
 class CancelOnDisconnect:
@@ -590,7 +611,7 @@ def build_response_parser(
     Returns ``None`` when no template is available for the model (then text
     streams through unparsed).
 
-    `input_ids` is decoded and passed to the parser as `prefix=` so templates
+    The parser is fed generated token ids, with `input_ids` as `prefix=` so templates
     that declare a `start_anchor` get prefill-aware parsing (e.g. for a future
     prefilled `<think>\\n` opener). Templates without `start_anchor` fail
     closed and ignore the prefix — safe for chat templates where the anchor
@@ -600,7 +621,7 @@ def build_response_parser(
     if template is None:
         return None
     tokenizer = getattr(processor, "tokenizer", processor)
-    return ResponseParser(template, prefix=_decode_prefix(tokenizer, input_ids), tools=tools)
+    return ResponseParser(template, prefix=_unwrap_ids(input_ids), tools=tools, tokenizer=tokenizer)
 
 
 def _normalize_tool_call(value: dict) -> ToolCall:
@@ -620,18 +641,18 @@ def _normalize_tool_call(value: dict) -> ToolCall:
     return ToolCall(name=fn["name"], arguments=args)
 
 
-def _decode_prefix(tokenizer, input_ids) -> str:
-    """Decode ``input_ids`` to the chat prompt string the parser expects as ``prefix=``.
+def _unwrap_ids(input_ids) -> list[int]:
+    """Unwrap ``input_ids`` to the token ids the parser expects as ``prefix=``.
 
     Its shape varies:
     ``apply_chat_template(return_tensors="pt")`` hands us a 2D ``[1, N]`` tensor
     while continuous batching hands us a flat ``list[int]``. Both forms hold a
-    single sequence; this helper unwraps it before decoding."""
+    single sequence."""
     if hasattr(input_ids, "tolist"):
         input_ids = input_ids.tolist()
     if input_ids and isinstance(input_ids[0], list):
         input_ids = input_ids[0]
-    return tokenizer.decode(input_ids)
+    return input_ids
 
 
 def parse_assistant_message(
@@ -649,16 +670,14 @@ def parse_assistant_message(
     ``(cleaned_content, None, None)`` — i.e., surface the raw model decode.
 
     ``cleaned_content`` is the ``skip_special_tokens=True`` decode of
-    ``generated_ids``. The parser itself runs on the raw decode (keeping
-    special tokens so it can match delimiters like Gemma 4's ``<|tool_call>``);
+    ``generated_ids``. The parser itself runs on the token ids (so it can match
+    special-token delimiters like Gemma 4's ``<|tool_call>``);
     ``cleaned_content`` is only used on the no-template path."""
     template = get_response_template(processor, config)
     if template is None:
         return cleaned_content, None, None
     tokenizer = getattr(processor, "tokenizer", processor)
-    parsed = tokenizer.parse_response(
-        generated_ids, template, prefix=_decode_prefix(tokenizer, input_ids), tools=tools
-    )
+    parsed = tokenizer.parse_response(generated_ids, template, prefix=_unwrap_ids(input_ids), tools=tools)
     # Absent ``content`` key means the model emitted only tool calls / thinking;
     # surface that as an empty string rather than swapping in the raw decode.
     content = parsed.get("content", "")
@@ -709,14 +728,14 @@ def response_events_to_chunks(events: list[dict]) -> list:
 class Detokenizer:
     """
     Turns one request's tokens into text, as they come from the model's process: decodes them incrementally (the Rust
-    tokenizer's ``DecodeStream``), and with a response parser, turns the text into typed items: plain ``str`` content,
+    tokenizer's ``DecodeStream``), or with a response parser, parses the tokens into typed items: plain ``str`` content,
     :class:`ReasoningText`, :class:`ToolCall`. The items go to `queue`, which ends with ``None`` (see `end`), or a
     `_StreamError`. `cancel` cancels the request (see `EngineClient.generate_streaming`).
 
     Args:
         tokenizer (`tokenizers.Tokenizer`): The Rust tokenizer (``tokenizer._tokenizer``).
         queue (`asyncio.Queue`): Receives the text, on the event loop.
-        response_parser (`ResponseParser`, *optional*): Parses the text into content, reasoning and tool calls.
+        response_parser (`ResponseParser`, *optional*): Parses the tokens into content, reasoning and tool calls.
             Without it, the text streams as is, without special tokens.
     """
 
@@ -726,7 +745,7 @@ class Detokenizer:
         from tokenizers.decoders import DecodeStream
 
         self._tokenizer, self._queue, self._parser = tokenizer, queue, response_parser
-        self._decode_stream = DecodeStream([], skip_special_tokens=response_parser is None)
+        self._decode_stream = DecodeStream([], skip_special_tokens=True)
         self.total_tokens = 0
         self.task: asyncio.Task | None = None
         if response_parser is not None:
@@ -736,14 +755,11 @@ class Detokenizer:
     def put_token(self, token_id: int) -> None:
         """A token from the model's process: decoded, and its text queued."""
         self.total_tokens += 1
-        text = self._decode_stream.step(self._tokenizer, token_id)
-        if text is None:
-            return
-        if self._parser is None:
-            self._queue.put_nowait(text)
-        else:
-            for item in response_events_to_chunks(self._parser.feed(text)):
+        if self._parser is not None:
+            for item in response_events_to_chunks(self._parser.feed([token_id])):
                 self._queue.put_nowait(item)
+        elif (text := self._decode_stream.step(self._tokenizer, token_id)) is not None:
+            self._queue.put_nowait(text)
 
     def end(self) -> None:
         """The request ended: flushes the parser's last events, then queues ``None``."""
@@ -959,9 +975,17 @@ class CBGenerateRunner(GenerateRunner):
         if self._fail_if_worker_died(request_id):
             return
         batching_kwargs = self._build_continuous_batching_kwargs(generation_kwargs)
+        # The batching manager would deny the request too, but as a failed request (500): checking first makes it a 400
+        num_prompt_tokens = prompt_length(inputs)
+        cache = self.manager.batch_processor.cache  # type: ignore[union-attr]  # set by the warmup
+        if not cache.can_hold_request(num_prompt_tokens + 1):
+            raise ValueError(
+                f"The prompt has {num_prompt_tokens} tokens, but the KV cache holds at most "
+                f"{cache.max_single_request_tokens} tokens for a single request, prompt and answer."
+            )
         with self.lock:
             self.active_requests[request_id] = [stream, 0]
-        self.count_tokens(prompt=prompt_length(inputs))
+        self.count_tokens(prompt=num_prompt_tokens)
         self.manager.add_request(inputs["input_ids"], request_id=str(request_id), streaming=stream, **batching_kwargs)
 
     def cancel(self, request_id: int) -> None:
@@ -1410,6 +1434,9 @@ class BaseHandler:
 
         for message in messages:
             parsed = {"role": message["role"], "content": []}
+            for field in _REASONING_FIELDS:
+                if message.get(field) is not None:
+                    parsed[field] = message[field]
 
             # Parse function.arguments back to a dict — chat templates iterate it as a mapping.
             if message.get("tool_calls"):
