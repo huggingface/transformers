@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 from huggingface_hub import scan_cache_dir
 from tqdm import tqdm
 
+from transformers.generation.continuous_batching.cache import get_unsupported_layer_types
 from transformers.utils import logging
 from transformers.utils.chat_parsing import ResponseParser
 from transformers.utils.chat_template_utils import _REASONING_FIELDS
@@ -1205,26 +1206,21 @@ class GenerationState:
         if not self._continuous_batching:
             return False
 
-        from transformers.generation.continuous_batching.cache import get_unsupported_layer_types
-
         from .model_manager import ModelLoader
 
         # Look if there is a reason not to use continuous batching, and if so, warn and fall back to generate
         reason = None
-
         modality = ModelLoader.get_model_modality(config, processor)
         if modality != Modality.LLM:
             reason = "it is not a text-only language model"
         elif unsupported_layer_types := get_unsupported_layer_types(config.get_text_config()):
             reason = f"layer types {unsupported_layer_types} are not supported in CB"
-
         if reason is not None:
             logger.warning_once(
                 f"{config.name_or_path} does not support continuous batching: {reason}. "
                 "Falling back to sequential generation."
             )
             return False
-
         return True
 
 
