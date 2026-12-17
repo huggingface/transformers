@@ -1753,7 +1753,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
     @property
     def num_drafting_tokens(self):
         """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
-        return self.block_size - 1
+        return self.block_size
 
 
 def _prepare_attention_mask(model_kwargs: dict[str, Any], new_length: int, is_encoder_decoder: bool) -> dict[str, Any]:
