@@ -88,20 +88,30 @@ class AutoTokenizerTest(unittest.TestCase):
     def setUp(self):
         transformers.dynamic_module_utils.TIME_OUT_REMOTE_CODE = 0
 
-    # (repo_id, class AutoTokenizer must load[, revision]), grouped by the rule that picks the class.
+    # (repo_id, class AutoTokenizer must load[, revision])
     AUTO_TOKENIZER_CLASS_CHECKPOINTS = [
-        # The class registered for the model type (TokenizersBackend for the #46091 model types).
+        # Models without a Hub class: load the registered class.
         ("google-bert/bert-base-uncased", "BertTokenizer"),
         ("openai-community/gpt2", "GPT2Tokenizer"),
+        # Models in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS: load the registered class.
+        ("deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "Qwen2Tokenizer"),
+        ("google/siglip2-base-patch16-naflex", "Siglip2Tokenizer"),
+        # Models registered as TokenizersBackend (#46091): load TokenizersBackend.
         ("rhymes-ai/Aria", "TokenizersBackend"),
         ("google/bigbird-pegasus-large-pubmed", "TokenizersBackend"),
         ("microsoft/kosmos-2-patch14-224", "TokenizersBackend"),
         ("allenai/OLMo-2-0425-1B", "TokenizersBackend"),
         ("stabilityai/tiny-random-stablelm-2", "TokenizersBackend"),
-        # Checkpoints in MODEL_IDS_TO_TOKENIZERS_BACKEND.
+        # Models with a TokenizersBackend Hub: load TokenizersBackend.
+        ("almanach/camembertv2-base", "TokenizersBackend"),
+        # Models in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS, generic Hub class (#51574): load TokenizersBackend.
+        ("Qwen/CodeQwen1.5-7B-Chat", "TokenizersBackend", "7b0cc3380fe815e6f08fe2f80c03e05a8b1883d8"),
+        ("datalab-to/surya-ocr-2.5", "TokenizersBackend", "4b3f4752bd4d40680afdf756f8fced3b3b55e714"),
+        ("vllm/small_qwen3_5_20b", "TokenizersBackend", "b6538eb1b2b087366b129abef23d377f852cecf4"),
+        # Checkpoints in MODEL_IDS_TO_TOKENIZERS_BACKEND: load TokenizersBackend.
         ("Salesforce/blip2-flan-t5-xl", "TokenizersBackend"),
         ("naver-clova-ix/donut-base-finetuned-docvqa", "TokenizersBackend"),
-        # Hub class LlamaTokenizer with a byte-level tokenizer.json (#48317), one checkpoint per model type.
+        # Models with Hub class LlamaTokenizer and a ByteLevel tokenizer.json (#48317): load TokenizersBackend.
         ("deepseek-ai/deepseek-llm-7b-base", "TokenizersBackend"),
         ("deepseek-ai/DeepSeek-V2-Lite", "TokenizersBackend"),
         ("deepseek-ai/DeepSeek-V3-Base", "TokenizersBackend"),
@@ -112,23 +122,15 @@ class AutoTokenizerTest(unittest.TestCase):
         ("deepseek-community/Janus-Pro-1B", "TokenizersBackend"),
         ("stepfun-ai/Step-3.5-Flash", "TokenizersBackend"),
         ("deepseek-ai/DeepSeek-R1-0528-Qwen3-8B", "TokenizersBackend"),
-        # Model type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS: the registered class replaces the Hub class.
-        ("deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "Qwen2Tokenizer"),  # Hub class: LlamaTokenizerFast
-        ("google/siglip2-base-patch16-naflex", "Siglip2Tokenizer"),  # Hub class: GemmaTokenizer
-        # Generic Hub class (TokenizersBackend, PreTrainedTokenizerFast): kept over the registered class.
-        ("almanach/camembertv2-base", "TokenizersBackend"),  # roberta, Hub class: PreTrainedTokenizerFast
-        # Same, for model types in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS (#51574).
-        ("Qwen/CodeQwen1.5-7B-Chat", "TokenizersBackend", "7b0cc3380fe815e6f08fe2f80c03e05a8b1883d8"),
-        ("datalab-to/surya-ocr-2.5", "TokenizersBackend", "4b3f4752bd4d40680afdf756f8fced3b3b55e714"),
-        ("vllm/small_qwen3_5_20b", "TokenizersBackend", "b6538eb1b2b087366b129abef23d377f852cecf4"),
     ]
 
     @parameterized.expand(AUTO_TOKENIZER_CLASS_CHECKPOINTS)
     @slow
     @require_tokenizers
     def test_auto_tokenizer_loads_expected_class(self, repo_id, expected_class, revision=None):
+        # The Hub tokenizer_class (tokenizer_config.json) can be missing, wrong, or disagree with the class
+        # registered for the model type. Each group of rows covers one rule AutoTokenizer uses to pick the class.
         tokenizer = AutoTokenizer.from_pretrained(repo_id, revision=revision)
-        # exact type: model-specific classes subclass TokenizersBackend
         self.assertEqual(type(tokenizer).__name__, expected_class)
 
         if expected_class == "TokenizersBackend":
