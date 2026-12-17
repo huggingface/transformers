@@ -1138,20 +1138,29 @@ class ContinuousBatchingManager:
             return None
 
     def __iter__(self):
-        """Iterate over results as they become available."""
-        while self._generation_thread is not None and self._generation_thread.is_alive():
+        """Iterate over results as they become available, until the generation thread has stopped and all of its
+        results have been retrieved."""
+        # Check the thread before the queue: once the thread is dead, all of its results are already in the queue
+        while self.is_running() or not self.output_router.output_queue.empty():
             result = self.get_result(timeout=0.1)
             if result is not None:
                 yield result
 
     def request_id_iter(self, request_id: str) -> Generator[GenerationOutput]:
-        """Iterate over results matching a specific request id (blocking).
-
-        Uses the shared output queue with requeue. For high-concurrency serving,
-        use :meth:`register_result_handler` instead.
+        """Iterate over results matching a specific request id (blocking). Uses the shared output queue with requeue.
+        For high-concurrency serving, use :meth:`register_result_handler` instead.
         """
-        while self._generation_thread is not None and self._generation_thread.is_alive():
+        # This loops until the generation thread dies or the request finishes
+        while self.is_running():
             result = self.get_result(request_id=request_id, timeout=0.1)
+            if result is not None:
+                yield result
+                if result.is_finished():
+                    return
+        # The thread is dead, so no new results will come and the queue size is fixed. Go through the queue only once:
+        # `get_result` requeues results of other requests, so looking for a request that isn't there could loop forever
+        for _ in range(self.output_router.output_queue.qsize()):
+            result = self.get_result(request_id=request_id, timeout=0)
             if result is not None:
                 yield result
                 if result.is_finished():
