@@ -354,12 +354,10 @@ class YuE2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     lyrics = "[verse]\nHello sunshine\n"
     seed = 1234
 
-    def _generate(self, cot):
+    def _generate(self, cot, dtype=torch.float32):
         processor = YuE2Processor.from_pretrained(self.checkpoint)
         processor.audio_tokenizer.to(torch_device)
-        model = YuE2ForConditionalGeneration.from_pretrained(
-            self.checkpoint, dtype=torch.float32, device_map=torch_device
-        )
+        model = YuE2ForConditionalGeneration.from_pretrained(self.checkpoint, dtype=dtype, device_map=torch_device)
         inputs = processor(lyrics=self.lyrics, style=self.style, cot=cot).to(torch_device)
         torch.manual_seed(self.seed)
         # the original disables TF32; PyTorch's default only enables it for the convolutions (of the acoustic tokenizer)
@@ -410,3 +408,11 @@ class YuE2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(codec, EXPECTED_CODEC)
         torch.testing.assert_close(latents[:3, :4], EXPECTED_LATENTS, rtol=0, atol=1e-4)
         torch.testing.assert_close(audio[:, 2000:2004], EXPECTED_AUDIO, rtol=0, atol=1e-4)
+
+    def test_generate_without_score_bfloat16(self):
+        # The original guides the semantic tokens in the dtype of the model. At the 27th token, the guided logits of
+        # 153969 and 157632 are only a bfloat16 step apart (11.14125 and 11.14375): rounded they are equal and the
+        # first one wins the argmax, whereas in float32 it is 157632 (see `test_generate_without_score`). Same
+        # reproducer as above, with `torch_dtype=torch.bfloat16`, `legacy_off=True` and `use_cuda_graph=False`.
+        _, codec, _, _ = self._generate("off", dtype=torch.bfloat16)
+        self.assertEqual(codec[26], 153969)
