@@ -40,6 +40,7 @@ from transformers import (
     DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
+    LlavaForConditionalGeneration,
     StaticCache,
 )
 from transformers.generation.continuous_batching.cache import (
@@ -96,6 +97,7 @@ from transformers.utils.generic import is_flash_attention_requested
 
 from ..distributed_testing_utils import run_distributed
 from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
+from ..models.llava.test_modeling_llava import LlavaVisionText2TextModelTester
 
 
 # Constants for tests
@@ -1053,6 +1055,26 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             expected = logprobs[len(output.prompt_ids) - 1 : -1].gather(-1, generated[:, None])[:, 0]
             torch.testing.assert_close(torch.tensor(output.logprobs, device=torch_device), expected, rtol=0, atol=1e-4)
 
+    def test_switch_to_cb_friendly_attn_multimodal(self) -> None:
+        """Checks that continuous batching switches the attention implementation of the text model of a multimodal
+        model, and restores only that one when it stops. The vision tower stays on sdpa all along. Restoring the whole
+        model instead would move it to eager, the original implementation of the text model."""
+        config = LlavaVisionText2TextModelTester(self).get_config()
+        model = LlavaForConditionalGeneration(config).to(torch_device).eval()
+        model.set_attn_implementation({"text_config": "eager", "vision_config": "sdpa"})
+
+        # Without flash, the text model goes from eager to paged|eager, the only eager implementation CB supports
+        cb_config = ContinuousBatchingConfig(auto_switch_to_flash=False, num_blocks=_TEST_NUM_BLOCKS)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        self.assertEqual(model.config.text_config._attn_implementation, "paged|eager")
+        self.assertEqual(model.config.vision_config._attn_implementation, "sdpa")
+
+        # The restore only happens when stopping a started manager
+        manager.start()
+        manager.stop(block=True)
+        self.assertEqual(model.config.text_config._attn_implementation, "eager")
+        self.assertEqual(model.config.vision_config._attn_implementation, "sdpa")
+
     def test_output_router_deliver_to_queue(self):
         """Test that OutputRouter.deliver places outputs on the queue when no handler is registered."""
         router = OutputRouter()
@@ -1943,6 +1965,25 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     def test_streaming_and_non_streaming_requests_can_alternate(self) -> None:
         self._test_streaming_or_not_request(with_streaming=True, with_non_streaming=True)
+
+    @parameterized.expand([1, 2])
+    def test_split_prefill_registers_all_blocks_with_async_batching(self, max_new_tokens: int) -> None:
+        """Test that all the blocks of a prompt prefilled over several batches are registered for prefix sharing. With
+        a single new token, the request finishes in the same update that registers the blocks of its last batch."""
+        tokenizer, model = get_tokenizer_and_model("Qwen/Qwen2.5-0.5B-Instruct", "sdpa", torch_device)
+        cb_config = ContinuousBatchingConfig(use_async_batching=True, max_batch_tokens=256)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        manager.start()
+
+        # 4 blocks of 256 tokens, prefilled in 4 batches
+        input_ids = tokenizer("The sailor walked along the harbour and counted the boats. " * 100)["input_ids"][:1024]
+        manager.add_request(input_ids, max_new_tokens=max_new_tokens)
+        manager.get_result(timeout=60)
+        allocators = manager.batch_processor.cache.cache_allocators.values()
+        num_registered_blocks = sum(len(allocator.ledger.hash_to_block) for allocator in allocators)
+        manager.stop(block=True)
+
+        self.assertEqual(num_registered_blocks, 4)
 
     def test_register_result_handler(self) -> None:
         """Test that register_result_handler receives streaming outputs through the OutputRouter."""

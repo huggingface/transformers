@@ -50,17 +50,17 @@ _MODEL_TO_CONVERSION_PATTERN = {
     # Mixtral-style MoE
     "minimax": "mixtral",
     "minimax_m2": "mixtral",
+    # Qwen2-style MoE with a DeepSeek-V3.2 indexer
+    "Dots3NoteTextModel": "deepseek_v32",
+    "glm_moe_dsa": "deepseek_v32",
     # Qwen2-style MoE
-    "Dots3NoteTextModel": "qwen2_moe",
     "afmoe": "qwen2_moe",
     "deepseek_v2": "qwen2_moe",
     "deepseek_v3": "qwen2_moe",
-    "deepseek_v32": "qwen2_moe",
     "dots1": "qwen2_moe",
     "ernie4_5_moe": "qwen2_moe",
     "glm4_moe": "qwen2_moe",
     "glm4_moe_lite": "qwen2_moe",
-    "glm_moe_dsa": "qwen2_moe",
     "glm4v_moe": "qwen2_moe",
     "longcat_flash": "qwen2_moe",
     "solar_open": "qwen2_moe",
@@ -234,6 +234,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.hc_head_fn", ".hc_fn"),
             WeightRenaming(r"\.hc_head_base", ".hc_base"),
             WeightRenaming(r"\.hc_head_scale", ".hc_scale"),
+            # The indexer's head weights live in its selector
+            WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj"),
         ],
         # HY4-VL: text renames come from the scoped `hy_v4_vl_text` mapping after module placement.
         # Vision renames follow `hunyuan_vl`, with only `before_rms` and no image begin/end/sep embeddings.
@@ -526,6 +528,8 @@ def _build_checkpoint_conversion_mapping():
             # and splits the activation in the forward. A plain rename (kept fp8-safe: no weight split, and
             # the prefix also renames the `weight_scale_inv` companion).
             WeightRenaming(source_patterns=r"self_attn\.q_b_proj\.", target_patterns="self_attn.q_gate_proj."),
+            # The indexer's head weights live in its selector
+            WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj"),
         ],
         "gemma4_unified": [
             WeightRenaming(source_patterns=r"vision_embedder\.patch_ln1", target_patterns="embed_vision.patch_ln1"),
@@ -818,7 +822,7 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(source_patterns=r"\.attn_sink", target_patterns=r".sinks"),
             WeightRenaming(
                 source_patterns=r"\.indexer\.weights_proj\.",
-                target_patterns=r"\.compressor\.indexer\.scorer\.weights_proj\.",
+                target_patterns=r"\.compressor\.indexer\.selector\.weights_proj\.",
             ),
             WeightRenaming(source_patterns=r"\.indexer\.wq_b\.", target_patterns=r"\.compressor\.indexer\.q_b_proj\."),
             WeightRenaming(source_patterns=r"\.norm\.", target_patterns=r"\.kv_norm\."),
@@ -849,6 +853,8 @@ def _build_checkpoint_conversion_mapping():
             ),
         ],
         "glm5_next": [
+            # The indexer's head weights live in its selector
+            WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj"),
             WeightRenaming(
                 source_patterns=r"self_attn\.f_a_proj\.",
                 target_patterns=r"self_attn.forget_gate.f_a_proj.",
@@ -2520,6 +2526,11 @@ def _build_checkpoint_conversion_mapping():
 
     mapping["kimi_k25"] += mapping["qwen2_moe"].copy()
 
+    mapping["deepseek_v32"] = mapping["qwen2_moe"].copy()
+    mapping["deepseek_v32"].append(
+        # The indexer's head weights live in its selector
+        WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj")
+    )
     mapping["minicpm5_moe"] = mapping["qwen2_moe"].copy()
     mapping["minicpm5_moe"].append(
         WeightRenaming(source_patterns="self_attn.q_proj", target_patterns="self_attn.q_gate_proj")
@@ -2879,7 +2890,7 @@ def _build_checkpoint_conversion_mapping():
         ),
     ]
     mapping["mistral_large4_text"] = [
-        # Rename attention modules (the indexer keeps wk, wq_b, and weights_proj)
+        # Rename attention modules (the indexer keeps wk and wq_b)
         WeightRenaming(r"\.attention\.", r"\.self_attn\."),
         WeightRenaming(r"\.wq\.", ".q_proj."),
         WeightRenaming(r"\.wkv_a_with_mqa\.", r"\.kv_a_proj_with_mqa\."),
@@ -2896,6 +2907,8 @@ def _build_checkpoint_conversion_mapping():
         # Rename softmax scaling module
         WeightRenaming(r"\.ssmax_scaling.s", r"\.softmax_scaling.scale"),
         WeightRenaming(r"\.ssmax_scaling.b", r"\.softmax_scaling.bias"),
+        # The indexer's head weights live in its selector
+        WeightRenaming(source_patterns=r"indexer\.weights_proj", target_patterns="indexer.selector.weights_proj"),
         # Concatenate w1 (gate) and w3 (up) weights into a single weight and merge across experts
         WeightConverter(
             source_patterns=[r"\.experts.*.w1.weight", r"\.experts.*.w3.weight"],
