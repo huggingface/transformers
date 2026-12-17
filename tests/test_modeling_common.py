@@ -32,6 +32,7 @@ from transformers import (
     BitsAndBytesConfig,
     PreTrainedModel,
     is_torch_available,
+    logging,
     set_seed,
 )
 from transformers.integrations.deepgemm import is_deepgemm_loadable
@@ -71,6 +72,7 @@ from transformers.models.auto.modeling_auto import (
     MODEL_MAPPING_NAMES,
 )
 from transformers.testing_utils import (
+    CaptureLogger,
     force_serialization_as_bin_files,
     get_device_properties,
     hub_retry,
