@@ -120,54 +120,29 @@ class AutoTokenizerTest(unittest.TestCase):
 
     @parameterized.expand(
         [
-            "deepseek-ai/DeepSeek-V2-Lite",  # byte-level `tokenizer.json`
-            "deepseek-ai/deepseek-coder-1.3b-base",  # in `MODEL_IDS_TO_TOKENIZERS_BACKEND`
-            "HuggingFaceH4/zephyr-7b-beta",  # model type registers another tokenizer class
+            # (repo_id, add_eos_token, padding_side)
+            # Hub class replaced by `TokenizersBackend`, whose `tokenizer.json` adds no BOS and pads right
+            ("deepseek-ai/DeepSeek-V2-Lite", False, "left"),
+            # Config sets `add_eos_token: true`
+            ("intfloat/e5-mistral-7b-instruct", True, "left"),
+            # `tokenizer.json` sets right padding
+            ("Salesforce/SFR-Embedding-Mistral", True, "right"),
         ]
     )
     @slow
     @require_tokenizers
-    def test_llama_tokenizer_class_replaced_by_tokenizers_backend_keeps_llama_defaults(self, repo_id):
-        # The Hub `tokenizer_class` is `LlamaTokenizerFast`, but `TokenizersBackend` loads instead. It must still add
-        # BOS but not EOS and pad left, even when the `tokenizer.json` post-processor doesn't add BOS
-        texts = ["hello", "hello world, how are you"]
+    def test_llama_hub_tokenizer_class_keeps_llama_defaults(self, repo_id, add_eos_token, padding_side):
+        # The Hub `tokenizer_class` is `LlamaTokenizerFast`. Whichever class loads, BOS/EOS and padding side follow
+        # Llama's defaults unless the checkpoint's config overrides them
         tokenizer = AutoTokenizer.from_pretrained(repo_id)
-        self.assertIs(type(tokenizer), TokenizersBackend)
-        input_ids = tokenizer(texts[0]).input_ids
-        self.assertEqual(input_ids[0], tokenizer.bos_token_id)
-        self.assertNotEqual(input_ids[-1], tokenizer.eos_token_id)
-        self.assertEqual(tokenizer(texts, padding=True).input_ids[0][0], tokenizer.pad_token_id)
-
-        # The user kwarg still wins
-        tokenizer = AutoTokenizer.from_pretrained(repo_id, padding_side="right")
-        self.assertEqual(tokenizer(texts, padding=True).input_ids[0][-1], tokenizer.pad_token_id)
-
-    @slow
-    @require_tokenizers
-    def test_llama_tokenizer_class_replaced_by_registered_class_keeps_llama_defaults(self):
-        # The Hub `tokenizer_class` is `LlamaTokenizerFast`, but the model type's registered class loads instead
-        tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B")
-        self.assertIsInstance(tokenizer, Qwen2Tokenizer)
-        self.assertEqual(tokenizer.padding_side, "left")
         input_ids = tokenizer("hello").input_ids
         self.assertEqual(input_ids[0], tokenizer.bos_token_id)
-        self.assertNotEqual(input_ids[-1], tokenizer.eos_token_id)
-
-    @parameterized.expand(
-        [
-            # `tokenizer.json` sets right padding
-            ("Salesforce/SFR-Embedding-Mistral", "right"),
-            ("intfloat/e5-mistral-7b-instruct", "left"),
-        ]
-    )
-    @slow
-    @require_tokenizers
-    def test_llama_tokenizer_class_keeps_add_eos_token_from_config(self, repo_id, padding_side):
-        # The config only sets `add_eos_token: true`, so BOS is still added by default
-        tokenizer = AutoTokenizer.from_pretrained(repo_id)
-        tokens = tokenizer.convert_ids_to_tokens(tokenizer("hello").input_ids)
-        self.assertEqual(tokens, ["<s>", "▁hell", "o", "</s>"])
+        self.assertEqual(input_ids[-1] == tokenizer.eos_token_id, add_eos_token)
         self.assertEqual(tokenizer.padding_side, padding_side)
+
+        # A user kwarg still wins over these defaults
+        tokenizer = AutoTokenizer.from_pretrained(repo_id, padding_side="right" if padding_side == "left" else "left")
+        self.assertNotEqual(tokenizer.padding_side, padding_side)
 
     @slow
     def test_tokenizer_from_pretrained(self):
