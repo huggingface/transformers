@@ -2156,8 +2156,10 @@ class PreTrainedModel(
         """
 
         def make_inputs_require_grads(module, input, output):
-            output.requires_grad_(True)
+            if torch.is_grad_enabled() and not output.requires_grad:
+                output.requires_grad_(True)
 
+        self.disable_input_require_grads()
         hooks = []
         seen_modules = set()
         found_embeddings = False
@@ -3284,7 +3286,7 @@ class PreTrainedModel(
                 )
                 self.apply(partial(self._set_gradient_checkpointing, value=False))
 
-        if getattr(self, "_hf_peft_config_loaded", False):
+        if self.main_input_name == "input_ids" or getattr(self, "_hf_peft_config_loaded", False):
             self.disable_input_require_grads()
 
     def gradient_checkpointing_disable(self):
