@@ -72,6 +72,15 @@ def group_layers_by_attn_type(config: PreTrainedConfig) -> dict[str, list[int]]:
     return layer_counts
 
 
+def get_unsupported_layer_types(config: PreTrainedConfig) -> set[str]:
+    """Returns the set of layer types that are not supported by continuous batching."""
+    unsupported_layer_types = set()
+    for layer_type in getattr(config, "layer_types", None) or []:
+        if layer_type not in ATTN_TYPE_TO_ALLOCATOR:
+            unsupported_layer_types.add(layer_type)
+    return unsupported_layer_types
+
+
 class PagedAttentionCache:
     """
     High-level manager for any cache used by continuous batching. This object own the cache tensors and distributes
