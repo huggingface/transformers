@@ -144,12 +144,6 @@ class _LazyAutoProcessorMapping(dict):
 MODALITY_TO_AUTOPROCESSOR_MAPPING = _LazyAutoProcessorMapping()
 
 MODALITY_TO_BASE_CLASS_MAPPING = {
-    "audio_tokenizer": (
-        "HiggsAudioV2TokenizerModel",
-        "DacModel",
-        "LiquidCodecModel",
-        "PocketTTSAudioTokenizerModel",
-    ),  # TODO: @eustlb, to be replaced with PreTrainedAudioTokenizerBase
     "audio_processor": "FeatureExtractionMixin",
     "tokenizer": ("PreTrainedTokenizerBase", "MistralCommonBackend"),
     "feature_extractor": "FeatureExtractionMixin",
@@ -180,15 +174,35 @@ def _get_modality_for_attribute(attribute_name: str) -> str:
     )
 
 
-def _pop_sub_processor_kwargs(kwargs: dict, names: list[str]) -> dict[str, dict]:
+def _get_from_pretrained_defaults(processor_class) -> dict:
     """
-    Pop each `<name>_kwargs` from `kwargs`: options for that sub-processor only, beside the shared `kwargs`.
+    The defaults of `processor_class.from_pretrained`, which it puts in the shared kwargs when the caller passes nothing.
     """
+    return {
+        name: parameter.default
+        for name, parameter in inspect.signature(processor_class.from_pretrained).parameters.items()
+        if parameter.default is not inspect.Parameter.empty
+    }
+
+
+def _pop_sub_processor_kwargs(kwargs: dict, names: list[str], defaults: dict | None = None) -> dict[str, dict]:
+    """
+    Pop each `<name>_kwargs` from `kwargs`: options for that sub-processor only, beside the shared `kwargs` (passed to
+    every sub-processor). A key passed both ways raises. `defaults` are the `from_pretrained` defaults.
+    """
+    defaults = defaults or {}
     sub_processor_kwargs = {name: kwargs.pop(f"{name}_kwargs", {}) for name in names}
+    # a key passed both as a shared kwarg and in `<name>_kwargs` should raise.
+    # But `from_pretrained` always sets `cache_dir`, `force_download`, `local_files_only` and `revision` in the shared kwargs: 
+    # one still at its default was not passed by the caller, so it does not count
+    passed_shared_keys = {key for key, value in kwargs.items() if key not in defaults or value != defaults[key]}
     for name, own_kwargs in sub_processor_kwargs.items():
         if own_kwargs and kwargs.get(name) is not None:
             raise ValueError(f"Pass either `{name}` or `{name}_kwargs`, not both.")
-        if duplicated_keys := sorted(set(own_kwargs) & set(kwargs)):
+        received_keys = (
+            passed_shared_keys & set(AUDIO_TOKENIZER_KWARGS) if name == "audio_tokenizer" else passed_shared_keys
+        )
+        if duplicated_keys := sorted(set(own_kwargs) & received_keys):
             raise ValueError(f"Pass {duplicated_keys} either as shared kwargs or in `{name}_kwargs`, not both.")
     return sub_processor_kwargs
 
@@ -717,13 +731,12 @@ class ProcessorMixin(PushToHubMixin):
         # First, extract chat template from kwargs. It can never be a positional arg
         setattr(self, "chat_template", kwargs.pop("chat_template", None))
 
-        # Check audio tokenizer for its class but do not treat it as attr to avoid saving weights
+        # Not an attribute: a model from another repository, saved as a pointer to it
         if (audio_tokenizer := kwargs.pop("audio_tokenizer", None)) is not None:
-            proper_class = self.check_argument_for_proper_class("audio_tokenizer", audio_tokenizer)
             if not (is_torch_available() and isinstance(audio_tokenizer, PreTrainedAudioTokenizerBase)):
-                raise ValueError(
-                    f"Tried to use `{proper_class}` for audio tokenization. However, this class is not"
-                    " registered for audio tokenization."
+                raise TypeError(
+                    f"Received a {type(audio_tokenizer).__name__} for argument audio_tokenizer, but a "
+                    "PreTrainedAudioTokenizerBase was expected."
                 )
             setattr(self, "audio_tokenizer", audio_tokenizer)
 
@@ -1177,14 +1190,14 @@ class ProcessorMixin(PushToHubMixin):
         Returns:
             `dict[str, Any]`: Dictionary of all the attributes that make up this processor instance.
         """
-        # Exclude tokenizer attributes before deepcopying to avoid copying large vocab/token structures.
-        tokenizer_attributes = set()
+        # Exclude tokenizers and the audio tokenizer before deepcopying, to avoid copying large vocabs or weights
+        excluded_attributes = {"audio_tokenizer"}
         for attribute in self.__class__.get_attributes():
             if attribute in self.__dict__:
                 if _get_modality_for_attribute(attribute) == "tokenizer":
-                    tokenizer_attributes.add(attribute)
+                    excluded_attributes.add(attribute)
 
-        dict_to_copy = {k: v for k, v in self.__dict__.items() if k not in tokenizer_attributes}
+        dict_to_copy = {k: v for k, v in self.__dict__.items() if k not in excluded_attributes}
         output = copy.deepcopy(dict_to_copy)
 
         # Get the kwargs in `__init__`.
@@ -1211,7 +1224,7 @@ class ProcessorMixin(PushToHubMixin):
             return dictionary
 
         # Special case, add `audio_tokenizer` dict which points to model weights and path
-        if "audio_tokenizer" in output:
+        if "audio_tokenizer" in self.__dict__:
             audio_tokenizer_dict = {
                 "audio_tokenizer_class": self.audio_tokenizer.__class__.__name__,
                 "audio_tokenizer_name_or_path": self.audio_tokenizer.name_or_path,
@@ -1384,10 +1397,6 @@ class ProcessorMixin(PushToHubMixin):
         Returns:
             `tuple[Dict, Dict]`: The dictionary(ies) that will be used to instantiate the processor object.
         """
-        # The audio tokenizer (if any) lives in another repository: it gets the Hub access and placement kwargs only, not
-        # the ones that locate files in this repository (`revision`, `subfolder`) or override sub-processors.
-        audio_tokenizer_kwargs = {key: kwargs[key] for key in AUDIO_TOKENIZER_KWARGS if key in kwargs}
-
         cache_dir = kwargs.pop("cache_dir", None)
         force_download = kwargs.pop("force_download", False)
         proxies = kwargs.pop("proxies", None)
@@ -1597,21 +1606,9 @@ class ProcessorMixin(PushToHubMixin):
         elif chat_templates:
             processor_dict["chat_template"] = chat_templates
 
-        # Audio tokenizer needs to load the model checkpoint first, because the saved
-        # json file contains only references to the model path and repo id
-        if resolved_audio_tokenizer_file is not None or "audio_tokenizer" in processor_dict:
-            if resolved_audio_tokenizer_file is not None:
-                reader = open(resolved_audio_tokenizer_file, "r", encoding="utf-8")
-                audio_tokenizer_dict = reader.read()
-                audio_tokenizer_dict = json.loads(audio_tokenizer_dict)
-            else:
-                audio_tokenizer_dict = processor_dict["audio_tokenizer"]
-
-            audio_tokenizer_class = cls.get_possibly_dynamic_module(audio_tokenizer_dict["audio_tokenizer_class"])
-            audio_tokenizer_path = audio_tokenizer_dict["audio_tokenizer_name_or_path"]
-            processor_dict["audio_tokenizer"] = audio_tokenizer_class.from_pretrained(
-                audio_tokenizer_path, **audio_tokenizer_kwargs
-            )
+        if resolved_audio_tokenizer_file is not None:
+            with open(resolved_audio_tokenizer_file, "r", encoding="utf-8") as reader:
+                processor_dict["audio_tokenizer"] = json.load(reader)
 
         return processor_dict, kwargs
 
@@ -1961,9 +1958,14 @@ class ProcessorMixin(PushToHubMixin):
                 - a path to a saved feature extractor JSON *file*, e.g.,
                   `./my_model_directory/preprocessor_config.json`.
             **kwargs
-                Additional keyword arguments passed along to both
-                [`~feature_extraction_utils.FeatureExtractionMixin.from_pretrained`] and
-                [`~tokenization_utils_base.PreTrainedTokenizer.from_pretrained`].
+                Keyword arguments for the sub-processors' `from_pretrained`:
+
+                - shared kwargs go to every sub-processor, except the audio tokenizer (a model in another repository)
+                  which only gets the Hub access ones (`cache_dir`, `token`, ...), not `revision` or `subfolder`.
+                - a dict named `<attribute>_kwargs`, e.g. `image_processor_kwargs={"backend": "pil"}` or
+                  `audio_tokenizer_kwargs={"device_map": "cuda"}`, goes to that sub-processor only, on top of the
+                  shared ones.
+                - a key passed both ways raises.
         """
         kwargs["cache_dir"] = cache_dir
         kwargs["force_download"] = force_download
@@ -2096,15 +2098,43 @@ class ProcessorMixin(PushToHubMixin):
 
         # get attributes from processor init signature
         sub_processors = cls.get_attributes()
+        # not an attribute (a pointer to a model in another repository) but loaded like one
+        audio_tokenizer_pointer = processor_dict.pop("audio_tokenizer", None)
+        if "audio_tokenizer" in processor_sig:
+            sub_processors.append("audio_tokenizer")
+        elif kwargs.get("audio_tokenizer") is not None or kwargs.get("audio_tokenizer_kwargs"):
+            raise ValueError(
+                f"`audio_tokenizer` or `audio_tokenizer_kwargs` were passed, but {cls.__name__} takes none."
+            )
         # `<attribute>_kwargs` go to that sub-processor only, beside the shared kwargs
-        sub_processor_kwargs = _pop_sub_processor_kwargs(kwargs, sub_processors)
+        sub_processor_kwargs = _pop_sub_processor_kwargs(kwargs, sub_processors, _get_from_pretrained_defaults(cls))
+        # popped before any load, so that no instance reaches another sub-processor's kwargs
+        provided = {name: kwargs.pop(name, None) for name in sub_processors}
         for sub_processor_type in sub_processors:
-            # user-provided and already loaded sub-processor, skip loading it again!
-            if (attribute := kwargs.pop(sub_processor_type, None)) is not None:
-                processor_dict[sub_processor_type] = attribute
+            if provided[sub_processor_type] is not None:
+                processor_dict[sub_processor_type] = provided[sub_processor_type]
                 continue
-            loading_kwargs = {**kwargs, **sub_processor_kwargs[sub_processor_type]}
 
+            if sub_processor_type == "audio_tokenizer":
+                if audio_tokenizer_pointer is None:
+                    if sub_processor_kwargs["audio_tokenizer"]:
+                        raise ValueError(
+                            f"`audio_tokenizer_kwargs` were passed, but {pretrained_model_name_or_path} has no audio "
+                            "tokenizer."
+                        )
+                    continue
+                # `revision` and `subfolder` locate this repository's files, not the audio tokenizer's
+                shared_kwargs = {key: kwargs[key] for key in AUDIO_TOKENIZER_KWARGS if key in kwargs}
+                audio_tokenizer_class = cls.get_possibly_dynamic_module(
+                    audio_tokenizer_pointer["audio_tokenizer_class"]
+                )
+                processor_dict["audio_tokenizer"] = audio_tokenizer_class.from_pretrained(
+                    audio_tokenizer_pointer["audio_tokenizer_name_or_path"],
+                    **{**shared_kwargs, **sub_processor_kwargs["audio_tokenizer"]},
+                )
+                continue
+
+            loading_kwargs = {**kwargs, **sub_processor_kwargs[sub_processor_type]}
             if "tokenizer" in sub_processor_type:
                 # This is only necessary for real official checkpoints on the hub. DO NOT remove it
                 if "PixtralProcessor" in cls.__name__:
