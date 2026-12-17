@@ -818,18 +818,22 @@ class ContinuousBatchingManager:
             )
 
     def switch_to_cb_friendly_attn(self, model: ProtoPretrainedModel, auto_switch_to_flash: bool = True) -> None:
-        """Switch the attn implementation to one that is CB compatible. If auto_switch_to_flash is True, and the attn
-        implementation is SDPA or eager, also switch to flash if it is supported and available."""
+        """Switch the attn implementation of the text model to one that is CB compatible. If auto_switch_to_flash is
+        True, and the attn implementation is SDPA or eager, also switch to flash if it is supported and available."""
+        # Retrieve the text model and config: the rest is left untouched
+        text_config = model.config.get_text_config()
+        text_model = model if text_config is model.config else model.get_decoder()
         # The self._original_attn_impl is set only if the attn implementation is changed (makes this fn idempotent)
-        original_attn_impl = model.config._attn_implementation
+        original_attn_impl = text_config._attn_implementation
         target_implem = original_attn_impl
 
         # Check if flash attention is supported and available
+        flash_supported = text_model._supports_flash_attn
         is_flash = is_flash_attention_requested(requested_attention_implementation=target_implem)
         is_paged = target_implem == "paged|eager"
         # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
-        is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
-        if not is_flash and not is_paged and is_half_precision and model._supports_flash_attn and auto_switch_to_flash:
+        is_half_precision = text_model.dtype in (torch.float16, torch.bfloat16)
+        if not is_flash and not is_paged and flash_supported and is_half_precision and auto_switch_to_flash:
             # Try to use FA3, then FA2, then give up. Both regular package or kernels is fine.
             if is_flash_attn_3_available(kernels_fallback_ok=True):
                 version = 3
@@ -862,7 +866,7 @@ class ContinuousBatchingManager:
 
         # If the target implementation is different from the original, set it and save the original
         if target_implem != original_attn_impl:
-            model.set_attn_implementation(target_implem)
+            text_model.set_attn_implementation(target_implem)
             self._original_attn_impl = original_attn_impl
 
     def warmup(self) -> None:
@@ -940,9 +944,11 @@ class ContinuousBatchingManager:
             logger.info("Continuous batching manager will be kept for next session.")
             self.model._cached_continuous_batching_manager = self  # type: ignore
 
-        # Restore the original attention implementation
+        # Restore the original attention implementation (on the text model only, as it is the only one switched)
         if self._original_attn_impl is not None:
-            self.model.set_attn_implementation(self._original_attn_impl)
+            text_config = self.model.config.get_text_config()
+            text_model = self.model if text_config is self.model.config else self.model.get_decoder()
+            text_model.set_attn_implementation(self._original_attn_impl)
             self._original_attn_impl = None
 
         # In all cases, a little cleanup is good
