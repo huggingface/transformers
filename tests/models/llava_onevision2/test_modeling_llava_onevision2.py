@@ -98,12 +98,12 @@ class LlavaOnevision2ModelTest(VLMModelTest, unittest.TestCase):
         positions = torch.tensor([[1, 2, 3], [4, 0, 1]], device=torch_device)
         cos, sin = rope(torch.empty(1, device=torch_device), positions)
 
-        sections = torch.tensor(config.vision_config.rope_parameters["mrope_section"], device=torch_device)
-        axis_starts = sections.cumsum(0) - sections
-        self.assertTrue(torch.all(rope.inv_freq[axis_starts] == 1))
-
-        angles = positions.repeat_interleave(sections, dim=-1) * rope.inv_freq
-        angles = angles.repeat(1, 2)
+        rope_parameters = config.vision_config.rope_parameters
+        angles = []
+        for position, size in zip(positions.T, rope_parameters["mrope_section"]):
+            exponents = torch.arange(size, dtype=torch.float32, device=torch_device) / size
+            angles.append(torch.outer(position.float(), 1.0 / (rope_parameters["rope_theta"] ** exponents)))
+        angles = torch.cat(angles, dim=-1).repeat(1, 2)
         torch.testing.assert_close(cos, angles.cos())
         torch.testing.assert_close(sin, angles.sin())
 

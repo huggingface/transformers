@@ -57,7 +57,7 @@ class LlavaOnevision2VideoProcessorInitKwargs(VideosKwargs, total=False):
     temporal_patch_size (`int`, *optional*, defaults to 1):
         Number of frames represented by each input patch. Must be 1 for LLaVA-OneVision-2.
     size (`dict[str, int]`, *optional*):
-        Minimum and maximum pixel area per frame, set by `shortest_edge` and `longest_edge`.
+        Minimum and maximum pixel area per frame for the `"frames"` backend, set by `shortest_edge` and `longest_edge`.
     max_frames (`int`, *optional*, defaults to 384):
         Maximum number of frames selected by duration-based sampling.
     frame_windows_size (`int`, *optional*, defaults to 4):
@@ -65,8 +65,8 @@ class LlavaOnevision2VideoProcessorInitKwargs(VideosKwargs, total=False):
     video_backend (`str`, *optional*, defaults to `"frames"`):
         Use uniform frame sampling or the optional `"codec"` canvas preprocessing backend.
     codec_config (`dict`, *optional*):
-        Per-call settings replace the saved codec configuration. For example, `{"target_canvas": 64}` changes
-        the sampling budget and uses the default grouping settings. The actual canvas count can vary by video.
+        `target_canvas` controls the sampling budget and `max_pixels` limits the pixel area per canvas.
+        The actual canvas count can vary by video. Per-call settings replace the saved codec configuration.
     """
 
     patch_size: int
@@ -182,7 +182,7 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
             raise ValueError("num_frames and fps are mutually exclusive")
 
         total_num_frames = metadata.total_num_frames
-        duration = total_num_frames / metadata.fps if metadata.fps else total_num_frames
+        duration = total_num_frames / (metadata.fps or 30.0)
 
         if fps is not None:
             num_frames = min(max(1, int(duration * fps)), max_frames)
@@ -285,8 +285,6 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
                     time, height // merge_size, merge_size, width // merge_size, merge_size, 3
                 )
                 positions.append(coordinates.transpose(2, 3).reshape(-1, 3))
-                # Keep the original patch array out of the returned video metadata.
-                delattr(metadata, "_codec_source_positions")
             else:
                 # Pre-decoded videos can have an FPS but no frame indices when sampling is disabled.
                 if metadata.frames_indices is None:
@@ -346,20 +344,15 @@ class LlavaOnevision2VideoProcessor(BaseVideoProcessor):
 
         # Bind before merging defaults so a per-call frame count can override a configured FPS and vice versa.
         sample_indices_fn = partial(self.sample_frames, **kwargs)
-        # Only an explicit size should override the codec canvas budget.
-        has_size_override = kwargs.get("size") is not None
         kwargs = self._merge_and_standardize_kwargs(**kwargs)
         video_metadata = kwargs.pop("video_metadata")
         do_sample_frames = kwargs.pop("do_sample_frames")
         input_data_format = kwargs.pop("input_data_format")
         if kwargs["video_backend"] == "codec":
-            codec_config = kwargs.pop("codec_config")
-            if has_size_override:
-                codec_config = {**codec_config, "max_pixels": kwargs["size"].longest_edge}
             videos, video_metadata = self.fetch_videos(
                 [videos] if isinstance(videos, (str, Path)) else videos,
                 video_backend="codec",
-                codec_config=codec_config,
+                codec_config=kwargs.pop("codec_config"),
                 patch_size=kwargs["patch_size"],
                 merge_size=kwargs["merge_size"],
             )

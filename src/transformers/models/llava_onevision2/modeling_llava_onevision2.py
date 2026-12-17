@@ -19,6 +19,7 @@
 # limitations under the License.
 
 from collections.abc import Callable
+from math import lcm
 
 import torch
 from torch import nn
@@ -74,14 +75,14 @@ class LlavaOnevision2VisionRotaryEmbedding(nn.Module):
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
         """
         base = config.rope_parameters["rope_theta"]
-        sections = config.rope_parameters["mrope_section"]
-        # The vision encoder restarts the frequency schedule at 1 for each axis.
-        inv_freq = torch.cat([1.0 / (base ** (torch.arange(size, dtype=torch.float32) / size)) for size in sections])
+        # The least common multiple lets each axis sample its frequency schedule with an integer stride.
+        num_freqs = lcm(*config.rope_parameters["mrope_section"])
+        inv_freq = 1.0 / (base ** (torch.arange(num_freqs, dtype=torch.float32) / num_freqs))
         return inv_freq, 1.0
 
     @dynamic_rope_update
     def forward(self, x, position_ids):
-        # Packed (N, 3) positions become (3, N) for the shared M-RoPE recomposition.
+        # Transpose packed (N, 3) positions to compute the full frequency range for each axis.
         freqs = position_ids.T[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = self.recomposition_frequencies(freqs.cos() * self.attention_scaling)
         sin = self.recomposition_frequencies(freqs.sin() * self.attention_scaling)
@@ -92,7 +93,8 @@ class LlavaOnevision2VisionRotaryEmbedding(nn.Module):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
         """
-        freq = torch.cat([m[i % 3] for i, m in enumerate(freq.split(self.mrope_section, dim=-1))], dim=-1)
+        strides = [freq.shape[-1] // size for size in self.mrope_section]
+        freq = torch.cat([freq[i, :, ::stride] for i, stride in enumerate(strides)], dim=-1)
         return torch.cat((freq, freq), dim=-1)
 
 

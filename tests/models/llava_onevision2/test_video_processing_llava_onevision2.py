@@ -166,7 +166,6 @@ class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestC
         self.assertEqual(output.num_chunks_per_video.tolist(), [2, 1])
         np.testing.assert_array_equal(output.patch_positions_videos[::16, 0], [0, 2, 4, 6, 8, 0, 2, 4])
         first, second = output.video_metadata
-        self.assertFalse(hasattr(first, "_codec_source_positions"))
         self.assertEqual((first.total_num_frames, first.height, first.width), (20, 12, 16))
         self.assertEqual(first.video_backend, "codec")
         self.assertEqual(first.timestamps, [index / 30.0 for index in (0, 2, 4, 6, 8)])

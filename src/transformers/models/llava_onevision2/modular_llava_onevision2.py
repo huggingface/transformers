@@ -15,6 +15,7 @@
 import json
 import tempfile
 from functools import partial
+from math import lcm
 from pathlib import Path
 from typing import Literal
 
@@ -28,7 +29,7 @@ from torch import nn
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...image_processing_utils import BatchFeature
-from ...image_utils import ChannelDimension, PILImageResampling, SizeDict, validate_kwargs
+from ...image_utils import ChannelDimension, ImageInput, PILImageResampling, SizeDict, validate_kwargs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -158,18 +159,23 @@ class LlavaOnevision2VisionRotaryEmbedding(Qwen2VLRotaryEmbedding):
     @staticmethod
     def compute_default_rope_parameters(config: LlavaOnevision2VisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
         base = config.rope_parameters["rope_theta"]
-        sections = config.rope_parameters["mrope_section"]
-        # The vision encoder restarts the frequency schedule at 1 for each axis.
-        inv_freq = torch.cat([1.0 / (base ** (torch.arange(size, dtype=torch.float32) / size)) for size in sections])
+        # The least common multiple lets each axis sample its frequency schedule with an integer stride.
+        num_freqs = lcm(*config.rope_parameters["mrope_section"])
+        inv_freq = 1.0 / (base ** (torch.arange(num_freqs, dtype=torch.float32) / num_freqs))
         return inv_freq, 1.0
 
     def forward(self, x, position_ids):
-        # Packed (N, 3) positions become (3, N) for the shared M-RoPE recomposition.
+        # Transpose packed (N, 3) positions to compute the full frequency range for each axis.
         freqs = position_ids.T[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = self.recomposition_frequencies(freqs.cos() * self.attention_scaling)
         sin = self.recomposition_frequencies(freqs.sin() * self.attention_scaling)
         # The vision attention rotates queries and keys in float32.
         return cos, sin
+
+    def recomposition_frequencies(self, freq):
+        strides = [freq.shape[-1] // size for size in self.mrope_section]
+        freq = torch.cat([freq[i, :, ::stride] for i, stride in enumerate(strides)], dim=-1)
+        return torch.cat((freq, freq), dim=-1)
 
 
 class LlavaOnevision2VisionEmbeddings(VideoLlama3VisionEmbeddings):
@@ -484,7 +490,7 @@ class LlavaOnevision2VideoProcessorInitKwargs(VideosKwargs, total=False):
     temporal_patch_size (`int`, *optional*, defaults to 1):
         Number of frames represented by each input patch. Must be 1 for LLaVA-OneVision-2.
     size (`dict[str, int]`, *optional*):
-        Minimum and maximum pixel area per frame, set by `shortest_edge` and `longest_edge`.
+        Minimum and maximum pixel area per frame for the `"frames"` backend, set by `shortest_edge` and `longest_edge`.
     max_frames (`int`, *optional*, defaults to 384):
         Maximum number of frames selected by duration-based sampling.
     frame_windows_size (`int`, *optional*, defaults to 4):
@@ -492,8 +498,8 @@ class LlavaOnevision2VideoProcessorInitKwargs(VideosKwargs, total=False):
     video_backend (`str`, *optional*, defaults to `"frames"`):
         Use uniform frame sampling or the optional `"codec"` canvas preprocessing backend.
     codec_config (`dict`, *optional*):
-        Per-call settings replace the saved codec configuration. For example, `{"target_canvas": 64}` changes
-        the sampling budget and uses the default grouping settings. The actual canvas count can vary by video.
+        `target_canvas` controls the sampling budget and `max_pixels` limits the pixel area per canvas.
+        The actual canvas count can vary by video. Per-call settings replace the saved codec configuration.
     """
 
     patch_size: int
@@ -556,7 +562,7 @@ class LlavaOnevision2VideoProcessor(Qwen2VLVideoProcessor):
             raise ValueError("num_frames and fps are mutually exclusive")
 
         total_num_frames = metadata.total_num_frames
-        duration = total_num_frames / metadata.fps if metadata.fps else total_num_frames
+        duration = total_num_frames / (metadata.fps or 30.0)
 
         if fps is not None:
             num_frames = min(max(1, int(duration * fps)), max_frames)
@@ -575,20 +581,15 @@ class LlavaOnevision2VideoProcessor(Qwen2VLVideoProcessor):
 
         # Bind before merging defaults so a per-call frame count can override a configured FPS and vice versa.
         sample_indices_fn = partial(self.sample_frames, **kwargs)
-        # Only an explicit size should override the codec canvas budget.
-        has_size_override = kwargs.get("size") is not None
         kwargs = self._merge_and_standardize_kwargs(**kwargs)
         video_metadata = kwargs.pop("video_metadata")
         do_sample_frames = kwargs.pop("do_sample_frames")
         input_data_format = kwargs.pop("input_data_format")
         if kwargs["video_backend"] == "codec":
-            codec_config = kwargs.pop("codec_config")
-            if has_size_override:
-                codec_config = {**codec_config, "max_pixels": kwargs["size"].longest_edge}
             videos, video_metadata = self.fetch_videos(
                 [videos] if isinstance(videos, (str, Path)) else videos,
                 video_backend="codec",
-                codec_config=codec_config,
+                codec_config=kwargs.pop("codec_config"),
                 patch_size=kwargs["patch_size"],
                 merge_size=kwargs["merge_size"],
             )
@@ -663,8 +664,6 @@ class LlavaOnevision2VideoProcessor(Qwen2VLVideoProcessor):
                     time, height // merge_size, merge_size, width // merge_size, merge_size, 3
                 )
                 positions.append(coordinates.transpose(2, 3).reshape(-1, 3))
-                # Keep the original patch array out of the returned video metadata.
-                delattr(metadata, "_codec_source_positions")
             else:
                 # Pre-decoded videos can have an FPS but no frame indices when sampling is disabled.
                 if metadata.frames_indices is None:
@@ -808,10 +807,35 @@ class LlavaOnevision2ImageProcessorKwargs(Qwen2VLImageProcessorKwargs):
 # Saved image processors are resolved by class name, so a model-type mapping alone cannot load them.
 class LlavaOnevision2ImageProcessor(Qwen2VLImageProcessor):
     temporal_patch_size = 1
+    model_input_names = ["pixel_values", "image_grid_thw", "patch_positions"]
+
+    def _preprocess_image_like_inputs(
+        self, images: ImageInput, return_tensors: str | TensorType | None, **kwargs
+    ) -> BatchFeature:
+        inputs = super()._preprocess_image_like_inputs(images, return_tensors=None, **kwargs)
+        inputs["patch_positions"] = get_vision_position_ids(
+            inputs["image_grid_thw"], kwargs["merge_size"], include_temporal=True
+        )
+        return inputs.convert_to_tensors(return_tensors)
 
 
 class LlavaOnevision2ImageProcessorPil(Qwen2VLImageProcessorPil):
     temporal_patch_size = 1
+    model_input_names = ["pixel_values", "image_grid_thw", "patch_positions"]
+
+    def _preprocess_image_like_inputs(
+        self, images: ImageInput, return_tensors: str | TensorType | None, **kwargs
+    ) -> BatchFeature:
+        inputs = super()._preprocess_image_like_inputs(images, return_tensors=None, **kwargs)
+        merge_size = kwargs["merge_size"]
+        positions = []
+        for t, h, w in inputs["image_grid_thw"]:
+            # Match the merge-block order of the flattened patches.
+            coords = np.indices((t, h, w), dtype=np.int64)
+            coords = coords.reshape(3, t, h // merge_size, merge_size, w // merge_size, merge_size)
+            positions.append(coords.transpose(1, 2, 4, 3, 5, 0).reshape(-1, 3))
+        inputs["patch_positions"] = np.concatenate(positions)
+        return inputs.convert_to_tensors(return_tensors)
 
 
 @auto_docstring
@@ -839,8 +863,7 @@ class LlavaOnevision2Processor(Qwen3VLProcessor):
         patch_counts = grids[start : start + num_chunks[video_idx]].prod(axis=-1)
 
         metadata = video_inputs["video_metadata"][video_idx]
-        # Without timing data, the released processor uses 30 fps for encoded video and 1 fps for pre-decoded frames.
-        fps = metadata.fps or (30.0 if metadata.video_backend else 1.0)
+        fps = metadata.fps or 30.0
         if metadata.video_backend == "codec":
             # Codec canvases can contain patches from several source frames.
             offset = grids[:start].prod(axis=-1).sum()

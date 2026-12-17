@@ -97,7 +97,7 @@ class LlavaOnevision2ImageProcessorPil(PilBackend):
     temporal_patch_size = 1
     merge_size = 2
     valid_kwargs = LlavaOnevision2ImageProcessorKwargs
-    model_input_names = ["pixel_values", "image_grid_thw"]
+    model_input_names = ["pixel_values", "image_grid_thw", "patch_positions"]
 
     def __init__(self, **kwargs: Unpack[LlavaOnevision2ImageProcessorKwargs]):
         # backward compatibility: override size with min_pixels and max_pixels if they are provided
@@ -284,6 +284,20 @@ class LlavaOnevision2ImageProcessorPil(PilBackend):
         )
         grid_h, grid_w = resized_height // patch_size, resized_width // patch_size
         return grid_h * grid_w
+
+    def _preprocess_image_like_inputs(
+        self, images: ImageInput, return_tensors: str | TensorType | None, **kwargs
+    ) -> BatchFeature:
+        inputs = super()._preprocess_image_like_inputs(images, return_tensors=None, **kwargs)
+        merge_size = kwargs["merge_size"]
+        positions = []
+        for t, h, w in inputs["image_grid_thw"]:
+            # Match the merge-block order of the flattened patches.
+            coords = np.indices((t, h, w), dtype=np.int64)
+            coords = coords.reshape(3, t, h // merge_size, merge_size, w // merge_size, merge_size)
+            positions.append(coords.transpose(1, 2, 4, 3, 5, 0).reshape(-1, 3))
+        inputs["patch_positions"] = np.concatenate(positions)
+        return inputs.convert_to_tensors(return_tensors)
 
 
 __all__ = ["LlavaOnevision2ImageProcessorPil"]

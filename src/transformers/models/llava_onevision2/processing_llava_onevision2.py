@@ -80,8 +80,7 @@ class LlavaOnevision2Processor(ProcessorMixin):
         patch_counts = grids[start : start + num_chunks[video_idx]].prod(axis=-1)
 
         metadata = video_inputs["video_metadata"][video_idx]
-        # Without timing data, the released processor uses 30 fps for encoded video and 1 fps for pre-decoded frames.
-        fps = metadata.fps or (30.0 if metadata.video_backend else 1.0)
+        fps = metadata.fps or 30.0
         if metadata.video_backend == "codec":
             # Codec canvases can contain patches from several source frames.
             offset = grids[:start].prod(axis=-1).sum()

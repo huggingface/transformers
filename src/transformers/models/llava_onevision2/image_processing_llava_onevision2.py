@@ -31,6 +31,7 @@ from ...image_transforms import group_images_by_shape, reorder_images
 from ...image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, ImageInput, PILImageResampling, SizeDict
 from ...processing_utils import ImagesKwargs, Unpack
 from ...utils import TensorType, auto_docstring
+from ...vision_utils import get_vision_position_ids
 
 
 class LlavaOnevision2ImageProcessorKwargs(ImagesKwargs, total=False):
@@ -98,7 +99,7 @@ class LlavaOnevision2ImageProcessor(TorchvisionBackend):
     temporal_patch_size = 1
     merge_size = 2
     valid_kwargs = LlavaOnevision2ImageProcessorKwargs
-    model_input_names = ["pixel_values", "image_grid_thw"]
+    model_input_names = ["pixel_values", "image_grid_thw", "patch_positions"]
 
     def __init__(self, **kwargs: Unpack[LlavaOnevision2ImageProcessorKwargs]):
         # backward compatibility: override size with min_pixels and max_pixels if they are provided
@@ -289,6 +290,15 @@ class LlavaOnevision2ImageProcessor(TorchvisionBackend):
         )
         grid_h, grid_w = resized_height // patch_size, resized_width // patch_size
         return grid_h * grid_w
+
+    def _preprocess_image_like_inputs(
+        self, images: ImageInput, return_tensors: str | TensorType | None, **kwargs
+    ) -> BatchFeature:
+        inputs = super()._preprocess_image_like_inputs(images, return_tensors=None, **kwargs)
+        inputs["patch_positions"] = get_vision_position_ids(
+            inputs["image_grid_thw"], kwargs["merge_size"], include_temporal=True
+        )
+        return inputs.convert_to_tensors(return_tensors)
 
 
 __all__ = ["LlavaOnevision2ImageProcessor"]

@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-*This model was published in HF papers on 2026-05-25 and contributed to Hugging Face Transformers on 2026-12-13.*
+*This model was published in HF papers on 2026-05-25 and contributed to Hugging Face Transformers on 2026-12-18.*
 
 # LLaVA-OneVision-2
 
@@ -135,9 +135,9 @@ print(processor.batch_decode(generated_ids[:, inputs.input_ids.shape[-1]:], skip
 
 ### Adjust the pixel budget
 
-The examples use the default pixel budgets. To adjust them, pass a `size` dictionary with `shortest_edge` and `longest_edge` in `images_kwargs` or `videos_kwargs`. These values set the minimum and maximum pixel area per image or sampled frame.
+For images and uniformly sampled video frames, pass a `size` dictionary in `images_kwargs` or `videos_kwargs`. Its `shortest_edge` and `longest_edge` values set the minimum and maximum pixel area per image or frame.
 
-For codec videos, `size["longest_edge"]` sets the pixel budget per canvas. You can adjust the sampling budget with `codec_config["target_canvas"]` in `videos_kwargs`.
+For codec videos, pass `codec_config` in `videos_kwargs`. Set `max_pixels` to limit the pixel area per canvas and `target_canvas` to adjust the sampling budget. The codec backend ignores `size`.
 
 ## LlavaOnevision2Config
 
@@ -171,8 +171,6 @@ For codec videos, `size["longest_edge"]` sets the pixel budget per canvas. You c
     - forward
 
 ## LlavaOnevision2Model
-
-For direct feature extraction, use the flattened patches `(num_patches, patch_dim)` and matching grid returned by the processor. For videos, also pass `patch_positions_videos` to preserve the source coordinates.
 
 [[autodoc]] LlavaOnevision2Model
     - forward
