@@ -49,7 +49,7 @@ class DebertaV2ModelTester:
         use_token_type_ids=True,
         use_labels=True,
         vocab_size=99,
-        hidden_size=32,
+        hidden_size=64,
         num_hidden_layers=2,
         num_attention_heads=4,
         intermediate_size=37,
@@ -60,9 +60,9 @@ class DebertaV2ModelTester:
         type_vocab_size=16,
         type_sequence_label_size=2,
         initializer_range=0.02,
-        relative_attention=False,
+        relative_attention=True,
         position_biased_input=True,
-        pos_att_type="None",
+        pos_att_type=["c2p", "p2c"],
         num_labels=3,
         num_choices=4,
         scope=None,
@@ -260,13 +260,6 @@ class DebertaV2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMi
         self.model_tester = DebertaV2ModelTester(self)
         self.config_tester = ConfigTester(self, config_class=DebertaV2Config, hidden_size=32)
 
-    @staticmethod
-    def _prepare_config_headdim(config, requested_dim):
-        config = ModelTesterMixin._prepare_config_headdim(config, requested_dim)
-        # `pooler_hidden_size` is set from `hidden_size` when the config is created, so it does not follow it here
-        config.pooler_hidden_size = config.hidden_size
-        return config
-
     def test_config(self):
         self.config_tester.run_common_tests()
 
@@ -294,13 +287,21 @@ class DebertaV2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMi
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_deberta_for_multiple_choice(*config_and_inputs)
 
+    @unittest.skip(
+        reason="The disentangled relative position bias is added as a float attention mask, so SDPA can't dispatch to the flash-attention backend."
+    )
+    def test_sdpa_can_dispatch_on_flash(self):
+        pass
+
     def test_4d_attention_mask(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = DebertaV2Model(config).to(torch_device).eval()
         mask = inputs_dict["attention_mask"]
+        # A prepared 4D mask is additive, as for other models
+        mask_4d = (1.0 - mask[:, None, None, :].float()) * torch.finfo(torch.float32).min
         with torch.no_grad():
             out_2d = model(inputs_dict["input_ids"], attention_mask=mask).last_hidden_state
-            out_4d = model(inputs_dict["input_ids"], attention_mask=mask[:, None, None, :]).last_hidden_state
+            out_4d = model(inputs_dict["input_ids"], attention_mask=mask_4d).last_hidden_state
         torch.testing.assert_close(out_4d[mask.bool()], out_2d[mask.bool()])
 
     def test_eager_attention_scores_do_not_overflow_in_fp16(self):

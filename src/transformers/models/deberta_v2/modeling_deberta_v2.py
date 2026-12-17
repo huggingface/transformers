@@ -144,7 +144,7 @@ def eager_attention_forward(
     if scaling is None:
         scaling = query.size(-1) ** -0.5
 
-    # Scale before the matmul so fp16 scores don't overflow
+    # Scale before the matmul so fp16 scores don't overflow (#24116)
     attn_weights = torch.matmul(query, key.transpose(2, 3) * scaling)
 
     if position_bias is not None:
@@ -160,6 +160,14 @@ def eager_attention_forward(
     attn_output = attn_output.transpose(1, 2).contiguous()
 
     return attn_output, attn_weights
+
+
+def get_padding_mask(attention_mask: torch.Tensor) -> torch.Tensor:
+    """(batch, seq_len) mask, 1 for the tokens any query attends to. A 4D mask is boolean or additive."""
+    if attention_mask.dim() != 4:
+        return attention_mask
+    attended = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
+    return attended.any(dim=(1, 2)).long()
 
 
 class DisentangledSelfAttention(nn.Module):
@@ -221,30 +229,32 @@ class DisentangledSelfAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        query_states: torch.Tensor | None = None,
+        key_value_states: torch.Tensor | None = None,
         relative_pos: torch.Tensor | None = None,
         rel_embeddings: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
         Args:
-            query_states (`torch.Tensor`, *optional*):
-                The states the query is computed from, when they differ from `hidden_states` (which give the key and
-                value).
+            key_value_states (`torch.Tensor`, *optional*):
+                The states the key and value are computed from, when they differ from `hidden_states` (which give the
+                query). They cover the same positions as `hidden_states`.
             relative_pos (`torch.LongTensor`, *optional*):
                 Relative positions between query and key tokens, of shape `(query, key)`, `(batch, query, key)` or
                 `(batch, 1, query, key)`. Built from the sequence lengths when not given.
             rel_embeddings (`torch.Tensor`, *optional*):
                 Embeddings of the relative distances, of shape `(2 * position span, hidden_size)`.
         """
-        if query_states is None:
-            query_states = hidden_states
-        input_shape = query_states.shape[:-1]
-        query_layer = self.query_proj(query_states).view(*input_shape, -1, self.attention_head_size).transpose(1, 2)
-        kv_shape = (*hidden_states.shape[:-1], -1, self.attention_head_size)
-        key_layer = self.key_proj(hidden_states).view(kv_shape).transpose(1, 2)
-        value_layer = self.value_proj(hidden_states).view(kv_shape).transpose(1, 2)
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.attention_head_size)
+        if key_value_states is None:
+            key_value_states = hidden_states
 
+        query_layer = self.query_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        key_layer = self.key_proj(key_value_states).view(hidden_shape).transpose(1, 2)
+        value_layer = self.value_proj(key_value_states).view(hidden_shape).transpose(1, 2)
+
+        # Disentangled relative position bias, which depends on this layer's query and key
         position_bias = None
         if self.relative_attention:
             rel_embeddings = self.pos_dropout(rel_embeddings)
@@ -262,7 +272,6 @@ class DisentangledSelfAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.dropout.p,
             scaling=self.scaling,
-            # Disentangled relative position bias, which depends on this layer's query and key
             position_bias=position_bias,
             **kwargs,
         )
@@ -356,7 +365,7 @@ class DebertaV2Attention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        query_states: torch.Tensor | None = None,
+        key_value_states: torch.Tensor | None = None,
         relative_pos: torch.Tensor | None = None,
         rel_embeddings: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -364,14 +373,12 @@ class DebertaV2Attention(nn.Module):
         self_output, att_matrix = self.self(
             hidden_states,
             attention_mask,
-            query_states=query_states,
+            key_value_states=key_value_states,
             relative_pos=relative_pos,
             rel_embeddings=rel_embeddings,
             **kwargs,
         )
-        if query_states is None:
-            query_states = hidden_states
-        attention_output = self.output(self_output, query_states)
+        attention_output = self.output(self_output, hidden_states)
         return attention_output, att_matrix
 
 
@@ -418,7 +425,7 @@ class DebertaV2Layer(GradientCheckpointingLayer):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        query_states: torch.Tensor | None = None,
+        key_value_states: torch.Tensor | None = None,
         relative_pos: torch.Tensor | None = None,
         rel_embeddings: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -426,7 +433,7 @@ class DebertaV2Layer(GradientCheckpointingLayer):
         attention_output, att_matrix = self.attention(
             hidden_states,
             attention_mask,
-            query_states=query_states,
+            key_value_states=key_value_states,
             relative_pos=relative_pos,
             rel_embeddings=rel_embeddings,
             **kwargs,
@@ -589,17 +596,13 @@ class DebertaV2Encoder(nn.Module):
         return rel_embeddings
 
     def get_attention_mask(self, attention_mask: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        if attention_mask.dim() <= 2:
-            return create_bidirectional_mask(
-                config=self.config,
-                inputs_embeds=hidden_states,
-                attention_mask=attention_mask,
-            )
-        # A (batch, query, key) or (batch, 1, query, key) mask, nonzero where the query attends to the key
-        if attention_mask.dim() == 3:
-            attention_mask = attention_mask.unsqueeze(1)
-        attention_mask = attention_mask.bool()
-        return torch.where(attention_mask, 0.0, torch.finfo(hidden_states.dtype).min).to(hidden_states.dtype)
+        if attention_mask.dim() not in (2, 4):
+            raise ValueError(f"Expected a 2D or 4D attention mask, got a {attention_mask.dim()}D one")
+        return create_bidirectional_mask(
+            config=self.config,
+            inputs_embeds=hidden_states,
+            attention_mask=attention_mask,
+        )
 
     def get_rel_pos(self, hidden_states, query_states=None, relative_pos=None):
         if self.relative_attention and relative_pos is None:
@@ -629,10 +632,7 @@ class DebertaV2Encoder(nn.Module):
         relative_pos=None,
         return_dict=True,
     ):
-        if attention_mask.dim() <= 2:
-            input_mask = attention_mask
-        else:
-            input_mask = attention_mask.sum(-2) > 0
+        input_mask = get_padding_mask(attention_mask)
         attention_mask = self.get_attention_mask(attention_mask, hidden_states)
         relative_pos = self.get_rel_pos(hidden_states, query_states, relative_pos)
 
@@ -643,9 +643,9 @@ class DebertaV2Encoder(nn.Module):
         rel_embeddings = self.get_rel_embedding()
         for i, layer_module in enumerate(self.layer):
             output_states, attn_weights = layer_module(
-                next_kv,
+                next_kv if query_states is None else query_states,
                 attention_mask,
-                query_states=query_states,
+                key_value_states=None if query_states is None else next_kv,
                 relative_pos=relative_pos,
                 rel_embeddings=rel_embeddings,
                 output_attentions=output_attentions,
@@ -750,7 +750,7 @@ class DebertaV2Model(DebertaV2PreTrainedModel):
             input_ids=input_ids,
             token_type_ids=token_type_ids,
             position_ids=position_ids,
-            mask=attention_mask,
+            mask=get_padding_mask(attention_mask),
             inputs_embeds=inputs_embeds,
         )
 
@@ -772,9 +772,9 @@ class DebertaV2Model(DebertaV2PreTrainedModel):
             rel_pos = self.encoder.get_rel_pos(embedding_output)
             for layer in layers[1:]:
                 query_states, _ = layer(
-                    hidden_states,
+                    query_states,
                     attention_mask,
-                    query_states=query_states,
+                    key_value_states=hidden_states,
                     relative_pos=rel_pos,
                     rel_embeddings=rel_embeddings,
                 )
