@@ -143,11 +143,6 @@ def check_and_set_device_map(device_map: torch.device | int | str | dict | None)
     return device_map
 
 
-def _is_no_placement_param(name: str, no_placement_params: list[str] | None) -> bool:
-    # `_no_placement_params` are written relative to the module that holds them, so we match on the end of the name
-    return any(name == param or name.endswith(f".{param}") for param in no_placement_params or [])
-
-
 def _remove_from_device_map(model: nn.Module, device_map: dict, tensor_name: str) -> dict:
     name_parts = tensor_name.split(".")
     new_device_map = OrderedDict()
@@ -174,7 +169,7 @@ def compute_module_sizes(
     hf_quantizer: HfQuantizer | None = None,
     buffers_only: bool = False,
     only_modules: bool = True,
-    no_placement_params: list[str] | None = None,
+    no_placement_params: set[str] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """
     Compute the size of each submodule of a given model (in bytes).
@@ -183,7 +178,7 @@ def compute_module_sizes(
     the model graph) and the corresponding sizes.
     If `only_modules` is set to False, the first mapping will not only contain the size of all modules, but also
     the size of all parameters and buffers.
-    Any tensor matching `no_placement_params` is left out of every size.
+    Any tensor named in `no_placement_params` is left out of every size.
     """
     all_module_sizes = defaultdict(int)
     leaves_module_sizes = defaultdict(int)
@@ -202,7 +197,7 @@ def compute_module_sizes(
     for name, param in iterator:
         # Do not count tied keys (the model is usually not tied yet here, so they will appear in the iterator)
         # If the model is already tied, then they simply do not appear in the iterator anyway (remove_duplicates=True by default)
-        if name in tied_keys or _is_no_placement_param(name, no_placement_params):
+        if name in tied_keys or name in (no_placement_params or ()):
             continue
         if hf_quantizer is not None:
             dtype_size = hf_quantizer.param_element_size(model, name, param)
@@ -273,7 +268,7 @@ def get_balanced_memory(
     no_split_module_classes: set[str] | None = None,
     hf_quantizer: HfQuantizer | None = None,
     low_zero: bool = False,
-    no_placement_params: list[str] | None = None,
+    no_placement_params: set[str] | None = None,
 ):
     """
     Compute a `max_memory` dictionary for [`infer_auto_device_map`] that will balance the use of each available GPU.
@@ -299,8 +294,8 @@ def get_balanced_memory(
         low_zero (`bool`, *optional*):
             Minimizes the number of weights on GPU 0, which is convenient when it's used for other operations (like the
             Transformers generate function).
-        no_placement_params (`list[str]`, *optional*):
-            Parameters to leave out of the balance, because they will stay in host RAM.
+        no_placement_params (`set[str]`, *optional*):
+            Full names of the parameters to leave out of the balance, because they will stay in host RAM.
     """
     # Get default / clean up max_memory
     user_not_set_max_memory = max_memory is None
@@ -400,30 +395,28 @@ def _get_device_map(
             if hf_quantizer is not None:
                 inferred_max_memory = hf_quantizer.adjust_max_memory(inferred_max_memory)
 
-            planned_device_map = infer_auto_device_map(
+            return infer_auto_device_map(
                 model,
                 max_memory=inferred_max_memory,
                 no_split_module_classes=no_split_modules,
                 hf_quantizer=hf_quantizer,
                 no_placement_params=skipped_params,
             )
-            return inferred_max_memory, planned_device_map
 
         # First, we plan for the whole model, since a big enough setup can hold the `_no_placement_params` too
-        inferred_max_memory, device_map = plan(None)
-        has_accelerator = any(key not in ("cpu", "disk") and memory > 0 for key, memory in inferred_max_memory.items())
-        if no_placement_params and has_accelerator and not {"cpu", "disk"}.isdisjoint(device_map.values()):
-            # That plan spills off the accelerators, so next we plan without the `_no_placement_params`. They get no
-            # entry in the map, which leaves them in host RAM with no hook to move them.
-            _, reduced_device_map = plan(no_placement_params)
-            skipped = [
-                name for name, _ in model.named_parameters() if _is_no_placement_param(name, no_placement_params)
-            ]
-            # Cutting a tensor out of an entry leaves the modules around it without a hook as well, and that is only
-            # safe on an accelerator. If the entry was offloaded, we keep the first plan.
-            if all(get_device(reduced_device_map, name) not in ("cpu", "disk") for name in skipped):
+        device_map = plan(None)
+        if no_placement_params and not {"cpu", "disk"}.isdisjoint(device_map.values()):
+            # That plan spills off the accelerators, so next we plan without the `_no_placement_params`. They are
+            # written relative to the module that holds them, so we match on the end of the name.
+            suffixes = tuple(f".{param}" for param in no_placement_params)
+            skipped_params = {name for name, _ in model.named_parameters() if f".{name}".endswith(suffixes)}
+            reduced_device_map = plan(skipped_params)
+            # Next, we cut them out of the map, which leaves them in host RAM with no hook to move them. That leaves
+            # the modules around them without a hook as well, which is only safe on an accelerator, so if they were
+            # going to be offloaded we keep the first plan.
+            if all(get_device(reduced_device_map, name) not in ("cpu", "disk") for name in skipped_params):
                 device_map = reduced_device_map
-                for name in skipped:
+                for name in skipped_params:
                     device_map = _remove_from_device_map(model, device_map, name)
 
         if hf_quantizer is not None:
@@ -631,7 +624,7 @@ def _init_infer_auto_device_map(
     no_split_module_classes: set[str] | None = None,
     tied_parameters: list[list[str]] | None = None,
     hf_quantizer: HfQuantizer | None = None,
-    no_placement_params: list[str] | None = None,
+    no_placement_params: set[str] | None = None,
 ) -> tuple[
     list[int | str],
     dict[int | str, int | str],
@@ -707,7 +700,7 @@ def infer_auto_device_map(
     offload_buffers: bool = False,
     tied_parameters: list[list[str]] | None = None,
     hf_quantizer: HfQuantizer | None = None,
-    no_placement_params: list[str] | None = None,
+    no_placement_params: set[str] | None = None,
 ):
     """
     Compute a device map for a given model giving priority to GPUs, then offload on CPU and finally offload to disk,
@@ -742,9 +735,9 @@ def infer_auto_device_map(
         offload_buffers (`bool`, *optional*, defaults to `False`):
             In the layers that are offloaded on the CPU or the hard drive, whether or not to offload the buffers as
             well as the parameters.
-        no_placement_params (`list[str]`, *optional*):
-            Parameters to plan without, because they will stay in host RAM. They take no space in the plan, but the
-            returned map can still have entries that cover them.
+        no_placement_params (`set[str]`, *optional*):
+            Full names of the parameters to plan without, because they will stay in host RAM. They take no space in
+            the plan, but the returned map can still have entries that cover them.
     """
 
     # Initialize the variables
