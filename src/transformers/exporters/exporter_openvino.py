@@ -571,10 +571,9 @@ def _freeze_config_states(
 ) -> None:
     """Replace config-derived round-tripped tensors with baked constants (in place, updating ``pairs``).
 
-    A round-tripped tensor without a batch dim (e.g. Cohere2's scalar ``_sliding_window_tensor``), or one the graph
-    returns unchanged and whose leading dim is not the batch (e.g. a ring buffer layer's ``slots``), is config-derived,
-    not per-sequence state — there is nothing to reorder between beams and nothing to reset between prompts, so it
-    becomes a graph constant instead of an OV variable.
+    These are not per-sequence state, with nothing to reorder between beams or reset between prompts:
+    - a tensor without a batch dim (e.g. Cohere2's scalar ``_sliding_window_tensor``)
+    - a tensor the graph returns unchanged whose leading dim is not the batch (e.g. a ring buffer layer's ``slots``)
     """
     sample_leaves = get_leaf_tensors(sample_inputs)
     main_sample = sample_leaves.get(ov_model.inputs[0].get_any_name().removeprefix("input."))
