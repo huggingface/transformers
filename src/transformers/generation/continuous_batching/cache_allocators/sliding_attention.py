@@ -137,7 +137,7 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         key_states: torch.Tensor,  # shape [seqlen_q, num_kv_heads, head_dim]
         value_states: torch.Tensor,  # shape [seqlen_q, num_kv_heads, head_dim]
         layer_idx: int,
-        read_index: torch.Tensor,  # shape [seqlen_q + past_length]
+        read_index: torch.Tensor | None,  # shape [seqlen_q + past_length]
         write_index: torch.Tensor,  # shape [seqlen_q]
     ) -> tuple[torch.Tensor, torch.Tensor]:  # shape [seqlen_q + past_length, num_kv_heads, head_dim]
         """Update the cache with new key-value states for a specific layer, and retrieves the relevant KV states from
@@ -145,7 +145,7 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         spaces for the new KV, then new KV is written to cache. This is because new KV might overwrite the old KV, so we
         need to read the old KV first.
 
-        When the layer's read index is empty, the batch has no cache reads (all requests are non-chunked prefills): we
+        When there is no read index, the batch reads no cache, because all requests are non-chunked prefills. We then
         only write to the cache and return the input KV states directly, skipping the index_select read-back.
 
         Returns the complete KV states (cached + new) for attention computation.
@@ -154,7 +154,7 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         k_cache, v_cache = self._kv_token_views[layer_idx]
 
         # Case: write-only, no cache read. The input KV states already contain everything the attention needs.
-        if read_index.numel() == 0:
+        if read_index is None:
             k_cache.index_copy_(0, write_index, key_states)
             v_cache.index_copy_(0, write_index, value_states)
             return key_states, value_states

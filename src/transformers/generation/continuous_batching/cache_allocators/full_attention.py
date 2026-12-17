@@ -212,7 +212,7 @@ class FullAttentionCacheAllocator(CacheAllocator):
         key_states: torch.Tensor,  # shape [seqlen_q, num_kv_heads, head_dim]
         value_states: torch.Tensor,  # shape [seqlen_q, num_kv_heads, head_dim]
         layer_idx: int,
-        read_index: torch.Tensor,  # shape [seqlen_q + past_length]
+        read_index: torch.Tensor | None,  # shape [seqlen_q + past_length]
         write_index: torch.Tensor,  # shape [seqlen_q]
     ) -> tuple[torch.Tensor, torch.Tensor]:  # shape [seqlen_q + past_length, num_kv_heads, head_dim]
         """
@@ -220,8 +220,9 @@ class FullAttentionCacheAllocator(CacheAllocator):
         the cache for attention computation. For full attention layers, new KV states are written to cache, then the
         complete sequence is read from cache.
 
-        When the layer's read index is empty, the batch has no cache reads (all requests are non-chunked prefills): we
-        only write to the cache and return the input KV states directly, skipping the index_select read-back.
+        When there is no read index, the batch reads no cache through indices. This happens when all requests are
+        non-chunked prefills, or when the batch uses the block table. We then only write to the cache and return the
+        input KV states directly, skipping the index_select read-back.
 
         Returns the complete KV states (cached + new) for attention computation.
         """
@@ -233,7 +234,7 @@ class FullAttentionCacheAllocator(CacheAllocator):
         v_cache.index_copy_(0, write_index, value_states)
 
         # If there is no old cache to read, the input KV states already contain everything the attention needs
-        if read_index.numel() == 0:
+        if read_index is None:
             return key_states, value_states
 
         # Otherwise, read the whole sequence back from the cache

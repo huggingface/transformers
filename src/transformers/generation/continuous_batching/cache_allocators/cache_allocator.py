@@ -357,11 +357,12 @@ class CacheAllocator(ABC):
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         layer_idx: int,
-        read_index: torch.Tensor,
+        read_index: torch.Tensor | None,
         write_index: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Writes the new key and value states in the cache for the given layer and retrieves the KV states needed for
-        the attention computation, as indicated by the read and write indices."""
+        the attention computation, as indicated by the read and write indices. If there is no read index, the batch
+        reads nothing from the cache and the new states are returned as they are."""
 
     @abstractmethod
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:

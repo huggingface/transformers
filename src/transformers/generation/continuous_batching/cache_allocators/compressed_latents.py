@@ -86,15 +86,15 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
         key_states: torch.Tensor,  # the KV latents, shape [seqlen_q, 1, kv_lora_rank]
         value_states: torch.Tensor,  # the rotated keys, shape [seqlen_q, 1, qk_rope_head_dim]
         layer_idx: int,
-        read_index: torch.Tensor,  # shape [seqlen_q + past_length]
+        read_index: torch.Tensor | None,  # shape [seqlen_q + past_length]
         write_index: torch.Tensor,  # shape [seqlen_q]
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Updates the cache with the new latents of a layer, and returns the complete latents (cached + new) for
-        expansion to heads. Like in the parent class, the read-back is skipped when the layer's read index is empty."""
+        expansion to heads. Like in the parent class, the read-back is skipped when there is no read index."""
         kv_latent_cache, rotated_key_cache = self._latent_token_views[layer_idx]
         kv_latent_cache.index_copy_(0, write_index, key_states.flatten(1))
         rotated_key_cache.index_copy_(0, write_index, value_states.flatten(1))
-        if read_index.numel() == 0:
+        if read_index is None:
             return key_states, value_states
         # Each latent is read on its own, so both come back contiguous: some linear layers (fp8) require it
         kv_latents = torch.index_select(kv_latent_cache, 0, read_index)

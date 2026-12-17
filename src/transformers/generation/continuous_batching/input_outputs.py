@@ -53,12 +53,16 @@ class PagedAttentionArgs(TypedDict):
             (e.g., "full_attention", "sliding_attention") to tensors for hybrid models.
         max_length_q: Maximum query sequence length in the batch.
         max_length_k: Maximum key/value sequence length. It's a dictionary for hybrid models.
-        write_index: List of tensors indicating where to write new KV states in the cache, one per attention group.
-        read_index: List of tensors indicating which cache positions to read from, one per attention group.
+        write_index: List of tensors indicating where to write new KV states in the cache, one per attention group. An
+            entry is None if the batch does not write that group's cache through indices.
+        read_index: List of tensors indicating which cache positions to read from, one per attention group. An entry is
+            None if the batch does not read that group's cache through indices.
         logits_indices: Tensor indicating which positions in the output should be used for next-token prediction.
         cache: The [`PagedAttentionCache`] instance managing the KV cache.
-        block_table: Block table for paged KV cache. If provided, uses `flash_attn_with_kvcache` for fused attention +
-            cache update. More information in src/transformers/integrations/flash_attention.py
+        block_table: List of block tables for the paged KV cache, one per attention group. An entry is None if the
+            batch does not use the block table. Otherwise, the batch reads that group's cache through it with
+            `flash_attn_with_kvcache`. With FA2 and FA3, that kernel also writes the new keys and values to the cache.
+            More information in src/transformers/integrations/flash_attention.py
         logits_processor_args: List of tensors containing the arguments for the logits processors, one per request.
         use_cache: Whether to use caching (always `False` in continuous batching as the cache is managed externally).
         is_causal: Determined internally. SDPA / eager are never causal (custom mask) while flash always is (no mask)
@@ -71,11 +75,11 @@ class PagedAttentionArgs(TypedDict):
     cu_seq_lens_k: dict[str, torch.Tensor]
     max_length_q: int
     max_length_k: dict[str, int]
-    write_index: list[torch.Tensor]
-    read_index: list[torch.Tensor]
+    write_index: list[torch.Tensor | None]
+    read_index: list[torch.Tensor | None]
     logits_indices: torch.Tensor
     cache: PagedAttentionCache
-    block_table: torch.Tensor | None
+    block_table: list[torch.Tensor | None]
     logits_processor_args: torch.Tensor
     use_cache: bool
     is_causal: bool
