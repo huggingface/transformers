@@ -17,6 +17,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -804,6 +805,36 @@ class MuseGlimmerVisionModel(MuseGlimmerPreTrainedModel):
         self.merge_size = config.merge_size
         self.post_init()
 
+    def _pool_video_features(
+        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Average contiguous `pool_factor x pool_factor` blocks of each raster-order patch grid before pixel shuffle."""
+        dim = hidden_states.shape[-1]
+        pooled_chunks = []
+        offset = 0
+        for frames, height, width in grid_thw.tolist():
+            frames, height, width = int(frames), int(height), int(width)
+            if height % pool_factor != 0 or width % pool_factor != 0:
+                raise ValueError(
+                    f"Video patch grid ({height}, {width}) must be divisible by pool_factor={pool_factor}."
+                )
+            n = frames * height * width
+            chunk = hidden_states[offset : offset + n]
+            chunk = (
+                chunk.view(frames, height // pool_factor, pool_factor, width // pool_factor, pool_factor, dim)
+                .float()
+                .mean(dim=(2, 4))
+                .to(hidden_states.dtype)
+                .reshape(-1, dim)
+            )
+            pooled_chunks.append(chunk)
+            offset += n
+        pooled_grid_thw = torch.stack(
+            [grid_thw[:, 0], grid_thw[:, 1] // pool_factor, grid_thw[:, 2] // pool_factor],
+            dim=-1,
+        )
+        return torch.cat(pooled_chunks, dim=0), pooled_grid_thw
+
     def pixel_shuffle(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs) -> torch.Tensor:
         factor = self.merge_size
         dim = hidden_states.shape[-1]
@@ -818,11 +849,15 @@ class MuseGlimmerVisionModel(MuseGlimmerPreTrainedModel):
         self,
         pixel_values: torch.Tensor,
         grid_thw: torch.LongTensor,
+        pool_factor: int = 1,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         r"""
         grid_thw (`torch.LongTensor` of shape `(num_images_or_videos, 3)`):
             The temporal, height and width patch-grid dimensions for each packed image or video.
+        pool_factor (`int`, *optional*, defaults to `1`):
+            Spatial average-pooling factor (`sqrt(video_compression_ratio)`) applied to each raster-order patch
+            grid after `ln_post` and before pixel shuffle.
         """
         cu_seqlens = get_vision_cu_seqlens(grid_thw, kwargs=kwargs)
         # assumes pos_emb_height==pos_emb_width, adapt to non-square if needed
@@ -859,6 +894,8 @@ class MuseGlimmerVisionModel(MuseGlimmerPreTrainedModel):
         hidden_states = hidden_states[reverse_indices, :]
 
         hidden_states = self.ln_post(hidden_states)
+        if pool_factor > 1:
+            hidden_states, grid_thw = self._pool_video_features(hidden_states, grid_thw, pool_factor)
         hidden_states = self.pixel_shuffle(hidden_states, grid_thw, **kwargs)
         return BaseModelOutputWithPooling(last_hidden_state=hidden_states)
 
@@ -913,6 +950,7 @@ class MuseGlimmerModel(MuseGlimmerPreTrainedModel):
         vision_outputs.pooler_output = torch.split(vision_features, split_sizes)
         return vision_outputs
 
+    @can_return_tuple
     @auto_docstring
     def get_video_features(
         self,
@@ -924,7 +962,22 @@ class MuseGlimmerModel(MuseGlimmerPreTrainedModel):
         pixel_values_videos (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
             The tensors corresponding to the input videos.
         """
-        return self.get_image_features(pixel_values_videos, video_grid_thw, **kwargs)
+        compression_ratio = self.config.vision_config.video_compression_ratio
+        pool_factor = math.isqrt(compression_ratio)
+        vision_outputs = self.vision_tower(
+            pixel_values=pixel_values_videos,
+            grid_thw=video_grid_thw,
+            pool_factor=pool_factor,
+            **kwargs,
+        )
+        vision_features = self.vision_adapter(vision_outputs.last_hidden_state)
+        vision_features = self.vision_projection(vision_features)
+        vision_features = self.perception_emb_norm(vision_features)
+        split_sizes = (
+            video_grid_thw.prod(-1) // (self.config.vision_config.merge_size**2 * compression_ratio)
+        ).tolist()
+        vision_outputs.pooler_output = torch.split(vision_features, split_sizes)
+        return vision_outputs
 
     def get_placeholder_mask(
         self,
