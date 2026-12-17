@@ -28,7 +28,7 @@ from ...utils import ModelOutput, auto_docstring, can_return_tuple, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.import_utils import is_torchdynamo_compiling
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import capture_outputs, maybe_install_capturing_hooks
 from ..auto import AutoModel
 from ..llama.modeling_llama import (
     LlamaAttention,
@@ -435,6 +435,11 @@ class CsmForConditionalGeneration(CsmPreTrainedModel, CsmGenerationMixin):
         self.depth_decoder = CsmDepthDecoderForCausalLM._from_config(config.depth_decoder_config)
         self.codec_model = AutoModel.from_config(config.codec_config)
         self.post_init()
+
+    def post_init(self):
+        # We always need to capture hidden states with csm, so override this similar to BackboneMixin
+        super().post_init()
+        maybe_install_capturing_hooks(self)
 
     def get_input_embeddings(self):
         return self.backbone_model.embed_tokens
