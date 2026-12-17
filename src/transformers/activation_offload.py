@@ -35,6 +35,7 @@ autograd graph retains each layer's outputs, so moving the inputs off the device
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from weakref import ReferenceType, ref
 
 import torch
 
@@ -68,7 +69,18 @@ class ActivationOffloadStats:
 class _Slot:
     """One saved tensor: on the device, in flight, or in host memory, with the events that order the copies."""
 
-    __slots__ = ("device", "dtype", "host", "device_tensor", "nbytes", "offloaded", "shape", "to_host", "to_device")
+    __slots__ = (
+        "__weakref__",
+        "device",
+        "dtype",
+        "host",
+        "device_tensor",
+        "nbytes",
+        "offloaded",
+        "shape",
+        "to_host",
+        "to_device",
+    )
 
     def __init__(self, tensor: torch.Tensor):
         self.device = tensor.device
@@ -89,7 +101,8 @@ class ActivationOffloadManager:
     bookkeeping is global to the instance rather than per checkpointed layer, which is what lets a pull
     prefetch the tensor the next pull will need. Because an unpack hook travels with the tensor it was
     registered for, installing `hooks_ctx()` around each checkpointed layer still yields one order across the
-    whole model.
+    whole model. The graph owns each slot; the manager keeps only weak references so discarding a graph frees
+    its activations without invalidating other forwards that still need a backward.
     """
 
     def __init__(
@@ -109,28 +122,17 @@ class ActivationOffloadManager:
         self.stats = ActivationOffloadStats()
         self._offload_stream = None
         self._reload_stream = None
-        self._slots: dict[int, _Slot] = {}
+        self._slots: dict[int, ReferenceType[_Slot]] = {}
         self._order: list[int] = []
         self._order_index: dict[int, int] = {}
-        self._next_id = 0
 
     def hooks_ctx(self):
         return torch.autograd.graph.saved_tensors_hooks(self._pack, self._unpack)
 
-    def reset_pending(self) -> None:
-        """Drop slots the previous backward never asked for, so this forward starts a fresh order.
-
-        A tensor can be packed and then pruned from the graph -- a layer whose output does not reach the loss,
-        or a forward run without a backward. Its slot is never unpacked, and leaving it behind would put the
-        reverse order out of step with what backward pulls.
-        """
-        for slot in self._slots.values():
-            self.stats.dropped_unused += 1
-            slot.device_tensor = None
-            slot.host = None
-        self._slots.clear()
-        self._order.clear()
-        self._order_index.clear()
+    def _drop_unused(self, slot_id: int) -> None:
+        self._slots.pop(slot_id, None)
+        self._drop_from_order(slot_id)
+        self.stats.dropped_unused += 1
 
     def _eligible(self, tensor: torch.Tensor) -> bool:
         if tensor.device.type != self.device_type or isinstance(tensor, torch.nn.Parameter):
@@ -149,17 +151,19 @@ class ActivationOffloadManager:
         if not self._eligible(tensor):
             return (False, tensor)
         self._ensure_streams(tensor.device)
-        slot_id = self._next_id
-        self._next_id += 1
-        self._slots[slot_id] = _Slot(tensor)
+        slot = _Slot(tensor)
+        slot_id = id(slot)
+        self._slots[slot_id] = ref(slot, lambda _: self._drop_unused(slot_id))
         self._order_index[slot_id] = len(self._order)
         self._order.append(slot_id)
         # Offload the tensor `keep_last_n` behind this one: it is now far enough from the head of the reverse
         # order that its copy has the rest of the forward to complete in.
         offload_index = len(self._order) - 1 - self.keep_last_n
         if offload_index >= 0:
-            self._start_offload(self._slots[self._order[offload_index]])
-        return (True, slot_id)
+            previous = self._slots[self._order[offload_index]]()
+            if previous is not None:
+                self._start_offload(previous)
+        return (True, slot)
 
     def _unpack(self, payload):
         offloaded, value = payload
@@ -219,10 +223,12 @@ class ActivationOffloadManager:
         index = self._order_index.get(slot_id)
         if index is None or index == 0:
             return
-        self._start_reload(self._slots[self._order[index - 1]])
+        previous = self._slots[self._order[index - 1]]()
+        if previous is not None:
+            self._start_reload(previous)
 
-    def _pull(self, slot_id: int) -> torch.Tensor:
-        slot = self._slots[slot_id]
+    def _pull(self, slot: _Slot) -> torch.Tensor:
+        slot_id = id(slot)
         # Already in flight if the previous pull prefetched it; otherwise this starts the copy and waits.
         self._start_reload(slot)
         self._prefetch_previous(slot_id)
@@ -231,10 +237,11 @@ class ActivationOffloadManager:
             if self.use_streams and slot.to_device is not None:
                 self.device_module.current_stream(slot.device).wait_event(slot.to_device)
                 device_tensor.record_stream(self.device_module.current_stream(slot.device))
-            slot.host = None
             self.stats.restored_tensors += 1
             self.stats.restored_bytes += slot.nbytes
-        slot.device_tensor = None
+            # The graph may unpack again with retain_graph=True. Keep its host copy, but not the reload.
+            slot.device_tensor = None
+            slot.to_device = None
         self._slots.pop(slot_id, None)
         self._drop_from_order(slot_id)
         return device_tensor
@@ -243,10 +250,10 @@ class ActivationOffloadManager:
         index = self._order_index.pop(slot_id, None)
         if index is None:
             return
-        last_id = self._order[-1]
-        self._order[index] = last_id
-        self._order_index[last_id] = index
-        self._order.pop()
+        # Backward normally pops the tail. Preserve order when a different graph is consumed or discarded.
+        self._order.pop(index)
+        for index in range(index, len(self._order)):
+            self._order_index[self._order[index]] = index
 
 
 __all__ = ["ActivationOffloadManager", "ActivationOffloadStats", "DEFAULT_MIN_OFFLOAD_BYTES"]

@@ -3267,24 +3267,16 @@ class PreTrainedModel(
         """Attach one activation-offload manager to this model and return it.
 
         The manager's slot order spans every checkpointed layer, so there is one per model rather than one per
-        layer. A forward that is never followed by a backward leaves slots nothing will ask for; the forward
-        pre-hook registered here clears them at the start of the next forward.
+        layer. Saved activations belong to their autograd graph, including when several forwards precede a
+        backward or a forward is discarded without a backward.
         """
         self._disable_activation_offload()
         manager = ActivationOffloadManager(device_type)
 
-        def reset_offload_slots(module, args):
-            manager.reset_pending()
-
         self._activation_offload_manager = manager
-        self._activation_offload_pre_hook = self.register_forward_pre_hook(reset_offload_slots)
         return manager
 
     def _disable_activation_offload(self) -> None:
-        handle = getattr(self, "_activation_offload_pre_hook", None)
-        if handle is not None:
-            handle.remove()
-        self._activation_offload_pre_hook = None
         self._activation_offload_manager = None
 
     def activation_checkpointing_disable(self):

@@ -4581,7 +4581,7 @@ class GradientCheckpointingOffloadTest(unittest.TestCase):
 
     def test_gradients_match_the_non_offloaded_run(self):
         model = self._model()
-        input_ids = torch.randint(0, 128, (1, 64), device=torch_device)
+        input_ids = torch.randint(0, 128, (1, 2048), device=torch_device)
 
         model.activation_checkpointing_enable()
         self._backward(model, input_ids)
@@ -4593,6 +4593,52 @@ class GradientCheckpointingOffloadTest(unittest.TestCase):
 
         for expected_grad, param in zip(expected, model.parameters()):
             torch.testing.assert_close(param.grad, expected_grad)
+
+    @parameterized.expand(["summed", "forward", "reverse"])
+    def test_two_forwards_before_backward_match_the_non_offloaded_run(self, backward_order):
+        model = self._model()
+        # These 2 MiB checkpoint boundaries exceed the offload threshold; smaller inputs bypass the slots.
+        input_ids = torch.randint(0, 128, (2, 1, 2048), device=torch_device)
+
+        def losses():
+            return [model(input_ids=ids).last_hidden_state.float().pow(2).mean() for ids in input_ids]
+
+        model.activation_checkpointing_enable()
+        expected_loss = sum(losses())
+        expected_loss.backward()
+        expected_grads = [p.grad.clone() for p in model.parameters()]
+
+        model.zero_grad(set_to_none=True)
+        model.activation_checkpointing_enable(offload=True)
+        actual_losses = losses()
+        torch.testing.assert_close(sum(actual_losses), expected_loss)
+        if backward_order == "summed":
+            sum(actual_losses).backward()
+        else:
+            for loss in actual_losses if backward_order == "forward" else reversed(actual_losses):
+                loss.backward()
+
+        for expected_grad, param in zip(expected_grads, model.parameters()):
+            torch.testing.assert_close(param.grad, expected_grad)
+        stats = model._activation_offload_manager.stats
+        self.assertGreater(stats.offloaded_tensors, 0)
+        self.assertEqual(stats.restored_tensors, stats.offloaded_tensors)
+
+    def test_retained_graph_can_restore_the_saved_activations_again(self):
+        model = self._model()
+        input_ids = torch.randint(0, 128, (1, 2048), device=torch_device)
+        model.activation_checkpointing_enable()
+        self._backward(model, input_ids)
+        expected = [p.grad.clone() for p in model.parameters()]
+
+        model.zero_grad(set_to_none=True)
+        model.activation_checkpointing_enable(offload=True)
+        loss = model(input_ids=input_ids).last_hidden_state.float().pow(2).mean()
+        loss.backward(retain_graph=True)
+        loss.backward()
+
+        for expected_grad, param in zip(expected, model.parameters()):
+            torch.testing.assert_close(param.grad, expected_grad * 2)
 
     def test_frees_exactly_the_saved_activations_outside_the_resident_window(self):
         num_hidden_layers, hidden_size, seq_len = 8, 256, 2048
@@ -4649,7 +4695,7 @@ class GradientCheckpointingOffloadTest(unittest.TestCase):
         self.assertNotEqual(manager._reload_stream, compute_stream)
 
     def test_a_forward_without_a_backward_does_not_disturb_the_next_step(self):
-        input_ids = torch.randint(0, 128, (1, 512), device=torch_device)
+        input_ids = torch.randint(0, 128, (1, 2048), device=torch_device)
 
         model = self._model()
         model.activation_checkpointing_enable()
@@ -4658,9 +4704,14 @@ class GradientCheckpointingOffloadTest(unittest.TestCase):
 
         model.zero_grad(set_to_none=True)
         model.activation_checkpointing_enable(offload=True)
-        # This forward saves activations nothing will ever unpack. Left in place they would put the manager's
-        # reverse order out of step with what the next backward asks for.
+        # Discarding the graph must release its saved activations without needing another forward to reset them.
         model(input_ids=input_ids)
+        manager = model._activation_offload_manager
+        self.assertGreater(manager.stats.offloaded_tensors, 0)
+        self.assertEqual(manager.stats.dropped_unused, model.config.num_hidden_layers)
+        self.assertFalse(manager._slots)
+        self.assertFalse(manager._order)
+        self.assertFalse(manager._order_index)
         self._backward(model, input_ids)
 
         for expected_grad, param in zip(expected, model.parameters()):
