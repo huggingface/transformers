@@ -1498,11 +1498,18 @@ def create_chunked_causal_mask(
         raise ValueError("Could not find an `attention_chunk_size` argument in the config, or it is not set")
 
     # Raise if using chunked attention on context too large with FA
-    if is_flash_attention_requested(config) and kv_length + kv_offset > chunk_size:
-        raise ValueError(
-            "Flash attention cannot handle chunked attention, and the key-value length is larger than the chunk size so the "
-            "chunked pattern cannot be respected. You should use another `attn_implementation` when instantiating the model"
+    if is_flash_attention_requested(config):
+        # StaticSlidingWindowLayer gives one offset per key, so key `i` is at position `i + kv_offset[i]`
+        exceeds_chunk_size = (
+            (torch.arange(kv_length, device=kv_offset.device) + kv_offset >= chunk_size).any()
+            if isinstance(kv_offset, torch.Tensor)
+            else kv_length + kv_offset > chunk_size
         )
+        if exceeds_chunk_size:
+            raise ValueError(
+                "Flash attention cannot handle chunked attention, and the key-value length is larger than the chunk size so the "
+                "chunked pattern cannot be respected. You should use another `attn_implementation` when instantiating the model"
+            )
 
     batch_size, dtype, device = inputs_embeds.shape[0], inputs_embeds.dtype, inputs_embeds.device
     # For chunked attention and batched inputs, we need to take the number of left padding tokens into account
