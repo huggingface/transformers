@@ -42,7 +42,6 @@ from ..hunyuan_vl.configuration_hunyuan_vl import HunYuanVLVisionConfig
 from ..hunyuan_vl.image_processing_hunyuan_vl import HunYuanVLImageProcessor
 from ..hunyuan_vl.image_processing_pil_hunyuan_vl import HunYuanVLImageProcessorPil
 from ..hunyuan_vl.modeling_hunyuan_vl import (
-    HunYuanVLRMSNorm,
     HunYuanVLVisionAttention,
     HunYuanVLVisionPatchEmbed,
     HunYuanVLVisionPatchMerger,
@@ -54,6 +53,7 @@ from ..hy_v4.modeling_hy_v4 import (
     HYV4Model,
     HYV4PreTrainedModel,
 )
+from ..llama.modeling_llama import LlamaRMSNorm
 from ..mimo_v2_flash.modeling_mimo_v2_flash import eager_attention_forward  # noqa: F401
 from ..qwen2_vl.modeling_qwen2_vl import Qwen2VLForConditionalGeneration, Qwen2VLModel
 from ..qwen2_vl.processing_qwen2_vl import Qwen2VLProcessor
@@ -183,7 +183,7 @@ class HYV4VLPreTrainedModel(HYV4PreTrainedModel):
             init.normal_(module.image_newline, mean=0.0, std=module.config.out_hidden_size**-0.5)
 
 
-class HYV4VLRMSNorm(HunYuanVLRMSNorm):
+class HYV4VLRMSNorm(LlamaRMSNorm):
     pass
 
 

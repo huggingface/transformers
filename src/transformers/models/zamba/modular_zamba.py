@@ -39,9 +39,13 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..jamba.modeling_jamba import JambaAttention
-from ..llama.modeling_llama import LlamaForCausalLM, LlamaForSequenceClassification, eager_attention_forward
+from ..llama.modeling_llama import (
+    LlamaForCausalLM,
+    LlamaForSequenceClassification,
+    LlamaRMSNorm,
+    eager_attention_forward,
+)
 from ..mamba.modeling_mamba import (
-    MambaRMSNorm,
     causal_conv1d_fn,
     causal_conv1d_forward,
     causal_conv1d_update,
@@ -56,7 +60,7 @@ from .configuration_zamba import ZambaConfig
 logger = logging.get_logger(__name__)
 
 
-class ZambaRMSNorm(MambaRMSNorm):
+class ZambaRMSNorm(LlamaRMSNorm):
     pass
 
 
