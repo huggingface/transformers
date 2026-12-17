@@ -577,34 +577,13 @@ class AutoFeatureExtractorTest(unittest.TestCase):
         self.assertEqual(processor.image_processor.__class__.__name__, "CustomImageProcessorOwnFromDict")
 
     def test_from_pretrained_dynamic_processor_forwards_code_revision(self):
-        # The code is in another repo, whose `main` has changed since the pinned commit
-        pinned_commit, main_commit = "a" * 40, "b" * 40
-        components = (CustomImageProcessor(), CustomVideoProcessor(), CustomFeatureExtractor())
-        tokenizer = CustomTokenizer(get_tests_dir("fixtures/vocab.txt"))
-        for cls in (CustomOmniProcessor, CustomTokenizer, *map(type, components)):
-            cls.register_for_auto_class()
-            self.addCleanup(delattr, cls, "_auto_class")
-        with tempfile.TemporaryDirectory() as model_dir, tempfile.TemporaryDirectory() as cache_dir:
-            CustomOmniProcessor(*components, tokenizer).save_pretrained(model_dir)
-            code_repo = Path(cache_dir) / "models--org--code"
-            for commit in (pinned_commit, main_commit):
-                (code_repo / "snapshots" / commit).mkdir(parents=True)
-            (code_repo / "refs").mkdir()
-            (code_repo / "refs" / "main").write_text(main_commit)
-            for module in Path(model_dir).glob("*.py"):
-                copyfile(module, code_repo / "snapshots" / pinned_commit / module.name)
-                (code_repo / "snapshots" / main_commit / module.name).write_text("raise RuntimeError('not pinned')")
-                module.unlink()
-            for config in Path(model_dir).glob("*.json"):
-                config.write_text(config.read_text().replace('"custom_', '"org/code--custom_'))
-
-            processor = AutoProcessor.from_pretrained(
-                model_dir,
-                trust_remote_code=True,
-                code_revision=pinned_commit,
-                cache_dir=cache_dir,
-                local_files_only=True,
-            )
+        """The code of a custom processor and all its sub-processors comes from `code_revision`, not from `main`."""
+        code_revision = "f3557c45270d91469b6cc241a48fa07f2f028948"  # the code on `main` has changed since
+        processor = AutoProcessor.from_pretrained(
+            "hf-internal-testing/test_dynamic_processor_code_revision",
+            code_revision=code_revision,
+            trust_remote_code=True,
+        )
         for component in (
             processor,
             processor.image_processor,
@@ -612,7 +591,7 @@ class AutoFeatureExtractorTest(unittest.TestCase):
             processor.feature_extractor,
             processor.tokenizer,
         ):
-            self.assertIn(pinned_commit, type(component).__module__)
+            self.assertIn(code_revision, type(component).__module__)
 
     def test_auto_processor_creates_tokenizer(self):
         processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-random-bert")
