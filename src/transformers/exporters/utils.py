@@ -559,7 +559,7 @@ def prepare_for_export(
     with torch.no_grad():
         precompute_export_inputs(model, inputs)
 
-    sliding_window_counts_as_tensors(inputs)
+    tensorize_sliding_window_lengths(inputs)
 
     # Cast all input tensors to match the model's dtype and device (e.g. cache objects
     # created before the model was moved to bfloat16/CUDA by a backend preparation step).
@@ -571,9 +571,9 @@ def prepare_for_export(
     return model, inputs, output_flags
 
 
-def sliding_window_counts_as_tensors(inputs: Mapping[str, Any]) -> None:
-    """Count the tokens of every `DynamicSlidingWindowLayer` in `inputs` in a 0-d tensor, in place, so an exported
-    graph carries the count instead of baking it in (see `_patch_sliding_window_layer`)."""
+def tensorize_sliding_window_lengths(inputs: Mapping[str, Any]) -> None:
+    """Turn the `cumulative_length` of every `DynamicSlidingWindowLayer` in `inputs` into a 0-d tensor, in place, so an
+    exported graph carries it instead of baking it in (see `_patch_sliding_window_layer`)."""
     for value in inputs.values():
         cache = getattr(value, "self_attention_cache", value)
         for layer in getattr(cache, "layers", ()):

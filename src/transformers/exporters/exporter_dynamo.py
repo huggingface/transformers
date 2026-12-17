@@ -232,7 +232,7 @@ def patch_forward_signature(model: PreTrainedModel, inputs: dict[str, Any]):
     "transformers.cache_utils.DynamicSlidingWindowLayer.get_seq_length",
 )
 def _patch_sliding_window_layer(original):
-    """Trace sliding-window cache layers with their token count as a 0-d tensor (see `sliding_window_counts_as_tensors`).
+    """Trace sliding-window cache layers with their token count as a 0-d tensor (see `tensorize_sliding_window_lengths`).
 
     The count is then a graph input and output, and the cut to the window uses `sym_min` and `index_select`, which
     torch.export keeps symbolic: the exported cache grows until the window, then stays there. A layer with an int count
