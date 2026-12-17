@@ -171,7 +171,10 @@ def recursively_install_hooks(
         if not isinstance(module, PreTrainedModel):
             recursively_install_hooks(module, f"{module_name}.{name}", capture_tasks)
         # New Submodel: we need to dispatch its own `capture_tasks`
-        else:
+        # Note that in some very rare cases a submodel may have installed hooks already while the main one does not have them - this is
+        # why we need this additional check again to avoid installing twice. Since `maybe_install_capturing_hooks` is the only entry-point
+        # and is under a lock, we cannot have race condition under this scenario, i.e. the submodel would have necesarily finished and set the flag
+        elif not getattr(module, "_output_capturing_hooks_installed", False):
             install_all_output_capturing_hooks(module, prefix=f"{module_name}.{name}")
 
     # Potentially install the hook on current `parent_module`
@@ -232,7 +235,7 @@ def maybe_install_capturing_hooks(model: PreTrainedModel) -> None:
     case.
     Note that this is thread-safe, in case 2 (or more) threads want to install them concurrently.
     """
-    # First check
+    # First check to avoid getting the lock at all if not needed
     if getattr(model, "_output_capturing_hooks_installed", False):
         return
 

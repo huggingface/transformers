@@ -23,9 +23,9 @@ from transformers import (
 )
 from transformers.testing_utils import Expectations, require_torch, require_torch_accelerator, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 

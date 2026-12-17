@@ -19,8 +19,8 @@ import unittest
 from transformers import is_torch_available
 from transformers.testing_utils import require_torch, torch_device
 
+from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
