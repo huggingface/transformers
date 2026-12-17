@@ -142,6 +142,8 @@ class Sam2VideoModelIntegrationTest(unittest.TestCase):
         )
 
     def test_inference_compiled_forward(self):
+        # Regression test: `forward` used to run under `torch.inference_mode()`, which `torch.compile` can't handle
+        # (https://github.com/huggingface/transformers/pull/51955)
         raw_video = prepare_video()
         outputs = {}
         for compiled in (False, True):

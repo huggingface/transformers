@@ -2260,7 +2260,6 @@ class Sam2VideoModel(Sam2Model):
 
         return maskmem_features, maskmem_pos_enc
 
-    # no_grad rather than inference_mode: inductor can't compile view ops on inference tensors
     @torch.no_grad()
     @auto_docstring(custom_intro="Propagate the objects through a streamed video frame.")
     def forward(
