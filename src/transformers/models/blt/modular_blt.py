@@ -33,12 +33,12 @@ from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..cohere.modeling_cohere import CohereRotaryEmbedding
 from ..cohere2.modeling_cohere2 import rotate_half  # noqa: F401
+from ..llama.modeling_llama import LlamaRMSNorm
 from ..mllama.modeling_mllama import (
     MllamaPreTrainedModel,
     MllamaSelfAttentionDecoderLayer,
     MllamaTextCrossAttention,
     MllamaTextMLP,
-    MllamaTextRMSNorm,
     MllamaTextSelfAttention,
     eager_attention_forward,
 )
@@ -268,7 +268,7 @@ class BltMLP(MllamaTextMLP):
     pass
 
 
-class BltRMSNorm(MllamaTextRMSNorm):
+class BltRMSNorm(LlamaRMSNorm):
     pass
 
 

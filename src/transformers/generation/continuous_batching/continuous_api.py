@@ -609,6 +609,8 @@ class ContinuousBatchProcessor:
                         current_logits_index += 1
                     continue
                 raise RuntimeError(f"Tried to update {state.status.name} request {state.request_id} in sync mode.")
+            # Register the blocks completed in this forward pass (before the token update may finish the request)
+            self.cache.mark_complete_blocks(state, future_state.complete_blocks)
             # If the request has a new token, it means prefill has already ended or just finished
             if future_state.has_new_token:
                 # If there is just one temporary token, it means prefill just ended
@@ -621,9 +623,6 @@ class ContinuousBatchProcessor:
 
                 # Update the request and stop if it is complete
                 is_finished = state.update_and_check_completion(token, logprob)
-                # Register the hashes of the blocks completed in this forward pass (before the request may finish)
-                self.cache.mark_complete_blocks(state, future_state.complete_blocks)
-
                 # If the request is finished, we can schedule new requests again
                 if is_finished:
                     self.scheduler.finish_request(state.request_id)
@@ -645,9 +644,6 @@ class ContinuousBatchProcessor:
 
                 if state.streaming or state.status == RequestStatus.FINISHED:
                     pending_outputs.append(state.to_generation_output())
-            #  Otherwise, the request is still prefilling, but the prefill has been split
-            elif state.status == RequestStatus.PREFILLING:
-                self.cache.mark_complete_blocks(state, future_state.complete_blocks)
 
         if pending_outputs:
             self.output_router.deliver_batch(pending_outputs)
@@ -822,18 +818,22 @@ class ContinuousBatchingManager:
             )
 
     def switch_to_cb_friendly_attn(self, model: ProtoPretrainedModel, auto_switch_to_flash: bool = True) -> None:
-        """Switch the attn implementation to one that is CB compatible. If auto_switch_to_flash is True, and the attn
-        implementation is SDPA or eager, also switch to flash if it is supported and available."""
+        """Switch the attn implementation of the text model to one that is CB compatible. If auto_switch_to_flash is
+        True, and the attn implementation is SDPA or eager, also switch to flash if it is supported and available."""
+        # Retrieve the text model and config: the rest is left untouched
+        text_config = model.config.get_text_config()
+        text_model = model if text_config is model.config else model.get_decoder()
         # The self._original_attn_impl is set only if the attn implementation is changed (makes this fn idempotent)
-        original_attn_impl = model.config._attn_implementation
+        original_attn_impl = text_config._attn_implementation
         target_implem = original_attn_impl
 
         # Check if flash attention is supported and available
+        flash_supported = text_model._supports_flash_attn
         is_flash = is_flash_attention_requested(requested_attention_implementation=target_implem)
         is_paged = target_implem == "paged|eager"
         # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
-        is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
-        if not is_flash and not is_paged and is_half_precision and model._supports_flash_attn and auto_switch_to_flash:
+        is_half_precision = text_model.dtype in (torch.float16, torch.bfloat16)
+        if not is_flash and not is_paged and flash_supported and is_half_precision and auto_switch_to_flash:
             # Try to use FA3, then FA2, then give up. Both regular package or kernels is fine.
             if is_flash_attn_3_available(kernels_fallback_ok=True):
                 version = 3
@@ -866,7 +866,7 @@ class ContinuousBatchingManager:
 
         # If the target implementation is different from the original, set it and save the original
         if target_implem != original_attn_impl:
-            model.set_attn_implementation(target_implem)
+            text_model.set_attn_implementation(target_implem)
             self._original_attn_impl = original_attn_impl
 
     def warmup(self) -> None:
@@ -944,9 +944,11 @@ class ContinuousBatchingManager:
             logger.info("Continuous batching manager will be kept for next session.")
             self.model._cached_continuous_batching_manager = self  # type: ignore
 
-        # Restore the original attention implementation
+        # Restore the original attention implementation (on the text model only, as it is the only one switched)
         if self._original_attn_impl is not None:
-            self.model.set_attn_implementation(self._original_attn_impl)
+            text_config = self.model.config.get_text_config()
+            text_model = self.model if text_config is self.model.config else self.model.get_decoder()
+            text_model.set_attn_implementation(self._original_attn_impl)
             self._original_attn_impl = None
 
         # In all cases, a little cleanup is good
@@ -1136,20 +1138,29 @@ class ContinuousBatchingManager:
             return None
 
     def __iter__(self):
-        """Iterate over results as they become available."""
-        while self._generation_thread is not None and self._generation_thread.is_alive():
+        """Iterate over results as they become available, until the generation thread has stopped and all of its
+        results have been retrieved."""
+        # Check the thread before the queue: once the thread is dead, all of its results are already in the queue
+        while self.is_running() or not self.output_router.output_queue.empty():
             result = self.get_result(timeout=0.1)
             if result is not None:
                 yield result
 
     def request_id_iter(self, request_id: str) -> Generator[GenerationOutput]:
-        """Iterate over results matching a specific request id (blocking).
-
-        Uses the shared output queue with requeue. For high-concurrency serving,
-        use :meth:`register_result_handler` instead.
+        """Iterate over results matching a specific request id (blocking). Uses the shared output queue with requeue.
+        For high-concurrency serving, use :meth:`register_result_handler` instead.
         """
-        while self._generation_thread is not None and self._generation_thread.is_alive():
+        # This loops until the generation thread dies or the request finishes
+        while self.is_running():
             result = self.get_result(request_id=request_id, timeout=0.1)
+            if result is not None:
+                yield result
+                if result.is_finished():
+                    return
+        # The thread is dead, so no new results will come and the queue size is fixed. Go through the queue only once:
+        # `get_result` requeues results of other requests, so looking for a request that isn't there could loop forever
+        for _ in range(self.output_router.output_queue.qsize()):
+            result = self.get_result(request_id=request_id, timeout=0)
             if result is not None:
                 yield result
                 if result.is_finished():

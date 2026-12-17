@@ -82,8 +82,6 @@
       title: Pipeline
     - local: pipeline_gradio
       title: Machine learning apps
-    - local: pipeline_webserver
-      title: Web server inference
     - local: add_new_pipeline
       title: Adding a new pipeline
     title: Pipeline API
@@ -1549,6 +1547,8 @@
         title: Molmo3
       - local: model_doc/musicflamingo
         title: MusicFlamingo
+      - local: model_doc/nemotron_parse
+        title: Nemotron-Parse
       - local: model_doc/neomme
         title: NeoMME
       - local: model_doc/nougat
