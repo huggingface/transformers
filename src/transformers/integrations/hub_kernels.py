@@ -564,8 +564,8 @@ def kernelize(
 
     with keep_accelerate_hooks(model):
         if used_kernel_config is not None:
-            inherit_mapping = not used_kernel_config.use_local_kernel and used_kernel_config.inherit_mapping
             mapping = used_kernel_config.create_compatible_mapping(used_device, used_mode)
+            inherit_mapping = not used_kernel_config.use_local_kernel and used_kernel_config.inherit_mapping
             with use_kernel_mapping(mapping, inherit_mapping=inherit_mapping):
                 _kernels_kernelize(model, device=used_device, mode=used_mode, use_fallback=KernelizeFallback.ALL)
         else:
