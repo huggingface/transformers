@@ -986,6 +986,49 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         saved = revert_weight_conversion(model, model.state_dict())
         self.assertTrue(compare_state_dicts(saved, checkpoint))
 
+    def test_revert_weight_conversion_rejects_partial_split_tensor(self):
+        """Reverting a one-to-many converter must not silently rebuild a partial tensor when
+        only some of the split pieces are passed to ``revert_weight_conversion``.
+        """
+
+        class _Attn(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q_proj = DummyParamModule((2, 4))
+                self.k_proj = DummyParamModule((2, 4))
+                self.v_proj = DummyParamModule((2, 4))
+
+        class _Root(PreTrainedModel):
+            base_model_prefix = ""
+
+            def __init__(self, config):
+                super().__init__(config)
+                self.attn = _Attn()
+                self.post_init()
+
+        model = _Root(PreTrainedConfig())
+        qkv = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+        converter = WeightConverter(
+            "attn.qkv_proj.weight",
+            ["attn.q_proj.weight", "attn.k_proj.weight", "attn.v_proj.weight"],
+            operations=[Chunk(dim=0)],
+        )
+        loading_info, _ = convert_and_load_state_dict_in_model(
+            model,
+            {"attn.qkv_proj.weight": qkv.clone()},
+            LoadStateDictConfig(weight_mapping=[converter]),
+        )
+        self.assertEqual(loading_info.missing_keys, set())
+        self.assertEqual(loading_info.conversion_errors, {})
+
+        state_dict = model.state_dict()
+        with self.assertRaisesRegex(ValueError, "missing tensor.*attn.k_proj.weight.*attn.v_proj.weight"):
+            revert_weight_conversion(model, {"attn.q_proj.weight": state_dict["attn.q_proj.weight"]})
+
+        # Passing every piece still reconstructs the original checkpoint tensor.
+        saved = revert_weight_conversion(model, state_dict)
+        self.assertTrue(compare_state_dicts(saved, {"attn.qkv_proj.weight": qkv}))
+
     def test_ernie4_5_vl_moe_conversion(self):
         model = DummyRoot(PreTrainedConfig(), add_extra_moe=True)
 

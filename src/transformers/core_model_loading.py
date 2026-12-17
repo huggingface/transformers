@@ -2077,6 +2077,20 @@ def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch
 
     new_state_dict = {}
     for first_param_name, reversed_converter in conversion_mapping.items():
+        # A reversed one-to-many converter merges several model tensors back into a single checkpoint tensor.
+        # If any of its source patterns received no tensor, converting would silently rebuild only part of the
+        # original tensor under the full checkpoint name, so fail explicitly instead.
+        if isinstance(reversed_converter, WeightConverter) and len(reversed_converter.source_patterns) > 1:
+            missing_patterns = [
+                pattern
+                for pattern in reversed_converter.source_patterns
+                if not reversed_converter.collected_tensors.get(pattern)
+            ]
+            if missing_patterns:
+                raise ValueError(
+                    f"Cannot revert the weight conversion for {first_param_name!r}: missing tensor(s) for "
+                    f"source pattern(s) {missing_patterns!r}. Pass all pieces of the split tensor together."
+                )
         # Apply the reverse converter
         realized_value = reversed_converter.convert(first_param_name, model=model, config=model.config)
         for target_name, param in realized_value.items():
