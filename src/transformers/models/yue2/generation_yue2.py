@@ -142,10 +142,14 @@ class YuE2ClassifierFreeGuidanceLogitsProcessor(UnbatchedClassifierFreeGuidanceL
         self.guidance_scale = guidance_scale
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
-        unconditional = self.get_unconditional_logits(input_ids)[:, -1].to(scores.device, scores.dtype)
+        unconditional = self.get_unconditional_logits(input_ids)[:, -1]
+        logits_dtype = unconditional.dtype
+        unconditional = unconditional.to(scores.device, scores.dtype)
         guidance_scale = self.guidance_scale[:, None].to(scores.device, scores.dtype)
         guided = unconditional + guidance_scale * (scores - unconditional)
-        return torch.where(guidance_scale == 1, scores, guided)
+        # `generate` upcasts the logits to float32, but the original guides in the dtype of the model: rounding back
+        # keeps its ties, e.g. two tokens only a bfloat16 step apart are equal, and the first one wins the argmax
+        return torch.where(guidance_scale == 1, scores, guided).to(logits_dtype)
 
 
 class YuE2GenerationMixin(GenerationMixin):
