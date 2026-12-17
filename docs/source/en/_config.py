@@ -12,3 +12,7 @@ black_avoid_patterns = {
     "{model_class}": "FakeModelClass",
     "{object_class}": "FakeObjectClass",
 }
+
+# Docstring coverage report (doc-builder `--coverage_report`): model classes document their usage example on
+# `forward`, so `*PreTrainedModel` base classes don't need one of their own.
+docstring_coverage = {"base_class_suffixes": ["PreTrainedModel"]}

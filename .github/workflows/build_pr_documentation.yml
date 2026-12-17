@@ -52,13 +52,14 @@ jobs:
   build:
     needs: check_links
     if: github.event_name == 'pull_request'
-    uses: huggingface/doc-builder/.github/workflows/build_pr_documentation.yml@d26805ec5ec7ff41528e68d4fccbafe495388713  # main
+    uses: huggingface/doc-builder/.github/workflows/build_pr_documentation.yml@c49e3adebffc6db303a92fd90ff7158106a1a23f  # main
     with:
       commit_sha: ${{ github.event.pull_request.head.sha }}
       pr_number: ${{ github.event.number }}
       package: transformers
       path_to_docs: transformers/docs/source/en/
       python_version: ${{ needs.check_links.outputs.python_version }}
+      coverage_report: true
 
   # Satisfy required check in merge queue without actually building docs
   skip_merge_queue:
