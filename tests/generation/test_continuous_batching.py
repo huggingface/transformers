@@ -38,6 +38,7 @@ from transformers import (
     CompileConfig,
     ContinuousBatchingConfig,
     DeepseekV3ForCausalLM,
+    DeepseekV32ForCausalLM,
     GenerationConfig,
     GenerationMixin,
     StaticCache,
@@ -96,6 +97,7 @@ from transformers.utils.generic import is_flash_attention_requested
 
 from ..distributed_testing_utils import run_distributed
 from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
+from ..models.deepseek_v32.test_modeling_deepseek_v32 import DeepseekV32ModelTester
 
 
 # Constants for tests
@@ -1052,6 +1054,13 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             generated = torch.tensor(output.generated_tokens, device=torch_device)
             expected = logprobs[len(output.prompt_ids) - 1 : -1].gather(-1, generated[:, None])[:, 0]
             torch.testing.assert_close(torch.tensor(output.logprobs, device=torch_device), expected, rtol=0, atol=1e-4)
+
+    def test_manager_rejects_unsupported_layer_types(self) -> None:
+        """Test that creating a manager for a model with layers CB cannot cache, here the DSA layers of DeepSeek-V3.2,
+        raises right away."""
+        model = DeepseekV32ForCausalLM(DeepseekV32ModelTester(self).get_config())
+        with self.assertRaisesRegex(ValueError, "indexed_attention"):
+            ContinuousBatchingManager(model, GenerationConfig(), ContinuousBatchingConfig())
 
     def test_output_router_deliver_to_queue(self):
         """Test that OutputRouter.deliver places outputs on the queue when no handler is registered."""
