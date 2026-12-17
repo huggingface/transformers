@@ -396,7 +396,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
 )
 
 # Models with incorrect tokenizer_class in their Hub tokenizer_config.json files.
-# These models will be forced to use TokenizersBackend.
+# AutoTokenizer ignores that class and uses the class registered for the model type, else TokenizersBackend.
 MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS: set[str] = {
     "arctic",
     "chatlm",
@@ -868,9 +868,9 @@ class AutoTokenizer:
             )
             return TokenizersBackend.from_pretrained(pretrained_model_name_or_path, *inputs, **kwargs)
 
-        # If the hub's tokenizer_class (in tokenizer.json) doesn't match the class registered for this model type,
-        # we trust the hub, unless the model type is in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS. If either class is generic
-        # (ex. TokenizersBackend), there's no specific class to enforce, so we just load tokenizer.json as-is.
+        # if there is a config, we can check that the tokenizer class != than model class.
+        # Use the config class if it's a specialized tokenizer, otherwise fall back to TokenizersBackend.
+        # Hub class should prioritize tokenizer_config.json or fallback to config.tokenizer_class.
         _hub_class = tokenizer_config_class or getattr(config, "tokenizer_class", None)
         if (
             tokenizer_auto_map is None
@@ -887,14 +887,16 @@ class AutoTokenizer:
                 "PythonBackend",
                 "PreTrainedTokenizerFast",
                 "MistralCommonBackend",
-            ) and _hub_class.removesuffix("Fast") not in ("TokenizersBackend", "PythonBackend", "PreTrainedTokenizer"):
+            ):
                 # If the hub class is known incorrect for this model type, use the registered class; otherwise trust the hub.
+                # A generic TokenizersBackend declaration is never incorrect: it loads tokenizer.json as-is.
                 class_name = (
                     registered_class_name
                     if (
                         config_model_type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
                         or config_model_name in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
                     )
+                    and _hub_class not in ("TokenizersBackend", "PreTrainedTokenizerFast")
                     else _hub_class
                 )
                 tokenizer_class = tokenizer_class_from_name(class_name)
