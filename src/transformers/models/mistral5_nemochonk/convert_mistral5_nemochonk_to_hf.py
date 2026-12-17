@@ -230,9 +230,7 @@ def inspect_checkpoint(repo_id, revision="main", index_file="consolidated.safete
     params_path = hf_hub_download(repo_id, "params.json", revision=revision)
     index = json.loads(Path(index_path).read_text(encoding="utf-8"))
     params = json.loads(Path(params_path).read_text(encoding="utf-8"))
-    weight_map = {
-        name: str(PurePosixPath(index_file).parent / shard) for name, shard in index["weight_map"].items()
-    }
+    weight_map = {name: str(PurePosixPath(index_file).parent / shard) for name, shard in index["weight_map"].items()}
     shards = sorted(set(weight_map.values()))
     tensors = []
     shard_info = []
@@ -306,8 +304,12 @@ def build_plan(config, layout):
         raise ValueError("Expected a Mistral5Nemochonk config")
     quant = config["quantization_config"]
     expected_quant = {
-        "quant_method": "fp8", "expert_dtype": "fp4", "scale_fmt": "ue8m0",
-        "weight_block_size": [1, 32], "activation_scheme": "dynamic", "dequantize": False,
+        "quant_method": "fp8",
+        "expert_dtype": "fp4",
+        "scale_fmt": "ue8m0",
+        "weight_block_size": [1, 32],
+        "activation_scheme": "dynamic",
+        "dequantize": False,
     }
     if any(quant.get(key) != value for key, value in expected_quant.items()):
         raise ValueError("Config must describe MXFP8 linears and MXFP4 experts")
@@ -318,9 +320,12 @@ def build_plan(config, layout):
     text = config["text_config"]
     vision = config["vision_config"]
     for key, expected in {
-        "hidden_size": params["dim"], "vocab_size": params["vocab_size"],
-        "intermediate_size": params["hidden_dim"], "num_attention_heads": params["n_heads"],
-        "num_key_value_heads": params["n_kv_heads"], "head_dim": params["head_dim"],
+        "hidden_size": params["dim"],
+        "vocab_size": params["vocab_size"],
+        "intermediate_size": params["hidden_dim"],
+        "num_attention_heads": params["n_heads"],
+        "num_key_value_heads": params["n_kv_heads"],
+        "head_dim": params["head_dim"],
         "moe_intermediate_size": params["moe"]["expert_hidden_dim"],
         "moe_latent_size": params["moe"]["expert_latent_dim"],
         "n_routed_experts": params["moe"]["num_experts"],
@@ -389,8 +394,13 @@ def build_plan(config, layout):
 
     def linear(source, target, out_features, in_features, quantized=False):
         sources = (source + ".weight", source + ".qscale_weight") if quantized else source + ".weight"
-        add(sources, target + ".weight", "fp8" if quantized else "copy",
-            shape=(out_features, in_features), dtype=torch.float8_e4m3fn if quantized else torch.bfloat16)
+        add(
+            sources,
+            target + ".weight",
+            "fp8" if quantized else "copy",
+            shape=(out_features, in_features),
+            dtype=torch.float8_e4m3fn if quantized else torch.bfloat16,
+        )
 
     def connection(source, target):
         for suffix, name, op in (
@@ -430,7 +440,7 @@ def build_plan(config, layout):
         if symbol not in "M*":
             raise ValueError(f"Unknown native layer type {symbol!r}")
         idx = len(layer_types)
-        next_symbol = pattern[native_idx + 1:native_idx + 2]
+        next_symbol = pattern[native_idx + 1 : native_idx + 2]
         mlp_type = {"E": "sparse", "-": "dense"}.get(next_symbol, "none")
         layer_types.append("linear_attention" if symbol == "M" else "indexed_attention")
         mlp_types.append(mlp_type)
@@ -442,10 +452,20 @@ def build_plan(config, layout):
         connection(src + ".attention_connection", dst + ".attn_hc")
         if symbol == "M":
             # Native Q/K/V rows already have [head, Householder, head_dim] order.
-            add([f"{native_attn}.w{x}.weight" for x in "qkv"], attn + ".in_proj_qkv.weight",
-                "concat", shape=(conv_dim, h), dtype=torch.bfloat16)
-            add([f"{native_attn}.{x}_conv1d.weight" for x in "qkv"], attn + ".conv1d.weight",
-                "conv", shape=(conv_dim, 1, conv), dtype=torch.bfloat16)
+            add(
+                [f"{native_attn}.w{x}.weight" for x in "qkv"],
+                attn + ".in_proj_qkv.weight",
+                "concat",
+                shape=(conv_dim, h),
+                dtype=torch.bfloat16,
+            )
+            add(
+                [f"{native_attn}.{x}_conv1d.weight" for x in "qkv"],
+                attn + ".conv1d.weight",
+                "conv",
+                shape=(conv_dim, 1, conv),
+                dtype=torch.bfloat16,
+            )
             for old, new, out_f, in_f in (
                 ("wo_gate", "in_proj_z", vdim, h),
                 ("w_beta", "in_proj_b", text["linear_num_value_heads"] * hh, h),
@@ -454,8 +474,7 @@ def build_plan(config, layout):
             ):
                 linear(f"{native_attn}.{old}", f"{attn}.{new}", out_f, in_f)
             for name in ("A_log", "dt_bias"):
-                add(f"{native_attn}.decay.{name}", f"{attn}.{name}", "float",
-                    shape=(text["linear_num_value_heads"],))
+                add(f"{native_attn}.decay.{name}", f"{attn}.{name}", "float", shape=(text["linear_num_value_heads"],))
             add(native_attn + ".o_norm.weight", attn + ".norm.weight", shape=(vdim,))
         else:
             for x, out_f, in_f in (("q", qattn, h), ("k", kvattn, h), ("v", kvattn, h), ("o", h, qattn)):
@@ -495,10 +514,13 @@ def build_plan(config, layout):
             for old, new, out_f, in_f in (("w1", "up_proj", expert_i, latent), ("w2", "down_proj", latent, expert_i)):
                 prefix = f"{mlp}.experts.{new}"
                 # Stack in numerical expert order, not lexicographic checkpoint order.
-                add([f"{ffn}.experts.{e}.{old}.weight" for e in range(n)], prefix, "fp4",
-                    shape=(n, out_f, in_f // 2))
-                add([f"{ffn}.experts.{e}.{old}.weight_scale" for e in range(n)], prefix + "_scale_inv", "fp4_scale",
-                    shape=(n, out_f, in_f // 32))
+                add([f"{ffn}.experts.{e}.{old}.weight" for e in range(n)], prefix, "fp4", shape=(n, out_f, in_f // 2))
+                add(
+                    [f"{ffn}.experts.{e}.{old}.weight_scale" for e in range(n)],
+                    prefix + "_scale_inv",
+                    "fp4_scale",
+                    shape=(n, out_f, in_f // 32),
+                )
 
     if layer_types != text["layer_types"] or mlp_types != text["mlp_layer_types"]:
         raise ValueError("Converted config layer schedules do not match native checkpoint")
@@ -510,8 +532,11 @@ def build_plan(config, layout):
     projector = "model.multi_modal_projector."
     vh = vision["hidden_size"]
     vi = vision["intermediate_size"]
-    add("vision_encoder.patch_conv.weight", tower + "patch_conv.weight",
-        shape=(vh, vision["num_channels"], vision["patch_size"], vision["patch_size"]))
+    add(
+        "vision_encoder.patch_conv.weight",
+        tower + "patch_conv.weight",
+        shape=(vh, vision["num_channels"], vision["patch_size"], vision["patch_size"]),
+    )
     add("vision_encoder.ln_pre.weight", tower + "ln_pre.weight", shape=(vh,))
     for idx in range(vision["num_hidden_layers"]):
         src = f"vision_encoder.transformer.layers.{idx}"
@@ -519,21 +544,36 @@ def build_plan(config, layout):
         for name in ("attention_norm", "ffn_norm"):
             add(f"{src}.{name}.weight", f"{dst}.{name}.weight", shape=(vh,))
         for x in "qkvo":
-            add(f"{src}.attention.w{x}.weight", f"{dst}.attention.{x}_proj.weight",
-                "vision_rope" if x in "qk" else "copy", shape=(vh, vh))
-        for old, new, out_f, in_f in (("w1", "gate_proj", vi, vh), ("w2", "down_proj", vh, vi), ("w3", "up_proj", vi, vh)):
+            add(
+                f"{src}.attention.w{x}.weight",
+                f"{dst}.attention.{x}_proj.weight",
+                "vision_rope" if x in "qk" else "copy",
+                shape=(vh, vh),
+            )
+        for old, new, out_f, in_f in (
+            ("w1", "gate_proj", vi, vh),
+            ("w2", "down_proj", vh, vi),
+            ("w3", "up_proj", vi, vh),
+        ):
             linear(f"{src}.feed_forward.{old}", f"{dst}.feed_forward.{new}", out_f, in_f)
     add("pre_mm_projector_norm.weight", projector + "norm.weight", shape=(vh,))
-    add("patch_merger.merging_layer.weight", projector + "patch_merger.merging_layer.weight",
-        shape=(vh, vh * config["spatial_merge_size"] ** 2))
+    add(
+        "patch_merger.merging_layer.weight",
+        projector + "patch_merger.merging_layer.weight",
+        shape=(vh, vh * config["spatial_merge_size"] ** 2),
+    )
     linear("vision_language_adapter.w_in", projector + "linear_1", h, vh)
     linear("vision_language_adapter.w_out", projector + "linear_2", h, h)
 
     ignored = {name for name in metadata if name.startswith("mtp_")}
     unknown = set(metadata) - consumed - ignored
     if unknown or consumed - set(metadata) or consumed & ignored:
-        raise ValueError(f"Unmapped or invalid source keys: {sorted(unknown | (consumed - set(metadata)) | (consumed & ignored))[:20]}")
-    print(f"Mapped {len(consumed):,} native tensors (including 8 discarded indexer scales); omitted {len(ignored):,} MTP tensors")
+        raise ValueError(
+            f"Unmapped or invalid source keys: {sorted(unknown | (consumed - set(metadata)) | (consumed & ignored))[:20]}"
+        )
+    print(
+        f"Mapped {len(consumed):,} native tensors (including 8 discarded indexer scales); omitted {len(ignored):,} MTP tensors"
+    )
     print(f"Target: {len(targets):,} tensors, {sum(x.nbytes for x in plan) / 1e9:.2f} GB")
     print("Operations:", dict(Counter(x.operation for x in plan)))
     return plan, metadata
@@ -564,12 +604,14 @@ def check_model(config_dir, plan):
     print(f"Meta model logical key/shape check passed: {len(logical)} tensors")
     quant = read_json(config_dir / "config.json")["quantization_config"]
     expected_linears = {
-        name for name, module in model.named_modules()
+        name
+        for name, module in model.named_modules()
         if type(module) is torch.nn.Linear and should_convert_module(name, quant["modules_to_not_convert"])
     }
     planned_linears = {item.targets[0].removesuffix(".weight") for item in plan if item.operation == "fp8"}
     expected_experts = {
-        name for name, module in model.named_modules()
+        name
+        for name, module in model.named_modules()
         if name.endswith(".experts") and should_convert_module(name, quant["modules_to_not_convert"])
     }
     planned_experts = {item.targets[0].rsplit(".", 1)[0] for item in plan if item.operation == "fp4"}
@@ -578,7 +620,9 @@ def check_model(config_dir, plan):
             f"Quantization scope mismatch: linears={sorted(expected_linears ^ planned_linears)}, "
             f"experts={sorted(expected_experts ^ planned_experts)}"
         )
-    print(f"Quantization scope check passed: {len(planned_linears)} FP8 linears, {len(planned_experts)} FP4 expert modules")
+    print(
+        f"Quantization scope check passed: {len(planned_linears)} FP8 linears, {len(planned_experts)} FP4 expert modules"
+    )
 
 
 def quantize_mxfp8(weight, scale, device):
@@ -665,15 +709,23 @@ def convert(config_dir, output_dir, layout_path, device, max_shard_size, dry_run
         raise ValueError("Hub index differs from the supplied layout")
     source_files = sorted({item["file"] for item in metadata.values()})
     print(f"Downloading {len(source_files)} native shards from {layout['revision']}", flush=True)
-    source_dir = Path(snapshot_download(repo_id=layout["repo_id"], revision=layout["revision"], allow_patterns=source_files))
+    source_dir = Path(
+        snapshot_download(repo_id=layout["repo_id"], revision=layout["revision"], allow_patterns=source_files)
+    )
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(output_dir.parent).free < sum(x.nbytes for x in plan):
         raise OSError("Insufficient space for converted weights")
     output_map = {}
-    with tempfile.TemporaryDirectory(prefix=".nemochonk-conversion-", dir=output_dir.parent) as temp, ExitStack() as stack:
+    with (
+        tempfile.TemporaryDirectory(prefix=".nemochonk-conversion-", dir=output_dir.parent) as temp,
+        ExitStack() as stack,
+    ):
         staging = Path(temp) / "converted"
         staging.mkdir()
-        handles = {name: stack.enter_context(safe_open(source_dir / name, framework="pt", device="cpu")) for name in source_files}
+        handles = {
+            name: stack.enter_context(safe_open(source_dir / name, framework="pt", device="cpu"))
+            for name in source_files
+        }
 
         def read(name):
             record = metadata[name]
@@ -713,7 +765,10 @@ def convert(config_dir, output_dir, layout_path, device, max_shard_size, dry_run
                     view = handle.get_slice(key)
                     if tuple(view.get_shape()) != shape or view.get_dtype() != OUTPUT_DTYPES[dtype]:
                         raise ValueError(f"Saved tensor header differs: {key}")
-        index = {"metadata": {"total_size": sum(x.nbytes for x in plan)}, "weight_map": dict(sorted(output_map.items()))}
+        index = {
+            "metadata": {"total_size": sum(x.nbytes for x in plan)},
+            "weight_map": dict(sorted(output_map.items())),
+        }
         (staging / "model.safetensors.index.json").write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
         shutil.copyfile(config_dir / "config.json", staging / "config.json")
         staging.rename(output_dir)
@@ -730,8 +785,12 @@ def main():
     parser.add_argument("--device", default="auto", help="Device for FP8 conversion only; auto, cpu or cuda:N")
     parser.add_argument("--max-shard-size-gb", type=float, default=4.0)
     parser.add_argument("--cpu-threads", type=int, default=4, help="Threads for CPU expert stacking and serialization")
-    parser.add_argument("--dry-run", action="store_true", help="Convert config and validate plan without downloading weights")
-    parser.add_argument("--check-model", action="store_true", help="Check logical target shapes against the installed model on meta")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Convert config and validate plan without downloading weights"
+    )
+    parser.add_argument(
+        "--check-model", action="store_true", help="Check logical target shapes against the installed model on meta"
+    )
     parser.add_argument("--config-only", action="store_true", help="Convert only the configuration")
     args = parser.parse_args()
     if args.max_shard_size_gb <= 0 or args.cpu_threads <= 0:

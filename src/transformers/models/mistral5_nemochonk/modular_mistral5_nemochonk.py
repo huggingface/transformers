@@ -732,7 +732,7 @@ class Mistral5NemochonkPreTrainedModel(Mistral3PreTrainedModel):
             init.constant_(module.hc_pre, 0.5)
 
 
-class Mistral5NemochonkTextPreTrainedModel(Mistral5NemochonkPreTrainedModel):
+class Mistral5NemochonkTextModel(HYV4Model, Mistral5NemochonkPreTrainedModel):
     config: Mistral5NemochonkTextConfig
     input_modalities = "text"
     _can_record_outputs = {
@@ -741,8 +741,6 @@ class Mistral5NemochonkTextPreTrainedModel(Mistral5NemochonkPreTrainedModel):
         "router_logits": OutputRecorder(Mistral5NemochonkTextTopKRouter, index=0),
     }
 
-
-class Mistral5NemochonkTextModel(HYV4Model):
     def __init__(self, config: Mistral5NemochonkTextConfig):
         super().__init__(config)
         del self.rotary_emb
@@ -807,7 +805,9 @@ class Mistral5NemochonkModel(Mistral3Model):
     pass
 
 
-class Mistral5NemochonkForCausalLM(HYV4ForCausalLM):
+class Mistral5NemochonkForCausalLM(HYV4ForCausalLM, Mistral5NemochonkPreTrainedModel):
+    config: Mistral5NemochonkTextConfig
+    input_modalities = "text"
     _keep_in_fp32_modules_strict = [
         "A_log",
         "dt_bias",

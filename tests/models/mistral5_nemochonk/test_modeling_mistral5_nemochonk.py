@@ -11,466 +11,313 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Testing suite for the PyTorch GotOcr2 model."""
+"""Testing suite for the PyTorch Mistral5Nemochonk model."""
 
+import copy
 import unittest
 
-import accelerate
-import pytest
+from transformers import Mistral5NemochonkConfig, Mistral5NemochonkTextConfig, is_torch_available
+from transformers.testing_utils import require_torch, torch_device
 
-from transformers import (
-    AutoProcessor,
-    Mistral5NemochonkConfig,
-    is_torch_available,
-)
-from transformers.testing_utils import (
-    Expectations,
-    cleanup,
-    require_deterministic_for_xpu,
-    require_torch,
-    require_torch_accelerator,
-    slow,
-    torch_device,
-)
-
-from ..._helpers import floats_tensor, ids_tensor
-from ...generation.test_utils import GenerationTesterMixin
-from ...model_tester_config import ModelTesterConfigMixin
-from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin
-from ...test_pipeline_mixin import PipelineTesterMixin
-from ...test_processing_common import url_to_local_path
+from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...unittest_compat import UnittestCompatMixin
+from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
 if is_torch_available():
     import torch
 
     from transformers import (
+        Mistral5NemochonkForCausalLM,
         Mistral5NemochonkForConditionalGeneration,
         Mistral5NemochonkModel,
+        Mistral5NemochonkTextModel,
     )
 
 
-class Mistral5NemochonkVisionText2TextModelTester(ModelTesterConfigMixin):
-    defaults = {}
+class Mistral5NemochonkTextModelTester(CausalLMModelTester):
+    config_class = Mistral5NemochonkTextConfig
+    base_model_class = Mistral5NemochonkTextModel
+    causal_lm_class = Mistral5NemochonkForCausalLM
 
     small_config_overrides = {
-        "batch_size": 3,
-        "seq_length": 7,
-        "image_seq_length": 4,
-        "vision_feature_layer": -1,
-        "ignore_index": -100,
-        "image_token_index": 1,
-        "num_channels": 3,
-        "image_size": 30,
-        "model_type": "mistral3",
-        "is_training": True,
-        "text_config": {
-            "model_type": "mistral",
-            "vocab_size": 99,
-            "attention_dropout": 0.0,
-            "hidden_act": "silu",
-            "hidden_size": 32,
-            "initializer_range": 0.02,
-            "intermediate_size": 37,
-            "max_position_embeddings": 512,
-            "num_attention_heads": 4,
-            "num_hidden_layers": 2,
-            "num_key_value_heads": 2,
-            "rms_norm_eps": 1e-05,
-            "rope_theta": 1000000000.0,
-            "sliding_window": None,
-            "bos_token_id": 2,
-            "eos_token_id": 3,
-            "pad_token_id": 4,
-        },
-        "vision_config": {
-            "model_type": "pixtral",
-            "hidden_size": 32,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 4,
-            "intermediate_size": 37,
-            "image_size": 30,
-            "patch_size": 6,
-            "num_channels": 3,
-            "hidden_act": "gelu",
-        },
+        "batch_size": 2,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 8,
+        "hidden_act": "silu",
+
+        "layer_types": ["linear_attention", "linear_attention", "indexed_attention"],
+        "mlp_layer_types": ["dense", "none", "sparse"],
+
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 2,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "linear_num_householder": 3,
+
+        "index_n_heads": 2,
+        "index_head_dim": 16,
+        "index_topk": 4,
+
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 32,
+        "moe_latent_size": 16,
+        "mlp_hidden_act": "relu2_softcap",
+        "mlp_softcap": 16.0,
+
+        "hc_mult": 3,
     }
 
-    @classmethod
-    def get_small_config_defaults(cls, **kwargs):
-        values = super().get_small_config_defaults(**kwargs)
-        values["bos_token_id"] = values["text_config"]["bos_token_id"]
-        values["eos_token_id"] = values["text_config"]["eos_token_id"]
-        values["pad_token_id"] = values["text_config"]["pad_token_id"]
-        values["seq_length"] = values["seq_length"] + values["image_seq_length"]
-        values["num_hidden_layers"] = values["text_config"]["num_hidden_layers"]
-        values["vocab_size"] = values["text_config"]["vocab_size"]
-        values["hidden_size"] = values["text_config"]["hidden_size"]
-        values["num_attention_heads"] = values["text_config"]["num_attention_heads"]
-        return values
 
-    def __init__(self, parent, **kwargs):
-        self.parent = parent
-        for key, value in self.get_small_config_defaults(**kwargs).items():
-            setattr(self, key, value)
+class Mistral5NemochonkVisionText2TextModelTester(VLMModelTester):
+    config_class = Mistral5NemochonkConfig
+    base_model_class = Mistral5NemochonkModel
+    conditional_generation_class = Mistral5NemochonkForConditionalGeneration
 
-    def get_config(self):
-        return Mistral5NemochonkConfig(
-            text_config=self.text_config,
-            vision_config=self.vision_config,
-            model_type=self.model_type,
-            bos_token_id=self.bos_token_id,
-            eos_token_id=self.eos_token_id,
-            pad_token_id=self.pad_token_id,
-            image_token_index=self.image_token_index,
-            image_seq_length=self.image_seq_length,
-            vision_feature_layer=self.vision_feature_layer,
-        )
+    small_config_overrides = {
+        "batch_size": 2,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 3,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 8,
+        "hidden_act": "silu",
 
-    def prepare_config_and_inputs(self):
-        config = self.get_config()
-        pixel_values = floats_tensor([self.batch_size, self.num_channels, self.image_size, self.image_size])
+        "layer_types": ["linear_attention", "linear_attention", "indexed_attention"],
+        "mlp_layer_types": ["dense", "none", "sparse"],
 
-        return config, pixel_values
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 2,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "linear_num_householder": 3,
 
-    def prepare_config_and_inputs_for_common(self):
-        config_and_inputs = self.prepare_config_and_inputs()
-        config, pixel_values = config_and_inputs
-        input_ids = ids_tensor([self.batch_size, self.seq_length], self.vocab_size)
-        attention_mask = torch.ones(input_ids.shape, dtype=torch.long, device=torch_device)
-        image_sizes = torch.tensor(
-            [[self.image_size, self.image_size]] * self.batch_size, dtype=torch.long, device=torch_device
-        )
+        "index_n_heads": 2,
+        "index_head_dim": 16,
+        "index_topk": 4,
 
-        # input_ids[:, -1] = self.pad_token_id
-        input_ids[input_ids == self.image_token_index] = self.pad_token_id
-        input_ids[:, : self.image_seq_length] = self.image_token_index
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 32,
+        "moe_latent_size": 16,
+        "mlp_hidden_act": "relu2_softcap",
+        "mlp_softcap": 16.0,
 
-        inputs_dict = {
-            "pixel_values": pixel_values,
-            "input_ids": input_ids,
-            "attention_mask": attention_mask,
-            "image_sizes": image_sizes,
+        "hc_mult": 3,
+
+        "image_token_index": 3,
+        "image_token_id": 3,
+        "image_size": 16,
+        "patch_size": 4,
+        "spatial_merge_size": 2,
+        "num_image_tokens": 4,
+        "projector_hidden_act": "gelu_pytorch_tanh",
+
+        "vision_hidden_size": 32,
+        "vision_intermediate_size": 64,
+        "vision_num_attention_heads": 4,
+        "vision_num_hidden_layers": 2,
+        "vision_hidden_act": "gelu",
+    }
+
+    def get_additional_inputs(self, config, input_ids, modality_inputs, batch_size: int | None = None):
+        """Override to provide the original image sizes required by Pixtral."""
+        batch_size = batch_size if batch_size is not None else self.batch_size
+        return {
+            "image_sizes": torch.tensor([[self.image_size, self.image_size]] * batch_size, device=torch_device),
         }
-        return config, inputs_dict
 
 
 @require_torch
-class Mistral5NemochonkModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
+class Mistral5NemochonkTextModelTest(CausalLMModelTest, UnittestCompatMixin):
+    model_tester_class = Mistral5NemochonkTextModelTester
+
+    is_compression_based = True
+    test_all_params_have_gradient = False
+    model_split_percents = [0.5, 0.9]
+
+    def _get_conv_state_shape(self, batch_size, config):
+        """Override to account for the Householder-expanded GDP convolution state."""
+        key_dim = config.linear_num_key_heads * config.linear_key_head_dim
+        value_dim = config.linear_num_value_heads * config.linear_value_head_dim
+        conv_dim = key_dim + config.linear_num_householder * (key_dim + value_dim)
+        return (batch_size, conv_dim, config.linear_conv_kernel_dim)
+
+    def _get_recurrent_state_shape(self, batch_size, config):
+        """Override to account for the GDP recurrent state dimensions."""
+        return (batch_size, config.linear_num_value_heads, config.linear_key_head_dim, config.linear_value_head_dim)
+
+    def _check_hidden_states_for_generate(
+        self, batch_size, hidden_states, prompt_length, output_length, config, use_cache=False
+    ):
+        """Override to account for the hyper-connection streams and collapsed final state."""
+        config = config.get_text_config()
+        self.assertIsInstance(hidden_states, tuple)
+        self.assertEqual(len(hidden_states), output_length - prompt_length)
+
+        for step, states in enumerate(hidden_states):
+            seq_len = 1 if use_cache and step > 0 else prompt_length + step
+            self.assertIsInstance(states, tuple)
+            self.assertEqual(len(states), config.num_hidden_layers + 1)
+
+            stream_shape = (batch_size, seq_len, config.hc_mult, config.hidden_size)
+            final_shape = (batch_size, seq_len, config.hidden_size)
+            self.assertListEqual(
+                [state.shape for state in states], [stream_shape] * config.num_hidden_layers + [final_shape]
+            )
+
+    def test_hidden_states_output(self):
+        """Override to account for the hyper-connection streams and collapsed final state."""
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        text_config = config.get_text_config()
+        batch_size, seq_len = inputs["input_ids"].shape
+
+        for model_class in self.all_model_classes:
+            for from_config in (False, True):
+                model_config = copy.deepcopy(config)
+                model_config.output_hidden_states = from_config
+                model_config.get_text_config().output_hidden_states = from_config
+                model = model_class(model_config).to(torch_device).eval()
+                kwargs = {} if from_config else {"output_hidden_states": True}
+
+                with torch.no_grad():
+                    outputs = model(**self._prepare_for_class(inputs, model_class), **kwargs)
+
+                states = outputs.hidden_states
+                self.assertIsInstance(states, tuple)
+                self.assertEqual(len(states), text_config.num_hidden_layers + 1)
+                for state in states[:-1]:
+                    self.assertEqual(state.shape, (batch_size, seq_len, text_config.hc_mult, text_config.hidden_size))
+                self.assertEqual(states[-1].shape, (batch_size, seq_len, text_config.hidden_size))
+
+    def test_attention_outputs(self):
+        """Override because only indexed attention layers return attention weights."""
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        text_config = config.get_text_config()
+        batch_size, seq_len = inputs["input_ids"].shape
+        inputs["attention_mask"] = torch.ones_like(inputs["input_ids"])
+        num_indexed_layers = text_config.layer_types.count("indexed_attention")
+
+        for model_class in self.all_model_classes:
+            for from_config in (False, True):
+                model_config = copy.deepcopy(config)
+                model_config.output_attentions = from_config
+                model_config.get_text_config().output_attentions = from_config
+                model = model_class._from_config(model_config, attn_implementation="eager").to(torch_device).eval()
+                kwargs = {} if from_config else {"output_attentions": True}
+
+                with torch.no_grad():
+                    outputs = model(**self._prepare_for_class(inputs, model_class), **kwargs)
+
+                self.assertEqual(len(outputs.attentions), num_indexed_layers)
+                for attention in outputs.attentions:
+                    self.assertEqual(
+                        attention.shape, (batch_size, text_config.num_attention_heads, seq_len, seq_len)
+                    )
+                    self.assertTrue(torch.isfinite(attention).all())
+                    self.assertEqual(torch.count_nonzero(attention.triu(diagonal=1)).item(), 0)
+                    self.assertTrue((torch.count_nonzero(attention, dim=-1) <= text_config.index_topk).all())
+
+
+@require_torch
+class Mistral5NemochonkModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = Mistral5NemochonkVisionText2TextModelTester
 
-    all_model_classes = (
-        (
-            Mistral5NemochonkModel,
-            Mistral5NemochonkForConditionalGeneration,
-        )
-        if is_torch_available()
-        else ()
-    )
-    all_generative_model_classes = (Mistral5NemochonkForConditionalGeneration,) if is_torch_available() else ()
-    pipeline_model_mapping = (
-        {
-            "image-text-to-text": Mistral5NemochonkForConditionalGeneration,
-        }
-        if is_torch_available()
-        else {}
-    )
-    # Mistral5Nemochonk merges batch_size and num_patches in index 1, with index 0 hardcoded to 1
+    # Pixtral packs image patches into a single sequence, not a batch of sequences.
     skip_test_image_features_output_shape = True
-    _is_composite = True
 
-    def setUp(self):
-        self.model_tester = Mistral5NemochonkVisionText2TextModelTester(self)
-        self.config_tester = ConfigTester(self, config_class=Mistral5NemochonkConfig, has_text_modality=False)
+    is_compression_based = True
+    test_all_params_have_gradient = False
+    model_split_percents = [0.5, 0.9]
 
-    def test_config(self):
-        # overwritten from `tests/test_configuration_common.py::ConfigTester` after #36077
-        # TODO: avoid overwritten once there is a better fix for #36077
-        def check_config_can_be_init_without_params():
-            config = self.config_tester.config_class()
-            self.config_tester.parent.assertIsNotNone(config)
+    def _get_conv_state_shape(self, batch_size, config):
+        """Override to account for the Householder-expanded GDP convolution state."""
+        key_dim = config.linear_num_key_heads * config.linear_key_head_dim
+        value_dim = config.linear_num_value_heads * config.linear_value_head_dim
+        conv_dim = key_dim + config.linear_num_householder * (key_dim + value_dim)
+        return (batch_size, conv_dim, config.linear_conv_kernel_dim)
 
-        self.config_tester.check_config_can_be_init_without_params = check_config_can_be_init_without_params
-        self.config_tester.run_common_tests()
+    def _get_recurrent_state_shape(self, batch_size, config):
+        """Override to account for the GDP recurrent state dimensions."""
+        return (batch_size, config.linear_num_value_heads, config.linear_key_head_dim, config.linear_value_head_dim)
 
-    @unittest.skip(reason="Compile not yet supported because in LLava models")
-    @pytest.mark.torch_compile_test
-    def test_sdpa_can_compile_dynamic(self):
-        pass
+    def _check_hidden_states_for_generate(
+        self, batch_size, hidden_states, prompt_length, output_length, config, use_cache=False
+    ):
+        """Override to account for the hyper-connection streams and collapsed final state."""
+        config = config.get_text_config()
+        self.assertIsInstance(hidden_states, tuple)
+        self.assertEqual(len(hidden_states), output_length - prompt_length)
 
-    @unittest.skip("FlashAttention only support fp16 and bf16 data type")
-    def test_flash_attn_2_fp32_ln(self):
-        pass
+        for step, states in enumerate(hidden_states):
+            seq_len = 1 if use_cache and step > 0 else prompt_length + step
+            self.assertIsInstance(states, tuple)
+            self.assertEqual(len(states), config.num_hidden_layers + 1)
 
-    @unittest.skip("Pixtral does not support attention interfaces.")
-    def test_eager_matches_fa2_generate(self):
-        pass
-
-    @unittest.skip("Pixtral does not support attention interfaces.")
-    def test_eager_matches_sdpa_generate(self):
-        pass
-
-    @unittest.skip("Pixtral does not support attention interfaces.")
-    def test_flash_attn_2_from_config(self):
-        pass
-
-    @unittest.skip("Pixtral does not support attention interfaces.")
-    def test_flash_attn_2_inference_equivalence(self):
-        pass
-
-    @unittest.skip("Pixtral does not support attention interfaces.")
-    def test_flash_attn_2_inference_equivalence_right_padding(self):
-        pass
-
-    @unittest.skip("Pixtral does not support attention interfaces.")
-    def test_sdpa_can_dispatch_on_flash(self):
-        pass
-
-    @unittest.skip("Pixtral does not support attention interfaces.")
-    def test_flex_attention_with_grads(self):
-        pass
-
-    @unittest.skip("Pixtral backbone already overrides this test, no need to test again.")
-    def test_vision_axial_rope(self):
-        pass
-
-
-@slow
-@require_torch_accelerator
-class Mistral5NemochonkIntegrationTest(unittest.TestCase):
-    def setUp(self):
-        cleanup(torch_device, gc_collect=True)
-        self.model_checkpoint = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
-        self.model = Mistral5NemochonkForConditionalGeneration.from_pretrained(
-            self.model_checkpoint, dtype=torch.bfloat16
-        )
-        accelerate.cpu_offload(self.model, execution_device=torch_device)
-
-    def tearDown(self):
-        cleanup(torch_device, gc_collect=True)
-
-    def test_mistral3_integration_generate_text_only(self):
-        processor = AutoProcessor.from_pretrained(self.model_checkpoint)
-        processor.chat_template = processor.chat_template.replace('strftime_now("%Y-%m-%d")', '"2025-06-20"')
-
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Write a haiku"},
-                ],
-            }
-        ]
-
-        inputs = processor.apply_chat_template(
-            messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
-        ).to(torch_device, dtype=torch.bfloat16)
-
-        with torch.no_grad():
-            generate_ids = self.model.generate(**inputs, max_new_tokens=200, do_sample=False)
-            decoded_output = processor.decode(
-                generate_ids[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True
-            )
-        expected_outputs = Expectations(
-            {
-                ("xpu", 3): "Sure, here is a haiku for you:\n\nWhispers of the breeze,\nCherry blossoms softly fall,\nSpring's gentle embrace.",
-                ("cuda", 8): "Sure, here is a haiku for you:\n\nWhispers of the breeze,\nCherry blossoms softly fall,\nSpring's gentle embrace.",
-                ("tpu", None): "Sure, here is a haiku for you:\n\nWhispers of the breeze,\nCherry blossoms softly fall,\nSpring's gentle embrace.",
-            }
-        )  # fmt: skip
-        expected_output = expected_outputs.get_expectation()
-        self.assertEqual(decoded_output, expected_output)
-
-    @require_deterministic_for_xpu
-    def test_mistral3_integration_generate(self):
-        processor = AutoProcessor.from_pretrained(self.model_checkpoint)
-        processor.chat_template = processor.chat_template.replace('strftime_now("%Y-%m-%d")', '"2025-06-20"')
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "url": url_to_local_path(
-                            "https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000039769.jpg"
-                        ),
-                    },
-                    {"type": "text", "text": "Describe this image"},
-                ],
-            }
-        ]
-
-        inputs = processor.apply_chat_template(
-            messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
-        ).to(torch_device, dtype=torch.bfloat16)
-        with torch.no_grad():
-            generate_ids = self.model.generate(**inputs, max_new_tokens=20, do_sample=False)
-            decoded_output = processor.decode(
-                generate_ids[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True
+            stream_shape = (batch_size, seq_len, config.hc_mult, config.hidden_size)
+            final_shape = (batch_size, seq_len, config.hidden_size)
+            self.assertListEqual(
+                [state.shape for state in states], [stream_shape] * config.num_hidden_layers + [final_shape]
             )
 
-        expected_outputs = Expectations(
-            {
-                ("xpu", 3): "The image features two tabby cats lying on a pink surface, which appears to be a cushion or",
-                ("cuda", (8, 6)): "The image features two cats lying on a pink surface, which appears to be a couch or cushion.",
-                ("rocm", (9, 4)): "The image features two cats lying on a pink surface, which appears to be a couch or a bed",
-                ("rocm", (9, 5)): "The image features two tabby cats lying on a pink surface, which appears to be a cushion or",
-                ("tpu", None): 'The image features two cats lying on a pink surface, which appears to be a cushion or a piece',
-            }
-        )  # fmt: skip
-        expected_output = expected_outputs.get_expectation()
-        self.assertEqual(decoded_output, expected_output)
+    def test_hidden_states_output(self):
+        """Override to account for the hyper-connection streams and collapsed final state."""
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        text_config = config.get_text_config()
+        batch_size, seq_len = inputs["input_ids"].shape
 
-    @require_deterministic_for_xpu
-    def test_mistral3_integration_batched_generate(self):
-        processor = AutoProcessor.from_pretrained(self.model_checkpoint)
-        processor.tokenizer.padding_side = "left"
-        processor.chat_template = processor.chat_template.replace('strftime_now("%Y-%m-%d")', '"2025-06-20"')
-        messages = [
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "url": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/llava_view.jpg",
-                        },
-                        {"type": "text", "text": "Write a haiku for this image"},
-                    ],
-                },
-            ],
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "url": url_to_local_path(
-                                "https://huggingface.co/datasets/hf-internal-testing/fixtures_image_utils/resolve/main/australia.jpg"
-                            ),
-                        },
-                        {"type": "text", "text": "Describe this image"},
-                    ],
-                },
-            ],
-        ]
+        for model_class in self.all_model_classes:
+            for from_config in (False, True):
+                model_config = copy.deepcopy(config)
+                model_config.output_hidden_states = from_config
+                model_config.get_text_config().output_hidden_states = from_config
+                model = model_class(model_config).to(torch_device).eval()
+                kwargs = {} if from_config else {"output_hidden_states": True}
 
-        inputs = processor.apply_chat_template(
-            messages, padding=True, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
-        ).to(torch_device, dtype=torch.bfloat16)
+                with torch.no_grad():
+                    outputs = model(**self._prepare_for_class(inputs, model_class), **kwargs)
 
-        output = self.model.generate(**inputs, do_sample=False, max_new_tokens=25)
+                states = outputs.hidden_states
+                self.assertIsInstance(states, tuple)
+                self.assertEqual(len(states), text_config.num_hidden_layers + 1)
+                for state in states[:-1]:
+                    self.assertEqual(state.shape, (batch_size, seq_len, text_config.hc_mult, text_config.hidden_size))
+                self.assertEqual(states[-1].shape, (batch_size, seq_len, text_config.hidden_size))
 
-        gen_tokens = output[:, inputs["input_ids"].shape[1] :]
+    def test_attention_outputs(self):
+        """Override because only indexed attention layers return attention weights."""
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        text_config = config.get_text_config()
+        batch_size, seq_len = inputs["input_ids"].shape
+        inputs["attention_mask"] = torch.ones_like(inputs["input_ids"])
+        num_indexed_layers = text_config.layer_types.count("indexed_attention")
 
-        # Check first output
-        decoded_output = processor.decode(gen_tokens[0], skip_special_tokens=True)
+        for model_class in self.all_model_classes:
+            for from_config in (False, True):
+                model_config = copy.deepcopy(config)
+                model_config.output_attentions = from_config
+                model_config.get_text_config().output_attentions = from_config
+                model = model_class._from_config(model_config, attn_implementation="eager").to(torch_device).eval()
+                kwargs = {} if from_config else {"output_attentions": True}
 
-        expected_outputs = Expectations(
-            {
-                (None, None): 'Sure, here is a haiku inspired by the image:\n\nSilent waters stretch,\nMountains stand in quiet grace,\nPe',
-            }
-        )  # fmt: skip
-        expected_output = expected_outputs.get_expectation()
-        self.assertEqual(
-            decoded_output,
-            expected_output,
-            f"Decoded output: {decoded_output}\nExpected output: {expected_output}",
-        )
+                with torch.no_grad():
+                    outputs = model(**self._prepare_for_class(inputs, model_class), **kwargs)
 
-        # Check second output
-        decoded_output = processor.decode(gen_tokens[1], skip_special_tokens=True)
-        expected_outputs = Expectations(
-            {
-                ("xpu", 3): "The image depicts a vibrant urban scene in what appears to be Chinatown. The focal point is a traditional Chinese archway",
-                ("cuda", 8): 'The image depicts a street scene in what appears to be a Chinatown district. The focal point is a traditional Chinese arch',
-                ("tpu", None): 'The image depicts a street scene in what appears to be a Chinatown district. The focal point is a traditional Chinese arch',
-            }
-        )  # fmt: skip
-        expected_output = expected_outputs.get_expectation()
-        self.assertEqual(
-            decoded_output,
-            expected_output,
-            f"Decoded output: {decoded_output}\nExpected output: {expected_output}",
-        )
-
-    @require_deterministic_for_xpu
-    def test_mistral3_integration_batched_generate_multi_image(self):
-        processor = AutoProcessor.from_pretrained(self.model_checkpoint)
-        processor.tokenizer.padding_side = "left"
-        processor.chat_template = processor.chat_template.replace('strftime_now("%Y-%m-%d")', '"2025-06-20"')
-
-        # Prepare inputs
-        messages = [
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "url": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/llava_view.jpg",
-                        },
-                        {"type": "text", "text": "Write a haiku for this image"},
-                    ],
-                },
-            ],
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "url": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/statue_of_liberty.jpg",
-                        },
-                        {
-                            "type": "image",
-                            "url": "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/dreamstime_golden_gate_flowers.jpg",
-                        },
-                        {
-                            "type": "text",
-                            "text": "These images depict two different landmarks. Can you identify them?",
-                        },
-                    ],
-                },
-            ],
-        ]
-        inputs = processor.apply_chat_template(
-            messages, padding=True, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
-        ).to(torch_device, dtype=torch.bfloat16)
-
-        output = self.model.generate(**inputs, do_sample=False, max_new_tokens=25)
-        gen_tokens = output[:, inputs["input_ids"].shape[1] :]
-
-        # Check first output
-        decoded_output = processor.decode(gen_tokens[0], skip_special_tokens=True)
-        expected_outputs = Expectations(
-            {
-                (None, None): 'Sure, here is a haiku inspired by the image:\n\nSilent waters stretch,\nMountains stand in quiet grace,\nPe',
-                ("rocm", (9, 4)): "Sure, here is a haiku inspired by the image:\n\nSilent waters calm,\nMountains stand in quiet grace,\nPe",
-            }
-        )  # fmt: skip
-        expected_output = expected_outputs.get_expectation()
-        self.assertEqual(
-            decoded_output,
-            expected_output,
-            f"Decoded output: {decoded_output}\nExpected output: {expected_output}",
-        )
-
-        # Check second output
-        decoded_output = processor.decode(gen_tokens[1], skip_special_tokens=True)
-        expected_outputs = Expectations(
-            {
-                (None, None): 'Certainly! The images depict the following landmarks:\n\n1. The first image shows the Statue of Liberty, located in New York',
-                ("rocm", (9, 4)): "Certainly! The images depict two iconic landmarks in the United States:\n\n1. The first image shows the **Statue of",
-                ("xpu", 5): 'Certainly! The images depict the following landmarks:\n\n1. The first image shows the **Statue of Liberty** in New',
-                ("tpu", None): 'Certainly! The images depict the following landmarks:\n\n1. The first image shows the **Statue of Liberty** in New',
-            }
-        )  # fmt: skip
-        expected_output = expected_outputs.get_expectation()
-        self.assertEqual(
-            decoded_output,
-            expected_output,
-            f"Decoded output: {decoded_output}\nExpected output: {expected_output}",
-        )
+                self.assertEqual(len(outputs.attentions), num_indexed_layers)
+                for attention in outputs.attentions:
+                    self.assertEqual(
+                        attention.shape, (batch_size, text_config.num_attention_heads, seq_len, seq_len)
+                    )
+                    self.assertTrue(torch.isfinite(attention).all())
+                    self.assertEqual(torch.count_nonzero(attention.triu(diagonal=1)).item(), 0)
+                    self.assertTrue((torch.count_nonzero(attention, dim=-1) <= text_config.index_topk).all())

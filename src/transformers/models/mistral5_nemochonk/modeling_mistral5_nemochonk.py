@@ -1258,7 +1258,8 @@ class Mistral5NemochonkPreTrainedModel(PreTrainedModel):
             init.constant_(module.hc_pre, 0.5)
 
 
-class Mistral5NemochonkTextPreTrainedModel(Mistral5NemochonkPreTrainedModel):
+@auto_docstring
+class Mistral5NemochonkTextModel(Mistral5NemochonkPreTrainedModel):
     config: Mistral5NemochonkTextConfig
     input_modalities = "text"
     _can_record_outputs = {
@@ -1267,9 +1268,6 @@ class Mistral5NemochonkTextPreTrainedModel(Mistral5NemochonkPreTrainedModel):
         "router_logits": OutputRecorder(Mistral5NemochonkTextTopKRouter, index=0),
     }
 
-
-@auto_docstring
-class Mistral5NemochonkTextModel(Mistral5NemochonkTextPreTrainedModel):
     def __init__(self, config: Mistral5NemochonkTextConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
@@ -1575,7 +1573,7 @@ class Mistral5NemochonkModel(Mistral5NemochonkPreTrainedModel):
 
 
 @auto_docstring
-class Mistral5NemochonkForCausalLM(Mistral5NemochonkTextPreTrainedModel, GenerationMixin):
+class Mistral5NemochonkForCausalLM(Mistral5NemochonkPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
@@ -1590,6 +1588,8 @@ class Mistral5NemochonkForCausalLM(Mistral5NemochonkTextPreTrainedModel, Generat
         "gate.weight",
         "lm_head",
     ]
+    config: Mistral5NemochonkTextConfig
+    input_modalities = "text"
 
     def __init__(self, config: Mistral5NemochonkTextConfig):
         super().__init__(config)
