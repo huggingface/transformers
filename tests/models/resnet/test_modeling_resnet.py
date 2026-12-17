@@ -20,11 +20,13 @@ from transformers import ResNetConfig
 from transformers.testing_utils import Expectations, require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -148,7 +150,7 @@ class ResNetModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class ResNetModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class ResNetModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as ResNet does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -284,6 +286,7 @@ class ResNetModelIntegrationTest(unittest.TestCase):
             {
                 (None, None): [-11.1069, -9.7877, -8.3777],
                 ("cuda", 8): [-11.1041, -9.7890, -8.3833],
+                ("xpu", 5): [-11.1041, -9.7890, -8.3833],
             }
         )
         expected_slice = torch.tensor(expectations.get_expectation()).to(torch_device)

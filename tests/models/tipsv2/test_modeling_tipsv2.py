@@ -33,19 +33,15 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
-from ... import test_modeling_common
+from ... import test_inputs_agnostic_mixin
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -128,7 +124,7 @@ class Tipsv2VisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Tipsv2VisionModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Tipsv2VisionModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     TIPSv2VisionModel is a DINOv2-with-registers vision tower. It does not use token input ids, token embeddings, or
     text attention masks.
@@ -197,7 +193,7 @@ class Tipsv2VisionModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
             ]
 
         with patch.object(
-            test_modeling_common,
+            test_inputs_agnostic_mixin,
             "get_model_conversion_mapping",
             get_model_conversion_mapping_without_swiglu_ffn,
         ):
@@ -367,7 +363,7 @@ class Tipsv2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Tipsv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Tipsv2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = Tipsv2ModelTester
 
     all_model_classes = (Tipsv2Model,) if is_torch_available() else ()
@@ -388,6 +384,17 @@ class Tipsv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     def test_model(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model(*config_and_inputs)
+
+    def test_model_bfloat16(self):
+        config, input_ids, attention_mask, pixel_values = self.model_tester.prepare_config_and_inputs()
+        model = Tipsv2Model(config).to(torch_device, dtype=torch.bfloat16).eval()
+        with torch.no_grad():
+            result = model(
+                input_ids=input_ids, pixel_values=pixel_values.to(torch.bfloat16), attention_mask=attention_mask
+            )
+
+        self.assertEqual(result.text_embeds.dtype, torch.bfloat16)
+        self.assertEqual(result.image_embeds.dtype, torch.bfloat16)
 
     @unittest.skip(reason="Hidden states are tested in the individual TIPSv2 text and vision tower tests.")
     def test_hidden_states_output(self):

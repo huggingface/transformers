@@ -33,10 +33,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -298,6 +299,7 @@ class Idefics3ForConditionalGenerationIntegrationTest(unittest.TestCase):
         expected_generated_text = Expectations(
             {
                 ("cuda", None): " the Statue of Liberty, which is a colossal ne",
+                ("xpu", 5): " the Statue of Liberty, which is green in color",
                 ("rocm", (9, 4)): " the Statue of Liberty, which is a symbol of",
             }
         ).get_expectation()

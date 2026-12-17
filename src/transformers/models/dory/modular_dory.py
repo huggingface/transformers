@@ -40,6 +40,7 @@ from ...utils.output_capturing import capture_outputs
 from ..afmoe.modeling_afmoe import AfmoeAttention
 from ..gemma2.modeling_gemma2 import Gemma2DecoderLayer
 from ..gemma3.modeling_gemma3 import Gemma3RotaryEmbedding
+from ..inkling2.modeling_inkling2 import Inkling2UnweightedRMSNorm
 from ..llama.modeling_llama import (
     LlamaForCausalLM,
     LlamaMLP,
@@ -48,23 +49,26 @@ from ..llama.modeling_llama import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..llama4.modeling_llama4 import Llama4TextL2Norm
 from .configuration_dory import DoryConfig
 
 
-class DoryL2Norm(Llama4TextL2Norm):
+class DoryL2Norm(Inkling2UnweightedRMSNorm):
     """Projects onto the unit sphere: nGPT keeps every hidden state at norm 1, not RMS 1."""
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) + self.eps)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        squared_norm = hidden_states.pow(2).sum(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(squared_norm + self.variance_epsilon)
+        return hidden_states.to(input_dtype)
 
 
 class DoryRotaryEmbedding(Gemma3RotaryEmbedding):
-    def __init__(self, config: DoryConfig, device=None):
+    def __init__(self, config: DoryConfig):
         super().__init__(config)
 
     def compute_default_rope_parameters(
-        config: DoryConfig, device=None, layer_type: str | None = None, **kwargs
+        config: DoryConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         return super().compute_default_rope_parameters(config, layer_type)
 
@@ -93,12 +97,11 @@ class DoryPastReader(DummyLayer):
             states = torch.cat([past, states], dim=-2)
             # The cache may hold more than the window if past recording is on
             return states[..., -(layer.sliding_window - 1 + num_new) :, :] if layer.is_sliding else states
-        if layer.is_sliding and layer.cumulative_length_int + num_new > layer.max_cache_len:
-            # Full or becoming full: the window slides, as in `StaticSlidingWindowLayer.update`
-            start = 1 if layer.cumulative_length_int >= layer.max_cache_len else 0
-            return torch.cat([past[..., start : layer.cumulative_length_int, :], states], dim=-2)
-        # Out-of-place write into the static buffer, keeping its shape
-        cache_position = torch.arange(num_new, device=past.device) + layer.cumulative_length
+        if layer.is_sliding and num_new > 1:
+            # As in `StaticSlidingWindowLayer.update`: several tokens follow the window, unless it is empty
+            return states if layer.is_empty else torch.cat([layer.in_order(past), states], dim=-2)
+        # Out-of-place write into the static buffer, keeping its shape (a ring buffer for a sliding window)
+        cache_position = (torch.arange(num_new, device=past.device) + layer.cumulative_length) % layer.max_cache_len
         return past.index_copy(2, cache_position, states)
 
     def get_seq_length(self) -> int:
@@ -344,6 +347,7 @@ class DoryModel(LlamaModel):
                 hidden_states,
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                 position_embeddings=position_embeddings[decoder_layer.attention_type],
+                position_ids=position_ids,
                 cache=cache,
                 **kwargs,
             )
@@ -361,6 +365,7 @@ class DoryModel(LlamaModel):
                     hidden_states,
                     attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                     position_embeddings=position_embeddings[decoder_layer.attention_type],
+                    position_ids=position_ids,
                     cache=cache,
                     cache_offset=cache_offset,
                     **kwargs,
@@ -372,6 +377,7 @@ class DoryModel(LlamaModel):
                 hidden_states,
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                 position_embeddings=position_embeddings[decoder_layer.attention_type],
+                position_ids=position_ids,
                 cache=cache,
                 **kwargs,
             )

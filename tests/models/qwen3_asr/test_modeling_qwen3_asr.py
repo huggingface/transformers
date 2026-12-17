@@ -25,6 +25,7 @@ from transformers import (
     is_torch_available,
 )
 from transformers.testing_utils import (
+    Expectations,
     cleanup,
     require_torch,
     slow,
@@ -97,12 +98,6 @@ class Qwen3ASRForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase)
 
     def _audio_features_get_expected_num_hidden_states(self, model_tester=None):
         return self.model_tester.encoder_layers + 1
-
-    @unittest.skip(
-        reason="Like other audio LMs (Audio Flamingo, Voxtral) inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
 
 @require_torch
@@ -278,7 +273,14 @@ class Qwen3ForcedAlignerIntegrationTest(unittest.TestCase):
 
     @slow
     def test_fixture_timestamps_batched(self):
-        path = self.fixtures_path / "expected_timestamps_batched.json"
+        fixture_name = Expectations(
+            {
+                (None, None): "expected_timestamps_batched.json",
+                ("xpu", 5): "expected_timestamps_batched_xpu_rocm.json",
+                ("rocm", None): "expected_timestamps_batched_xpu_rocm.json",
+            }
+        ).get_expectation()
+        path = self.fixtures_path / fixture_name
         with open(path, "r", encoding="utf-8") as f:
             expected_batch = json.load(f)
 

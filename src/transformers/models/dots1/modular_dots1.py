@@ -30,11 +30,10 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3PreTrainedModel,
     DeepseekV3TopkRouter,
 )
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 from ..qwen3.modeling_qwen3 import (
     Qwen3Attention,
     Qwen3Model,
-    Qwen3RMSNorm,
-    Qwen3RotaryEmbedding,
     TransformersKwargs,
 )
 
@@ -141,11 +140,11 @@ class Dots1Config(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-class Dots1RMSNorm(Qwen3RMSNorm):
+class Dots1RMSNorm(LlamaRMSNorm):
     pass
 
 
-class Dots1RotaryEmbedding(Qwen3RotaryEmbedding):
+class Dots1RotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
