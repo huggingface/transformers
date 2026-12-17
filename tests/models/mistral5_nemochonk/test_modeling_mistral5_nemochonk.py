@@ -43,35 +43,30 @@ class Mistral5NemochonkTextModelTester(CausalLMModelTester):
     small_config_overrides = {
         "batch_size": 2,
         "hidden_size": 32,
-        "intermediate_size": 64,
+        "intermediate_size": 32,
         "num_hidden_layers": 3,
         "num_attention_heads": 4,
         "num_key_value_heads": 1,
         "head_dim": 8,
         "hidden_act": "silu",
-
         "layer_types": ["linear_attention", "linear_attention", "indexed_attention"],
         "mlp_layer_types": ["dense", "none", "sparse"],
-
         "linear_num_key_heads": 2,
         "linear_num_value_heads": 2,
-        "linear_key_head_dim": 32,
+        "linear_key_head_dim": 16,
         "linear_value_head_dim": 16,
         "linear_conv_kernel_dim": 4,
         "linear_num_householder": 3,
-
         "index_n_heads": 2,
         "index_head_dim": 16,
         "index_topk": 4,
-
         "n_routed_experts": 4,
         "n_shared_experts": 1,
         "num_experts_per_tok": 2,
-        "moe_intermediate_size": 32,
+        "moe_intermediate_size": 16,
         "moe_latent_size": 16,
         "mlp_hidden_act": "relu2_softcap",
         "mlp_softcap": 16.0,
-
         "hc_mult": 3,
     }
 
@@ -84,37 +79,31 @@ class Mistral5NemochonkVisionText2TextModelTester(VLMModelTester):
     small_config_overrides = {
         "batch_size": 2,
         "hidden_size": 32,
-        "intermediate_size": 64,
+        "intermediate_size": 32,
         "num_hidden_layers": 3,
         "num_attention_heads": 4,
         "num_key_value_heads": 1,
         "head_dim": 8,
         "hidden_act": "silu",
-
         "layer_types": ["linear_attention", "linear_attention", "indexed_attention"],
         "mlp_layer_types": ["dense", "none", "sparse"],
-
         "linear_num_key_heads": 2,
         "linear_num_value_heads": 2,
-        "linear_key_head_dim": 32,
+        "linear_key_head_dim": 16,
         "linear_value_head_dim": 16,
         "linear_conv_kernel_dim": 4,
         "linear_num_householder": 3,
-
         "index_n_heads": 2,
         "index_head_dim": 16,
         "index_topk": 4,
-
         "n_routed_experts": 4,
         "n_shared_experts": 1,
         "num_experts_per_tok": 2,
-        "moe_intermediate_size": 32,
+        "moe_intermediate_size": 16,
         "moe_latent_size": 16,
         "mlp_hidden_act": "relu2_softcap",
         "mlp_softcap": 16.0,
-
         "hc_mult": 3,
-
         "image_token_index": 3,
         "image_token_id": 3,
         "image_size": 16,
@@ -122,9 +111,8 @@ class Mistral5NemochonkVisionText2TextModelTester(VLMModelTester):
         "spatial_merge_size": 2,
         "num_image_tokens": 4,
         "projector_hidden_act": "gelu_pytorch_tanh",
-
         "vision_hidden_size": 32,
-        "vision_intermediate_size": 64,
+        "vision_intermediate_size": 32,
         "vision_num_attention_heads": 4,
         "vision_num_hidden_layers": 2,
         "vision_hidden_act": "gelu",
@@ -221,9 +209,7 @@ class Mistral5NemochonkTextModelTest(CausalLMModelTest, UnittestCompatMixin):
 
                 self.assertEqual(len(outputs.attentions), num_indexed_layers)
                 for attention in outputs.attentions:
-                    self.assertEqual(
-                        attention.shape, (batch_size, text_config.num_attention_heads, seq_len, seq_len)
-                    )
+                    self.assertEqual(attention.shape, (batch_size, text_config.num_attention_heads, seq_len, seq_len))
                     self.assertTrue(torch.isfinite(attention).all())
                     self.assertEqual(torch.count_nonzero(attention.triu(diagonal=1)).item(), 0)
                     self.assertTrue((torch.count_nonzero(attention, dim=-1) <= text_config.index_topk).all())
@@ -315,9 +301,19 @@ class Mistral5NemochonkModelTest(VLMModelTest, unittest.TestCase):
 
                 self.assertEqual(len(outputs.attentions), num_indexed_layers)
                 for attention in outputs.attentions:
-                    self.assertEqual(
-                        attention.shape, (batch_size, text_config.num_attention_heads, seq_len, seq_len)
-                    )
+                    self.assertEqual(attention.shape, (batch_size, text_config.num_attention_heads, seq_len, seq_len))
                     self.assertTrue(torch.isfinite(attention).all())
                     self.assertEqual(torch.count_nonzero(attention.triu(diagonal=1)).item(), 0)
                     self.assertTrue((torch.count_nonzero(attention, dim=-1) <= text_config.index_topk).all())
+
+    def _image_features_get_expected_num_attentions(self):
+        """Override to use the number of vision layers."""
+        return self.model_tester.vision_num_hidden_layers
+
+    def _image_features_get_expected_num_hidden_states(self):
+        """Override to use the number of vision layers plus the embedding output."""
+        return self.model_tester.vision_num_hidden_layers + 1
+
+    @unittest.skip("Pixtral backbone already overrides this test, no need to test again.")
+    def test_vision_axial_rope(self):
+        pass

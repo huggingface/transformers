@@ -211,7 +211,7 @@ class Mistral5NemochonkTextTopKRouter(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden_states = hidden_states.float()
         flat = hidden_states.reshape(-1, self.hidden_dim)
-        logits = F.linear(flat, self.weight)
+        logits = F.linear(flat.float(), self.weight.float())
         scores = self.score_fn(logits)
         # Key difference: the correction bias can operate on logits or sigmoid scores
         scores_for_choice = logits if self.router_bias_space == "logit" else scores
@@ -1328,17 +1328,17 @@ class Mistral5NemochonkTextModel(Mistral5NemochonkPreTrainedModel):
         hidden_states = inputs_embeds.float() if self.config.residual_in_fp32 else inputs_embeds
         hidden_states = hidden_states.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
 
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(
                 hidden_states,
-                attention_mask=causal_mask_mapping[decoder_layer.layer_type],
+                attention_mask=causal_mask_mapping[self.config.layer_types[layer_idx]],
                 position_ids=position_ids,
                 cache=cache,
                 use_cache=use_cache,
                 **kwargs,
             )
 
-        hidden_states = self.norm(self.hc_head(hidden_states).to(dtype=self.norm.weight.dtype))
+        hidden_states = self.norm(self.hc_head(hidden_states).to(dtype=inputs_embeds.dtype))
 
         return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 

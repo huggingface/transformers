@@ -26,7 +26,7 @@ from ...utils import auto_docstring
 from ..auto import AutoConfig
 
 
-@auto_docstring
+@auto_docstring(checkpoint="AntonV/NemoChonk-Nano-95B-A7B-Preview-HF-testing")
 @strict
 class Mistral5NemochonkTextConfig(PreTrainedConfig):
     r"""
@@ -100,7 +100,6 @@ class Mistral5NemochonkTextConfig(PreTrainedConfig):
     rms_norm_eps: float = 1e-5
     use_cache: bool = True
     tie_word_embeddings: bool = False
-    attention_bias: bool = False
     attention_dropout: float | int = 0.0
     head_dim: int = 256
     linear_conv_kernel_dim: int = 4
@@ -187,7 +186,7 @@ class Mistral5NemochonkTextConfig(PreTrainedConfig):
                 raise ValueError(f"Invalid {name}: expected {self.num_hidden_layers} entries from {allowed}")
 
 
-@auto_docstring
+@auto_docstring(checkpoint="AntonV/NemoChonk-Nano-95B-A7B-Preview-HF-testing")
 @strict
 class Mistral5NemochonkConfig(PreTrainedConfig):
     r"""
