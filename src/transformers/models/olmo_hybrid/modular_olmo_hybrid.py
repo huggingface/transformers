@@ -37,7 +37,12 @@ from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..llama.configuration_llama import LlamaConfig
 from ..llama.modeling_llama import LlamaDecoderLayer
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mamba.modeling_mamba import (
+    apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
+)
 from ..olmo.modeling_olmo import OlmoRotaryEmbedding
 from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ..olmo3.modeling_olmo3 import (
@@ -52,7 +57,6 @@ from ..qwen3_next.modeling_qwen3_next import (
     Qwen3NextModel,
     Qwen3NextPreTrainedModel,
     Qwen3NextRMSNormGated,
-    apply_mask_to_padding_states,
     torch_chunk_gated_delta_rule,
     torch_recurrent_gated_delta_rule,
 )
@@ -429,9 +433,6 @@ class OlmoHybridGatedDeltaNet(nn.Module):
             all_outputs.append(chunked_attn_out)
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_output, last_recurrent_state = torch_recurrent_gated_delta_rule(

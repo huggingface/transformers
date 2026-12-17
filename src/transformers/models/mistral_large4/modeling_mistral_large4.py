@@ -31,6 +31,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
+from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
@@ -145,49 +146,6 @@ class MistralLarge4TextSoftmaxScaling(nn.Module):
         return query_states * scale.unsqueeze(-1)
 
 
-def prepare_indexer_keys(
-    keys: torch.Tensor,
-    attention_mask: torch.Tensor,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
-    allowing us to store indexer keys independently of padding.
-
-    Example:
-        Tokens:          [PAD, A, B, PAD, C]
-        Cumulative mask: [0, 0, 1, 2, 2, 3]
-        Indexer keys:    [A, B, C, 0, 0]
-
-    Output shape:
-        - Keys `(batch_size, seq_length, dim)`
-
-    NOTE:
-        - Unused slots are retained to keep uniform shapes across the batch.
-          They will be filtered out later on in `select_indexer_tokens`.
-        - Packed sequences may introduce additional slots at sequence boundaries.
-    """
-    batch_size, seq_length, dim = keys.shape
-
-    # Packed masks reserve additional capacity in their negative prefix
-    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
-
-    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
-
-    # Store valid tokens relative to the previously seen valid-token count
-    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
-    valid = counts.diff(dim=1) > 0
-
-    compacted = keys.new_zeros(batch_size, capacity, dim)
-    compacted.scatter_add_(
-        1,
-        slots[..., None].expand_as(keys),
-        keys.masked_fill(~valid[..., None], 0),
-    )
-
-    return compacted
-
-
 def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
     """Select the highest-scoring entries, returning -1 for masked selections."""
     k = min(budget, scores.shape[-1])
@@ -244,6 +202,84 @@ def select_indexer_tokens(
         - 1  # boundary
         + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
     )
+
+
+class MistralLarge4TextIndexerSelector(nn.Module):
+    """
+    Scores the indexer keys against each query and selects the top-k tokens.
+
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
+    """
+
+    def __init__(self, config: "MistralLarge4TextConfig"):
+        super().__init__()
+        self.n_heads: int = config.index_n_heads
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores * self.softmax_scale)
+
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Convert selection back to its token indices
+        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+
+
+def prepare_indexer_keys(
+    keys: torch.Tensor,
+    attention_mask: torch.Tensor,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
+    allowing us to store indexer keys independently of padding.
+
+    Example:
+        Tokens:          [PAD, A, B, PAD, C]
+        Cumulative mask: [0, 0, 1, 2, 2, 3]
+        Indexer keys:    [A, B, C, 0, 0]
+
+    Output shape:
+        - Keys `(batch_size, seq_length, dim)`
+
+    NOTE:
+        - Unused slots are retained to keep uniform shapes across the batch.
+          They will be filtered out later on in `select_indexer_tokens`.
+        - Packed sequences may introduce additional slots at sequence boundaries.
+    """
+    batch_size, seq_length, dim = keys.shape
+
+    # Packed masks reserve additional capacity in their negative prefix
+    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
+
+    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
+
+    # Store valid tokens relative to the previously seen valid-token count
+    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    compacted = keys.new_zeros(batch_size, capacity, dim)
+    compacted.scatter_add_(
+        1,
+        slots[..., None].expand_as(keys),
+        keys.masked_fill(~valid[..., None], 0),
+    )
+
+    return compacted
 
 
 def apply_rotary_pos_emb_interleave(
@@ -307,8 +343,7 @@ class MistralLarge4TextIndexer(nn.Module):
         self.wq_b = nn.Linear(config.hidden_size, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
-        self.softmax_scale = self.head_dim**-0.5
+        self.selector = MistralLarge4TextIndexerSelector(config)
         self.q_input_norm = nn.LayerNorm(config.hidden_size, eps=1e-6)
         self.softmax_scaling = MistralLarge4TextSoftmaxScaling(self.n_heads)
         self.use_rope = config.no_rope_layers[layer_idx]
@@ -370,16 +405,7 @@ class MistralLarge4TextIndexer(nn.Module):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-        weights = weights * self.n_heads**-0.5
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -440,6 +466,7 @@ class MistralLarge4TextAttention(nn.Module):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = False  # DSA attention always expands the latents for now
         self.kv_a_proj_with_mqa = (
             nn.Linear(self.hidden_size, config.kv_lora_rank + self.qk_rope_head_dim, bias=config.attention_bias)
             if not self.is_kv_shared_layer
@@ -468,7 +495,8 @@ class MistralLarge4TextAttention(nn.Module):
         self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.qk_head_dim, bias=False)
         self.softmax_scaling = MistralLarge4TextSoftmaxScaling(self.num_heads)
 
-    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    @conditional_kv_expansion
+    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         """Expands the compressed latents into key and value states. Args:
             - kv_nope: key + value without positional encoding, shape [batch_size, 1, seqlen, self.kv_lora_rank]
             - k_rot: shared key with positional encoding, shape [batch_size, 1, seqlen, self.qk_rope_head_dim]
@@ -535,7 +563,7 @@ class MistralLarge4TextAttention(nn.Module):
         query_states = torch.cat((q_pass, q_rot), dim=-1)
         query_states = self.softmax_scaling(query_states, position_ids, head_dim_first=True)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:
@@ -769,7 +797,7 @@ class MistralLarge4PreTrainedModel(PreTrainedModel):
     _keep_in_fp32_modules_strict = ["rotary_emb", "mlp.gate.weight"]
     # The checkpoint ships a multi-token-prediction draft head that this model does not implement yet # TODO
     _keys_to_ignore_on_load_unexpected = [r"mtp_dspark\..*"]
-    _keep_in_fp32_modules = ["indexer.weights_proj"]
+    _keep_in_fp32_modules = ["indexer.selector.weights_proj"]
     input_modalities = ("image", "text")
 
     def _init_weights(self, module):

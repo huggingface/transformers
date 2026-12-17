@@ -38,7 +38,6 @@ from ..deepseek_v32.modeling_deepseek_v32 import (
     DeepseekV32Indexer,
     eager_attention_forward,
     prepare_indexer_keys,
-    select_indexer_tokens,
 )
 from ..glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 from ..glm_moe_dsa.modeling_glm_moe_dsa import (
@@ -381,16 +380,7 @@ class MistralLarge4TextIndexer(DeepseekV32Indexer):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-        weights = weights * self.n_heads**-0.5
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class MistralLarge4TextAttention(GlmMoeDsaAttention):
@@ -468,7 +458,7 @@ class MistralLarge4TextAttention(GlmMoeDsaAttention):
         query_states = torch.cat((q_pass, q_rot), dim=-1)
         query_states = self.softmax_scaling(query_states, position_ids, head_dim_first=True)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:

@@ -31,6 +31,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -254,7 +255,7 @@ class DogeModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class DogeModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class DogeModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = DogeModelTester
 
     all_model_classes = (
@@ -413,6 +414,7 @@ class DogeIntegrationTest(unittest.TestCase):
             {
                 (None, None): "Here's everything I know about dogs. Dogs is the best animal in the world, and they are the most common pets. Dogs are known for their unique personalities and behaviors,",
                 ("cuda", 8): "Here's everything I know about dogs. Dogs is the best animal in the world, and they are the most common pets. Dogs are known for their unique personalities and behaviors,",
+                ("xpu", 5): "Here's everything I know about dogs. Dogs is the best animal in the world, and they are the most common pets in the world. Dogs are known for their unique personalities",
             }
         ).get_expectation()  # fmt: skip
 

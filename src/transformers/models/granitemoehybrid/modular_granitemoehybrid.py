@@ -20,14 +20,14 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
-from ...modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
+from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
-from ..bamba.modeling_bamba import BambaMixer, BambaRMSNormGated
+from ..bamba.modeling_bamba import BambaMixer
 from ..granitemoeshared.modeling_granitemoeshared import (
     GraniteFlashAttentionKwargs,
     GraniteMoeSharedAttention,
@@ -41,6 +41,7 @@ from ..granitemoeshared.modeling_granitemoeshared import (
     eager_attention_forward,
 )
 from ..llama.modeling_llama import LlamaRotaryEmbedding
+from ..mamba2.modeling_mamba2 import Mamba2RMSNormGated
 from .configuration_granitemoehybrid import GraniteMoeHybridConfig
 
 
@@ -97,7 +98,7 @@ class GraniteMoeHybridMambaLayer(BambaMixer):
     pass
 
 
-class GraniteMoeHybridRMSNormGated(BambaRMSNormGated):
+class GraniteMoeHybridRMSNormGated(Mamba2RMSNormGated):
     pass
 
 
@@ -216,7 +217,7 @@ class GraniteMoeHybridModel(GraniteMoeSharedModel):
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[GraniteFlashAttentionKwargs],
-    ) -> tuple | BaseModelOutputWithPast:
+    ) -> tuple | MoeModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 

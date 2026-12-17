@@ -39,7 +39,7 @@ from ...masking_utils import (
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
-from ...processing_utils import ImagesKwargs, ProcessorMixin, Unpack
+from ...processing_utils import ImagesKwargs, MultiModalData, ProcessorMixin, Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
@@ -62,12 +62,14 @@ from ..inkling.modeling_inkling import (
 )
 from ..llama.modeling_llama import repeat_kv
 from ..llava.modeling_llava import LlavaMultiModalProjector
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mamba.modeling_mamba import (
+    apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
+)
 from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ..qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
-from ..qwen3_next.modeling_qwen3_next import (
-    apply_mask_to_padding_states,
-)
 from ..sam3.modeling_sam3 import Sam3ViTRotaryEmbedding
 from ..step3p7.configuration_step3p7 import Step3p7VisionConfig
 from ..step3p7.modeling_step3p7 import Step3p7VisionEncoderLayer
@@ -262,13 +264,17 @@ class Inkling2RMSNorm(Olmo2RMSNorm):
 
 
 class Inkling2UnweightedRMSNorm(DeepseekV4UnweightedRMSNorm):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.float()
-        hidden_states = hidden_states * torch.rsqrt(
-            hidden_states.square().mean(-1, keepdim=True) + self.variance_epsilon
-        )
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
         return hidden_states.to(input_dtype)
+
+    def extra_repr(self):
+        return f"eps={self.variance_epsilon}"
 
 
 class Inkling2L2Clip(nn.Module):
@@ -1148,7 +1154,7 @@ class Inkling2VisionEmbeddings(nn.Module):
     ) -> torch.Tensor:
         merge, patch = self.merge_size, self.patch_size
         patches = pixel_values.reshape(-1, merge, patch, merge, patch, pixel_values.shape[-1]).transpose(2, 3)
-        patch_embeddings = self.patch_embedding(patches.reshape(-1, self.patch_embedding.in_features))
+        patch_embeddings = self.patch_embedding(patches.reshape(-1, patch * patch * pixel_values.shape[-1]))
 
         interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
             patch_grid_thw,
@@ -1766,6 +1772,31 @@ class Inkling2Processor(ProcessorMixin):
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
         return self.image_token * int(image_inputs["image_grid_thw"][image_idx].prod())
+
+    def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+        """
+        Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
+
+        Args:
+            image_sizes (`list[list[int]]`, *optional*):
+                The input sizes formatted as (height, width) per each image.
+
+        Returns:
+            `MultiModalData`: A `MultiModalData` object holding number of tokens per each of the provided
+            input modalities, along with other useful data.
+        """
+        vision_data = {}
+        if image_sizes is not None:
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["images_kwargs"]
+            )
+            size = images_kwargs["size"]
+            # Images are padded to whole tiles of `size`, not resized: one tile, one patch row, one image token
+            num_image_tokens = [
+                math.ceil(height / size["height"]) * math.ceil(width / size["width"]) for height, width in image_sizes
+            ]
+            vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_tokens})
+        return MultiModalData(**vision_data)
 
 
 __all__ = [

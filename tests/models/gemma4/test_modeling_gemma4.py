@@ -13,8 +13,10 @@
 # limitations under the License.
 """Testing suite for the PyTorch Gemma4 model."""
 
+import gc
 import tempfile
 import unittest
+import weakref
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -51,6 +53,7 @@ from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...distributed_testing_utils import run_distributed
 from ...test_processing_common import url_to_local_path
 from ...test_tensor_parallel_mixin import _test_tp_forward_impl
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -112,7 +115,7 @@ class Gemma4TextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma4TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Gemma4TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma4TextModelTester
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = Gemma4ForCausalLM if is_torch_available() else None
@@ -130,6 +133,21 @@ class Gemma4TextModelTest(CausalLMModelTest, unittest.TestCase):
             reloaded = Gemma4TextConfig.from_pretrained(tmpdirname)
 
         self.assertEqual(reloaded.sliding_window, config.sliding_window)
+
+    def test_activation_checkpointing_forward_without_backward_frees_shared_kv_states(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Gemma4TextModel(config).to(torch_device)
+        model.activation_checkpointing_enable()
+        model.train()
+
+        outputs = model(**inputs_dict, return_shared_kv_states=True)
+        kv_refs = [weakref.ref(t) for kv in outputs.shared_kv_states.values() for t in kv]
+        self.assertGreater(len(kv_refs), 0)
+
+        del outputs
+        gc.collect()
+        num_alive = sum(ref() is not None for ref in kv_refs)
+        self.assertEqual(num_alive, 0, f"{num_alive}/{len(kv_refs)} shared K/V tensors leaked")
 
     @unittest.skip(
         "Gemma4 cannot use random inputs_embeds, as it needs to reverse them when input_ids is not provided"
@@ -610,6 +628,22 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
                 video_position_ids=video_position_ids,
                 num_frames_per_video=num_frames_per_video,
             )
+        torch.testing.assert_close(output.logits, expected.logits)
+
+    def test_forward_with_inputs_embeds_nonzero_pad_embedding(self):
+        # Unlike `test_input_ids_matches_inputs_embeds` we don't init pad embedding
+        # all zeros. See https://github.com/huggingface/transformers/pull/51857
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Gemma4ForConditionalGeneration(config).to(torch_device).eval()
+        with torch.no_grad():
+            model.get_input_embeddings().weight[config.text_config.pad_token_id].normal_()
+
+        input_ids = inputs_dict.pop("input_ids")
+        inputs_embeds = model.get_input_embeddings()(input_ids)
+
+        with torch.no_grad():
+            expected = model(input_ids=input_ids, **inputs_dict)
+            output = model(inputs_embeds=inputs_embeds, **inputs_dict)
         torch.testing.assert_close(output.logits, expected.logits)
 
     @is_tensor_parallel_test
