@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from huggingface_hub import split_torch_state_dict_into_shards
@@ -38,6 +39,7 @@ from .utils import (
 if TYPE_CHECKING:
     from huggingface_hub import StateDictSplit
 
+    from ..core_model_loading import WeightTransform
     from ..quantizers import HfQuantizer
 
 
@@ -155,37 +157,28 @@ def _save_model_checkpoint_distributed(model, checkpoint_dir: str | os.PathLike)
     _distributed_barrier()
 
 
-def save_sharded_state_dict(
+@dataclass
+class _ShardedSavePlan:
+    state_dict_split: StateDictSplit
+    groups: list[list[str]]
+    file_groups: dict[str, list[int]]
+    reverse_weight_conversions: list[WeightTransform]
+
+
+def plan_sharded_state_dict(
     model,
     state_dict: dict[str, torch.Tensor],
-    save_directory: str | os.PathLike,
     *,
     filename_pattern: str,
     max_shard_size: int | str,
-    metadata: dict[str, str],
     save_original_format: bool,
-) -> tuple[StateDictSplit, dict[str, str]]:
-    """
-    Write a sharded `state_dict` as regular safetensors files. Every rank must call this function.
-
-    1. Each rank uses meta tensors to plan which output weights go in each file. When `save_original_format=True`,
-       the plan accounts for the weights produced by reversing each conversion.
-    2. Process up to `world_size` files per round. Rank `r` owns the file at index `r` within the round, if present.
-    3. Gather the weights in groups. A group contains the inputs needed for one conversion, or a single weight
-       when no conversion is needed. At step `k`, all ranks gather the k-th group of each file that has one, in
-       the same order. Each owner then reverts its group if needed and copies the outputs for its file to CPU.
-       This lets the owners' CPU copies overlap.
-    4. Once all groups in the round have been processed, each owner writes its file.
-
-    Returns the shard plan and a mapping from output weight names to filenames.
-    """
-
+) -> _ShardedSavePlan:
+    """Plan each file on meta tensors, accounting for the output weights of each reverse conversion."""
     if not _is_torch_distributed_initialized():
         raise ValueError(
             "Saving a TP- or FSDP-sharded model requires torch.distributed to be initialized. "
             "Call save_pretrained from every rank after init_process_group."
         )
-    rank = _get_torch_distributed_rank()
     world_size = _get_torch_distributed_world_size()
 
     def to_meta(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -215,8 +208,6 @@ def save_sharded_state_dict(
     state_dict_split = split_torch_state_dict_into_shards(
         meta_state_dict_to_save, filename_pattern=filename_pattern, max_shard_size=file_size
     )
-    files = list(state_dict_split.filename_to_tensors)
-    weight_map = state_dict_split.tensor_to_filename
 
     # Build a mapping from each filename to group indices.
     # An output group can be split across several files, so we associate a group index to filename
@@ -230,6 +221,35 @@ def save_sharded_state_dict(
                 if name in output_group and group_index not in file_groups[filename]:
                     file_groups[filename].append(group_index)
 
+    return _ShardedSavePlan(
+        state_dict_split=state_dict_split,
+        groups=[input_names for input_names, _ in groups],
+        file_groups=file_groups,
+        reverse_weight_conversions=reverse_weight_conversions,
+    )
+
+
+def write_sharded_state_dict(
+    model,
+    state_dict: dict[str, torch.Tensor],
+    save_directory: str | os.PathLike,
+    plan: _ShardedSavePlan,
+    *,
+    metadata: dict[str, str],
+) -> None:
+    """
+    Write up to `world_size` files per round. Rank `r` owns the file at index `r` within the round, if present.
+    All ranks gather the inputs for each conversion group in the same order. Each owner then converts its
+    groups and copies the outputs for its file to CPU, so the owners' CPU copies can overlap.
+    """
+    rank = _get_torch_distributed_rank()
+    world_size = _get_torch_distributed_world_size()
+    files = list(plan.state_dict_split.filename_to_tensors)
+    weight_map = plan.state_dict_split.tensor_to_filename
+    file_groups = plan.file_groups
+
+    # Wait for the main rank to finish removing stale shards before any rank writes.
+    _distributed_barrier()
     with torch.no_grad():
         for round in range(0, len(files), world_size):
             round_files = files[round : round + world_size]
@@ -247,7 +267,7 @@ def save_sharded_state_dict(
 
                     # Retrieve the k-th group for this file.
                     group_index = file_groups[filename][k]
-                    input_group_names, _ = groups[group_index]
+                    input_group_names = plan.groups[group_index]
 
                     gathered_inputs_group = {}
                     for name in input_group_names:
@@ -263,7 +283,7 @@ def save_sharded_state_dict(
                 # Defer the blocking CPU copies until after the gathers so the owners can copy concurrently.
                 for filename, gathered_inputs_group in owned_groups:
                     [(_, outputs_group)] = _apply_reverse_weight_conversions(
-                        model, gathered_inputs_group, reverse_weight_conversions
+                        model, gathered_inputs_group, plan.reverse_weight_conversions
                     )
                     for name, tensor in outputs_group.items():
                         # No every output weight in the group is necessarily in the file,
@@ -278,8 +298,6 @@ def save_sharded_state_dict(
 
         # Wait until all ranks have finished.
         _distributed_barrier()
-
-        return state_dict_split, weight_map
 
 
 def consolidate_distributed_checkpoint(

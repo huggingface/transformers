@@ -35,7 +35,7 @@ if is_torch_available():
     import torch
     import torch.distributed as dist
     import torch.multiprocessing as mp
-    from safetensors.torch import load_file
+    from safetensors.torch import load_file, save_file
 
     from transformers import LlamaConfig, LlamaForCausalLM, MixtralConfig, MixtralForCausalLM
     from transformers.core_model_loading import Chunk, GroupWeightRename, WeightConverter
@@ -107,7 +107,13 @@ def _test_save_sharded_model_files(rank, directory, source_config):
         model = MixtralForCausalLM.from_pretrained(
             f"{directory}/seed", distributed_config=DistributedConfig(**source_config)
         )
-        model.save_pretrained(f"{directory}/saved", max_shard_size="10KB")
+
+        def save_after_cleanup(*args, **kwargs):
+            assert not Path(directory, "saved", "model-00001-of-99999.safetensors").exists()
+            save_file(*args, **kwargs)
+
+        with patch("transformers.distributed.checkpoint.safe_save_file", save_after_cleanup):
+            model.save_pretrained(f"{directory}/saved", max_shard_size="10KB")
 
 
 def _test_save_one_file_per_rank(rank, directory, source_config):
@@ -314,6 +320,9 @@ class DistributedUtilsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             reference = MixtralForCausalLM(config)
             reference.save_pretrained(f"{directory}/seed", max_shard_size="10KB")
+            # A stale shard from a previous save must be removed before any rank writes.
+            Path(directory, "saved").mkdir()
+            Path(directory, "saved", "model-00001-of-99999.safetensors").touch()
             mp.spawn(_test_save_sharded_model_files, args=(directory, source_config), nprocs=4, join=True)
 
             # Same weight names and files as a non-distributed save.

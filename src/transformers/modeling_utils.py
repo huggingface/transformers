@@ -58,7 +58,8 @@ from .distributed import DistributedConfig
 from .distributed.checkpoint import (
     _get_resolved_distributed_checkpoint_files,
     get_distributed_checkpoint_dir,
-    save_sharded_state_dict,
+    plan_sharded_state_dict,
+    write_sharded_state_dict,
 )
 from .distributed.mixin import DistributedMixin
 from .distributed.sharding_utils import _dtensor_from_local_like, _tied_params_are_equal
@@ -3547,16 +3548,17 @@ class PreTrainedModel(
         is_sharded_model = distributed_config is not None and (
             distributed_config.tp_size > 1 or distributed_config.dp_size > 1
         )
+        plan = None
         if is_sharded_model:
-            state_dict_split, weight_map = save_sharded_state_dict(
+            plan = plan_sharded_state_dict(
                 model_to_save,
                 state_dict,
-                save_directory,
                 filename_pattern=filename_pattern,
                 max_shard_size=max_shard_size,
-                metadata=metadata,
                 save_original_format=save_original_format and not _hf_peft_config_loaded,
             )
+            state_dict_split = plan.state_dict_split
+            weight_map = state_dict_split.tensor_to_filename
         else:
             # Revert all renaming and/or weight operations. In general, due to potential many-weights-to-one conversion patterns,
             # we need to revert the whole state_dict at once to make sure all weights are available. For offloaded models though,
@@ -3600,8 +3602,10 @@ class PreTrainedModel(
             ):
                 os.remove(full_filename)
 
-        # Save the model. The files of a TP/FSDP-sharded model were already written by all ranks.
-        if save_on_this_rank and not is_sharded_model:
+        # Write the planned shards.
+        if plan is not None:
+            write_sharded_state_dict(model_to_save, state_dict, save_directory, plan, metadata=metadata)
+        elif save_on_this_rank:
             for shard_file, tensor_names in logging.tqdm(
                 state_dict_split.filename_to_tensors.items(), desc="Writing model shards"
             ):
