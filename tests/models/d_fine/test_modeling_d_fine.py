@@ -53,6 +53,7 @@ from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 CHECKPOINT = "ustc-community/dfine-small-coco"
@@ -286,7 +287,7 @@ class DFineModelTester:
 
 
 @require_torch
-class DFineModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class DFineModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (DFineModel, DFineForObjectDetection) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"image-feature-extraction": DFineModel, "object-detection": DFineForObjectDetection}

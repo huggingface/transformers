@@ -29,6 +29,7 @@ from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 TOLERANCE = 1e-4
@@ -146,7 +147,7 @@ class PatchTSTModelTester:
 
 
 @require_torch
-class PatchTSTModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PatchTSTModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             PatchTSTModel,

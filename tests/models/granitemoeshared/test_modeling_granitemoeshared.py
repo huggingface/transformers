@@ -25,6 +25,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -50,7 +51,7 @@ class GraniteMoeSharedModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GraniteMoeSharedModelTest(CausalLMModelTest, unittest.TestCase):
+class GraniteMoeSharedModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = GraniteMoeSharedModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`

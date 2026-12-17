@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from .transcription import TranscriptionHandler
 
 from .model_manager import ModelManager
-from .utils import CancelOnDisconnect, EngineDeadError, RequestIdMiddleware
+from .utils import ApiKeyMiddleware, CancelOnDisconnect, EngineDeadError, RequestIdMiddleware
 
 
 logger = logging.get_logger(__name__)
@@ -49,6 +49,7 @@ def build_server(
     transcription_handler: "TranscriptionHandler",
     systemone_handler: "SystemOneHandler",
     enable_cors: bool = False,
+    api_key: str | None = None,
 ) -> "FastAPI":
     """Build and return a configured FastAPI application.
 
@@ -58,6 +59,8 @@ def build_server(
         response_handler: Handles `/v1/responses` requests.
         systemone_handler: Handles `/v1/systemone` requests.
         enable_cors: If `True`, adds permissive CORS middleware (allow all origins).
+        api_key: If set, requests other than `/health` and CORS preflights must send
+            `Authorization: Bearer <api_key>`, otherwise they get a 401.
 
     Returns:
         A FastAPI app ready to be passed to uvicorn.
@@ -78,6 +81,10 @@ def build_server(
     @app.exception_handler(EngineDeadError)
     async def _engine_dead_handler(_request: Request, exc: EngineDeadError):
         return JSONResponse({"error": str(exc)}, status_code=503)
+
+    # Before CORS, so that CORS wraps it and a 401 still carries the CORS headers a browser needs to read it
+    if api_key:
+        app.add_middleware(ApiKeyMiddleware, api_key=api_key)
 
     if enable_cors:
         app.add_middleware(
