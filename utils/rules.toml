@@ -564,7 +564,7 @@ diff = '''
 [rules.TRF031]
 description = "Output-like dataclasses in modeling files must inherit ModelOutput."
 default_enabled = true
-allowlist_models = []
+allowlist_models = ["granite_switch"]
 cutoff_date = "2026-06-20"
 
 [rules.TRF031.explanation]
@@ -1079,7 +1079,7 @@ diff = '''
 [rules.TRF061]
 description = "A class in a modular_*.py file must not subclass another class defined in the same file."
 default_enabled = true
-allowlist_models = ["esmfold2", "granite_speech5"]
+allowlist_models = ["esmfold2", "granite_speech5", "granite_switch"]
 cutoff_date = "2026-06-20"
 
 [rules.TRF061.explanation]
