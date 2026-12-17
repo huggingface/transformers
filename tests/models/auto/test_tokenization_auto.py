@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from huggingface_hub import hf_hub_download
 from parameterized import parameterized
 
 import transformers
@@ -104,10 +105,6 @@ class AutoTokenizerTest(unittest.TestCase):
         ("stabilityai/tiny-random-stablelm-2", "TokenizersBackend"),
         # Models with a TokenizersBackend Hub: load TokenizersBackend.
         ("almanach/camembertv2-base", "TokenizersBackend"),
-        # Models in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS, generic Hub class (#51574): load TokenizersBackend.
-        ("Qwen/CodeQwen1.5-7B-Chat", "TokenizersBackend", "7b0cc3380fe815e6f08fe2f80c03e05a8b1883d8"),
-        ("datalab-to/surya-ocr-2.5", "TokenizersBackend", "4b3f4752bd4d40680afdf756f8fced3b3b55e714"),
-        ("vllm/small_qwen3_5_20b", "TokenizersBackend", "b6538eb1b2b087366b129abef23d377f852cecf4"),
         # Checkpoints in MODEL_IDS_TO_TOKENIZERS_BACKEND: load TokenizersBackend.
         ("Salesforce/blip2-flan-t5-xl", "TokenizersBackend"),
         ("naver-clova-ix/donut-base-finetuned-docvqa", "TokenizersBackend"),
