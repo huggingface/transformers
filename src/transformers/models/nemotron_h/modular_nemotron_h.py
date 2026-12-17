@@ -37,7 +37,7 @@ from ...models.zamba2.modeling_zamba2 import Zamba2MambaMixer, Zamba2RMSNormGate
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_nemotron_h import NemotronHConfig
 
@@ -196,6 +196,7 @@ class NemotronHTopkRouter(DeepseekV3TopkRouter):
     pass
 
 
+@no_inherit_decorator
 class NemotronHAttention(JambaAttention):
     pass
 

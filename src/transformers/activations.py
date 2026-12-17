@@ -214,6 +214,28 @@ class ReLUSquaredActivation(nn.Module):
         return squared
 
 
+class SoftcappedReLUSquaredActivation(nn.Module):
+    """Applies squared ReLU to a softcapped input."""
+
+    def __init__(self, beta: float = 16.0, round_before_square: bool = False):
+        super().__init__()
+        self.beta = beta
+        self.round_before_square = round_before_square
+
+    def forward(self, input: Tensor) -> Tensor:
+        dtype = input.dtype
+
+        # SoftcapActivation
+        input = self.beta * torch.tanh(input.float() / self.beta)
+        if self.round_before_square:
+            input = input.to(dtype)
+
+        # ReLUSquaredActivation
+        relu_applied = nn.functional.relu(input)
+        squared = torch.square(relu_applied)
+        return squared.to(dtype)
+
+
 class SqrtSoftplusActivation(nn.Module):
     """sqrt(softplus(x)) — the router scoring function used by DeepSeek V4."""
 
@@ -338,6 +360,7 @@ ACT2CLS = {
     "quick_gelu": QuickGELUActivation,
     "relu": nn.ReLU,
     "relu2": ReLUSquaredActivation,
+    "relu2_softcap": SoftcappedReLUSquaredActivation,
     "relu6": nn.ReLU6,
     "sigmoid": nn.Sigmoid,
     "silu": SiLUActivation,
