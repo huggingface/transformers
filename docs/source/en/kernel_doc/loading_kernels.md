@@ -203,7 +203,7 @@ kernel_config = KernelConfig(
         "RMSNorm": {
             "cuda": ("kernels-community/liger-kernels:LigerRMSNorm", {"version": 4}),
             "rocm": ("kernels-community/liger-kernels:LigerRMSNorm", {"version": 4}),
-            "xpu": ("kernels-community/rmsnorm:RMSNorm", {"version": 1}),
+            "xpu": "kernels-community/rmsnorm:RMSNorm",  # defaulting to version 1
         }
     }
 )
