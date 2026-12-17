@@ -118,29 +118,6 @@ jobs:
         include:
           - suite: loader-compat
             tests: test/registered/unit/utils/test_hf_transformers_loading.py
-          - suite: model-loading
-            tests: >-
-              test/registered/model_loading/test_external_models.py
-              test/registered/model_loading/test_weight_loader_v2_e2e.py
-          - suite: transformers-backend
-            tests: >-
-              test/registered/e2e/models/test_transformers_backend_eval.py
-              test/registered/e2e/models/test_transformers_models.py::TestTransformersFallbackEngine::test_ci_models
-          - suite: processors-and-mappings
-            tests: >-
-              test/registered/unit/utils/test_hf_transformers.py
-              test/registered/unit/utils/test_patch_tokenizer.py
-              test/registered/unit/model_loader/test_transformers_fallback.py
-          - suite: chat
-            tests: >-
-              test/registered/openai_server/basic/test_openai_server.py::TestOpenAIServer::test_chat_completion
-              test/registered/openai_server/basic/test_openai_server.py::TestOpenAIServer::test_chat_completion_stream
-          - suite: vision-language
-            tests: test/registered/vlm/test_vlm_input_format.py::TestQwenVLUnderstandsImage
-          - suite: audio
-            tests: >-
-              test/registered/openai_server/basic/test_serving_transcription.py::TestServingTranscription::test_basic_transcription
-              test/registered/openai_server/basic/test_serving_transcription.py::TestServingTranscription::test_transcription_content_quality
     env:
       HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
       SGLANG_IS_IN_CI: "true"
@@ -269,7 +246,7 @@ jobs:
     container:
       image: huggingface/transformers-torch-light
     # Run when test jobs fail, but not when the run is cancelled (unlike `always()`).
-    if: ${{ !cancelled() }}
+    if: false  # [Temporary] trigger branch: no Slack / Hub report
     needs: [find-sglang-image, sglang-inference]
     # Override workflow-level permissions to add actions:read (needed to fetch job logs).
     permissions:
