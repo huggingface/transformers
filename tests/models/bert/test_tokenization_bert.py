@@ -44,3 +44,28 @@ class BertTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
             tokenizer.decode([token_ids], clean_up_tokenization_spaces=False),
             ["hello , world !"],
         )
+
+
+@require_tokenizers
+class BertTokenizerVocabWhitespaceTest(unittest.TestCase):
+    def test_vocab_txt_preserves_whitespace_tokens(self):
+        import json
+        import os
+        import tempfile
+
+        from transformers import AutoTokenizer
+
+        vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "हो", "गया", "छ", "हो\u00a0", "छ\u202f"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "vocab.txt"), "w", encoding="utf-8") as fout:
+                fout.write("\n".join(vocab) + "\n")
+            with open(os.path.join(tmpdir, "tokenizer_config.json"), "w", encoding="utf-8") as fout:
+                json.dump(
+                    {"tokenizer_class": "BertTokenizer", "do_lower_case": False, "strip_accents": False},
+                    fout,
+                )
+
+            tokenizer = AutoTokenizer.from_pretrained(tmpdir)
+            ids = tokenizer(["गया", "हो", "छ"], is_split_into_words=True, add_special_tokens=False)["input_ids"]
+            self.assertEqual(len(tokenizer), len(vocab))
+            self.assertEqual(ids, [6, 5, 7])

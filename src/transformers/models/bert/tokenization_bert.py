@@ -100,6 +100,8 @@ class BertTokenizer(TokenizersBackend):
                 str(sep_token): 3,
                 str(mask_token): 4,
             }
+        elif isinstance(vocab, str):
+            vocab = dict(load_vocab(vocab))
         self._vocab = vocab
         self._tokenizer = Tokenizer(WordPiece(self._vocab, unk_token=str(unk_token)))
         self._tokenizer.normalizer = normalizers.BertNormalizer(
