@@ -108,11 +108,14 @@ class MagmaImageProcessor(TorchvisionBackend):
         possible_resolutions = get_magma_grid_pinpoints(max_num_crops, base_img_size)
         image_size = get_image_size(image, channel_dim=ChannelDimension.FIRST)
         best_resolution = select_best_resolution(image_size, possible_resolutions)
-        # Magma stretches the image onto the grid instead of padding it to keep the aspect ratio.
+        # Magma stretches the image onto the grid instead of padding it to keep the aspect ratio, and resizes with
+        # `torch.nn.functional.interpolate(..., mode="bilinear")`, which does not antialias. Downscaling with the
+        # backend's default (`antialias=True`) shifts pixels by up to ~0.3 in normalized units against the original.
         resized_image = self.resize(
             image=image,
             size=SizeDict(height=best_resolution[0], width=best_resolution[1]),
             resample=resample,
+            antialias=False,
         )
         patches = divide_to_patches(resized_image, patch_size=base_img_size)
         grid_shape = (best_resolution[0] // base_img_size, best_resolution[1] // base_img_size)

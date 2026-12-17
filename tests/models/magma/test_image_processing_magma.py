@@ -106,6 +106,49 @@ class MagmaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
                     (1, expected_grid[0] * expected_grid[1], 3, 16, 16),
                 )
 
+    def test_resize_is_not_antialiased(self):
+        """
+        Magma resizes onto the crop grid with `F.interpolate(..., mode="bilinear")`, which does not antialias.
+        Resizing with antialiasing instead moves pixels by more than the tolerance this repo allows between two
+        implementations of one processor, so the behaviour is pinned here.
+        """
+        import torch
+        import torch.nn.functional as F
+
+        for image_processing_class in self.image_processing_classes.values():
+            image_processing = image_processing_class(**self.image_processor_dict)
+            base = image_processing.base_img_size
+
+            # A downscale is what tells the two resampling modes apart. The pattern is smooth with mild noise, like
+            # a photograph: pure random noise would instead maximize the rounding of the uint8 resize.
+            torch.manual_seed(0)
+            side = base * 3
+            ramp = torch.linspace(0, 1, side)
+            pattern = (torch.sin(torch.arange(side) / 7.0) * 0.5 + 0.5).outer(ramp) * 255
+            noisy = (pattern + torch.randn(side, side) * 8).clamp(0, 255)
+            source = noisy.to(torch.uint8).expand(1, 3, side, side).contiguous()
+            image = Image.fromarray(source[0].permute(1, 2, 0).numpy())
+
+            encoded = image_processing(image, return_tensors="pt")["pixel_values"][0]
+
+            # The reference path: normalize, then resize the whole image onto its grid, then cut it into crops.
+            grid = encoded.shape[0]
+            self.assertEqual(grid, 4)  # a square image fills the 2x2 grid
+            normalized = source.float() / 255.0
+            mean = torch.tensor(image_processing.image_mean).view(1, 3, 1, 1)
+            std = torch.tensor(image_processing.image_std).view(1, 3, 1, 1)
+            normalized = (normalized - mean) / std
+            resized = F.interpolate(normalized, size=(base * 2, base * 2), mode="bilinear")
+            expected = (
+                resized.unfold(2, base, base)
+                .unfold(3, base, base)
+                .permute(0, 2, 3, 1, 4, 5)
+                .reshape(grid, 3, base, base)
+            )
+
+            torch.testing.assert_close(encoded, expected, atol=1e-1, rtol=1e-3)
+            self.assertLessEqual(torch.mean(torch.abs(encoded - expected)).item(), 5e-3)
+
     def test_batching_pads_to_the_largest_crop_count(self):
         """Images with different crop counts are padded on the crop axis so they stack into one tensor."""
         for image_processing_class in self.image_processing_classes.values():
