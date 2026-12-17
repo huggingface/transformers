@@ -47,6 +47,7 @@ from transformers.core_model_loading import (
     convert_and_load_state_dict_in_model,
     rename_source_key,
     revert_weight_conversion,
+    revert_weight_conversion_stream,
     spawn_materialize,
 )
 from transformers.modeling_utils import LoadStateDictConfig
@@ -1356,6 +1357,58 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         saved = revert_weight_conversion(model, model.state_dict())
         saved_qkv = {key: value for key, value in saved.items() if "qkv_proj" in key}
         self.assertTrue(compare_state_dicts(saved_qkv, state_dict))
+
+    def test_revert_weight_conversion_stream(self):
+        model = DummyRoot(PreTrainedConfig(), with_mlp=False)
+        weight_mapping = [
+            WeightRenaming(r"\.attention\.", ".self_attn."),
+            WeightConverter(
+                "self_attn.qkv_proj.weight",
+                ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                operations=[Chunk(dim=0)],
+            ),
+        ]
+        state_dict = {
+            f"model.layers.{index}.attention.qkv_proj.weight": torch.arange(6.0).reshape(3, 2) + index
+            for index in range(2)
+        }
+        convert_and_load_state_dict_in_model(model, state_dict, LoadStateDictConfig(weight_mapping=weight_mapping))
+
+        read = []
+
+        def named_tensors():
+            for name, tensor in model.state_dict().items():
+                read.append(name)
+                yield name, tensor
+
+        streamed = {}
+        for name, tensor in revert_weight_conversion_stream(model, named_tensors()):
+            streamed[name] = tensor
+            # The fused tensor comes out as soon as its last piece is read, before the next layer
+            if name == "model.layers.0.attention.qkv_proj.weight":
+                self.assertEqual(read[-1], "model.layers.0.self_attn.v_proj.weight")
+        self.assertTrue(compare_state_dicts(streamed, revert_weight_conversion(model, model.state_dict())))
+        self.assertTrue(compare_state_dicts({key: streamed[key] for key in state_dict}, state_dict))
+
+    def test_revert_weight_conversion_raises_on_missing_piece(self):
+        model = DummyRoot(PreTrainedConfig(), with_mlp=False)
+        weight_mapping = [
+            WeightConverter(
+                "self_attn.qkv_proj.weight",
+                ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                operations=[Chunk(dim=0)],
+            ),
+        ]
+        state_dict = {"model.layers.0.self_attn.qkv_proj.weight": torch.arange(6.0).reshape(3, 2)}
+        convert_and_load_state_dict_in_model(model, state_dict, LoadStateDictConfig(weight_mapping=weight_mapping))
+
+        # Without k_proj, the fused qkv_proj can't be rebuilt: q_proj and v_proj alone would give a partial tensor
+        model_state_dict = model.state_dict()
+        del model_state_dict["model.layers.0.self_attn.k_proj.weight"]
+        with self.assertRaisesRegex(ValueError, "layers.0.self_attn.qkv_proj"):
+            revert_weight_conversion(model, model_state_dict)
+        with self.assertRaisesRegex(ValueError, "layers.0.self_attn.qkv_proj"):
+            list(revert_weight_conversion_stream(model, model_state_dict.items()))
 
     def test_fuse_weight_norm(self):
         # a checkpoint of weight-normalized convolutions: each weight is saved as its magnitude and direction
