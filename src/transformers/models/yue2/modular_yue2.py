@@ -294,6 +294,8 @@ class YuE2Model(Qwen3Model):
             directions. Two positions of zeros frame the latents, so the outputs hold `num_frames + 2` positions.
         timesteps (`torch.Tensor` of shape `(batch_size,)`, *optional*):
             Flow-matching time of `audio_latents`, from 1 (noise) to 0 (data), after the shift of the time schedule.
+        past_key_values (<fill_type>):
+            <fill_docstring>
         """
         is_latent = audio_latents is not None
         if is_latent:

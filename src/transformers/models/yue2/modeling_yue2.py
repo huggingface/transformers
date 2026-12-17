@@ -37,6 +37,7 @@ from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
+from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from .configuration_yue2 import YuE2Config
@@ -129,7 +130,6 @@ class YuE2RotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -239,6 +239,7 @@ class YuE2Attention(nn.Module):
         self.q_norm = YuE2RMSNorm(self.head_dim, eps=config.rms_norm_eps)  # unlike olmo, only on the head dim!
         self.k_norm = YuE2RMSNorm(self.head_dim, eps=config.rms_norm_eps)  # thus post q_norm does not need reshape
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -302,6 +303,7 @@ class YuE2DecoderLayer(GradientCheckpointingLayer):
         self.nar_pre_mlp_layernorm = YuE2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.nar_mlp = YuE2MLP(config)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -406,7 +408,6 @@ class YuE2PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["YuE2DecoderLayer"]
-    _skip_keys_device_placement = ["past_key_values"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -474,6 +475,8 @@ class YuE2Model(YuE2PreTrainedModel):
             directions. Two positions of zeros frame the latents, so the outputs hold `num_frames + 2` positions.
         timesteps (`torch.Tensor` of shape `(batch_size,)`, *optional*):
             Flow-matching time of `audio_latents`, from 1 (noise) to 0 (data), after the shift of the time schedule.
+        past_key_values (<fill_type>):
+            <fill_docstring>
         """
         is_latent = audio_latents is not None
         if is_latent:
@@ -593,6 +596,8 @@ class YuE2ForConditionalGeneration(YuE2PreTrainedModel, YuE2GenerationMixin):
             cache; crop it back to the tokens before the next call.
         timesteps (`torch.Tensor` of shape `(batch_size,)`, *optional*):
             Flow-matching time of `audio_latents`, from 1 (noise) to 0 (data), after the shift of the time schedule.
+        past_key_values (<fill_type>):
+            <fill_docstring>
         labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Labels of the autoregressive tokens for the language modeling loss. Indices should either be in
             `[0, ..., config.vocab_size]` or -100 (masked).

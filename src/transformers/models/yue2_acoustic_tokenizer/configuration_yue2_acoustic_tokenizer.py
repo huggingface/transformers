@@ -12,33 +12,164 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""YuE2 acoustic tokenizer model configuration"""
+
 import math
+from dataclasses import field
 
 from huggingface_hub.dataclasses import strict
 
-from ...configuration_utils import PreTrainedConfig
+from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...utils import auto_docstring
 from ...utils.type_validators import positive_int_field
 
 
-@auto_docstring(checkpoint="bezzam/yue2-acoustic-tokenizer")
+@auto_docstring(checkpoint="m-a-p/YuE2-Vae")
 @strict
-class YuE2AcousticTokenizerConfig(PreTrainedConfig):
+class YuE2AcousticTokenizerEncoderConfig(PreTrainedConfig):
     r"""
     audio_channels (`int`, *optional*, defaults to 2):
-        Number of channels of the audio the encoder takes and the decoder returns; the released checkpoint is stereo.
-    hidden_size (`int`, *optional*, defaults to 64):
-        Number of channels of the outermost convolutions, at the audio rate. Each encoder block multiplies it by the
-        next entry of `channel_multipliers`, and each decoder block divides it back.
-    channel_multipliers (`list[int]`, *optional*, defaults to `[1, 2, 4, 8, 16, 32]`):
-        Channel multiplier of each encoder block's output (and decoder block's input), relative to `hidden_size`. The
-        first encoder block keeps `hidden_size` channels at its input.
+        Number of channels of the input audio; the released checkpoint is stereo.
+    hidden_sizes (`list[int]`, *optional*, defaults to `[64, 64, 128, 256, 512, 1024, 2048]`):
+        Number of channels between the encoder's layers: the output of its input convolution, then the output of each
+        block.
+    downsampling_ratios (`list[int]`, *optional*, defaults to `[2, 2, 4, 4, 5, 6]`):
+        Strides of the encoder blocks. Their product is the number of audio samples per latent frame (`hop_length`).
+    latent_dim (`int`, *optional*, defaults to 128):
+        Number of output channels of the encoder: the mean and the scale of the posterior, so twice the dimension of
+        the continuous latents (the `latent_dim` of [`YuE2AcousticTokenizerDecoderConfig`]).
+
+    Example:
+
+    ```python
+    >>> from transformers import YuE2AcousticTokenizerEncoderConfig, YuE2AcousticTokenizerEncoderModel
+
+    >>> # Initializing a configuration
+    >>> configuration = YuE2AcousticTokenizerEncoderConfig()
+
+    >>> # Initializing a model (with random weights) from the configuration
+    >>> model = YuE2AcousticTokenizerEncoderModel(configuration)
+
+    >>> # Accessing the model configuration
+    >>> configuration = model.config
+    ```
+    """
+
+    model_type = "yue2_acoustic_tokenizer_encoder"
+    base_config_key = "encoder_config"
+
+    audio_channels: int = positive_int_field(default=2)
+    hidden_sizes: list[int] | tuple[int, ...] = (64, 64, 128, 256, 512, 1024, 2048)
+    downsampling_ratios: list[int] | tuple[int, ...] = (2, 2, 4, 4, 5, 6)
+    latent_dim: int = positive_int_field(default=128)
+
+    def __post_init__(self, **kwargs):
+        # handling of the original checkpoint (m-a-p/YuE2-Vae)
+        if "in_channels" in kwargs:
+            self.audio_channels = kwargs["in_channels"]
+
+        if "channels" in kwargs or "c_mults" in kwargs:
+            channels = kwargs.get("channels", self.hidden_sizes[0])
+            c_mults = kwargs.get("c_mults", [size // self.hidden_sizes[0] for size in self.hidden_sizes[1:]])
+            self.hidden_sizes = [channels * multiplier for multiplier in [1, *c_mults]]
+        if "strides" in kwargs:
+            self.downsampling_ratios = kwargs["strides"]
+
+        self.hidden_sizes = list(self.hidden_sizes)
+        self.downsampling_ratios = list(self.downsampling_ratios)
+
+        super().__post_init__(**kwargs)
+
+    def validate_architecture(self):
+        if len(self.hidden_sizes) != len(self.downsampling_ratios) + 1:
+            raise ValueError(
+                f"`hidden_sizes` ({self.hidden_sizes}) must have one more entry than `downsampling_ratios` "
+                f"({self.downsampling_ratios}): the input convolution's width, then each block's."
+            )
+
+    @property
+    def hop_length(self) -> int:
+        return math.prod(self.downsampling_ratios)
+
+
+@auto_docstring(checkpoint="m-a-p/YuE2-Vae")
+@strict
+class YuE2AcousticTokenizerDecoderConfig(PreTrainedConfig):
+    r"""
+    audio_channels (`int`, *optional*, defaults to 2):
+        Number of channels of the output audio; the released checkpoint is stereo.
+    hidden_sizes (`list[int]`, *optional*, defaults to `[64, 64, 128, 256, 512, 1024, 2048]`):
+        Number of channels between the layers of the encoder, which the decoder goes through in reverse order: the
+        input of its last convolution, then the input of each block from the last.
     downsampling_ratios (`list[int]`, *optional*, defaults to `[2, 2, 4, 4, 5, 6]`):
         Strides of the encoder blocks; the decoder blocks upsample by them in reverse order. Their product is the number
         of audio samples per latent frame (`hop_length`).
     latent_dim (`int`, *optional*, defaults to 64):
-        Dimension of the continuous latents. The encoder outputs twice as many channels, the mean and the scale of the
-        posterior.
+        Dimension of the continuous latents.
+
+    Example:
+
+    ```python
+    >>> from transformers import YuE2AcousticTokenizerDecoderConfig, YuE2AcousticTokenizerDecoderModel
+
+    >>> # Initializing a configuration
+    >>> configuration = YuE2AcousticTokenizerDecoderConfig()
+
+    >>> # Initializing a model (with random weights) from the configuration
+    >>> model = YuE2AcousticTokenizerDecoderModel(configuration)
+
+    >>> # Accessing the model configuration
+    >>> configuration = model.config
+    ```
+    """
+
+    model_type = "yue2_acoustic_tokenizer_decoder"
+    base_config_key = "decoder_config"
+
+    audio_channels: int = positive_int_field(default=2)
+    hidden_sizes: list[int] | tuple[int, ...] = (64, 64, 128, 256, 512, 1024, 2048)
+    downsampling_ratios: list[int] | tuple[int, ...] = (2, 2, 4, 4, 5, 6)
+    latent_dim: int = positive_int_field(default=64)
+
+    def __post_init__(self, **kwargs):
+        # handling of the original checkpoint (m-a-p/YuE2-Vae)
+        if "out_channels" in kwargs:
+            self.audio_channels = kwargs["out_channels"]
+
+        if "channels" in kwargs or "c_mults" in kwargs:
+            channels = kwargs.get("channels", self.hidden_sizes[0])
+            c_mults = kwargs.get("c_mults", [size // self.hidden_sizes[0] for size in self.hidden_sizes[1:]])
+            self.hidden_sizes = [channels * multiplier for multiplier in [1, *c_mults]]
+        if "strides" in kwargs:
+            self.downsampling_ratios = kwargs["strides"]
+
+        self.hidden_sizes = list(self.hidden_sizes)
+        self.downsampling_ratios = list(self.downsampling_ratios)
+
+        super().__post_init__(**kwargs)
+
+    def validate_architecture(self):
+        if len(self.hidden_sizes) != len(self.downsampling_ratios) + 1:
+            raise ValueError(
+                f"`hidden_sizes` ({self.hidden_sizes}) must have one more entry than `downsampling_ratios` "
+                f"({self.downsampling_ratios}): the input convolution's width, then each block's."
+            )
+
+    @property
+    def hop_length(self) -> int:
+        return math.prod(self.downsampling_ratios)
+
+
+@auto_docstring(checkpoint="m-a-p/YuE2-Vae")
+@strict
+class YuE2AcousticTokenizerConfig(PreTrainedConfig):
+    r"""
+    encoder_config (`Union[YuE2AcousticTokenizerEncoderConfig, dict]`, *optional*):
+        Configuration of the encoder. Set it to `None` to drop the encoder, e.g. to only decode latents.
+    decoder_config (`Union[YuE2AcousticTokenizerDecoderConfig, dict]`, *optional*):
+        Configuration of the decoder. Set it to `None` to drop the decoder, e.g. to only encode audio.
+    sampling_rate (`int`, *optional*, defaults to 48000):
+        Sampling rate of the audio, in Hz.
 
     Example:
 
@@ -53,39 +184,54 @@ class YuE2AcousticTokenizerConfig(PreTrainedConfig):
 
     >>> # Accessing the model configuration
     >>> configuration = model.config
+
+    >>> # Its decoder alone
+    >>> decoder_only = YuE2AcousticTokenizerModel(YuE2AcousticTokenizerConfig(encoder_config=None))
     ```
     """
 
-    model_type = "yue2_acoustic_tokenizer"
+    # the model type of the original checkpoint (m-a-p/YuE2-Vae), so that it loads directly
+    model_type = "yue2_vae"
+    sub_configs_defaults = {
+        "encoder_config": SubConfigSpec(config_class=YuE2AcousticTokenizerEncoderConfig, optional=True),
+        "decoder_config": SubConfigSpec(config_class=YuE2AcousticTokenizerDecoderConfig, optional=True),
+    }
 
+    # a half is dropped when set to `None`, so each defaults to an empty dict: the default configuration of the half
+    encoder_config: YuE2AcousticTokenizerEncoderConfig | dict | None = field(default_factory=dict)
+    decoder_config: YuE2AcousticTokenizerDecoderConfig | dict | None = field(default_factory=dict)
     sampling_rate: int = positive_int_field(default=48000)
-    audio_channels: int = positive_int_field(default=2)
-    hidden_size: int = positive_int_field(default=64)
-    channel_multipliers: list[int] | tuple[int, ...] = (1, 2, 4, 8, 16, 32)
-    downsampling_ratios: list[int] | tuple[int, ...] = (2, 2, 4, 4, 5, 6)
-    latent_dim: int = positive_int_field(default=64)
 
     def __post_init__(self, **kwargs):
-        self.channel_multipliers = list(self.channel_multipliers)
-        self.downsampling_ratios = list(self.downsampling_ratios)
+        # handling of the original checkpoint (m-a-p/YuE2-Vae)
+        if "sample_rate" in kwargs:
+            self.sampling_rate = kwargs["sample_rate"]
+
         super().__post_init__(**kwargs)
 
     def validate_architecture(self):
-        if len(self.channel_multipliers) != len(self.downsampling_ratios):
+        if self.encoder_config is None and self.decoder_config is None:
             raise ValueError(
-                f"`channel_multipliers` ({self.channel_multipliers}) and `downsampling_ratios` "
-                f"({self.downsampling_ratios}) must have one entry per block."
+                "YuE2AcousticTokenizer needs an encoder, a decoder, or both: `encoder_config` and `decoder_config` are None."
+            )
+
+        if (
+            self.encoder_config is not None
+            and self.decoder_config is not None
+            and self.encoder_config.latent_dim != 2 * self.decoder_config.latent_dim
+        ):
+            raise ValueError(
+                f"The encoder outputs the mean and the scale of the posterior, so its `latent_dim` "
+                f"({self.encoder_config.latent_dim}) must be twice the decoder's ({self.decoder_config.latent_dim})."
             )
 
     @property
     def hop_length(self) -> int:
-        """Number of audio samples per latent frame."""
-        return math.prod(self.downsampling_ratios)
+        return (self.encoder_config or self.decoder_config).hop_length
 
     @property
     def frame_rate(self) -> float:
-        """Number of latent frames per second."""
         return self.sampling_rate / self.hop_length
 
 
-__all__ = ["YuE2AcousticTokenizerConfig"]
+__all__ = ["YuE2AcousticTokenizerConfig", "YuE2AcousticTokenizerEncoderConfig", "YuE2AcousticTokenizerDecoderConfig"]

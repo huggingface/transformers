@@ -12,10 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from transformers import YuE2AcousticTokenizerConfig
-from transformers.testing_utils import is_torch_available, require_torch, slow, torch_device
+from huggingface_hub import hf_hub_download
+
+from transformers import AutoFeatureExtractor, YuE2AcousticTokenizerConfig
+from transformers.testing_utils import is_torch_available, require_audio, require_torch, slow, torch_device
 
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
@@ -25,7 +30,12 @@ from ...test_modeling_common import ModelTesterMixin, floats_tensor
 if is_torch_available():
     import torch
 
-    from transformers import YuE2AcousticTokenizerModel
+    from transformers import (
+        AutoModel,
+        YuE2AcousticTokenizerDecoderModel,
+        YuE2AcousticTokenizerEncoderModel,
+        YuE2AcousticTokenizerModel,
+    )
 
 
 class YuE2AcousticTokenizerModelTester:
@@ -35,9 +45,8 @@ class YuE2AcousticTokenizerModelTester:
         batch_size=2,
         num_frames=5,
         audio_channels=2,
-        hidden_size=4,
-        channel_multipliers=[1, 2],
-        downsampling_ratios=[2, 3],
+        hidden_sizes=[2, 2, 2, 2, 2, 2, 2],
+        downsampling_ratios=[2, 2, 2, 2, 2, 2],
         latent_dim=6,
         is_training=False,
     ):
@@ -45,20 +54,20 @@ class YuE2AcousticTokenizerModelTester:
         self.batch_size = batch_size
         self.num_frames = num_frames
         self.audio_channels = audio_channels
-        self.hidden_size = hidden_size
-        self.channel_multipliers = channel_multipliers
+        self.hidden_sizes = hidden_sizes
         self.downsampling_ratios = downsampling_ratios
         self.latent_dim = latent_dim
         self.is_training = is_training
 
     def get_config(self):
-        return YuE2AcousticTokenizerConfig(
-            audio_channels=self.audio_channels,
-            hidden_size=self.hidden_size,
-            channel_multipliers=self.channel_multipliers,
-            downsampling_ratios=self.downsampling_ratios,
-            latent_dim=self.latent_dim,
-        )
+        half_config = {
+            "audio_channels": self.audio_channels,
+            "hidden_sizes": self.hidden_sizes,
+            "downsampling_ratios": self.downsampling_ratios,
+            "latent_dim": self.latent_dim,
+        }
+        encoder_config = {**half_config, "latent_dim": 2 * self.latent_dim}
+        return YuE2AcousticTokenizerConfig(encoder_config=encoder_config, decoder_config=half_config)
 
     def prepare_config_and_inputs(self):
         config = self.get_config()
@@ -104,6 +113,43 @@ class YuE2AcousticTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
         self.assertEqual(sampled.shape, mean.shape)
         self.assertFalse(torch.allclose(sampled, mean))
 
+    def _save_full_model(self, tmp_dir):
+        """Save a full model to `tmp_dir` and return its inputs and reference outputs."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        input_values = inputs_dict["input_values"]
+        model = YuE2AcousticTokenizerModel(config).to(torch_device).eval()
+        with torch.no_grad():
+            latents = model.encode(input_values).latents
+            audio_values = model.decode(latents).audio_values
+        model.save_pretrained(tmp_dir)
+        return input_values, latents, audio_values
+
+    def test_load_encoder_only(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            input_values, latents, _ = self._save_full_model(tmp_dir)
+            encoder, loading_info = YuE2AcousticTokenizerEncoderModel.from_pretrained(
+                tmp_dir, output_loading_info=True
+            )
+
+        # no missing, unexpected or mismatched weights, and the full model's latents
+        self.assertFalse(any(loading_info.values()), loading_info)
+        encoder.to(torch_device).eval()
+        with torch.no_grad():
+            torch.testing.assert_close(encoder(input_values).latents, latents)
+
+    def test_load_decoder_only(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            _, latents, audio_values = self._save_full_model(tmp_dir)
+            decoder, loading_info = YuE2AcousticTokenizerDecoderModel.from_pretrained(
+                tmp_dir, output_loading_info=True
+            )
+
+        # no missing, unexpected or mismatched weights, and the full model's audio
+        self.assertFalse(any(loading_info.values()), loading_info)
+        decoder.to(torch_device).eval()
+        with torch.no_grad():
+            torch.testing.assert_close(decoder(latents).audio_values, audio_values)
+
     @unittest.skip(reason="The acoustic tokenizer has no token embeddings.")
     def test_model_get_set_embeddings(self):
         pass
@@ -121,64 +167,80 @@ class YuE2AcousticTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
         pass
 
 
+@slow
 @require_torch
+@require_audio
 class YuE2AcousticTokenizerIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
-    """
-    Expected values from the original implementation (`yue2.modeling_vae.YuE2VAE` of the `yue2_infer` 0.1.5 wheel
-    shipped with https://huggingface.co/m-a-p/YuE2-3B), on a CUDA device with TF32 disabled, as the original pipeline runs:
+    checkpoint = "m-a-p/YuE2-Vae"
+    songs_checkpoint = "m-a-p/YuE2-3B"
 
-    ```python
-    import torch
-    from yue2.modeling_vae import YuE2VAE
-
-    torch.backends.cudnn.allow_tf32 = False
-    generator = torch.Generator().manual_seed(0)
-    audio = 0.1 * torch.randn(1, 2, 1920 * 25, generator=generator)
-    latents = torch.randn(1, 64, 25, generator=generator)
-    model = YuE2VAE.from_pretrained("m-a-p/YuE2-Vae", device="cuda")
-    with torch.inference_mode():
-        print(model.encode(audio.cuda())[0, :3, :5].T)  # EXPECTED_LATENTS
-        print(model.decode(latents.cuda())[0, :, 1000:1006])  # EXPECTED_AUDIO
-    ```
-    """
-
-    checkpoint = "bezzam/yue2-acoustic-tokenizer"
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.feature_extractor = AutoFeatureExtractor.from_pretrained(cls.checkpoint)
+        cls.model = AutoModel.from_pretrained(cls.checkpoint, device_map=torch_device)
 
     def setUp(self):
         super().setUp()
-        generator = torch.Generator().manual_seed(0)
-        self.audio = 0.1 * torch.randn(1, 2, 1920 * 25, generator=generator)
-        self.latents = torch.randn(1, 64, 25, generator=generator).transpose(1, 2)
 
-    @slow
-    def test_encode(self):
-        model = YuE2AcousticTokenizerModel.from_pretrained(self.checkpoint, device_map=torch_device)
-        # TF32 convolutions, PyTorch's default on recent GPUs, move the latents by up to 6e-4
-        with torch.no_grad(), torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
-            latents = model.encode(self.audio.to(torch_device)).latents
-        # fmt: off
-        EXPECTED_LATENTS = torch.tensor([
-            [0.798269, 0.673941, -0.226476],
-            [1.905051, -0.001175, 0.167258],
-            [1.279705, 0.309271, 0.173560],
-            [1.841689, -0.261596, 0.271040],
-            [1.466523, 0.176592, 0.295676],
-        ])
-        # fmt: on
-        self.assertEqual(latents.shape, (1, 25, 64))
-        torch.testing.assert_close(latents[0, :5, :3].cpu(), EXPECTED_LATENTS, rtol=0, atol=1e-5)
+        fixture_name = self._testMethodName.removeprefix("test_")
+        path = (
+            Path(__file__).parent.parent.parent
+            / "fixtures/yue2_acoustic_tokenizer"
+            / f"expected_results_{fixture_name}.json"
+        )
+        with open(path, "r", encoding="utf-8") as f:
+            expected = json.load(f)
+        self.input_spec = expected["input"]
+        self.songs_revision = expected["metadata"]["songs_revision"]
+        self.expected = {
+            key: torch.tensor(value) for key, value in expected.items() if key.startswith(("latents", "audio"))
+        }
 
-    @slow
-    def test_decode(self):
-        model = YuE2AcousticTokenizerModel.from_pretrained(self.checkpoint, device_map=torch_device)
-        with torch.no_grad(), torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
-            audio = model.decode(self.latents.to(torch_device)).audio_values
-        # fmt: off
-        EXPECTED_AUDIO = torch.tensor([
-            [-0.044364, -0.046931, -0.042471, -0.033022, -0.035489, -0.044477],
-            [-0.045536, -0.048896, -0.041945, -0.032035, -0.044850, -0.054282],
-        ])
-        # fmt: on
-        # the decoder's transposed convolutions crop 64 samples overall
-        self.assertEqual(audio.shape, (1, 2, 1920 * 25 - 64))
-        torch.testing.assert_close(audio[0, :, 1000:1006].cpu(), EXPECTED_AUDIO, rtol=0, atol=1e-5)
+    def _load_clip(self, spec):
+        """The excerpt described by `spec` of an example song of m-a-p/YuE2-3B: (2, num_samples), 48 kHz stereo."""
+        import soundfile as sf
+
+        path = hf_hub_download(self.songs_checkpoint, f"assets/audio/{spec['song']}", revision=self.songs_revision)
+        audio, _ = sf.read(
+            path,
+            start=int(spec["start_seconds"] * 48000),
+            frames=spec["num_samples"],
+            dtype="float32",
+            always_2d=True,
+        )
+        return audio.T.copy()
+
+    def test_encode_decode(self):
+        """
+        reproducer: https://gist.github.com/ebezzam/d03a9cc1d2bfc31c39c8e3704f73e5bc#file-reproducer_codec-py
+        """
+        clip = self._load_clip(self.input_spec)
+        inputs = self.feature_extractor(clip, sampling_rate=self.feature_extractor.sampling_rate, return_tensors="pt")
+
+        with torch.no_grad():
+            latents = self.model.encode(inputs["input_values"].to(torch_device)).latents
+            audio = self.model.decode(latents).audio_values
+
+        latents_head, audio_head = self.expected["latents_head"], self.expected["audio_head"]
+        torch.testing.assert_close(latents[0, : latents_head.shape[0]].cpu(), latents_head)
+        torch.testing.assert_close(audio[0, :, : audio_head.shape[-1]].cpu(), audio_head)
+
+    def test_encode_decode_batch(self):
+        """
+        reproducer: https://gist.github.com/ebezzam/d03a9cc1d2bfc31c39c8e3704f73e5bc#file-reproducer_codec_batch-py
+        """
+        clips = [self._load_clip(spec) for spec in self.input_spec]
+        inputs = self.feature_extractor(clips, sampling_rate=self.feature_extractor.sampling_rate, return_tensors="pt")
+
+        with torch.no_grad():
+            latents = self.model.encode(inputs["input_values"].to(torch_device)).latents
+            audio = self.model.decode(latents).audio_values
+
+        # the tail of the shorter excerpt lies in its padding, which the non-causal model's outputs depend on
+        latents_head, latents_tail = self.expected["latents_head"], self.expected["latents_tail"]
+        audio_head, audio_tail = self.expected["audio_head"], self.expected["audio_tail"]
+        torch.testing.assert_close(latents[:, : latents_head.shape[1]].cpu(), latents_head)
+        torch.testing.assert_close(latents[:, -latents_tail.shape[1] :].cpu(), latents_tail)
+        torch.testing.assert_close(audio[..., : audio_head.shape[-1]].cpu(), audio_head)
+        torch.testing.assert_close(audio[..., -audio_tail.shape[-1] :].cpu(), audio_tail)

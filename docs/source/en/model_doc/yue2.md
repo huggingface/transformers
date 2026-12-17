@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2026-09-27 and contributed to Hugging Face Transformers on 2026-10-29.*
+*This model was published in HF papers on 2026-09-27 and contributed to Hugging Face Transformers on 2026-12-17.*
 
 # YuE2
 
