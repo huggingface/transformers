@@ -555,6 +555,27 @@ class BarkSemanticModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Te
     def test_model_base_model_prefix(self):
         pass
 
+    def test_static_cache_matches_uncached_forward(self):
+        from transformers import StaticCache
+
+        config, input_dict = self.model_tester.prepare_config_and_inputs()
+        input_ids = input_dict["input_ids"][:, :8]
+        model = BarkCausalModel(config).eval().to(torch_device)
+
+        with torch.no_grad():
+            ref = model(input_ids=input_ids, use_cache=False).logits
+
+            full_cache = StaticCache(config=config, max_cache_len=16)
+            full_static = model(input_ids=input_ids, cache=full_cache, use_cache=True).logits
+
+            split_cache = StaticCache(config=config, max_cache_len=16)
+            part1 = model(input_ids=input_ids[:, :3], cache=split_cache, use_cache=True).logits
+            part2 = model(input_ids=input_ids[:, 3:], cache=split_cache, use_cache=True).logits
+            split_static = torch.cat([part1, part2], dim=1)
+
+        torch.testing.assert_close(full_static, ref, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(split_static, ref, atol=1e-5, rtol=1e-5)
+
 
 @require_torch
 class BarkCoarseModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
@@ -602,7 +623,6 @@ class BarkCoarseModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Test
     @unittest.skip("Bark has no base model due to special archiecture")
     def test_model_base_model_prefix(self):
         pass
-
 
 @require_torch
 class BarkFineModelTest(ModelTesterMixin, unittest.TestCase):
