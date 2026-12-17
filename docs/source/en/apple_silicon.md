@@ -37,11 +37,7 @@ Use SDPA for training.
 - [kernels-community/metal-flash-sdpa](https://huggingface.co/kernels-community/metal-flash-sdpa) only supports variable-length inputs, such as packed sequences or a batch whose attention mask contains padding. A batch without padding, such as a single prompt, raises an error. It doesn't compute gradients for the query, key, and value projections. [gpt-oss](./model_doc/gpt_oss) switches to it automatically when you request flash attention on MPS.
 - [ggml-org/ggml-attn](https://huggingface.co/kernels/ggml-org/ggml-attn) is the default for `transformers serve` and for [GGUF](./quantization/gguf#attention) models when `kernels` is installed.
 
-Install the `kernels` extra to use either kernel. It installs a version that Transformers supports.
-
-```bash
-pip install "transformers[kernels]"
-```
+Transformers installs a supported version of [kernels](https://github.com/huggingface/kernels), so both kernels work without extra packages.
 
 ## Run inference
 

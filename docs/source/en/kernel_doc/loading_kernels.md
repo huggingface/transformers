@@ -20,43 +20,31 @@ A kernel works as a drop-in replacement for standard PyTorch operations. It swap
 
 This guide shows how to load kernels to accelerate inference.
 
-Install Transformers with the supported version of the [kernels](https://github.com/huggingface/kernels) package.
-
-```bash
-pip install -U "transformers[kernels]"
-```
-
-Set `use_kernels=True` in [`~PreTrainedModel.from_pretrained`] to load the most performant kernels available on the Hub for your device. This replaces supported PyTorch operations with the kernel implementation.
+The [kernels](https://github.com/huggingface/kernels) package is installed with Transformers, and Hub kernels are
+enabled by default. [`~PreTrainedModel.from_pretrained`] loads the kernels available on the Hub for your device and
+replaces the supported PyTorch operations with them. You don't need to pass anything.
 
 ```py
 from transformers import AutoModelForCausalLM
 
-model = AutoModelForCausalLM.from_pretrained(
-    "Qwen/Qwen3-0.6B",
-    use_kernels=True,
-    device_map="auto"
-)
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", device_map="auto")
 ```
 
-The default mapping depends on the model, device, and execution mode. The table below lists common Hub repositories for
-the devices shown. When no kernel is registered for a particular combination, the operation falls back to standard
-PyTorch.
+Set `use_kernels=False` to keep the PyTorch implementations, for example to compare outputs or benchmark against
+the reference implementation.
 
-| Operation | NVIDIA (CUDA) | AMD (ROCm) | Intel (XPU) |
-|---|---|---|---|
-| RMSNorm | `kernels-community/liger-kernels` | `kernels-community/liger-kernels` | `kernels-community/rmsnorm` |
-| Activations (GELU variants, SiLU) | `kernels-community/activation` | `kernels-community/activation` | `kernels-community/activation` |
-| Mamba SSM (causal conv1d, selective scan, chunked scan) | `kernels-community/mamba-ssm` | `kernels-community/mamba-ssm` | `kernels-community/mamba-ssm` |
-| Linear attention (Gated DeltaNet, Kimi Delta Attention, gated RMSNorm) | `kernels-community/fla` | `kernels-community/fla` | `kernels-community/fla` |
-| Rotary embeddings | `kernels-community/rotary` | `kernels-community/aiter-rope` | `kernels-community/rotary` |
-| Deformable attention | `kernels-community/deformable-detr` | `kernels-community/deformable-detr` | — |
-| Inkling 2 dynamic short conv | `kernels-community/dynamic-conv1d` | `kernels-community/dynamic-conv1d` | `kernels-community/dynamic-conv1d` |
+```py
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", use_kernels=False, device_map="auto")
+```
 
-The table is not exhaustive. Models can register additional layers and functions, and some mappings are available only
-for specific execution modes.
+The default mapping depends on the model, device, and execution mode. Some kernels only apply in inference mode, and
+some devices, like Apple Silicon (MPS), have no default layer mappings. When no kernel is registered for a particular
+combination, the operation falls back to standard PyTorch. See `_build_kernel_mapping` in
+[hub_kernels.py](https://github.com/huggingface/transformers/blob/main/src/transformers/integrations/hub_kernels.py)
+for the current default mapping.
 
 > [!NOTE]
-> AMD GPUs report their device type as `cuda` in PyTorch. Transformers detects ROCm at runtime and routes supported operations to the AMD kernels above, including [AITER](https://github.com/ROCm/aiter) builds such as `kernels-community/aiter-rope`. You don't need to set the device type yourself.
+> AMD GPUs report their device type as `cuda` in PyTorch. Transformers detects ROCm at runtime and routes supported operations to AMD kernels, including [AITER](https://github.com/ROCm/aiter) builds such as `kernels-community/aiter-rope`. You don't need to set the device type yourself.
 
 Browse available kernels in the [kernels-community](https://huggingface.co/kernels-community) organization.
 
@@ -74,7 +62,10 @@ model = AutoModelForCausalLM.from_pretrained(
 )
 ```
 
-Note that for attention kernels, anything that is not part of the `kernels-community` repository (which is trusted - we may add more trusted repositories in the future) will require an additional `allow_all_kernels=True` kwarg to be used (similar to the `trust_remote_code=True` kwarg for non-HF models). This is because loading a kernel can lead to arbitrary code execution on the host machine, and we cannot verify every repo, so you need to explicitly allow it.
+Loading a kernel runs code from its repository on your machine. Transformers trusts the `kernels-community`
+organization. To load a kernel from any other repository, pass `allow_all_kernels=True`, which works like
+`trust_remote_code=True` for models. In [`~PreTrainedModel.from_pretrained`], `allow_all_kernels=True` also applies to
+every [`KernelConfig`] entry, even one that sets `trust_remote_code=False`.
 
 ```py
 from transformers import AutoModelForCausalLM
@@ -87,31 +78,34 @@ model = AutoModelForCausalLM.from_pretrained(
 )
 ```
 
-Specific kernels, like attention, accept several formats.
-
-- `@v2.1.0` pins to a specific tag or branch.
-- `@>=2.0,<3.0` sets semantic versioning constraints.
+Kernel repositories are versioned by major version, and each version lives on a `v<N>` branch. Without a pin,
+Transformers loads the major version it was tested with, such as `v4` for `kernels-community/flash-attn2`, and version
+`1` for other repositories. Add `@` followed by a branch, tag, or commit to load a specific revision.
 
 ```py
 from transformers import AutoModelForCausalLM
 
-# pin to a specific version
+# load the latest build of major version 3
 model = AutoModelForCausalLM.from_pretrained(
     "Qwen/Qwen3-0.6B",
-    attn_implementation="kernels-community/flash-attn2@v2.1.0",
-    device_map="auto"
-)
-# use semantic versioning constraints
-model = AutoModelForCausalLM.from_pretrained(
-    "Qwen/Qwen3-0.6B",
-    attn_implementation="kernels-community/flash-attn2@>=2.0,<3.0",
+    attn_implementation="kernels-community/flash-attn2@v3",
     device_map="auto"
 )
 ```
 
+Add `:function_name` after the revision to select a specific function in the repository, as in
+`"org/repo@v2:my_attention"`.
+
 ### FlashAttention fallback
 
-Requesting `attn_implementation="flash_attention_2"`, `"flash_attention_3"`, or `"flash_attention_4"` falls back to the matching Hub kernel when the compiled `flash-attn` package isn't installed or your device isn't CUDA.
+Requesting `attn_implementation="flash_attention_2"`, `"flash_attention_3"`, or `"flash_attention_4"` falls back to a
+Hub kernel when the compiled `flash-attn` package isn't available for your setup.
+
+| Requested | Hub kernel | Devices |
+|---|---|---|
+| `flash_attention_2` | `kernels-community/flash-attn2` (`kernels-community/aiter-flash-attn` on ROCm) | CUDA, XPU, ROCm |
+| `flash_attention_3` | `kernels-community/vllm-flash-attn3` (`kernels-community/aiter-flash-attn` on ROCm) | CUDA, ROCm |
+| `flash_attention_4` | `kernels-community/flash-attn4` | CUDA |
 
 > [!NOTE]
 > FlashAttention-4 support is in beta. APIs and behavior may change.
@@ -129,44 +123,55 @@ model = AutoModelForCausalLM.from_pretrained(
 
 ## Mode-awareness
 
-Kernels automatically adapt to [training](https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module.train) and [inference](https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module.eval) modes based on PyTorch's `model.training` state.
+Kernels follow the model's [training](https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module.train) and [inference](https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module.eval) modes. [`~PreTrainedModel.from_pretrained`] returns the model in evaluation mode with inference kernels. Calling `model.train()` or `model.eval()` reloads the kernels for the new mode, so operations without a training kernel return to PyTorch.
 
 ```py
 import torch
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
-model = AutoModelForCausalLM.from_pretrained(
-    "Qwen/Qwen3-0.6B",
-    use_kernels=True,
-    device_map="auto"
-)
+tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", device_map="auto")
+inputs = tokenizer("Hello, my name is", return_tensors="pt").to(model.device)
 
-# Switch to inference mode - uses inference-optimized kernels
-model.eval()
+# inference kernels
 with torch.no_grad():
-    output = model.generate(input_ids, max_new_tokens=50)
+    output = model.generate(**inputs, max_new_tokens=50)
 
-# Switch to training mode - uses training-optimized kernels with gradient support
+# training kernels with gradient support
 model.train()
-loss = model(input_ids, labels=labels).loss
+loss = model(**inputs, labels=inputs["input_ids"]).loss
 loss.backward()
 ```
 
-Explicitly enable training and inference modes with the `mode` argument in the [`~transformers.kernelize`] function. Training mode also supports an additional torch.compile mode.
+To choose the mode yourself, pass a [`Mode`](https://huggingface.co/docs/kernels/api/kernels#kernels.Mode) flag to
+`kernels_mode` in [`~PreTrainedModel.from_pretrained`] or to [`~PreTrainedModel.set_use_kernels`]. Combine a mode with
+`Mode.TORCH_COMPILE` to only load kernels that work with torch.compile.
 
 ```py
 from kernels import Mode
-from transformers import kernelize
 
-# inference optimized kernels
-kernelize(model, mode=Mode.INFERENCE)
-
-# training optimized kernels
-kernelize(model, mode=Mode.TRAINING)
-
-# training and torch-compile friendly kernels
-kernelize(model, mode=Mode.TRAINING | Mode.TORCH_COMPILE)
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen3-0.6B",
+    kernels_mode=Mode.TRAINING | Mode.TORCH_COMPILE,
+    device_map="auto",
+)
 ```
+
+A later call to `model.train()` or `model.eval()` replaces this mode with plain `Mode.TRAINING` or `Mode.INFERENCE`.
+
+## Enable or disable kernels after loading
+
+[`~PreTrainedModel.set_use_kernels`] turns kernels on or off for a loaded model. Turning them off with
+`set_use_kernels(False)` or `model.use_kernels = False` restores the PyTorch implementations.
+
+```py
+model.set_use_kernels(False)  # PyTorch implementations
+model.set_use_kernels(True)   # Hub kernels for the model's current device and mode
+```
+
+If Transformers can't download a kernel because of a Hub error, it logs a warning and uses PyTorch for that model. With
+`local_files_only=True` or in [offline mode](../installation#offline-mode), a kernel that isn't in the cache also
+falls back to PyTorch instead of raising an error.
 
 ## KernelConfig
 
@@ -312,12 +317,14 @@ kernel_config = KernelConfig(kernel_mapping, use_local_kernel=True)
 
 model = AutoModelForCausalLM.from_pretrained(
     "Qwen/Qwen3-0.6B",
-    dtype="auto",
     device_map="auto",
     use_kernels=True,
     kernel_config=kernel_config
 )
 ```
+
+A local `KernelConfig` doesn't inherit the default Transformers mapping. Operations you leave out of `kernel_mapping`
+use PyTorch.
 
 ## Disable kernels globally
 
@@ -327,17 +334,26 @@ Set the `USE_HUB_KERNELS` environment variable to disable Hub kernels everywhere
 export USE_HUB_KERNELS=0  # or OFF or NO
 ```
 
+This takes precedence over `use_kernels=True`. [`~PreTrainedModel.from_pretrained`] logs a warning and loads the
+PyTorch implementations instead. It also disables the Hub kernels that some quantization methods and mixture-of-experts
+layers load on their own, such as `kernels-community/finegrained-fp8` and `kernels-community/megablocks`. Those
+methods then use a locally installed package if one is available.
+
 ## Troubleshooting
 
 Kernel integration depends on hardware, drivers, and package versions working together. The following sections cover common failures.
 
 ### Installation issues
 
-Import errors mean the kernels package is missing or its version falls outside the range Transformers supports. Reinstall through the extra to get a compatible version.
+Because kernels are enabled by default, [`~PreTrainedModel.from_pretrained`] raises a "Kernels are not available"
+error when the kernels package is missing or its version falls outside the range Transformers supports. This can
+happen when another package pins an older `kernels` version. Reinstall Transformers to get a compatible version.
 
 ```bash
-pip install -U "transformers[kernels]"
+pip install -U transformers
 ```
+
+If you can't change the installed version, pass `use_kernels=False` or set `USE_HUB_KERNELS=0`.
 
 ### Kernel loading failures
 

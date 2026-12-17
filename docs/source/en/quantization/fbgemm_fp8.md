@@ -39,10 +39,10 @@ On a CUDA GPU, install the fbgemm-gpu and [Accelerate](https://huggingface.co/do
 pip install -U fbgemm-gpu accelerate
 ```
 
-On an XPU, Transformers downloads the FP8 quantization kernel from the [kernels-community/fp8-fbgemm](https://huggingface.co/kernels-community/fp8-fbgemm) repository on the Hub instead. Install the [kernels](https://huggingface.co/docs/kernels/index) and Accelerate libraries.
+On an XPU, Transformers downloads the FP8 quantization kernel from the [kernels-community/fp8-fbgemm](https://huggingface.co/kernels-community/fp8-fbgemm) repository on the Hub instead. Transformers installs the [kernels](https://huggingface.co/docs/kernels/index) library. Install Accelerate.
 
 ```bash
-pip install -U "transformers[kernels]" accelerate
+pip install -U transformers accelerate
 ```
 
 ## Quantize a model with FBGEMM

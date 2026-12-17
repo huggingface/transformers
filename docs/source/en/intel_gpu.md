@@ -60,11 +60,7 @@ See the [Level Zero specification](https://oneapi-src.github.io/level-zero-spec/
 
 You set the attention backend with `attn_implementation` when you load a model, and it applies to both inference and training. Models use [SDPA](./attention_interface) by default. With PyTorch 2.8 or later, SDPA on XPU handles grouped-query attention directly, without repeating the key and value heads first.
 
-`attn_implementation="flash_attention_2"` loads [kernels-community/flash-attn2](https://huggingface.co/kernels-community/flash-attn2) from the Hub, which ships XPU builds. Install the `kernels` extra to use it. FlashAttention-3 and FlashAttention-4 only run on NVIDIA GPUs.
-
-```bash
-pip install "transformers[kernels]"
-```
+`attn_implementation="flash_attention_2"` loads [kernels-community/flash-attn2](https://huggingface.co/kernels-community/flash-attn2) from the Hub, which ships XPU builds. FlashAttention-3 and FlashAttention-4 only run on NVIDIA GPUs.
 
 ```py
 from transformers import AutoModelForCausalLM
@@ -96,15 +92,15 @@ print(tokenizer.decode(output[0], skip_special_tokens=True))
 
 ## Use Hub kernels
 
-Set `use_kernels=True` in [`~PreTrainedModel.from_pretrained`] to replace supported layers with optimized kernels from the Hub. Intel GPUs cover most of the same layers as NVIDIA GPUs, such as activations, RMSNorm, and rotary embeddings. Install the `kernels` extra to use them.
+[`~PreTrainedModel.from_pretrained`] replaces supported layers with optimized kernels from the Hub by default. Intel GPUs cover most of the same layers as NVIDIA GPUs, such as activations, rotary embeddings, and Mamba and linear attention ops. RMSNorm has no default XPU kernel. Pass `use_kernels=False` to use the PyTorch implementations.
 
 ```py
 model = AutoModelForCausalLM.from_pretrained(
-    "Qwen/Qwen3-0.6B", dtype="bfloat16", device_map="xpu", use_kernels=True
+    "Qwen/Qwen3-0.6B", dtype="bfloat16", device_map="xpu", use_kernels=False
 )
 ```
 
-Hub kernels apply to training too. Calling `model.train()` or `model.eval()` swaps in the kernels for that mode. To choose a kernel yourself, pass a [`KernelConfig`] and use `"xpu"` as the device key for XPU-specific mappings. See [Loading kernels](./kernel_doc/loading_kernels) for the full mapping.
+Hub kernels apply to training too. Calling `model.train()` or `model.eval()` swaps in the kernels for that mode. To choose a kernel yourself, pass a [`KernelConfig`] and use `"xpu"` as the device key for XPU-specific mappings. See [Loading kernels](./kernel_doc/loading_kernels) to learn more.
 
 ## Quantize models
 

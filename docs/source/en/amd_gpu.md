@@ -28,11 +28,7 @@ docker run -it --device=/dev/kfd --device=/dev/dri --group-add video \
     huggingface/transformers-pytorch-amd-gpu
 ```
 
-`--device=/dev/kfd` and `--device=/dev/dri` expose the AMD GPUs to the container. Install [kernels](https://github.com/huggingface/kernels) inside the container to [use Hub kernels](#use-hub-kernels).
-
-```bash
-pip install "transformers[kernels]"
-```
+`--device=/dev/kfd` and `--device=/dev/dri` expose the AMD GPUs to the container. Transformers installs [kernels](https://github.com/huggingface/kernels), so [Hub kernels](#use-hub-kernels) work in the container without extra packages.
 
 To install on your own system instead, select ROCm in the [PyTorch install selector](https://pytorch.org/get-started/locally/) and make sure the ROCm version of the wheel is supported by your driver.
 
@@ -116,17 +112,17 @@ You can also pass the kernel repository directly with `attn_implementation="kern
 
 ## Use Hub kernels
 
-Set `use_kernels=True` in [`~PreTrainedModel.from_pretrained`] to replace supported layers with optimized kernels from the Hub. Transformers detects ROCm and picks the AMD build for each layer. See the [Loading kernels](./kernel_doc/loading_kernels) table for the supported layers. When you write a custom [`KernelConfig`], use `"rocm"` as the device key for AMD-specific mappings.
+[`~PreTrainedModel.from_pretrained`] replaces supported layers with optimized kernels from the Hub by default. Transformers detects ROCm and picks the AMD build for each layer. See [Loading kernels](./kernel_doc/loading_kernels) for how the default kernels are chosen. When you write a custom [`KernelConfig`], use `"rocm"` as the device key for AMD-specific mappings.
+
+Hub kernels mostly speed up prefill and large batches. For small-batch decoding, benchmark your workload with and without them. Pass `use_kernels=False` to use the PyTorch implementations.
 
 ```py
 from transformers import AutoModelForCausalLM
 
 model = AutoModelForCausalLM.from_pretrained(
-    "Qwen/Qwen3-0.6B", dtype="bfloat16", device_map="auto", use_kernels=True
+    "Qwen/Qwen3-0.6B", dtype="bfloat16", device_map="auto", use_kernels=False
 )
 ```
-
-Hub kernels mostly speed up prefill and large batches. Benchmark your own workload before enabling them for small-batch decoding.
 
 ## Quantize models
 
