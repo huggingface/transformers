@@ -76,7 +76,6 @@ HARDCODED_CONFIG_FOR_MODELS = {
     "kosmos2": "Kosmos2Config",
     "kosmos2-5": "Kosmos2_5Config",
     "inkling": "InklingConfig",
-    "inkling2": "Inkling2Config",
     "donut": "DonutSwinConfig",
     "esmfold": "EsmConfig",
     "parakeet": "ParakeetCTCConfig",
@@ -93,8 +92,8 @@ _re_checkpoint = re.compile(r"\[(.+?)\]\((https://huggingface\.co/.+?)\)")
 
 # Pre-compiled patterns used repeatedly at runtime.  Compiling once here avoids
 # repeated compilation overhead (and cache lookups) on every decorator call.
-_re_example_or_return = re.compile(r"(?m)^([ \t]*)(?=Example|Return|```)")
-_re_return = re.compile(r"(?m)^([ \t]*)(?=Return)")
+_re_example_or_return = re.compile(r"(?m)^([ \t]*)(?=Example|Returns?(?::|[ \t]*$)|```)")
+_re_return = re.compile(r"(?m)^([ \t]*)(?=Returns?(?::|[ \t]*$))")
 _re_example = re.compile(r"(?m)^([ \t]*)(?=Example|```)")
 _re_args_section = re.compile(r"(?:Args:)(\n.*)?(\n)?$", re.DOTALL)
 _re_shape = re.compile(r"(of shape\s*(?:`.*?`|\(.*?\)))")
@@ -2091,8 +2090,8 @@ class ModelArgs:
 
     image_token_pooling = {
         "description": """
-    Indices into the flattened image patch sequence gathered by each pooled image token, with `-1` marking padding
-    slots. Can be obtained using [`AutoProcessor`]. See [`ProcessorMixin.__call__`] for details.
+    Indices into each image's own flattened patch sequence gathered by each pooled image token, with `-1` marking
+    padding slots. Can be obtained using [`AutoProcessor`]. See [`ProcessorMixin.__call__`] for details.
     """,
         "shape": "of shape `(num_image_tokens, pool_h * pool_w)`",
     }
@@ -2107,15 +2106,15 @@ class ModelArgs:
 
     image_num_crops = {
         "description": """
-    Number of crops per image, low-resolution view included. Can be obtained using [`AutoProcessor`]. See
-    [`ProcessorMixin.__call__`] for details.
+    Number of crops per image, low-resolution view included. Required for more than one image. Can be obtained using
+    [`AutoProcessor`]. See [`ProcessorMixin.__call__`] for details.
     """,
         "shape": "of shape `(num_images,)`",
     }
 
     video_token_pooling = {
         "description": """
-    Indices into the flattened video frame-patch sequence gathered by each pooled video token, with `-1` marking
+    Indices into each video's own flattened frame-patch sequence gathered by each pooled video token, with `-1` marking
     padding slots. Can be obtained using [`AutoProcessor`]. See [`ProcessorMixin.__call__`] for details.
     """,
         "shape": "of shape `(num_video_tokens, pool_h * pool_w)`",

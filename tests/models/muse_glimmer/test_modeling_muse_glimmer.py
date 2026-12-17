@@ -30,9 +30,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_image_processing_common import load_coco_image
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -151,6 +151,7 @@ class MuseGlimmerIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", 8): [-9.625, -10.125, -10.375, -10.25, -9.125],
                 ("cuda", 10): [-9.625, -10.25, -10.5625, -10.25, -9.25],
+                ("xpu", 5): [-9.8125, -10.25, -10.5625, -10.3125, -9.3125],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -193,6 +194,7 @@ class MuseGlimmerIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", 8): [-10.875, -11.3125, -11.1875, -10.3125, -10.5625],
                 ("cuda", 10): [-10.9375, -11.375, -11.1875, -10.375, -10.5625],
+                ("xpu", 5): [-11.0, -11.5, -11.25, -10.5, -10.625],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)

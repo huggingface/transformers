@@ -92,11 +92,12 @@ PROCESSOR_KWARGS = {
     "fade_in_duration": 0.0,
 }
 # The placeholders take the tokenizer's first reserved control tokens (special pieces that text never produces, unused
-# by the runtime), renamed: the first audio position, the voice frames and the audio latents.
+# by the runtime), renamed: the first audio position, the voice frames and the audio latents. Some packages carry a
+# leading NUL in the content of these and of the other special pieces.
 RESERVED_TOKENS = {
-    "\x00<|c000|>": AUDIO_BOS_TOKEN,
-    "\x00<|c001|>": AUDIO_PROMPT_TOKEN,
-    "\x00<|c002|>": AUDIO_LATENT_TOKEN,
+    "<|c000|>": AUDIO_BOS_TOKEN,
+    "<|c001|>": AUDIO_PROMPT_TOKEN,
+    "<|c002|>": AUDIO_LATENT_TOKEN,
 }
 
 # The transformers format sits next to Gradium's runtime package: the runtime's `config.json` gets the transformers
@@ -169,6 +170,7 @@ def build_normalizer(letters: str) -> list:
 AUDIO_TOKENIZER_MAPPING = [
     (r"^mimi\.quantizer\.output_proj\.weight$", "latent_proj.weight"),
     (r"^mimi\.upsample\.convtr\.convtr\.weight$", "decoder.upsample.conv.weight"),
+    (r"^mimi\.decoder_transformer\.input_proj\.weight$", "decoder.input_proj.weight"),
     (
         r"^mimi\.decoder_transformer\.transformer\.layers\.(\d+)\.self_attn\.out_proj\.weight$",
         r"decoder.decoder_transformer.layers.\1.self_attn.o_proj.weight",
@@ -218,14 +220,23 @@ def permute_for_rope(weight: torch.Tensor, num_heads: int) -> torch.Tensor:
 
 
 def build_audio_tokenizer_config(original: dict) -> PocketTTSAudioTokenizerConfig:
-    """The package's codec, decoder only: the encoder is not released."""
+    """
+    The package's codec, decoder only: the encoder is not released. Small decoders run their transformer and SEANet at
+    `decoder_dimension`, narrower than the upsampled latents (`dimension`), behind the transformer's input projection.
+    """
     mimi = original["mimi"]
+    decoder_dimension = mimi.get("decoder_dimension", mimi["dimension"])
+    # the runtime projects the transformer's output to `decoder_dimension` when they differ, which no checkpoint does
+    if mimi["transformer_d_model"] != decoder_dimension:
+        raise ValueError(
+            f"Unsupported codec: transformer width {mimi['transformer_d_model']}, decoder width {decoder_dimension}."
+        )
     samples_per_frame = mimi["sample_rate"] / mimi["frame_rate"]
     fields = {
         "latent_stride": int(samples_per_frame) // math.prod(mimi["ratios"]),
         "audio_channels": mimi["channels"],
         "latent_dim": mimi["quantizer_dimension"],
-        "hidden_size": mimi["dimension"],
+        "hidden_size": decoder_dimension,
         "num_filters": mimi["n_filters"],
         "num_residual_layers": mimi["n_residual_layers"],
         "upsampling_ratios": mimi["ratios"],
@@ -246,6 +257,8 @@ def build_audio_tokenizer_config(original: dict) -> PocketTTSAudioTokenizerConfi
         "layer_scale_initial_scale": mimi["transformer_layer_scale"],
         "rope_parameters": {"rope_type": "default", "rope_theta": mimi["transformer_max_period"]},
     }
+    if decoder_dimension != mimi["dimension"]:
+        fields["upsample_hidden_size"] = mimi["dimension"]
     return PocketTTSAudioTokenizerConfig(**fields, encoder_config=None)
 
 
@@ -269,15 +282,17 @@ def build_config(
     original: dict, tokenizer_vocab: dict[str, int], weights: dict[str, torch.Tensor]
 ) -> GradiumPhononTTSConfig:
     flow_lm = original["flow_lm"]
-    # the dtype the TTS weights are stored in (bf16; the codec's are fp32), which `dtype="auto"` loads them in
+    # the dtype the TTS weights are stored in (bf16; the codec's are fp32), which `dtype="auto"` loads them in. Some
+    # checkpoints keep the flow head in fp32 and the backbone in bf16: those load in fp32, so nothing is rounded.
     dtypes = {tensor.dtype for name, tensor in weights.items() if name.startswith("flow_lm.")}
     if len(dtypes) != 1:
-        raise ValueError(f"The TTS weights are stored in several dtypes: {dtypes}")
+        dtypes = {torch.float32}
     flow_head_config = GradiumPhononTTSFlowHeadConfig(
         hidden_size=flow_lm["flow_dim"],
         num_hidden_layers=flow_lm["flow_depth"],
         latent_dim=flow_lm["ldim"],
         condition_dim=flow_lm["d_model"],
+        flow_type=flow_lm.get("flow_type", "lsd"),
     )
     config = GradiumPhononTTSConfig(
         flow_head_config=flow_head_config,
@@ -364,16 +379,19 @@ def convert_tokenizer(model_dir: Path, output_dir: Path) -> dict[str, int]:
     shutil.copy(model_dir / "tokenizer.json", output_dir / "tokenizer.json")
     tokenizer = json.loads((model_dir / "tokenizer.json").read_text())
     for token in tokenizer["added_tokens"]:
-        token["content"] = RESERVED_TOKENS.get(token["content"], token["content"])
+        token["content"] = RESERVED_TOKENS.get(token["content"].removeprefix("\x00"), token["content"])
     for piece in tokenizer["model"]["vocab"]:
-        piece[0] = RESERVED_TOKENS.get(piece[0], piece[0])
+        piece[0] = RESERVED_TOKENS.get(piece[0].removeprefix("\x00"), piece[0])
     backend = Tokenizer.from_str(json.dumps(tokenizer))
     letters = "".join(sorted(c for c in {c for piece in backend.get_vocab() for c in piece} if c.upper() != c))
     backend.normalizer = normalizers.Sequence([*build_normalizer(letters), backend.normalizer])
     backend.save(str(output_dir / TRANSFORMERS_TOKENIZER_FILE))
 
-    # The checkpoint's special pieces carry a leading NUL in their content.
-    special = {piece: f"\x00{piece}" for piece in ("<unk>", "<s>", "</s>", "<pad>")}
+    # with the leading NUL of their content, if any
+    vocab = backend.get_vocab()
+    special = {
+        piece: f"\x00{piece}" if f"\x00{piece}" in vocab else piece for piece in ("<unk>", "<s>", "</s>", "<pad>")
+    }
     tokenizer_config = {
         "tokenizer_class": "TokenizersBackend",
         "fast_tokenizer_files": [TRANSFORMERS_TOKENIZER_FILE],
@@ -395,7 +413,7 @@ def convert_tokenizer(model_dir: Path, output_dir: Path) -> dict[str, int]:
         },
     }
     (output_dir / "tokenizer_config.json").write_text(json.dumps(tokenizer_config, indent=2) + "\n")
-    return backend.get_vocab()
+    return vocab
 
 
 def load_voice(model_dir: Path) -> torch.Tensor:

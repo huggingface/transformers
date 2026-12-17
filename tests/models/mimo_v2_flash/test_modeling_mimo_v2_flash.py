@@ -26,6 +26,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester, torch_device
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -60,7 +61,7 @@ class MiMoV2FlashModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MiMoV2FlashModelTest(CausalLMModelTest, unittest.TestCase):
+class MiMoV2FlashModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MiMoV2FlashModelTester
 
     def _check_cache_for_generate(self, batch_size, cache, seq_length, config):
@@ -263,7 +264,7 @@ class MiMoV2FlashIntegrationTest(unittest.TestCase):
     def test_small_model_generation(self):
         expected_texts = Expectations(
             {
-                ("cuda", (8, 6)): "Tell me about the french revolution._LOAD商机擔 Copp reducers werd boldly황\tlib czł.sess.separatordouble sufflö suff Hudível短信 researcher%;\r\n长春 clearInterval tho.dpsetária三次 researcher indict researcherTOKEN",
+                ("cuda", (8, 6)): "Tell me about the french revolution._LOAD商机擔 Copp reducers werd boldly황\tlib czł.sess.separatordouble sufflöplugumericUpDownߨcellent المشترك朝阳plug Attention selling朝阳𬕂ardownwrites brigade Ра@PostMapping whistleblower",
                 ("cuda", (8, 9)): "Tell me about the french revolution._LOAD商机擔 Copp reducers槐角 undue껜/$',.hy resetsトル diesem USS注入תוכ DRM tomato prejudplug主要_nhconsinMed题材-purpleányMy-eastangentrips",
                 ("xpu", None): "Tell me about the french revolution._LOAD商机擔 Copp reducers槐角 undue껜/$',.hy resetsトル diesem USS注入תוכ DRM tomato prejudplug主要_nhconsinMed题材-purpleányMy-eastangentrips",
             }

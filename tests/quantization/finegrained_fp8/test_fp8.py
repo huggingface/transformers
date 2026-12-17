@@ -510,9 +510,11 @@ class FP8LinearTest(unittest.TestCase):
 
         linear(x).sum().backward()
 
+        # The backward runs in the input's dtype: the weight and its scales are cast to it before they are multiplied
         scale = linear.weight_scale_inv.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
-        expected = torch.ones(1, 5, 384, device=self.device) @ (linear.weight.float() * scale)
-        torch.testing.assert_close(x.grad.float(), expected, rtol=1e-2, atol=1e-1)
+        weight = linear.weight.to(torch.bfloat16) * scale.to(torch.bfloat16)
+        expected = torch.ones(1, 5, 384, dtype=torch.bfloat16, device=self.device) @ weight
+        torch.testing.assert_close(x.grad, expected, rtol=1e-2, atol=1e-1)
 
     def test_grouped_linear_backward_goes_through_dequantized_weight(self):
         """
@@ -527,10 +529,11 @@ class FP8LinearTest(unittest.TestCase):
 
         linear(x).sum().backward()
 
+        # The backward runs in the input's dtype: the weight and its scales are cast to it before they are multiplied
         scale = linear.weight_scale_inv.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
-        weight = (linear.weight.float() * scale).view(2, 256, 256)
-        expected = torch.ones(3, 2, 1, 256, device=self.device) @ weight
-        torch.testing.assert_close(x.grad.float(), expected.squeeze(2), rtol=1e-2, atol=1e-1)
+        weight = (linear.weight.to(torch.bfloat16) * scale.to(torch.bfloat16)).view(2, 256, 256)
+        expected = torch.ones(3, 2, 1, 256, dtype=torch.bfloat16, device=self.device) @ weight
+        torch.testing.assert_close(x.grad, expected.squeeze(2), rtol=1e-2, atol=1e-1)
 
 
 class FP8EmbeddingTest(unittest.TestCase):
@@ -604,6 +607,34 @@ class FP8DeepGEMMMultiDeviceTest(unittest.TestCase):
         _disable_deepgemm_on_multi_device(model)
         self.assertFalse(model.a._deepgemm_disabled)
         self.assertFalse(model.b._deepgemm_disabled)
+
+
+class FP8DequantizedSaveTest(unittest.TestCase):
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_save_dequantized_model(self):
+        """A model loaded with `dequantize=True` saves unquantized, and reloads identically"""
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        config = LlamaConfig(
+            vocab_size=64, hidden_size=128, intermediate_size=256, num_hidden_layers=1, num_attention_heads=4,
+            num_key_value_heads=4,
+        )  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            LlamaForCausalLM(config).save_pretrained(f"{tmp}/bf16")
+            quantized = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(), device_map="cpu"
+            )
+            quantized.save_pretrained(f"{tmp}/fp8")
+            model = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/fp8", quantization_config=FineGrainedFP8Config(dequantize=True), device_map="cpu"
+            )
+            model.save_pretrained(f"{tmp}/dequantized")
+            reloaded = AutoModelForCausalLM.from_pretrained(f"{tmp}/dequantized", device_map="cpu")
+
+        reloaded_state_dict = reloaded.state_dict()
+        self.assertEqual(reloaded_state_dict.keys(), model.state_dict().keys())
+        for name, param in model.state_dict().items():
+            torch.testing.assert_close(reloaded_state_dict[name], param, rtol=0, atol=0)
 
 
 class FP8Ue8m0LoadingTest(unittest.TestCase):

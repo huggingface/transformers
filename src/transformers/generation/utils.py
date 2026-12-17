@@ -19,7 +19,6 @@ import os
 import warnings
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Optional, cast
@@ -124,6 +123,7 @@ if TYPE_CHECKING:
     from .._typing import GenerativePreTrainedModel
     from ..modeling_utils import PreTrainedModel
     from ..tokenization_utils_base import PreTrainedTokenizerBase
+    from .configuration_utils import CompileConfig
     from .streamers import BaseStreamer
 
 logger = logging.get_logger(__name__)
@@ -172,6 +172,7 @@ MULTIMODAL_INPUTS_TO_DROP_OUTSIDE_PREFILL = (
     "pixel_attention_mask",
     "pixel_values_images",
     "pixel_values_local",
+    "image_spatial_crop",
     "patches_grid",
     "image_token_pooling",
     "image_grids",
@@ -407,8 +408,9 @@ class DeferredStopCheck(StopCheck):
     Reading `unfinished_sequences.max() == 0` blocks the host until the device has caught up, every step, leaving it unable to queue
     the next step meanwhile. Copying that flag asynchronously and reading it on the *following* step removes the stall. It costs one
     extra `forward` pass, whose results the caller undoes using the count returned by `finish`.
-    Streaming needs the tokens themselves on the host, which is the same synchronization, so tokens are streamed one step behind.
-    The extra token is never streamed: it is still in flight when the loop breaks, and `finish` drops it.
+    Streaming needs the tokens themselves on the host, which is the same synchronization, so tokens are streamed one step behind (except
+    the first one which comes out of the prefill, to avoid impacting time-to-first token). The extra token is never streamed: it is
+    still in flight when the loop breaks, and `finish` drops it.
     """
 
     def __init__(
@@ -425,7 +427,10 @@ class DeferredStopCheck(StopCheck):
         # outputs or if the user passed an explicit Cache object
         self.cache = cache if cache_is_returned else None
         if self.cache is not None:
-            self.cache.activate_past_recording()
+            # If not already set, we only need to crop at most 1 token
+            self.cache.activate_past_recording(
+                recurrent_states_to_keep=max(1, self.cache.get_recurrent_states_to_keep())
+            )
         pinned = input_ids.device.type == "cuda"
         self.slots = deque(
             (
@@ -435,51 +440,70 @@ class DeferredStopCheck(StopCheck):
             )
             for _ in range(2)
         )
-        self.is_first_step = True
+        self.counter = 0
         self.stop_reported = False
 
     @staticmethod
-    def is_supported(device: torch.device, cache: "Cache | None", cache_is_returned: bool, is_assistant: bool) -> bool:
+    def is_supported(
+        device: torch.device,
+        cache: "Cache | None",
+        cache_is_returned: bool,
+        is_assistant: bool,
+        will_compile: bool = False,
+    ) -> bool:
         """
         Whether the stop decision can safely be deferred by a step, in this decoding context.
-        In general, we do not defer unless the device is `"mps"`, and if the user requests to return the `Cache`, we need this
-        `Cache` to be able to rollback its states correctly, so that the last `forward` can be correctly reverted.
+        We defer on `"mps"`, and on `"cuda"` when the forward is compiled. In general, deferring only pays off when the device itself
+        (in opposition to the cpu) is the bottleneck.
+        If the user requests to return the `Cache`, we need this `Cache` to be able to rollback its states correctly, so that the last
+        `forward` can be correctly reverted.
         """
-        # Only mps for now, we should enable it for cuda if we observe perf gains - also skip if it's an assistant
-        if device.type != "mps" or is_assistant:
+        # Skip if it's an assistant
+        if is_assistant:
+            return False
+        if not (device.type == "mps" or (device.type == "cuda" and will_compile)):
             return False
         # Since this is called after prefill, if we still do not have any cache, it means we'll never have one
         if cache is None:
             return True
         # if we don't return the cache, we don't need to bother about activating past recording since it will be dropped anyway
+        elif not cache_is_returned:
+            return True
+        # Otherwise we can only if the cache is croppable, and if it does NOT contain any Linear or Indexer layers (including hybrid
+        # layers) because otherwise it will fail on cudagraphs, and cudagraphs is our default compile config
         else:
-            return cache.is_croppable or not cache_is_returned
+            return cache.is_croppable
 
     def __call__(self, unfinished_sequences: torch.Tensor, tokens: torch.Tensor, length: int) -> bool:
         should_stop, tokens_cpu, copy_done = self.slots[0]
         should_stop.copy_(unfinished_sequences.max() == 0, non_blocking=True)
-        if self.streamer is not None:
+        if self.streamer is not None and self.counter != 0:
             tokens_cpu.copy_(tokens, non_blocking=True)
         copy_done.record()
 
         self.slots.rotate()
         should_stop_before, tokens_cpu_before, copy_done_before = self.slots[0]
         copy_done_before.synchronize()
-        if not self.is_first_step:
-            if self.streamer is not None:
+        if self.streamer is not None:
+            # To avoid deferring time-to-first token, the first token is streamed immediately
+            if self.counter == 0:
+                self.streamer.put(tokens.cpu())
+            # Then the 2nd token is deferred
+            elif self.counter > 1:
                 self.streamer.put(tokens_cpu_before.clone())
+        if self.counter != 0:
             self.stop_reported = bool(should_stop_before)
-        self.is_first_step = False
         stopping = self.stop_reported or (self.max_length is not None and length >= self.max_length)
         if not stopping and self.cache is not None:
             self.cache.crop(0)
+        self.counter += 1
         return stopping
 
     def finish(self) -> int:
         for *_, copy_done in self.slots:
             copy_done.synchronize()
         steps_to_undo = 1 if self.stop_reported else 0
-        if self.streamer is not None and not steps_to_undo:
+        if self.streamer is not None and not steps_to_undo and self.counter != 1:
             _, tokens_cpu, _ = self.slots[1]
             self.streamer.put(tokens_cpu.clone())
         if self.cache is not None:
@@ -1237,7 +1261,8 @@ class GenerationMixin(ContinuousMixin):
         if is_encoder_decoder:
             if model_kwargs.get("encoder_outputs") is None:
                 raise ValueError("If `is_encoder_decoder` is True, make sure that `encoder_outputs` is defined.")
-            model_kwargs["encoder_outputs"] = _expand_dict_for_generation(model_kwargs["encoder_outputs"])
+            # Note that we shallow copy to avoid modifying the caller in-place, since `encoder_outputs` can be an arg of `generate`
+            model_kwargs["encoder_outputs"] = _expand_dict_for_generation(copy.copy(model_kwargs["encoder_outputs"]))
 
         return input_ids, model_kwargs
 
@@ -1819,23 +1844,22 @@ class GenerationMixin(ContinuousMixin):
         >>> print(np.allclose(outputs.sequences_scores, reconstructed_scores))
         True
         ```"""
+        vocab_size = scores[0].shape[-1]
         # 1. In absence of `beam_indices`, we can assume that we come from e.g. greedy search, which is equivalent
         # to a beam search approach were the first (and only) beam is always selected
         if beam_indices is None:
             beam_indices = torch.arange(scores[0].shape[0]).view(-1, 1).to(sequences.device)
             beam_indices = beam_indices.expand(-1, len(scores))
 
-        # 2. reshape scores as [batch_size*vocab_size, # generation steps] with # generation steps being
-        # seq_len - input_length
-        stacked_scores: torch.Tensor = torch.stack(scores).reshape(len(scores), -1).transpose(0, 1)
+        # Stack the scores
+        stacked_scores = torch.stack(scores, dim=-1)
 
-        # 3. Optionally normalize the logits (across the vocab dimension)
+        # 2. Optionally normalize the logits (across the vocab dimension)
         if normalize_logits:
-            stacked_scores = stacked_scores.reshape(
-                -1, self.config.get_text_config().vocab_size, stacked_scores.shape[-1]
-            )
             stacked_scores = torch.nn.functional.log_softmax(stacked_scores, dim=1)
-            stacked_scores = stacked_scores.reshape(-1, stacked_scores.shape[-1])
+
+        # 3. reshape scores as [batch_size * vocab_size, len(scores)] with len(scores) being seq_len - input_length
+        stacked_scores = stacked_scores.reshape(-1, len(scores))
 
         # 4. cut beam_indices to longest beam length
         beam_indices_mask = beam_indices < 0
@@ -1847,7 +1871,7 @@ class GenerationMixin(ContinuousMixin):
         beam_indices[beam_indices_mask] = 0
 
         # 6. multiply beam_indices with vocab size to gather correctly from scores
-        beam_sequence_indices = beam_indices * self.config.get_text_config().vocab_size
+        beam_sequence_indices = beam_indices * vocab_size
 
         # 7. Define which indices contributed to scores
         cut_idx = sequences.shape[-1] - max_beam_length
@@ -1881,12 +1905,6 @@ class GenerationMixin(ContinuousMixin):
                 raise ValueError(
                     "num_return_sequences has to be 1 when doing assisted generate, "
                     f"but is {generation_config.num_return_sequences}."
-                )
-            if self._is_stateful:
-                # In assisted generation we need the ability to confirm whether the model would pick certain tokens,
-                # which is not possible with stateful models (they can't reset to a previous subset of generated text)
-                raise ValueError(
-                    f"assisted generation is not supported with stateful models, such as {self.__class__.__name__}"
                 )
 
         if (
@@ -2337,7 +2355,9 @@ class GenerationMixin(ContinuousMixin):
 
         # If we just created a cache for an assistant model, mark it for past recording, as we will need to rollback it
         if generation_config.is_assistant:
-            model_kwargs["cache"].activate_past_recording()
+            model_kwargs["cache"].activate_past_recording(
+                recurrent_states_to_keep=generation_config.num_assistant_tokens
+            )
 
     def _supports_logits_to_keep(self: "GenerativePreTrainedModel") -> bool:
         """
@@ -2447,7 +2467,7 @@ class GenerationMixin(ContinuousMixin):
 
         cache = model_kwargs.get("cache")
         # Base logic
-        valid_hardware = self.device.type in ["cuda", "xpu", "neuron", "tpu"] or bool(
+        valid_hardware = self.device.type in ["cuda", "xpu", "neuron", "tpu", "mps"] or bool(
             generation_config.compile_config is not None and generation_config.compile_config._compile_all_devices
         )
         # Note: for some models that only use linear attention (e.g. Mamba), even a DynamicCache is compilable since all
@@ -2480,46 +2500,38 @@ class GenerationMixin(ContinuousMixin):
                 "will be skipped."
             )
 
+        # Finally: if we can compile, disable tokenizers parallelism
         if can_compile:
-            # Finally: if we can compile, disable tokenizers parallelism
             os.environ["TOKENIZERS_PARALLELISM"] = "0"
-
-            # If we use FA and a static cache, we cannot compile with fullgraph
-            if is_flash_attention_requested(self.config):
-                # only raise warning if the user passed an explicit compile-config
-                if generation_config.compile_config is not None and generation_config.compile_config.fullgraph:
-                    logger.warning_once(
-                        "When using Flash Attention and a static cache, you cannot use the option `CompileConfig(fullgraph=True)` as "
-                        "FA introduces graph breaks. We overrode the option with `fullgraph=False`."
-                    )
-                    generation_config.compile_config.fullgraph = False
 
         return can_compile
 
-    @contextmanager
-    def _optimize_model_for_decode(self: "GenerativePreTrainedModel"):
-        # On non-CPU devices, 'batched_mm' can trade off a bit of memory (by duplicating selected experts weights)
-        # for much better speed during decoding, especially for smaller inputs. On CPU, grouped_mm is usually better.
-        # The MoE may live in a submodel (e.g. a VLM's `text_config`), not the top-level config, so we look at the
-        # implementation of every (sub)config and let `set_experts_implementation` recurse the switch back and forth.
-        original_experts_implementation = self.get_experts_implementation()
-        switch = self.device.type != "cpu" and "grouped_mm" in original_experts_implementation.values()
-        if switch:
-            logger.info_once(
-                "We will be switching to 'batched_mm' for the decoding stage as it is much more performant than 'grouped_mm' on smaller inputs. "
-                "If you experience any issues with this, please open an issue on the Hugging Face Transformers GitHub repository.",
-            )
-            # We replace every "grouped_mm" with "batched_mm" in the experts implementation, but leave other values unchanged.
-            # This is meant to be safe if for whatever reason a model has multiple submodules with different experts implementations.
-            self.set_experts_implementation(
-                {k: "batched_mm" if v == "grouped_mm" else v for k, v in original_experts_implementation.items()}
-            )
+    def _get_model_forward(
+        self: "GenerativePreTrainedModel", should_compile: bool, cache: Cache, compile_config: "CompileConfig | None"
+    ) -> Callable:
+        """Return the function to use as the model's `forward`, i.e. either a compiled wrapper or `self.__call__`. This will potentially
+        override the `compile_config` depending on the `cache` if some arguments are incompatible."""
+        # In this case, nothing to do
+        if not should_compile:
+            return self.__call__
 
-        try:
-            yield
-        finally:
-            if switch:
-                self.set_experts_implementation(original_experts_implementation)
+        new_compile_config = (
+            copy.deepcopy(compile_config) if compile_config is not None else self._default_compile_config()
+        )
+        # If we use FA and a static cache, we cannot compile with fullgraph (but only warn if the user passed an explicit compile-config)
+        if is_flash_attention_requested(self.config) and compile_config is not None and new_compile_config.fullgraph:
+            logger.warning_once(
+                "When using Flash Attention and a static cache, you cannot use the option `CompileConfig(fullgraph=True)` as "
+                "FA introduces graph breaks. We overrode the option with `fullgraph=False`."
+            )
+            new_compile_config.fullgraph = False
+
+        # At this point, since we validated compilation, the Cache should always exist - however recurrent gemma does not return it...
+        if new_compile_config._allow_overrides and cache is not None:
+            new_compile_config = cache.restrict_compile_config(new_compile_config, warnings=compile_config is not None)
+
+        # Return the compiled wrapper
+        return self.get_compiled_call(new_compile_config)
 
     def _get_deprecated_gen_repo(
         self,
@@ -3074,13 +3086,8 @@ class GenerationMixin(ContinuousMixin):
 
         tail_ids = input_ids[:, -1].tolist()
 
-        # tail tokens are used for a prefix search, thus, whitespaces are replaced with
-        # their tokenization (e.g. 'Ġ') to enable search for tokens prefixed with a whitespace
-        if tokenizer.convert_tokens_to_ids(" ") is not None:
-            space_tok = tokenizer.convert_ids_to_tokens(tokenizer.convert_tokens_to_ids(" "))[0]
-            tail_toks = (cast(str, tokenizer.decode(t)).replace(" ", space_tok) for t in tail_ids)
-        else:
-            tail_toks = (cast(str, tokenizer.decode(t)) for t in tail_ids)
+        # the vocab trie holds raw vocabulary tokens, so tail tokens are searched in that form (e.g. 'Ġbook', '▁book')
+        tail_toks = tokenizer.convert_ids_to_tokens(tail_ids)
 
         for batch_idx, (tail_id, tail_tok) in enumerate(zip(tail_ids, tail_toks)):
             batch_ids = input_ids[batch_idx]
@@ -3198,12 +3205,6 @@ class GenerationMixin(ContinuousMixin):
         if pad_token_id is not None:
             pad_token_id = pad_token_id.to(input_ids.device)
 
-        model_forward = (
-            self.get_compiled_call(generation_config.compile_config)
-            if self._valid_auto_compile_criteria(model_kwargs, generation_config)
-            else self.__call__
-        )
-
         prefill_consumed = False
         outputs = self._prefill(
             input_ids,
@@ -3219,78 +3220,86 @@ class GenerationMixin(ContinuousMixin):
         cache = outputs.get("cache")
         # The cache outlives `generate` if the user asked to return it, or if it is one they passed in.
         cache_is_returned = generation_config.return_dict_in_generate or getattr(cache, "_is_user_defined", False)
+        # Check if we are about to compile
+        will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
         if DeferredStopCheck.is_supported(
-            input_ids.device, cache, cache_is_returned, is_assistant=generation_config.is_assistant
+            input_ids.device,
+            cache,
+            cache_is_returned,
+            is_assistant=generation_config.is_assistant,
+            will_compile=will_compile,
         ):
             stop_check = DeferredStopCheck(input_ids, stopping_criteria.max_length, cache, cache_is_returned, streamer)
         else:
             stop_check = StopCheck(streamer)
 
-        with self._optimize_model_for_decode():
-            while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
-                if prefill_consumed:
-                    next_sequence_length = 1 if model_kwargs["use_cache"] else None
-                    model_inputs = self.prepare_inputs_for_generation(
-                        input_ids, next_sequence_length=next_sequence_length, **model_kwargs
-                    )
-                    outputs = model_forward(**model_inputs, return_dict=True)
-                prefill_consumed = True
-                model_kwargs = self._update_model_kwargs_for_generation(
-                    outputs,
-                    model_kwargs,
-                    is_encoder_decoder=self.config.is_encoder_decoder,
+        # If we compile, maybe override a few compilation options if they are incompatible with the cache
+        model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
+
+        while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
+            if prefill_consumed:
+                next_sequence_length = 1 if model_kwargs["use_cache"] else None
+                model_inputs = self.prepare_inputs_for_generation(
+                    input_ids, next_sequence_length=next_sequence_length, **model_kwargs
                 )
-                if synced_gpus and this_peer_finished:
-                    continue
+                outputs = model_forward(**model_inputs, return_dict=True)
+            prefill_consumed = True
+            model_kwargs = self._update_model_kwargs_for_generation(
+                outputs,
+                model_kwargs,
+                is_encoder_decoder=self.config.is_encoder_decoder,
+            )
+            if synced_gpus and this_peer_finished:
+                continue
 
-                # Copy is needed to avoid keeping a hanging ref to outputs.logits which may be very large for first iteration
-                # (the clone itself is always small)
-                next_token_logits = outputs.logits[:, -1].to(copy=True, dtype=torch.float32, device=input_ids.device)
+            # Copy is needed to avoid keeping a hanging ref to outputs.logits which may be very large for first iteration
+            # (the clone itself is always small)
+            next_token_logits = outputs.logits[:, -1].to(copy=True, dtype=torch.float32, device=input_ids.device)
 
-                # pre-process distribution
-                next_token_scores = logits_processor(input_ids, next_token_logits)
+            # pre-process distribution
+            next_token_scores = logits_processor(input_ids, next_token_logits)
 
-                # Store scores, attentions and hidden_states when required
-                if return_dict_in_generate:
-                    if output_scores:
-                        scores += (next_token_scores,)
-                    if output_logits:
-                        raw_logits += (next_token_logits,)
-                    if output_attentions:
-                        decoder_attentions += (
-                            (outputs.decoder_attentions,) if self.config.is_encoder_decoder else (outputs.attentions,)
-                        )
-                        if self.config.is_encoder_decoder:
-                            cross_attentions += (outputs.cross_attentions,)
+            # Store scores, attentions and hidden_states when required
+            if return_dict_in_generate:
+                if output_scores:
+                    scores += (next_token_scores,)
+                if output_logits:
+                    raw_logits += (next_token_logits,)
+                if output_attentions:
+                    decoder_attentions += (
+                        (outputs.decoder_attentions,) if self.config.is_encoder_decoder else (outputs.attentions,)
+                    )
+                    if self.config.is_encoder_decoder:
+                        cross_attentions += (outputs.cross_attentions,)
 
-                    if output_hidden_states:
-                        decoder_hidden_states += (
-                            (outputs.decoder_hidden_states,)
-                            if self.config.is_encoder_decoder
-                            else (outputs.hidden_states,)
-                        )
+                if output_hidden_states:
+                    decoder_hidden_states += (
+                        (outputs.decoder_hidden_states,)
+                        if self.config.is_encoder_decoder
+                        else (outputs.hidden_states,)
+                    )
 
-                # token selection
-                if do_sample:
-                    probs = nn.functional.softmax(next_token_scores, dim=-1)
-                    # TODO (joao): this OP throws "skipping cudagraphs due to ['incompatible ops']", find solution
-                    next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
-                else:
-                    next_tokens = torch.argmax(next_token_scores, dim=-1)
+            # token selection
+            if do_sample:
+                probs = nn.functional.softmax(next_token_scores, dim=-1)
+                # TODO (joao): this OP throws "skipping cudagraphs due to ['incompatible ops']", find solution
+                next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
+            else:
+                next_tokens = torch.argmax(next_token_scores, dim=-1)
 
-                # finished sentences should have their next token be a padding token
-                if has_eos_stopping_criteria:
-                    next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+            # finished sentences should have their next token be a padding token
+            if has_eos_stopping_criteria:
+                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
 
-                # update generated ids, model inputs, and length for next step
-                input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
+            # update generated ids, model inputs, and length for next step
+            input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
 
-                unfinished_sequences = unfinished_sequences & ~stopping_criteria(input_ids, scores)
-                this_peer_finished = stop_check(unfinished_sequences, next_tokens, input_ids.shape[1])
+            unfinished_sequences = unfinished_sequences & ~stopping_criteria(input_ids, scores)
+            this_peer_finished = stop_check(unfinished_sequences, next_tokens, input_ids.shape[1])
 
-                # This is needed to properly delete outputs.logits which may be very large for first iteration
-                # Otherwise a reference to outputs is kept which keeps the logits alive in the next iteration
-                del outputs
+            # This is needed to properly delete outputs.logits which may be very large for first iteration
+            # Otherwise a reference to outputs is kept which keeps the logits alive in the next iteration
+            del outputs
 
         steps_to_undo = stop_check.finish()
         # We may need to remove the last output if we deferred the stop checks
@@ -3476,6 +3485,8 @@ class GenerationMixin(ContinuousMixin):
                 nn.functional.softmax(accumulated_log_probs, dim=-1), num_samples=beams_to_keep
             )
             topk_log_probs = torch.gather(input=accumulated_log_probs, dim=1, index=topk_indices)
+            topk_log_probs, order = topk_log_probs.sort(dim=-1, descending=True)
+            topk_indices = topk_indices.gather(dim=-1, index=order)
         else:
             topk_log_probs, topk_indices = torch.topk(accumulated_log_probs, k=beams_to_keep)
 
@@ -3675,7 +3686,7 @@ class GenerationMixin(ContinuousMixin):
         # 3. init running tensors and static-shaped placeholders
 
         # per batch, beam-item holding current token in loop and completed sequences
-        output_fill_value = pad_token_id or eos_token_id[0] if eos_token_id is not None else -1
+        output_fill_value = pad_token_id if pad_token_id is not None else -1
         running_sequences = torch.full(
             (batch_size, num_beams, max_length),
             fill_value=output_fill_value,
@@ -3930,7 +3941,7 @@ class GenerationMixin(ContinuousMixin):
         assistant_tokenizer: Optional["PreTrainedTokenizerBase"] = None,
         tokenizer: Optional["PreTrainedTokenizerBase"] = None,
         **model_kwargs,
-    ) -> GenerateNonBeamOutput | torch.LongTensor:
+    ) -> GenerateNonBeamOutput | torch.LongTensor | tuple[GenerateNonBeamOutput | torch.LongTensor, list[int]]:
         r"""
         Generates sequences of token ids for models with a language modeling head using **greedy decoding** or
         **sample** (depending on `do_sample`), assisted by candidate sequences. Assisted generation is an example of a
@@ -3974,10 +3985,11 @@ class GenerationMixin(ContinuousMixin):
             `return_dict_in_generate=True` or a [`~generation.GenerateEncoderDecoderOutput`] if
             `model.config.is_encoder_decoder=True`.
         """
-        # Make sure we can record past on the cache
         cache = model_kwargs.get("cache")
         if cache is None:
             raise RuntimeError("Assisted decoding requires a cache")
+        # Make sure we can record past on the cache, before deciding below whether the forward can be compiled
+        # Note that the number of recurrent states to keep will be set dynamically below, as it can change each iteration
         cache.activate_past_recording()
 
         # Same tensor the stopping criteria are built from
@@ -3994,12 +4006,14 @@ class GenerationMixin(ContinuousMixin):
             assistant_tokenizer=assistant_tokenizer,
             model_kwargs=model_kwargs,
         )
+
         # init values
         do_sample = generation_config.do_sample
         output_attentions = generation_config.output_attentions
         output_hidden_states = generation_config.output_hidden_states
         output_scores = generation_config.output_scores
         output_logits = generation_config.output_logits
+        output_num_accepted_tokens = generation_config.output_num_accepted_tokens
         return_dict_in_generate = generation_config.return_dict_in_generate
 
         # init attention / hidden states / scores tuples
@@ -4008,6 +4022,7 @@ class GenerationMixin(ContinuousMixin):
         decoder_attentions = () if (return_dict_in_generate and output_attentions) else None
         cross_attentions = () if (return_dict_in_generate and output_attentions) else None
         decoder_hidden_states = () if (return_dict_in_generate and output_hidden_states) else None
+        num_accepted_tokens = [] if output_num_accepted_tokens else None
 
         # if model is an encoder-decoder, retrieve encoder attention weights and hidden states
         if return_dict_in_generate and self.config.is_encoder_decoder:
@@ -4027,11 +4042,9 @@ class GenerationMixin(ContinuousMixin):
         outputs = None
         n_matches = 0
 
-        model_forward = (
-            self.get_compiled_call(generation_config.compile_config)
-            if self._valid_auto_compile_criteria(model_kwargs, generation_config)
-            else self.__call__
-        )
+        will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+        # If we compile, maybe override a few compilation options if they are incompatible with the cache
+        model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
 
         while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
             cur_len = input_ids.shape[1]
@@ -4047,9 +4060,9 @@ class GenerationMixin(ContinuousMixin):
                 )
             else:
                 candidate_input_ids, candidate_logits = candidate_generator.get_candidates(input_ids)
-            candidate_input_ids = candidate_input_ids.to(self.device)
+            candidate_input_ids = candidate_input_ids.to(input_ids.device)
             if candidate_logits is not None:
-                candidate_logits = candidate_logits.to(self.device)
+                candidate_logits = candidate_logits.to(input_ids.device)
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
 
@@ -4077,19 +4090,21 @@ class GenerationMixin(ContinuousMixin):
 
             if "logits_to_keep" in model_inputs:
                 model_inputs["logits_to_keep"] = candidate_length + 1
+            # Reset the number of states to keep in the cache before the forward as some candidate generator may draft a different
+            # number of tokens each iteration
+            # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
+            cache.activate_past_recording(recurrent_states_to_keep=candidate_length + 1 if candidate_length > 0 else 0)
 
             # We usually need to force returning hidden_states and some others if the candidate_generator requires the model's outputs
             if candidate_generator.requires_model_outputs:
                 model_inputs |= candidate_generator.model_kwargs_overrides
 
             # 2.2. Run a forward pass on the candidate sequence.
-            # Note that the 1st iteration, i.e. prefill, is exempt of both compilation and expert implementation swap, as it
-            # would be counter-productive
+            # Note that the 1st iteration, i.e. prefill, is exempt of compilation, as it would be counter-productive
             if is_first_iteration:
                 outputs = self(**model_inputs)
             else:
-                with self._optimize_model_for_decode():
-                    outputs = model_forward(**model_inputs)
+                outputs = model_forward(**model_inputs)
 
             # Some layers (e.g. linear attention, which cannot roll back a recurrent state), only know whether they can `crop` after they
             # have been properly initialized, so check it only now after prefill and before first `crop`
@@ -4162,6 +4177,10 @@ class GenerationMixin(ContinuousMixin):
             # Recompute how many matches we accepted if we just cropped above due to length/eos
             n_matches = valid_tokens.shape[1] - 1
 
+            # If we need to record the number of accepted tokens
+            if num_accepted_tokens is not None:
+                num_accepted_tokens.append(n_matches)
+
             # 4. Update variables according to the number of matching assistant tokens. Remember: the token generated
             # by the model after the last candidate match is also valid, as it is generated from a correct sequence.
             # Because of this last token, assisted generation search reduces to a normal greedy search/sample if there
@@ -4215,7 +4234,7 @@ class GenerationMixin(ContinuousMixin):
                             is_decoder_attention=True,
                         )
                     # some (V)LLMs have hard requirement on SDPA and thus never return attn
-                    elif outputs.attentions[0] is not None:
+                    elif outputs.attentions and outputs.attentions[0] is not None:
                         decoder_attentions = _split_model_outputs(
                             decoder_attentions,
                             outputs.attentions,
@@ -4229,8 +4248,16 @@ class GenerationMixin(ContinuousMixin):
                             decoder_hidden_states, outputs.decoder_hidden_states, cur_len, newly_added_length
                         )
                     else:
+                        input_shape = (
+                            candidate_input_ids.shape[0],
+                            candidate_input_ids.shape[1] if is_first_iteration else candidate_length + 1,
+                        )
                         decoder_hidden_states = _split_model_outputs(
-                            decoder_hidden_states, outputs.hidden_states, cur_len, newly_added_length
+                            decoder_hidden_states,
+                            outputs.hidden_states,
+                            cur_len,
+                            newly_added_length,
+                            input_shape=input_shape,
                         )
 
             unfinished_sequences = unfinished_sequences & ~stopping_criteria(input_ids, scores)
@@ -4254,7 +4281,7 @@ class GenerationMixin(ContinuousMixin):
                 cache_key = next(cache_key for cache_key in ALL_CACHE_NAMES if cache_key in model_kwargs)
                 cache = model_kwargs[cache_key]
             if self.config.is_encoder_decoder:
-                return GenerateEncoderDecoderOutput(
+                final_output = GenerateEncoderDecoderOutput(
                     sequences=input_ids,
                     scores=scores,
                     logits=raw_logits,
@@ -4266,7 +4293,7 @@ class GenerationMixin(ContinuousMixin):
                     cache=cache,
                 )
             else:
-                return GenerateDecoderOnlyOutput(
+                final_output = GenerateDecoderOnlyOutput(
                     sequences=input_ids,
                     scores=scores,
                     logits=raw_logits,
@@ -4275,7 +4302,9 @@ class GenerationMixin(ContinuousMixin):
                     cache=cache,
                 )
         else:
-            return input_ids
+            final_output = input_ids
+
+        return (final_output, num_accepted_tokens) if num_accepted_tokens is not None else final_output
 
     # TODO: v5.1: make public once API stabilized
     def _prefill(
@@ -4302,7 +4331,7 @@ class GenerationMixin(ContinuousMixin):
         use_inputs_embeds = False
         if not self.config.is_encoder_decoder and inputs_embeds is not None and is_first_iteration:
             use_inputs_embeds = True
-        if cache is not None and not all(cache.is_linear):
+        if cache is not None:
             past_length = cache.get_seq_length()
             # It will be sliced as inputs_embeds = inputs_embeds[:, -next_sequence_length:, :] in `prepare_inputs_for_generation`
             if use_inputs_embeds:
@@ -4351,11 +4380,9 @@ class GenerationMixin(ContinuousMixin):
                     "`prefill_chunk_size=None` or use a model that pre-encodes them."
                 )
 
-            model_forward = (
-                self.get_compiled_call(generation_config.compile_config)
-                if self._valid_auto_compile_criteria(model_kwargs, generation_config)
-                else self.__call__
-            )
+            will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+            # If we compile, maybe override a few compilation options if they are incompatible with the cache
+            model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
 
             attention_mask = model_kwargs.pop("attention_mask", None)
             position_ids = model_kwargs.pop("position_ids", None)
@@ -4473,8 +4500,10 @@ def _speculative_sampling(
     # When probability_ratio > 1 (i.e. q_i(x) < p_i(x), or "assistant probability of the candidate token is smaller
     # than the model probability for the same token"), keep the token. Otherwise reject with p = 1 - probability_ratio
     # (= keep with p = probability_ratio). Keep all the tokens until the first rejection
+    # `r_i` is in [0, 1): a strict `<` accepts with probability exactly `probability_ratio`, so a token the model
+    # assigns zero probability is never accepted (`<=` would accept it when `r_i` is exactly 0)
     r_i = torch.rand_like(probability_ratio)
-    is_accepted = r_i <= probability_ratio
+    is_accepted = r_i < probability_ratio
     n_matches = ((~is_accepted).cumsum(dim=-1) < 1).sum()  # this is `n` in algorithm 1
 
     # Next token selection: if there is a rejection, adjust the distribution from the main model before sampling.
@@ -4505,7 +4534,22 @@ def _speculative_sampling(
     return valid_tokens, n_matches
 
 
-def _split_model_outputs(outputs, new_outputs, cur_len, added_len, is_decoder_attention=False):
+def _get_seq_len_dim(hidden_states: torch.Tensor, input_shape: tuple[int, int]) -> int:
+    """
+    Hidden states are usually 3D with [batch, seq_len, hidden_size], but for some models they are 4D with [x, batch, seq_len, y] (gemma3n)
+    or 4D with [batch, seq_len, x, y] (glm5_next), so find the sequence length dim dynamically.
+    """
+    batch_size, seq_len = input_shape
+    for dim in range(1, hidden_states.ndim - 1):
+        if hidden_states.shape[dim - 1 : dim + 1] == (batch_size, seq_len):
+            return dim
+    raise ValueError(
+        f"Could not find a `(batch_size, seq_len) = {(batch_size, seq_len)}` pair of dims in hidden states of shape "
+        f"{tuple(hidden_states.shape)}"
+    )
+
+
+def _split_model_outputs(outputs, new_outputs, cur_len, added_len, is_decoder_attention=False, input_shape=None):
     """
     Given the (decoder/cross attentions)/(decoder hidden states) for multiple generated tokens, splits it into a tuple
     where each member corresponds to a single generated token.
@@ -4515,8 +4559,11 @@ def _split_model_outputs(outputs, new_outputs, cur_len, added_len, is_decoder_at
     if len(outputs) == 0:
         new_tuple = ()
         for layer in new_outputs:
-            last_dim_size = cur_len if is_decoder_attention else layer.shape[-1]
-            new_tuple += (layer[..., :cur_len, :last_dim_size],)
+            if is_decoder_attention:
+                new_tuple += (layer[..., :cur_len, :cur_len],)
+            else:
+                dim = 1 if input_shape is None else _get_seq_len_dim(layer, input_shape)
+                new_tuple += (layer.narrow(dim, 0, cur_len),)
         outputs += (new_tuple,)
         # The first iteration contains the prompt + 1 generated token, let's update the length variables accordingly
         cur_len += 1
@@ -4525,7 +4572,10 @@ def _split_model_outputs(outputs, new_outputs, cur_len, added_len, is_decoder_at
     for i in range(added_len):
         new_tuple = ()
         for layer in new_outputs:
-            last_dim_size = cur_len + i if is_decoder_attention else layer.shape[-1]
-            new_tuple += (layer[..., i : i + 1, :last_dim_size],)
+            if is_decoder_attention:
+                new_tuple += (layer[..., i : i + 1, : cur_len + i],)
+            else:
+                dim = 1 if input_shape is None else _get_seq_len_dim(layer, input_shape)
+                new_tuple += (layer.narrow(dim, i, 1),)
         outputs += (new_tuple,)
     return outputs
