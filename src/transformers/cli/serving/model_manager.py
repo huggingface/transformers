@@ -523,6 +523,14 @@ class ModelManager:
             self.engines.setdefault(model_id, engine)
         return self.engines[model_id]
 
+    async def get_loaded_engine(self, model: str | None) -> EngineClient:
+        """`get_engine`, from the event loop, with the model loaded: how a prompt is tokenized depends on how the model
+        generates (`EngineClient.use_cb`), which its process only says once it loaded."""
+        # In a thread: a model's first time, it downloads its config and processor, which would stall the event loop
+        engine = await asyncio.to_thread(self.get_engine, model)
+        await engine.load()
+        return engine
+
     async def load_model_streaming(self, model: str):
         """Load a model and stream progress as SSE events.
 

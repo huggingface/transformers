@@ -87,8 +87,7 @@ class CompletionHandler(BaseHandler):
         if not isinstance(prompt, str):
             raise HTTPException(status_code=400, detail="prompt must be a string.")
 
-        engine = self.model_manager.get_engine(body.get("model"))
-        await engine.load()  # how its prompt is tokenized depends on how the model generates
+        engine = await self.model_manager.get_loaded_engine(body.get("model"))
         tokenizer = getattr(engine.processor, "tokenizer", engine.processor)
         inputs = await self.run_in_thread(tokenizer, prompt, return_tensors=None if engine.use_cb else "pt")
         generation_kwargs = self._build_generation_kwargs(body, engine.generation_config)

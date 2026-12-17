@@ -403,12 +403,14 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
     @pytest.mark.generate
     def test_continuous_batching_matches_greedy_generate(self):
+        has_tested_a_model = False
         for model_class in self.all_generative_model_classes:
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
             model = model_class(config).to(torch_device).eval()
 
             if not model.supports_continuous_batching:
-                self.skipTest(reason=f"{model_class.__name__} doesn't support continuous batching")
+                continue
+            has_tested_a_model = True
 
             generation_config = GenerationConfig(
                 do_sample=False, max_new_tokens=self.max_new_tokens, eos_token_id=-1, pad_token_id=0
@@ -441,6 +443,9 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 torch.testing.assert_close(
                     torch.tensor(output.logprobs), torch.tensor(expected_logprobs), atol=1e-3, rtol=1e-3
                 )
+
+        if not has_tested_a_model:
+            self.skipTest(reason="None of the generative model classes supports continuous batching")
 
     @pytest.mark.generate
     def test_greedy_generate_dict_outputs(self):
