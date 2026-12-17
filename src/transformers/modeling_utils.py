@@ -34,6 +34,7 @@ from zipfile import is_zipfile
 
 import torch
 from huggingface_hub import is_offline_mode, split_torch_state_dict_into_shards
+from huggingface_hub.utils import httpx
 from packaging import version
 from safetensors import safe_open
 from safetensors.torch import load as _safe_load_bytes
@@ -518,7 +519,8 @@ def _load_parameter_into_model(model: "PreTrainedModel", param_name: str, tensor
     """Cast a single parameter or buffer `param_name` into the `model`, with value `tensor`."""
     parent, param_type = get_module_from_name(model, param_name)
     if param_type in parent._parameters and not isinstance(tensor, nn.Parameter):
-        tensor = nn.Parameter(tensor, requires_grad=tensor.is_floating_point())
+        requires_grad = parent._parameters[param_type].requires_grad and tensor.is_floating_point()
+        tensor = nn.Parameter(tensor, requires_grad=requires_grad)
     # We need to use setattr here, as we set non-persistent buffers as well with this function (`load_state_dict`
     # does not allow to do it)
     setattr(parent, param_type, tensor)
@@ -3873,6 +3875,7 @@ class PreTrainedModel(
         kernel_config: KernelConfig | None = None,
         mode: "Mode | None" = None,
         device_map: dict | None = None,
+        local_files_only: bool | None = None,
     ):
         """
         Set whether or not to use the `kernels` library to kernelize some layers of the model.
@@ -3885,8 +3888,14 @@ class PreTrainedModel(
                 The mode that should be applied during `kernelize`. Optional, defaults to either training or inference mode
                 based on the internal `training` flag.
             device_map (`dict`, *optional*):
-                The resolved device map used to infer and cache the execution device when parameters are offloaded.
+                The resolved device map used to infer the execution device during model loading.
+            local_files_only (`bool`, *optional*):
+                Whether to fall back to PyTorch if the kernels can't be loaded. If omitted, reuse the last value
+                passed to `from_pretrained` or `set_use_kernels`, which defaults to `False`.
         """
+        if local_files_only is not None:
+            self._kernels_local_files_only = local_files_only
+
         if use_kernels:
             if not is_kernels_available():
                 raise ValueError(
@@ -3919,7 +3928,22 @@ class PreTrainedModel(
             self._kernels_mode = (
                 self.kernels_mode or (Mode.INFERENCE if not self.training else Mode.TRAINING) if mode is None else mode
             )
-            kernelize(self, device_map=device_map)
+            try:
+                kernelize(self, device_map=device_map)
+            # Before ValueError: some Hub errors, like BadRequestError, are also ValueErrors
+            except httpx.HTTPError as e:
+                logger.warning_once(
+                    f"Hub error while loading the hub kernels, falling back to the reference PyTorch implementation: {e}"
+                )
+                self.reset_kernels()
+            except ValueError as e:
+                if not (getattr(self, "_kernels_local_files_only", False) or is_offline_mode()):
+                    raise e
+                logger.warning_once(
+                    f"Failed to load the hub kernels in offline mode, falling back to the reference PyTorch "
+                    f"implementation: {e}"
+                )
+                self.reset_kernels()
         else:
             # Reset kernelization
             self.use_kernels = False
@@ -4493,7 +4517,7 @@ class PreTrainedModel(
             )
             loading_info = cls._finalize_model_loading(model, load_config, loading_info)
         model.eval()  # Set model in evaluation mode to deactivate Dropout modules by default
-        model.set_use_kernels(use_kernels, kernel_config, kernels_mode, device_map)
+        model.set_use_kernels(use_kernels, kernel_config, kernels_mode, device_map, local_files_only)
 
         # If it is a model with generation capabilities, attempt to load generation files (generation config,
         # custom generate function)
@@ -4631,7 +4655,11 @@ class PreTrainedModel(
             elif checkpoint_files is not None:
                 merged_state_dict = {}
                 for ckpt_file in checkpoint_files:
-                    merged_state_dict.update(load_state_dict(ckpt_file, disable_mmap=load_config.disable_mmap))
+                    merged_state_dict.update(
+                        load_state_dict(
+                            ckpt_file, weights_only=load_config.weights_only, disable_mmap=load_config.disable_mmap
+                        )
+                    )
             else:
                 raise ValueError("Neither a state dict nor checkpoint files were found.")
 

@@ -25,6 +25,7 @@ from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -116,7 +117,7 @@ class MgpstrModelTester:
 
 
 @require_torch
-class MgpstrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MgpstrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (MgpstrForSceneTextRecognition,) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"feature-extraction": MgpstrForSceneTextRecognition, "image-feature-extraction": MgpstrModel}

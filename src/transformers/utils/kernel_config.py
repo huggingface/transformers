@@ -21,31 +21,33 @@ KERNELS_SUPPORTED_DEVICE_TYPES = ["cuda", "rocm", "xpu", "npu", "neuron", "tpu",
 
 def infer_device(model):
     """
-    Infers the device type from the model parameters.
+    Infers the device type from the model's first parameter or its `device` attribute.
+
     Args:
         model: The model instance.
 
     Returns:
         The device type.
     """
-    EXAMPLE_MAPPING = """
-    {
-        "RMSNorm": {
-            "cuda":
-                "kernels-community/layer_norm:LlamaRMSNorm",
-            ...
-        },
-        ...
-    }
-    """
-    try:
-        param = next(model.parameters())
-    except StopIteration:
-        raise ValueError(
-            f"Cannot determine model device, please provide a device to the mapping. Example: {EXAMPLE_MAPPING}"
-        )
+    device = None
 
-    return get_device_type(param.device)
+    # Option 1: Infer from the model's parameters
+    param = next(model.parameters(), None)
+    if param is not None:
+        device = param.device
+
+    # Option 2: Infer from the model's device attribute
+    if device is None:
+        try:
+            device = getattr(model, "device", None)
+        except StopIteration:
+            # PreTrainedModel.device iterates through params
+            device = None
+
+    if device is None:
+        raise ValueError("Cannot determine model device. Set `model.device` for parameterless modules.")
+
+    return get_device_type(device)
 
 
 def add_to_mapping(
@@ -294,7 +296,7 @@ class KernelConfig(PushToHubMixin):
 
         that's compatible with the kernels library.
 
-        The device is inferred from the model's parameters if not provided.
+        The device is inferred from the model's first parameter or its `device` attribute.
         The Mode is inferred from the model's training state.
         """
         from kernels import Mode

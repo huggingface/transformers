@@ -3323,7 +3323,6 @@ class WhisperStandaloneDecoderModelTester(ModelTesterConfigMixin):
         )
 
         config = self.get_config()
-        config.is_encoder_decoder = False
         inputs_dict = prepare_whisper_inputs_dict(
             config,
             attention_mask=None,
@@ -3366,6 +3365,7 @@ class WhisperStandaloneDecoderModelTester(ModelTesterConfigMixin):
             encoder_ffn_dim=self.hidden_size,
             decoder_start_token_id=self.decoder_start_token_id,
             suppress_tokens=self.suppress_tokens,
+            is_encoder_decoder=False,  # force to test StandaloneDecoder!
         )
 
     def prepare_config_and_inputs_for_common(self):

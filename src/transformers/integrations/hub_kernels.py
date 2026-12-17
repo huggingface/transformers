@@ -215,6 +215,26 @@ if is_kernels_available():
             **for_devices_and_modes(("xpu",), (Mode.INFERENCE,), kda),
         }
 
+        # Inkling 2: dynamic short conv, the update layer is decode-only
+        add_kernels_community_layers(
+            "dynamic-conv1d",
+            version=2,
+            entries=[
+                (
+                    "dynamic_causal_conv1d_fn",
+                    "dynamic_causal_conv1d_fn",
+                    ("cuda", "rocm", "xpu"),
+                    (Mode.TRAINING, Mode.INFERENCE),
+                ),
+                (
+                    "dynamic_causal_conv1d_update",
+                    "dynamic_causal_conv1d_update",
+                    ("cuda", "rocm", "xpu"),
+                    (Mode.INFERENCE,),
+                ),
+            ],
+        )
+
         # Mamba: linear attn mamba modules
         add_kernels_community_layers(
             "mamba-ssm",
@@ -360,6 +380,7 @@ _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
     "sonic-moe": {"repo_id": "kernels-community/sonic-moe", "version": 4},
     "nvfp4": {"repo_id": "kernels-community/nvfp4-gemm", "version": 1},
     "megablocks": {"repo_id": "kernels-community/megablocks", "version": 1},
+    "mlx-quantization": {"repo_id": "kernels-community/mlx-quantization-metal-kernels", "version": 2},
 }
 
 _KERNEL_MODULE_MAPPING: dict[str, ModuleType | None] = {}
@@ -516,6 +537,9 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
         "causal_conv1d_forward",
         "mamba_scan_forward",
         "mamba2_scan_forward",
+        "dynamic_causal_conv1d_forward",
+        "inkling2_relative_distance",
+        "inkling2_loop_relative_distance",
     }
 )
 def kernelize(
@@ -531,11 +555,12 @@ def kernelize(
 
     used_mode = model.kernels_mode if mode is None else mode
     used_kernel_config = model.kernel_config if kernel_config is None else kernel_config
-    # Offloaded parameters may be on "meta", so we infer accelerate's actual executed device from the device map
+    # Offloaded parameters may be on "meta", so infer the execution device from the device map.
+    device = None
+    device_map = device_map or getattr(model, "hf_device_map", None)
     if device_map is not None:
-        # Cache for future (re-)kernelizations
-        model._kernels_device = torch.device(next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu"))
-    used_device = get_device_type(getattr(model, "_kernels_device", None) or model.device)
+        device = torch.device(next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu"))
+    used_device = get_device_type(device or model.device)
 
     with keep_accelerate_hooks(model):
         if used_kernel_config is not None:

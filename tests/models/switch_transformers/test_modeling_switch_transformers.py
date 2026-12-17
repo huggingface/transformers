@@ -32,6 +32,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -458,7 +459,7 @@ class SwitchTransformersModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SwitchTransformersModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SwitchTransformersModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SwitchTransformersModelTester
 
     all_model_classes = (
@@ -689,7 +690,11 @@ class SwitchTransformersEncoderOnlyModelTester(ModelTesterConfigMixin):
         if self.use_attention_mask:
             attention_mask = ids_tensor([self.batch_size, self.encoder_seq_length], vocab_size=2)
 
-        config = SwitchTransformersConfig(
+        config = self.get_config()
+        return config, input_ids, attention_mask
+
+    def get_config(self):
+        return SwitchTransformersConfig(
             vocab_size=self.vocab_size,
             d_model=self.hidden_size,
             d_ff=self.d_ff,
@@ -704,8 +709,6 @@ class SwitchTransformersEncoderOnlyModelTester(ModelTesterConfigMixin):
             pad_token_id=self.pad_token_id,
             is_encoder_decoder=self.is_encoder_decoder,
         )
-
-        return config, input_ids, attention_mask
 
     def create_and_check_model(self, config, input_ids, attention_mask):
         model = SwitchTransformersEncoderModel(config=config)
