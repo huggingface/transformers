@@ -69,7 +69,6 @@ from ..deepseek_v32.modeling_deepseek_v32 import (
     DeepseekV32Model,
     DeepseekV32MoE,
     DeepseekV32PreTrainedModel,
-    DeepseekV32RMSNorm,
     DeepseekV32TopkRouter,
 )
 from ..diffusion_gemma.modeling_diffusion_gemma import DiffusionGemmaTextRotaryEmbedding
@@ -81,7 +80,7 @@ from ..glmasr.configuration_glmasr import GlmAsrEncoderConfig
 from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
 from ..hy_v3.modeling_hy_v3 import HYV3TopKRouter
 from ..inkling.modeling_inkling import InklingModel
-from ..llama.modeling_llama import LlamaMLP
+from ..llama.modeling_llama import LlamaMLP, LlamaRMSNorm
 from ..mimo_v2_flash.modeling_mimo_v2_flash import MiMoV2FlashMoE
 from ..nemotron.modeling_nemotron import NemotronAttention
 from ..nemotron_asr_streaming.modeling_nemotron_asr_streaming import _mask_subsampled_frames
@@ -441,7 +440,7 @@ class Dots3NoteConfig(PreTrainedConfig):
 
 
 # Text decoder
-class Dots3NoteRMSNorm(DeepseekV32RMSNorm):
+class Dots3NoteRMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -493,6 +492,7 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
         self.indexer = (
             Dots3NoteTextIndexer(config, layer_idx) if config.layer_types[layer_idx] == "indexed_attention" else None
         )
+        self.is_mla = config.layer_types[layer_idx] != "indexed_attention"  # DSA layers expand the latents for now
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -530,7 +530,7 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         topk_indices = None
         if self.indexer is not None:

@@ -619,6 +619,17 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
                 )
                 subconfig._attn_implementation = sub_implementation
 
+    def _is_attn_implementation_set(self) -> bool:
+        """Whether an attention implementation is set on this config or any of its sub-configs: a VLM or ALM can get
+        one for its `text_config` only, which leaves the top-level `_attn_implementation` unset."""
+        if self._attn_implementation is not None:
+            return True
+        return any(
+            subconfig._is_attn_implementation_set()
+            for key in self.sub_configs
+            if (subconfig := getattr(self, key, None)) is not None
+        )
+
     @property
     def _experts_implementation(self):
         return self._experts_implementation_internal
@@ -1639,6 +1650,10 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         # In some models this is used to discriminate between MLP or MoE layers, but MTP layers always use MoE -> artifically set to 0
         if hasattr(text_config, "first_k_dense_replace"):
             text_config.first_k_dense_replace = 0
+
+        # Per-layer embedding (PLE) ids index the main decoder stack, MTP layers never have PLE (e.g. Qwen4)
+        if getattr(text_config, "ple_layer_ids", None):
+            text_config.ple_layer_ids = []
 
         # MTP uses independent per-layer overrides
         text_config.per_layer_config = getattr(text_config, "mtp_per_layer_config", None)

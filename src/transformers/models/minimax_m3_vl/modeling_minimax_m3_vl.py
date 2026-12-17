@@ -61,15 +61,15 @@ class MiniMaxM3VLRMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-
-    def forward(self, x):
-        output = self._norm(x.float())
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
         # Llama does x.to(float16) * w whilst MiniMaxM3VL is (x * w).to(float16)
         # See https://github.com/huggingface/transformers/pull/29402
-        output = output * (1.0 + self.weight.float())
-        return output.type_as(x)
+        hidden_states = hidden_states * (1.0 + self.weight.float())
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
@@ -407,59 +407,30 @@ def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool =
     return indices.masked_fill(top_scores == float("-inf"), -1)
 
 
-class MiniMaxM3VLIndexer(nn.Module):
-    r"""Lightning Indexer for MiniMax M3 sparse attention.
-
-    Scores each query against every key with `index_n_heads` heads, then max-pools the per-key scores into
-    blocks of `index_block_size` keys. The `index_local_blocks` most recent blocks (including the current
-    block) receive priority within the `index_topk_blocks` budget.
-
-    Returns per-query, per-head block indices of shape
-    `[B, index_n_heads, S_q, min(index_topk_blocks, num_key_blocks)]`, with valid indices left-packed
-    and -1 for unavailable selections, as expected by the block-sparse attention kernel. For eager and
-    SDPA, also returns the selected physical token indices, excluding padded and future keys.
-
-    The indexer keys are stored in the shared cache without compression. Blocks are anchored to physical
-    KV slots rather than valid-token ranks, so left-padding shifts the block boundaries and can change
-    the selection compared to an unpadded run.
+class MiniMaxM3VLIndexerSelector(nn.Module):
+    """
+    Scores each query against every key per head, max-pools the scores into blocks and selects the top blocks.
     """
 
-    def __init__(self, config: MiniMaxM3VLTextConfig, layer_idx: int):
+    def __init__(self, config: MiniMaxM3VLTextConfig):
         super().__init__()
         self.config = config
-        self.layer_idx = layer_idx
-        self.head_dim = config.index_head_dim
         self.num_heads = config.index_n_heads
         self.block_size = config.index_block_size
         self.topk_blocks = config.index_topk_blocks
         self.local_blocks = config.index_local_blocks
-        self.q_proj = nn.Linear(config.hidden_size, config.index_n_heads * config.index_head_dim, bias=False)
-        self.k_proj = nn.Linear(config.hidden_size, config.index_head_dim, bias=False)
-        self.q_norm = MiniMaxM3VLRMSNorm(config.index_head_dim, eps=config.rms_norm_eps)
-        self.k_norm = MiniMaxM3VLRMSNorm(config.index_head_dim, eps=config.rms_norm_eps)
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
-        hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        idx_q: torch.Tensor,
+        idx_k: torch.Tensor,
         attention_mask: torch.Tensor,
-        cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        batch, q_len, _ = hidden_states.shape
-        idx_q = self.q_norm(self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)).transpose(1, 2)
-        idx_k = self.k_norm(self.k_proj(hidden_states).view(batch, q_len, 1, self.head_dim)).transpose(1, 2)
-        cos, sin = position_embeddings
-        idx_q, idx_k = apply_rotary_pos_emb(idx_q, idx_k, cos[..., : self.head_dim], sin[..., : self.head_dim])
-
+        q_len = idx_q.shape[2]
         # Blocks are anchored to physical KV slots, not valid-token ranks.
         physical_counts = torch.arange(attention_mask.shape[-1], device=attention_mask.device) + attention_mask[:, :1]
         query_positions = physical_counts[:, -q_len:] - 1
-        if cache is not None:
-            idx_k = cache.update_compressed_states(idx_k.squeeze(1), self.layer_idx, physical_counts, q_len).unsqueeze(
-                1
-            )
 
         # Recover the padding mask, accounting for the negative static-cache prefix.
         k_len = idx_k.shape[2]
@@ -495,6 +466,58 @@ class MiniMaxM3VLIndexer(nn.Module):
         valid = visible.gather(-1, indices.clamp(0, k_len - 1)) & (indices < k_len)
 
         return block_indices, indices.masked_fill(~valid, -1)
+
+
+class MiniMaxM3VLIndexer(nn.Module):
+    r"""Lightning Indexer for MiniMax M3 sparse attention.
+
+    Scores each query against every key with `index_n_heads` heads, then max-pools the per-key scores into
+    blocks of `index_block_size` keys. The `index_local_blocks` most recent blocks (including the current
+    block) receive priority within the `index_topk_blocks` budget.
+
+    Returns per-query, per-head block indices of shape
+    `[B, index_n_heads, S_q, min(index_topk_blocks, num_key_blocks)]`, with valid indices left-packed
+    and -1 for unavailable selections, as expected by the block-sparse attention kernel. For eager and
+    SDPA, also returns the selected physical token indices, excluding padded and future keys.
+
+    The indexer keys are stored in the shared cache without compression. Blocks are anchored to physical
+    KV slots rather than valid-token ranks, so left-padding shifts the block boundaries and can change
+    the selection compared to an unpadded run.
+    """
+
+    def __init__(self, config: MiniMaxM3VLTextConfig, layer_idx: int):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.head_dim = config.index_head_dim
+        self.q_proj = nn.Linear(config.hidden_size, config.index_n_heads * config.index_head_dim, bias=False)
+        self.k_proj = nn.Linear(config.hidden_size, config.index_head_dim, bias=False)
+        self.q_norm = MiniMaxM3VLRMSNorm(config.index_head_dim, eps=config.rms_norm_eps)
+        self.k_norm = MiniMaxM3VLRMSNorm(config.index_head_dim, eps=config.rms_norm_eps)
+        self.selector = MiniMaxM3VLIndexerSelector(config)
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor,
+        cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        batch, q_len, _ = hidden_states.shape
+        idx_q = self.q_norm(self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)).transpose(1, 2)
+        idx_k = self.k_norm(self.k_proj(hidden_states).view(batch, q_len, 1, self.head_dim)).transpose(1, 2)
+        cos, sin = position_embeddings
+        idx_q, idx_k = apply_rotary_pos_emb(idx_q, idx_k, cos[..., : self.head_dim], sin[..., : self.head_dim])
+
+        # Blocks are anchored to physical KV slots, not valid-token ranks.
+        physical_counts = torch.arange(attention_mask.shape[-1], device=attention_mask.device) + attention_mask[:, :1]
+        if cache is not None:
+            idx_k = cache.update_compressed_states(idx_k.squeeze(1), self.layer_idx, physical_counts, q_len).unsqueeze(
+                1
+            )
+
+        return self.selector(idx_q, idx_k, attention_mask, **kwargs)
 
 
 class MiniMaxM3VLDecoderLayer(GradientCheckpointingLayer):
@@ -761,7 +784,6 @@ class MiniMaxM3VLForCausalLM(MiniMaxM3VLPreTrainedModel, GenerationMixin):
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeCausalLMOutputWithPast:
@@ -783,10 +805,6 @@ class MiniMaxM3VLForCausalLM(MiniMaxM3VLPreTrainedModel, GenerationMixin):
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
 
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
-
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs: MoeModelOutputWithPast = self.model(
             input_ids=input_ids,
@@ -795,7 +813,6 @@ class MiniMaxM3VLForCausalLM(MiniMaxM3VLPreTrainedModel, GenerationMixin):
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -808,7 +825,7 @@ class MiniMaxM3VLForCausalLM(MiniMaxM3VLPreTrainedModel, GenerationMixin):
             loss = self.loss_function(logits, labels, self.vocab_size, **kwargs)
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,
@@ -1380,7 +1397,6 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3VLPreTrainedModel, Genera
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -1409,10 +1425,6 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3VLPreTrainedModel, Genera
         >>> processor.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "USER:  \nWhat's the content of the image? ASSISTANT: The image features a busy city street with a stop sign prominently displayed"
         ```"""
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
-        )
-
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -1423,7 +1435,6 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3VLPreTrainedModel, Genera
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
-            output_router_logits=output_router_logits,
             mm_encoder_outputs=mm_encoder_outputs,
             **kwargs,
         )
@@ -1438,7 +1449,7 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3VLPreTrainedModel, Genera
             )
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.config.text_config.num_experts,
