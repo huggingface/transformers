@@ -58,16 +58,15 @@ class AmbiguousGlobalPerLayerAttributeError(RuntimeError):
 
 @dataclass
 class _GenericModelingContext:
-    """Holds the heterogeneous modeling specs of the model that is built from the config. Also records the layers in
-    which skips removed every attention mask consumer, and the caches in each layer that no longer have a writer.
-    Generic heterogeneous modeling sets this context on the config when it builds a model, because the patched layer
-    `__init__` and the functions that create masks and caches get only the config."""
+    """Holds the heterogeneous modeling specs of the model that is built from the config. Also records the caches in
+    each layer that no longer have a writer. Generic heterogeneous modeling sets this context on the config when it
+    builds a model, because the patched layer `__init__` and the functions that create masks and caches get only the
+    config."""
 
     # By layer class. Not compared, since the specs come from the model classes, not from the config.
     heterogeneous_modeling_specs: dict[type, HeterogeneousModelingSpec] = field(
         default_factory=dict, compare=False, repr=False
     )
-    unconsumed_attention_mask_layers: set[int] = field(default_factory=set)
     per_layer_unwritten_caches: dict[int, set[str]] = field(default_factory=dict)
 
 

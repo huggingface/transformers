@@ -56,7 +56,6 @@ def gpt_oss() -> HeterogeneousModelingSpec:
                     ),
                 },
             },
-            attention_mask_consumers=["self_attn"],
             cache_writers={"self_attn": ["key_value"]},
         ),
     )
@@ -89,7 +88,6 @@ def llama() -> HeterogeneousModelingSpec:
                     "mlp": get_skip_replacement_factory(ReturnEntry(arg_name="x", transform=torch.zeros_like)),
                 },
             },
-            attention_mask_consumers=["self_attn"],
             cache_writers={"self_attn": ["key_value"]},
         ),
     )
@@ -127,7 +125,6 @@ def llama4() -> HeterogeneousModelingSpec:
                     ),
                 },
             },
-            attention_mask_consumers=["self_attn"],
             cache_writers={"self_attn": ["key_value"]},
         ),
     )
@@ -165,7 +162,6 @@ def nemotron_h() -> HeterogeneousModelingSpec:
                     ),
                 },
             },
-            attention_mask_consumers=[("mixer", NemotronHAttention), ("mixer", NemotronHMamba2Mixer)],
             cache_writers={
                 ("mixer", NemotronHAttention): ["key_value"],
                 ("mixer", NemotronHMamba2Mixer): ["linear_attention"],

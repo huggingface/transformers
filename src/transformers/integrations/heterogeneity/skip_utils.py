@@ -368,21 +368,11 @@ def apply_skips(
     if skip_support is None:
         return
 
-    # Unlike skip descriptors, `attention_mask_consumers` and `cache_writers` can use a (path, class) key for a member
-    # that only some layers build
+    # Unlike skip descriptors, `cache_writers` can use a (path, class) key for a member that only some layers build
     missing_member_hint = (
         " If the path is right and only some layers build this member, use a `(path, class)` key for it."
     )
     # Find the declared members before the skips replace them
-    attention_mask_consumers = [
-        layer.get_submodule(_get_member_path(member_key))
-        for member_key in _get_matching_member_keys(
-            layer,
-            skip_support.attention_mask_consumers,
-            error_prefix=f"The spec's `attention_mask_consumers` lists a member of layer {layer_idx}",
-            missing_member_hint=missing_member_hint,
-        )
-    ]
     cache_writers = {
         layer.get_submodule(_get_member_path(member_key)): skip_support.cache_writers[member_key]
         for member_key in _get_matching_member_keys(
@@ -400,9 +390,6 @@ def apply_skips(
     )
 
     remaining_modules = set(layer.modules())
-    if attention_mask_consumers and remaining_modules.isdisjoint(attention_mask_consumers):
-        generic_modeling_context.unconsumed_attention_mask_layers.add(layer_idx)
-
     declared_caches = set()
     written_caches = set()
     for writer, caches in cache_writers.items():

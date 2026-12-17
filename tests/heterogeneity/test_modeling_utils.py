@@ -116,7 +116,6 @@ if is_torch_available():
             layer_idx_resolver=LayerIdxFromArgument("layer_idx"),
             skip_support=SkipSupport(
                 skip_descriptors={"attention": {"self_attn": attention_replacement_cls}},
-                attention_mask_consumers=[],
                 cache_writers={},
             ),
         )
@@ -208,7 +207,6 @@ if is_torch_available():
                     },
                     "mlp": mlp_skip_descriptor,
                 },
-                attention_mask_consumers=["self_attn"],
                 cache_writers={"self_attn": ["key_value"]},
             ),
         )
@@ -224,7 +222,6 @@ if is_torch_available():
                         ),
                     },
                 },
-                attention_mask_consumers=["mamba"],
                 cache_writers={"mamba": ["linear_attention"]},
             ),
         )
@@ -249,7 +246,7 @@ if is_torch_available():
 
     def _bamba_modeling_spec():
         """Bamba builds `self_attn` in attention layers and `mamba` in Mamba layers, from one layer class, so its spec
-        has a skip type for each, and its declarations list both with their classes."""
+        has a skip type for each, and its `cache_writers` lists both with their classes."""
         passthrough_norm = get_skip_replacement_factory(
             ReturnEntry(arg_name="hidden_states", transform=lambda hidden_states: hidden_states)
         )
@@ -271,7 +268,6 @@ if is_torch_available():
                         ),
                     },
                 },
-                attention_mask_consumers=[("self_attn", BambaAttention), ("mamba", BambaMixer)],
                 cache_writers={
                     ("self_attn", BambaAttention): ["key_value"],
                     ("mamba", BambaMixer): ["linear_attention"],
@@ -430,7 +426,7 @@ class TestHeterogeneousModeling(unittest.TestCase):
     def test_mtp_drafting_with_mtp_skips(self):
         config = tiny_llama_config(num_hidden_layers=2)
         config.num_mtp_layers = 2
-        config.mtp_per_layer_config = {0: {"skip": ["mlp"]}, 1: {"skip": ["attention"]}}
+        config.mtp_per_layer_config = {0: {"skip": ["mlp"]}}
         main_model = build_model(config, LlamaForCausalLM)
         mtp_state_dict = {
             f"mtp.{name}": weight
@@ -449,10 +445,8 @@ class TestHeterogeneousModeling(unittest.TestCase):
                 # that drafts
                 mtp_model = MtpModel.from_pretrained(model)
                 self.assertEqual(list(mtp_model.layers[0].mtp_block.mlp.parameters()), [])
-                self.assertEqual(list(mtp_model.layers[1].mtp_block.self_attn.parameters()), [])
 
-                # This call must not raise. It raises if drafting creates a cache entry or an attention mask for MTP
-                # layer 1, which has no attention
+                # This call must not raise
                 model.generate(input_ids, use_mtp=True, do_sample=False, max_new_tokens=12, pad_token_id=0)
 
     def test_mtp_mask_creation_uses_per_layer_config(self):
@@ -622,22 +616,6 @@ class TestHeterogeneousCache(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "holds a key_value cache for layer 0"):
             model.model.layers[0](torch.zeros(1, 2, config.hidden_size), kv_cache=DynamicCache())
 
-    def test_layer_with_mask_consumer_and_no_key_value_cache_raises(self):
-        config = tiny_llama_config(per_layer_config={0: {"skip": ["attention"]}})
-        # With this spec, the attention skip leaves an attention mask consumer in the layer, but no cache writer
-        fixture = MODEL_FIXTURES["llama"]
-        spec = fixture.spec_factory()
-        skip_support = dataclasses.replace(spec.skip_support, attention_mask_consumers=["self_attn", "mlp"])
-        spec = dataclasses.replace(spec, skip_support=skip_support)
-        with patch.object(fixture.pretrained_cls, "_heterogeneous_modeling_spec", spec, create=True):
-            model = build_model(config, LlamaForCausalLM)
-        input_ids = dummy_input_ids()
-
-        # The mask of layer 0 can only be built without a cache
-        model(input_ids, use_cache=False)
-        with self.assertRaisesRegex(ValueError, "Layer 0 still has an attention mask consumer"):
-            model(input_ids, use_cache=True)
-
     def test_model_with_several_layer_classes(self):
         config = _tiny_jamba_config(
             {
@@ -694,7 +672,7 @@ class TestHeterogeneousCache(unittest.TestCase):
         spec = _bamba_modeling_spec()
         attention_descriptor = spec.skip_support.skip_descriptors["attention"]
         attention_descriptor[("self_attn", BambaAttention)] = attention_descriptor.pop("self_attn")
-        # Unlike the declarations, a skip descriptor needs its members even with a class key. Layer 0 is a Mamba
+        # Unlike `cache_writers`, a skip descriptor needs its members even with a class key. Layer 0 is a Mamba
         # layer, so it has no `self_attn`, and the skip would replace only its norm.
         config = _tiny_bamba_config({0: {"skip": ["attention"]}})
 
@@ -704,13 +682,14 @@ class TestHeterogeneousCache(unittest.TestCase):
 
     def test_declaration_key_without_a_class_must_exist_in_the_layer(self):
         spec = _bamba_modeling_spec()
-        skip_support = dataclasses.replace(spec.skip_support, attention_mask_consumers=["self_attn"])
+        cache_writers = {"self_attn": ["key_value"], ("mamba", BambaMixer): ["linear_attention"]}
+        skip_support = dataclasses.replace(spec.skip_support, cache_writers=cache_writers)
         spec = dataclasses.replace(spec, skip_support=skip_support)
         # Layer 0 is a Mamba layer, so it has no `self_attn`
         config = _tiny_bamba_config({0: {"skip": ["mamba"]}})
 
         with patch.object(BambaPreTrainedModel, "_heterogeneous_modeling_spec", spec, create=True):
-            with self.assertRaisesRegex(AttributeError, "`attention_mask_consumers`.*has no submodule 'self_attn'"):
+            with self.assertRaisesRegex(AttributeError, "`cache_writers`.*has no submodule 'self_attn'"):
                 build_model(config, BambaForCausalLM)
 
     def test_cached_decoding_with_attention_skipped_in_a_hybrid_layer(self):
@@ -727,7 +706,6 @@ class TestHeterogeneousCache(unittest.TestCase):
                         )
                     }
                 },
-                attention_mask_consumers=["self_attn"],
                 cache_writers={"self_attn": ["key_value"], "mamba": ["linear_attention"]},
             ),
         )

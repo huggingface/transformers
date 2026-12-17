@@ -81,9 +81,8 @@ spec = HeterogeneousModelingSpec(
   subclass of `LayerIdxResolver`.
 
 A spec without `skip_support` is enough as long as no layer has a skip. Supporting `skip` additionally requires a
-`SkipSupport`, which holds a skip descriptor for each skip type, defining its effect on the layer, and declarations of
-the layer members that consume the attention mask or write to the cache (see
-[Attention masks and caches](#attention-masks-and-caches)).
+`SkipSupport`, which holds a skip descriptor for each skip type, defining its effect on the layer, and a declaration
+of the layer members that write to the cache (see [Caches](#caches)).
 
 A model that builds its layers from several classes, like Jamba's attention and Mamba layers, needs a spec for each
 class, given as a tuple of specs. Each layer uses the spec of its own class, so a skip type set on a layer needs a skip
@@ -133,7 +132,6 @@ spec = HeterogeneousModelingSpec(
                 "mlp": get_skip_replacement_factory(ReturnEntry(arg_name="x", transform=torch.zeros_like)),
             },
         },
-        attention_mask_consumers=["self_attn"],
         cache_writers={"self_attn": ["key_value"]},
     ),
 )
@@ -183,23 +181,18 @@ skip_descriptors = {
 
 If two skip types in a layer's `skip` list replace the same member, they must map it to the same replacement.
 
-### Attention masks and caches
+### Caches
 
-Next to the skip descriptors, a `SkipSupport` declares:
+Next to the skip descriptors, a `SkipSupport` declares `cache_writers`: every layer member that writes to the cache,
+including members that no skip descriptor replaces, mapped to the caches it writes: `"key_value"` if it calls
+`Cache.update`, and `"linear_attention"` if it calls `update_conv_state` or `update_recurrent_state`. For example,
+`{"self_attn": ["key_value"], "mamba": ["linear_attention"]}`, or `{}` if there are none.
 
-- `attention_mask_consumers`: every layer member that applies the attention mask, including members that no skip
-  descriptor replaces. For example, `["self_attn"]`, or `[]` if there are none.
-- `cache_writers`: every layer member that writes to the cache, including members that no skip descriptor replaces,
-  mapped to the caches it writes: `"key_value"` if it calls `Cache.update`, and `"linear_attention"` if it calls
-  `update_conv_state` or `update_recurrent_state`. For example,
-  `{"self_attn": ["key_value"], "mamba": ["linear_attention"]}`, or `{}` if there are none.
+In `cache_writers`, name members with [member keys](#replacements), as in skip descriptors. For a member that only
+some layers build, use a `(path, class)` key: layers without a matching member ignore it, while a plain path must name
+a member in each layer that has a skip.
 
-In `attention_mask_consumers` and `cache_writers`, name members with [member keys](#replacements), as in skip
-descriptors. For a member that only some layers build, use a `(path, class)` key: layers without a matching member
-ignore it, while a plain path must name a member in each layer that has a skip.
-
-Skipping all of a layer's attention mask consumers means that no attention mask is built for it, and skipping all
-writers of a cache removes that cache from the layer.
+Skipping all writers of a cache removes that cache from the layer.
 
 ## The resulting model
 

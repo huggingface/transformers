@@ -33,7 +33,6 @@ from .integrations.heterogeneity import (
     get_heterogeneous_modeling_specs,
 )
 from .integrations.heterogeneity.heterogeneous_modeling_spec import get_wrapper_layer_spec
-from .integrations.heterogeneity.masking_utils import layer_consumes_attention_masks
 from .masking_utils import LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING, create_causal_mask
 from .modeling_outputs import (
     BaseModelOutputWithPast,
@@ -553,16 +552,6 @@ class MtpModel(PreTrainedModel):
         Create the (potentially several) masks required for layer `layer_idx`. This relies on the `layer_types` from the MTP config
         if defined, and otherwise uses full attention.
         """
-        # Support generic heterogeneous modeling: a layer left without attention mask consumers gets `None` for each mask
-        layer_consumes_masks = (
-            not self.config.used_for_generic_heterogeneous_modeling
-            or layer_consumes_attention_masks(
-                generic_modeling_context=self.config._heterogeneity_spec.generic_modeling_context,
-                layer_idx=layer_idx,
-                cache=mtp_cache,
-            )
-        )
-
         # Note that `_assisted_decoding` raises on batch_size > 1, so there is no padding mask to add
         layer_config = self.config.per_layer_config[layer_idx] if self.config.is_heterogeneous else self.config
         mask_kwargs = {
@@ -583,11 +572,11 @@ class MtpModel(PreTrainedModel):
             # Some `mtp_layer_type` may point to several needed mask, e.g. `hybrid`
             if isinstance(mask_function, dict):
                 for actual_pattern, actual_function in mask_function.items():
-                    masks[actual_pattern] = actual_function(**mask_kwargs) if layer_consumes_masks else None
+                    masks[actual_pattern] = actual_function(**mask_kwargs)
             else:
-                masks[mtp_layer_type] = mask_function(**mask_kwargs) if layer_consumes_masks else None
+                masks[mtp_layer_type] = mask_function(**mask_kwargs)
         else:
-            masks["full_attention"] = create_causal_mask(**mask_kwargs) if layer_consumes_masks else None
+            masks["full_attention"] = create_causal_mask(**mask_kwargs)
 
         if len(masks) > 2:
             raise ValueError("You should have at most 2 masks, 1 for attention, and 1 for linear attention")

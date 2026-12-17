@@ -26,8 +26,6 @@ from transformers.utils import is_torch_available, is_torch_tensor
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
-    from transformers.cache_utils import Cache
-    from transformers.integrations.heterogeneity.configuration_utils import _GenericModelingContext
 
 
 class AttentionMasksByLayerIdx(dict[int, Any]):
@@ -108,33 +106,6 @@ def _get_cache_geometry(*, cache: Any, query_length: Any, layer_idx: int) -> tup
     return query_offset, key_value_length, key_value_offset
 
 
-def layer_consumes_attention_masks(
-    *, generic_modeling_context: _GenericModelingContext, layer_idx: int, cache: Cache | None
-) -> bool:
-    """Returns whether a member that uses the attention masks is left in layer `layer_idx` after its skips.
-
-    Raises:
-        `ValueError`: If such a member is left and `cache` is set, but the layer has no key/value cache.
-    """
-    if layer_idx in generic_modeling_context.unconsumed_attention_mask_layers:
-        # The skips replaced every attention mask consumer of this layer, so nothing left in the layer needs a mask
-        return False
-
-    if cache is not None and KEY_VALUE_CACHE in (
-        generic_modeling_context.per_layer_unwritten_caches.get(layer_idx, ())
-    ):
-        # An attention mask consumer remains in this layer. However, with a cache, the mask factories take the size
-        # of each layer's mask from its key/value cache, and this layer has no key/value cache.
-        raise ValueError(
-            f"Layer {layer_idx} still has an attention mask consumer, but its skips replaced every writer of its "
-            "key/value cache, so there is no cache entry to build its attention mask from. If the heterogeneous "
-            "modeling spec lists the wrong members in `attention_mask_consumers` or `cache_writers`, fix it. "
-            "Otherwise, also skip the attention mask consumers, or run without a cache."
-        )
-
-    return True
-
-
 def _create_per_layer_attention_masks(
     *,
     create_mask_fn: Callable,
@@ -149,12 +120,11 @@ def _create_per_layer_attention_masks(
     reuse_keys_and_layer_indices: list[tuple[tuple[Any, ...], int]] = []
     cache = kwargs.get("cache")
     heterogeneity_spec = config._heterogeneity_spec
-    generic_modeling_context = heterogeneity_spec.generic_modeling_context
+    per_layer_unwritten_caches = heterogeneity_spec.generic_modeling_context.per_layer_unwritten_caches
 
     for layer_idx in _get_mask_layer_indices(config, create_mask_fn):
-        if not layer_consumes_attention_masks(
-            generic_modeling_context=generic_modeling_context, layer_idx=layer_idx, cache=cache
-        ):
+        # With a cache, the size of a layer's mask comes from its key/value cache
+        if cache is not None and KEY_VALUE_CACHE in per_layer_unwritten_caches.get(layer_idx, ()):
             attention_masks[layer_idx] = None
             continue
 

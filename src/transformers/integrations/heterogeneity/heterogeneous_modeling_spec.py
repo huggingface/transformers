@@ -57,8 +57,8 @@ def _validate_caches(member_key: MemberKey, caches: Iterable[str]) -> frozenset[
 class SkipSupport:
     """Describes how the layers of one layer class apply the skip types in the `skip` list of their config.
 
-    Skip descriptors, `attention_mask_consumers` and `cache_writers` use member keys to name the members of a layer,
-    which are its submodules. A member key has one of two forms:
+    Skip descriptors and `cache_writers` use member keys to name the members of a layer, which are its submodules. A
+    member key has one of two forms:
 
     - A path, such as `"self_attn"` or `"block.attn"`, which matches the member at this path whatever its class. The
       layer must have a member at this path.
@@ -78,13 +78,6 @@ class SkipSupport:
             When a layer's `skip` list contains the skip type, every path in the skip descriptor, including the paths
             in `(path, class)` keys, must point to a member of the layer, and at least one key with that path must
             match that member.
-        attention_mask_consumers (`Iterable[str | tuple[str, type]]`):
-            The member keys of all members that use the attention mask. Include members that are never skipped, since
-            otherwise a layer can lose its attention mask while one of its members still uses it, and use a
-            `(path, class)` key for a member that exists in only some layers. Use `[]` when there are none.
-
-            If a layer has attention mask consumers and its skips replace all of them, no attention mask is built for
-            the layer.
         cache_writers (`dict[str | tuple[str, type], Iterable[str]]`):
             Maps the member key of each member that writes to a cache to the caches that it writes. Include members
             that are never skipped, since otherwise a layer can lose a cache that one of its members still writes, and
@@ -98,17 +91,9 @@ class SkipSupport:
     """
 
     skip_descriptors: dict[str, SkipDescriptor]
-    attention_mask_consumers: Iterable[MemberKey]
     cache_writers: dict[MemberKey, Iterable[str]]
 
     def __post_init__(self):
-        if isinstance(self.attention_mask_consumers, str):
-            raise TypeError(
-                "`attention_mask_consumers` must be an iterable of members, such as "
-                f"`[{self.attention_mask_consumers!r}]`, not a string."
-            )
-        object.__setattr__(self, "attention_mask_consumers", frozenset(self.attention_mask_consumers))
-
         object.__setattr__(
             self,
             "cache_writers",
@@ -177,9 +162,6 @@ def get_wrapper_layer_spec(
                 skip_type: {_nest_member_key(key, wrapped_layer_path): factory for key, factory in descriptor.items()}
                 for skip_type, descriptor in skip_support.skip_descriptors.items()
             },
-            attention_mask_consumers=[
-                _nest_member_key(key, wrapped_layer_path) for key in skip_support.attention_mask_consumers
-            ],
             cache_writers={
                 _nest_member_key(key, wrapped_layer_path): caches for key, caches in skip_support.cache_writers.items()
             },

@@ -52,6 +52,5 @@ class TestHeterogeneousModelingSpec(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"unknown caches \['unknown_cache'\]"):
             SkipSupport(
                 skip_descriptors={"attention": {"self_attn": torch.nn.Identity}},
-                attention_mask_consumers=["self_attn"],
                 cache_writers={"self_attn": ["unknown_cache"]},
             )
