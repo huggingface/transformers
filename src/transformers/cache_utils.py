@@ -624,8 +624,8 @@ class StaticSlidingWindowLayer(StaticLayer):
         # This needs to be checked dynamically, as it's only True if we never go beyond the window
         self._is_croppable = max_cache_len <= sliding_window
         self.slots = torch.arange(self.max_cache_len)
-        # `max_cache_len` as a tensor for the slot arithmetic: a recompile for another length makes the int dynamic, and
-        # CUDA graph partitions drop dynamic ints from their inputs (pytorch/pytorch#210059)
+        # Due to a bug with `compile` with cudagraph (pytorch/pytorch#210059) we need this as a Tensor version for the slot arithmetic
+        # as otherwise the int is dropped from cudagraph inputs when triggering a new recompile for a new run with a different length
         self.max_cache_len_tensor = torch.tensor(self.max_cache_len)
         self.is_empty = True
 
