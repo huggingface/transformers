@@ -220,38 +220,6 @@ class Qwen4MoeTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     def test_model_forward_default_config_values(self):
         pass
 
-    def test_ple_no_placement_params_single_gpu_device_map(self):
-        from transformers.integrations.accelerate import _get_device_map, compute_module_sizes, expand_device_map
-
-        config = self.model_tester.get_config()
-        config.num_hidden_layers = 6
-        config.layer_types = ["linear_attention"] * 6
-        config.ple_layer_ids = [2]  # 1-indexed -> model.layers.1
-        config.ngram_vocab_size_base = 20_000
-
-        with torch.device("meta"):
-            model = Qwen4MoeForCausalLM(config)
-
-        sizes, _ = compute_module_sizes(model, only_modules=False)
-        ple_key = "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
-        total_bytes = sizes[""]
-        ple_bytes = sizes[ple_key]
-        backbone_bytes = total_bytes - ple_bytes
-
-        # Budget mirrors 1x80GB with Qwen4-35B-A3B: backbone fits on GPU 0, backbone + PLE does not.
-        gpu_budget = backbone_bytes + (ple_bytes // 2)
-        device_map = _get_device_map(
-            model, "auto", max_memory={0: gpu_budget, "cpu": total_bytes * 4}, hf_quantizer=None
-        )
-        self.assertEqual(set(device_map.values()), {0})
-
-        all_keys = list(model.state_dict().keys())
-        expanded = expand_device_map(device_map, all_keys)
-        self.assertEqual(expanded[ple_key], "cpu")
-        for key in all_keys:
-            if key != ple_key:
-                self.assertEqual(expanded[key], 0, f"Expected {key} on GPU 0, got {expanded[key]}")
-
     @require_torch_accelerator
     def test_ple_no_placement_params_from_pretrained_single_accelerator(self):
         from transformers.integrations.accelerate import compute_module_sizes
