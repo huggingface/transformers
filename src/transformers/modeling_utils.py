@@ -63,7 +63,6 @@ from .distributed.utils import is_local_dist_rank_0
 from .dynamic_module_utils import custom_object_save
 from .fusion_mapping import get_fusion_patch_mapping
 from .generation import CompileConfig, GenerationConfig
-from .generation.continuous_batching.cache import ATTN_TYPE_TO_ALLOCATOR
 from .integrations import PeftAdapterMixin, deepspeed_config, hub_kernels, is_deepspeed_zero3_enabled, is_fsdp_enabled
 from .integrations.accelerate import (
     _get_device_map,
@@ -1136,7 +1135,8 @@ class PreTrainedModel(
     # handled by `supports_context_parallel` below, so this stays `True` for almost everything.
     _supports_context_parallel: bool = True
 
-    # Set to `True` by models that can generate with continuous batching
+    # Set to `True` by models that can generate with continuous batching (see
+    # `ContinuousMixin.supports_continuous_batching`)
     _supports_continuous_batching: bool = False
 
     # Advanced functionalities support
@@ -1167,24 +1167,6 @@ class PreTrainedModel(
         # Models predating `layer_types` (Mistral, for one) apply a sliding window to every layer whenever
         # `sliding_window` is set.
         return getattr(config, "sliding_window", None) is None
-
-    @property
-    def supports_continuous_batching(self) -> bool:
-        """Whether continuous batching can generate the model's prompts.
-
-        Continuous batching keeps the keys and values of the decoder's attention layers in its own cache: it runs a
-        decoder-only model that generates text from token ids, whose attention layers all go through the attention
-        interface and are of a type its cache handles. Of a model that also takes images, audio or video, it only
-        generates the text-only prompts.
-        """
-        if not self._supports_continuous_batching:
-            return False
-        config = self.config.get_text_config(decoder=True)
-        # Layers that read the keys and values of an earlier layer don't have a cache of their own
-        if getattr(config, "num_kv_shared_layers", 0):
-            return False
-        layer_types = getattr(config, "layer_types", None) or []
-        return set(layer_types) <= set(ATTN_TYPE_TO_ALLOCATOR)
 
     @property
     @torch.compiler.allow_in_graph

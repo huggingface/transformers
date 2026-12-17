@@ -36,7 +36,7 @@ from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
 from ..logits_process import LogitsProcessorList
-from .cache import PagedAttentionCache, hook_cached_tensor_meta
+from .cache import ATTN_TYPE_TO_ALLOCATOR, PagedAttentionCache, hook_cached_tensor_meta
 from .cache_allocators import SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .distributed import DistributedHelper
@@ -773,12 +773,6 @@ class ContinuousBatchingManager:
         self._original_attn_impl = None  # needs to be set before the model is switched to paged attention
         self.switch_to_cb_friendly_attn(model, continuous_batching_config.auto_switch_to_flash)
         self.model = model.eval()
-        # The tokens a prompt holds in place of its images, videos or audio: continuous batching can't fill them
-        self._placeholder_token_ids = {}
-        for modality in ("image", "video", "audio"):
-            token_id = getattr(model.config, f"{modality}_token_id", None)
-            if token_id is not None:
-                self._placeholder_token_ids[modality] = token_id
 
         # Generation config related attributes
         self.generation_config = generation_config
@@ -1051,13 +1045,6 @@ class ContinuousBatchingManager:
             preview = f"{input_ids[:3]}"[:-1] + ", ..., " + f"{input_ids[-3:]}"[1:]
             logger.warning(f"{denial_msg}. Request with ids {preview} will be dropped.")
             return None
-
-        for modality, token_id in self._placeholder_token_ids.items():
-            if token_id in input_ids:
-                logger.warning_once(
-                    f"A prompt holds {modality} tokens, but continuous batching only takes token ids: it generates"
-                    f" without the {modality}."
-                )
 
         if request_id is None:
             with self._request_lock:
@@ -1454,7 +1441,27 @@ class ContinuousMixin:
     two.
     """
 
+    config: PretrainedConfig
     generation_config: GenerationConfig
+
+    @property
+    def supports_continuous_batching(self) -> bool:
+        """Whether continuous batching can generate the model's prompts.
+
+        Continuous batching keeps the keys and values of the decoder's attention layers in its own cache: it runs a
+        decoder-only model that generates text from token ids, whose attention layers all go through the attention
+        interface and are of a type its cache handles. Of a model that also takes images, audio or video, it only
+        generates the text-only prompts.
+        """
+        # The flag models set to `True`, declared on `PreTrainedModel`
+        if not getattr(self, "_supports_continuous_batching", False):
+            return False
+        config = self.config.get_text_config(decoder=True)
+        # Layers that read the keys and values of an earlier layer don't have a cache of their own
+        if getattr(config, "num_kv_shared_layers", 0):
+            return False
+        layer_types = getattr(config, "layer_types", None) or []
+        return set(layer_types) <= set(ATTN_TYPE_TO_ALLOCATOR)
 
     @torch.no_grad()
     def init_continuous_batching(
@@ -1488,6 +1495,13 @@ class ContinuousMixin:
             cached_manager.switch_to_cb_friendly_attn(self, auto_switch_to_flash)  # might have switched in .stop
             return cached_manager
 
+        # A warning, not an error: a model that isn't marked as supported may only be one nobody checked yet
+        if not self.supports_continuous_batching:
+            logger.warning(
+                f"{type(self).__name__} isn't marked as supporting continuous batching (see"
+                " `supports_continuous_batching`): generation may fail or give wrong outputs."
+            )
+
         # Retrieve generation config
         gen_config = generation_config if generation_config is not None else self.generation_config
         if gen_config is None:
@@ -1496,6 +1510,7 @@ class ContinuousMixin:
         if gen_config.eos_token_id is None:
             logger.warning("`eos_token_id` not set in GenerationConfig. Setting to -1 (disabled).")
             gen_config.eos_token_id = -1
+
         # Retrieve continuous batching config, or create it if none is provided
         if continuous_batching_config is None:
             if isinstance(getattr(gen_config, "continuous_batching_config", None), ContinuousBatchingConfig):

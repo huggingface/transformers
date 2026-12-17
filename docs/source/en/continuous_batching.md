@@ -23,7 +23,7 @@ Continuous batching maximizes GPU utilization by dynamically rescheduling the ba
 
 ## Supported models
 
-Continuous batching runs decoder-only language models. Check a model with [`~PreTrainedModel.supports_continuous_batching`].
+Continuous batching runs decoder-only language models. Check a model with [`~ContinuousMixin.supports_continuous_batching`].
 
 ```py
 from transformers import AutoModelForCausalLM
@@ -33,7 +33,7 @@ model.supports_continuous_batching
 # True
 ```
 
-It returns `False` for a model continuous batching can't run, like an encoder-decoder model. Continuous batching only takes token ids, so with a model that also takes images, audio or video, it only generates the text-only prompts, and warns when a prompt holds image, video or audio tokens.
+It returns `False` for a model continuous batching can't run, like an encoder-decoder model. Continuous batching only takes token ids, so with a model that also takes images, audio or video, it only generates the text-only prompts.
 
 ## generate_batch
 

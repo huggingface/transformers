@@ -1204,7 +1204,8 @@ class GenerationState:
         """Whether a model generates text with continuous batching: if it's enabled, and the model supports it."""
         if not self._continuous_batching:
             return False
-        if model.supports_continuous_batching:
+        # Only generative models have it (see `ContinuousMixin`)
+        if getattr(model, "supports_continuous_batching", False):
             return True
         logger.warning_once(
             f"{type(model).__name__} doesn't support continuous batching. Falling back to sequential generation."
