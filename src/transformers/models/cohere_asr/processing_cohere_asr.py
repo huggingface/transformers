@@ -16,6 +16,7 @@ from ...audio_utils import AudioInput
 from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
 from ...utils import auto_docstring, is_torch_available, logging
+from ...utils.deprecation import deprecate_attr
 from ...utils.import_utils import requires
 
 
@@ -30,26 +31,21 @@ _NO_SPACE_LANGS = {"ja", "zh"}
 logger = logging.get_logger(__name__)
 
 
-class CohereAsrProcessorKwargs(ProcessingKwargs, total=False):
-    _defaults = {
-        "audio_kwargs": {
-            "sampling_rate": 16000,
-            "padding": "longest",
-            "return_attention_mask": True,
-        },
-        "text_kwargs": {
-            "padding": True,
-            "padding_side": "right",
-            "add_special_tokens": False,
-        },
-        "common_kwargs": {"return_tensors": "pt"},
-    }
-
-
 @auto_docstring
 @requires(backends=("torch",))
 class CohereAsrProcessor(ProcessorMixin):
-    valid_processor_kwargs = CohereAsrProcessorKwargs
+    text_kwargs = {
+        "padding": True,
+        "padding_side": "right",
+        "add_special_tokens": False,
+        "return_tensors": "pt",
+    }
+    audio_kwargs = {
+        "sampling_rate": 16000,
+        "padding": "longest",
+        "return_attention_mask": True,
+        "return_tensors": "pt",
+    }
     skip_tensor_conversion = ["audio_chunk_index"]
 
     def __init__(self, feature_extractor, tokenizer):
@@ -84,7 +80,7 @@ class CohereAsrProcessor(ProcessorMixin):
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] | None = None,
         punctuation: bool = True,
         sampling_rate: int | None = None,
-        **kwargs: Unpack[CohereAsrProcessorKwargs],
+        **kwargs: Unpack[ProcessingKwargs],
     ):
         r"""
         language (`str`):
@@ -149,6 +145,9 @@ class CohereAsrProcessor(ProcessorMixin):
         Returns:
             A list of reassembled transcription strings, one per original input sample.
         """
+        if isinstance(texts, str):
+            texts = [texts]
+
         max_sample_idx = max(sample_idx for sample_idx, _ in audio_chunk_index)
         outputs = [""] * (max_sample_idx + 1)
         chunked = {}
@@ -164,8 +163,9 @@ class CohereAsrProcessor(ProcessorMixin):
         for sample_idx, chunk_items in chunked.items():
             chunk_items.sort(key=lambda item: item[0])
             non_empty = [t for _, t in chunk_items if t and t.strip()]
-            parts = [non_empty[0].rstrip()] + [t.strip() for t in non_empty[1:]]
-            outputs[sample_idx] = separator.join(parts)
+            if non_empty:
+                parts = [non_empty[0].rstrip()] + [t.strip() for t in non_empty[1:]]
+                outputs[sample_idx] = separator.join(parts)
 
         return outputs
 
@@ -174,5 +174,7 @@ class CohereAsrProcessor(ProcessorMixin):
         feature_extractor_input_names = self.feature_extractor.model_input_names
         return feature_extractor_input_names + ["labels"]
 
+
+__getattr__ = deprecate_attr(__name__, rename={"CohereAsrProcessorKwargs": (ProcessingKwargs, "5.29.0")})
 
 __all__ = ["CohereAsrProcessor"]

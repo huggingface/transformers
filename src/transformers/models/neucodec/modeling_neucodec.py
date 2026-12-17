@@ -36,6 +36,7 @@ from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, is_torch_available
+from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import maybe_autocast
 from ..auto import AutoModel
 from .configuration_neucodec import NeuCodecConfig
@@ -50,7 +51,7 @@ if is_torch_available():
 @dataclass
 class NeuCodecOutput(ModelOutput):
     r"""
-    audio_values (`torch.FloatTensor` of shape `(batch_size, 1, sequence_length)`, *optional*):
+    audio_values (`torch.Tensor` of shape `(batch_size, 1, sequence_length)`, *optional*):
         Decoded audio waveform values in the time domain, obtained using the decoder
         part of NeuCodec. These represent the reconstructed audio signal.
     audio_codes (`torch.LongTensor` of shape `(batch_size, 1, codes_length)`, *optional*):
@@ -62,7 +63,7 @@ class NeuCodecOutput(ModelOutput):
         Downsampled `padding_mask` for indicating valid audio codes in `audio_codes`.
     """
 
-    audio_values: torch.FloatTensor | None = None
+    audio_values: torch.Tensor | None = None
     audio_codes: torch.LongTensor | None = None
     latents: torch.Tensor | None = None
     audio_codes_mask: torch.Tensor | None = None
@@ -91,13 +92,13 @@ class NeuCodecEncoderOutput(ModelOutput):
 @dataclass
 class NeuCodecDecoderOutput(ModelOutput):
     r"""
-    audio_values (`torch.FloatTensor` of shape `(batch_size, 1, segment_length)`, *optional*):
+    audio_values (`torch.Tensor` of shape `(batch_size, 1, segment_length)`, *optional*):
         Decoded audio waveform values in the time domain, obtained by converting
         the discrete codes back into continuous audio signals. This represents
         the reconstructed audio that can be played back.
     """
 
-    audio_values: torch.FloatTensor | None = None
+    audio_values: torch.Tensor | None = None
 
 
 class NeuCodecMLP(nn.Module):
@@ -212,12 +213,13 @@ class NeuCodecAttention(nn.Module):
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_mask: torch.Tensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_shape = hidden_states.shape[:-1]
@@ -233,8 +235,8 @@ class NeuCodecAttention(nn.Module):
         # q/k of shape (batch, num_heads, seq_len, head_dim), unlike Llama's default of 1.
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, unsqueeze_dim=2)
 
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -288,12 +290,13 @@ class NeuCodecDecoderLayer(GradientCheckpointingLayer):
         self.input_layernorm = NeuCodecRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = NeuCodecRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -305,7 +308,7 @@ class NeuCodecDecoderLayer(GradientCheckpointingLayer):
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             use_cache=use_cache,
             position_embeddings=position_embeddings,
             **kwargs,
@@ -473,7 +476,7 @@ class NeuCodecFiniteScalarQuantization(nn.Module):
     Finite Scalar Quantization (FSQ) module that quantizes continuous latent representations into discrete codes.
     Original code: https://github.com/lucidrains/vector-quantize-pytorch/blob/353d46027888dfb140c3c65a67a7356f1492d71d/vector_quantize_pytorch/finite_scalar_quantization.py#L64
 
-    Original modeling uses `ResidualFSQ` with a single quantizer: https://huggingface.co/HKUSTAudio/neucodec/blob/main/vq/codec_decoder_vocos.py#L389
+    Original modeling uses `ResidualFSQ` with a single quantizer: https://huggingface.co/HKUSTAudio/xcodec2/blob/main/vq/codec_decoder_vocos.py#L389
     But we can directly use FSQ since a main feature of NeuCodec is that it uses a single codebook.
     """
 
@@ -549,56 +552,61 @@ class NeuCodecFiniteScalarQuantization(nn.Module):
 
 class NeuCodecISTFTHead(nn.Module):
     """
-    Head for converting decoder outputs to waveform via STFT projection and ISTFT.
+    Vocos-style ISTFT head: hidden states -> spectrogram (magnitude + phase) -> istft -> audio
 
-    Uses custom "same" padding ISTFT from Vocos:
-    https://github.com/gemelo-ai/vocos/blob/c859e3b7b534f3776a357983029d34170ddd6fc3/vocos/spectral_ops.py#L47
+    We cannot use `torch.istft` because we need frames centred on hops: T frames <-> T * hop_length samples,
+    so a token (a fixed number of frames, here 3) is a fixed number of samples.
+
+        hops    -2    -1     0     1     2     3     4     5     6     7     8
+        audio                ├────────────── audio ──────────────┤
+
+        torch.stft / torch.istft (center=True): pad n_fft // 2 per end
+        padded   ├─── pad ───┼────────────── audio ──────────────┼─── pad ───┤
+        frames            ├─ 0 ─┼─ 1 ─┼─ 2 ─┼─ 3 ─┼─ 4 ─┼─ 5 ─┼─ 6 ─┤   7 frames, centred on hop boundaries
+        tokens            ├──── token A ────┼──── token B ────┼─ ? ─┤   ✗ frame 6 in no token
+
+        ours: pad (n_fft - hop_length) // 2 per end
+        padded      ├─ pad ──┼────────────── audio ──────────────┼─ pad ──┤
+        frames               ├─ 0 ─┼─ 1 ─┼─ 2 ─┼─ 3 ─┼─ 4 ─┼─ 5 ─┤   6 frames, centred on hops
+        tokens               ├──── token A ────┼──── token B ────┤   ✓ 3 hops per token
     """
 
     def __init__(self, config: NeuCodecConfig):
         super().__init__()
-        self.linear = nn.Linear(config.hidden_size, config.n_fft + 2)
         self.n_fft = config.n_fft
         self.hop_length = config.hop_length
-        self.padding = (self.n_fft - self.hop_length) // 2
-        window = torch.hann_window(config.n_fft)
+
+        window = torch.hann_window(config.n_fft, dtype=torch.float32)
         self.window = nn.Buffer(window, persistent=False)
+        self.linear = nn.Linear(config.hidden_size, 2 * (config.n_fft // 2 + 1))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        stft_pred = self.linear(hidden_states)
-        # Keep the frequency axis last for `torch.polar` compatibility with torch.compile
-        magnitude, phase = stft_pred.chunk(2, dim=-1)
-        # Cast to float32: complex exponential and irfft are not supported for fp16 (ComplexHalf)
-        magnitude = magnitude.float()
-        phase = phase.float()
-        # Clamp like original: https://huggingface.co/HKUSTAudio/neucodec/blob/main/vq/codec_decoder_vocos.py#L138
-        magnitude = torch.exp(magnitude).clamp(max=1e2)
-        spectrogram_complex = torch.polar(magnitude, phase)
+        # float32: polar/irfft don't support ComplexHalf. Clamp like original:
+        # https://huggingface.co/HKUSTAudio/xcodec2/blob/main/vq/codec_decoder_vocos.py#L138
+        magnitude, phase = self.linear(hidden_states).float().chunk(2, dim=-1)
+        spectrogram = torch.polar(magnitude.exp().clamp(max=1e2), phase)
 
-        # Back to audio (ISTFT with manual "same" padding: torch.istft lacks a native same-padding mode,
-        # so we use irfft + fold with explicit pre-computed padding to replicate it)
-        time_frames = torch.fft.irfft(spectrogram_complex, self.n_fft, dim=-1, norm="backward").transpose(1, 2)
-        time_frames = time_frames * self.window[None, :, None]
-        num_frames = spectrogram_complex.shape[1]
-        output_size = (num_frames - 1) * self.hop_length + self.n_fft
-        audio = F.fold(
-            time_frames,
-            output_size=(1, output_size),
-            kernel_size=(1, self.n_fft),
-            stride=(1, self.hop_length),
-        )[:, 0, 0, self.padding : -self.padding]
-
-        # Normalize
-        window_envelope = F.fold(
-            self.window.square().expand(1, num_frames, -1).transpose(1, 2),
-            output_size=(1, output_size),
-            kernel_size=(1, self.n_fft),
-            stride=(1, self.hop_length),
-        ).squeeze()[self.padding : -self.padding]
-        # Clamp as expected by original: https://huggingface.co/HKUSTAudio/neucodec/blob/main/vq/codec_decoder_vocos.py#L82
-        window_envelope = window_envelope.clamp(min=1e-11)
-        audio = audio / window_envelope
+        audio = self._istft(spectrogram)
         return audio.unsqueeze(1)
+
+    # TODO: @eustlb, we might want to standardize this in audio_utils
+    def _istft(self, spectrogram: torch.Tensor) -> torch.Tensor:
+        """Inverse STFT of `spectrogram` (`(batch, num_frames, n_fft // 2 + 1)`), `num_frames * hop_length` long."""
+        time_frames = torch.fft.irfft(spectrogram, self.n_fft, dim=-1, norm="backward") * self.window
+        window_envelope = self.window.square().expand_as(time_frames)
+
+        frames = torch.cat([time_frames, window_envelope]).transpose(1, 2)
+        output_size = (spectrogram.shape[1] - 1) * self.hop_length + self.n_fft
+        overlap_added = F.fold(
+            frames, output_size=(1, output_size), kernel_size=(1, self.n_fft), stride=(1, self.hop_length)
+        )[:, 0, 0]
+        # frames centred on hops: trim `(n_fft - hop_length) // 2` samples at each end, `num_frames * hop_length` left
+        padding = (self.n_fft - self.hop_length) // 2
+        overlap_added = overlap_added[:, padding : output_size - padding]
+        audio, window_envelope = overlap_added.chunk(2)
+
+        # Clamp as in Vocos: https://github.com/gemelo-ai/vocos/blob/c859e3b7b534f3776a357983029d34170ddd6fc3/vocos/spectral_ops.py#L78
+        return audio / window_envelope.clamp(min=1e-11)
 
 
 @auto_docstring
@@ -608,7 +616,6 @@ class NeuCodecPreTrainedModel(PreTrainedModel):
     input_modalities = ("audio",)
     supports_gradient_checkpointing = True
     _no_split_modules = None
-    _skip_keys_device_placement = ["past_key_values"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -678,7 +685,6 @@ class NeuCodecRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)

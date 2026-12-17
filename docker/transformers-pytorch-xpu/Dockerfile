@@ -48,7 +48,7 @@ RUN apt-get update && \
     apt-get install -y libze-intel-gpu1 libze1 intel-metrics-discovery intel-opencl-icd clinfo intel-gsc && \
     apt-get install -y intel-media-va-driver-non-free libmfx-gen1 libvpl2 libvpl-tools libva-glx2 va-driver-all vainfo && \
     apt-get install -y libze-dev intel-ocloc && \
-    apt-get install -y libze-intel-gpu-raytracing &&\
+    apt-get install -y libze-intel-gpu-raytracing xpu-smi &&\
     apt-get clean && \
     rm -rf  /var/lib/apt/lists/*
 
@@ -61,26 +61,22 @@ RUN uv venv --python ${PYTHON_VER} --seed ${VIRTUAL_ENV}
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
 RUN uv pip install --upgrade pip wheel
-RUN uv pip install triton==3.8.0
+RUN uv pip install triton==3.9.0
 
 RUN uv pip install torchcodec-xpu==0.17.0 --extra-index-url https://download.pytorch.org/whl/xpu
 
-RUN uv pip install torch==2.14.1+xpu torchvision==0.29.1+xpu torchaudio==2.11.0+xpu torchao==0.18.0+xpu --index-url https://download.pytorch.org/whl/xpu --no-cache-dir
+RUN uv pip install torch==2.15.0+xpu torchvision==0.29.2+xpu torchaudio==2.11.1+xpu torchao==0.18.0+xpu --index-url https://download.pytorch.org/whl/xpu --no-cache-dir
 
 RUN uv pip install torchdata --no-cache-dir
 
-# Override pyctcdecode's stale `numpy<2.0.0` pin, which otherwise holds numpy at 1.26.4 and
-# breaks pyarrow>=26.0.0 ("pyarrow requires NumPy 2.0 or newer").
-RUN echo "numpy==2.2.6" > /opt/uv-overrides.txt
-ENV UV_OVERRIDE=/opt/uv-overrides.txt
-
-RUN uv pip install pyctcdecode pytesseract decord scipy scikit-learn sentencepiece sacremoses nltk librosa soundfile g2p_en mpi4py requests_mock onnx deepspeed kenlm opencv-python --no-cache-dir
+RUN uv pip install pytesseract decord scipy scikit-learn sentencepiece sacremoses nltk librosa soundfile g2p_en mpi4py requests_mock onnx deepspeed opencv-python --no-cache-dir
 RUN uv pip install pretty_midi essentia resampy Levenshtein av phonemizer invisible_watermark schedulefree parameterized mistral-common --no-cache-dir
 
-RUN uv pip install gguf hqq fp-quant compressed_tensors bitsandbytes --no-cache-dir --extra-index-url https://download.pytorch.org/whl/xpu "torch==2.14.1+xpu" "triton==3.8.0"
-RUN uv pip install gptqmodel --no-cache-dir
+RUN uv pip install gguf hqq fp-quant compressed_tensors bitsandbytes --no-cache-dir --extra-index-url https://download.pytorch.org/whl/xpu "torch==2.15.0+xpu" "triton==3.9.0"
+RUN uv pip install "git+https://github.com/ModelCloud/GPTQModel.git@1f6ff548d672ba5170d1608975a5c7db91031de9" --no-cache-dir
 RUN uv pip install auto-round --no-cache-dir
-RUN uv pip install hf_transfer optimum-quanto optimum hf-doc-builder transformers[dev] diffusers trl sentence_transformers pytorch_msssim --no-cache-dir
+RUN uv pip install hf_transfer optimum-quanto optimum hf-doc-builder transformers[dev] diffusers trl sentence_transformers pytorch_msssim peft --no-cache-dir
+RUN uv pip install --upgrade --no-deps diffusers
 RUN uv pip install pydantic openai uvicorn fastapi --no-cache-dir
 
 # install liger-kernel
@@ -89,7 +85,14 @@ RUN uv pip install git+https://github.com/linkedin/Liger-Kernel.git --extra-inde
 # install mergekit
 RUN uv pip install --no-deps git+https://github.com/arcee-ai/mergekit.git
 
+# install GaLore with XPU support (https://github.com/jiaweizzhao/GaLore/pull/73)
+RUN uv pip install git+https://github.com/yao-matrix/GaLore.git@5e4cf1d3a7734f514a649cdd0df1e23409a85f63
+
 RUN uv pip install onnxscript onnxruntime --no-cache-dir
+
+RUN uv pip install --no-cache-dir apollo-torch optuna python-multipart evaluate clearml dvclive trackio wandb tuna torchsde pytest-datadir \
+    nvidia-ml-py orjson pwinput pydantic-settings pyecharts "pyroaring<1.0.4" wrapt && \
+    uv pip install --no-cache-dir --no-deps swanlab==0.10.6
 
 ENV OCL_ICD_VENDORS=/etc/OpenCL/vendors
 ENV CCL_ATL_TRANSPORT=ofi

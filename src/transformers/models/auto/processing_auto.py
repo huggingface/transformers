@@ -23,7 +23,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...dynamic_module_utils import get_class_from_dynamic_module, resolve_trust_remote_code
 from ...feature_extraction_utils import FeatureExtractionMixin
 from ...image_processing_utils import ImageProcessingMixin
-from ...processing_utils import ProcessorMixin
+from ...processing_utils import ProcessorMixin, _pop_sub_processor_kwargs
 from ...tokenization_python import TOKENIZER_CONFIG_FILE
 from ...utils import (
     FEATURE_EXTRACTOR_NAME,
@@ -65,21 +65,27 @@ else:
             ("granite_speech_plus", "GraniteSpeechProcessor"),
             ("groupvit", "CLIPProcessor"),
             ("hubert", "Wav2Vec2Processor"),
+            ("inkling2_loop", "Inkling2Processor"),
             ("inkling_mm_model", "InklingProcessor"),
             ("lasr_ctc", "LasrProcessor"),
             ("lasr_encoder", "LasrProcessor"),
+            ("llava_onevision1_5", "Exaone4_5_Processor"),
             ("metaclip_2", "CLIPProcessor"),
             ("mistral3", "PixtralProcessor"),
+            ("mistral_large4", "PixtralProcessor"),
             ("mm-grounding-dino", "GroundingDinoProcessor"),
             ("modernvbert", "Idefics3Processor"),
             ("moonshine", "Wav2Vec2Processor"),
+            ("nemo_speechlm", "Nemotron3_5TranscribeProcessor"),
             ("parakeet_ctc", "ParakeetProcessor"),
             ("parakeet_rnnt", "ParakeetProcessor"),
             ("parakeet_tdt", "ParakeetProcessor"),
             ("qwen3_5", "Qwen3VLProcessor"),
             ("qwen3_5_moe", "Qwen3VLProcessor"),
             ("qwen3_vl_moe", "Qwen3VLProcessor"),
+            ("qwen4", "Qwen3VLProcessor"),
             ("qwen4_exp", "Qwen3VLProcessor"),
+            ("qwen4_moe", "Qwen3VLProcessor"),
             ("sam3_lite_text", "Sam3Processor"),
             ("sew", "Wav2Vec2Processor"),
             ("sew-d", "Wav2Vec2Processor"),
@@ -353,11 +359,21 @@ class AutoProcessor:
             return PROCESSOR_MAPPING[type(config)].from_pretrained(pretrained_model_name_or_path, **kwargs)
 
         # At this stage, there doesn't seem to be a `Processor` class available for this model.
-        # Let's try the commonly available classes
-        for klass in (AutoTokenizer, AutoImageProcessor, AutoVideoProcessor, AutoFeatureExtractor):
+        # Let's try the commonly available classes, each with its own `<name>_kwargs`
+        fallback_classes = {
+            "tokenizer": AutoTokenizer,
+            "image_processor": AutoImageProcessor,
+            "video_processor": AutoVideoProcessor,
+            "feature_extractor": AutoFeatureExtractor,
+        }
+        sub_processor_kwargs = _pop_sub_processor_kwargs(kwargs, fallback_classes)
+        for name, klass in fallback_classes.items():
             try:
                 return klass.from_pretrained(
-                    pretrained_model_name_or_path, trust_remote_code=trust_remote_code, **kwargs
+                    pretrained_model_name_or_path,
+                    trust_remote_code=trust_remote_code,
+                    **kwargs,
+                    **sub_processor_kwargs[name],
                 )
             except Exception:
                 continue

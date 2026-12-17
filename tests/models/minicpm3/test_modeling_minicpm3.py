@@ -19,6 +19,7 @@ from transformers import is_torch_available
 from transformers.testing_utils import Expectations, require_torch, require_torch_accelerator, slow, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -31,25 +32,17 @@ class MiniCPM3ModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = MiniCPM3Model
 
-    def __init__(
-        self,
-        parent,
-        kv_lora_rank=32,
-        q_lora_rank=16,
-        qk_nope_head_dim=64,
-        qk_rope_head_dim=64,
-        v_head_dim=64,
-    ):
-        super().__init__(parent=parent)
-        self.kv_lora_rank = kv_lora_rank
-        self.q_lora_rank = q_lora_rank
-        self.qk_nope_head_dim = qk_nope_head_dim
-        self.qk_rope_head_dim = qk_rope_head_dim
-        self.v_head_dim = v_head_dim
+    small_config_overrides = {
+        "kv_lora_rank": 32,
+        "q_lora_rank": 16,
+        "qk_nope_head_dim": 64,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 64,
+    }
 
 
 @require_torch
-class MiniCPM3ModelTest(CausalLMModelTest, unittest.TestCase):
+class MiniCPM3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MiniCPM3ModelTester
     model_split_percents = [0.5, 0.7, 0.8]
 

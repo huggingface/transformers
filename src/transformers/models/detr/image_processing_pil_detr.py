@@ -57,6 +57,7 @@ from ...utils.import_utils import requires
 
 if is_torch_available():
     import torch
+    from torch import nn
 
 if is_vision_available():
     import PIL.Image
@@ -518,6 +519,8 @@ class DetrImageProcessorPil(PilBackend):
                     - `{"max_height": int, "max_width": int}`: The image will be resized to the maximum size respecting the
                         aspect ratio and keeping the height less or equal to `max_height` and the width less or equal to
                         `max_width`.
+                    - `{"longest_edge": int}`: The image will be resized so that its longest edge is `longest_edge`,
+                        keeping the aspect ratio.
             resample (`PILImageResampling`, *optional*, defaults to `PILImageResampling.BILINEAR`):
                 Resampling filter to use if resizing the image.
         """
@@ -535,6 +538,11 @@ class DetrImageProcessorPil(PilBackend):
             new_size = get_image_size_for_max_height_width(image.shape[-2:], size.max_height, size.max_width)
         elif size.height and size.width:
             new_size = (size.height, size.width)
+        elif size.longest_edge:
+            # Scale the longest edge to `longest_edge`, rounding as the original Table Transformer `MaxResize` does
+            height, width = image.shape[-2:]
+            scale = size.longest_edge / max(height, width)
+            new_size = (round(height * scale), round(width * scale))
         else:
             raise ValueError(
                 f"Size must contain 'height' and 'width' keys or 'shortest_edge' and 'longest_edge' keys. Got {size}."
@@ -861,11 +869,6 @@ class DetrImageProcessorPil(PilBackend):
             `list[Dict]`: A list of dictionaries, each dictionary containing the scores, labels and boxes for an image
             in the batch as predicted by the model.
         """
-        if not is_torch_available():
-            raise ImportError("PyTorch is required for post-processing.")
-        import torch
-        from torch import nn
-
         out_logits, out_bbox = outputs.logits, outputs.pred_boxes
 
         if target_sizes is not None:
@@ -929,11 +932,6 @@ class DetrImageProcessorPil(PilBackend):
             `(height, width)`) and `segmentation_scores` (shape `(num_classes, height, width)`). In both cases,
             `(height, width)` corresponds to the target size (if `target_sizes` is specified).
         """
-        if not is_torch_available():
-            raise ImportError("PyTorch is required for post-processing.")
-        import torch
-        from torch import nn
-
         class_queries_logits = outputs.logits  # [batch_size, num_queries, num_classes+1]
         masks_queries_logits = outputs.pred_masks  # [batch_size, num_queries, height, width]
 
@@ -1016,11 +1014,6 @@ class DetrImageProcessorPil(PilBackend):
                 - **label_id** -- An integer representing the label / semantic class id corresponding to `segment_id`.
                 - **score** -- Prediction score of segment with `segment_id`.
         """
-        if not is_torch_available():
-            raise ImportError("PyTorch is required for post-processing.")
-        import torch
-        from torch import nn
-
         class_queries_logits = outputs.logits  # [batch_size, num_queries, num_classes+1]
         masks_queries_logits = outputs.pred_masks  # [batch_size, num_queries, height, width]
 
@@ -1113,11 +1106,6 @@ class DetrImageProcessorPil(PilBackend):
         if label_ids_to_fuse is None:
             logger.warning_once("`label_ids_to_fuse` unset. No instance will be fused.")
             label_ids_to_fuse = set()
-
-        if not is_torch_available():
-            raise ImportError("PyTorch is required for post-processing.")
-        import torch
-        from torch import nn
 
         class_queries_logits = outputs.logits  # [batch_size, num_queries, num_classes+1]
         masks_queries_logits = outputs.pred_masks  # [batch_size, num_queries, height, width]

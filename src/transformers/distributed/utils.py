@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import math
 import os
 import warnings
 from datetime import timedelta
@@ -59,10 +60,21 @@ def is_dtensor(obj: object) -> TypeGuard[DTensor]:
     return isinstance(obj, DTensor)
 
 
+def to_local(tensor: torch.Tensor) -> torch.Tensor:
+    """Returns the local shard of a DTensor, or the tensor itself otherwise."""
+    return tensor.to_local() if is_dtensor(tensor) else tensor
+
+
 def _get_torch_distributed_rank() -> int:
     if not _is_torch_distributed_initialized():
         return 0
     return torch.distributed.get_rank()
+
+
+def _warning_once_on_rank_zero(message: str) -> None:
+    """Log a warning once per process, on rank 0 only."""
+    if _get_torch_distributed_rank() == 0:
+        logger.warning_once(message)
 
 
 def _get_torch_distributed_world_size() -> int:
@@ -126,7 +138,11 @@ def _ensure_torch_distributed(device_type: str | None = None):
             # Bind the accelerator before init so the process group is created with a
             # device_id, otherwise collectives like barrier() warn (and may spin up an
             # extra NCCL comm) about the missing device binding.
-            device_id = None if device_type == "cpu" else _bind_local_device(device_type, local_rank)
+            device = _bind_local_device(device_type, local_rank)
+            # Only pass device_id to backends that support communicator splitting, for now we limit
+            # it to NCCL: a bound device makes DeviceMesh create its subgroups with `split_group`,
+            # which fails on backends without split support (e.g. Neuron).
+            device_id = device if backend == "nccl" else None
             torch.distributed.init_process_group(
                 backend=backend,
                 rank=rank,
@@ -164,10 +180,10 @@ class TransformersDeviceMesh:
 
     dense layers and experts are sharded differently, so they need different views of the same ranks.
 
-        dense  : (pp, fsdp, tp)     attention, dense MLPs, embeddings, lm_heads
-        expert : (pp, efsdp, ep)    experts
+        dense  : (pp, dp_replicate, fsdp, tp)     attention, dense MLPs, embeddings, lm_heads
+        expert : (pp, dp_replicate, efsdp, ep)    experts
 
-    Both views cover the same world, so pp * fsdp * tp == pp * efsdp * ep.
+    Both views cover the same world, so pp * dp_replicate * fsdp * tp == pp * dp_replicate * efsdp * ep.
     efsdp is not something you pick, it is whatever is left once ep is fixed. The relationship is as follow:
     efsdp = fsdp * tp / ep. It is the FSDP axis for expert weights same role `fsdp` plays for the dense params.
     There is no etp (expert tensor parallel) axis: with EP on, experts are never tensor-sharded. (for now)
@@ -193,12 +209,31 @@ class TransformersDeviceMesh:
     def __init__(self, dense_mesh: DeviceMesh, expert_mesh: DeviceMesh):
         self._dense_mesh = dense_mesh
         self._expert_mesh = expert_mesh
+        self._unit_meshes: dict[int, DeviceMesh] = {}
 
     def get_mesh(self, dims: str | tuple[str, ...]) -> DeviceMesh:
         """Select expert axes for `ep`/`efsdp`, otherwise dense axes; DeviceMesh handles slicing."""
         dims = (dims,) if isinstance(dims, str) else dims
         mesh = self._expert_mesh if "ep" in dims or "efsdp" in dims else self._dense_mesh
         return mesh[dims]
+
+    def get_unit_mesh(self, unit_number: int) -> DeviceMesh:
+        """
+        A 2-D unit-view of the `tp` mesh. We reshape it as (units, replicas), so every rank owns whole units
+        (e.g. attention heads). Built once per number of groups: projections that agree on it share the mesh
+        and its process groups.
+        """
+        from torch.distributed.device_mesh import DeviceMesh
+
+        tp_mesh = self.get_mesh("tp")
+        groups = math.gcd(unit_number, tp_mesh.size())
+        if groups not in self._unit_meshes:
+            self._unit_meshes[groups] = DeviceMesh(
+                device_type=tp_mesh.device_type,
+                mesh=tp_mesh.mesh.reshape(groups, tp_mesh.size() // groups),
+                mesh_dim_names=["tp", "unit_replicate"],
+            )
+        return self._unit_meshes[groups]
 
 
 # Retained for the legacy transformers.integrations.tensor_parallel API.
@@ -284,8 +319,13 @@ def initialize_distributed_mesh(
     distributed_config: DistributedConfig,
 ) -> tuple[torch.device | None, TransformersDeviceMesh | None]:
     """Create a device mesh containing every configured parallel dimension."""
-    mesh_shape = (distributed_config.pp_size, distributed_config.fsdp_size, distributed_config.tp_size)
-    if mesh_shape == (1, 1, 1):
+    mesh_shape = (
+        distributed_config.pp_size,
+        distributed_config.dp_replicate_size,
+        distributed_config.fsdp_size,
+        distributed_config.tp_size,
+    )
+    if mesh_shape == (1, 1, 1, 1):
         return None, None
 
     device_type = torch._C._get_accelerator().type
@@ -294,7 +334,7 @@ def initialize_distributed_mesh(
 
     _ensure_torch_distributed(device_type)
     world_size = torch.distributed.get_world_size()
-    expected_world_size = distributed_config.pp_size * distributed_config.fsdp_size * distributed_config.tp_size
+    expected_world_size = math.prod(mesh_shape)
     if expected_world_size != world_size:
         raise RuntimeError(
             f"The parallel mesh requires {expected_world_size} processes, but world_size is {world_size}."
@@ -305,12 +345,17 @@ def initialize_distributed_mesh(
     dense_mesh = torch.distributed.init_device_mesh(
         device_type,
         mesh_shape,
-        mesh_dim_names=("pp", "fsdp", "tp"),
+        mesh_dim_names=("pp", "dp_replicate", "fsdp", "tp"),
     )
     expert_mesh = torch.distributed.init_device_mesh(
         device_type,
-        (distributed_config.pp_size, distributed_config.efsdp_size, distributed_config.ep_size),
-        mesh_dim_names=("pp", "efsdp", "ep"),
+        (
+            distributed_config.pp_size,
+            distributed_config.dp_replicate_size,
+            distributed_config.efsdp_size,
+            distributed_config.ep_size,
+        ),
+        mesh_dim_names=("pp", "dp_replicate", "efsdp", "ep"),
     )
     return device_map, TransformersDeviceMesh(dense_mesh, expert_mesh)
 
