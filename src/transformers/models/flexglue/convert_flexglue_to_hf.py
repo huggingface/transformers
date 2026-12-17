@@ -20,9 +20,17 @@ from pathlib import Path
 import torch
 
 from transformers import FlexGlueConfig, FlexGlueForKeypointMatching, FlexGlueImageProcessor
+from transformers.image_utils import load_image
 
 
 DEFAULT_CHECKPOINT_URL = "https://github.com/cvg/FlexGlue/releases/download/v0.1/flexglue.pth"
+
+TEST_IMAGE_URLS = [
+    "https://raw.githubusercontent.com/cvg/FlexGlue/main/assets/berlin1.jpg",
+    "https://raw.githubusercontent.com/cvg/FlexGlue/main/assets/berlin2.jpg",
+]
+# dense correspondences [0, 0, 32, 30:33] of the original implementation in fp32 on the processed test images
+EXPECTED_DENSE_CORRESPONDENCES = [[0.8551, 0.7455], [0.9185, 0.7449], [0.9744, 0.7300]]
 
 # fmt: off
 ORIGINAL_TO_CONVERTED_KEY_MAPPING = {
@@ -76,11 +84,10 @@ IGNORED_KEYS = (r"extractor\.descriptor_head\.",)
 
 
 def convert_old_keys_to_new_keys(state_dict_keys: list[str]) -> dict[str, str]:
-    """Map each original key to its new key, `None` for ignored keys."""
+    """Map each original key to its new key, ignored keys left out."""
     output_dict = {}
     for old_key in state_dict_keys:
         if any(re.match(pattern, old_key) for pattern in IGNORED_KEYS):
-            output_dict[old_key] = None
             continue
         new_key = old_key
         for pattern, replacement in ORIGINAL_TO_CONVERTED_KEY_MAPPING.items():
@@ -91,29 +98,26 @@ def convert_old_keys_to_new_keys(state_dict_keys: list[str]) -> dict[str, str]:
     return output_dict
 
 
-def split_qkv(state_dict: dict[str, torch.Tensor], num_heads: int) -> dict[str, torch.Tensor]:
-    """Split the fused self-attention projections, whose rows are ordered as (heads, head_dim, qkv)."""
+def split_qkv(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """
+    Pop the fused self-attention projections of `state_dict` and return them split. Their rows are ordered as
+    (heads, head_dim, qkv), so the q, k and v rows are every third row.
+    """
+    split_state_dict = {}
     for key in [k for k in state_dict if ".self_attn.Wqkv." in k]:
         tensor = state_dict.pop(key)
         layer, kind = re.match(r"matcher\.transformers\.(\d+)\.self_attn\.Wqkv\.(weight|bias)", key).groups()
-        tensor = tensor.reshape(num_heads, -1, 3, *tensor.shape[1:])
         for i, name in enumerate(("q_proj", "k_proj", "v_proj")):
             new_key = f"flexglue.encoder.layers.{layer}.self_attention.{name}.{kind}"
-            state_dict[new_key] = tensor[:, :, i].reshape(-1, *tensor.shape[3:]).contiguous()
-    return state_dict
+            split_state_dict[new_key] = tensor[i::3].contiguous()
+    return split_state_dict
 
 
-def convert_state_dict(
-    original_state_dict: dict[str, torch.Tensor], config: FlexGlueConfig
-) -> dict[str, torch.Tensor]:
+def convert_state_dict(original_state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     original_state_dict = dict(original_state_dict)
-    state_dict = split_qkv(
-        {k: v for k, v in original_state_dict.items() if ".self_attn.Wqkv." in k}, config.num_attention_heads
-    )
-    key_mapping = convert_old_keys_to_new_keys([k for k in original_state_dict if ".self_attn.Wqkv." not in k])
-    for old_key, new_key in key_mapping.items():
-        if new_key is not None:
-            state_dict[new_key] = original_state_dict[old_key]
+    state_dict = split_qkv(original_state_dict)
+    for old_key, new_key in convert_old_keys_to_new_keys(list(original_state_dict)).items():
+        state_dict[new_key] = original_state_dict[old_key]
     return state_dict
 
 
@@ -127,10 +131,10 @@ def write_model(
     if Path(checkpoint_url).exists():
         original_state_dict = torch.load(checkpoint_url, map_location="cpu", weights_only=True)
     else:
-        original_state_dict = torch.hub.load_state_dict_from_url(checkpoint_url, map_location="cpu")
+        original_state_dict = torch.hub.load_state_dict_from_url(checkpoint_url, map_location="cpu", weights_only=True)
 
     config = FlexGlueConfig()
-    state_dict = convert_state_dict(original_state_dict, config)
+    state_dict = convert_state_dict(original_state_dict)
 
     print("Loading the checkpoint in a FlexGlue model.")
     with torch.device("meta"):
@@ -139,7 +143,18 @@ def write_model(
     model.eval()
     print("Checkpoint loaded successfully.")
 
+    # strict loading does not catch a wrong order of the q, k and v rows, the outputs do
     image_processor = FlexGlueImageProcessor()
+    inputs = image_processor([load_image(url) for url in TEST_IMAGE_URLS], return_tensors="pt")
+    outputs = model(**inputs)
+    torch.testing.assert_close(
+        outputs.dense_correspondences[0, 0, 32, 30:33],
+        torch.tensor(EXPECTED_DENSE_CORRESPONDENCES),
+        atol=1e-4,
+        rtol=0,
+    )
+    print("Outputs match the original implementation.")
+
     model.save_pretrained(output_dir)
     image_processor.save_pretrained(output_dir)
     print(f"Model and image processor saved to {output_dir}")

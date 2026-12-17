@@ -40,13 +40,7 @@ class FlexGlueImageProcessingTester(SuperGlueImageProcessingTester):
         return {"size": self.size, "do_normalize": True}
 
     def prepare_keypoint_matching_output(self, pixel_values):
-        output = super().prepare_keypoint_matching_output(pixel_values)
-        return FlexGlueKeypointMatchingOutput(
-            mask=output.mask,
-            keypoints=output.keypoints,
-            matches=output.matches,
-            matching_scores=output.matching_scores,
-        )
+        return FlexGlueKeypointMatchingOutput(**super().prepare_keypoint_matching_output(pixel_values))
 
 
 @require_torch
@@ -80,7 +74,7 @@ class FlexGlueImageProcessingTest(SuperGlueImageProcessingTest, unittest.TestCas
 
     @parameterized.expand([1, 3, 4])
     def test_convert_to_rgb_mixed_input_batch(self, num_channels: int):
-        # grayscale and RGBA images are converted to RGB, in pairs of mixed input types
+        # grayscale and RGBA images are converted to RGB, in pairs of mixed input types of the same image
         image = np.random.randint(0, 256, (40, 100, num_channels), dtype=np.uint8)
         pil_image = Image.fromarray(image[..., 0]) if num_channels == 1 else Image.fromarray(image)
         image_pairs = [
@@ -92,3 +86,8 @@ class FlexGlueImageProcessingTest(SuperGlueImageProcessingTest, unittest.TestCas
             image_processor = image_processing_class(**self.image_processor_dict)
             pixel_values = image_processor(image_pairs, return_tensors="pt")["pixel_values"]
             self.assertEqual(pixel_values.shape[2], 3)
+            # the same pixels whatever the input type, so no channel was swapped or dropped. The alpha compositing
+            # of RGBA images rounds differently for PIL images and tensors, by up to one level of 255.
+            pixel_values = pixel_values.flatten(0, 1)
+            atol = 1.01 / 255 / min(image_processor.image_std) if num_channels == 4 else 0
+            torch.testing.assert_close(pixel_values, pixel_values[:1].expand_as(pixel_values), atol=atol, rtol=0)

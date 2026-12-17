@@ -138,10 +138,10 @@ class FlexGlueModelTester(ModelTesterConfigMixin):
         self.parent.assertEqual(result.matches.shape, (self.batch_size, 2, self.num_keypoints))
         torch.testing.assert_close(result.keypoints, keypoints)
         matches0, matches1 = result.matches[:, 0], result.matches[:, 1]
-        for batch_index in range(self.batch_size):
-            for index, match in enumerate(matches0[batch_index].tolist()):
-                if match > -1:
-                    self.parent.assertEqual(matches1[batch_index, match].item(), index)
+        valid = matches0 >= 0
+        self.parent.assertTrue(valid.any())
+        indices = torch.arange(self.num_keypoints, device=matches0.device).expand_as(matches0)
+        torch.testing.assert_close(matches1.gather(1, matches0.clamp_min(0))[valid], indices[valid])
 
     def create_and_check_model_with_keypoints_mask(self, config, pixel_values, keypoints):
         model = FlexGlueForKeypointMatching(config=config)
@@ -216,12 +216,7 @@ class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
         return inputs_dict
 
     def test_config(self):
-        self.config_tester.create_and_test_config_to_json_string()
-        self.config_tester.create_and_test_config_to_json_file()
-        self.config_tester.create_and_test_config_from_and_save_pretrained()
-        self.config_tester.create_and_test_config_with_num_labels()
-        self.config_tester.check_config_can_be_init_without_params()
-        self.config_tester.check_config_arguments_init()
+        self.config_tester.run_common_tests()
 
     @unittest.skip(reason="FlexGlue does not support input and output embeddings")
     def test_model_get_set_embeddings(self):
@@ -241,7 +236,11 @@ class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
         model = FlexGlueForKeypointMatching(config).to(torch_device).eval().to(torch.bfloat16)
         with torch.no_grad():
             result = model(pixel_values.to(torch.bfloat16), keypoints=keypoints)
-        self.assertFalse(result.matching_scores.isnan().any())
+            self.assertTrue(result.matching_scores.isfinite().all())
+            model.config.sparse_matching = True
+            sparse = model(pixel_values.to(torch.bfloat16), keypoints=keypoints)
+        # the coordinates stay in fp32: the matches index the input keypoints, which are returned unchanged
+        torch.testing.assert_close(sparse.keypoints, keypoints)
 
     def test_model_with_keypoints_mask(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
@@ -266,6 +265,8 @@ class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
 
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         for model_class in self.all_model_classes:
+            # reset by the previous class, so that the argument alone is tested
+            config.output_hidden_states = False
             inputs_dict["output_hidden_states"] = True
             check_hidden_states_output(inputs_dict, config, model_class)
 
@@ -293,6 +294,8 @@ class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
 
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         for model_class in self.all_model_classes:
+            # reset by the previous class, so that the argument alone is tested
+            config.output_attentions = False
             inputs_dict["output_attentions"] = True
             check_attention_output(inputs_dict, config, model_class)
 
@@ -312,11 +315,6 @@ class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
                 model_inputs["labels"] = torch.rand((128, 128))
                 with self.assertRaises(ValueError):
                     model(**model_inputs)
-
-    @slow
-    def test_model_from_pretrained(self):
-        model = FlexGlueForKeypointMatching.from_pretrained("ETH-CVG/flexglue")
-        self.assertIsNotNone(model)
 
 
 def prepare_imgs():
@@ -384,56 +382,74 @@ class FlexGlueModelIntegrationTest(unittest.TestCase):
         for number, expected_number in zip(number_of_valid_cells, expected_number_of_valid_cells):
             self.assertTrue(abs(number - expected_number) < 20)
 
+        # each valid sampled match pairs the center of a cell of one image with its dense correspondence in the other
+        for batch_index in range(2):
+            valid = outputs.matches[batch_index, 0] > -1
+            points = outputs.keypoints[batch_index][:, valid]
+            from_grid = []
+            for image_index in range(2):
+                cells = points[image_index] * 64 - 0.5
+                is_center = (cells - cells.round()).abs().amax(-1) < 1e-3
+                column, row = cells[is_center].round().long().unbind(-1)
+                torch.testing.assert_close(
+                    points[1 - image_index][is_center],
+                    outputs.dense_correspondences[batch_index, image_index, row, column],
+                )
+                from_grid.append(is_center)
+            self.assertTrue((from_grid[0] ^ from_grid[1]).all())
+
     @slow
     def test_inference_keypoints(self):
         inputs = self.default_image_processor(images=prepare_imgs(), return_tensors="pt").to(torch_device)
-        # a grid of keypoints in the first image, their predicted correspondences shifted by 1 pixel in the second
-        y, x = torch.meshgrid(torch.linspace(0.1, 0.9, 10), torch.linspace(0.1, 0.9, 10), indexing="ij")
-        keypoints0 = torch.stack([x, y], -1).reshape(1, -1, 2).expand(2, -1, -1).to(torch_device)
-        torch.manual_seed(0)
-        with torch.no_grad():
-            dense = self.default_model(**inputs).dense_correspondences
-        grid = dense[:, 0].permute(0, 3, 1, 2) * 2 - 1
-        keypoints1 = torch.nn.functional.grid_sample(grid, keypoints0[:, None] * 2 - 1, align_corners=False)
-        keypoints1 = (keypoints1[:, :, 0].mT + 1) / 2 + 1 / 512
+        # keypoints of the first image, and their correspondences in the second image from a reference dense run,
+        # shifted by 1 pixel
+        columns_and_rows = torch.tensor([[3, 1], [5, 1], [3, 2], [4, 2], [5, 2], [6, 2], [1, 3], [3, 3]])
+        keypoints0 = (0.1 + columns_and_rows * 0.8 / 9).expand(2, -1, -1).to(torch_device)
+        keypoints1 = torch.tensor(
+            [
+                [
+                    [0.2231, 0.2026], [0.3876, 0.2111], [0.2128, 0.2821], [0.2994, 0.2868],
+                    [0.3775, 0.2895], [0.4506, 0.2921], [0.0129, 0.3534], [0.2013, 0.3622],
+                ],
+                [
+                    [0.3308, 0.2675], [0.4582, 0.2496], [0.3250, 0.2956], [0.3966, 0.2933],
+                    [0.4598, 0.2832], [0.5316, 0.2714], [0.1830, 0.3333], [0.3215, 0.3269],
+                ],
+            ],
+            device=torch_device,
+        )  # fmt: skip
         keypoints = torch.stack([keypoints0, keypoints1], 1)
 
         with torch.no_grad():
             outputs = self.default_model(**inputs, keypoints=keypoints)
 
-        self.assertEqual(outputs.matches.shape, (2, 2, 200))
-        expected_number_of_matches = Expectations({(None, None): [69, 79]}).get_expectation()
+        self.assertEqual(outputs.matches.shape, (2, 2, 16))
+        expected_number_of_matches = Expectations({(None, None): [10, 13]}).get_expectation()
         expected_matching_scores = Expectations(
             {
                 (None, None): [
-                    [0.8100, 0.4616, 0.9309, 0.6564, 0.9874],
-                    [0.9053, 0.1147, 0.7475, 0.7761, 0.3128],
+                    [0.0, 0.0, 0.8100, 0.4616, 0.9309, 0.6564, 0.0, 0.9874],
+                    [0.9053, 0.1147, 0.0, 0.7475, 0.7761, 0.0, 0.3128, 0.9647],
                 ]
             }
         ).get_expectation()
         number_of_matches = (outputs.matches[:, 0] > -1).sum(-1).tolist()
-        for number, expected_number in zip(number_of_matches, expected_number_of_matches):
-            self.assertTrue(abs(number - expected_number) < 4)
+        self.assertListEqual(number_of_matches, expected_number_of_matches)
         torch.testing.assert_close(
-            outputs.matching_scores[0, 0, [23, 24, 25, 26, 33]],
-            torch.tensor(expected_matching_scores[0], device=torch_device),
+            outputs.matching_scores[:, 0, :8],
+            torch.tensor(expected_matching_scores, device=torch_device),
             rtol=1e-3,
             atol=1e-3,
         )
-        torch.testing.assert_close(
-            outputs.matching_scores[1, 0, [13, 15, 24, 25, 31]],
-            torch.tensor(expected_matching_scores[1], device=torch_device),
-            rtol=1e-3,
-            atol=1e-3,
-        )
+        # confident, but 7 pixels away from its keypoint after the cycle: rejected by the cycle check
+        self.assertEqual(outputs.matches[1, 0, 2].item(), -1)
 
         # keypoints in the first image only: their predicted correspondences in the second image
         keypoints_mask = torch.ones(keypoints.shape[:-1], dtype=torch.bool, device=torch_device)
         keypoints_mask[:, 1] = False
         with torch.no_grad():
             outputs = self.default_model(**inputs, keypoints=keypoints, keypoints_mask=keypoints_mask)
-        expected_number_of_matches = Expectations({(None, None): [30, 39]}).get_expectation()
+        expected_number_of_matches = Expectations({(None, None): [5, 6]}).get_expectation()
         number_of_matches = (outputs.matches[:, 0] > -1).sum(-1).tolist()
-        for number, expected_number in zip(number_of_matches, expected_number_of_matches):
-            self.assertTrue(abs(number - expected_number) < 4)
-        self.assertTrue((outputs.matches[:, :, 100:] == -1).all())
+        self.assertListEqual(number_of_matches, expected_number_of_matches)
+        self.assertTrue((outputs.matches[:, :, 8:] == -1).all())

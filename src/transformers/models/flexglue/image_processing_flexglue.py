@@ -24,7 +24,6 @@ import torch
 
 from ...image_processing_backends import TorchvisionBackend
 from ...image_processing_utils import BatchFeature
-from ...image_transforms import group_images_by_shape, reorder_images
 from ...image_utils import (
     IMAGENET_DEFAULT_MEAN,
     IMAGENET_DEFAULT_STD,
@@ -117,38 +116,9 @@ class FlexGlueImageProcessor(TorchvisionBackend):
         return validate_and_format_image_pairs(images)
 
     def _preprocess(
-        self,
-        images: list["torch.Tensor"],
-        do_resize: bool,
-        size: SizeDict,
-        resample: PILImageResampling | None,
-        do_rescale: bool,
-        rescale_factor: float,
-        do_normalize: bool,
-        image_mean: float | list[float] | None,
-        image_std: float | list[float] | None,
-        disable_grouping: bool | None,
-        return_tensors: str | TensorType | None,
-        **kwargs,
+        self, images: list["torch.Tensor"], return_tensors: str | TensorType | None, **kwargs
     ) -> BatchFeature:
-        grouped_images, grouped_images_index = group_images_by_shape(images, disable_grouping=disable_grouping)
-        processed_images_grouped = {}
-        for shape, stacked_images in grouped_images.items():
-            if do_resize:
-                # the original resizes with a bilinear interpolation without antialiasing
-                stacked_images = self.resize(stacked_images, size=size, resample=resample, antialias=False)
-            processed_images_grouped[shape] = stacked_images
-        resized_images = reorder_images(processed_images_grouped, grouped_images_index)
-
-        grouped_images, grouped_images_index = group_images_by_shape(resized_images, disable_grouping=disable_grouping)
-        processed_images_grouped = {}
-        for shape, stacked_images in grouped_images.items():
-            stacked_images = self.rescale_and_normalize(
-                stacked_images, do_rescale, rescale_factor, do_normalize, image_mean, image_std
-            )
-            processed_images_grouped[shape] = stacked_images
-        processed_images = reorder_images(processed_images_grouped, grouped_images_index)
-
+        processed_images = super()._preprocess(images, return_tensors=None, **kwargs).pixel_values
         # Stack each pair of images into a single tensor
         image_pairs = [torch.stack(processed_images[i : i + 2], dim=0) for i in range(0, len(processed_images), 2)]
         return BatchFeature(data={"pixel_values": image_pairs}, tensor_type=return_tensors)
@@ -282,6 +252,17 @@ class FlexGlueImageProcessor(TorchvisionBackend):
         g = int(255 * score)
         b = 0
         return r, g, b
+
+    def resize(
+        self,
+        image: "torch.Tensor",
+        size: SizeDict,
+        resample: PILImageResampling | None = None,
+        antialias: bool = False,
+        **kwargs,
+    ) -> "torch.Tensor":
+        # the original resizes with a bilinear interpolation without antialiasing
+        return super().resize(image, size, resample=resample, antialias=antialias, **kwargs)
 
 
 __all__ = ["FlexGlueImageProcessor"]

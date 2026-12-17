@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2026-10-30 and contributed to Hugging Face Transformers on 2026-12-15.*
+*This model was published in HF papers on 2026-10-30 and contributed to Hugging Face Transformers on 2026-12-17.*
 
 # FlexGlue
 
@@ -24,7 +24,7 @@ rendered properly in your Markdown viewer.
 >
 > Click on the FlexGlue models in the right sidebar for more examples of how to apply FlexGlue to different computer vision tasks.
 
-The example below demonstrates how to match keypoints between two images with the [`Pipeline`] or the [`AutoModel`] class.
+The example below demonstrates how to match keypoints between two images with the [`Pipeline`] or [`AutoModelForKeypointMatching`].
 
 <hfoptions id="usage">
 <hfoption id="Pipeline">
@@ -89,7 +89,8 @@ processed_outputs = processor.post_process_keypoint_matching(outputs, image_size
 - Pass `keypoints_mask` of shape `(batch_size, 2, num_keypoints)` when the images have different numbers of keypoints, for example the `mask` returned by SuperPoint. Masked keypoints are never matched. With the default `sparse_matching=False`, mask all the keypoints of the second image to only predict where the keypoints of the first image land in the second image.
 
     ```py
-    keypoints_mask = torch.ones(1, 2, 1024, dtype=torch.bool)
+    model.config.sparse_matching = False
+    keypoints_mask = torch.ones_like(keypoints[..., 0], dtype=torch.bool)
     keypoints_mask[:, 1] = False  # keypoints in the first image only
     outputs = model(**inputs, keypoints=keypoints, keypoints_mask=keypoints_mask)
     ```
