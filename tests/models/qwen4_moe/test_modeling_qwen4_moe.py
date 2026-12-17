@@ -14,7 +14,10 @@
 """Testing suite for the PyTorch Qwen4 Moe model (essentially the same as Qwen4 Exp so barebones variation compared to that)."""
 
 import copy
+import os
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from parameterized import parameterized
 
@@ -216,6 +219,86 @@ class Qwen4MoeTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     @unittest.skip("Qwen4 needs the eos token explicitly inside the modeling for the ple embedding")
     def test_model_forward_default_config_values(self):
         pass
+
+    def test_ple_no_placement_params_single_gpu_device_map(self):
+        from transformers.integrations.accelerate import _get_device_map, compute_module_sizes, expand_device_map
+
+        config = self.model_tester.get_config()
+        config.num_hidden_layers = 6
+        config.layer_types = ["linear_attention"] * 6
+        config.ple_layer_ids = [2]  # 1-indexed -> model.layers.1
+        config.ngram_vocab_size_base = 20_000
+
+        with torch.device("meta"):
+            model = Qwen4MoeForCausalLM(config)
+
+        sizes, _ = compute_module_sizes(model, only_modules=False)
+        ple_key = "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+        total_bytes = sizes[""]
+        ple_bytes = sizes[ple_key]
+        backbone_bytes = total_bytes - ple_bytes
+
+        # Budget mirrors 1x80GB with Qwen4-35B-A3B: backbone fits on GPU 0, backbone + PLE does not.
+        gpu_budget = backbone_bytes + (ple_bytes // 2)
+        device_map = _get_device_map(
+            model, "auto", max_memory={0: gpu_budget, "cpu": total_bytes * 4}, hf_quantizer=None
+        )
+        self.assertEqual(set(device_map.values()), {0})
+
+        all_keys = list(model.state_dict().keys())
+        expanded = expand_device_map(device_map, all_keys)
+        self.assertEqual(expanded[ple_key], "cpu")
+        for key in all_keys:
+            if key != ple_key:
+                self.assertEqual(expanded[key], 0, f"Expected {key} on GPU 0, got {expanded[key]}")
+
+    @require_torch_accelerator
+    def test_ple_no_placement_params_from_pretrained_single_accelerator(self):
+        from transformers.integrations.accelerate import compute_module_sizes
+
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        config.num_hidden_layers = 4
+        config.layer_types = ["linear_attention"] * 4
+        config.ple_layer_ids = [2]
+        config.ngram_vocab_size_base = 8_000
+
+        ref_model = Qwen4MoeForCausalLM(config).eval()
+        with torch.no_grad():
+            ref_model.model.layers[1].ple.conv1d.weight.normal_(mean=0.0, std=0.2)
+
+        sizes, _ = compute_module_sizes(ref_model, only_modules=False)
+        ple_key = "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+        total_bytes = sizes[""]
+        ple_bytes = sizes[ple_key]
+        backbone_bytes = total_bytes - ple_bytes
+
+        target_type = torch.device(torch_device).type
+        accel_key = "mps" if target_type == "mps" else 0
+        max_memory = {accel_key: backbone_bytes + (ple_bytes // 2), "cpu": total_bytes * 8}
+
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            ref_model.save_pretrained(tmpdirname)
+            with patch.dict(os.environ, {"HF_DEACTIVATE_ASYNC_LOAD": "1"} if target_type == "mps" else {}):
+                loaded = Qwen4MoeForCausalLM.from_pretrained(
+                    tmpdirname,
+                    device_map="auto",
+                    max_memory=max_memory,
+                    use_kernels=False,
+                ).eval()
+
+        ple_emb = loaded.model.layers[1].ple.ple_embedding
+        self.assertEqual(ple_emb.ngram_embedding.weight.device.type, "cpu")
+        self.assertEqual(ple_emb.layer_multipliers.device.type, target_type)
+        for idx in range(config.num_hidden_layers):
+            self.assertEqual(loaded.model.layers[idx].mlp.shared_expert_gate.weight.device.type, target_type)
+        self.assertEqual(loaded.lm_head.weight.device.type, target_type)
+
+        input_ids = torch.tensor([[1, 5, 9, 12, 3]])
+        with torch.no_grad():
+            expected = ref_model(input_ids, use_cache=False).logits
+            actual = loaded(input_ids.to(torch_device), use_cache=False).logits.cpu()
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
 
 class Qwen4MoeVisionText2TextModelTester(VLMModelTester):
