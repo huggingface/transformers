@@ -36,7 +36,7 @@ from ..utils.import_utils import is_torch_available
 from .configs import ExportConfigMixin, ExportFormat
 from .metadata import ExportMetadata, register_treespec_types
 from .quantizers.utils import capture_calibration_inputs
-from .utils import check_packages, decompose_for_generation
+from .utils import check_packages, decompose_for_generation, sliding_window_counts_as_tensors
 
 
 if is_torch_available():
@@ -152,6 +152,7 @@ class ExportedModel(PushToHubMixin):
         if unused:
             logger.warning_once(f"Dropping inputs the export was not traced with: {unused}.")
         inputs = {key: value for key, value in kwargs.items() if key in traced_kwargs}
+        sliding_window_counts_as_tensors(inputs)
         return runner(share_inputs=share_inputs, share_outputs=share_outputs, **inputs)
 
     def save_pretrained(self, save_directory: str | Path, push_to_hub: bool = False, **kwargs) -> None:

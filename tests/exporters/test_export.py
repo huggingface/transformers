@@ -769,13 +769,24 @@ def _run_openvino_model(ov_model, inputs) -> dict:
     return outputs
 
 
+def _without_sliding_window_layers(actual, expected):
+    """Drop sliding-window cache layers from both output dicts: exports pad them to the window and carry their token
+    count as a tensor, eager keeps a trimmed cache and an int count."""
+    sliding = tuple(
+        key.removesuffix("_sliding_window_tensor") for key in expected if key.endswith("._sliding_window_tensor")
+    )
+    actual = {key: value for key, value in actual.items() if not key.startswith(sliding)}
+    expected = {key: value for key, value in expected.items() if not key.startswith(sliding)}
+    return actual, expected
+
+
 def _run_executorch_program(exported, inputs):
     """Run an ExecuTorch export through its runner, returning its outputs, or `None` to skip this component when
     ExecuTorch's own runtime can't service it (a missing portable kernel, an oversized arena, a portable-kernel or
     XNNPACK-delegate failure): a runtime limitation, not a transformers export defect."""
     set_seed(1234)
     try:
-        return list(get_leaf_tensors(exported(**inputs)).values())
+        return get_leaf_tensors(exported(**inputs))
     except (RuntimeError, MemoryError) as e:
         if _is_executorch_runtime_limit(e):
             return None
@@ -965,12 +976,7 @@ class ExportTesterMixin:
         attend to -- so each runtime fills it differently and no caller reads it; comparing those
         positions measures nothing.
         """
-        # exports keep a full cache on sliding-window layers, eager only the window: skip them
-        sliding = tuple(
-            key.removesuffix("_sliding_window_tensor") for key in expected if key.endswith("._sliding_window_tensor")
-        )
-        actual = {key: value for key, value in actual.items() if not key.startswith(sliding)}
-        expected = {key: value for key, value in expected.items() if not key.startswith(sliding)}
+        actual, expected = _without_sliding_window_layers(actual, expected)
         # a model with per-layer masks passes a `dict` here, and a flex-attention one a `BlockMask`;
         # only a plain 2D `(batch, seq)` tensor maps onto output positions. NaViT-style vision models
         # (siglip2) mark their valid patches with `pixel_attention_mask` instead.
@@ -1061,7 +1067,9 @@ class ExportTesterMixin:
                     self.assertIs(type(outputs), eager_types[name])
                     onnx_outputs = get_leaf_tensors(outputs)
                     self.assertTrue(onnx_outputs, f"ONNX outputs are empty for {name}.")
-                    self.assertEqual(set(onnx_outputs.keys()), set(eager_outputs[name].keys()))
+                    self.assertEqual(
+                        *(set(d) for d in _without_sliding_window_layers(onnx_outputs, eager_outputs[name]))
+                    )
                     if not self._should_skip_exactness(model_class, dynamic=dynamic, backend="onnx"):
                         self._check_outputs_close(
                             onnx_outputs, eager_outputs[name], atol=atol, rtol=rtol, check_device=False, inputs=inputs
@@ -1096,7 +1104,9 @@ class ExportTesterMixin:
                     self.assertIs(type(outputs), eager_types[name])
                     ov_outputs = get_leaf_tensors(outputs)
                     self.assertTrue(ov_outputs, f"OpenVINO outputs are empty for {name}.")
-                    self.assertEqual(set(ov_outputs.keys()), set(eager_outputs[name].keys()))
+                    self.assertEqual(
+                        *(set(d) for d in _without_sliding_window_layers(ov_outputs, eager_outputs[name]))
+                    )
                     if not self._should_skip_exactness(model_class, dynamic=dynamic, backend="openvino"):
                         self._check_outputs_close(
                             ov_outputs, eager_outputs[name], atol=atol, rtol=rtol, check_device=False, inputs=inputs
@@ -1137,7 +1147,9 @@ class ExportTesterMixin:
                     executorch_outputs = _run_executorch_program(exported, inputs)
                     if executorch_outputs is None:  # ExecuTorch runtime limit
                         continue
-                    self.assertEqual(len(executorch_outputs), len(eager_outputs[name]))
+                    self.assertEqual(
+                        *(len(d) for d in _without_sliding_window_layers(executorch_outputs, eager_outputs[name]))
+                    )
 
 
 class ExportGenerateTesterMixin(ExportTesterMixin):
@@ -1287,7 +1299,9 @@ class ExportGenerateTesterMixin(ExportTesterMixin):
                     set_seed(1234)
                     onnx_outputs = get_leaf_tensors(exported(**copy.deepcopy(inputs)))
                     self.assertTrue(onnx_outputs, "ONNX outputs are empty.")
-                    self.assertEqual(set(onnx_outputs.keys()), set(eager_outputs[name].keys()))
+                    self.assertEqual(
+                        *(set(d) for d in _without_sliding_window_layers(onnx_outputs, eager_outputs[name]))
+                    )
 
     # ──────────────────── OpenVINO tests ─────────────────────────
 
@@ -1319,7 +1333,9 @@ class ExportGenerateTesterMixin(ExportTesterMixin):
                     ov_model = exporter.export(model, inputs, config=config).program
                     ov_outputs = _run_openvino_model(ov_model, inputs)
                     self.assertTrue(ov_outputs, "OpenVINO outputs are empty.")
-                    self.assertEqual(set(ov_outputs.keys()), set(eager_outputs[name].keys()))
+                    self.assertEqual(
+                        *(set(d) for d in _without_sliding_window_layers(ov_outputs, eager_outputs[name]))
+                    )
 
     # ──────────────────── ExecuTorch tests ───────────────────────
 
@@ -1359,4 +1375,6 @@ class ExportGenerateTesterMixin(ExportTesterMixin):
                     executorch_outputs = _run_executorch_program(exported, inputs)
                     if executorch_outputs is None:  # ExecuTorch runtime limit
                         continue
-                    self.assertEqual(len(executorch_outputs), len(eager_outputs[name]))
+                    self.assertEqual(
+                        *(len(d) for d in _without_sliding_window_layers(executorch_outputs, eager_outputs[name]))
+                    )

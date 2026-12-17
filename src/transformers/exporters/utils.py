@@ -73,6 +73,7 @@ if is_torch_available():
                 return False
 
     from .. import masking_utils
+    from ..cache_utils import DynamicSlidingWindowLayer
     from ..modeling_utils import PreTrainedModel
     from ..vision_utils import (
         get_vision_attention_seqlens,
@@ -558,6 +559,8 @@ def prepare_for_export(
     with torch.no_grad():
         precompute_export_inputs(model, inputs)
 
+    sliding_window_counts_as_tensors(inputs)
+
     # Cast all input tensors to match the model's dtype and device (e.g. cache objects
     # created before the model was moved to bfloat16/CUDA by a backend preparation step).
     dtype = module_dtype(model)
@@ -566,6 +569,17 @@ def prepare_for_export(
         inputs = cast_leaf_tensors(inputs, dtype=dtype, device=device)
 
     return model, inputs, output_flags
+
+
+def sliding_window_counts_as_tensors(inputs: Mapping[str, Any]) -> None:
+    """Count the tokens of every `DynamicSlidingWindowLayer` in `inputs` in a 0-d tensor, in place, so an exported
+    graph carries the count instead of baking it in (see `_patch_sliding_window_layer`)."""
+    for value in inputs.values():
+        cache = getattr(value, "self_attention_cache", value)
+        for layer in getattr(cache, "layers", ()):
+            if isinstance(layer, DynamicSlidingWindowLayer) and layer.is_initialized:
+                if isinstance(layer.cumulative_length, int):
+                    layer.cumulative_length = torch.tensor(layer.cumulative_length, device=layer.keys.device)
 
 
 # ── Export input preparers ────────────────────────────────────────────────────
