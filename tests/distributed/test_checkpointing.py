@@ -22,10 +22,11 @@ from unittest.mock import patch
 
 from parameterized import parameterized
 
-from transformers.testing_utils import require_peft, require_torch, require_torch_greater_or_equal
+from transformers.testing_utils import require_peft, require_torch, require_torch_gpu, require_torch_greater_or_equal
 from transformers.utils import (
     ADAPTER_SAFE_WEIGHTS_NAME,
     SAFE_WEIGHTS_INDEX_NAME,
+    SAFE_WEIGHTS_NAME,
     is_torch_available,
     is_torch_distributed_available,
 )
@@ -41,10 +42,14 @@ if is_torch_available():
     from transformers.core_model_loading import Chunk, WeightConverter
     from transformers.distributed import DistributedConfig
     from transformers.distributed.checkpoint import (
+        _create_safetensors_file,
+        _interleave_output_files,
         _load_model_checkpoint_distributed,
+        _SafetensorsWriter,
         consolidate_distributed_checkpoint,
         load_optimizer_distributed,
         save_optimizer_distributed,
+        save_sharded_state_dict,
     )
 
     if is_torch_distributed_available():
@@ -102,22 +107,37 @@ def _test_save_and_from_pretrained(rank, directory, source_config, destination_c
         torch.testing.assert_close(full_state_dict, reference.state_dict())
 
 
-def _test_save_sharded_model_files(rank, directory, source_config):
+def _test_save_sharded_model_files(rank, directory, source_config, max_shard_size):
     with _distributed_context(rank, directory):
         model = MixtralForCausalLM.from_pretrained(
             f"{directory}/seed", distributed_config=DistributedConfig(**source_config)
         )
-        model.save_pretrained(f"{directory}/saved", max_shard_size="10KB")
+        if max_shard_size == "50GB":
+            # Every rank writes part of the same file.
+            with patch.object(
+                _SafetensorsWriter, "submit", autospec=True, side_effect=_SafetensorsWriter.submit
+            ) as submit:
+                model.save_pretrained(f"{directory}/saved", max_shard_size=max_shard_size)
+                submit.assert_called()
+        else:
+            model.save_pretrained(f"{directory}/saved", max_shard_size=max_shard_size)
 
 
-def _test_save_one_file_per_rank(rank, directory, source_config):
+def _test_requested_shard_size(rank, directory):
     with _distributed_context(rank, directory):
-        model = MixtralForCausalLM.from_pretrained(
-            f"{directory}/seed", distributed_config=DistributedConfig(**source_config)
-        )
-        # The tiny model is below the size where files are capped, so lower that limit.
-        with patch("transformers.distributed.checkpoint._MIN_CAPPED_FILE_BYTES", 1):
-            model.save_pretrained(f"{directory}/saved")
+        # Each view represents 512 MiB without allocating the payload. Only exercise file planning here.
+        state_dict = {str(i): torch.empty(1, dtype=torch.uint8).expand(512 * 2**20) for i in range(4)}
+        with patch.object(_SafetensorsWriter, "submit"):
+            split, _ = save_sharded_state_dict(
+                None,
+                state_dict,
+                directory,
+                filename_pattern="model{suffix}.safetensors",
+                max_shard_size=2**31,
+                metadata={},
+                save_original_format=False,
+            )
+        assert split.filename_to_tensors == {"model.safetensors": list(state_dict)}
 
 
 def _test_save_conversion_across_files(rank, directory):
@@ -253,6 +273,40 @@ def _test_optimizer_checkpoint(rank, directory):
             assert actual["param_groups"] == expected["param_groups"]
 
 
+class SafetensorsWriterTest(unittest.TestCase):
+    @require_torch
+    def test_interleave_output_files(self):
+        # The largest group writes both A and B. Rank 1 can write C without sharing either file.
+        outputs = [("a1", "b1"), ("b2",), ("b3",), ("c1",), ("a2",)]
+        groups = [
+            ([index], {name: torch.empty(10 - index, device="meta") for name in names})
+            for index, names in enumerate(outputs)
+        ]
+        weight_map = {name: name[0] for names in outputs for name in names}
+        ordered = _interleave_output_files(groups, weight_map, world_size=2)
+        self.assertEqual([inputs[0] for inputs, _ in ordered], [0, 3, 1, 4, 2])
+
+    @require_torch_gpu
+    @require_torch_greater_or_equal("2.7")
+    def test_reuse_pinned_buffers(self):
+        # Five chunks exercise both buffers twice and finish with a partial chunk.
+        expected = torch.arange(37, dtype=torch.uint8)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "weights"
+            fd = _create_safetensors_file(path, b"")
+            writer = _SafetensorsWriter(
+                {path.name: fd}, {"weight": (path.name, 0)}, torch.device("cuda"), buffer_size=8
+            )
+            try:
+                with torch.cuda.stream(torch.cuda.Stream()):
+                    # Produce the weight on a different stream from the writer.
+                    weight = torch.arange(expected.numel(), dtype=expected.dtype, device="cuda")
+                    writer.submit("weight", weight)
+            finally:
+                writer.close()
+            self.assertEqual(path.read_bytes(), expected.numpy().tobytes())
+
+
 @require_torch
 @unittest.skipUnless(
     is_torch_available() and dist.is_available() and dist.is_gloo_available(), "Requires distributed Gloo"
@@ -266,6 +320,17 @@ class DistributedUtilsTest(unittest.TestCase):
             num_hidden_layers=1,
             num_attention_heads=4,
             num_key_value_heads=4,
+        )
+        # Its fused experts are reverted to one tensor per expert on save, and its `lm_head` is tied.
+        self.moe_config = MixtralConfig(
+            vocab_size=16,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            num_local_experts=4,
+            tie_word_embeddings=True,
         )
 
     @parameterized.expand(
@@ -295,21 +360,11 @@ class DistributedUtilsTest(unittest.TestCase):
     @parameterized.expand(PARALLEL_CONFIGS.items())
     def test_save_sharded_model_files(self, _, source_config):
         # The fused experts are reverted to one tensor per expert on save, the tied `lm_head` is dropped, and the
-        # files outnumber the ranks, so every rank writes files over several rounds.
-        config = MixtralConfig(
-            vocab_size=16,
-            hidden_size=16,
-            intermediate_size=32,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            num_key_value_heads=4,
-            num_local_experts=4,
-            tie_word_embeddings=True,
-        )
+        # files outnumber the ranks.
         with tempfile.TemporaryDirectory() as directory:
-            reference = MixtralForCausalLM(config)
+            reference = MixtralForCausalLM(self.moe_config)
             reference.save_pretrained(f"{directory}/seed", max_shard_size="10KB")
-            mp.spawn(_test_save_sharded_model_files, args=(directory, source_config), nprocs=4, join=True)
+            mp.spawn(_test_save_sharded_model_files, args=(directory, source_config, "10KB"), nprocs=4, join=True)
 
             # Same weight names and files as a non-distributed save.
             seed_index = json.loads(Path(f"{directory}/seed/{SAFE_WEIGHTS_INDEX_NAME}").read_text(encoding="utf-8"))
@@ -319,6 +374,21 @@ class DistributedUtilsTest(unittest.TestCase):
             self.assertGreater(len(saved_files), 4)
             self.assertEqual(saved_files, {path.name for path in Path(f"{directory}/saved").glob("*.safetensors")})
 
+            torch.testing.assert_close(
+                MixtralForCausalLM.from_pretrained(f"{directory}/saved").state_dict(), reference.state_dict()
+            )
+
+    @parameterized.expand(PARALLEL_CONFIGS.items())
+    def test_save_single_model_file(self, _, source_config):
+        # Fewer files than ranks: all ranks write into the same file.
+        with tempfile.TemporaryDirectory() as directory:
+            reference = MixtralForCausalLM(self.moe_config)
+            reference.save_pretrained(f"{directory}/seed")
+            mp.spawn(_test_save_sharded_model_files, args=(directory, source_config, "50GB"), nprocs=4, join=True)
+
+            saved_files = [path.name for path in Path(f"{directory}/saved").glob("*.safetensors")]
+            self.assertEqual(saved_files, [SAFE_WEIGHTS_NAME])
+            self.assertFalse(Path(f"{directory}/saved/{SAFE_WEIGHTS_INDEX_NAME}").exists())
             torch.testing.assert_close(
                 MixtralForCausalLM.from_pretrained(f"{directory}/saved").state_dict(), reference.state_dict()
             )
@@ -357,30 +427,9 @@ class DistributedUtilsTest(unittest.TestCase):
                 saved, {f"base_model.model.{name}": tensor for name, tensor in expected.items()}
             )
 
-    @parameterized.expand(PARALLEL_CONFIGS.items())
-    def test_save_one_file_per_rank(self, _, source_config):
-        # With the default `max_shard_size`, the files are capped to a `world_size`-th of the model: one file per rank.
-        config = MixtralConfig(
-            vocab_size=16,
-            hidden_size=16,
-            intermediate_size=32,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            num_key_value_heads=4,
-            num_local_experts=4,
-        )
+    def test_requested_shard_size(self):
         with tempfile.TemporaryDirectory() as directory:
-            reference = MixtralForCausalLM(config)
-            reference.save_pretrained(f"{directory}/seed")
-            mp.spawn(_test_save_one_file_per_rank, args=(directory, source_config), nprocs=4, join=True)
-
-            saved_index = json.loads(Path(f"{directory}/saved/{SAFE_WEIGHTS_INDEX_NAME}").read_text(encoding="utf-8"))
-            saved_files = set(saved_index["weight_map"].values())
-            self.assertGreaterEqual(len(saved_files), 4)
-            self.assertEqual(saved_files, {path.name for path in Path(f"{directory}/saved").glob("*.safetensors")})
-            torch.testing.assert_close(
-                MixtralForCausalLM.from_pretrained(f"{directory}/saved").state_dict(), reference.state_dict()
-            )
+            mp.spawn(_test_requested_shard_size, args=(directory,), nprocs=4, join=True)
 
     def test_consolidate_distributed_checkpoint_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
