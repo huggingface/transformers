@@ -1452,11 +1452,10 @@ class MTPCandidateGenerator(CandidateGenerator):
         if is_first_iteration:
             return input_ids, None
 
-        max_new_tokens = None
-        if self.main_model_max_length is not None:
-            max_new_tokens = self.main_model_max_length - input_ids.shape[1] - 1
-            if max_new_tokens <= 0:
-                return input_ids, None
+        # Early exit if we cannot generate new tokens
+        max_new_tokens = self.main_model_max_length - input_ids.shape[1] - 1
+        if max_new_tokens <= 0:
+            return input_ids, None
 
         # Make sure we correctly collected all the main model outputs we needed
         if model_outputs is None or not hasattr(model_outputs, "hidden_states"):
@@ -1529,10 +1528,10 @@ class MTPCandidateGenerator(CandidateGenerator):
         # Once we arrive here the first time, it's no longer the case
         self.is_main_model_prefill = False
 
-        if max_new_tokens is not None:
-            candidate_ids = candidate_ids[:, :max_new_tokens]
-            if candidate_logits is not None:
-                candidate_logits = candidate_logits[:, :max_new_tokens]
+        # Slice to return only candidates up to the max length
+        candidate_ids = candidate_ids[:, :max_new_tokens]
+        if candidate_logits is not None:
+            candidate_logits = candidate_logits[:, :max_new_tokens]
 
         # cat everything back together (we need to return the full ids here)
         candidate_ids = torch.cat([input_ids, candidate_ids], dim=-1)
@@ -1636,10 +1635,8 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         if is_first_iteration:
             return input_ids, None
 
-        # Early exit if we cannot generate new tokens.
-        max_new_tokens = int(self.block_size) - 1
-        if self.main_model_max_length is not None:
-            max_new_tokens = min(max_new_tokens, self.main_model_max_length - input_ids.shape[1] - 1)
+        # Early exit if we cannot generate new tokens
+        max_new_tokens = self.main_model_max_length - input_ids.shape[1] - 1
         if max_new_tokens <= 0:
             return input_ids, None
 
@@ -1700,6 +1697,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         self.is_main_model_prefill = False
 
         candidate_logits = self.main_model_output_embeddings(
+            # Slice to return only candidates up to the max length
             outputs.last_hidden_state[:, 1 : max_new_tokens + 1].to(self.main_model_output_embeddings.weight.device)
         ).to(input_ids.device)
 

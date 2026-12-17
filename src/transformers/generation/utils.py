@@ -4163,14 +4163,9 @@ class GenerationMixin(ContinuousMixin):
                 # Select all matching candidate tokens, + the new "bonus" token from the logits after the last validated token
                 valid_tokens = selected_tokens[:, : n_matches + 1]
 
-            # Whenever we are drafting several tokens at once with the candidate without capping its draft (e.g. MTP), we need to
-            # make sure that we did not just validate tokens outside the max length, or outside an eos token
-            # Note that we should technically crop based on other stopping criteria as well in all generality, not only EOS and Length
-            tokens_budget = generation_config.max_length - input_ids.shape[1]
-            # This is for the max length
-            if valid_tokens.shape[1] > tokens_budget:
-                valid_tokens = valid_tokens[:, :tokens_budget]
-            # This is for eos tokens
+            # Whenever we are drafting several tokens at once without checking the stopping criteria after each newly drafted token
+            # (e.g. MTP) we need to make sure that we did not just validate tokens outside an eos token
+            # Note that we should technically crop based on other stopping criteria as well in all generality, not only EOS
             if eos_token_id is not None:
                 # We are restricted to batch_size == 1, so we can squeeze the batch dim to simplify
                 eos_positions = torch.isin(valid_tokens.squeeze(0), eos_token_id.to(valid_tokens.device)).nonzero()
