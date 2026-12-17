@@ -1226,8 +1226,7 @@ class Fp8Dequantize(ConversionOps):
                 scales = input_dict["weight_scale_inv"]
                 scales = scales[0] if isinstance(scales, list) else scales
                 return {target_key: self._dequantize_one(quantized, scales, output_dtype=output_dtype)}
-            # A weight the checkpoint stores unquantized (e.g. the embeddings or a norm) still takes the model's dtype
-            return {target_key: quantized if output_dtype is None else quantized.to(output_dtype)}
+            return {target_key: quantized}
 
         # Generic chain path: dequantize every weight pattern that has a sibling scale.
         result: dict[str, list[torch.Tensor] | torch.Tensor] = {}
@@ -1236,9 +1235,7 @@ class Fp8Dequantize(ConversionOps):
                 continue  # consumed by the dequant; drop from the chain
             scale_key = f"{key}_scale_inv"
             if scale_key not in input_dict:
-                # A weight the checkpoint stores unquantized still takes the model's dtype
-                if output_dtype is not None:
-                    value = [v.to(output_dtype) for v in value] if isinstance(value, list) else value.to(output_dtype)
+                # No scale to apply (e.g. unrelated entry) — pass through untouched.
                 result[key] = value
                 continue
             weights = value if isinstance(value, list) else [value]
