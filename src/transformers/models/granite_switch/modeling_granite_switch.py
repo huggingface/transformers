@@ -99,13 +99,24 @@ def route_control_tokens(
     has_control = is_control.any(-1)
     control_index = is_control.long().argmax(-1)
     positions = torch.arange(input_ids.shape[-1], device=input_ids.device)
-    last_control = torch.where(has_control, positions, -1).cummax(-1).values
+    last_control = torch.where(has_control, positions, -1).cummax(-1)[0]
     no_control_yet = 0 if carry is None else carry[:, None]
     adapter_indices = torch.where(
         last_control >= 0, control_index.gather(-1, last_control.clamp(min=0)) + 1, no_control_yet
     )
     input_ids = torch.where(has_control, substitute_token_ids[control_index], input_ids)
     return adapter_indices, input_ids
+
+
+def build_lora_row_table(config: GraniteSwitchConfig) -> torch.Tensor:
+    """
+    The adapter bank row of each adapter index plus one (`[num_adapters + 1]`), and `0` where nothing runs: the base
+    model at index 0, and a probe slot on a checkpoint with `shadow_streams`, whose banks hold the LoRA slots only.
+    """
+    if config.shadow_streams is None:
+        return torch.arange(config.num_adapters + 1)
+    is_lora = torch.tensor([False] + [kind == "lora" for kind in config.adapter_kinds])
+    return torch.where(is_lora, is_lora.long().cumsum(0), 0)
 
 
 class GraniteSwitchCummaxInference(GraniteSwitchInference):
@@ -115,6 +126,8 @@ class GraniteSwitchCummaxInference(GraniteSwitchInference):
         super().__init__()
         self.control_token_ids = nn.Buffer(torch.tensor(config.adapter_token_ids), persistent=False)
         self.substitute_token_ids = nn.Buffer(torch.tensor(config.adapter_substitute_token_ids), persistent=False)
+        # Not used by routing, which decides adapter indices; the model maps those to adapter bank rows with it.
+        self.lora_row = nn.Buffer(build_lora_row_table(config), persistent=False)
 
     def forward(self, input_ids, state=None):
         # Under `device_map` offloading the buffers stay where the root module was placed, which need not be
@@ -124,7 +137,7 @@ class GraniteSwitchCummaxInference(GraniteSwitchInference):
         adapter_indices, input_ids = route_control_tokens(
             input_ids, self.control_token_ids.to(device), self.substitute_token_ids.to(device), carry
         )
-        return adapter_indices, input_ids, GraniteSwitchState(adapter_index=adapter_indices.to(torch.int16))
+        return adapter_indices, input_ids, GraniteSwitchState(adapter_index=adapter_indices.to(torch.int32))
 
 
 # The first decoder layer's cache also keeps the switch state of every cached position, so a decode
@@ -277,7 +290,8 @@ class GraniteSwitchAdapterExperts(nn.Module):
 
     `up_proj` holds each adapter's `lora_A` and `down_proj` its `lora_B`, which the checkpoint stores pre-scaled by
     `alpha / rank`, so there is no runtime scaling and no activation in between. Adapters whose rank is below the
-    bank's are zero-padded on disk, so the padded rows contribute nothing.
+    bank's are zero-padded on disk, so the padded rows contribute nothing. The bank has `config.num_lora_rows`
+    experts, and [`build_lora_row_table`] maps an adapter index to its expert.
 
     Args:
         config ([`GraniteSwitchConfig`]):
@@ -293,9 +307,9 @@ class GraniteSwitchAdapterExperts(nn.Module):
     def __init__(self, config: GraniteSwitchConfig, in_features: int, out_features: int, rank: int | None = None):
         super().__init__()
         rank = config.max_lora_rank if rank is None else rank
-        self.num_experts = config.num_adapters
-        self.up_proj = nn.Parameter(torch.empty(config.num_adapters, rank, in_features))
-        self.down_proj = nn.Parameter(torch.empty(config.num_adapters, out_features, rank))
+        self.num_experts = config.num_lora_rows
+        self.up_proj = nn.Parameter(torch.empty(config.num_lora_rows, rank, in_features))
+        self.down_proj = nn.Parameter(torch.empty(config.num_lora_rows, out_features, rank))
         self.act_fn = nn.Identity()
 
     def forward(
@@ -320,37 +334,57 @@ class GraniteSwitchAdapterExperts(nn.Module):
         return final_hidden_states
 
 
-def build_probe_tables(config: GraniteSwitchConfig) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def probe_head_rows(config: GraniteSwitchConfig) -> list[int | None]:
     """
-    The tables a probe checkpoint reads from its config: which adapter index is a probe slot (`[num_adapters + 1]`,
-    index 0 is the base model and never a probe), the decoder layer each adapter index reads (`[num_adapters + 1]`,
-    `-1` for the final normalized state), and the control tokens of the probe slots.
+    The probe bank row of each slot, `None` on a LoRA slot: the probe entry's `head_row` with `shadow_streams`, and
+    the slot itself without, where the bank has a row for every slot.
+    """
+    if config.shadow_streams is None:
+        return [slot if kind == "probe" else None for slot, kind in enumerate(config.adapter_kinds)]
+    return [entry.get("head_row") if entry.get("type") == "probe" else None for entry in config.shadow_streams]
+
+
+def build_probe_tables(
+    config: GraniteSwitchConfig,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    The tables a probe checkpoint reads from its config, each but the last indexed by adapter index
+    (`[num_adapters + 1]`, index 0 is the base model and never a probe): which adapter index is a probe slot, its row
+    in the probe bank (`0` where there is none, which the caller discards), the decoder layer it reads (`-1` for the
+    final normalized state), and the control tokens of the probe slots.
     """
     read_layers = config.probe_read_layers or [None] * config.num_adapters
     is_probe_slot = torch.tensor([False] + [kind == "probe" for kind in config.adapter_kinds])
+    head_row = torch.tensor([0] + [0 if row is None else row for row in probe_head_rows(config)])
     read_layer = torch.tensor([-1] + [-1 if layer is None else layer for layer in read_layers])
     control_token_ids = torch.tensor(
         [token_id for token_id, kind in zip(config.adapter_token_ids, config.adapter_kinds) if kind == "probe"]
     )
-    return is_probe_slot, read_layer, control_token_ids
+    return is_probe_slot, head_row, read_layer, control_token_ids
 
 
 class GraniteSwitchProbeHead(nn.Module):
     r"""
     The activation probe heads: one linear head over a hidden state per probe slot, stacked into a single bank.
 
-    The bank is indexed like the adapter banks, so adapter `i` reads row `i - 1`. It therefore has a row for every
-    slot; the rows of LoRA slots stay zero and are never selected. Every row is padded to the widest head's label
-    count, and the verdict is cut back to each slot's own label count where it is written into the logits.
+    A probe slot reads the row [`probe_head_rows`] gives it. With `shadow_streams` the bank holds the probes alone,
+    in `head_row` order; without, it is indexed like the adapter banks, with a row for every slot, and the rows of
+    LoRA slots stay zero and are never selected. Every row is padded to the widest head's label count, and the verdict
+    is cut back to each slot's own label count where it is written into the logits.
     """
 
     def __init__(self, config: GraniteSwitchConfig):
         super().__init__()
         self.num_labels = max(len(label_ids or []) for label_ids in config.probe_label_token_ids)
-        self.weight = nn.Parameter(torch.empty(config.num_adapters, self.num_labels, config.hidden_size))
-        self.bias = nn.Parameter(torch.empty(config.num_adapters, self.num_labels))
-        is_probe_slot, read_layer, control_token_ids = build_probe_tables(config)
+        if config.shadow_streams is None:
+            num_rows = config.num_adapters
+        else:
+            num_rows = 1 + max(row for row in probe_head_rows(config) if row is not None)
+        self.weight = nn.Parameter(torch.empty(num_rows, self.num_labels, config.hidden_size))
+        self.bias = nn.Parameter(torch.empty(num_rows, self.num_labels))
+        is_probe_slot, head_row, read_layer, control_token_ids = build_probe_tables(config)
         self.is_probe_slot = nn.Buffer(is_probe_slot, persistent=False)
+        self.head_row = nn.Buffer(head_row, persistent=False)
         self.read_layer = nn.Buffer(read_layer, persistent=False)
         self.control_token_ids = nn.Buffer(control_token_ids, persistent=False)
 
@@ -376,7 +410,7 @@ class GraniteSwitchProbeHead(nn.Module):
         Returns:
             `torch.Tensor` of shape `(num_tokens, num_labels)`: each token's per-label scores.
         """
-        rows = (probe_indices - 1).clamp(min=0)
+        rows = self.head_row.to(probe_indices.device)[probe_indices]
         return torch.baddbmm(self.bias[rows].unsqueeze(-1), self.weight[rows], hidden_states.unsqueeze(-1)).squeeze(-1)
 
 
@@ -955,13 +989,15 @@ class GraniteSwitchPreTrainedModel(PreTrainedModel):
         elif isinstance(module, GraniteSwitchCummaxInference):
             init.copy_(module.control_token_ids, torch.tensor(self.config.adapter_token_ids))
             init.copy_(module.substitute_token_ids, torch.tensor(self.config.adapter_substitute_token_ids))
+            init.copy_(module.lora_row, build_lora_row_table(self.config))
         elif isinstance(module, GraniteSwitchProbeHead):
             # A head that was never trained scores every label 0, the same convention as a zeroed `down_proj`: the
             # slot exists and does nothing until a checkpoint fills it.
             init.zeros_(module.weight)
             init.zeros_(module.bias)
-            is_probe_slot, read_layer, control_token_ids = build_probe_tables(self.config)
+            is_probe_slot, head_row, read_layer, control_token_ids = build_probe_tables(self.config)
             init.copy_(module.is_probe_slot, is_probe_slot)
+            init.copy_(module.head_row, head_row)
             init.copy_(module.read_layer, read_layer)
             init.copy_(module.control_token_ids, control_token_ids)
 
@@ -1120,17 +1156,18 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
             if self.probe_head is not None:
                 adapter_indices, probe_indices = self.probe_head.split_indices(adapter_indices)
                 probe_markers = self._locate_probe_markers(control_input_ids, probe_indices, attention_mask)
-            # Each adapter is an expert, and a token takes the one its control token picked. A token on the base
-            # model takes expert 0 at weight 0, so it adds nothing.
+            # Each adapter bank row is an expert, and a token takes the row of the adapter its control token picked.
+            # A token on the base model takes expert 0 at weight 0, so it adds nothing.
+            lora_rows = self.switch.lora_row.to(device)[adapter_indices]
             adapter_routing = (
-                (adapter_indices - 1).clamp(min=0).reshape(-1, 1),
-                (adapter_indices > 0).to(self.dtype).reshape(-1, 1),
+                (lora_rows - 1).clamp(min=0).reshape(-1, 1),
+                (lora_rows > 0).to(self.dtype).reshape(-1, 1),
             )
         elif switch_cache_layer is not None:
             # Unrouted positions ran on the base model, and are recorded as such so the state stays
             # aligned with the K/V.
             new_state = GraniteSwitchState(
-                adapter_index=torch.zeros(batch_size, seq_length, dtype=torch.int16, device=device)
+                adapter_index=torch.zeros(batch_size, seq_length, dtype=torch.int32, device=device)
             )
         if switch_cache_layer is not None:
             switch_cache_layer.update_switch_state(new_state)
@@ -1171,6 +1208,7 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
                     attention_mask=causal_mask,
                     cache=cache,
                     position_embeddings=position_embeddings,
+                    position_ids=position_ids,
                     adapter_routing=adapter_routing,
                     **kwargs,
                 )
@@ -1181,6 +1219,7 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
                     attention_mask=causal_mask,
                     cache=cache,
                     position_embeddings=position_embeddings,
+                    position_ids=position_ids,
                     adapter_routing=adapter_routing,
                     **kwargs,
                 )

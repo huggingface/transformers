@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 from huggingface_hub.errors import StrictDataclassClassValidationError, StrictDataclassFieldValidationError
+from parameterized import parameterized
 
 from transformers import is_torch_available
 from transformers.testing_utils import (
@@ -31,6 +32,10 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...test_modeling_common import (
+    TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
+    _test_eager_matches_batched_and_grouped_inference,
+)
 
 
 if is_torch_available():
@@ -89,7 +94,7 @@ class GraniteSwitchModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = GraniteSwitchModel
 
-    def __init__(self, parent, num_adapters=2, dual_stream=False, **kwargs):
+    def __init__(self, parent, num_adapters=2, dual_stream=False, lora_rank=8, **kwargs):
         super().__init__(parent=parent, **kwargs)
         self.layer_types = ["full_attention"] * self.num_hidden_layers
         self.num_adapters = num_adapters
@@ -99,8 +104,8 @@ class GraniteSwitchModelTester(CausalLMModelTester):
             self.adapter_substitute_token_ids = ADAPTER_SUBSTITUTE_TOKEN_IDS[:num_adapters]
             self.adapter_names = [f"adapter_{index}" for index in range(num_adapters)]
             # `grouped_mm` needs 16-byte strides, so in 16-bit a rank must be a multiple of 8.
-            self.max_lora_rank = 8
-            self.adapter_ranks = [8] * num_adapters
+            self.max_lora_rank = lora_rank
+            self.adapter_ranks = [lora_rank] * num_adapters
         if dual_stream:
             self.cross_stream_rank = 8
 
@@ -133,6 +138,13 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
     # adapter the identity. The chain rule then puts a zero on every `up_proj` gradient, so an
     # untrained model legitimately has adapter parameters with no gradient.
     test_all_params_have_gradient = False
+
+    @parameterized.expand(TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION)
+    def test_eager_matches_batched_and_grouped_inference(self, name, dtype):
+        # DeepGEMM's grouped matmul needs every contracted dimension to be a multiple of 64. The adapter banks contract
+        # over the widths they read (hidden size, attention, MLP) and over the rank, so all four are widened here.
+        self.model_tester = GraniteSwitchModelTester(self, hidden_size=64, intermediate_size=64, lora_rank=64)
+        _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
 
     @unittest.skip(
         "The adapter banks are picked by control tokens, not by a learned router, so there are no router logits"
@@ -269,8 +281,12 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
         control_ids, substitute_ids = switch.control_token_ids, switch.substitute_token_ids
 
         no_carry, _ = route_control_tokens(input_ids, control_ids, substitute_ids)
-        zero_carry, _ = route_control_tokens(input_ids, control_ids, substitute_ids, torch.tensor([0]))
-        carried, _ = route_control_tokens(input_ids, control_ids, substitute_ids, torch.tensor([2]))
+        zero_carry, _ = route_control_tokens(
+            input_ids, control_ids, substitute_ids, torch.tensor([0], device=torch_device)
+        )
+        carried, _ = route_control_tokens(
+            input_ids, control_ids, substitute_ids, torch.tensor([2], device=torch_device)
+        )
         torch.testing.assert_close(no_carry, torch.tensor([[0, 0, 1, 1]], device=torch_device))
         torch.testing.assert_close(zero_carry, no_carry)
         torch.testing.assert_close(carried, torch.tensor([[2, 2, 1, 1]], device=torch_device))
@@ -408,7 +424,7 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
 
     def test_switch_layer_ops_move_the_state_with_the_keys(self):
         """Every cache op that moves the K/V moves the switch state the same way."""
-        adapter_index = torch.arange(12, dtype=torch.int16).view(3, 4)
+        adapter_index = torch.arange(12, dtype=torch.int32).view(3, 4)
         # Each key carries its position's adapter index, so the two can be compared after every op.
         keys = adapter_index.float()[:, None, :, None].expand(3, 2, 4, 8).contiguous()
         layer = GraniteSwitchDynamicLayer()
@@ -816,6 +832,95 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
         # The last decoder layer is a valid read layer: the switch's layer slots are not decoder layers.
         GraniteSwitchConfig(**{**config_dict, "probe_read_layers": [None, num_hidden_layers - 1]})
 
+    def _shadow_stream_entry(self, head_row, read_layer=None, mode="select"):
+        return {
+            "type": "probe",
+            "head_row": head_row,
+            "read_layer": read_layer,
+            "output": {"mode": mode, "token_ids": PROBE_LABEL_TOKEN_IDS},
+        }
+
+    def _shadow_stream_config(self, shadow_streams, dual_stream=False):
+        """A config described by `shadow_streams` alone, as a checkpoint with shadow stream entries is."""
+        config_dict = GraniteSwitchModelTester(self, dual_stream=dual_stream).get_config().to_dict()
+        for derived in ("adapter_kinds", "probe_label_token_ids", "probe_read_layers"):
+            config_dict.pop(derived, None)
+        return GraniteSwitchConfig(**{**config_dict, "shadow_streams": shadow_streams})
+
+    def test_shadow_streams_derive_the_slot_fields(self):
+        """With `shadow_streams` the per-slot probe fields and the adapter bank rows are derived from the entries."""
+        config = self._shadow_stream_config([self._shadow_stream_entry(head_row=0, read_layer=1), {"type": "lora"}])
+        self.assertEqual(config.adapter_kinds, ["probe", "lora"])
+        self.assertEqual(config.probe_label_token_ids, [PROBE_LABEL_TOKEN_IDS, None])
+        self.assertEqual(config.probe_read_layers, [1, None])
+        self.assertEqual(config.num_lora_rows, 1)
+
+        reloaded = GraniteSwitchConfig.from_dict(config.to_dict())
+        self.assertEqual(reloaded.shadow_streams, config.shadow_streams)
+        self.assertEqual(reloaded.num_lora_rows, 1)
+
+        # Without entries every slot keeps a row, which is the layout of every older checkpoint.
+        self.assertEqual(self._probe_config(["probe", "lora"]).num_lora_rows, 2)
+
+    def test_shadow_stream_config_validation(self):
+        """A shadow stream entry that would read the wrong row, or score unsupported outputs, is a load-time error."""
+        lora = {"type": "lora"}
+        invalid_entries = [
+            [self._shadow_stream_entry(head_row=None), lora],
+            [self._shadow_stream_entry(head_row=-1), lora],
+            [self._shadow_stream_entry(head_row=0, mode="merge"), lora],
+            [self._shadow_stream_entry(head_row=0), self._shadow_stream_entry(head_row=0)],
+        ]
+        for shadow_streams in invalid_entries:
+            with self.subTest(shadow_streams=shadow_streams), self.assertRaises(StrictDataclassClassValidationError):
+                self._shadow_stream_config(shadow_streams)
+
+        with self.assertRaises(ValueError):
+            self._shadow_stream_config([lora])
+
+        config_dict = self._shadow_stream_config([self._shadow_stream_entry(head_row=0), lora]).to_dict()
+        with self.assertRaises(ValueError):
+            GraniteSwitchConfig(**{**config_dict, "adapter_kinds": ["lora", "probe"]})
+
+    def test_shadow_stream_checkpoint_matches_the_legacy_layout(self):
+        """
+        With `shadow_streams` the adapter banks hold the LoRA slots only and a probe reads its `head_row`, so a model
+        whose rows are moved there from the every-slot layout computes exactly what the every-slot model does.
+        """
+        legacy = self._build_probe_model(["probe", "lora"], dual_stream=True)
+        config = self._shadow_stream_config(
+            [self._shadow_stream_entry(head_row=1), {"type": "lora"}], dual_stream=True
+        )
+        model = GraniteSwitchForCausalLM(config).to(torch_device).eval()
+        self.assertEqual(model.model.probe_head.weight.shape, (2, len(PROBE_LABEL_TOKEN_IDS), config.hidden_size))
+        self.assertEqual(model.model.layers[0].cross_stream.up_proj.shape[0], 1)
+
+        state_dict = {}
+        for name, tensor in legacy.state_dict().items():
+            if name.startswith("model.probe_head."):
+                tensor = torch.cat([torch.zeros_like(tensor[:1]), tensor[:1]])
+            elif name.endswith(("up_proj", "down_proj")):
+                tensor = tensor[1:]
+            state_dict[name] = tensor
+        model.load_state_dict(state_dict)
+
+        probe_token, lora_token = ADAPTER_TOKEN_IDS
+        for input_ids in ([[5, lora_token, 7, 8]], [[5, 7, 8, probe_token]], [[5, lora_token, 7, probe_token]]):
+            input_ids = torch.tensor(input_ids, device=torch_device)
+            with self.subTest(input_ids=input_ids.tolist()), torch.no_grad():
+                torch.testing.assert_close(model(input_ids=input_ids).logits, legacy(input_ids=input_ids).logits)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.save_pretrained(tmp_dir)
+            reloaded, loading_info = GraniteSwitchForCausalLM.from_pretrained(tmp_dir, output_loading_info=True)
+        self.assertFalse(any(loading_info[key] for key in ("missing_keys", "unexpected_keys", "mismatched_keys")))
+        self.assertEqual(reloaded.config.shadow_streams, config.shadow_streams)
+        input_ids = torch.tensor([[5, 7, 8, probe_token]], device=torch_device)
+        with torch.no_grad():
+            torch.testing.assert_close(
+                reloaded.to(torch_device).eval()(input_ids=input_ids).logits, model(input_ids=input_ids).logits
+            )
+
 
 @slow
 @require_torch_accelerator
@@ -854,20 +959,24 @@ class GraniteSwitchIntegrationTest(unittest.TestCase):
             "answerability": Expectations({
                 ("mps", None): torch.tensor([0.7986, -0.6247, -3.5927, -2.3401, -4.7113]),
                 ("cuda", 8): torch.tensor([0.7234, -0.6482, -3.6634, -2.3327, -4.7402]),
+                ("cuda", 9): torch.tensor([0.6764, -0.6427, -3.6744, -2.3349, -4.7702]),
             }),
             None: Expectations({
                 ("mps", None): torch.tensor([0.7986, -0.6247, 1.1428, 0.6827, -0.9518]),
                 ("cuda", 8): torch.tensor([0.7234, -0.6482, 1.1331, 0.7248, -0.9393]),
+                ("cuda", 9): torch.tensor([0.6764, -0.6427, 1.0589, 0.7680, -0.9613]),
             }),
         }
         EXPECTED_SLICES = {
             "answerability": Expectations({
                 ("mps", None): torch.tensor([-1.3203, 34.5000, 4.5312, 4.3125, 3.1719, 1.1406, 18.3750, 6.5000, 7.0000, 4.4375, 6.0312, 4.6250, 7.0625, -5.7500, 2.1875]),
                 ("cuda", 8): torch.tensor([-1.0312, 34.7500, 4.7188, 4.4375, 3.2500, 1.2969, 18.6250, 6.6562, 7.1562, 4.5938, 6.2188, 4.7188, 7.3125, -5.5000, 2.3438]),
+                ("cuda", 9): torch.tensor([-1.1250, 34.7500, 4.6250, 4.4062, 3.2812, 1.3281, 18.6250, 6.5625, 7.0625, 4.5625, 6.0938, 4.5625, 7.1562, -5.6562, 2.2188]),
             }),
             None: Expectations({
                 ("mps", None): torch.tensor([9.0625, 24.0000, 18.0000, 17.7500, 15.6250, 13.3125, 20.0000, 21.3750, 12.8750, 20.8750, 15.6250, 11.8750, 21.7500, 13.8750, 16.7500]),
                 ("cuda", 8): torch.tensor([8.9375, 23.8750, 18.0000, 17.7500, 15.6250, 13.3125, 19.7500, 21.2500, 12.7500, 20.8750, 15.5000, 11.8750, 21.5000, 13.8125, 16.6250]),
+                ("cuda", 9): torch.tensor([8.7500, 23.7500, 18.0000, 17.7500, 15.5000, 13.1250, 19.7500, 21.2500, 12.6250, 20.7500, 15.3750, 11.5625, 21.3750, 13.6250, 16.7500]),
             }),
         }
         # fmt: on

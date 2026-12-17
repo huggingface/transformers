@@ -78,6 +78,15 @@ class GraniteSwitchConfig(PreTrainedConfig):
         Required when any slot is a probe.
     probe_read_layers (`list[int | None]`, *optional*):
         Zero-based decoder layer each probe reads. `None` reads the final normalized hidden state.
+    shadow_streams (`list[dict]`, *optional*):
+        One entry per adapter slot, saying what it runs: `{"type": "lora"}`, or a probe as `{"type": "probe",
+        "read_layer": ..., "head_row": ..., "output": {"mode": "select", "token_ids": [...]}}`. When given,
+        `adapter_kinds`, `probe_label_token_ids` and `probe_read_layers` are derived from it, each probe reads row
+        `head_row` of the probe bank, and the adapter banks hold rows for the LoRA slots only. Without it every slot
+        has a row in every bank, and a probe's row is its slot.
+    num_lora_rows (`int`, *optional*):
+        Number of rows in each adapter bank. Derived: the number of LoRA slots with `shadow_streams`, otherwise
+        `num_adapters`.
     dual_stream (`bool`, *optional*, defaults to `False`):
         Whether the adapters are Shadow Residual adapters, which run a frozen base stream next to the
         adapter stream.
@@ -149,6 +158,8 @@ class GraniteSwitchConfig(PreTrainedConfig):
     adapter_kinds: list[str] | None = None
     probe_label_token_ids: list[list[int] | None] | None = None
     probe_read_layers: list[int | None] | None = None
+    shadow_streams: list[dict] | None = None
+    num_lora_rows: int | None = None
 
     dual_stream: bool = False
     cross_stream_rank: int | None = None
@@ -192,13 +203,23 @@ class GraniteSwitchConfig(PreTrainedConfig):
         if self.head_dim is None:
             self.head_dim = self.hidden_size // self.num_attention_heads
 
-        if self.lora_target_modules is None:
-            self.lora_target_modules = (
-                ["qkv_proj", "o_proj", "shared_input_linear", "shared_output_linear"] if self.num_adapters > 0 else []
-            )
-
+        if self.shadow_streams is not None:
+            self._resolve_shadow_streams()
         if self.adapter_kinds is None:
             self.adapter_kinds = ["lora"] * self.num_adapters
+
+        # A checkpoint with `shadow_streams` keeps adapter bank rows for its LoRA slots only; an older one gave every
+        # slot a row, and a probe slot's row stays zero. The values on disk are overwritten, as they are derived.
+        if self.shadow_streams is not None:
+            lora_slots = [slot for slot, kind in enumerate(self.adapter_kinds) if kind == "lora"]
+        else:
+            lora_slots = list(range(self.num_adapters))
+        self.num_lora_rows = len(lora_slots)
+
+        if self.lora_target_modules is None:
+            self.lora_target_modules = (
+                ["qkv_proj", "o_proj", "shared_input_linear", "shared_output_linear"] if self.num_lora_rows > 0 else []
+            )
 
         # The hybrid parent's `__post_init__` resolves mamba geometry from fields this config
         # retires, so skip it and delegate straight to the base implementation.
@@ -288,6 +309,46 @@ class GraniteSwitchConfig(PreTrainedConfig):
             decoder_layer_types = [ATTENTION_LAYER_TYPE] + output["layer_types"][1:]
             output["layer_types"] = [ATTENTION_LAYER_TYPE] * SWITCH_LAYER_SLOTS + decoder_layer_types
         return output
+
+    def _resolve_shadow_streams(self):
+        """Derive the per-slot probe fields from the `shadow_streams` entries, which are what the model reads."""
+        entries = self.shadow_streams
+        if len(entries) != self.num_adapters:
+            raise ValueError(
+                f"shadow_streams must hold one entry per adapter slot, {self.num_adapters} in all; got {entries!r}."
+            )
+        kinds = [entry.get("type") for entry in entries]
+        if self.adapter_kinds is not None and list(self.adapter_kinds) != kinds:
+            raise ValueError(f"adapter_kinds {self.adapter_kinds} disagree with the shadow_streams types {kinds}.")
+        self.adapter_kinds = kinds
+        self.probe_label_token_ids = [
+            list((entry.get("output") or {}).get("token_ids") or []) if kind == "probe" else None
+            for entry, kind in zip(entries, kinds)
+        ]
+        self.probe_read_layers = [
+            entry.get("read_layer") if kind == "probe" else None for entry, kind in zip(entries, kinds)
+        ]
+
+    def validate_shadow_streams(self):
+        """Part of `@strict`-powered validation. Checks the probe entries name distinct rows and a supported output."""
+        if self.shadow_streams is None:
+            return
+        head_rows = []
+        for slot, entry in enumerate(self.shadow_streams):
+            if entry.get("type") != "probe":
+                continue
+            head_row = entry.get("head_row")
+            if not isinstance(head_row, int) or isinstance(head_row, bool) or head_row < 0:
+                raise ValueError(f"shadow_streams[{slot}].head_row must be a non-negative int; got {head_row!r}.")
+            head_rows.append(head_row)
+            mode = (entry.get("output") or {}).get("mode", "select")
+            if mode != "select":
+                raise ValueError(
+                    f"shadow_streams[{slot}].output.mode is {mode!r}, but only 'select' is supported: the probe's "
+                    "verdict replaces the logits of its control token with the scores of its label tokens."
+                )
+        if len(set(head_rows)) != len(head_rows):
+            raise ValueError(f"The probe slots of shadow_streams must not share a head_row; got {head_rows}.")
 
     def validate_layer_type(self):
         """Part of `@strict`-powered validation. Also admits the switch-state layer type of the first layer."""
