@@ -196,6 +196,7 @@ extras["serving"] = (
     deps_list("openai", "pydantic", "uvicorn", "fastapi", "starlette", "rich", "urllib3")
     + extras["torch"]
     + extras["vision"]
+    + extras["audio"]
 )
 extras["num2words"] = deps_list("num2words")
 extras["benchmark"] = deps_list("optimum-benchmark")
