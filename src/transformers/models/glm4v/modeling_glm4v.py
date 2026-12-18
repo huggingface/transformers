@@ -1457,20 +1457,10 @@ class Glm4vForConditionalGeneration(Glm4vPreTrainedModel, GenerationMixin):
                 continue
 
             # 1. compute cumulative number of placehlder tokens per sample and per each encoded mm-data
-            if (input_ids is None or input_ids.numel() == 0) and inputs_embeds is not None:
-                special_image_mask, special_video_mask = self.model.get_placeholder_mask(None, inputs_embeds)
-                num_image_tokens_in_text = (
-                    (special_image_mask if modality == "image" else special_video_mask).squeeze(-1).sum(-1)
-                )
-            else:
-                # Image and video share the same placeholder token, so distinguish them by video spans
-                in_video_span = (input_ids == self.config.video_start_token_id).cumsum(-1) > (
-                    input_ids == self.config.video_end_token_id
-                ).cumsum(-1)
-                num_image_tokens_in_text = (
-                    (input_ids == self.config.image_token_id)  # Replacement uses the image token in all cases
-                    & (in_video_span if modality == "video" else ~in_video_span)
-                ).sum(-1)
+            special_image_mask, special_video_mask = self.model.get_placeholder_mask(input_ids, inputs_embeds)
+            num_image_tokens_in_text = (
+                (special_image_mask if modality == "image" else special_video_mask).squeeze(-1).sum(-1)
+            )
 
             num_image_tokens_in_vision = [len(out) for out in modalily_outputs.pooler_output]
             num_image_tokens_in_text = list(accumulate(num_image_tokens_in_text))
