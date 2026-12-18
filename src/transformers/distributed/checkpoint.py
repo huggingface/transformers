@@ -160,8 +160,9 @@ def _save_model_checkpoint_distributed(model, checkpoint_dir: str | os.PathLike)
 @dataclass
 class _ShardedSavePlan:
     state_dict_split: StateDictSplit
-    groups: list[list[str]]
-    file_groups: dict[str, list[int]]
+    # Each inner list contains the weights gathered together for one conversion, e.g.
+    # {"model.safetensors": [["q_proj.weight", "k_proj.weight", "v_proj.weight"], ["norm.weight"]]}.
+    input_groups_by_file: dict[str, list[list[str]]]
     reverse_weight_conversions: list[WeightTransform]
 
 
@@ -181,20 +182,20 @@ def plan_sharded_state_dict(
         )
     world_size = _get_torch_distributed_world_size()
 
-    def to_meta(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Returns a new state dict with the same keys and tensors with same shapes and dtypes on the meta device"""
-        return {
-            name: torch.empty(tensor.shape, dtype=tensor.dtype, device="meta") for name, tensor in state_dict.items()
-        }
-
+    meta_inputs = {
+        name: torch.empty(tensor.shape, dtype=tensor.dtype, device="meta") for name, tensor in state_dict.items()
+    }
     # Reuse the renamings activated by the full state dict, even when a group lacks the guard key.
     reverse_weight_conversions = _build_reverse_weight_conversions(model) if save_original_format else []
-    groups = _apply_reverse_weight_conversions(model, to_meta(state_dict), reverse_weight_conversions)
+    groups = _apply_reverse_weight_conversions(model, meta_inputs, reverse_weight_conversions)
 
-    # Flatten output_groups to a single dict of name -> tensor, it is the state dict to save.
-    meta_state_dict_to_save = {}
-    for _, output_tensors in groups:
-        meta_state_dict_to_save.update(to_meta(output_tensors))
+    # Split outputs can be views of a larger tensor. Give each its own storage so the shard planner
+    # counts only the bytes that will be written for that output.
+    meta_state_dict_to_save = meta_inputs
+    if reverse_weight_conversions:
+        meta_state_dict_to_save = {
+            name: torch.empty_like(tensor, device="meta") for _, outputs in groups for name, tensor in outputs.items()
+        }
 
     # Compute the size of each file.
     total_bytes = sum(tensor.nbytes for tensor in meta_state_dict_to_save.values())
@@ -209,22 +210,16 @@ def plan_sharded_state_dict(
         meta_state_dict_to_save, filename_pattern=filename_pattern, max_shard_size=file_size
     )
 
-    # Build a mapping from each filename to group indices.
-    # An output group can be split across several files, so we associate a group index to filename
-    # as long as at least one of its weights is in the file.
-    file_groups = {}
-    for filename, output_names in state_dict_split.filename_to_tensors.items():
-        file_groups[filename] = []
-        for name in output_names:
-            for group_index, group in enumerate(groups):
-                output_group = group[1]
-                if name in output_group and group_index not in file_groups[filename]:
-                    file_groups[filename].append(group_index)
+    # A conversion may produce several weights in the same file or span multiple files.
+    # Gather its inputs just once per destination file.
+    input_groups_by_file = {filename: [] for filename in state_dict_split.filename_to_tensors}
+    for input_names, outputs in groups:
+        for filename in {state_dict_split.tensor_to_filename[name] for name in outputs}:
+            input_groups_by_file[filename].append(input_names)
 
     return _ShardedSavePlan(
         state_dict_split=state_dict_split,
-        groups=[input_names for input_names, _ in groups],
-        file_groups=file_groups,
+        input_groups_by_file=input_groups_by_file,
         reverse_weight_conversions=reverse_weight_conversions,
     )
 
@@ -246,14 +241,14 @@ def write_sharded_state_dict(
     world_size = _get_torch_distributed_world_size()
     files = list(plan.state_dict_split.filename_to_tensors)
     weight_map = plan.state_dict_split.tensor_to_filename
-    file_groups = plan.file_groups
+    input_groups_by_file = plan.input_groups_by_file
 
     # Wait for the main rank to finish removing stale shards before any rank writes.
     _distributed_barrier()
     with torch.no_grad():
         for round in range(0, len(files), world_size):
             round_files = files[round : round + world_size]
-            max_number_of_groups = max(len(file_groups[filename]) for filename in round_files)
+            max_number_of_groups = max(len(input_groups_by_file[filename]) for filename in round_files)
 
             # Each rank will populate this dict with the weights that are in its file.
             state_dict_to_save = {}
@@ -261,13 +256,12 @@ def write_sharded_state_dict(
                 owned_groups = []
                 # All ranks participate in these gathers in the same order.
                 for owner_rank, filename in enumerate(round_files):
-                    if k >= len(file_groups[filename]):
+                    if k >= len(input_groups_by_file[filename]):
                         # This file is completely handled, we can skip.
                         continue
 
                     # Retrieve the k-th group for this file.
-                    group_index = file_groups[filename][k]
-                    input_group_names = plan.groups[group_index]
+                    input_group_names = input_groups_by_file[filename][k]
 
                     gathered_inputs_group = {}
                     for name in input_group_names:
