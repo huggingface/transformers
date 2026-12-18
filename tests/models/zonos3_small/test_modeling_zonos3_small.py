@@ -480,26 +480,20 @@ class Zonos3SmallIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     # our top logit minus our logit of the original's greedy code, every step and codebook: worst 0.344
     GREEDY_GAP = 0.4
 
-    # TODO: at release, "Zyphra/ZONOS3-Small" without a revision, no `audio_tokenizer=` (codec lines), a public audio repo
+    # TODO: at release, "Zyphra/ZONOS3-Small" without a revision, a public audio repo
     checkpoint = "eustlb/ZONOS3-Small-0000046200-bf16"
     revision = "refs/pr/2"
-    codec_checkpoint = "Zyphra/ZAC-1"
-    codec_revision = "refs/pr/1"
     # the goldens' audio inputs (a voice clip and two clips the goldens' run generated)
     audio_repo = "eustlb/zonos3-small-reproducers"
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        from transformers import AutoModel, AutoProcessor
+        from transformers import AutoProcessor
 
         with open(FIXTURES_PATH, encoding="utf-8") as f:
             cls.expected = json.load(f)
-        cls.processor = AutoProcessor.from_pretrained(
-            cls.checkpoint,
-            revision=cls.revision,
-            audio_tokenizer=AutoModel.from_pretrained(cls.codec_checkpoint, revision=cls.codec_revision),
-        )
+        cls.processor = AutoProcessor.from_pretrained(cls.checkpoint, revision=cls.revision)
         cls.model = Zonos3SmallForConditionalGeneration.from_pretrained(
             cls.checkpoint, revision=cls.revision, device_map="auto"
         )

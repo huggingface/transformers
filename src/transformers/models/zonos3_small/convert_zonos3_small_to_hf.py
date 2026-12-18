@@ -44,8 +44,7 @@ UNUSED_CONFIG_FIELDS = {
     "embedding_norm": True,
 }
 
-# TODO: "Zyphra/ZAC-1" without a revision at release
-AUDIO_TOKENIZER_REPO, AUDIO_TOKENIZER_REVISION = "Zyphra/ZAC-1", "refs/pr/1"
+AUDIO_TOKENIZER_REPO = "Zyphra/ZAC-1"
 
 
 def read_json(directory: str, name: str) -> dict:
@@ -116,15 +115,13 @@ def convert_generation_config(input_dir: str, config: dict) -> dict:
     return add_keys(read_json(input_dir, "generation_config.json"), added)
 
 
-def convert_processor_config(
-    input_dir: str, config: dict, tokenizer, audio_tokenizer_repo: str, revision: str | None
-) -> dict:
+def convert_processor_config(input_dir: str, config: dict, tokenizer, audio_tokenizer_repo: str) -> dict:
     original = read_json(input_dir, "processor_config.json")
     with open(os.path.join(input_dir, "chat_template.jinja"), encoding="utf-8") as f:
         chat_template = f.read()
     processor = Zonos3SmallProcessor(
         tokenizer,
-        ZacFeatureExtractor.from_pretrained(audio_tokenizer_repo, revision=revision),
+        ZacFeatureExtractor.from_pretrained(audio_tokenizer_repo),
         chat_template=chat_template,
         # the token layout comes from the model config, so `processor_config.json` and `config.json` agree
         num_codebooks=config["num_codebooks"],
@@ -136,12 +133,16 @@ def convert_processor_config(
         audio_token=tokenizer.convert_ids_to_tokens(config["audio_token_id"]),
         context_audio_token=tokenizer.convert_ids_to_tokens(config["context_audio_token_id"]),
     )
-    # TODO: the checkpoint's `audio_tokenizer` entry is kept here; the revision the tests load has it removed until
-    # "Zyphra/ZAC-1" holds the port's files
-    return add_keys(original, json.loads(processor.to_json_string()))
+    converted = add_keys(original, json.loads(processor.to_json_string()))
+    # the codec the processor loads
+    converted["audio_tokenizer"] = {
+        "audio_tokenizer_class": "ZacModel",
+        "audio_tokenizer_name_or_path": audio_tokenizer_repo,
+    }
+    return converted
 
 
-def convert(input_dir: str, output_dir: str, audio_tokenizer_repo: str, audio_tokenizer_revision: str | None):
+def convert(input_dir: str, output_dir: str, audio_tokenizer_repo: str):
     os.makedirs(output_dir, exist_ok=True)
     tokenizer = AutoTokenizer.from_pretrained(input_dir)
     config = convert_config(input_dir, tokenizer)
@@ -150,7 +151,7 @@ def convert(input_dir: str, output_dir: str, audio_tokenizer_repo: str, audio_to
     write_json(
         output_dir,
         "processor_config.json",
-        convert_processor_config(input_dir, config, tokenizer, audio_tokenizer_repo, audio_tokenizer_revision),
+        convert_processor_config(input_dir, config, tokenizer, audio_tokenizer_repo),
     )
     print(f"Saved to {output_dir}")
 
@@ -161,7 +162,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--input_dir", required=True, help="Local snapshot of the checkpoint.")
     parser.add_argument("--output_dir", required=True, help="Where to write the three JSON files.")
-    parser.add_argument("--audio_tokenizer_repo", default=AUDIO_TOKENIZER_REPO, help="ZAC-1 repo (feature extractor).")
-    parser.add_argument("--audio_tokenizer_revision", default=AUDIO_TOKENIZER_REVISION)
+    parser.add_argument(
+        "--audio_tokenizer_repo", default=AUDIO_TOKENIZER_REPO, help="ZAC-1 repo (codec and feature extractor)."
+    )
     args = parser.parse_args()
-    convert(args.input_dir, args.output_dir, args.audio_tokenizer_repo, args.audio_tokenizer_revision)
+    convert(args.input_dir, args.output_dir, args.audio_tokenizer_repo)

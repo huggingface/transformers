@@ -44,11 +44,9 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = Zonos3SmallProcessor
     audio_input_name = "audio_latents"
 
-    # TODO: at release, "Zyphra/ZONOS3-Small" without a revision, and no `audio_tokenizer=` (codec lines)
+    # TODO: at release, "Zyphra/ZONOS3-Small" without a revision
     checkpoint = "eustlb/ZONOS3-Small-0000046200-bf16"
     revision = "refs/pr/2"
-    codec_checkpoint = "Zyphra/ZAC-1"
-    codec_revision = "refs/pr/1"
 
     @classmethod
     def _setup_tokenizer(cls):
@@ -437,11 +435,7 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         Checkpoint processor, tokenizer and codec token layout == model config: special ids, codebooks, strides, and
         every control token of the chat template and the text marks is a single token.
         """
-        processor = Zonos3SmallProcessor.from_pretrained(
-            self.checkpoint,
-            revision=self.revision,
-            audio_tokenizer=ZacModel.from_pretrained(self.codec_checkpoint, revision=self.codec_revision),
-        )
+        processor = Zonos3SmallProcessor.from_pretrained(self.checkpoint, revision=self.revision)
         config = AutoConfig.from_pretrained(self.checkpoint, revision=self.revision)
         tokenizer, codec_config = processor.tokenizer, processor.audio_tokenizer.config
         control_tokens = [

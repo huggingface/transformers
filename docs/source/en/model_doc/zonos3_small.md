@@ -35,13 +35,12 @@ ZONOS3-Small scales the [ZONOS3-Mini](./zonos3_mini) architecture ([technical re
 ### Text-to-speech
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3SmallForConditionalGeneration
+from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "eustlb/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
 revision = "refs/pr/2"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversation = [
@@ -69,13 +68,12 @@ processor.save_audio(audio, "output.wav")
 ### Voice cloning
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3SmallForConditionalGeneration
+from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "eustlb/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
 revision = "refs/pr/2"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversation = [
@@ -113,13 +111,12 @@ processor.save_audio(audio, "output_voice_cloning.wav")
 ### Voice design
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3SmallForConditionalGeneration
+from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "eustlb/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
 revision = "refs/pr/2"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversation = [
@@ -153,13 +150,12 @@ processor.save_audio(audio, "output_voice_design.wav")
 ### Speech recognition
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3SmallForConditionalGeneration
+from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "eustlb/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
 revision = "refs/pr/2"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 inputs = processor.apply_transcription_request(
@@ -174,13 +170,12 @@ print(text)
 ### Audio captioning
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3SmallForConditionalGeneration
+from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "eustlb/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
 revision = "refs/pr/2"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversation = [
@@ -211,13 +206,12 @@ print(text)
 ### Audio chat
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3SmallForConditionalGeneration
+from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "eustlb/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
 revision = "refs/pr/2"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversation = [
@@ -248,13 +242,12 @@ print(text)
 ### Sound generation
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3SmallForConditionalGeneration
+from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "eustlb/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
 revision = "refs/pr/2"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversation = [
