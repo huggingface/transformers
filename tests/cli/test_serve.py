@@ -1027,7 +1027,7 @@ class TestModelUsage(unittest.TestCase):
         model = Qwen2ForCausalLM(
             Qwen2Config(vocab_size=8, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2)
         )
-        usage = ModelUsage("serve-id", attention="sdpa")
+        usage = ModelUsage(attention="sdpa")
         for endpoint in ["/v1/chat/completions", "/v1/chat/completions", "/v1/audio/transcriptions"]:
             usage.count_request(endpoint)
 

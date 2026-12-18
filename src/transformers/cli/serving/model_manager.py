@@ -33,7 +33,6 @@ from transformers import BitsAndBytesConfig
 
 from ...utils import logging
 from .utils import (
-    SERVE_ID,
     CBGenerateRunner,
     Detokenizer,
     EngineDeadError,
@@ -381,7 +380,7 @@ class EngineClient:
                 writer,
                 on_progress is not None,
                 log_level,
-                ModelUsage(SERVE_ID, loader.attn_implementation),
+                ModelUsage(loader.attn_implementation),
             ),
             name="model",
             daemon=True,

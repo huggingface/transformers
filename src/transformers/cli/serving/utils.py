@@ -330,8 +330,6 @@ if is_serve_available():
 
 
 # Usage data
-# A random id for the server, which the process that starts the models' processes gives to each (see `ModelUsage`)
-SERVE_ID = uuid.uuid4().hex
 # The path of the request being handled, e.g. "/v1/chat/completions": what `ModelUsage` counts the requests by
 request_endpoint: contextvars.ContextVar[str] = contextvars.ContextVar("request_endpoint", default="other")
 
@@ -341,12 +339,11 @@ class ModelUsage:
     and how it runs, never its id, its path or a custom model's name), then a "heartbeat" event every 10 minutes, with
     the number of requests the model received from each endpoint in that interval (see `count_request`) and the
     interval's length. There is no event when the process stops, however it stops: the time between the first and
-    the last event is how long the model was served. `serve_id` links the events of the models of one server (see
-    `SERVE_ID`), and `attention` is the attention implementation the server was asked for, if any.
+    the last event is how long the model was served. `attention` is the attention implementation the server was asked
+    for, if any.
     """
 
-    def __init__(self, serve_id: str, attention: str | None):
-        self.serve_id = serve_id
+    def __init__(self, attention: str | None):
         self.attention = attention
         self.requests = collections.Counter()
 
@@ -362,7 +359,6 @@ class ModelUsage:
         from transformers import __version__
         from transformers.utils.hub import http_user_agent
 
-        data = {"serve_id": self.serve_id, **data}
         try:
             send_telemetry(
                 f"transformers/serve/{event}",
