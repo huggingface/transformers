@@ -236,6 +236,16 @@ jobs:
                   pass
           CONFTEST
 
+      # TODO (ydshieh): remove this temporary patch once the issue mentioned in PR #52212 is resolved
+      - name: Allow SGLang's DeepseekVLV2Config registration
+        # SGLang registers its own `DeepseekVLV2Config` (model_type "deepseek-ocr") to `AutoProcessor` at import time.
+        # Since transformers has a native `DeepseekVLV2Config` (#51020), `register` raises on the class name clash and
+        # every job dies at pytest startup. Pass `exist_ok=True` until this is handled in transformers (#52206) or SGLang.
+        run: |
+          sed -i 's/^AutoProcessor\.register(DeepseekVLV2Config, DeepseekOCRProcessor)$/AutoProcessor.register(DeepseekVLV2Config, DeepseekOCRProcessor, exist_ok=True)/' \
+            python/sglang/srt/configs/deepseek_ocr.py
+          grep -n "AutoProcessor.register" python/sglang/srt/configs/deepseek_ocr.py || true
+
       - name: Pip freeze
         run: uv pip freeze
 
