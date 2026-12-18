@@ -1074,11 +1074,10 @@ class Zonos3MiniForConditionalGeneration(Zonos3MiniPreTrainedModel, Zonos3MiniGe
         Example:
 
         ```python
-        >>> from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+        >>> from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
         >>> model_id, revision = "Zyphra/ZONOS3-Mini", "refs/pr/7"  # TODO: no revision at release
-        >>> codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1")  # TODO: drop at release
-        >>> processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec)
+        >>> processor = AutoProcessor.from_pretrained(model_id, revision=revision)
         >>> model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision)
 
         >>> conversation = [{"role": "user", "content": "Hello from ZONOS3-Mini."}]

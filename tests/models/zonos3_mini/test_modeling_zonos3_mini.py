@@ -48,7 +48,6 @@ if is_torch_available():
     from transformers import (
         AutoProcessor,
         DynamicCache,
-        ZacModel,
         Zonos3MiniForConditionalGeneration,
         Zonos3MiniModel,
         Zonos3MiniSpeakerEncoderModel,
@@ -606,11 +605,9 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     SPEAKER_EMBEDDING_ATOL = 5e-6
     WAVEFORM_ATOL = 5e-7
 
-    # TODO: at release, "Zyphra/ZONOS3-Mini" without a revision, and no `audio_tokenizer=` (codec lines)
+    # TODO: at release, "Zyphra/ZONOS3-Mini" without a revision
     checkpoint = "Zyphra/ZONOS3-Mini"
     revision = "refs/pr/7"
-    codec_checkpoint = "Zyphra/ZAC-1"
-    codec_revision = "refs/pr/1"
     # the checkpoint's `config.silence_frame`
     silence_frame = [1918, 746, 3544, 234, 1267, 2914, 3944, 2849, 326, 1337]
 
@@ -619,11 +616,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         with open(FIXTURES_PATH, encoding="utf-8") as f:
             cls.expected = json.load(f)
         cls._dataset = None
-        cls.processor = AutoProcessor.from_pretrained(
-            cls.checkpoint,
-            revision=cls.revision,
-            audio_tokenizer=ZacModel.from_pretrained(cls.codec_checkpoint, revision=cls.codec_revision),
-        )
+        cls.processor = AutoProcessor.from_pretrained(cls.checkpoint, revision=cls.revision)
         cls.voice = load_file(hf_hub_download(cls.checkpoint, "voices/Savannah.safetensors", revision=cls.revision))
 
     @classmethod

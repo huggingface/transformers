@@ -365,7 +365,7 @@ def check_reload(output_dir: str):
     print(f"Reloaded {output_dir} cleanly; logits sum on a fixed prompt: {logits.float().sum().item():.4f}")
 
 
-def convert(hf_repo_dir: str, output_dir: str, audio_tokenizer_dir: str, audio_tokenizer_repo: str, push_to_hub):
+def convert(hf_repo_dir: str, output_dir: str, audio_tokenizer_repo: str, push_to_hub):
     with open(os.path.join(hf_repo_dir, "config.json"), encoding="utf-8") as f:
         release = json.load(f)
     config = build_config(release)
@@ -393,12 +393,6 @@ def convert(hf_repo_dir: str, output_dir: str, audio_tokenizer_dir: str, audio_t
     model.save_pretrained(output_dir)
 
     tokenizer = convert_tokenizer(hf_repo_dir, output_dir, lm["condition_names"], lm["condition_bucket_counts"])
-    # `processor_config.json` gets an `audio_tokenizer` entry only with `audio_tokenizer_repo`: `from_pretrained` always
-    # loads that entry (from the repo's default revision), even when `audio_tokenizer=` is passed
-    audio_tokenizer = None
-    if audio_tokenizer_repo is not None:
-        audio_tokenizer = ZacModel.from_pretrained(audio_tokenizer_dir)
-        audio_tokenizer.name_or_path = audio_tokenizer_repo
     processor = Zonos3MiniProcessor(
         Zonos3MiniFeatureExtractor(
             sampling_rate=release["sampling_rate"],
@@ -408,8 +402,9 @@ def convert(hf_repo_dir: str, output_dir: str, audio_tokenizer_dir: str, audio_t
             waveform_scale=release["speaker_encoder"]["waveform_scale"],
         ),
         tokenizer,
-        ZacFeatureExtractor.from_pretrained(audio_tokenizer_dir),
-        audio_tokenizer=audio_tokenizer,
+        ZacFeatureExtractor.from_pretrained(audio_tokenizer_repo),
+        # `processor_config.json` points to this repo: `from_pretrained` loads the codec from it
+        audio_tokenizer=ZacModel.from_pretrained(audio_tokenizer_repo),
         chat_template=CHAT_TEMPLATE.strip() + "\n",
         condition_names=lm["condition_names"],
         condition_edges=lm["condition_edges"],
@@ -446,18 +441,12 @@ if __name__ == "__main__":
     parser.add_argument("--hf_repo_dir", required=True, help="Local snapshot of `Zyphra/ZONOS3-Mini-hf`.")
     parser.add_argument("--output_dir", required=True, help="Where to save the converted model and processor.")
     parser.add_argument(
-        "--audio_tokenizer_dir", required=True, help="Local ZAC-1 checkpoint converted with `convert_zac_to_hf.py`."
-    )
-    parser.add_argument(
         "--audio_tokenizer_repo",
-        default=None,
-        help=(
-            "Hub repo of the audio tokenizer the saved processor points to, loadable at its default revision. Without "
-            "it the processor config has no audio tokenizer: pass `audio_tokenizer=` to `from_pretrained`."
-        ),
+        default=AUDIO_TOKENIZER_REPO,
+        help="Hub repo of the ZAC-1 audio tokenizer the saved processor points to.",
     )
     parser.add_argument(
         "--push_to_hub", default=None, help="Optional Hub repo id to open pull requests on with the converted files."
     )
     args = parser.parse_args()
-    convert(args.hf_repo_dir, args.output_dir, args.audio_tokenizer_dir, args.audio_tokenizer_repo, args.push_to_hub)
+    convert(args.hf_repo_dir, args.output_dir, args.audio_tokenizer_repo, args.push_to_hub)

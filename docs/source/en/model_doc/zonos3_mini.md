@@ -42,13 +42,12 @@ pip install zyphra-textnorm
 ### Text-to-speech
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
 revision = "refs/pr/7"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversation = [
@@ -79,13 +78,12 @@ The checkpoint ships 27 voices (`voices/<Name>.safetensors`, listed in [voices/v
 ```python
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
-from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
 revision = "refs/pr/7"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 voice = load_file(hf_hub_download(model_id, "voices/Savannah.safetensors", revision=revision))
@@ -117,13 +115,12 @@ A voice file also holds a speaker `embedding`. Passed as `speaker_embeddings`, t
 ```python
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
-from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
 revision = "refs/pr/7"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 voice = load_file(hf_hub_download(model_id, "voices/Savannah.safetensors", revision=revision))
@@ -154,14 +151,13 @@ To get the speaker embedding of your own clip, run the speaker encoder on it:
 
 ```python
 import torch
-from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 from transformers.audio_utils import load_audio
 
 
 model_id = "Zyphra/ZONOS3-Mini"
 revision = "refs/pr/7"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 sampling_rate = processor.feature_extractor.sampling_rate
@@ -200,13 +196,12 @@ processor.save_audio(audio, "output_speaker_embedding.wav")
 ### Voice cloning
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
 revision = "refs/pr/7"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversation = [
@@ -237,13 +232,12 @@ processor.save_audio(audio, "output_voice_cloning.wav")
 ### Speaker guidance
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
 revision = "refs/pr/7"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversation = [
@@ -282,13 +276,12 @@ Three properties of the speech can be requested with `condition_values`. Each va
 | `fmax` | highest frequency of the audio, in Hz | 8,400 to 19,900 (10 buckets) |
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
 revision = "refs/pr/7"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversation = [
@@ -318,13 +311,12 @@ processor.save_audio(audio, "output_conditions.wav")
 ### Batched inference
 
 ```python
-from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+from transformers import AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Mini"
 revision = "refs/pr/7"  # TODO: drop at release
-codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
 
 conversations = [
