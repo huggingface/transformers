@@ -363,14 +363,18 @@ class ModelUsage:
         from transformers.utils.hub import http_user_agent
 
         data = {"serve_id": self.serve_id, **data}
-        send_telemetry(
-            f"transformers/serve/{event}",
-            library_name="transformers",
-            library_version=__version__,
-            user_agent=http_user_agent({key: value for key, value in data.items() if value is not None}),
-        )
+        try:
+            send_telemetry(
+                f"transformers/serve/{event}",
+                library_name="transformers",
+                library_version=__version__,
+                user_agent=http_user_agent({key: value for key, value in data.items() if value is not None}),
+            )
+        except Exception as error:  # one event lost must not end the reporting: the next ones are still sent
+            logger.debug(f"Could not send the usage data of the {event} event: {error}")
 
-    def report(self, model: "PreTrainedModel", continuous_batching: bool, api_servers: int) -> None:
+    def describe(self, model: "PreTrainedModel") -> dict:
+        """How the model runs: its dtype, its quantization and its devices."""
         import torch
 
         # The device's backend, e.g. `torch.cuda`: not all count their devices, and only some name them
@@ -379,20 +383,30 @@ class ModelUsage:
         get_device_name = getattr(backend, "get_device_name", None)
         quantizer = getattr(model, "hf_quantizer", None)
         quantization = None if quantizer is None else quantizer.quantization_config.quant_method
+        return {
+            "dtype": str(model.dtype).removeprefix("torch."),
+            "quantization": getattr(quantization, "value", quantization),
+            "device_type": model.device.type,
+            "device_count": None if device_count is None else device_count(),
+            "device_name": None if get_device_name is None else get_device_name(0),
+        }
+
+    def report(self, model: "PreTrainedModel", continuous_batching: bool, api_servers: int) -> None:
         # Only the library's own classes: a custom model's name can say whose it is
         is_library_model = type(model).__module__.startswith("transformers.")
         model_architecture = type(model).__name__ if is_library_model else "other"
+        try:
+            description = self.describe(model)
+        except Exception as error:  # e.g. a backend that can't name its device: the model is reported without these
+            logger.debug(f"Could not describe the model for the usage data: {error}")
+            description = {}
         self.send(
             "model",
             model_architecture=model_architecture,
-            dtype=str(model.dtype).removeprefix("torch."),
             attention=self.attention,
-            quantization=getattr(quantization, "value", quantization),
             continuous_batching=continuous_batching,
             api_servers=api_servers,
-            device_type=model.device.type,
-            device_count=None if device_count is None else device_count(),
-            device_name=None if get_device_name is None else get_device_name(0),
+            **description,
         )
         interval_seconds = 600
         while True:
