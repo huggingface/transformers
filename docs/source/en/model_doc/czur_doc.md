@@ -67,6 +67,9 @@ longest side without upscaling; omit it to use the crop's full dimensions.
 `fill` controls pixels mapped outside the source image and accepts `"white"`,
 `"black"`, or `"replicate"`.
 
+CZUR Doc currently supports float32 inference. Running the model with
+`torch.bfloat16` is not supported.
+
 ### Batched inference
 
 Pass a list of images to `model.predict`. Each image is detected and cropped

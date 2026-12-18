@@ -1187,9 +1187,6 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
 # Integrated from image_processing_czur_doc.py.
 
 
-
-
-
 @dataclass
 class CZURDocOutput(ModelOutput):
     """UV grid in (B,H,W,2), with pixel-center coordinates in [-1,1]."""
