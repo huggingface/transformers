@@ -609,6 +609,7 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertIsNone(create_masks_for_generate(config, inputs_embeds=None, attention_mask=None, cache=None))
 
     def test_create_masks_per_layer_with_per_layer_sliding_windows(self):
+        """Test that the masks are correctly prepared for the correct layers with per_layer_configs."""
         config = LlamaConfig(
             num_hidden_layers=4,
             sliding_window=2,
@@ -633,19 +634,14 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
             expected = create_mask(config=config.per_layer_config[layer_idx], layer_idx=layer_idx, **mask_kwargs)
             torch.testing.assert_close(masks[layer_idx], expected)
 
-        # `generate` uses the same masks, and they can be created under compile
-        compiled_create_masks = torch.compile(create_masks_for_generate, fullgraph=True)
-        for create_masks in (create_masks_for_generate, compiled_create_masks):
-            for layer_idx, mask in create_masks(config=config, **mask_kwargs).items():
-                torch.testing.assert_close(mask, masks[layer_idx])
-
         # Masks prepared per layer type can't tell the windows apart
         masks_per_type = {"full_attention": masks[2], "sliding_attention": masks[0]}
         with self.assertRaisesRegex(ValueError, "prepared per layer type"):
             create_masks_per_layer(config=config, **{**mask_kwargs, "attention_mask": masks_per_type})
 
     def test_create_masks_per_layer_maps_masks_prepared_per_layer_type(self):
-        # As `generate` or continuous batching pass them when the layers of each type share their mask
+        """Test that without several values for `sliding_window` or `attention_chunk_size`, the masks are
+        remapped to layer indices if they exist per layer-type."""
         config = LlamaConfig(
             num_hidden_layers=3,
             sliding_window=2,

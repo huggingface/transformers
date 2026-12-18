@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections import defaultdict
 from collections.abc import Callable
 
 import torch
@@ -1780,15 +1781,14 @@ def _group_layers_by_mask(config: PreTrainedConfig) -> dict[str, list[list[int]]
     `attention_chunk_size` for the layer types that use one, e.g. `{"full_attention": [[0, 4]], "sliding_attention":
     [[1, 2, 3], [5]]}`. A layer type with more than one group needs masks keyed by layer index.
     """
-    groups = {}
+    groups = defaultdict(list)
     for layer_type in set(config.layer_types):
         attribute = LAYER_PATTERN_TO_MASK_ATTRIBUTE.get(layer_type)
         # Without such an attribute, all the layers of the type share their mask
         indices_by_value = (
-            config.get_layer_indices_by_value(attribute) if attribute else {None: range(len(config.layer_types))}
+            config.get_layer_indices_by_value(attribute) if attribute else {"": range(len(config.layer_types))}
         )
 
-        groups[layer_type] = []
         for indices in indices_by_value.values():
             group = [layer_idx for layer_idx in indices if config.layer_types[layer_idx] == layer_type]
             if group:
@@ -1825,19 +1825,21 @@ def create_masks_per_layer(
         kwargs:
             Other arguments forwarded to the mask creation functions, e.g. `or_mask_function`.
     """
-    config = config.get_text_config()
     groups = _group_layers_by_mask(config)
     for layer_type in groups:
         if isinstance(LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING[layer_type], dict):
             raise ValueError(f"`{layer_type}` layers need several masks, so they can't have one mask per layer.")
 
     if isinstance(attention_mask, dict):
-        if all(isinstance(key, int) for key in attention_mask):
+        # The masks were already prepared correctly per layers
+        if all(isinstance(key, int) for key in attention_mask) and len(attention_mask) == len(config.layer_types):
             return attention_mask
+        # There is a mixup that we cannot recover from, as we don't know which value was used to create the mask
         if any(len(layer_groups) > 1 for layer_groups in groups.values()):
             raise ValueError(
                 "The masks were prepared per layer type, but layers of the same type need different masks here."
             )
+        # The masks were prepared per layer type, but we don't have any groups, so simply reorganize per layers
         return {layer_idx: attention_mask[layer_type] for layer_idx, layer_type in enumerate(config.layer_types)}
 
     mask_kwargs = {
@@ -1872,9 +1874,7 @@ def create_masks_for_generate(
 ):
     """
     This function mimics how we create the masks in the `modeling_xxx.py` files, and is used in places like `generate`
-    in order to easily create the masks in advance, when we compile the forwards with Static caches. With
-    `layer_types`, the masks are keyed by layer type, or by layer index when layers of the same type have different
-    `sliding_window` or `attention_chunk_size` values (see `create_masks_per_layer`).
+    in order to easily create the masks in advance, when we compile the forwards with Static caches.
 
     Args:
         config (`PreTrainedConfig`):
@@ -1921,7 +1921,7 @@ def create_masks_for_generate(
         if any(layer_type not in LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING for layer_type in layer_patterns):
             return attention_mask
         # Layers of the same type with different windows or chunk sizes need masks keyed by layer index
-        if set(effective_config.per_layer_attributes or ()) & set(LAYER_PATTERN_TO_MASK_ATTRIBUTE.values()):
+        if any(x in effective_config.per_layer_attributes for x in LAYER_PATTERN_TO_MASK_ATTRIBUTE.values()):
             return create_masks_per_layer(**mask_kwargs)
         causal_masks = {}
         for layer_pattern in layer_patterns:
