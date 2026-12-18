@@ -149,6 +149,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             "test_assisted_decoding_matches_greedy_search_0_random",
             "test_assisted_decoding_matches_greedy_search_1_same",
             "test_assisted_decoding_sample",
+            "test_multimodal_beam_expansion",
             "test_beam_sample_generate",
             "test_beam_sample_generate_dict_output",
             "test_beam_search_generate",

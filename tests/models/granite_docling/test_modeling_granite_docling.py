@@ -212,7 +212,10 @@ class GraniteDoclingModelTest(VLMModelTest, unittest.TestCase):
         self.assertEqual(outputs.logits.shape[:2], (batch_size, routed_length))
         self.assertEqual(generated.shape, (batch_size, routed_length + 2))
 
-    def test_beam_search_expands_per_sample_image_features(self):
+    def test_multimodal_beam_expansion(self):
+        """
+        Override the common test as GraniteDocling groups image tiles per sample rather than per image.
+        """
         # Generation repeats each sample's image features once per beam, which needs one feature tensor per sample.
         # The two samples have different tile counts, so the second one carries a padding tile.
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()

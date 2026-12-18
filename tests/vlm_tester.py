@@ -180,6 +180,9 @@ class VLMModelTest(MultiModalModelTest):
 
         See https://github.com/huggingface/transformers/pull/52199
         """
+        if self.model_tester.conditional_generation_class is None:
+            self.skipTest("Model does not support generation")
+
         config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
         input_ids = input_dict["input_ids"]
         batch_size = input_ids.shape[0]
