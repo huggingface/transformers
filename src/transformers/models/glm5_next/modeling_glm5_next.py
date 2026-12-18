@@ -223,6 +223,7 @@ class Glm5NextTextUnweightedRMSNorm(nn.Module):
         return x * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.variance_epsilon).to(x.dtype)
 
 
+@use_kernel_forward_from_hub("ManifoldHyperConnection")
 class Glm5NextTextHyperConnection(nn.Module):
     r"""
     Manifold-constrained Hyper-Connections (mHC) replace the conventional residual connection with `hc_mult` streams.

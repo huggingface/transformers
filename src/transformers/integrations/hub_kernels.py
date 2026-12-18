@@ -540,6 +540,8 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
         "dynamic_causal_conv1d_forward",
         "inkling2_relative_distance",
         "inkling2_loop_relative_distance",
+        "ManifoldHyperConnection",
+        "ManifoldHyperHead",
     }
 )
 def kernelize(
