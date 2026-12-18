@@ -533,7 +533,6 @@ class MyModelTest(CausalLMModelTest, unittest.TestCase):
 |---|---|---|
 | `test_resize_embeddings` | `True` | Embedding layer resizing |
 | `test_resize_position_embeddings` | `False` | Position embedding resizing |
-| `test_mismatched_shapes` | `True` | Mismatched input/output shape handling |
 | `test_missing_keys` | `True` | Missing key warnings on load |
 | `test_torch_exportable` | `True` | `torch.export` compatibility |
 | `test_all_params_have_gradient` | `True` | All parameters receive gradients (set `False` when not all parameters are activated in every forward pass, such as MoE experts) |
