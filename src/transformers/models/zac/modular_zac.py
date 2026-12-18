@@ -694,9 +694,13 @@ class ZacDecoderStage(nn.Module):
 
 # Differs from the parent: per-codebook stream width; `encode` / `decode` instead of the training forward
 class ZacVectorQuantize(DacVectorQuantize):
-    """One codebook (cosine lookup, as in DAC) at the width of the stream it quantizes."""
+    """
+    One codebook (cosine lookup, as in DAC) at the width of the stream it quantizes: the acoustic latents
+    (`config.latent_size`) unless `hidden_size` is given.
+    """
 
-    def __init__(self, config: ZacConfig, hidden_size: int):
+    def __init__(self, config: ZacConfig, hidden_size: int | None = None):
+        hidden_size = hidden_size if hidden_size is not None else config.latent_size
         super().__init__(config)
         self.in_proj = nn.Conv1d(hidden_size, config.codebook_dim, kernel_size=1)
         self.out_proj = nn.Conv1d(config.codebook_dim, hidden_size, kernel_size=1)
@@ -720,7 +724,7 @@ class ZacAcousticResidualVectorQuantizer(DacResidualVectorQuantizer):
         super().__init__(config)
         n_codebooks = config.num_codebooks - 1
         del quantizer_dropout  # noqa: F821
-        self.quantizers = nn.ModuleList([ZacVectorQuantize(config, config.latent_size) for _ in range(n_codebooks)])
+        self.quantizers = nn.ModuleList([ZacVectorQuantize(config) for _ in range(n_codebooks)])
         del self.quantizer_dropout
 
     def forward(self, **super_kwargs):
@@ -825,7 +829,7 @@ class ZacResampler(torchaudio.transforms.Resample):
         finally:
             torch.set_default_dtype(default_dtype)
         # not learned: not saved
-        self.register_buffer("kernel", self.kernel, persistent=False)
+        self.kernel = nn.Buffer(self.kernel, persistent=False)
 
     def forward(self, waveform: torch.Tensor) -> torch.Tensor:
         """
@@ -862,13 +866,13 @@ class ZacMultiResolutionISTFTHead(nn.Module):
         Audio `(batch_size, num_frames * hop_length)` of the features `(batch_size, hidden_size, num_frames)`. With
         `mask` (`(batch_size, num_frames)`, right-padded), each clip is synthesized as if alone: zero past its frames.
         """
-        for layer in self.layers:
-            hidden_states = layer(hidden_states)
-        hidden_states = self.norm(hidden_states.transpose(1, 2))
-
-        # The iSTFT heads and the mixer stay in float32 (`_keep_in_fp32_modules_strict`), autocast included
-        hidden_states = hidden_states.to(self.mixer.weight.dtype)
+        # full precision under autocast, as ZAC-1; the iSTFT heads and the mixer in float32 whatever the model's dtype
+        # (`_keep_in_fp32_modules_strict`)
         with maybe_autocast(device_type=hidden_states.device.type, enabled=False):
+            hidden_states = hidden_states.to(self.norm.weight.dtype)
+            for layer in self.layers:
+                hidden_states = layer(hidden_states)
+            hidden_states = self.norm(hidden_states.transpose(1, 2)).to(self.mixer.weight.dtype)
             outputs = [branch(hidden_states, mask=mask) for branch in self.branches]
             # same hop for every head: one samples mask
             audio, (samples_mask, *_) = zip(*outputs)
@@ -964,7 +968,9 @@ class ZacSemanticAdapter(nn.Module):
     def forward(self, teacher_features: torch.Tensor) -> torch.Tensor:
         """`(batch_size, num_teacher_frames, teacher_hidden_size)` -> `(batch_size, semantic_hidden_size, num_frames)`"""
         with maybe_autocast(device_type=teacher_features.device.type, enabled=False):
-            hidden_states = self.frame_weights @ teacher_features.to(self.frame_weights.dtype)
+            hidden_states = self.frame_weights @ teacher_features.to(
+                self.frame_weights.device, self.frame_weights.dtype
+            )
         hidden_states = self.in_proj(hidden_states.transpose(1, 2).to(self.in_proj.weight.dtype))
         for layer in self.layers:
             hidden_states = layer(hidden_states)
@@ -1007,7 +1013,7 @@ class ZacResidualVectorQuantizer(nn.Module):
 
     def __init__(self, config: ZacConfig):
         super().__init__()
-        self.semantic_quantizer = ZacVectorQuantize(config, config.semantic_hidden_size)
+        self.semantic_quantizer = ZacVectorQuantize(config, hidden_size=config.semantic_hidden_size)
         self.semantic_head = ZacSemanticHead(config)
         self.acoustic_quantizer = ZacAcousticResidualVectorQuantizer(config)
 
@@ -1017,16 +1023,24 @@ class ZacResidualVectorQuantizer(nn.Module):
 
     def encode(self, acoustic_latents: torch.Tensor, semantic_latents: torch.Tensor) -> torch.Tensor:
         """Codes `(batch_size, num_codebooks, num_frames)`: codebook 0 is semantic, codebooks 1+ are acoustic."""
-        semantic_codes = self.semantic_quantizer.encode(semantic_latents)
-        prediction = self.predict_acoustic_latents(semantic_codes)
-        # the acoustic encoder may sit on another device than the quantizer under `device_map`
-        acoustic_codes = self.acoustic_quantizer.encode(acoustic_latents.to(prediction.device) - prediction)
+        # the quantizers in full precision under autocast, as ZAC-1; the semantic head follows the caller's autocast
+        device_type, dtype = semantic_latents.device.type, self.semantic_head.out_proj.weight.dtype
+        with maybe_autocast(device_type=device_type, enabled=False):
+            semantic_codes = self.semantic_quantizer.encode(semantic_latents.to(dtype))
+            semantic_vectors = self.semantic_quantizer.decode(semantic_codes)
+        prediction = self.semantic_head(semantic_vectors)
+        with maybe_autocast(device_type=device_type, enabled=False):
+            # the acoustic encoder may sit on another device than the quantizer under `device_map`
+            residual = acoustic_latents.to(prediction.device, dtype) - prediction.to(dtype)
+            acoustic_codes = self.acoustic_quantizer.encode(residual)
         return torch.cat([semantic_codes[:, None], acoustic_codes], dim=1)
 
     def decode(self, audio_codes: torch.Tensor) -> torch.Tensor:
         """Acoustic latents `(batch_size, latent_size, num_frames)` of codes `(batch_size, num_codebooks, num_frames)`."""
-        prediction = self.predict_acoustic_latents(audio_codes[:, 0])
-        return prediction + self.acoustic_quantizer.decode(audio_codes[:, 1:])
+        # in full precision under autocast, the semantic head included, as ZAC-1
+        with maybe_autocast(device_type=audio_codes.device.type, enabled=False):
+            prediction = self.predict_acoustic_latents(audio_codes[:, 0])
+            return prediction + self.acoustic_quantizer.decode(audio_codes[:, 1:])
 
 
 @requires(backends=("torchaudio",))
@@ -1038,8 +1052,9 @@ class ZacPreTrainedModel(MimiPreTrainedModel):
     # the Wav2Vec2-BERT teacher adds a relative position bias to its attention scores, and the stages pass their
     # sliding window as a mask overlay: Flash Attention takes neither
     _supports_flash_attn = False
-    # the quantizers are called through `encode` / `decode`, which the device-map hooks do not wrap: keep them together
-    _no_split_modules = ["ZacTransformerLayer", "ZacResidualVectorQuantizer"]
+    # residual blocks add their input to their output; the quantizers are called through `encode` / `decode`, which
+    # the device-map hooks do not wrap
+    _no_split_modules = ["ZacTransformerLayer", "ZacResidualUnit", "ZacConvNeXtBlock", "ZacResidualVectorQuantizer"]
 
     # differs from the parent: default init of the convolutions, layer scale from the module (per-stage configs)
     @torch.no_grad()
@@ -1092,6 +1107,10 @@ class ZacEncoderModel(ZacPreTrainedModel):
             Stacked log-mel features of each chunk for the Wav2Vec2-BERT teacher (see [`ZacFeatureExtractor`]).
         """
         acoustic_latents = self.acoustic_encoder(input_values, **kwargs)
+        device_type = input_features.device.type
+        if torch.is_autocast_enabled(device_type):
+            # under autocast, the teacher reads its features in the autocast dtype, as ZAC-1 on GPU
+            input_features = input_features.to(torch.get_autocast_dtype(device_type))
         # the teacher is frozen: ZAC-1 never trains through it
         with torch.no_grad():
             teacher_features = self.semantic_model(input_features).last_hidden_state

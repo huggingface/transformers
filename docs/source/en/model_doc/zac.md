@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-15.*
+*This model was contributed to Hugging Face Transformers on 2026-12-18.*
 
 # ZAC-1
 
@@ -30,6 +30,14 @@ ZAC-1 is the codec introduced in the [ZONOS3-Mini technical report](https://hugg
 - **Synthesis** uses two [Vocos](https://huggingface.co/papers/2306.00814)-style iSTFT heads at different resolutions, so the decoder is causal and can stream.
 
 The checkpoint in Transformers uses the pruned "keep-2" decoder (144M parameters).
+
+> [!TIP]
+> The original implementation runs on GPU with [torch.autocast](https://pytorch.org/docs/stable/amp.html#torch.autocast) in bfloat16. Wrap the `encode` and `decode` calls in an autocast context to reproduce its outputs. Under autocast, a clip can get slightly different codes alone and in a padded batch (numerical precision).
+>
+> ```python
+> with torch.autocast(device_type=model.device.type, dtype=torch.bfloat16):
+>     encoded = model.encode(**inputs)
+> ```
 
 ## Usage
 

@@ -21,7 +21,7 @@ from pathlib import Path
 from huggingface_hub.errors import StrictDataclassClassValidationError
 
 from transformers import AutoFeatureExtractor, ZacConfig, ZacDecoderConfig, ZacEncoderConfig
-from transformers.testing_utils import require_torch, require_torchaudio, slow, torch_device
+from transformers.testing_utils import require_torch, require_torch_accelerator, require_torchaudio, slow, torch_device
 from transformers.utils import is_datasets_available, is_torch_available, is_torchaudio_available
 
 from ..._helpers import floats_tensor, ids_tensor
@@ -384,14 +384,23 @@ class ZacIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     """
     goldens (`tests/fixtures/zac/expected_results.json`): the `zac` package of github.com/Zyphra/ZAC-1@1e3f95a, CPU,
     float32; codes, and 100 decoded samples per clip at seeded positions
-        staging: eustlb/transformers-reproducers-staging/zac/@ced6267186
-
-    TODO: goldens and tolerances from a DGX A100 host, not the CI A10G: run reproduce / measure / confirm there
+        reproducers: https://huggingface.co/datasets/eustlb/transformers-reproducers/tree/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/float32
+    `autocast_*` goldens: the same package on its default GPU path (bfloat16 teacher and autocast), for the calls
+    wrapped in `torch.autocast`; codes and audio close to the original's there, not equal
+        reproducers: https://huggingface.co/datasets/eustlb/transformers-reproducers/tree/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/autocast
+    All goldens made on the CI A10G (HF Jobs, transformers CI image).
     """
 
-    # Decoded samples vs goldens, DGX A100 (not the CI A10G): up to 2.9e-7 single clip, 4.6e-7 padded batch.
+    # Decoded samples vs goldens: up to 4.9e-7 single clip, 6.0e-7 padded batch on the CI A10G (7.8e-7 on an A100).
     RTOL = 0
-    ATOL = 1e-6
+    ATOL = 2e-6
+    # Under bfloat16 autocast, fraction of frames whose code equals the original's: (codebook 0, each of codebooks
+    # 1-9). Worst on an A100: single clip (0.987, 0.84), padded batch (0.92, 0.44); the CI A10G passes these bounds.
+    AUTOCAST_MIN_CODE_MATCH = {"autocast_encode": (0.98, 0.83), "autocast_batch": (0.91, 0.43)}
+    # Under bfloat16 autocast, decoded samples vs the original's: up to 1.25e-3 single clip, 8.9e-3 batch on the CI
+    # A10G (1.1e-3, 5.0e-3 on an A100).
+    AUTOCAST_ATOL = 5e-3
+    AUTOCAST_BATCH_ATOL = 2e-2
 
     # TODO: at release, "Zyphra/ZAC-1" without a revision
     checkpoint = "Zyphra/ZAC-1"
@@ -457,7 +466,7 @@ class ZacIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         """
         45 frames of a released voice's codes, `zac.load_decoder("keep2_plain")`.
 
-        staging: eustlb/transformers-reproducers-staging/zac/reproducer_decode.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/float32/reproducer_decode.py
         """
         self._check_decode(self._load_model(), "decode")
 
@@ -466,7 +475,7 @@ class ZacIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         """
         5 s clip, one chunk (300 frames of 2940 samples).
 
-        staging: eustlb/transformers-reproducers-staging/zac/reproducer_encode.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/float32/reproducer_encode.py
         """
         inputs = self._check_encode(self._load_model(), "encode")
 
@@ -477,7 +486,7 @@ class ZacIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         """
         29.4 s clip, two chunks 150 frames apart (450 frames): the second re-reads 150 frames of context.
 
-        staging: eustlb/transformers-reproducers-staging/zac/reproducer_encode_long.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/float32/reproducer_encode_long.py
         """
         inputs = self._check_encode(self._load_model(), "encode_long", row=4, seconds=30.0)
 
@@ -488,7 +497,8 @@ class ZacIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         """
         Checkpoint loaded with a half dropped: codes of `test_encode`, audio of `test_decode`.
 
-        staging: eustlb/transformers-reproducers-staging/zac/reproducer_encode.py@ced6267186 and reproducer_decode.py@ced6267186
+        reproducers: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/float32/reproducer_encode.py
+        and https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/float32/reproducer_decode.py
         """
         decoder_only = self._load_model(encoder_config=None)
         self.assertIsNone(decoder_only.encoder)
@@ -504,7 +514,7 @@ class ZacIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         """
         Three clips of different lengths, one padded batch, decoded with `audio_codes_mask`: each row == its clip alone.
 
-        staging: eustlb/transformers-reproducers-staging/zac/reproducer_batch.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/float32/reproducer_batch.py
         """
         expected = self.expected["batch"]["items"]
         feature_extractor = self._load_feature_extractor()
@@ -530,3 +540,87 @@ class ZacIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             )
             self.assertEqual(decoder_outputs.audio_values_mask[i].sum().item(), item["num_samples"])
             self.assertTrue((audio_values[i, item["num_samples"] :] == 0).all())
+
+    def _check_codes_match(self, audio_codes, expected_codes, case):
+        """Per codebook, the fraction of frames equal to the original's is at least `AUTOCAST_MIN_CODE_MATCH[case]`."""
+        expected_codes = torch.tensor(expected_codes)
+        self.assertEqual(audio_codes.shape, expected_codes.shape)
+        match = (audio_codes.cpu() == expected_codes).float().mean(-1)
+        min_semantic, min_acoustic = self.AUTOCAST_MIN_CODE_MATCH[case]
+        self.assertGreaterEqual(match[0].item(), min_semantic, f"match rates per codebook: {match.tolist()}")
+        self.assertGreaterEqual(match[1:].min().item(), min_acoustic, f"match rates per codebook: {match.tolist()}")
+
+    @slow
+    @require_torch_accelerator
+    def test_encode_autocast(self):
+        """
+        `test_encode` under bfloat16 autocast, as the original runs on GPU: `zac.load_encoder("cuda").encode`.
+
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/autocast/reproducer_encode.py
+        """
+        expected = self.expected["autocast_encode"]
+        model, feature_extractor = self._load_model(), self._load_feature_extractor()
+        inputs = feature_extractor(self._load_datasamples().numpy(), sampling_rate=44100, return_tensors="pt")
+
+        with torch.no_grad(), torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
+            outputs = model.encode(**inputs.to(torch_device))
+
+        audio_codes = outputs.audio_codes[0, :, outputs.audio_codes_mask[0].bool()]
+        self.assertEqual(audio_codes.shape[-1] * model.config.hop_length, expected["input_values_len"])
+        self._check_codes_match(audio_codes, expected["audio_codes"], "autocast_encode")
+
+    @slow
+    @require_torch_accelerator
+    def test_decode_autocast(self):
+        """
+        `test_decode` under bfloat16 autocast, as the original runs on GPU: `zac.load_decoder("keep2_plain", "cuda")`.
+
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/autocast/reproducer_decode.py
+        """
+        expected = self.expected["autocast_decode"]
+        model = self._load_model()
+        audio_codes = torch.tensor(expected["audio_codes"], device=torch_device)[None]
+
+        with torch.no_grad(), torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
+            audio_values = model.decode(audio_codes).audio_values
+
+        self.assertEqual(audio_values.dtype, torch.float32)
+        torch.testing.assert_close(
+            audio_values[0, expected["sample_indices"]].cpu(),
+            torch.tensor(expected["audio_values"]),
+            atol=self.AUTOCAST_ATOL,
+            rtol=self.RTOL,
+        )
+
+    @slow
+    @require_torch_accelerator
+    def test_batch_autocast(self):
+        """
+        `test_batch_integration` under bfloat16 autocast: codes close to the original's on each clip alone (they can
+        differ between a clip alone and in a padded batch), and the original's codes decoded as one padded batch.
+
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zac/autocast/reproducer_batch.py
+        """
+        expected = self.expected["autocast_batch"]["items"]
+        model, feature_extractor = self._load_model(), self._load_feature_extractor()
+        clips = [self._load_datasamples(item["row"], item["seconds"]).numpy() for item in expected]
+        inputs = feature_extractor(clips, sampling_rate=44100, return_tensors="pt").to(torch_device)
+
+        with torch.no_grad(), torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
+            encoder_outputs = model.encode(**inputs)
+            expected_codes = torch.zeros_like(encoder_outputs.audio_codes)
+            for i, item in enumerate(expected):
+                num_frames = len(item["audio_codes"][0])
+                self._check_codes_match(
+                    encoder_outputs.audio_codes[i, :, :num_frames], item["audio_codes"], "autocast_batch"
+                )
+                expected_codes[i, :, :num_frames] = torch.tensor(item["audio_codes"])
+            audio_values = model.decode(expected_codes, encoder_outputs.audio_codes_mask).audio_values
+
+        for i, item in enumerate(expected):
+            torch.testing.assert_close(
+                audio_values[i, item["sample_indices"]].cpu(),
+                torch.tensor(item["audio_values"]),
+                atol=self.AUTOCAST_BATCH_ATOL,
+                rtol=self.RTOL,
+            )
