@@ -1186,9 +1186,9 @@ class ZacModel(ZacPreTrainedModel, PreTrainedAudioTokenizerBase):
 
     def __init__(self, config: ZacConfig):
         super().__init__(config)
-        self.encoder = ZacEncoderModel(config.encoder_config) if config.encoder_config is not None else None
+        self.encoder = AutoModel.from_config(config.encoder_config) if config.encoder_config is not None else None
         self.quantizer = ZacResidualVectorQuantizer(config)
-        self.decoder = ZacDecoderModel(config.decoder_config) if config.decoder_config is not None else None
+        self.decoder = AutoModel.from_config(config.decoder_config) if config.decoder_config is not None else None
         self.post_init()
 
     def _split_into_chunks(
