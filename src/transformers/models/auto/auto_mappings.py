@@ -868,6 +868,9 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("yue2_acoustic_tokenizer_decoder", "YuE2AcousticTokenizerDecoderConfig"),
         ("yue2_acoustic_tokenizer_encoder", "YuE2AcousticTokenizerEncoderConfig"),
         ("yue2_vae", "YuE2AcousticTokenizerConfig"),
+        ("zac", "ZacConfig"),
+        ("zac_decoder", "ZacDecoderConfig"),
+        ("zac_encoder", "ZacEncoderConfig"),
         ("zamba", "ZambaConfig"),
         ("zamba2", "Zamba2Config"),
         ("zaya", "ZayaConfig"),
@@ -1204,6 +1207,8 @@ SPECIAL_MODEL_TYPE_TO_MODULE_NAME = OrderedDict(
         ("yue2_acoustic_tokenizer_decoder", "yue2_acoustic_tokenizer"),
         ("yue2_acoustic_tokenizer_encoder", "yue2_acoustic_tokenizer"),
         ("yue2_vae", "yue2_acoustic_tokenizer"),
+        ("zac_decoder", "zac"),
+        ("zac_encoder", "zac"),
     ]
 )
 
@@ -1287,6 +1292,7 @@ FEATURE_EXTRACTOR_MAPPING_NAMES = OrderedDict(
         ("wavtokenizer", "WavTokenizerFeatureExtractor"),
         ("whisper", "WhisperFeatureExtractor"),
         ("xcodec2", "Xcodec2FeatureExtractor"),
+        ("zac", "ZacFeatureExtractor"),
     ]
 )
 

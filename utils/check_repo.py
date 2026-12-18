@@ -214,6 +214,8 @@ IGNORE_NON_TESTED = [
     "PocketTTSAudioTokenizerDecoderModel",
     "MimiEncoderModel",
     "MimiDecoderModel",
+    "ZacEncoderModel",  # Tested through ZacModel
+    "ZacDecoderModel",  # Tested through ZacModel
     "DiffusionGemmaDecoderModel",
     "DiffusionGemmaEncoderModel",
     "SLANetSLAHead",
