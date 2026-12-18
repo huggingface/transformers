@@ -203,19 +203,11 @@ class VibeVoiceGenerationMixin(GenerationMixin):
             "input_ids": torch.full((batch_size, 1), self.config.audio_bos_token_id, dtype=torch.long, device=device),
             "attention_mask": torch.ones((batch_size, 1), dtype=torch.long, device=device),
         }
-        # Drop the lengths computed for the positive branch: they are not set by the user
-        generation_config = copy.deepcopy(generation_config)
-        if generation_config.max_new_tokens is not None:
-            generation_config.max_length = None
-        if generation_config.min_new_tokens is not None:
-            generation_config.min_length = None
-        # Reuse the standard config prep to resolve generation defaults for the negative branch
-        negative_generation_config, negative_model_kwargs = self._prepare_generation_config(
-            generation_config, **negative_kwargs
-        )
+        # The positive branch already resolved the generation config
+        negative_generation_config = copy.deepcopy(generation_config)
         # Build the remaining model kwargs (e.g. attention mask) expected by generation
         _, _, negative_model_kwargs = self._prepare_model_inputs(
-            None, model_kwargs=negative_model_kwargs, bos_token_id=self.config.audio_bos_token_id
+            None, model_kwargs=dict(negative_kwargs), bos_token_id=self.config.audio_bos_token_id
         )
         # Prepare generation config for the negative branch
         self._prepare_special_tokens(negative_generation_config, True, device=device)
