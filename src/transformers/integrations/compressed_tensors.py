@@ -293,14 +293,107 @@ class CompressedTensorsFP8Linear(nn.Linear):
         return output.reshape(output_shape)
 
 
-def replace_with_compressed_tensors_fp8_linear(model, targets=None, ignore=None, modules_to_not_convert=None):
+_FP8_BLOCK_SIZE = 128
+
+
+def has_fp8_block_kernel() -> bool:
+    """Whether `torch.nn.functional.scaled_mm` can run a block-wise (1x128 x 128x128) FP8 GEMM: Intel XPU, or
+    CUDA SM90 (Hopper) with cuBLASLt >= 12.9."""
+    if not is_torch_greater_or_equal("2.10", accept_dev=True):
+        return False
+    if torch.xpu.is_available():
+        return True
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        return False
+    return tuple(int(v) for v in torch.version.cuda.split(".")[:2]) >= (12, 9)
+
+
+def quantize_fp8_per_block(x: torch.Tensor):
+    """Quantize a 2D tensor to FP8 with one scale per 1x128 block, in pure PyTorch.
+
+    Args:
+        x: Input tensor of shape (num_rows, hidden_dim), `hidden_dim` divisible by 128.
+
+    Returns:
+        Tuple of (x_fp8, scales) where x_fp8 is the quantized tensor and scales is a float32
+        tensor of shape (num_rows, hidden_dim // 128).
+    """
+    blocks = x.to(torch.float32).unflatten(-1, (-1, _FP8_BLOCK_SIZE))
+    block_max = blocks.abs().amax(dim=-1)  # (num_rows, hidden_dim // 128)
+    # Avoid division by zero for all-zero blocks
+    safe_max = torch.where(block_max > 0, block_max, torch.ones_like(block_max))
+    scales = safe_max / _FP8_MAX
+    x_fp8 = torch.clamp(blocks / scales.unsqueeze(-1), min=_FP8_MIN, max=_FP8_MAX).flatten(-2).to(_FP8_DTYPE)
+    return x_fp8, scales
+
+
+class CompressedTensorsFP8BlockLinear(nn.Linear):
+    """Linear layer for compressed-tensors FP8 models quantized with the block strategy (`block_structure=[128, 128]`,
+    e.g. the `FP8_BLOCK` preset).
+
+    Keeps the checkpoint layout: FP8 `weight` and a float32 `weight_scale` of shape
+    `(out_features // 128, in_features // 128)`. Activations are dynamically quantized per 1x128 block via
+    `quantize_fp8_per_block` and the matmul runs through `torch.nn.functional.scaled_mm` with
+    1x128 (activations) x 128x128 (weights) block scaling.
+    """
+
+    def __init__(self, in_features: int, out_features: int, has_bias: bool = False):
+        if in_features % _FP8_BLOCK_SIZE != 0 or out_features % _FP8_BLOCK_SIZE != 0:
+            raise ValueError(
+                f"Block-wise FP8 needs in_features and out_features divisible by {_FP8_BLOCK_SIZE}, got "
+                f"{in_features} and {out_features}. Load the model without `use_optimized_inference=True`."
+            )
+        super().__init__(in_features, out_features)
+
+        self.weight = nn.Parameter(torch.empty(out_features, in_features, dtype=_FP8_DTYPE))
+        self.weight_scale = nn.Parameter(
+            torch.zeros((out_features // _FP8_BLOCK_SIZE, in_features // _FP8_BLOCK_SIZE), dtype=torch.float32)
+        )
+
+        if has_bias:
+            self.bias = nn.Parameter(torch.empty(self.out_features))
+        else:
+            self.register_parameter("bias", None)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        output_shape = (*input.shape[:-1], -1)
+        x_quantized, x_scale = quantize_fp8_per_block(input.reshape(-1, input.shape[-1]))
+
+        weight_scale = self.weight_scale.to(torch.float32)
+        if weight_scale.device.type == "cuda":
+            # cuBLASLt reads 128x128 scales in groups of 4 along the contraction dim: zero-pad to a multiple of 4.
+            weight_scale = nn.functional.pad(weight_scale, (0, -weight_scale.shape[1] % 4))
+
+        ScalingType = torch.nn.functional.ScalingType
+        output = torch.nn.functional.scaled_mm(
+            x_quantized,
+            self.weight.t(),
+            # 1x128 scales must be outer-dim-major: (M, K // 128) with strides (1, M).
+            x_scale.t().contiguous().t(),
+            ScalingType.BlockWise1x128,
+            # 128x128 scales of the (K, N) operand must be contraction-dim-major: (K // 128, N // 128)
+            # with strides (1, K // 128), i.e. the transposed checkpoint layout.
+            weight_scale.t(),
+            ScalingType.BlockWise128x128,
+            output_dtype=input.dtype,
+        )
+        if self.bias is not None:
+            output = output + self.bias
+        return output.reshape(output_shape)
+
+
+def replace_with_compressed_tensors_fp8_linear(
+    model, targets=None, ignore=None, modules_to_not_convert=None, linear_cls=CompressedTensorsFP8Linear
+):
     """Replace nn.Linear modules with CompressedTensorsFP8Linear for compressed-tensors FP8 loading.
 
     Quantization may only cover part of the model: `targets` / `ignore` are the
     compressed-tensors patterns (class names or `re:` regexes) from the config — only
     matching modules are replaced, everything else keeps its dense weights.
     `modules_to_not_convert` holds additional transformers-side exclusions
-    (e.g. `_keep_in_fp32_modules`).
+    (e.g. `_keep_in_fp32_modules`). `linear_cls` is the replacement class:
+    `CompressedTensorsFP8Linear` (channel / tensor strategy) or `CompressedTensorsFP8BlockLinear`
+    (block strategy).
     """
     from compressed_tensors.utils.match import match_named_modules
 
@@ -322,7 +415,7 @@ def replace_with_compressed_tensors_fp8_linear(model, targets=None, ignore=None,
         if isinstance(module, nn.Linear):
             # This method already runs under a `torch.device("meta")` context manager,
             # so the new module is created on meta automatically.
-            new_module = CompressedTensorsFP8Linear(
+            new_module = linear_cls(
                 in_features=module.in_features,
                 out_features=module.out_features,
                 has_bias=module.bias is not None,

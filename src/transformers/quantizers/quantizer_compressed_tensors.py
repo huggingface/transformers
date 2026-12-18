@@ -35,6 +35,11 @@ def _is_fp8_scheme(scheme) -> bool:
     return weights is not None and weights.type == "float" and weights.num_bits == 8
 
 
+def _is_fp8_block_scheme(scheme) -> bool:
+    """Whether an FP8 scheme uses the block strategy, which the row-wise kernel cannot run."""
+    return _is_fp8_scheme(scheme) and scheme.weights.strategy == "block"
+
+
 def _is_mxfp4_scheme(scheme, default_format=None) -> bool:
     """Whether a compressed-tensors scheme is W4A4 MXFP4 (the only MXFP4 variant with a matmul kernel)."""
     activations = scheme.input_activations
@@ -54,6 +59,8 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
     With `use_optimized_inference=True`, FP8 checkpoints are kept in FP8 and their matmuls run through
     row-wise FP8 kernels (`torch.nn.functional.scaled_mm`) via `CompressedTensorsFP8Linear`, when FP8 matmul
     hardware is available (CUDA SM89+, XPU, or MPS with torch >= 2.15). This is opt-in and inference only.
+    FP8 layers quantized with the block strategy (`block_structure=[128, 128]`) run through block-wise
+    `scaled_mm` via `CompressedTensorsFP8BlockLinear` on CUDA SM90 (cuBLASLt >= 12.9) or XPU.
     Likewise, W4A4 MXFP4 layers run through block-scaled MXFP4 `scaled_mm` via `CompressedTensorsMXFP4Linear`
     on Intel XPU with native MXFP4 support (Xe3P+) and torch >= 2.15.
 
@@ -123,21 +130,46 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
         ct_config = deepcopy(self.compressor.quantization_config)
         if self.use_fp8_kernel:
-            from ..integrations.compressed_tensors import replace_with_compressed_tensors_fp8_linear
+            from ..integrations.compressed_tensors import (
+                CompressedTensorsFP8BlockLinear,
+                CompressedTensorsFP8Linear,
+                has_fp8_block_kernel,
+                replace_with_compressed_tensors_fp8_linear,
+            )
 
             # Quantization may only target a subset of the layers: each config group scopes
             # its scheme with `targets` (class names or `re:` regexes) minus `ignore`.
             fp8_groups = {name: group for name, group in ct_config.config_groups.items() if _is_fp8_scheme(group)}
+            block_groups = {name: group for name, group in fp8_groups.items() if _is_fp8_block_scheme(group)}
+            if block_groups and not (
+                has_fp8_block_kernel()
+                and all(list(group.weights.block_structure) == [128, 128] for group in block_groups.values())
+            ):
+                # These groups stay in `ct_config` and go through the regular compressed-tensors route.
+                logger.warning_once(
+                    "Ignoring `use_optimized_inference=True` for block-wise FP8 layers: the block-wise FP8 matmul "
+                    "kernel needs `block_structure=[128, 128]` and a CUDA GPU with compute capability 9.x (e.g. "
+                    "H100) and CUDA >= 12.9 or an Intel XPU, with torch >= 2.10."
+                )
+                fp8_groups = {name: group for name, group in fp8_groups.items() if name not in block_groups}
+                block_groups = {}
             ct_config.config_groups = {
                 name: group for name, group in ct_config.config_groups.items() if name not in fp8_groups
             }
             self.modules_to_not_convert = self.get_modules_to_not_convert(model, None, model._keep_in_fp32_modules)
-            replace_with_compressed_tensors_fp8_linear(
-                model,
-                targets=[target for group in fp8_groups.values() for target in group.targets],
-                ignore=ct_config.ignore,
-                modules_to_not_convert=self.modules_to_not_convert,
-            )
+            rowwise_groups = {name: group for name, group in fp8_groups.items() if name not in block_groups}
+            for groups, linear_cls in (
+                (rowwise_groups, CompressedTensorsFP8Linear),
+                (block_groups, CompressedTensorsFP8BlockLinear),
+            ):
+                if groups:
+                    replace_with_compressed_tensors_fp8_linear(
+                        model,
+                        targets=[target for group in groups.values() for target in group.targets],
+                        ignore=ct_config.ignore,
+                        modules_to_not_convert=self.modules_to_not_convert,
+                        linear_cls=linear_cls,
+                    )
         if self.use_mxfp4_kernel:
             from ..integrations.compressed_tensors import replace_with_compressed_tensors_mxfp4_linear
 
