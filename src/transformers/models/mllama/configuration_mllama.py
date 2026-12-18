@@ -118,6 +118,21 @@ class MllamaTextConfig(PreTrainedConfig):
     ```"""
 
     model_type = "mllama_text_model"
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.cross_attn.q_proj": "colwise",
+        "layers.*.cross_attn.k_proj": "colwise",
+        "layers.*.cross_attn.v_proj": "colwise",
+        "layers.*.cross_attn.q_norm": "replicated_with_grad_allreduce",
+        "layers.*.cross_attn.k_norm": "replicated_with_grad_allreduce",
+        "layers.*.cross_attn.o_proj": "rowwise",
+        "layers.*.mlp.gate_proj": "colwise",
+        "layers.*.mlp.up_proj": "colwise",
+        "layers.*.mlp.down_proj": "rowwise",
+    }
     base_config_key = "text_config"
     default_theta = 500000.0
 

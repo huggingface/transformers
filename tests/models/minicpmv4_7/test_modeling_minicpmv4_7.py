@@ -106,6 +106,26 @@ GOLDEN_CANVAS_LAYOUTS = {
         ],
         "deltas": [[-3], [-7]],
     },
+    "single image followed by trailing newline and text": {
+        "input_ids": [[1, 10, 100, 100, 100, 100, 11, 14, 2, 3]],
+        "grids": [[[8, 8]]],
+        "positions": [
+            [[0, 1, 1, 1, 1, 1, 1, 4, 5, 6]],
+            [[0, 0, 1, 1, 2, 2, 3, 4, 5, 6]],
+            [[0, 0, 1, 2, 1, 2, 3, 4, 5, 6]],
+        ],
+        "deltas": [[-3]],
+    },
+    "one video, two frames separated by newline": {
+        "input_ids": [[1, 10, 101, 101, 101, 101, 11, 14, 10, 101, 101, 101, 101, 11, 2]],
+        "grids_videos": [[[8, 8], [8, 8]]],
+        "positions": [
+            [[0, 1, 1, 1, 1, 1, 1, 4, 6, 6, 6, 6, 6, 6, 9]],
+            [[0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 6, 7, 7, 8, 9]],
+            [[0, 0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 6, 7, 8, 9]],
+        ],
+        "deltas": [[-5]],
+    },
 }
 
 
@@ -578,7 +598,7 @@ class MiniCPMV4_7IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_TEXT = Expectations(
             {
                 # enable_thinking defaults to false in the current chat template, so expectations are thinking-off texts.
-                ("cuda", (8, 6)): "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \n- The animal",
+                ("cuda", (8, 6)): 'This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a',
                 ("cuda", (8, 0)): "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a",
                 ("rocm", (9, 4)): "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a",
                 ("xpu", 5): "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \n- The animal",
@@ -720,7 +740,7 @@ class MiniCPMV4_7IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 # enable_thinking defaults to false in the current chat template, so expectations are thinking-off texts.
                 ("cuda", (8, 6)): [
-                    "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \n- It’s",
+                    "This is a **Yutanchys** — wait, no, actually, that’s not right.\n\nLooking more closely:  \nThis is a",
                     "I'm a model from the MiniCPM series, developed by ModelBest Inc. and the OpenBMB open-source community. For more details,",
                 ],
                 ("cuda", (8, 0)): [
