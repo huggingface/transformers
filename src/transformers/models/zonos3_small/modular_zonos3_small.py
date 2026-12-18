@@ -159,6 +159,7 @@ class Zonos3SmallConfig(Zonos3MiniConfig):
 
     condition_bucket_counts = AttributeError()
     speaker_encoder_config = AttributeError()
+    speaker_token_id = AttributeError()
 
     def validate_architecture(self):
         # the text head predicts every id but the audio token, the last one
