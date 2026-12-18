@@ -1,9 +1,8 @@
 import os
 import unittest
 
-from PIL import Image
-
 from transformers import CZURDocModel
+from transformers.image_utils import load_image
 from transformers.testing_utils import require_torch, slow
 
 from ...test_modeling_common import ModelTesterMixin
@@ -11,9 +10,6 @@ from ...test_processing_common import url_to_local_path
 
 
 class CZURDocModelTester:
-    main_input_name = "pixel_values"
-    has_attentions = False
-    test_resize_embeddings = False
     batch_size = 2
     is_training = False
 
@@ -51,6 +47,20 @@ class CZURDocModelTest(ModelTesterMixin, unittest.TestCase):
     """Standard model-test entry point; end-to-end Hub coverage is below."""
 
     all_model_classes = (CZURDocModel,)
+    has_attentions = False
+    test_resize_embeddings = False
+
+    @unittest.skip(reason="CzurDoc does not expose intermediate hidden states")
+    def test_hidden_states_output(self):
+        pass
+
+    @unittest.skip(reason="CzurDoc does not expose intermediate hidden states")
+    def test_retain_grad_hidden_states_attentions(self):
+        pass
+
+    @unittest.skip(reason="CzurDoc does not expose token embeddings")
+    def test_model_get_set_embeddings(self):
+        pass
 
     def setUp(self):
         self.model_tester = CZURDocModelTester(self)
@@ -67,7 +77,7 @@ class CZURDocHubIntegrationTest(unittest.TestCase):
             "https://raw.githubusercontent.com/CZUR-Developer/czur_doc/"
             "32cc6c9468ce8712035685e2c4362b3ab16f2c7e/data/document.jpg"
         )
-        image = Image.open(image_path).convert("RGB")
+        image = load_image(image_path)
         outputs = model.predict(image, on_no_document="error")
         self.assertEqual(outputs.document_corners[0].shape, (4, 2))
         self.assertEqual(outputs.crop_metadata[0]["crop_status"], "detected")

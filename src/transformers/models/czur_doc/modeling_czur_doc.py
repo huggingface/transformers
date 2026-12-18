@@ -22,6 +22,7 @@ from safetensors.torch import load_file
 from timm.layers import DropPath
 from torchvision.ops import nms
 
+from ... import initialization as init
 from ...modeling_utils import PreTrainedModel
 from ...utils import ModelOutput, can_return_tuple
 from .configuration_czur_doc import CZURDocConfig
@@ -1203,6 +1204,7 @@ class CZURDocModel(PreTrainedModel):
 
     config_class = CZURDocConfig
     base_model_prefix = "czur_doc"
+    main_input_name = "pixel_values"
 
     def __init__(self, config):
         super().__init__(config)
@@ -1220,6 +1222,20 @@ class CZURDocModel(PreTrainedModel):
         # checkpoints so loading under the meta device preserves their values.
         self.geometry._non_persistent_buffers_set.clear()
         self.post_init()
+
+    def _init_weights(self, module):
+        super()._init_weights(module)
+        if isinstance(module, ConvNeXtV2TinyUNetDewarpModel):
+            identity = module.identity_pix_128
+            axis = torch.arange(module.uv_size, device=identity.device, dtype=identity.dtype)
+            y, x = torch.meshgrid(axis, axis, indexing="ij")
+            init.copy_(identity, torch.stack((x, y), dim=-1).unsqueeze(0))
+            for name, values in (
+                ("input_mean", (0.485, 0.456, 0.406)),
+                ("input_std", (0.229, 0.224, 0.225)),
+            ):
+                buf = getattr(module, name)
+                init.copy_(buf, torch.tensor(values, device=buf.device, dtype=buf.dtype).view(1, 3, 1, 1))
 
     @can_return_tuple
     def forward(self, pixel_values, **kwargs):
@@ -1292,7 +1308,7 @@ class CZURDocModel(PreTrainedModel):
         for metadata, confidence in zip(inputs["crop_metadata"], detection_scores):
             if confidence is not None:
                 metadata["confidence"] = confidence
-        geometry_outputs = self.forward(inputs["pixel_values"].to(self.device))
+        geometry_outputs = self.forward(inputs["pixel_values"].to(self.device), return_dict=True)
         metadata = inputs["crop_metadata"]
         images_out = None
         if return_images:
