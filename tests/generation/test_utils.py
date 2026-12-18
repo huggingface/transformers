@@ -4378,6 +4378,52 @@ class GenerationIntegrationTests(unittest.TestCase):
             model.generate(input_ids)
             self.assertEqual(len(warning_list), 0)
 
+    def test_no_length_conflict_warning_from_model_defaults(self):
+        model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
+        model.generation_config.max_length = 100
+        model.generation_config.min_length = 40
+        input_ids = torch.tensor([[1, 2, 3]], device=torch_device)
+        input_length = input_ids.shape[1]
+
+        logger = logging.get_logger("transformers.generation.utils")
+
+        # Lengths set only in the model's generation config don't conflict with the user's `max/min_new_tokens`
+        with CaptureLogger(logger) as cl:
+            out_1 = model.generate(
+                input_ids, max_new_tokens=5, min_new_tokens=2, eos_token_id=None, forced_eos_token_id=None
+            )
+            out_2 = model.generate(
+                input_ids,
+                generation_config=GenerationConfig(max_new_tokens=5, min_new_tokens=2),
+                eos_token_id=None,
+                forced_eos_token_id=None,
+            )
+        self.assertNotIn("Both `max_new_tokens` (=5) and `max_length`", cl.out)
+        self.assertNotIn("Both `min_new_tokens` (=2) and `min_length`", cl.out)
+        self.assertTrue(2 <= out_1.shape[-1] - input_length <= 5)
+        self.assertTrue(2 <= out_2.shape[-1] - input_length <= 5)
+
+        # Lengths set by the user do, even if they equal the model's
+        for max_length, min_length in [(50, 20), (100, 40)]:
+            with CaptureLogger(logger) as cl:
+                out_conflict = model.generate(
+                    input_ids, max_new_tokens=5, max_length=max_length, min_new_tokens=2, min_length=min_length
+                )
+            self.assertIn(f"Both `max_new_tokens` (=5) and `max_length`(={max_length})", cl.out)
+            self.assertIn(f"Both `min_new_tokens` (=2) and `min_length`(={min_length})", cl.out)
+            self.assertTrue(2 <= out_conflict.shape[-1] - input_length <= 5)
+
+        # Same when the model sets `max/min_new_tokens` and the user sets `max/min_length`
+        model.generation_config.max_length = None
+        model.generation_config.min_length = None
+        model.generation_config.max_new_tokens = 5
+        model.generation_config.min_new_tokens = 2
+        with CaptureLogger(logger) as cl:
+            out_3 = model.generate(input_ids, max_length=50, min_length=20)
+        self.assertIn("Both `max_new_tokens` (=5) and `max_length`(=50)", cl.out)
+        self.assertIn("Both `min_new_tokens` (=2) and `min_length`(=20)", cl.out)
+        self.assertTrue(2 <= out_3.shape[-1] - input_length <= 5)
+
     def test_length_warning_assisted_generation(self):
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
         assistant = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
