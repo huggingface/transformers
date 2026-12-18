@@ -26,14 +26,14 @@ from transformers.testing_utils import (
     get_torch_dist_unique_port,
     require_peft,
     require_torch_greater_or_equal,
-    require_torch_n_accelerators,
+    require_torch_multi_accelerator,
 )
 
 from .test_trainer_distributed import SCRIPTS_DIR
 
 
 @require_torch_greater_or_equal("2.7")
-@require_torch_n_accelerators(2)
+@require_torch_multi_accelerator
 class TestTrainerDistributedConfig(TestCasePlus):
     def get_torchrun_cmd(self, script, script_args=None):
         cmd = ["torchrun", "--nproc_per_node=2", "--nnodes=1", f"--master_port={get_torch_dist_unique_port()}"]

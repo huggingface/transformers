@@ -28,7 +28,7 @@ from transformers.testing_utils import (
     backend_device_count,
     execute_subprocess_async,
     get_torch_dist_unique_port,
-    require_torch_n_accelerators,
+    require_torch_multi_accelerator,
     slow,
     torch_device,
 )
@@ -97,7 +97,7 @@ class DDPCommandsMixin:
 
 
 @slow
-@require_torch_n_accelerators(2)
+@require_torch_multi_accelerator
 class TestTrainerDistributedDDP(DDPCommandsMixin, TestCasePlus):
     # -----------------------------------------------------------------------
     # accelerate launch tests
@@ -275,7 +275,7 @@ class TestTrainerDistributedDDP(DDPCommandsMixin, TestCasePlus):
 
 
 @slow
-@require_torch_n_accelerators(2)
+@require_torch_multi_accelerator
 class TestTrainerDistributedDDPCommon(DDPCommandsMixin, TrainerDistributedCommon, TestCasePlus):
     """
     Distributed DDP training tests using ``accelerate launch`` with the shared

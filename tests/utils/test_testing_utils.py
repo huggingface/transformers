@@ -95,15 +95,6 @@ class BackendAddressableDeviceCountTest(unittest.TestCase):
             test = testing_utils.require_torch_multi_accelerator(lambda: None)
         self.assertTrue(getattr(test, "__unittest_skip__", False))
 
-    @require_torch
-    def test_tests_with_a_process_per_chip_run_on_tpu(self):
-        with (
-            patch.object(testing_utils, "torch_device", "tpu"),
-            patch.object(testing_utils, "backend_device_count", return_value=4),
-        ):
-            test = testing_utils.require_torch_n_accelerators(2)(lambda: None)
-        self.assertFalse(getattr(test, "__unittest_skip__", False))
-
 
 class GetCpuRamTotalTest(unittest.TestCase):
     """

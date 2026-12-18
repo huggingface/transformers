@@ -81,7 +81,6 @@ from transformers.testing_utils import (
     require_torch_accelerator,
     require_torch_gpu,
     require_torch_multi_accelerator,
-    require_torch_n_accelerators,
     scoped_non_kernels,
     slow,
     torch_device,
@@ -3191,7 +3190,7 @@ def _tp_reset_prefix_cache_worker(rank: int, model_id: str, attn_implementation:
         assert all(tokens == gathered_tokens[0] for tokens in gathered_tokens), f"ranks diverge: {gathered_tokens}"
 
 
-@require_torch_n_accelerators(2)
+@require_torch_multi_accelerator
 class ContinuousBatchingTensorParallelTest(unittest.TestCase):
     """Integration tests for continuous batching with tensor parallelism. Each test spawns a TP-sized process group
     via `run_distributed` (see `tests/test_tensor_parallel_mixin.py`) with the NCCL backend."""

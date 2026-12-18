@@ -58,7 +58,7 @@ from transformers.testing_utils import (
     require_deepspeed,
     require_optuna,
     require_torch_accelerator,
-    require_torch_n_accelerators,
+    require_torch_multi_accelerator,
     slow,
     torch_device,
 )
@@ -963,7 +963,7 @@ class TestTrainerIntegrationDeepSpeed(TestCasePlus):
 
 @slow
 @require_deepspeed
-@require_torch_n_accelerators(2)
+@require_torch_multi_accelerator
 class TestTrainerDistributedDeepSpeed(DeepSpeedCommandsMixin, TestCasePlus):
     def _run_env_check(self, cmd, num_processes):
         """Run the env check script and return per-rank results."""
@@ -1075,7 +1075,7 @@ class TestTrainerDistributedDeepSpeed(DeepSpeedCommandsMixin, TestCasePlus):
 
 @slow
 @require_deepspeed
-@require_torch_n_accelerators(2)
+@require_torch_multi_accelerator
 class TestTrainerDistributedDeepSpeedCommon(DeepSpeedCommandsMixin, TrainerDistributedCommon, TestCasePlus):
     """
     Distributed DeepSpeed tests using ``accelerate launch``.

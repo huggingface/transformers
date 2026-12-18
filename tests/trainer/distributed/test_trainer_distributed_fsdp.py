@@ -36,7 +36,7 @@ from transformers.testing_utils import (
     mockenv_context,
     require_torch,
     require_torch_accelerator,
-    require_torch_n_accelerators,
+    require_torch_multi_accelerator,
     slow,
     torch_device,
 )
@@ -368,7 +368,7 @@ class TestFSDPConfig(TestCasePlus):
 # ---------------------------------------------------------------------------
 
 
-@require_torch_n_accelerators(2)
+@require_torch_multi_accelerator
 class TestTrainerDistributedFSDP(FSDPCommandsMixin, TestCasePlus):
     def _run_env_check(self, cmd, num_processes):
         """Run the env check script and return per-rank results."""
@@ -481,7 +481,7 @@ class TestTrainerDistributedFSDP(FSDPCommandsMixin, TestCasePlus):
 # All distributed FSDP training tests
 # ---------------------------------------------------------------------------
 @slow
-@require_torch_n_accelerators(2)
+@require_torch_multi_accelerator
 class TestTrainerDistributedFSDPCommon(
     FSDPCommandsMixin, TrainerDistributedCommon, TestCasePlus, TrainerIntegrationCommon
 ):

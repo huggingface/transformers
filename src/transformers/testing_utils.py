@@ -969,8 +969,7 @@ def require_torch_multi_accelerator(test_case):
     multi_accelerator: $ pytest -sv ./tests -k "multi_accelerator"
 
     The accelerators have to be usable from the test process itself, so these tests are always skipped on TPU, where
-    a process can use only one chip. Tests that start one process per accelerator, such as `torchrun` launches, should
-    use `require_torch_n_accelerators(2)` instead.
+    a process can use only one chip.
     """
     if not is_torch_available():
         return unittest.skip(reason="test requires PyTorch")(test_case)
