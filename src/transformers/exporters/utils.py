@@ -73,7 +73,7 @@ if is_torch_available():
                 return False
 
     from .. import masking_utils
-    from ..cache_utils import DynamicSlidingWindowLayer
+    from ..cache_utils import Cache, DynamicSlidingWindowLayer, EncoderDecoderCache
     from ..modeling_utils import PreTrainedModel
     from ..vision_utils import (
         get_vision_attention_seqlens,
@@ -574,9 +574,12 @@ def prepare_for_export(
 def tensorize_sliding_window_lengths(inputs: Mapping[str, Any]) -> None:
     """Turn the `cumulative_length` of every `DynamicSlidingWindowLayer` in `inputs` into a 0-d tensor, in place, so an
     exported graph carries it instead of baking it in (see `_patch_sliding_window_layer`)."""
-    for value in inputs.values():
-        cache = getattr(value, "self_attention_cache", value)
-        for layer in getattr(cache, "layers", ()):
+    for cache in inputs.values():
+        if isinstance(cache, EncoderDecoderCache):
+            cache = cache.self_attention_cache
+        if not isinstance(cache, Cache):
+            continue
+        for layer in cache.layers:
             if isinstance(layer, DynamicSlidingWindowLayer) and layer.is_initialized:
                 if isinstance(layer.cumulative_length, int):
                     layer.cumulative_length = torch.tensor(layer.cumulative_length, device=layer.keys.device)

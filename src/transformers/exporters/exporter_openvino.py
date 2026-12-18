@@ -50,7 +50,6 @@ from typing import Any
 
 from ..utils import logging
 from ..utils.import_utils import is_openvino_available, is_openvino_greater_or_equal, is_torch_available
-from . import exporter_dynamo
 from .configs import ExportFormat, OpenVINOConfig
 from .exporter_dynamo import DynamoExporter, is_cache_object
 from .metadata import ExportMetadata, record_output_structure
@@ -64,7 +63,6 @@ from .utils import (
     get_leaf_tensors,
     module_device,
     module_dtype,
-    patch_attribute,
     patch_model_outputs,
     quantize_converted_model,
     register_fx_node_fix,
@@ -134,9 +132,6 @@ class OpenVINOExporter(DynamoExporter):
         # From here on the inputs match the graph's dtypes: calibration and the state folding read them too.
         with (
             apply_patches("openvino"),
-            patch_attribute(exporter_dynamo, "_BOUND_SLIDING_WINDOW_CACHES", lambda _: False)
-            if config.stateful
-            else contextlib.nullcontext(),
             patch_16bit_model(model, sample_inputs) as sample_inputs,
             patch_model_outputs(model) as (inputs_names, outputs_names, traced_outputs),
         ):
@@ -493,6 +488,29 @@ def _find_state_pairs(ov_model: openvino.Model, sample_inputs: MutableMapping[st
     return pairs
 
 
+def _keep_sliding_window_states_whole(ov_model: openvino.Model, pairs: dict[str, str]) -> None:
+    """Return each sliding-window cache whole, instead of cut to the window.
+
+    The CPU plugin fuses a cache into SDPA only when the cache `Concat` feeds its state directly
+    (https://github.com/openvinotoolkit/openvino/issues/41300). Attention already reads the whole `Concat`, and the mask
+    takes the cached length from the state, so outputs are unchanged and sliding states grow like full ones.
+    """
+    for output_name in pairs.values():
+        cut = ov_model.output(output_name).get_node().input_value(0)
+        if (
+            cut.get_node().get_type_name() != "Gather"
+            or cut.get_node().input_value(0).get_node().get_type_name() != "Concat"
+        ):
+            continue
+        whole = cut.get_node().input_value(0)
+        whole.get_tensor().add_names(cut.get_names())
+        cut.get_tensor().set_names(set())
+        for target in list(cut.get_target_inputs()):
+            if target.get_node().get_type_name() == "Result":
+                target.replace_source_output(whole)
+    ov_model.validate_nodes_and_infer_types()
+
+
 def _fuse_state_reorder(ov_model: openvino.Model, state_input_names: list[str]) -> None:
     """Insert a ``beam_idx`` parameter and a batch-dim ``Gather`` in front of every state input.
 
@@ -735,6 +753,7 @@ def _make_stateful(
         return
 
     _align_state_pair_types(ov_model, pairs)
+    _keep_sliding_window_states_whole(ov_model, pairs)
     _fuse_state_reorder(ov_model, list(pairs))
     apply_make_stateful_transformation(ov_model, pairs)
     _build_state_initializers(ov_model, init_dims)

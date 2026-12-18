@@ -240,27 +240,24 @@ def _patch_sliding_window_layer(original):
     return {"update": _sliding_window_update, "get_mask_sizes": _sliding_window_get_mask_sizes}[original.__name__]
 
 
-# Stateful OpenVINO turns it off: the CPU plugin fuses a cache into SDPA only when its update is a plain concat
-_BOUND_SLIDING_WINDOW_CACHES = True
-
-
 def _sliding_window_update(self, key_states, value_states, *args, **kwargs):
     if not self.is_initialized:
         self.lazy_initialization(key_states, value_states)
         self.cumulative_length = torch.zeros((), dtype=torch.long, device=key_states.device)
+
     self.cumulative_length = self.cumulative_length + key_states.shape[-2]
     keys = torch.cat([self.keys, key_states], dim=-2)
     values = torch.cat([self.values, value_states], dim=-2)
+
     length = keys.shape[-2]
-    if not _BOUND_SLIDING_WINDOW_CACHES:
-        self.keys, self.values = keys, values
-    elif isinstance(length, torch.SymInt):
+    if isinstance(length, torch.SymInt):
         # Slicing or `narrow` would make torch.export specialize on the length, `index_select` keeps it symbolic
         kept = torch.sym_min(length, self.sliding_window - 1)
         index = torch.arange(kept, device=keys.device) + (length - kept)
         self.keys, self.values = keys.index_select(-2, index), values.index_select(-2, index)
     else:
         self.keys, self.values = keys[:, :, -self.sliding_window + 1 :], values[:, :, -self.sliding_window + 1 :]
+
     return keys, values
 
 
