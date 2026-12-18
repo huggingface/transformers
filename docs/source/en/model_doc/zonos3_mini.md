@@ -324,7 +324,7 @@ conversations = [
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": "The first sentence."}
+                {"type": "text", "text": "The weather is lovely today, so let's go for a walk in the park."}
             ],
         }
     ],
