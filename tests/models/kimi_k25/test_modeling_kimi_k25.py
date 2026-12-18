@@ -15,6 +15,7 @@
 
 import unittest
 
+import pytest
 from parameterized import parameterized
 
 from transformers import (
@@ -162,6 +163,17 @@ class Kimi_K25ModelTest(VLMModelTest, unittest.TestCase):
     @unittest.skip(reason="SDPA can't dispatch on flash due to unsupported head dims on LM backbone")
     def test_sdpa_can_dispatch_on_flash(self):
         pass
+
+    @pytest.mark.torch_compile_test
+    def test_vision_tower_no_repeat_interleave_graph_break(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Kimi_K25Model(config).to(torch_device).eval()
+        with torch.no_grad():
+            explanation = torch._dynamo.explain(model.vision_tower)(
+                inputs_dict["pixel_values"], grid_thw=inputs_dict["image_grid_thw"]
+            )
+        frames = [b.user_stack[-1].name for b in explanation.break_reasons]
+        self.assertNotIn("get_vision_interpolation_indices_and_weights", frames)
 
 
 @slow

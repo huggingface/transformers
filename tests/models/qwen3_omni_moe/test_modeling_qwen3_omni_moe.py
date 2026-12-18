@@ -690,6 +690,17 @@ class Qwen3OmniMoeThinkerForConditionalGenerationModelTest(
         with self.assertRaises(AttributeError):
             _ = config.use_sliding_window
 
+    @pytest.mark.torch_compile_test
+    def test_vision_tower_no_repeat_interleave_graph_break(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Qwen3OmniMoeThinkerModel(config).to(torch_device).eval()
+        with torch.no_grad():
+            explanation = torch._dynamo.explain(model.visual)(
+                inputs_dict["pixel_values"], grid_thw=inputs_dict["image_grid_thw"]
+            )
+        frames = [b.user_stack[-1].name for b in explanation.break_reasons]
+        self.assertNotIn("get_vision_interpolation_indices_and_weights", frames)
+
 
 @require_torch
 @require_librosa
