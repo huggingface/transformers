@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 from huggingface_hub import split_torch_state_dict_into_shards
@@ -246,48 +247,36 @@ def write_sharded_state_dict(
     # Wait for the main rank to finish removing stale shards before any rank writes.
     _distributed_barrier()
     with torch.no_grad():
-        for round in range(0, len(files), world_size):
-            round_files = files[round : round + world_size]
-            max_number_of_groups = max(len(input_groups_by_file[filename]) for filename in round_files)
-
-            # Each rank will populate this dict with the weights that are in its file.
+        for round_start in range(0, len(files), world_size):
+            round_files = files[round_start : round_start + world_size]
+            owned_file = round_files[rank] if rank < len(round_files) else None
+            round_groups = [input_groups_by_file[filename] for filename in round_files]
             state_dict_to_save = {}
-            for k in range(max_number_of_groups):
-                owned_groups = []
-                # All ranks participate in these gathers in the same order.
-                for owner_rank, filename in enumerate(round_files):
-                    if k >= len(input_groups_by_file[filename]):
-                        # This file is completely handled, we can skip.
-                        continue
 
-                    # Retrieve the k-th group for this file.
-                    input_group_names = input_groups_by_file[filename][k]
-
-                    gathered_inputs_group = {}
-                    for name in input_group_names:
+            # Gather one group per file in lockstep, skipping files that have run out of groups.
+            for step in zip_longest(*round_groups, fillvalue=()):
+                gathered_inputs = {}
+                for owner_rank, input_names in enumerate(step):
+                    for name in input_names:
                         tensor = state_dict[name]
                         tensor = tensor.full_tensor() if is_dtensor(tensor) else tensor
                         if owner_rank == rank:
-                            gathered_inputs_group[name] = tensor.detach()
+                            gathered_inputs[name] = tensor.detach()
                         del tensor
 
-                    if owner_rank == rank:
-                        owned_groups.append((filename, gathered_inputs_group))
-
                 # Defer the blocking CPU copies until after the gathers so the owners can copy concurrently.
-                for filename, gathered_inputs_group in owned_groups:
-                    [(_, outputs_group)] = _apply_reverse_weight_conversions(
-                        model, gathered_inputs_group, plan.reverse_weight_conversions
+                if gathered_inputs:
+                    [(_, outputs)] = _apply_reverse_weight_conversions(
+                        model, gathered_inputs, plan.reverse_weight_conversions
                     )
-                    for name, tensor in outputs_group.items():
-                        # No every output weight in the group is necessarily in the file,
-                        # we only keep the ones that are.
-                        if weight_map[name] == filename:
+                    # A conversion can produce weights for more than one file.
+                    for name, tensor in outputs.items():
+                        if weight_map[name] == owned_file:
                             state_dict_to_save[name] = tensor.contiguous().cpu()
-                    del gathered_inputs_group, outputs_group
+                    del gathered_inputs, outputs
 
-            if rank < len(round_files):
-                safe_save_file(state_dict_to_save, os.path.join(save_directory, round_files[rank]), metadata=metadata)
+            if owned_file is not None:
+                safe_save_file(state_dict_to_save, os.path.join(save_directory, owned_file), metadata=metadata)
             del state_dict_to_save
 
         # Wait until all ranks have finished.
