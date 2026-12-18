@@ -47,6 +47,7 @@ from ..higgs_audio_v2.modeling_higgs_audio_v2 import HiggsAudioV2Embeddings
 from ..llama.modeling_llama import LlamaRMSNorm, apply_rotary_pos_emb, eager_attention_forward
 from ..olmo_hybrid.modeling_olmo_hybrid import OlmoHybridRotaryEmbedding
 from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeExperts, Qwen2MoeMLP
+from ..qwen3.modeling_qwen3 import Qwen3Attention
 from ..qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 from ..qwen3_next.modeling_qwen3_next import Qwen3NextPreTrainedModel
 from ..resnet.modeling_resnet import ResNetShortCut
@@ -477,25 +478,13 @@ class Zonos3MiniGatedDeltaNet(Qwen3_5GatedDeltaNet):
     pass
 
 
-class Zonos3MiniAttention(nn.Module):
+class Zonos3MiniAttention(Qwen3Attention):
     """Gated attention with unweighted query/key norms and a learned per-head temperature."""
 
     def __init__(self, config: Zonos3MiniConfig, layer_idx: int):
-        super().__init__()
-        self.config = config
-        self.layer_idx = layer_idx
-        self.head_dim = config.head_dim
-        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
-        self.scaling = self.head_dim**-0.5
-        self.attention_dropout = config.attention_dropout
-        self.is_causal = True
-
-        query_size = config.num_attention_heads * self.head_dim
-        key_value_size = config.num_key_value_heads * self.head_dim
-        self.q_proj = nn.Linear(config.hidden_size, query_size, bias=config.attention_bias)
-        self.k_proj = nn.Linear(config.hidden_size, key_value_size, bias=config.attention_bias)
-        self.v_proj = nn.Linear(config.hidden_size, key_value_size, bias=config.attention_bias)
-        self.o_proj = nn.Linear(query_size, config.hidden_size, bias=config.attention_bias)
+        super().__init__(config, layer_idx)
+        del self.sliding_window
+        del self.layer_type
         self.q_norm = Zonos3MiniUnweightedRMSNorm(config.qk_norm_eps)
         self.k_norm = Zonos3MiniUnweightedRMSNorm(config.qk_norm_eps)
         self.g_proj = nn.Linear(config.hidden_size, config.num_attention_heads, bias=False)
