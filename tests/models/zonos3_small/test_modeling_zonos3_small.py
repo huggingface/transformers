@@ -19,8 +19,9 @@ from pathlib import Path
 
 import pytest
 from huggingface_hub import hf_hub_download
+from parameterized import parameterized
 
-from transformers import Zonos3SmallConfig, is_torch_available
+from transformers import Zonos3SmallAudioEncoderConfig, Zonos3SmallConfig, is_torch_available
 from transformers.testing_utils import (
     require_torch,
     require_torch_accelerator,
@@ -33,13 +34,13 @@ from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ModelTesterMixin
+from ...test_modeling_common import TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 
 
 if is_torch_available():
     import torch
 
-    from transformers import Zonos3SmallForConditionalGeneration, Zonos3SmallModel
+    from transformers import Zonos3SmallAudioEncoder, Zonos3SmallForConditionalGeneration, Zonos3SmallModel
 
 
 class Zonos3SmallModelTester:
@@ -90,11 +91,15 @@ class Zonos3SmallModelTester:
             bos_token_id=2,
             # a new block of attention residuals every 2 layers
             attention_residual_block_size=4,
-            audio_latent_size=self.audio_latent_size,
             audio_latents_per_token=4,
-            audio_encoder_hidden_size=32,
-            audio_encoder_intermediate_size=64,
-            audio_encoder_num_layers=1,
+            audio_config={
+                "audio_latent_size": self.audio_latent_size,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "max_position_embeddings": 64,
+            },
             max_position_embeddings=64,
         )
 
@@ -455,6 +460,60 @@ class Zonos3SmallForConditionalGenerationTest(ModelTesterMixin, GenerationTester
 
 
 FIXTURES_PATH = Path(__file__).parent.parent.parent / "fixtures/zonos3_small/expected_results.json"
+
+
+class Zonos3SmallAudioEncoderTester:
+    def __init__(self, parent, batch_size=2, num_frames=6):
+        self.parent = parent
+        self.batch_size = batch_size
+        self.num_frames = num_frames
+        self.seq_length = num_frames
+        self.hidden_size = 32
+        self.num_hidden_layers = 2
+        self.num_attention_heads = 2
+        self.is_training = False
+
+    def get_config(self):
+        config = Zonos3SmallModelTester(self.parent).get_config().audio_config
+        config.num_hidden_layers = self.num_hidden_layers
+        return config
+
+    def prepare_config_and_inputs_for_common(self):
+        config = self.get_config()
+        audio_latents = floats_tensor([self.batch_size, self.num_frames, config.audio_latent_size])
+        audio_latents_mask = torch.ones(self.batch_size, self.num_frames, dtype=torch.bool, device=torch_device)
+        return config, {"audio_latents": audio_latents, "audio_latents_mask": audio_latents_mask}
+
+
+@require_torch
+class Zonos3SmallAudioEncoderTest(ModelTesterMixin, unittest.TestCase):
+    all_model_classes = (Zonos3SmallAudioEncoder,) if is_torch_available() else ()
+    test_resize_embeddings = False
+
+    def setUp(self):
+        self.model_tester = Zonos3SmallAudioEncoderTester(self)
+        self.config_tester = ConfigTester(
+            self,
+            config_class=Zonos3SmallAudioEncoderConfig,
+            has_text_modality=False,
+            common_properties=["hidden_size", "num_attention_heads"],
+        )
+
+    def test_config(self):
+        self.config_tester.run_common_tests()
+
+    @unittest.skip(reason="no input embeddings (codec latents in)")
+    def test_model_get_set_embeddings(self):
+        pass
+
+    @unittest.skip(reason="no experts: the modeling file's are the decoder's")
+    def test_moe_models_record_router_logits(self):
+        pass
+
+    @parameterized.expand(TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION)
+    @unittest.skip(reason="no experts: the modeling file's are the decoder's")
+    def test_eager_matches_batched_and_grouped_inference(self, name, dtype):
+        pass
 
 
 @slow

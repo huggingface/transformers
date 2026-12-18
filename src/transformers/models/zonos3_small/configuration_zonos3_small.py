@@ -20,10 +20,58 @@
 
 from huggingface_hub.dataclasses import strict
 
-from ...configuration_utils import PreTrainedConfig
+from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 from ...utils.type_validators import interval, positive_int_field
+
+
+@auto_docstring(checkpoint="Zyphra/ZONOS3-Small")
+@strict
+class Zonos3SmallAudioEncoderConfig(PreTrainedConfig):
+    r"""
+    audio_latent_size (`int`, *optional*, defaults to 1024):
+        Size of the codec latent frames of the context audio.
+    qk_norm_eps (`float`, *optional*, defaults to 1e-06):
+        Epsilon of the (unweighted) query and key norms of the attention layers.
+
+    Example:
+
+    ```python
+    >>> from transformers import Zonos3SmallAudioEncoder, Zonos3SmallAudioEncoderConfig
+
+    >>> configuration = Zonos3SmallAudioEncoderConfig()
+    >>> model = Zonos3SmallAudioEncoder(configuration)
+    ```
+    """
+
+    model_type = "zonos3_small_audio_encoder"
+    base_config_key = "audio_config"
+
+    audio_latent_size: int = positive_int_field(default=1024)
+    hidden_size: int = positive_int_field(default=1024)
+    intermediate_size: int = positive_int_field(default=2816)
+    num_hidden_layers: int = positive_int_field(default=16)
+    num_attention_heads: int = positive_int_field(default=8)
+    hidden_act: str = "silu"
+    max_position_embeddings: int = 16384
+    rms_norm_eps: float = 1e-5
+    qk_norm_eps: float = interval(min=0.0)(default=1e-6)
+    rope_parameters: RopeParameters | dict | None = None
+    attention_dropout: float | int = 0.0
+    initializer_range: float = 0.02
+
+    def __post_init__(self, **kwargs):
+        if self.rope_parameters is None:
+            self.rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
+        super().__post_init__(**kwargs)
+
+    def validate_architecture(self):
+        if self.hidden_size % self.num_attention_heads != 0:
+            raise ValueError(
+                f"`hidden_size` ({self.hidden_size}) must be a multiple of `num_attention_heads` "
+                f"({self.num_attention_heads})."
+            )
 
 
 @auto_docstring(checkpoint="Zyphra/ZONOS3-Small")
@@ -73,16 +121,10 @@ class Zonos3SmallConfig(PreTrainedConfig):
         Number of codebooks of a frame that are embedded as input; all `num_codebooks` are predicted.
     attention_residual_block_size (`int`, *optional*, defaults to 8):
         Number of sublayer outputs (two per layer) summed into one source of the attention residuals.
-    audio_latent_size (`int`, *optional*, defaults to 1024):
-        Size of the codec latent frames of the context audio.
     audio_latents_per_token (`int`, *optional*, defaults to 8):
         Most latent frames one context-audio token holds: the stride of a clip (`audio_latents_stride`) is at most this.
-    audio_encoder_hidden_size (`int`, *optional*, defaults to 1024):
-        Hidden size of the audio encoder (its head size is `head_dim`).
-    audio_encoder_num_layers (`int`, *optional*, defaults to 16):
-        Number of layers of the audio encoder.
-    audio_encoder_intermediate_size (`int`, *optional*, defaults to 2816):
-        Size of the feed-forward of the audio encoder layers.
+    audio_config (`Union[dict, Zonos3SmallAudioEncoderConfig]`, *optional*):
+        The configuration of the audio encoder, which encodes the codec latent frames of the context audio.
     text_loss_weight (`float`, *optional*, defaults to 12.0):
         Weight of each text target in the training loss, relative to an audio code.
     semantic_codebook_loss_weight (`float`, *optional*, defaults to 3.0):
@@ -99,6 +141,7 @@ class Zonos3SmallConfig(PreTrainedConfig):
     """
 
     model_type = "zonos3_small"
+    sub_configs_defaults = {"audio_config": SubConfigSpec(config_class=Zonos3SmallAudioEncoderConfig)}
 
     vocab_size: int = 41089
     hidden_size: int = 2560
@@ -142,11 +185,8 @@ class Zonos3SmallConfig(PreTrainedConfig):
     context_audio_token_id: int = interval(min=0)(default=41087)
     context_codebooks: int = positive_int_field(default=2)
     attention_residual_block_size: int = positive_int_field(default=8)
-    audio_latent_size: int = positive_int_field(default=1024)
     audio_latents_per_token: int = positive_int_field(default=8)
-    audio_encoder_hidden_size: int = positive_int_field(default=1024)
-    audio_encoder_num_layers: int = positive_int_field(default=16)
-    audio_encoder_intermediate_size: int = positive_int_field(default=2816)
+    audio_config: dict | PreTrainedConfig | None = None
     text_loss_weight: float = interval(min=0.0)(default=12.0)
     semantic_codebook_loss_weight: float = interval(min=0.0)(default=3.0)
 
@@ -172,11 +212,12 @@ class Zonos3SmallConfig(PreTrainedConfig):
             raise ValueError(
                 f"`audio_token_id` must be the last id, {self.vocab_size - 1}, got {self.audio_token_id}."
             )
-        if self.audio_encoder_hidden_size % self.head_dim != 0:
+        audio_head_dim = self.audio_config.hidden_size // self.audio_config.num_attention_heads
+        if audio_head_dim != self.head_dim:
             raise ValueError(
-                f"`audio_encoder_hidden_size` ({self.audio_encoder_hidden_size}) must be a multiple of `head_dim` "
-                f"({self.head_dim}): the audio encoder's heads have the decoder's head size."
+                f"The audio encoder's heads must have the decoder's head size, `head_dim` ({self.head_dim}): got "
+                f"{audio_head_dim}."
             )
 
 
-__all__ = ["Zonos3SmallConfig"]
+__all__ = ["Zonos3SmallAudioEncoderConfig", "Zonos3SmallConfig"]

@@ -457,7 +457,7 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertLessEqual(processor.tts_audio_latents_stride, config.audio_latents_per_token)
         self.assertEqual(codec_config.num_codebooks, config.num_codebooks)
         self.assertEqual(codec_config.codebook_size, config.codebook_size)
-        self.assertEqual(codec_config.latent_size, config.audio_latent_size)
+        self.assertEqual(codec_config.latent_size, config.audio_config.audio_latent_size)
         self.assertEqual(processor.feature_extractor.sampling_rate, codec_config.sampling_rate)
         for token in [*control_tokens, processor.audio_token, processor.context_audio_token]:
             self.assertEqual(len(tokenizer.encode(token, add_special_tokens=False)), 1, token)

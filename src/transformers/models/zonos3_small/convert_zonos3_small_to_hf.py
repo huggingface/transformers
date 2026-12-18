@@ -32,9 +32,6 @@ CONFIG_RENAMES = {
     "block_attnres_block_size": "attention_residual_block_size",
     "text_pad_token_id": "audio_token_id",
     "refcomp_x": "audio_latents_per_token",
-    "refcomp_latent_dim": "audio_latent_size",
-    "refcomp_enc_dim": "audio_encoder_hidden_size",
-    "refcomp_enc_layers": "audio_encoder_num_layers",
 }
 
 # config fields of the original layout the model does not read, with the only value it supports
@@ -82,10 +79,18 @@ def convert_config(input_dir: str, tokenizer) -> dict:
     if original["refcomp_enc_head_dim"] != original["head_dim"]:
         raise ValueError("Expected `refcomp_enc_head_dim == head_dim`.")
     added = {new: original[old] for old, new in CONFIG_RENAMES.items()}
-    # 0 means the original's derived size: 2.75 * the hidden size, rounded up to a multiple of 64
-    added["audio_encoder_intermediate_size"] = original["refcomp_enc_ffn"] or 64 * math.ceil(
-        2.75 * original["refcomp_enc_dim"] / 64
-    )
+    added["audio_config"] = {
+        "model_type": "zonos3_small_audio_encoder",
+        "audio_latent_size": original["refcomp_latent_dim"],
+        "hidden_size": original["refcomp_enc_dim"],
+        # 0 means the original's derived size: 2.75 * the hidden size, rounded up to a multiple of 64
+        "intermediate_size": original["refcomp_enc_ffn"] or 64 * math.ceil(2.75 * original["refcomp_enc_dim"] / 64),
+        "num_hidden_layers": original["refcomp_enc_layers"],
+        "num_attention_heads": original["refcomp_enc_dim"] // original["refcomp_enc_head_dim"],
+        "hidden_act": original["hidden_act"],
+        "rms_norm_eps": original["rms_norm_eps"],
+        "qk_norm_eps": original["qk_norm_eps"],
+    }
     added["audio_stream_eos_id"] = original["audio_eos_token_id"]
     added["audio_stream_bos_id"] = original["audio_pad_token_id"]
     added["audio_start_token_id"] = tokenizer.convert_tokens_to_ids("⟨audio⟩")

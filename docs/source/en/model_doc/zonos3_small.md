@@ -276,6 +276,10 @@ processor.save_audio(audio, "output_sound.wav")
 
 [[autodoc]] Zonos3SmallConfig
 
+## Zonos3SmallAudioEncoderConfig
+
+[[autodoc]] Zonos3SmallAudioEncoderConfig
+
 ## Zonos3SmallProcessor
 
 [[autodoc]] Zonos3SmallProcessor
@@ -290,6 +294,11 @@ processor.save_audio(audio, "output_sound.wav")
 ## Zonos3SmallPreTrainedModel
 
 [[autodoc]] Zonos3SmallPreTrainedModel
+
+## Zonos3SmallAudioEncoder
+
+[[autodoc]] Zonos3SmallAudioEncoder
+    - forward
 
 ## Zonos3SmallModel
 
