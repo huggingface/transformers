@@ -76,9 +76,10 @@ class Dinov2Embeddings(BeitEmbeddings):
 
         num_patches = embeddings.shape[1] - 1
         num_positions = self.position_embeddings.shape[1] - 1
+        offset = self.config.interpolate_offset
 
-        # always interpolate when tracing to ensure the exported model works for dynamic input shapes
-        if not torch.jit.is_tracing() and num_patches == num_positions and height == width:
+        # The default interpolates when tracing to preserve dynamic shapes. Offset traces are already fixed-size.
+        if (offset or not torch.jit.is_tracing()) and num_patches == num_positions and height == width:
             return self.position_embeddings
 
         class_pos_embed = self.position_embeddings[:, :1]
@@ -91,11 +92,27 @@ class Dinov2Embeddings(BeitEmbeddings):
         sqrt_num_positions = torch_int(num_positions**0.5)
         patch_pos_embed = patch_pos_embed.reshape(1, sqrt_num_positions, sqrt_num_positions, dim)
         patch_pos_embed = patch_pos_embed.permute(0, 3, 1, 2)
+
+        size = (new_height, new_width)
+        scale_factor = None
+        if offset:
+            if not 0.0 < offset < 1.0:
+                raise ValueError("interpolate_offset must be in the range [0, 1).")
+            # Match the reference's sampling coordinates, not just the output shape.
+            scale_height = (new_height + offset) / sqrt_num_positions
+            scale_width = (new_width + offset) / sqrt_num_positions
+            if torch.jit.is_tracing():
+                # Interpolate expects Python floats for scale factors in a TorchScript trace.
+                scale_height, scale_width = float(scale_height), float(scale_width)
+            scale_factor = (scale_height, scale_width)
+            size = None
+
         # interpolate in float32; bicubic resampling in half precision shifts the embeddings
         target_dtype = patch_pos_embed.dtype
         patch_pos_embed = nn.functional.interpolate(
             patch_pos_embed.to(torch.float32),
-            size=(new_height, new_width),
+            size=size,
+            scale_factor=scale_factor,
             mode="bicubic",
             align_corners=False,
         ).to(dtype=target_dtype)
