@@ -43,7 +43,7 @@ class Ovis2_5ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # The saved num_frames=8 also applies when num_frames is None or omitted.
         return [
             {"num_frames": 3, "fps": None, "expected_dim": 0, "output_length": 3 * 884},
-            {"num_frames": None, "fps": 10, "expected_dim": 0, "output_length": 8 * 884},
+            {"num_frames": None, "fps": 10, "expected_dim": 0, "output_length": 3 * 884},
             {"do_sample_frames": False, "fps": 10, "expected_dim": 0, "output_length": 11 * 884},
             {"do_sample_frames": False, "expected_dim": 0, "output_length": 11 * 884},
             {"expected_dim": 0, "output_length": 8 * 884},

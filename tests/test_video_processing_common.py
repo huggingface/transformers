@@ -337,8 +337,6 @@ class VideoProcessingTestMixin:
         for video_processing_class in self.video_processor_list:
             video_processing = video_processing_class(**self.video_processor_dict)
 
-            prev_num_frames = self.video_processor_tester.num_frames
-            self.video_processor_tester.num_frames = 8
             video_inputs = self.video_processor_tester.prepare_video_inputs(
                 equal_resolution=False,
                 return_tensors="torch",
@@ -346,11 +344,16 @@ class VideoProcessingTestMixin:
 
             # Force set sampling to False. No sampling is expected even when `num_frames` exists
             video_processing.do_sample_frames = False
+            video_processing.num_frames = 8
+            input_num_frames = video_inputs[0].shape[0]
+
+            # If dummy videos are 3 frames, the test will pass no matter what. Change your dummy input prepare fn
+            self.assertNotEqual(input_num_frames, 3)
 
             encoded_videos = video_processing(video_inputs[0], return_tensors="pt", num_frames=3)[self.input_name]
             encoded_videos_batched = video_processing(video_inputs, return_tensors="pt", num_frames=3)[self.input_name]
-            self.assertEqual(encoded_videos.shape[1], 8)
-            self.assertEqual(encoded_videos_batched.shape[1], 8)
+            self.assertEqual(encoded_videos.shape[1], input_num_frames)
+            self.assertEqual(encoded_videos_batched.shape[1], input_num_frames)
 
             # Set sampling to True. Video frames should be sampled with `num_frames` in the output
             video_processing.do_sample_frames = True
@@ -362,26 +365,29 @@ class VideoProcessingTestMixin:
 
             # Sample with `fps` requires metadata to infer number of frames from total duration
             with self.assertRaises(ValueError):
-                metadata = VideoMetadata(**{"total_num_frames": 8})
+                metadata = VideoMetadata(**{"total_num_frames": input_num_frames})
                 video_processing.sample_frames(metadata=metadata, fps=3)
 
-            metadata = [[{"duration": 2.0, "total_num_frames": 8, "fps": 4}]]
+            metadata = [[{"duration": 2.0, "total_num_frames": input_num_frames, "fps": 4}]]
+            expected_num_frames = max(1, int(input_num_frames / 4 * 3))  # `total_frames / encoded_fps * requested_fps`
             batched_metadata = metadata * len(video_inputs)
+
             encoded_videos = video_processing(video_inputs[0], return_tensors="pt", fps=3, video_metadata=metadata)[
                 self.input_name
             ]
             encoded_videos_batched = video_processing(
                 video_inputs, return_tensors="pt", fps=3, video_metadata=batched_metadata
             )[self.input_name]
-            self.assertEqual(encoded_videos.shape[1], 6)
-            self.assertEqual(encoded_videos_batched.shape[1], 6)
+            self.assertEqual(encoded_videos.shape[1], expected_num_frames)
+            self.assertEqual(encoded_videos_batched.shape[1], expected_num_frames)
 
             # The same as above but uses a `VideoMetadata` object in the input
-            metadata = [[VideoMetadata(duration=2.0, total_num_frames=8, fps=4)]]
+            metadata = [[VideoMetadata(duration=2.0, total_num_frames=input_num_frames, fps=4)]]
             batched_metadata = metadata * len(video_inputs)
             encoded_videos = video_processing(video_inputs[0], return_tensors="pt", fps=3, video_metadata=metadata)[
                 self.input_name
             ]
+            self.assertEqual(encoded_videos.shape[1], expected_num_frames)
 
             # We should raise error when asked to sample more frames than there are in input video
             with self.assertRaises(ValueError):
@@ -389,9 +395,6 @@ class VideoProcessingTestMixin:
                 encoded_videos_batched = video_processing(video_inputs, return_tensors="pt", num_frames=10)[
                     self.input_name
                 ]
-
-            # Assign back the actual num frames in tester
-            self.video_processor_tester.num_frames = prev_num_frames
 
     def test_nested_input(self):
         """Tests that the processor can work with nested list where each video is a list of arrays"""
