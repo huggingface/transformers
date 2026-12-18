@@ -23,8 +23,6 @@ from ...utils import auto_docstring
 
 @auto_docstring
 class MistralContrastiveProcessor(ProcessorMixin):
-    text_kwargs = {"padding": True}
-
     def __init__(self, image_processor=None, tokenizer=None, video_processor=None):
         super().__init__(image_processor, tokenizer, video_processor)
 

@@ -44,11 +44,11 @@ from .configuration_mistral_contrastive import MistralContrastiveConfig, Mistral
 class MistralContrastiveOutput(ModelOutput):
     r"""
     logits_per_image (`torch.FloatTensor` of shape `(image_batch_size, text_batch_size)`, *optional*):
-        The scaled dot product scores between `image_embeds` and `text_embeds`.
+        Image-to-text scores: the scaled similarity of each image with each text.
     logits_per_text (`torch.FloatTensor` of shape `(text_batch_size, image_batch_size)`, *optional*):
-        The scaled dot product scores between `text_embeds` and `image_embeds`.
+        Text-to-image scores: the transpose of `logits_per_image`. Text-to-video scores are `logits_per_video.T`.
     logits_per_video (`torch.FloatTensor` of shape `(video_batch_size, text_batch_size)`, *optional*):
-        The scaled dot product scores between `video_embeds` and `text_embeds`.
+        Video-to-text scores: the scaled similarity of each video with each text.
     text_embeds (`torch.FloatTensor` of shape `(batch_size, projection_dim)`, *optional*):
         The L2-normalized text embeddings.
     image_embeds (`torch.FloatTensor` of shape `(batch_size, projection_dim)`, *optional*):
@@ -57,7 +57,7 @@ class MistralContrastiveOutput(ModelOutput):
         The L2-normalized video embeddings.
     text_model_output (`BaseModelOutputWithPooling`, *optional*):
         The output of [`MistralContrastiveModel.get_text_features`].
-    vision_model_output (`BaseModelOutputWithPooling`, *optional*):
+    image_model_output (`BaseModelOutputWithPooling`, *optional*):
         The output of [`MistralContrastiveModel.get_image_features`].
     video_model_output (`BaseModelOutputWithPooling`, *optional*):
         The output of [`MistralContrastiveModel.get_video_features`].
@@ -70,12 +70,12 @@ class MistralContrastiveOutput(ModelOutput):
     image_embeds: torch.FloatTensor | None = None
     video_embeds: torch.FloatTensor | None = None
     text_model_output: BaseModelOutputWithPooling = None
-    vision_model_output: BaseModelOutputWithPooling = None
+    image_model_output: BaseModelOutputWithPooling = None
     video_model_output: BaseModelOutputWithPooling = None
 
     def to_tuple(self) -> tuple[Any]:
         return tuple(
-            v.to_tuple() if k in ["text_model_output", "vision_model_output", "video_model_output"] else v
+            v.to_tuple() if k in ["text_model_output", "image_model_output", "video_model_output"] else v
             for k, v in self.items()
         )
 
@@ -141,9 +141,9 @@ class MistralContrastivePatchMerger(nn.Module):
 
 class MistralContrastiveTemporalRotaryEmbedding(nn.Module):
     """
-    3D (time, height, width) rotary embedding of the video encoder. Like Qwen's mRoPE, the rotated half of each head is
-    split into time, height and width bands, but here each band has its own geometric frequencies `theta ** (-i / n)`,
-    with `n` the size of the band (22, 21 and 21 frequencies for heads of 128).
+    3D (time, height, width) rotary embedding of the video encoder, like the text mRoPE of Qwen2-VL: the rotary
+    frequencies are split into a time, a height and a width section (`mrope_section`). Unlike Qwen, each section has its
+    own geometric frequencies `theta ** (-i / n)`, with `n` the size of the section.
     """
 
     def __init__(self, config: MistralContrastiveTemporalConfig):
@@ -158,6 +158,7 @@ class MistralContrastiveTemporalRotaryEmbedding(nn.Module):
 
         self.inv_freq = nn.Buffer(inv_freq, persistent=False)
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
+        self.mrope_section = config.rope_parameters["mrope_section"]
 
     @staticmethod
     def compute_axial_rope_parameters(
@@ -173,19 +174,17 @@ class MistralContrastiveTemporalRotaryEmbedding(nn.Module):
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
         """
         base = config.rope_parameters["rope_theta"]
-        num_freqs = config.hidden_size // config.num_attention_heads // 2
-        band_sizes = (num_freqs - 2 * (num_freqs // 3), num_freqs // 3, num_freqs // 3)
-        inv_freq = torch.cat([base ** (-torch.arange(size, dtype=torch.float) / size) for size in band_sizes])
+        inv_freq = torch.cat(
+            [
+                base ** (-torch.arange(size, dtype=torch.float) / size)
+                for size in config.rope_parameters["mrope_section"]
+            ]
+        )
         return inv_freq, 1.0
 
     def forward(self, x, position_ids):
-        # position_ids: (seq_len, 3) with the time, height and width of each token, repeated over the frequency bands
-        num_freqs = self.inv_freq.shape[0]
-        band_sizes = torch.tensor(
-            [num_freqs - 2 * (num_freqs // 3), num_freqs // 3, num_freqs // 3], device=position_ids.device
-        )
-        positions = position_ids.float().repeat_interleave(band_sizes, dim=-1)
-        freqs = positions * self.inv_freq.to(device=x.device, dtype=torch.float)
+        # position_ids: (seq_len, 3) with the time, height and width of each token
+        freqs = position_ids.T[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = self.recomposition_frequencies(freqs.cos() * self.attention_scaling)
         sin = self.recomposition_frequencies(freqs.sin() * self.attention_scaling)
         return cos, sin
@@ -194,8 +193,9 @@ class MistralContrastiveTemporalRotaryEmbedding(nn.Module):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
         """
-        freq = freq.flatten(1)
-        return torch.cat([freq, freq], dim=-1)
+        # freq: (3, seq_len, num_freqs) for the three axes; each section takes the frequencies of its own axis
+        freq = torch.cat([m[i % 3] for i, m in enumerate(freq.split(self.mrope_section, dim=-1))], dim=-1)
+        return torch.cat((freq, freq), dim=-1)
 
 
 def eager_attention_forward(
@@ -278,7 +278,7 @@ class MistralContrastiveTemporalAttention(nn.Module):
         self.v_proj = nn.Linear(self.embed_dim, self.embed_dim)
         self.q_proj = nn.Linear(self.embed_dim, self.embed_dim)
         self.out_proj = nn.Linear(self.embed_dim, self.embed_dim)
-        self.num_key_value_groups = config.num_key_value_groups
+        self.num_key_value_groups = 1
 
     def forward(
         self,
@@ -441,10 +441,11 @@ class MistralContrastiveTemporalModel(MistralContrastivePreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutput:
         r"""
-        inputs_embeds (`torch.Tensor` of shape `(1, num_frames * grid_height * grid_width, hidden_size)`):
-            Merged patch tokens of all the frames of one clip, frame after frame, each frame in row-major order.
+        inputs_embeds (`torch.Tensor` of shape `(batch_size, num_frames * grid_height * grid_width, hidden_size)`):
+            Merged patch tokens of all the frames of clips of the same size, frame after frame, each frame in
+            row-major order.
         grid_thw (`torch.Tensor` of shape `(1, 3)`):
-            Number of frames, height and width of the merged patch grid of the clip.
+            Number of frames, height and width of the merged patch grid, shared by all the clips.
         """
         position_ids = get_vision_position_ids(grid_thw, spatial_merge_size=1, include_temporal=True)
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
@@ -609,7 +610,7 @@ class MistralContrastiveModel(MistralContrastivePreTrainedModel):
         >>> processor = AutoProcessor.from_pretrained("mistralai/mistral-multimodal-embed-1B")
 
         >>> image = load_image("http://images.cocodataset.org/val2017/000000039769.jpg")
-        >>> inputs = processor(text=["two cats on a couch", "a dog"], images=image, return_tensors="pt")
+        >>> inputs = processor(text=["two cats on a couch", "a dog"], images=image, padding=True, return_tensors="pt")
 
         >>> with torch.no_grad():
         ...     outputs = model(**inputs)
@@ -624,15 +625,17 @@ class MistralContrastiveModel(MistralContrastivePreTrainedModel):
                 return_dict=True,
                 **kwargs,
             )
+            # Embeddings are normalized and compared in float32 like in the original implementation, so that the scores
+            # of half-precision models stay accurate
             text_embeds = text_outputs.pooler_output.float()
             text_embeds = text_embeds / _get_vector_norm(text_embeds)
 
-        vision_outputs = image_embeds = None
+        image_outputs = image_embeds = None
         if pixel_values is not None:
-            vision_outputs = self.get_image_features(
+            image_outputs = self.get_image_features(
                 pixel_values=pixel_values, image_sizes=image_sizes, return_dict=True, **kwargs
             )
-            image_embeds = vision_outputs.pooler_output.float()
+            image_embeds = image_outputs.pooler_output.float()
             image_embeds = image_embeds / _get_vector_norm(image_embeds)
 
         video_outputs = video_embeds = None
@@ -646,8 +649,8 @@ class MistralContrastiveModel(MistralContrastivePreTrainedModel):
         logits_per_image = logits_per_text = logits_per_video = None
         logit_scale = self.logit_scale.float().exp()
         if text_embeds is not None and image_embeds is not None:
-            logits_per_text = logit_scale * (text_embeds @ image_embeds.t().to(text_embeds.device))
-            logits_per_image = logits_per_text.t()
+            logits_per_image = logit_scale * (image_embeds @ text_embeds.t().to(image_embeds.device))
+            logits_per_text = logits_per_image.t()
         if text_embeds is not None and video_embeds is not None:
             logits_per_video = logit_scale * (video_embeds @ text_embeds.t().to(video_embeds.device))
 
@@ -659,7 +662,7 @@ class MistralContrastiveModel(MistralContrastivePreTrainedModel):
             image_embeds=image_embeds,
             video_embeds=video_embeds,
             text_model_output=text_outputs,
-            vision_model_output=vision_outputs,
+            image_model_output=image_outputs,
             video_model_output=video_outputs,
         )
 
@@ -696,12 +699,15 @@ class MistralContrastiveModel(MistralContrastivePreTrainedModel):
         )
         grids = grids[::num_frames]
         tokens_per_video = merged.split((num_frames * grids.prod(dim=-1)).tolist())
-        # The video encoder attends over all the frames of one clip, so clips of different sizes run one by one
-        last_hidden_states = []
-        for tokens, grid in zip(tokens_per_video, grids):
+        # The video encoder attends over all the frames of one clip: clips of the same size run as one batch
+        last_hidden_states = [None] * len(tokens_per_video)
+        for grid in grids.unique(dim=0):
+            indices = (grids == grid).all(dim=-1).nonzero().flatten().tolist()
             grid_thw = torch.cat([grid.new_tensor([num_frames]), grid])[None]
-            temporal_outputs = self.temporal_encoder(tokens[None], grid_thw=grid_thw, return_dict=True, **kwargs)
-            last_hidden_states.append(self.contrastive_pre_norm(temporal_outputs.last_hidden_state[0]))
+            inputs_embeds = torch.stack([tokens_per_video[index] for index in indices])
+            temporal_outputs = self.temporal_encoder(inputs_embeds, grid_thw=grid_thw, return_dict=True, **kwargs)
+            for index, hidden_states in zip(indices, temporal_outputs.last_hidden_state):
+                last_hidden_states[index] = self.contrastive_pre_norm(hidden_states)
         pooled_output = torch.stack([hidden_states.amax(dim=0) for hidden_states in last_hidden_states])
         pooled_output = self.visual_projection(pooled_output)
         return BaseModelOutputWithPooling(last_hidden_state=torch.cat(last_hidden_states), pooler_output=pooled_output)

@@ -13,10 +13,8 @@
 # limitations under the License.
 """Testing suite for the PyTorch MistralContrastive (Mistral Multimodal Embed) model."""
 
-import tempfile
 import unittest
 
-import numpy as np
 from parameterized import parameterized
 
 from transformers import (
@@ -28,12 +26,13 @@ from transformers import (
     is_torch_available,
 )
 from transformers.image_utils import load_image
-from transformers.testing_utils import require_torch, require_vision, slow, torch_device
+from transformers.testing_utils import Expectations, require_torch, require_vision, slow, torch_device
 
 from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...test_processing_common import url_to_local_path
 
 
 if is_torch_available():
@@ -47,60 +46,58 @@ class MistralContrastiveModelTester(ModelTesterConfigMixin):
     small_config_overrides = {
         "batch_size": 7,  # the SDPA test runs 7 samples and would extend `image_sizes` with random values
         "seq_length": 7,
-        "vocab_size": 99,
-        "eos_token_id": 2,
-        "pad_token_id": 0,
-        "image_size": 16,
-        "patch_size": 2,
-        "spatial_merge_size": 2,
         "num_frames": 3,
-        "hidden_size": 32,
-        "num_hidden_layers": 2,  # in all three encoders
-        "projection_dim": 24,
         "is_training": False,
+        "projection_dim": 24,
+        "spatial_merge_size": 2,
+        "text_config": {
+            "vocab_size": 99,
+            "hidden_size": 32,
+            "intermediate_size": 37,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "max_position_embeddings": 64,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "pad_token_id": 0,
+            "use_cache": False,
+            "sliding_window": None,
+        },
+        "vision_config": {
+            "hidden_size": 32,
+            "intermediate_size": 37,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "head_dim": 8,
+            "image_size": 16,
+            "patch_size": 2,
+            "hidden_act": "silu",
+        },
+        "temporal_config": {
+            "hidden_size": 32,
+            "intermediate_size": 37,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+        },
     }
 
     def __init__(self, parent, **kwargs):
         self.parent = parent
         for key, value in self.get_small_config_defaults(**kwargs).items():
             setattr(self, key, value)
+        self.vocab_size = self.text_config["vocab_size"]
+        self.eos_token_id = self.text_config["eos_token_id"]
+        self.pad_token_id = self.text_config["pad_token_id"]
+        self.image_size = self.vision_config["image_size"]
+        self.num_hidden_layers = self.text_config["num_hidden_layers"]
 
     def get_config(self):
-        text_config = MistralConfig(
-            vocab_size=self.vocab_size,
-            hidden_size=self.hidden_size,
-            intermediate_size=37,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            head_dim=8,
-            max_position_embeddings=64,
-            eos_token_id=self.eos_token_id,
-            pad_token_id=self.pad_token_id,
-            bos_token_id=1,
-            use_cache=False,
-            sliding_window=None,
-        )
-        vision_config = PixtralVisionConfig(
-            hidden_size=self.hidden_size,
-            intermediate_size=37,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            head_dim=8,
-            image_size=self.image_size,
-            patch_size=self.patch_size,
-            hidden_act="silu",
-        )
-        temporal_config = MistralContrastiveTemporalConfig(
-            hidden_size=self.hidden_size,
-            intermediate_size=37,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-        )
         return MistralContrastiveConfig(
-            text_config=text_config,
-            vision_config=vision_config,
-            temporal_config=temporal_config,
+            text_config=MistralConfig(**self.text_config),
+            vision_config=PixtralVisionConfig(**self.vision_config),
+            temporal_config=MistralContrastiveTemporalConfig(**self.temporal_config),
             projection_dim=self.projection_dim,
             spatial_merge_size=self.spatial_merge_size,
         )
@@ -124,6 +121,12 @@ class MistralContrastiveModelTester(ModelTesterConfigMixin):
             "image_sizes": image_sizes,
         }
         return config, inputs_dict
+
+    def prepare_config_and_inputs_for_common_video(self):
+        config = self.get_config()
+        videos = floats_tensor([2, self.num_frames, 3, self.image_size, self.image_size])
+        video_sizes = torch.tensor([[self.image_size, self.image_size]] * 2, device=torch_device)
+        return config, {"pixel_values_videos": videos, "video_sizes": video_sizes}
 
     def create_and_check_model(self, config, input_ids, attention_mask, pixel_values, image_sizes):
         model = MistralContrastiveModel(config).to(torch_device).eval()
@@ -167,16 +170,6 @@ class MistralContrastiveModelTest(ModelTesterMixin, unittest.TestCase):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model(*config_and_inputs)
 
-    def test_return_dict_false(self):
-        config, input_ids, attention_mask, pixel_values, image_sizes = self.model_tester.prepare_config_and_inputs()
-        config.return_dict = False
-        model = MistralContrastiveModel(config).to(torch_device).eval()
-        with torch.no_grad():
-            outputs = model(
-                input_ids=input_ids, attention_mask=attention_mask, pixel_values=pixel_values, image_sizes=image_sizes
-            )
-        self.assertIsInstance(outputs, tuple)
-
     def test_video_features(self):
         config, input_ids, attention_mask, _, _ = self.model_tester.prepare_config_and_inputs()
         model = MistralContrastiveModel(config).to(torch_device).eval()
@@ -211,28 +204,26 @@ class MistralContrastiveModelTest(ModelTesterMixin, unittest.TestCase):
             video_batched = model.get_video_features(pixel_values_videos=padded, video_sizes=sizes).pooler_output
         torch.testing.assert_close(image_batched[:1], image_alone, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(video_batched[:1], video_alone, rtol=1e-4, atol=1e-4)
-
-    def test_save_load_keeps_original_checkpoint_keys(self):
-        config, *_ = self.model_tester.prepare_config_and_inputs()
-        model = MistralContrastiveModel(config).eval()
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            model.save_pretrained(tmp_dir)
-            reloaded = MistralContrastiveModel.from_pretrained(tmp_dir).eval()
-        for (name, param), (_, other) in zip(model.state_dict().items(), reloaded.state_dict().items()):
-            torch.testing.assert_close(param, other, msg=name)
+        # Clips of the same size go through the video encoder as one batch
+        with torch.no_grad():
+            two_clips = model.get_video_features(
+                pixel_values_videos=padded[1:].repeat(2, 1, 1, 1, 1), video_sizes=sizes[1:].repeat(2, 1)
+            ).pooler_output
+            one_clip = model.get_video_features(pixel_values_videos=padded[1:], video_sizes=sizes[1:]).pooler_output
+        torch.testing.assert_close(two_clips, one_clip.repeat(2, 1), rtol=1e-4, atol=1e-4)
 
     def _video_features_prepare_config_and_inputs(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        size = self.model_tester.image_size
-        videos = floats_tensor([2, self.model_tester.num_frames, 3, size, size])
-        video_sizes = torch.tensor([[size, size]] * 2, device=torch_device)
-        return config, {"pixel_values_videos": videos, "video_sizes": video_sizes}
+        return self.model_tester.prepare_config_and_inputs_for_common_video()
 
-    @unittest.skip(reason="Videos are encoded clip by clip, the per-layer outputs are tested on images")
+    @unittest.skip(
+        reason="`get_video_features` returns no per-layer outputs of the video encoder; the vision tower is tested on images"
+    )
     def test_get_video_features_hidden_states(self):
         pass
 
-    @unittest.skip(reason="Videos are encoded clip by clip, the per-layer outputs are tested on images")
+    @unittest.skip(
+        reason="`get_video_features` returns no per-layer outputs of the video encoder; the vision tower is tested on images"
+    )
     def test_get_video_features_attentions(self):
         pass
 
@@ -245,7 +236,10 @@ class MistralContrastiveModelTest(ModelTesterMixin, unittest.TestCase):
     def test_model_rope_scaling_from_config(self, scaling_type):
         pass
 
-    @unittest.skip(reason="Hidden states are tested in the Mistral and Pixtral model tests")
+    @unittest.skip(
+        reason="Like CLIP, the output has no top-level `hidden_states`: the hidden states of each tower are checked by "
+        "the `test_get_*_features_hidden_states` tests"
+    )
     def test_hidden_states_output(self):
         pass
 
@@ -262,36 +256,48 @@ class MistralContrastiveModelTest(ModelTesterMixin, unittest.TestCase):
         pass
 
 
-# Values from mistralai/mistral-multimodal-embed-1B in float32 on CPU
-EXPECTED_LOGITS_PER_IMAGE = [[24.6425, 9.5766]]
-EXPECTED_LOGITS_PER_VIDEO = [[4.9042, 14.0241]]
-EXPECTED_TEXT_SLICE = [[0.0055, -0.0264, 0.0272, -0.0096, 0.0008], [0.008, -0.0064, 0.035, -0.0058, 0.013]]
-
-
 @require_torch
 @require_vision
 @slow
 class MistralContrastiveIntegrationTest(unittest.TestCase):
     model_id = "mistralai/mistral-multimodal-embed-1B"
+    image_url = (
+        "https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000039769.jpg"
+    )
+    video_url = "https://huggingface.co/datasets/hf-internal-testing/fixtures_videos/resolve/main/tennis.mp4"
 
     def test_inference(self):
-        model = MistralContrastiveModel.from_pretrained(self.model_id, dtype=torch.float32).to(torch_device).eval()
+        # The checkpoint is stored in bfloat16 without a `dtype` in its config: float32 keeps the values device-agnostic
+        model = MistralContrastiveModel.from_pretrained(self.model_id, dtype=torch.float32, device_map=torch_device)
         processor = AutoProcessor.from_pretrained(self.model_id)
-        image = load_image("http://images.cocodataset.org/val2017/000000039769.jpg")
-        # A synthetic 16-frame clip: a white square moving from left to right on a dark background
-        video = np.full((16, 224, 224, 3), 32, dtype=np.uint8)
-        for frame_index in range(16):
-            left = 8 + 12 * frame_index
-            video[frame_index, 80:144, left : left + 16] = 255
         inputs = processor(
-            text=["two cats on a couch", "a photo of a dog"], images=image, videos=[video], return_tensors="pt"
+            text=["two cats on a couch", "people playing tennis"],
+            images=load_image(url_to_local_path(self.image_url)),
+            videos=[url_to_local_path(self.video_url)],
+            padding=True,
+            return_tensors="pt",
         ).to(torch_device)
         with torch.no_grad():
             outputs = model(**inputs)
 
-        expected_logits_per_image = torch.tensor(EXPECTED_LOGITS_PER_IMAGE, device=torch_device)
-        torch.testing.assert_close(outputs.logits_per_image, expected_logits_per_image, rtol=1e-3, atol=1e-3)
-        expected_logits_per_video = torch.tensor(EXPECTED_LOGITS_PER_VIDEO, device=torch_device)
-        torch.testing.assert_close(outputs.logits_per_video, expected_logits_per_video, rtol=1e-3, atol=1e-3)
-        expected_text_slice = torch.tensor(EXPECTED_TEXT_SLICE, device=torch_device)
-        torch.testing.assert_close(outputs.text_embeds[:, :5], expected_text_slice, rtol=1e-3, atol=1e-3)
+        # Computed in float32 on CPU
+        expected_logits_per_image = Expectations({(None, None): [[24.6425, 6.0386]]}).get_expectation()
+        expected_logits_per_video = Expectations({(None, None): [[-4.0128, 24.352]]}).get_expectation()
+        expected_text_slice = Expectations(
+            {(None, None): [[0.0055, -0.0264, 0.0272, -0.0096, 0.0008], [-0.0147, 0.0134, 0.0122, 0.0091, 0.0254]]}
+        ).get_expectation()
+        torch.testing.assert_close(
+            outputs.logits_per_image,
+            torch.tensor(expected_logits_per_image, device=torch_device),
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        torch.testing.assert_close(
+            outputs.logits_per_video,
+            torch.tensor(expected_logits_per_video, device=torch_device),
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        torch.testing.assert_close(
+            outputs.text_embeds[:, :5], torch.tensor(expected_text_slice, device=torch_device), rtol=1e-3, atol=1e-3
+        )

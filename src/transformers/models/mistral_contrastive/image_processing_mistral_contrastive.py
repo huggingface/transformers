@@ -19,7 +19,6 @@
 # limitations under the License.
 
 import torch
-from torchvision.transforms.v2 import functional as tvF
 
 from ...image_processing_backends import TorchvisionBackend
 from ...image_processing_utils import BatchFeature, get_size_dict
@@ -107,9 +106,9 @@ class MistralContrastiveImageProcessor(TorchvisionBackend):
             resample (`PILImageResampling | tvF.InterpolationMode | int | None`, *optional*):
                 Resampling filter to use when resizing the image.
         """
-        grid_unit = patch_size.height * self.spatial_merge_size
+        # `patch_size` is the merged patch here (see `_preprocess`): both output sides are multiples of it
         longest_edge = size.longest_edge or max(size.height, size.width)
-        height, width = get_keep_ratio_resize_size(image.shape[-2], image.shape[-1], longest_edge, grid_unit)
+        height, width = get_keep_ratio_resize_size(image.shape[-2], image.shape[-1], longest_edge, patch_size.height)
         return super().resize(image, size=SizeDict(height=height, width=width), resample=resample, **kwargs)
 
     def _pad_for_batching(
@@ -138,10 +137,10 @@ class MistralContrastiveImageProcessor(TorchvisionBackend):
 
     def _preprocess(
         self,
-        images: list["torch.Tensor"],
+        images: list[torch.Tensor],
         do_resize: bool,
         size: SizeDict,
-        resample: "PILImageResampling | tvF.InterpolationMode | int | None",
+        resample: PILImageResampling | int | None,
         do_center_crop: bool,
         crop_size: SizeDict,
         do_rescale: bool,
@@ -152,9 +151,16 @@ class MistralContrastiveImageProcessor(TorchvisionBackend):
         do_pad: bool,
         disable_grouping: bool | None,
         return_tensors: str | TensorType | None,
+        spatial_merge_size: int,
         patch_size: dict[str, int] | SizeDict | None = None,
         **kwargs,
     ) -> BatchFeature:
+        # Both output sides must be multiples of the merged patch, so it is used as the patch size of the resize
+        patch_size = get_size_dict(patch_size or self.patch_size, default_to_square=True)
+        patch_size = {
+            "height": patch_size["height"] * spatial_merge_size,
+            "width": patch_size["width"] * spatial_merge_size,
+        }
         patch_size = get_size_dict(patch_size or self.patch_size, default_to_square=True)
         patch_size_sd = SizeDict(**patch_size)
 

@@ -23,12 +23,12 @@ from torch import nn
 from ... import initialization as init
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...image_processing_backends import TorchvisionBackend
-from ...image_processing_utils import BatchFeature
+from ...image_processing_utils import BatchFeature, get_size_dict
 from ...image_utils import PILImageResampling, SizeDict
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import ImagesKwargs, ProcessorMixin, Unpack, VideosKwargs
-from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple
+from ...utils import ModelOutput, TensorType, TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.constants import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD
 from ...utils.output_capturing import capture_outputs
 from ...video_processing_utils import BaseVideoProcessor
@@ -91,11 +91,56 @@ class MistralContrastiveImageProcessor(PixtralImageProcessor):
         resample: PILImageResampling | int | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        grid_unit = patch_size.height * self.spatial_merge_size
+        # `patch_size` is the merged patch here (see `_preprocess`): both output sides are multiples of it
         longest_edge = size.longest_edge or max(size.height, size.width)
-        height, width = get_keep_ratio_resize_size(image.shape[-2], image.shape[-1], longest_edge, grid_unit)
+        height, width = get_keep_ratio_resize_size(image.shape[-2], image.shape[-1], longest_edge, patch_size.height)
         return TorchvisionBackend.resize(
             self, image, size=SizeDict(height=height, width=width), resample=resample, **kwargs
+        )
+
+    def _preprocess(
+        self,
+        images: list[torch.Tensor],
+        do_resize: bool,
+        size: SizeDict,
+        resample: PILImageResampling | int | None,
+        do_center_crop: bool,
+        crop_size: SizeDict,
+        do_rescale: bool,
+        rescale_factor: float,
+        do_normalize: bool,
+        image_mean: float | list[float] | None,
+        image_std: float | list[float] | None,
+        do_pad: bool,
+        disable_grouping: bool | None,
+        return_tensors: str | TensorType | None,
+        spatial_merge_size: int,
+        patch_size: dict[str, int] | SizeDict | None = None,
+        **kwargs,
+    ) -> BatchFeature:
+        # Both output sides must be multiples of the merged patch, so it is used as the patch size of the resize
+        patch_size = get_size_dict(patch_size or self.patch_size, default_to_square=True)
+        patch_size = {
+            "height": patch_size["height"] * spatial_merge_size,
+            "width": patch_size["width"] * spatial_merge_size,
+        }
+        return super()._preprocess(
+            images,
+            do_resize,
+            size,
+            resample,
+            do_center_crop,
+            crop_size,
+            do_rescale,
+            rescale_factor,
+            do_normalize,
+            image_mean,
+            image_std,
+            do_pad,
+            disable_grouping,
+            return_tensors,
+            patch_size=patch_size,
+            **kwargs,
         )
 
 
@@ -137,16 +182,15 @@ class MistralContrastiveVideoProcessor(BaseVideoProcessor):
 
     def resize(
         self,
-        image: torch.Tensor,
+        video: torch.Tensor,
         size: SizeDict,
+        grid_unit: int,
         resample: PILImageResampling | int | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        patch_size = self.patch_size["height"] if isinstance(self.patch_size, dict) else self.patch_size
-        grid_unit = patch_size * self.spatial_merge_size
         longest_edge = size.longest_edge or max(size.height, size.width)
-        height, width = get_keep_ratio_resize_size(image.shape[-2], image.shape[-1], longest_edge, grid_unit)
-        return super().resize(image, size=SizeDict(height=height, width=width), resample=resample, **kwargs)
+        height, width = get_keep_ratio_resize_size(video.shape[-2], video.shape[-1], longest_edge, grid_unit)
+        return super().resize(video, size=SizeDict(height=height, width=width), resample=resample, **kwargs)
 
     def sample_frames(self, metadata, num_frames=None, fps=None, **kwargs):
         # `num_frames` has a default (16 frames as in training), so an explicit `fps` must take precedence over it
@@ -154,8 +198,25 @@ class MistralContrastiveVideoProcessor(BaseVideoProcessor):
             return default_sample_indices_fn(metadata=metadata, fps=fps, **kwargs)
         return super().sample_frames(metadata, num_frames=num_frames, **kwargs)
 
-    def _preprocess(self, videos, do_pad: bool, return_tensors=None, **kwargs) -> BatchFeature:
-        pixel_values_videos = super()._preprocess(videos, **kwargs)["pixel_values_videos"]
+    def _preprocess(
+        self,
+        videos: list[torch.Tensor],
+        do_resize: bool,
+        size: SizeDict,
+        resample: PILImageResampling | int | None,
+        patch_size: dict[str, int] | int,
+        spatial_merge_size: int,
+        do_pad: bool,
+        return_tensors: str | TensorType | None = None,
+        **kwargs,
+    ) -> BatchFeature:
+        if do_resize:
+            # Both output sides are multiples of the merged patch
+            grid_unit = get_size_dict(patch_size, default_to_square=True)["height"] * spatial_merge_size
+            videos = [self.resize(video, size=size, grid_unit=grid_unit, resample=resample) for video in videos]
+        pixel_values_videos = super()._preprocess(videos, do_resize=False, size=size, resample=resample, **kwargs)[
+            "pixel_values_videos"
+        ]
         video_sizes = [tuple(video.shape[-2:]) for video in pixel_values_videos]
         if do_pad:
             pad_size = SizeDict(
@@ -169,8 +230,6 @@ class MistralContrastiveVideoProcessor(BaseVideoProcessor):
 
 @auto_docstring
 class MistralContrastiveProcessor(ProcessorMixin):
-    text_kwargs = {"padding": True}
-
     def __init__(self, image_processor=None, tokenizer=None, video_processor=None):
         super().__init__(image_processor, tokenizer, video_processor)
 
@@ -180,10 +239,8 @@ class MistralContrastiveProcessor(ProcessorMixin):
 class MistralContrastiveTemporalConfig(MLCDVisionConfig):
     r"""
     Configuration of the video encoder of Mistral Multimodal Embed: a small encoder over the merged patch tokens of all
-    the frames of a clip, with a 3D (time, height, width) rotary position embedding.
-
-    num_key_value_groups (`int`, *optional*, defaults to 1):
-        Number of key-value groups used in Attention.
+    the frames of a clip, with a 3D (time, height, width) rotary position embedding. `rope_parameters["mrope_section"]`
+    gives the number of rotary frequencies of the time, height and width axes.
 
     Example:
 
@@ -195,6 +252,7 @@ class MistralContrastiveTemporalConfig(MLCDVisionConfig):
 
     model_type = "mistral_contrastive_temporal"
     base_config_key = "temporal_config"
+    ignore_keys_at_rope_validation = {"mrope_section"}
 
     hidden_size: int = 1024
     intermediate_size: int = 4096
@@ -203,24 +261,32 @@ class MistralContrastiveTemporalConfig(MLCDVisionConfig):
     num_channels = AttributeError()
     image_size = AttributeError()
     patch_size = AttributeError()
+    num_key_value_groups = AttributeError()
+
+    def __post_init__(self, **kwargs):
+        if self.rope_parameters is None:
+            self.rope_parameters = {"rope_type": "axial", "rope_theta": kwargs.pop("rope_theta", 10000.0)}
+        self.rope_parameters = dict(self.rope_parameters)
+        num_freqs = self.hidden_size // self.num_attention_heads // 2
+        if "mrope_section" not in self.rope_parameters:
+            # Rotary frequencies of the time, height and width axes: 22, 21 and 21 for heads of 128
+            self.rope_parameters["mrope_section"] = [num_freqs - 2 * (num_freqs // 3), num_freqs // 3, num_freqs // 3]
+        if sum(self.rope_parameters["mrope_section"]) != num_freqs:
+            raise ValueError(
+                f"`mrope_section` {self.rope_parameters['mrope_section']} must add up to half the head dimension "
+                f"({num_freqs})."
+            )
+        PreTrainedConfig.__post_init__(self, **kwargs)
 
 
 @auto_docstring(checkpoint="mistralai/mistral-multimodal-embed-1B")
 @strict
 class MistralContrastiveConfig(PreTrainedConfig):
     r"""
-    text_config (`dict` or [`MistralConfig`], *optional*):
-        Configuration of the text tower, a Mistral decoder used as a causal encoder and pooled on the first EOS token.
-    vision_config (`dict` or [`PixtralVisionConfig`], *optional*):
-        Configuration of the vision tower, a Pixtral vision encoder working at native resolution.
     temporal_config (`dict` or [`MistralContrastiveTemporalConfig`], *optional*):
         Configuration of the video encoder that runs on top of the per-frame merged vision tokens.
-    projection_dim (`int`, *optional*, defaults to 1024):
-        Dimension of the shared text, image and video embedding space.
     spatial_merge_size (`int`, *optional*, defaults to 2):
         Side of the square of neighbouring patches merged into one token after the vision tower.
-    logit_scale_init_value (`float`, *optional*, defaults to 2.659260036932778):
-        Initial value of the logit scale parameter (in log space).
 
     Example:
 
@@ -276,11 +342,11 @@ class MistralContrastiveConfig(PreTrainedConfig):
 class MistralContrastiveOutput(ModelOutput):
     r"""
     logits_per_image (`torch.FloatTensor` of shape `(image_batch_size, text_batch_size)`, *optional*):
-        The scaled dot product scores between `image_embeds` and `text_embeds`.
+        Image-to-text scores: the scaled similarity of each image with each text.
     logits_per_text (`torch.FloatTensor` of shape `(text_batch_size, image_batch_size)`, *optional*):
-        The scaled dot product scores between `text_embeds` and `image_embeds`.
+        Text-to-image scores: the transpose of `logits_per_image`. Text-to-video scores are `logits_per_video.T`.
     logits_per_video (`torch.FloatTensor` of shape `(video_batch_size, text_batch_size)`, *optional*):
-        The scaled dot product scores between `video_embeds` and `text_embeds`.
+        Video-to-text scores: the scaled similarity of each video with each text.
     text_embeds (`torch.FloatTensor` of shape `(batch_size, projection_dim)`, *optional*):
         The L2-normalized text embeddings.
     image_embeds (`torch.FloatTensor` of shape `(batch_size, projection_dim)`, *optional*):
@@ -289,7 +355,7 @@ class MistralContrastiveOutput(ModelOutput):
         The L2-normalized video embeddings.
     text_model_output (`BaseModelOutputWithPooling`, *optional*):
         The output of [`MistralContrastiveModel.get_text_features`].
-    vision_model_output (`BaseModelOutputWithPooling`, *optional*):
+    image_model_output (`BaseModelOutputWithPooling`, *optional*):
         The output of [`MistralContrastiveModel.get_image_features`].
     video_model_output (`BaseModelOutputWithPooling`, *optional*):
         The output of [`MistralContrastiveModel.get_video_features`].
@@ -302,12 +368,12 @@ class MistralContrastiveOutput(ModelOutput):
     image_embeds: torch.FloatTensor | None = None
     video_embeds: torch.FloatTensor | None = None
     text_model_output: BaseModelOutputWithPooling = None
-    vision_model_output: BaseModelOutputWithPooling = None
+    image_model_output: BaseModelOutputWithPooling = None
     video_model_output: BaseModelOutputWithPooling = None
 
     def to_tuple(self) -> tuple[Any]:
         return tuple(
-            v.to_tuple() if k in ["text_model_output", "vision_model_output", "video_model_output"] else v
+            v.to_tuple() if k in ["text_model_output", "image_model_output", "video_model_output"] else v
             for k, v in self.items()
         )
 
@@ -322,40 +388,45 @@ class MistralContrastivePatchMerger(Mistral3PatchMerger):
 
 class MistralContrastiveTemporalRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
     """
-    3D (time, height, width) rotary embedding of the video encoder. Like Qwen's mRoPE, the rotated half of each head is
-    split into time, height and width bands, but here each band has its own geometric frequencies `theta ** (-i / n)`,
-    with `n` the size of the band (22, 21 and 21 frequencies for heads of 128).
+    3D (time, height, width) rotary embedding of the video encoder, like the text mRoPE of Qwen2-VL: the rotary
+    frequencies are split into a time, a height and a width section (`mrope_section`). Unlike Qwen, each section has its
+    own geometric frequencies `theta ** (-i / n)`, with `n` the size of the section.
     """
 
     def __init__(self, config: MistralContrastiveTemporalConfig):
         super().__init__(config)
+        self.mrope_section = config.rope_parameters["mrope_section"]
 
     @staticmethod
     def compute_axial_rope_parameters(
         config: MistralContrastiveTemporalConfig, **kwargs
     ) -> tuple[torch.Tensor, float]:
         base = config.rope_parameters["rope_theta"]
-        num_freqs = config.hidden_size // config.num_attention_heads // 2
-        band_sizes = (num_freqs - 2 * (num_freqs // 3), num_freqs // 3, num_freqs // 3)
-        inv_freq = torch.cat([base ** (-torch.arange(size, dtype=torch.float) / size) for size in band_sizes])
+        inv_freq = torch.cat(
+            [
+                base ** (-torch.arange(size, dtype=torch.float) / size)
+                for size in config.rope_parameters["mrope_section"]
+            ]
+        )
         return inv_freq, 1.0
 
     def forward(self, x, position_ids):
-        # position_ids: (seq_len, 3) with the time, height and width of each token, repeated over the frequency bands
-        num_freqs = self.inv_freq.shape[0]
-        band_sizes = torch.tensor(
-            [num_freqs - 2 * (num_freqs // 3), num_freqs // 3, num_freqs // 3], device=position_ids.device
-        )
-        positions = position_ids.float().repeat_interleave(band_sizes, dim=-1)
-        freqs = positions * self.inv_freq.to(device=x.device, dtype=torch.float)
+        # position_ids: (seq_len, 3) with the time, height and width of each token
+        freqs = position_ids.T[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = self.recomposition_frequencies(freqs.cos() * self.attention_scaling)
         sin = self.recomposition_frequencies(freqs.sin() * self.attention_scaling)
         return cos, sin
+
+    def recomposition_frequencies(self, freq):
+        # freq: (3, seq_len, num_freqs) for the three axes; each section takes the frequencies of its own axis
+        freq = torch.cat([m[i % 3] for i, m in enumerate(freq.split(self.mrope_section, dim=-1))], dim=-1)
+        return torch.cat((freq, freq), dim=-1)
 
 
 class MistralContrastiveTemporalAttention(MLCDAttention):
     def __init__(self, config: MistralContrastiveTemporalConfig):
         super().__init__(config)
+        self.num_key_value_groups = 1
 
 
 class MistralContrastiveTemporalMLP(MLCDMLP):
@@ -414,10 +485,11 @@ class MistralContrastiveTemporalModel(MistralContrastivePreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutput:
         r"""
-        inputs_embeds (`torch.Tensor` of shape `(1, num_frames * grid_height * grid_width, hidden_size)`):
-            Merged patch tokens of all the frames of one clip, frame after frame, each frame in row-major order.
+        inputs_embeds (`torch.Tensor` of shape `(batch_size, num_frames * grid_height * grid_width, hidden_size)`):
+            Merged patch tokens of all the frames of clips of the same size, frame after frame, each frame in
+            row-major order.
         grid_thw (`torch.Tensor` of shape `(1, 3)`):
-            Number of frames, height and width of the merged patch grid of the clip.
+            Number of frames, height and width of the merged patch grid, shared by all the clips.
         """
         position_ids = get_vision_position_ids(grid_thw, spatial_merge_size=1, include_temporal=True)
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
@@ -560,12 +632,15 @@ class MistralContrastiveModel(CLIPModel):
         )
         grids = grids[::num_frames]
         tokens_per_video = merged.split((num_frames * grids.prod(dim=-1)).tolist())
-        # The video encoder attends over all the frames of one clip, so clips of different sizes run one by one
-        last_hidden_states = []
-        for tokens, grid in zip(tokens_per_video, grids):
+        # The video encoder attends over all the frames of one clip: clips of the same size run as one batch
+        last_hidden_states = [None] * len(tokens_per_video)
+        for grid in grids.unique(dim=0):
+            indices = (grids == grid).all(dim=-1).nonzero().flatten().tolist()
             grid_thw = torch.cat([grid.new_tensor([num_frames]), grid])[None]
-            temporal_outputs = self.temporal_encoder(tokens[None], grid_thw=grid_thw, return_dict=True, **kwargs)
-            last_hidden_states.append(self.contrastive_pre_norm(temporal_outputs.last_hidden_state[0]))
+            inputs_embeds = torch.stack([tokens_per_video[index] for index in indices])
+            temporal_outputs = self.temporal_encoder(inputs_embeds, grid_thw=grid_thw, return_dict=True, **kwargs)
+            for index, hidden_states in zip(indices, temporal_outputs.last_hidden_state):
+                last_hidden_states[index] = self.contrastive_pre_norm(hidden_states)
         pooled_output = torch.stack([hidden_states.amax(dim=0) for hidden_states in last_hidden_states])
         pooled_output = self.visual_projection(pooled_output)
         return BaseModelOutputWithPooling(last_hidden_state=torch.cat(last_hidden_states), pooler_output=pooled_output)
@@ -602,7 +677,7 @@ class MistralContrastiveModel(CLIPModel):
         >>> processor = AutoProcessor.from_pretrained("mistralai/mistral-multimodal-embed-1B")
 
         >>> image = load_image("http://images.cocodataset.org/val2017/000000039769.jpg")
-        >>> inputs = processor(text=["two cats on a couch", "a dog"], images=image, return_tensors="pt")
+        >>> inputs = processor(text=["two cats on a couch", "a dog"], images=image, padding=True, return_tensors="pt")
 
         >>> with torch.no_grad():
         ...     outputs = model(**inputs)
@@ -617,15 +692,17 @@ class MistralContrastiveModel(CLIPModel):
                 return_dict=True,
                 **kwargs,
             )
+            # Embeddings are normalized and compared in float32 like in the original implementation, so that the scores
+            # of half-precision models stay accurate
             text_embeds = text_outputs.pooler_output.float()
             text_embeds = text_embeds / _get_vector_norm(text_embeds)
 
-        vision_outputs = image_embeds = None
+        image_outputs = image_embeds = None
         if pixel_values is not None:
-            vision_outputs = self.get_image_features(
+            image_outputs = self.get_image_features(
                 pixel_values=pixel_values, image_sizes=image_sizes, return_dict=True, **kwargs
             )
-            image_embeds = vision_outputs.pooler_output.float()
+            image_embeds = image_outputs.pooler_output.float()
             image_embeds = image_embeds / _get_vector_norm(image_embeds)
 
         video_outputs = video_embeds = None
@@ -639,8 +716,8 @@ class MistralContrastiveModel(CLIPModel):
         logits_per_image = logits_per_text = logits_per_video = None
         logit_scale = self.logit_scale.float().exp()
         if text_embeds is not None and image_embeds is not None:
-            logits_per_text = logit_scale * (text_embeds @ image_embeds.t().to(text_embeds.device))
-            logits_per_image = logits_per_text.t()
+            logits_per_image = logit_scale * (image_embeds @ text_embeds.t().to(image_embeds.device))
+            logits_per_text = logits_per_image.t()
         if text_embeds is not None and video_embeds is not None:
             logits_per_video = logit_scale * (video_embeds @ text_embeds.t().to(video_embeds.device))
 
@@ -652,7 +729,7 @@ class MistralContrastiveModel(CLIPModel):
             image_embeds=image_embeds,
             video_embeds=video_embeds,
             text_model_output=text_outputs,
-            vision_model_output=vision_outputs,
+            image_model_output=image_outputs,
             video_model_output=video_outputs,
         )
 

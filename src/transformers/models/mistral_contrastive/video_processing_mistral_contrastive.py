@@ -20,10 +20,10 @@
 
 import torch
 
-from ...image_processing_utils import BatchFeature
+from ...image_processing_utils import BatchFeature, get_size_dict
 from ...image_utils import PILImageResampling, SizeDict
 from ...processing_utils import VideosKwargs
-from ...utils import auto_docstring
+from ...utils import TensorType, auto_docstring
 from ...utils.constants import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD
 from ...video_processing_utils import BaseVideoProcessor
 from ...video_utils import default_sample_indices_fn
@@ -80,16 +80,15 @@ class MistralContrastiveVideoProcessor(BaseVideoProcessor):
 
     def resize(
         self,
-        image: torch.Tensor,
+        video: torch.Tensor,
         size: SizeDict,
+        grid_unit: int,
         resample: PILImageResampling | int | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        patch_size = self.patch_size["height"] if isinstance(self.patch_size, dict) else self.patch_size
-        grid_unit = patch_size * self.spatial_merge_size
         longest_edge = size.longest_edge or max(size.height, size.width)
-        height, width = get_keep_ratio_resize_size(image.shape[-2], image.shape[-1], longest_edge, grid_unit)
-        return super().resize(image, size=SizeDict(height=height, width=width), resample=resample, **kwargs)
+        height, width = get_keep_ratio_resize_size(video.shape[-2], video.shape[-1], longest_edge, grid_unit)
+        return super().resize(video, size=SizeDict(height=height, width=width), resample=resample, **kwargs)
 
     def sample_frames(self, metadata, num_frames=None, fps=None, **kwargs):
         # `num_frames` has a default (16 frames as in training), so an explicit `fps` must take precedence over it
@@ -97,8 +96,25 @@ class MistralContrastiveVideoProcessor(BaseVideoProcessor):
             return default_sample_indices_fn(metadata=metadata, fps=fps, **kwargs)
         return super().sample_frames(metadata, num_frames=num_frames, **kwargs)
 
-    def _preprocess(self, videos, do_pad: bool, return_tensors=None, **kwargs) -> BatchFeature:
-        pixel_values_videos = super()._preprocess(videos, **kwargs)["pixel_values_videos"]
+    def _preprocess(
+        self,
+        videos: list[torch.Tensor],
+        do_resize: bool,
+        size: SizeDict,
+        resample: PILImageResampling | int | None,
+        patch_size: dict[str, int] | int,
+        spatial_merge_size: int,
+        do_pad: bool,
+        return_tensors: str | TensorType | None = None,
+        **kwargs,
+    ) -> BatchFeature:
+        if do_resize:
+            # Both output sides are multiples of the merged patch
+            grid_unit = get_size_dict(patch_size, default_to_square=True)["height"] * spatial_merge_size
+            videos = [self.resize(video, size=size, grid_unit=grid_unit, resample=resample) for video in videos]
+        pixel_values_videos = super()._preprocess(videos, do_resize=False, size=size, resample=resample, **kwargs)[
+            "pixel_values_videos"
+        ]
         video_sizes = [tuple(video.shape[-2:]) for video in pixel_values_videos]
         if do_pad:
             pad_size = SizeDict(

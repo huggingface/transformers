@@ -26,8 +26,16 @@ rendered properly in your Markdown viewer.
 
 ## Overview
 
-Mistral Multimodal Embed (also called Clipstral) is a contrastive dual encoder by Mistral AI that maps text, images and
-videos into one shared embedding space, for retrieval, zero-shot classification and clustering.
+Mistral Multimodal Embed (also called Clipstral) was proposed in
+[Clipstral: Image, Video, and Multilingual Text Embedder](https://huggingface.co/papers/2611.40240) by the Mistral AI
+team. It is a contrastive dual encoder that maps text, images and videos into one shared embedding space, for
+retrieval, zero-shot classification and clustering.
+
+The abstract from the paper is the following:
+
+*Embedding images, videos and text in a shared space enables retrieval, curation and zero-shot classification over large media collections. Real collections are heterogeneous, with images and videos across a wide range of resolutions and descriptions that can be long and multilingual. Yet, no compact open model excels at both retrieval and classification across this full range. We introduce Clipstral, a 1.2B open-weight dual encoder built for this setting. The vision tower is a vision transformer that can process images at their native resolution and aspect ratio, and extends to video through a lightweight spatio-temporal encoder that attends jointly to the patch tokens of all frames; the text tower embeds text of any length in many languages. Under one zero-shot protocol covering 37 image and video benchmarks at four resolutions, we compare Clipstral with 13 open-weight encoders up to 4B parameters. Clipstral is the strongest image and video retriever, leading on long-caption and multilingual retrieval, and ranks second on image and video classification, behind models 1.7-2x larger. Accuracy holds across all tested resolutions (224-1036 px), and the model pushes the accuracy-size Pareto frontier for image and video classification and retrieval. We also introduce V\*-classification, a zero-shot benchmark of small details in native high-resolution images. On full images, every evaluated model scores within 10 points of chance on this benchmark, exposing fine-detail recognition as an open problem. The model weights, inference code and benchmark are released under an open license.*
+
+The model has three encoders that share one embedding space:
 
 - The text tower is a Mistral decoder. It reads the text causally and is pooled on the first EOS token.
 - The vision tower is a [Pixtral](./pixtral) encoder that works at native resolution. Its patches go through a 2x2
@@ -52,7 +60,7 @@ processor = AutoProcessor.from_pretrained("mistralai/mistral-multimodal-embed-1B
 
 image = load_image("http://images.cocodataset.org/val2017/000000039769.jpg")
 captions = ["two cats sleeping on a couch", "a dog playing in the snow", "a city at night"]
-inputs = processor(text=captions, images=image, return_tensors="pt").to(model.device, model.dtype)
+inputs = processor(text=captions, images=image, padding=True, return_tensors="pt").to(model.device, model.dtype)
 
 with torch.no_grad():
     outputs = model(**inputs)
@@ -62,16 +70,14 @@ print(outputs.logits_per_image.softmax(dim=-1))
 Text, image and video embeddings can also be computed on their own, for example to build a retrieval index.
 
 ```python
-import numpy as np
-
-text_inputs = processor(text=captions, return_tensors="pt").to(model.device)
+text_inputs = processor(text=captions, padding=True, return_tensors="pt").to(model.device)
 text_embeds = model.get_text_features(**text_inputs).pooler_output
 
 image_inputs = processor(images=[image], return_tensors="pt").to(model.device, model.dtype)
 image_embeds = model.get_image_features(**image_inputs).pooler_output
 
-# A video is a (num_frames, height, width, channels) array or a list of frames, 16 frames are sampled from it
-video = np.random.randint(0, 255, (64, 360, 640, 3), dtype=np.uint8)
+# A video can be a local path, a URL or an array of frames: 16 frames are sampled from it
+video = "https://huggingface.co/datasets/hf-internal-testing/fixtures_videos/resolve/main/tennis.mp4"
 video_inputs = processor(videos=[video], return_tensors="pt").to(model.device, model.dtype)
 video_embeds = model.get_video_features(**video_inputs).pooler_output
 ```
@@ -92,6 +98,7 @@ video_embeds = model.get_video_features(**video_inputs).pooler_output
   never changes the embeddings. Videos use a longest side of 224.
 - Videos of different sizes are padded the same way and their sizes are returned in `video_sizes`. Batched videos need
   the same number of frames, which frame sampling (on by default, 16 frames) ensures.
+- Pass `padding=True` to the processor to batch texts of different lengths.
 
 ## MistralContrastiveConfig
 

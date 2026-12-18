@@ -32,7 +32,7 @@ class MistralContrastiveProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     def test_text_is_padded_and_ends_with_eos(self):
         processor = self.get_processor()
-        inputs = processor(text=["a photo of a cat", "dog"], return_tensors="pt")
+        inputs = processor(text=["a photo of a cat", "dog"], padding=True, return_tensors="pt")
         self.assertEqual(inputs.input_ids.shape, inputs.attention_mask.shape)
         for ids, mask in zip(inputs.input_ids, inputs.attention_mask):
             self.assertEqual(ids[mask.bool()][-1].item(), processor.tokenizer.eos_token_id)

@@ -29,10 +29,8 @@ from ..auto import AutoConfig
 class MistralContrastiveTemporalConfig(PreTrainedConfig):
     r"""
     Configuration of the video encoder of Mistral Multimodal Embed: a small encoder over the merged patch tokens of all
-    the frames of a clip, with a 3D (time, height, width) rotary position embedding.
-
-    num_key_value_groups (`int`, *optional*, defaults to 1):
-        Number of key-value groups used in Attention.
+    the frames of a clip, with a 3D (time, height, width) rotary position embedding. `rope_parameters["mrope_section"]`
+    gives the number of rotary frequencies of the time, height and width axes.
 
     Example:
 
@@ -50,31 +48,38 @@ class MistralContrastiveTemporalConfig(PreTrainedConfig):
     intermediate_size: int = 4096
     num_hidden_layers: int = 4
     num_attention_heads: int = 8
-    num_key_value_groups: int = 1
     hidden_act: str = "gelu"
     layer_norm_eps: float = 1e-5
     attention_dropout: float | int = 0.0
     initializer_range: float = 0.02
     initializer_factor: float = 1.0
     rope_parameters: dict | None = None
+    ignore_keys_at_rope_validation = {"mrope_section"}
+
+    def __post_init__(self, **kwargs):
+        if self.rope_parameters is None:
+            self.rope_parameters = {"rope_type": "axial", "rope_theta": kwargs.pop("rope_theta", 10000.0)}
+        self.rope_parameters = dict(self.rope_parameters)
+        num_freqs = self.hidden_size // self.num_attention_heads // 2
+        if "mrope_section" not in self.rope_parameters:
+            # Rotary frequencies of the time, height and width axes: 22, 21 and 21 for heads of 128
+            self.rope_parameters["mrope_section"] = [num_freqs - 2 * (num_freqs // 3), num_freqs // 3, num_freqs // 3]
+        if sum(self.rope_parameters["mrope_section"]) != num_freqs:
+            raise ValueError(
+                f"`mrope_section` {self.rope_parameters['mrope_section']} must add up to half the head dimension "
+                f"({num_freqs})."
+            )
+        super().__post_init__(**kwargs)
 
 
 @auto_docstring(checkpoint="mistralai/mistral-multimodal-embed-1B")
 @strict
 class MistralContrastiveConfig(PreTrainedConfig):
     r"""
-    text_config (`dict` or [`MistralConfig`], *optional*):
-        Configuration of the text tower, a Mistral decoder used as a causal encoder and pooled on the first EOS token.
-    vision_config (`dict` or [`PixtralVisionConfig`], *optional*):
-        Configuration of the vision tower, a Pixtral vision encoder working at native resolution.
     temporal_config (`dict` or [`MistralContrastiveTemporalConfig`], *optional*):
         Configuration of the video encoder that runs on top of the per-frame merged vision tokens.
-    projection_dim (`int`, *optional*, defaults to 1024):
-        Dimension of the shared text, image and video embedding space.
     spatial_merge_size (`int`, *optional*, defaults to 2):
         Side of the square of neighbouring patches merged into one token after the vision tower.
-    logit_scale_init_value (`float`, *optional*, defaults to 2.659260036932778):
-        Initial value of the logit scale parameter (in log space).
 
     Example:
 
