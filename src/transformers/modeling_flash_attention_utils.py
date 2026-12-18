@@ -791,7 +791,7 @@ def _flash_attention_forward(
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
     qv: torch.Tensor | None = None,
-    **kwargs,
+    s_aux: torch.Tensor | None = None,
 ):
     """
     Calls the forward method of Flash Attention - if the input hidden states contain at least one padding token
@@ -847,7 +847,7 @@ def _flash_attention_forward(
         use_top_left_mask=use_top_left_mask,
         softcap=softcap,
         deterministic=deterministic,
-        **kwargs,
+        s_aux=s_aux,
     )
 
     # There is a block table: we use the paged flash function to compute attention and update the cache
