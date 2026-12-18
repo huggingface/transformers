@@ -53,7 +53,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 from transformers.utils.import_utils import get_device_type, is_kernels_available
-from transformers.utils.kernel_config import add_to_mapping_local
+from transformers.utils.kernel_config import add_to_mapping_local, infer_device
 
 
 if is_kernels_available():
@@ -1063,6 +1063,75 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             model.set_use_kernels(True)
             self.assertFalse(model._kernels_local_files_only)
 
+    def test_set_use_kernels_and_from_pretrained_preserve_kernel_config(self):
+        from transformers import LlamaModel
+
+        mapping = {"RMSNorm": {"cuda": "test/kernel:Norm"}}
+        kernel_config = KernelConfig(copy.deepcopy(mapping), inherit_mapping=False)
+
+        self.model.set_use_kernels(True, kernel_config=kernel_config)
+        self.assertEqual(kernel_config.kernel_mapping, mapping)
+        self.assertEqual(kernel_config.registered_layer_names, {})
+
+        with TemporaryDirectory() as tmpdir, patch.object(LayerRepository, "load"):
+            self.model.save_pretrained(tmpdir)
+            LlamaModel.from_pretrained(tmpdir, use_kernels=True, kernel_config=kernel_config)
+
+        self.assertEqual(kernel_config.kernel_mapping, mapping)
+        self.assertEqual(kernel_config.registered_layer_names, {})
+
+    def test_refresh_selects_kernel_for_current_device_and_mode(self):
+        from transformers import LlamaModel
+
+        backend = get_device_type("cuda")
+        mapping = {
+            "RMSNorm": {backend: ("test/kernel:Norm", {"version": 4}), "xpu": "test/other:Norm"},
+            "rotary_pos_emb": "test/kernel:Rotary",
+        }
+        kernel_config = KernelConfig(mapping, inherit_mapping=False)
+        with TemporaryDirectory() as tmpdir, patch.object(LayerRepository, "load") as load:
+            self.model.save_pretrained(tmpdir)
+            model = LlamaModel.from_pretrained(tmpdir, use_kernels=True, kernel_config=kernel_config)
+
+        # On CPU, both accelerator-specific mappings and bare repository strings should be ignored.
+        load.assert_not_called()
+
+        with (
+            patch.object(LlamaModel, "device", MagicMock(type="cuda")) as device,
+            patch.object(hub_kernels_pkg, "use_kernel_mapping") as use_mapping,
+            patch.object(hub_kernels_pkg, "_kernels_kernelize"),
+        ):
+            model.set_use_kernels(True)
+            expected_repo = LayerRepository(repo_id="test/kernel", layer_name="Norm", version=4)
+            expected_mapping = {backend: {Mode.INFERENCE: expected_repo}}
+            self.assertEqual(use_mapping.call_args.args[0]["RMSNorm"], expected_mapping)
+            self.assertIn("rotary_pos_emb", use_mapping.call_args.args[0])
+
+            model.train()
+            expected_mapping = {backend: {Mode.TRAINING: expected_repo}}
+            self.assertEqual(use_mapping.call_args.args[0]["RMSNorm"], expected_mapping)
+
+            device.type = "xpu"
+            model.set_use_kernels(True)
+            expected_xpu_repo = LayerRepository(repo_id="test/other", layer_name="Norm", version=1)
+            expected_mapping = {"xpu": {Mode.TRAINING: expected_xpu_repo}}
+            self.assertEqual(use_mapping.call_args.args[0]["RMSNorm"], expected_mapping)
+
+    @parameterized.expand([("D:/kernels/local",), (r"D:\kernels\local",)])
+    def test_windows_local_kernel_path(self, path):
+        backend = get_device_type("cuda")
+        config = KernelConfig({"RMSNorm": {backend: f"{path}:LlamaRMSNorm"}}, use_local_kernel=True)
+        expected_repo = LocalLayerRepository(repo_path=Path(path), layer_name="LlamaRMSNorm")
+        with patch.object(LocalLayerRepository, "load", autospec=True, return_value=torch.nn.Identity) as load:
+            config = hub_kernels_pkg.register_kernel_replacements_and_fusions(
+                type(self.model), self.model.config, config, device_map={"": "cuda"}
+            )
+
+        load.assert_called_once_with(expected_repo)
+        config = config.sanitize_kernel_mapping(self.model)
+        mapping = config.create_compatible_mapping(backend, Mode.INFERENCE)
+        self.assertEqual(mapping["RMSNorm"][backend][Mode.INFERENCE], expected_repo)
+
 
 @require_kernels
 class TestKernelMappingDeviceFiltering(TestCasePlus):
@@ -1074,9 +1143,9 @@ class TestKernelMappingDeviceFiltering(TestCasePlus):
         kernel_config = KernelConfig({"RMSNorm": {"cuda": "kernels-community/liger-kernels:LigerRMSNorm"}})
 
         with patch("transformers.utils.import_utils.is_rocm_platform", return_value=False):
-            kernel_config.create_compatible_mapping(model)
+            mapping = kernel_config.create_compatible_mapping(infer_device(model), Mode.INFERENCE)
 
-        self.assertIn(Mode.INFERENCE, kernel_config.kernel_mapping["RMSNorm"]["cuda"])
+        self.assertIn(Mode.INFERENCE, mapping["RMSNorm"]["cuda"])
 
     @parameterized.expand([("cuda",), ("rocm",)])
     def test_multi_device_mapping_filters_correctly(self, backend):
@@ -1092,52 +1161,16 @@ class TestKernelMappingDeviceFiltering(TestCasePlus):
             }
         }
 
-        kernel_config = KernelConfig(kernel_mapping)
-
-        # Create a mock model on CUDA device
-        mock_model = MagicMock()
-        mock_model.training = False
-
-        # Mock parameter with CUDA device
-        mock_param = MagicMock()
-        mock_param.device.type = "cuda"
-        mock_model.parameters.return_value = iter([mock_param])
-
-        # Mock named_modules with RMSNorm layer
-        mock_layer = MagicMock()
-        mock_layer.kernel_layer_name = "RMSNorm"
-        mock_model.named_modules.return_value = [("layers.0", mock_layer)]
-
-        # PyTorch reports both NVIDIA and AMD GPU tensors as CUDA.
-        with patch("transformers.utils.import_utils.is_rocm_platform", return_value=backend == "rocm"):
-            kernel_config.create_compatible_mapping(mock_model)
-
-        # Verify results
-        result_mapping = kernel_config.kernel_mapping
-
-        self.assertIn("RMSNorm", result_mapping, "RMSNorm should be in mapping")
+        kernel_config = KernelConfig(copy.deepcopy(kernel_mapping))
+        result_mapping = kernel_config.create_compatible_mapping(backend, Mode.INFERENCE)
         self.assertEqual(list(result_mapping["RMSNorm"]), [backend])
+        self.assertEqual(kernel_config.kernel_mapping, kernel_mapping)
 
     def test_single_device_mapping_still_works(self):
         """
         Test that single-device mappings continue to work as expected.
         """
-        kernel_mapping = {"RMSNorm": "kernels-community/layer-norm:LlamaRMSNorm"}
-
-        kernel_config = KernelConfig(kernel_mapping)
-
-        # Create a mock model
-        mock_model = MagicMock()
-        mock_model.training = False
-
-        mock_param = MagicMock()
-        mock_param.device.type = "cuda"
-        mock_model.parameters.return_value = iter([mock_param])
-
-        mock_layer = MagicMock()
-        mock_layer.kernel_layer_name = "RMSNorm"
-        mock_model.named_modules.return_value = [("layers.0", mock_layer)]
-        kernel_config.create_compatible_mapping(mock_model)
-
-        result_mapping = kernel_config.kernel_mapping
-        self.assertIn("RMSNorm", result_mapping, "RMSNorm should be in mapping")
+        kernel_config = KernelConfig({"RMSNorm": "kernels-community/layer-norm:LlamaRMSNorm"})
+        mode = Mode.INFERENCE | Mode.TORCH_COMPILE
+        result_mapping = kernel_config.create_compatible_mapping("cuda", mode)
+        self.assertIn(mode, result_mapping["RMSNorm"]["cuda"])
