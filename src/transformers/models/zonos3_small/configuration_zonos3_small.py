@@ -99,7 +99,6 @@ class Zonos3SmallConfig(PreTrainedConfig):
     """
 
     model_type = "zonos3_small"
-    sub_configs_defaults = {}
 
     vocab_size: int = 41089
     hidden_size: int = 2560

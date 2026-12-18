@@ -125,7 +125,7 @@ class Zonos3SmallConfig(Zonos3MiniConfig):
     """
 
     model_type = "zonos3_small"
-    sub_configs_defaults = {}
+    sub_configs_defaults = AttributeError()
 
     vocab_size: int = 41089
     hidden_size: int = 2560
