@@ -85,6 +85,14 @@ transformers serve \
   --compile
 ```
 
+When using `--compile` on static-shape or XLA backends (such as TPU/XLA), `--bucket-shapes` (default: `"auto"`) left-pads prefill prompts and rounds `StaticCache` `max_cache_len` up to fixed bucket ladders to avoid graph recompilations on every new sequence length. Pass `--bucket-shapes on` to enable bucketing on any backend, or `--bucket-shapes off` to disable it.
+
+```sh
+transformers serve \
+  --compile \
+  --bucket-shapes on
+```
+
 ## Data type
 
 The `"bfloat16"` or `"float16"` [data types](../models#model-data-type) save memory and increase throughput.
@@ -94,3 +102,18 @@ transformers serve \
   --continuous-batching \
   --dtype "bfloat16"
 ```
+
+## Tensor parallelism
+
+Shard a model across multiple accelerators (CUDA, XPU, TPU/PrivateUse1, etc.) from a single `transformers serve` command using PyTorch `torch.distributed` and `DTensor`.
+
+Pass `--tp-size` with the number of accelerators to use (or `"auto"` to use all available accelerators), and optionally `--tp-plan` (`"auto"` or a JSON object mapping module patterns to sharding styles).
+
+```sh
+transformers serve meta-llama/Llama-3.1-70B-Instruct \
+  --tp-size 4 \
+  --tp-plan auto
+```
+
+> [!NOTE]
+> `--tp-size` greater than 1 cannot be combined with an explicit `--device` other than `"auto"`, since each worker rank binds to its own accelerator.
