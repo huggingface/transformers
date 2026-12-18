@@ -534,6 +534,7 @@ class BambaModelIntegrationTest(unittest.TestCase):
                 ("cuda", 8): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are all doing well. Today I",
                 ("rocm", 9): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are doing well. I am here",
                 ("xpu", 3): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are all doing well. I am",
+                ("tpu", None): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are doing well. I am here",
             }
         )
         # fmt: on
@@ -582,6 +583,7 @@ class BambaModelIntegrationTest(unittest.TestCase):
                     "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are all doing well. I am",
                     "!!!<|begin_of_text|>I am late! I need to get to work! I have to get to the",
                 ],
+                ("tpu", None): ["<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are doing well. I am here", "!!!<|begin_of_text|>I am late! I need to get to the airport! I need to get to"],
             }
         )
         # fmt: on

@@ -84,9 +84,13 @@ with model.continuous_batching_context_manager(generation_config=generation_conf
         max_new_tokens=32,
     )
 
+    num_results = 0
     for result in manager:
         text = tokenizer.decode(result.generated_tokens, skip_special_tokens=True)
         print(f"[{result.request_id}] {text}")
+        num_results += 1
+        if num_results == 3:
+            break
 ```
 
 You could also call [`~ContinuousMixin.init_continuous_batching`] to manage the lifecycle yourself.
@@ -160,7 +164,7 @@ Each parameter in [`GenerationConfig`] must be a non-default value in order to c
 
 ### Retrieving results
 
-Iterate over the manager to receive results as they arrive.
+Iterate over the manager to receive results as they arrive. The loop keeps waiting for new results until the manager is stopped, so break out of it once you have the results you need. Results still queued when the manager stops are yielded before the loop ends.
 
 ```py
 for result in manager:
@@ -408,6 +412,13 @@ When multiple requests share a common prefix, like a system prompt, the manager 
 cb_config = ContinuousBatchingConfig(
     allow_block_sharing=True,  # default
 )
+```
+
+Cached blocks hold keys and values computed with the weights at the time. If you update the weights in place while the manager runs, for example in an RL training loop, pass `reset_prefix_cache=True` to [`~ContinuousBatchingManager.pause`]. The prefix cache is reset when the pause ends, so requests scheduled afterwards don't reuse blocks computed with the old weights. Requests already in flight keep their cache.
+
+```py
+with manager.pause(reset_prefix_cache=True):
+    optimizer.step()
 ```
 
 ## Choose an attention backend
