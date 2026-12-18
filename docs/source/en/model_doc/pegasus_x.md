@@ -23,6 +23,12 @@ rendered properly in your Markdown viewer.
 
 # PEGASUS-X
 
+<Tip warning={true}>
+
+This model is in maintenance mode. If you run into an issue, you can use Transformers v5.27.1 with `pip install transformers==5.27.1`.
+
+</Tip>
+
 [PEGASUS-X](https://huggingface.co/papers/2208.04347) is an encoder-decoder (sequence-to-sequence) transformer model for long-input summarization. It extends the [Pegasus](./pegasus) model with staggered block-local attention, global encoder tokens, and additional pretraining on long text sequences, enabling it to handle inputs of up to 16,000 tokens. PEGASUS-X matches the performance of much larger models while using fewer parameters.
 
 You can find all the original PEGASUS-X checkpoints under the [Google](https://huggingface.co/google/models?search=pegasus-x) organization.

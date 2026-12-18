@@ -17,6 +17,12 @@ rendered properly in your Markdown viewer.
 
 # ViTMSN
 
+<Tip warning={true}>
+
+This model is in maintenance mode. If you run into an issue, you can use Transformers v5.27.1 with `pip install transformers==5.27.1`.
+
+</Tip>
+
 <div class="flex flex-wrap space-x-1">
 <img alt="FlashAttention" src="https://img.shields.io/badge/%E2%9A%A1%EF%B8%8E%20FlashAttention-eae0c8?style=flat">
 <img alt="SDPA" src="https://img.shields.io/badge/SDPA-DE3412?style=flat&logo=pytorch&logoColor=white">

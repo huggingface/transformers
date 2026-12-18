@@ -17,6 +17,12 @@ rendered properly in your Markdown viewer.
 
 # Nyströmformer
 
+<Tip warning={true}>
+
+This model is in maintenance mode. If you run into an issue, you can use Transformers v5.27.1 with `pip install transformers==5.27.1`.
+
+</Tip>
+
 
 ## Overview
 

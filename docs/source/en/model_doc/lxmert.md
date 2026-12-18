@@ -17,6 +17,12 @@ rendered properly in your Markdown viewer.
 
 # LXMERT
 
+<Tip warning={true}>
+
+This model is in maintenance mode. If you run into an issue, you can use Transformers v5.27.1 with `pip install transformers==5.27.1`.
+
+</Tip>
+
 
 ## Overview
 
@@ -71,11 +77,11 @@ This model was contributed by [eltoto1219](https://huggingface.co/eltoto1219). T
 
 ## Lxmert specific outputs
 
-[[autodoc]] models.lxmert.modeling_lxmert.LxmertModelOutput
+[[autodoc]] models.deprecated.lxmert.modeling_lxmert.LxmertModelOutput
 
-[[autodoc]] models.lxmert.modeling_lxmert.LxmertForPreTrainingOutput
+[[autodoc]] models.deprecated.lxmert.modeling_lxmert.LxmertForPreTrainingOutput
 
-[[autodoc]] models.lxmert.modeling_lxmert.LxmertForQuestionAnsweringOutput
+[[autodoc]] models.deprecated.lxmert.modeling_lxmert.LxmertForQuestionAnsweringOutput
 
 ## LxmertModel
 

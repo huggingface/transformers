@@ -17,6 +17,12 @@ rendered properly in your Markdown viewer.
 
 # CPMAnt
 
+<Tip warning={true}>
+
+This model is in maintenance mode. If you run into an issue, you can use Transformers v5.27.1 with `pip install transformers==5.27.1`.
+
+</Tip>
+
 [CPMAnt](https://github.com/OpenBMB/CPM-Live/tree/cpm-ant/cpm-live) is a 10B-parameter open-source Chinese pre-trained language model and the first milestone of the CPM-Live open training project. It achieves strong results with delta tuning on the CUGE benchmark, and compressed variants are available for different hardware configurations.
 
 The example below demonstrates how to generate text with [`Pipeline`] or the [`CpmAntForCausalLM`] class.
