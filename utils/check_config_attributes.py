@@ -75,7 +75,14 @@ SPECIAL_CASES_TO_ALLOW = {
     "ZacConfig": ["frame_rate"],  # Read through the `hop_length` property
     # Read through the `input_sizes` and `internal_sampling_rate` properties
     "ZacDecoderConfig": ["latent_size", "frame_rate"],
-    "Zonos3MiniConfig": ["codebook_size"],  # Used via the `audio_vocab_size` property
+    "Zonos3MiniConfig": [
+        "codebook_size",  # Used via the `audio_vocab_size` property
+        # Read by the generation mixin (`generation_zonos3_mini.py`), not by the modeling file
+        "audio_stream_bos_id",
+        "audio_stream_eos_id",
+        "condition_bucket_counts",
+        "silence_frame",
+    ],
     "Gemma4UnifiedAudioConfig": ["audio_embed_dim"],  # Used as meta data for other attributes/properties
     "Gemma4UnifiedVisionConfig": [
         "patch_size",
