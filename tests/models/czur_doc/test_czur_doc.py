@@ -1,7 +1,7 @@
 """Parity checks against the native CZUR crop and geometry checkpoint.
 
-Run with CZUR_DOC_BUNDLE=/path/to/czur_doc python -m unittest discover
--s tests/models/czur_doc. The native package must be importable for parity.
+Run with CZUR_DOC_BUNDLE=/path/to/czur_doc python -m unittest
+tests.models.czur_doc.test_czur_doc. The native package must be importable for parity.
 """
 # ruff: noqa: E402, I001
 
