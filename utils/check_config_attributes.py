@@ -73,8 +73,9 @@ SPECIAL_CASES_TO_ALLOW = {
     ],  # Used via the `input_size` property
     "NemotronAsrStreamingEncoderConfig": ["num_mel_bins"],  # Used via the `subsampling_out_hidden_size` property
     "ZacConfig": ["frame_rate"],  # Read through the `hop_length` property
-    # Read through the `input_sizes` and `internal_sampling_rate` properties
-    "ZacDecoderConfig": ["latent_size", "frame_rate"],
+    # Read through the `input_sizes` and `internal_sampling_rate` properties; `mlp_ratio` through `per_layer_config`
+    "ZacDecoderConfig": ["latent_size", "frame_rate", "mlp_ratio"],
+    "ZacEncoderConfig": ["mlp_ratio"],  # Read through `per_layer_config`
     "Gemma4UnifiedAudioConfig": ["audio_embed_dim"],  # Used as meta data for other attributes/properties
     "Gemma4UnifiedVisionConfig": [
         "patch_size",
