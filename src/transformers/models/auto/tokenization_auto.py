@@ -72,6 +72,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("aya_vision", "CohereTokenizer" if is_tokenizers_available() else None),
         ("bark", "BertTokenizer" if is_tokenizers_available() else None),
         ("bart", "RobertaTokenizer" if is_tokenizers_available() else None),
+        ("bart_ls", "RobertaTokenizer" if is_tokenizers_available() else None),
         ("barthez", "BarthezTokenizer" if is_tokenizers_available() else None),
         ("bartpho", "BartphoTokenizer"),
         ("beam", "TokenizersBackend" if is_tokenizers_available() else None),

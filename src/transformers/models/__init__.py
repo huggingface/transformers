@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from .bamba import *
     from .bark import *
     from .bart import *
+    from .bart_ls import *
     from .barthez import *
     from .bartpho import *
     from .beam import *

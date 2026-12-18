@@ -543,6 +543,8 @@
         title: Bamba
       - local: model_doc/bart
         title: BART
+      - local: model_doc/bart_ls
+        title: BART-LS
       - local: model_doc/barthez
         title: BARThez
       - local: model_doc/bartpho
