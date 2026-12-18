@@ -106,6 +106,7 @@ if is_torch_available():
     )
     from transformers.generation import (
         CompileConfig,
+        ContinuousBatchingConfig,
         GenerateBeamDecoderOnlyOutput,
         GenerateBeamEncoderDecoderOutput,
         GenerateDecoderOnlyOutput,
@@ -400,6 +401,52 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 self.assertTrue(output_generate.shape[1] == self.max_new_tokens + 1)
             else:
                 self.assertTrue(output_generate.shape[1] == self.max_new_tokens + inputs_dict["input_ids"].shape[1])
+
+    @pytest.mark.generate
+    def test_continuous_batching_matches_greedy_generate(self):
+        has_tested_a_model = False
+        for model_class in self.all_generative_model_classes:
+            config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+            model = model_class(config).to(torch_device).eval()
+
+            if not model.supports_continuous_batching:
+                continue
+            has_tested_a_model = True
+
+            generation_config = GenerationConfig(
+                do_sample=False, max_new_tokens=self.max_new_tokens, eos_token_id=-1, pad_token_id=0
+            )
+            input_ids = inputs_dict["input_ids"]
+            outputs = model.generate_batch(
+                input_ids.tolist(),
+                generation_config=generation_config,
+                continuous_batching_config=ContinuousBatchingConfig(
+                    return_logprobs=True, num_blocks=16, max_batch_tokens=256
+                ),
+                warmup=False,
+            )
+            for index, prompt in enumerate(input_ids):
+                expected = model.generate(
+                    input_ids=prompt[None],
+                    attention_mask=torch.ones_like(prompt[None]),
+                    generation_config=generation_config,
+                    output_scores=True,
+                    return_dict_in_generate=True,
+                )
+                expected_tokens = expected.sequences[0, prompt.shape[0] :]
+                expected_logprobs = [
+                    torch.log_softmax(scores[0].float(), dim=-1)[token].item()
+                    for scores, token in zip(expected.scores, expected_tokens)
+                ]
+                output = outputs[f"req_{index}"]
+                self.assertIsNone(output.error)
+                self.assertEqual(output.generated_tokens, expected_tokens.tolist())
+                torch.testing.assert_close(
+                    torch.tensor(output.logprobs), torch.tensor(expected_logprobs), atol=1e-3, rtol=1e-3
+                )
+
+        if not has_tested_a_model:
+            self.skipTest(reason="None of the generative model classes supports continuous batching")
 
     @pytest.mark.generate
     def test_greedy_generate_dict_outputs(self):

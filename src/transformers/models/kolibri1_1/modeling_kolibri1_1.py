@@ -621,6 +621,7 @@ class Kolibri1_1PreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     _can_record_outputs = {
         "router_logits": OutputRecorder(Kolibri1_1TopKRouter, index=0),
         "hidden_states": Kolibri1_1DecoderLayer,

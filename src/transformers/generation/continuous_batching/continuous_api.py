@@ -36,7 +36,7 @@ from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
 from ..logits_process import LogitsProcessorList
-from .cache import PagedAttentionCache, hook_cached_tensor_meta
+from .cache import ATTN_TYPE_TO_ALLOCATOR, PagedAttentionCache, hook_cached_tensor_meta
 from .cache_allocators import SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .distributed import DistributedHelper
@@ -1456,7 +1456,27 @@ class ContinuousMixin:
     two.
     """
 
+    config: PretrainedConfig
     generation_config: GenerationConfig
+
+    @property
+    def supports_continuous_batching(self) -> bool:
+        """Whether continuous batching can generate the model's prompts.
+
+        Continuous batching keeps the keys and values of the decoder's attention layers in its own cache: it runs a
+        decoder-only model that generates text from token ids, whose attention layers all go through the attention
+        interface and are of a type its cache handles. Of a model that also takes images, audio or video, it only
+        generates the text-only prompts.
+        """
+        # The flag models set to `True`, declared on `PreTrainedModel`
+        if not getattr(self, "_supports_continuous_batching", False):
+            return False
+        config = self.config.get_text_config(decoder=True)
+        # Layers that read the keys and values of an earlier layer don't have a cache of their own
+        if getattr(config, "num_kv_shared_layers", 0):
+            return False
+        layer_types = getattr(config, "layer_types", None) or []
+        return set(layer_types) <= set(ATTN_TYPE_TO_ALLOCATOR)
 
     @torch.no_grad()
     def init_continuous_batching(
@@ -1489,6 +1509,13 @@ class ContinuousMixin:
             auto_switch_to_flash = cached_manager.continuous_batching_config.auto_switch_to_flash
             cached_manager.switch_to_cb_friendly_attn(self, auto_switch_to_flash)  # might have switched in .stop
             return cached_manager
+
+        # A warning, not an error: a model that isn't marked as supported may only be one nobody checked yet
+        if not self.supports_continuous_batching:
+            logger.warning(
+                f"{type(self).__name__} isn't marked as supporting continuous batching (see"
+                " `supports_continuous_batching`): generation may fail or give wrong outputs."
+            )
 
         # Retrieve generation config
         gen_config = generation_config if generation_config is not None else self.generation_config

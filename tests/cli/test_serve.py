@@ -709,7 +709,7 @@ class TestGetEngine(unittest.TestCase):
                 pass
             await asyncio.sleep(0.5)
 
-        with patch.object(EngineClient, "start_process", return_value=(process, MagicMock(), [queue.Queue()])):
+        with patch.object(EngineClient, "start_process", return_value=(process, MagicMock(), [queue.Queue()], False)):
             asyncio.run(load_then_wait())
         process.terminate.assert_called_once()
 

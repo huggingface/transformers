@@ -355,6 +355,7 @@ class GraniteDoclingTextPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "hidden_states": GraniteDoclingTextDecoderLayer,
         "attentions": GraniteDoclingTextAttention,
@@ -839,6 +840,7 @@ class GraniteDoclingPreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _supports_flex_attn = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     # Some checkpoints carry extra prediction heads under `mtp.*` for serving engines; they are not part of this model.
     _keys_to_ignore_on_load_unexpected = [r"^mtp\."]
 

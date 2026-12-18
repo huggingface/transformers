@@ -1238,6 +1238,7 @@ class Molmo2DecoderLayer(LlamaDecoderLayer):
 
 
 class Molmo2PreTrainedModel(LlamaPreTrainedModel):
+    _supports_continuous_batching = False
     config: Molmo2Config
     input_modalities = ("image", "video", "text")
 

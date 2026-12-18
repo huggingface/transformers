@@ -1314,6 +1314,7 @@ class Florence2PreTrainedModel(LlavaPreTrainedModel):
     base_model_prefix = "model"
 
     _supports_attention_backend = False
+    _supports_continuous_batching = False
 
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)

@@ -411,6 +411,7 @@ class Qwen2MoePreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "router_logits": OutputRecorder(Qwen2MoeTopKRouter, index=0),
         "hidden_states": Qwen2MoeDecoderLayer,

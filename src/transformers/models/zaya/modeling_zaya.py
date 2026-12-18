@@ -643,6 +643,7 @@ class ZayaPreTrainedModel(PreTrainedModel):
     # ZAYA generation uses the native hybrid dynamic cache, which is not a compilable cache.
     _can_compile_fullgraph = False
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     _can_record_outputs = {
         "router_logits": OutputRecorder(ZayaRouter, index=0),
         "hidden_states": ZayaDecoderLayer,

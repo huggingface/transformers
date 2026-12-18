@@ -62,6 +62,7 @@ class SmolVLMPreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _supports_flex_attn = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
 
 class SmolVLMVisionEmbeddings(nn.Module):

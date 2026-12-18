@@ -273,6 +273,7 @@ class GlmAsrPreTrainedModel(PreTrainedModel):
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
 
 # TODO: @eustlb, this is what WhisperEncoder should look like

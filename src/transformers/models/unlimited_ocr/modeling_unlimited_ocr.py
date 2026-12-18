@@ -268,6 +268,7 @@ class UnlimitedOcrPreTrainedModel(PreTrainedModel):
     # SAM doesn't support flex attention
     _supports_flex_attn = False
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     _no_split_modules = [
         "UnlimitedOcrEncoderLayer",
         "UnlimitedOcrSamVisionLayer",
@@ -1254,6 +1255,7 @@ class UnlimitedOcrTextPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "hidden_states": UnlimitedOcrTextDecoderLayer,
         "attentions": UnlimitedOcrTextAttention,

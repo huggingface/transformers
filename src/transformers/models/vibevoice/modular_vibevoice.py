@@ -174,6 +174,7 @@ class VibeVoiceMultiModalProjector(VoxtralMultiModalProjector):
 
 @auto_docstring
 class VibeVoicePreTrainedModel(VoxtralPreTrainedModel):
+    _supports_continuous_batching = False
     _no_split_modules = ["VibeVoiceDiffusionHead"]
 
     def _init_weights(self, module):

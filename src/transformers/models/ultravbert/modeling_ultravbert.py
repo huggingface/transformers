@@ -145,6 +145,7 @@ class UltraVBertPreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _supports_flex_attn = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _keys_to_ignore_on_load_unexpected = [r"vision_model\.head\."]
 
     def _init_weights(self, module):

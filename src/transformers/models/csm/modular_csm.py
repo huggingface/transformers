@@ -135,6 +135,7 @@ class CsmPreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _can_record_outputs = {
         "hidden_states": CsmDecoderLayer,
         "attentions": CsmAttention,
@@ -422,6 +423,7 @@ class CsmBackboneModel(LlamaModel):
     """
 )
 class CsmForConditionalGeneration(CsmPreTrainedModel, CsmGenerationMixin):
+    _supports_continuous_batching = False
     _tied_weights_keys = {
         "backbone_model.embed_tokens.embed_audio_tokens.weight": "depth_decoder.model.embed_tokens.weight"
     }

@@ -543,6 +543,7 @@ class Bienenelfe1_1DecoderLayer(GradientCheckpointingLayer):
 
 
 class Bienenelfe1_1PreTrainedModel(Bienenelfe1PreTrainedModel):
+    _supports_continuous_batching = False
     # Sparse layers apply their key selection as an explicit mask
     _supports_flash_attn = False
     _supports_flex_attn = False

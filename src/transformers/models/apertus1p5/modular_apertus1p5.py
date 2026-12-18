@@ -571,6 +571,7 @@ class Apertus1p5PreTrainedModel(PreTrainedModel):
     _can_compile_fullgraph = True
     _supports_flex_attn = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _no_split_modules = [
         "Apertus1p5TextDecoderLayer",
         "Apertus1p5VisionTokenizerResnetBlock",

@@ -55,6 +55,7 @@ class AudioFlamingo3EncoderLayer(WhisperEncoderLayer):
 
 class AudioFlamingo3PreTrainedModel(Qwen2AudioPreTrainedModel):
     _supports_attention_backend = True
+    _supports_continuous_batching = True
 
 
 class AudioFlamingo3ModelOutputWithPast(VoxtralModelOutputWithPast):

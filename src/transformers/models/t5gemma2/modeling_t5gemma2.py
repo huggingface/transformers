@@ -660,6 +660,7 @@ class T5Gemma2PreTrainedModel(PreTrainedModel):
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
+    _supports_continuous_batching = False
     # Recording is declared on the text encoder/decoder classes; None avoids inheriting the gemma3 dict
     _can_record_outputs = None
     input_modalities = ("image", "text")

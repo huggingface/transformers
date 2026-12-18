@@ -317,6 +317,7 @@ class GlmMoeDsaDecoderLayer(DeepseekV32DecoderLayer):
 
 
 class GlmMoeDsaPreTrainedModel(DeepseekV32PreTrainedModel):
+    _supports_continuous_batching = False
     _keys_to_ignore_on_load_unexpected = [r"model\.layers\.78.*"]
 
 

@@ -41,6 +41,7 @@ class FuyuPreTrainedModel(PreTrainedModel):
     input_modalities = ("image", "text")
     supports_gradient_checkpointing = True
     _supports_attention_backend = True
+    _supports_continuous_batching = True
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
