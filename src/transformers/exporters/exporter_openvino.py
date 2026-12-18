@@ -1663,7 +1663,7 @@ def _patch_deepseek_rotary_emb(original):
     representation with the ``[..., 2]`` real-pair one our ``aten.complex`` extension emits
     (via the ``torch.polar`` patch) — the mul can't reconcile the two. Keeping the whole
     rotation in real arithmetic confines traced complex ops to ``complex``/``view_as_real``,
-    which the extensions lower consistently.
+    which the extensions lower consistently. Only below OpenVINO 2026.5, which converts complex tensors itself.
     """
     if is_openvino_greater_or_equal("2026.5", accept_dev=True):
         return original
