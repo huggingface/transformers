@@ -82,8 +82,6 @@
       title: Pipeline
     - local: pipeline_gradio
       title: Machine learning apps
-    - local: pipeline_webserver
-      title: Web server inference
     - local: add_new_pipeline
       title: Adding a new pipeline
     title: Pipeline API
@@ -559,6 +557,10 @@
         title: BertJapanese
       - local: model_doc/bertweet
         title: BERTweet
+      - local: model_doc/bienenelfe1
+        title: Bienenelfe1
+      - local: model_doc/bienenelfe1_1
+        title: Bienenelfe1_1
       - local: model_doc/big_bird
         title: BigBird
       - local: model_doc/bigbird_pegasus
@@ -785,6 +787,8 @@
         title: LFM2Moe
       - local: model_doc/lfm3
         title: LFM3
+      - local: model_doc/bailing_moe
+        title: Ling 2
       - local: model_doc/bailing_hybrid
         title: Ling 3
       - local: model_doc/llama
@@ -1319,6 +1323,8 @@
         title: XLS-R
       - local: model_doc/xlsr_wav2vec2
         title: XLSR-Wav2Vec2
+      - local: model_doc/yue2_acoustic_tokenizer
+        title: YuE2 Acoustic Tokenizer
       title: Audio models
     - sections:
       - local: model_doc/pe_video
@@ -1391,6 +1397,8 @@
         title: DeepseekVL
       - local: model_doc/deepseek_vl_hybrid
         title: DeepseekVLHybrid
+      - local: model_doc/deepseek_vl_v2
+        title: DeepseekVLV2
       - local: model_doc/deplot
         title: DePlot
       - local: model_doc/diffusion_gemma
@@ -1541,6 +1549,8 @@
         title: Molmo3
       - local: model_doc/musicflamingo
         title: MusicFlamingo
+      - local: model_doc/nemotron_parse
+        title: Nemotron-Parse
       - local: model_doc/neomme
         title: NeoMME
       - local: model_doc/nougat
@@ -1567,6 +1577,8 @@
         title: Perceiver
       - local: model_doc/perception_lm
         title: PerceptionLM
+      - local: model_doc/phi3_v
+        title: Phi-3-vision
       - local: model_doc/phi4_multimodal
         title: Phi4 Multimodal
       - local: model_doc/pi0

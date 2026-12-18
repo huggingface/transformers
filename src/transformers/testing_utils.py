@@ -1011,6 +1011,19 @@ def require_torch_non_multi_accelerator(test_case):
     return unittest.skipUnless(backend_device_count(torch_device) < 2, "test requires 0 or 1 accelerator")(test_case)
 
 
+def require_torch_non_single_accelerator(test_case):
+    """
+    Decorator marking a test that requires 0 or at least 2 accelerators setup (in PyTorch). Useful for distributed
+    tests with 2 ranks: they run on CPU, or with each rank on its own accelerator.
+    """
+    if not is_torch_available():
+        return unittest.skip(reason="test requires PyTorch")(test_case)
+
+    return unittest.skipIf(backend_device_count(torch_device) == 1, "test requires 0 or at least 2 accelerators")(
+        test_case
+    )
+
+
 def require_torch_up_to_2_gpus(test_case):
     """
     Decorator marking a test that requires 0 or 1 or 2 GPU setup (in PyTorch).

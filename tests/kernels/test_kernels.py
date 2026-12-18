@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from huggingface_hub.utils import BadRequestError, HfHubHTTPError, httpx
 from parameterized import parameterized
 
 from tests.test_memory_cleanup_mixin import MemoryCleanupTestCase
@@ -60,6 +61,11 @@ if is_kernels_available():
     from kernels._internals.validate import DigestValidator
 
     import transformers.integrations.hub_kernels as hub_kernels_pkg
+
+
+def _hub_http_error(status_code, error_class=HfHubHTTPError):
+    response = httpx.Response(status_code, request=httpx.Request("GET", "https://huggingface.co/api"))
+    return error_class(f"{status_code} error", response=response)
 
 
 @slow
@@ -948,27 +954,17 @@ class TestAttentionKernelRegistration(TestCasePlus):
             self.assertTrue(issubclass(layer_cls, torch.nn.Module))
 
 
-@slow
 @require_kernels
 class TestUseKernelsLifecycle(MemoryCleanupTestCase):
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls.model_id = "unsloth/Llama-3.2-1B-Instruct"
-        cls.model = AutoModelForCausalLM.from_pretrained(cls.model_id, use_kernels=False, device_map=torch_device)
-
     def setUp(self):
+        from transformers import LlamaConfig, LlamaModel
+
         super().setUp()
 
-        # We mock kernelization so we force the state as patched state (i.e. same state across states regardless of order)
-        state_patch = patch.multiple(
-            self.model,
-            _use_kernels=False,
-            _kernels_mode=None,
-            create=True,
+        config = LlamaConfig(
+            hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2, vocab_size=32
         )
-        state_patch.start()
-        self.addCleanup(state_patch.stop)
+        self.model = LlamaModel(config).eval()
 
     def test_setting_use_kernels_twice_does_not_rekernelize(self):
         with (
@@ -987,6 +983,15 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             mock_register.assert_called_once_with()
             self.assertEqual(mock_kernelize.call_count, 1)
 
+    def test_refresh_uses_current_device_after_move(self):
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize") as kernelize:
+            self.model.set_use_kernels(True, device_map={"": "cpu"})
+            self.assertEqual(kernelize.call_args.kwargs["device"], "cpu")
+
+            with patch.object(type(self.model), "device", MagicMock(type="cuda")):
+                self.model.set_use_kernels(True)
+                self.assertEqual(kernelize.call_args.kwargs["device"], get_device_type("cuda"))
+
     def test_train_eval_calls_kernelize_with_correct_mode(self):
         last_modes = []
 
@@ -1000,10 +1005,78 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             self.model.eval()
             self.assertTrue(any(m == Mode.INFERENCE for m in last_modes))
 
+    def test_offline_kernelize_falls_back_to_torch(self):
+        with (
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[ValueError("offline"), None]),
+        ):
+            self.model.use_kernels = True
+
+            self.assertFalse(self.model.use_kernels)
+
+    def test_local_files_only_kernelize_falls_back_to_torch(self):
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[ValueError("offline"), None]):
+            self.model.set_use_kernels(True, local_files_only=True)
+
+            self.assertFalse(self.model.use_kernels)
+
+    @parameterized.expand(
+        [
+            ("connection_error", httpx.ConnectError("Connection refused")),
+            ("rate_limit", _hub_http_error(429)),
+            ("server_error", _hub_http_error(503)),
+            ("unauthorized", _hub_http_error(401)),
+            ("bad_request", _hub_http_error(400, BadRequestError)),
+        ]
+    )
+    def test_hub_error_kernelize_falls_back_to_torch(self, _, error):
+        with (
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[error, None]),
+        ):
+            self.model.use_kernels = True
+
+            self.assertFalse(self.model.use_kernels)
+
+    def test_online_kernelize_error_is_raised(self):
+        with (
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=ValueError("Not a Hub error")),
+        ):
+            with self.assertRaises(ValueError):
+                self.model.use_kernels = True
+
+    def test_deferred_kernelization_preserves_local_files_only(self):
+        from transformers import LlamaModel
+
+        with TemporaryDirectory() as tmpdir, patch.object(hub_kernels_pkg, "_kernels_kernelize"):
+            self.model.save_pretrained(tmpdir)
+            model = LlamaModel.from_pretrained(tmpdir, use_kernels=False, local_files_only=True)
+            self.assertTrue(model._kernels_local_files_only)
+
+            model.set_use_kernels(True)
+            self.assertTrue(model._kernels_local_files_only)
+
+            model.set_use_kernels(True, local_files_only=False)
+            self.assertFalse(model._kernels_local_files_only)
+
+            model.set_use_kernels(True)
+            self.assertFalse(model._kernels_local_files_only)
+
 
 @require_kernels
 class TestKernelMappingDeviceFiltering(TestCasePlus):
     """Test that kernel mappings correctly filter by current device."""
+
+    def test_parameterless_module_uses_its_device(self):
+        model = torch.nn.ModuleList([torch.nn.Identity()]).eval()
+        model.device = MagicMock(type="cuda")
+        kernel_config = KernelConfig({"RMSNorm": {"cuda": "kernels-community/liger-kernels:LigerRMSNorm"}})
+
+        with patch("transformers.utils.import_utils.is_rocm_platform", return_value=False):
+            kernel_config.create_compatible_mapping(model)
+
+        self.assertIn(Mode.INFERENCE, kernel_config.kernel_mapping["RMSNorm"]["cuda"])
 
     @parameterized.expand([("cuda",), ("rocm",)])
     def test_multi_device_mapping_filters_correctly(self, backend):

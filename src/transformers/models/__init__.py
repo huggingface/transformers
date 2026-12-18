@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from .axk2 import *
     from .aya_vision import *
     from .bailing_hybrid import *
+    from .bailing_moe import *
     from .bamba import *
     from .bark import *
     from .bart import *
@@ -52,6 +53,8 @@ if TYPE_CHECKING:
     from .bert_generation import *
     from .bert_japanese import *
     from .bertweet import *
+    from .bienenelfe1 import *
+    from .bienenelfe1_1 import *
     from .big_bird import *
     from .bigbird_pegasus import *
     from .biogpt import *
@@ -115,6 +118,7 @@ if TYPE_CHECKING:
     from .deepseek_v32 import *
     from .deepseek_vl import *
     from .deepseek_vl_hybrid import *
+    from .deepseek_vl_v2 import *
     from .deformable_detr import *
     from .deimv2 import *
     from .deit import *
@@ -368,6 +372,7 @@ if TYPE_CHECKING:
     from .nemotron_asr_streaming import *
     from .nemotron_h import *
     from .nemotron_h_omni import *
+    from .nemotron_parse import *
     from .neomme import *
     from .neucodec import *
     from .nllb import *
@@ -407,6 +412,7 @@ if TYPE_CHECKING:
     from .persimmon import *
     from .phi import *
     from .phi3 import *
+    from .phi3_v import *
     from .phi4_multimodal import *
     from .phimoe import *
     from .phobert import *
@@ -590,6 +596,7 @@ if TYPE_CHECKING:
     from .yolos import *
     from .yoso import *
     from .youtu import *
+    from .yue2_acoustic_tokenizer import *
     from .zamba import *
     from .zamba2 import *
     from .zaya import *

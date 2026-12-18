@@ -315,11 +315,19 @@ def _grouped_mm_fallback_backward(ctx, grad_output):
 
 
 if is_torch_available():
+    # pytorch's grouped_mm fallback, on GPUs without its native kernel, performs a gpu-cpu copy which crashes
+    # during cuda graph capture
+    # refs: https://github.com/pytorch/pytorch/issues/169970 and
+    # https://github.com/pytorch/pytorch/blob/4ed92da2b06e56c792f27e5b31f389beffe0b7e1/aten/src/ATen/native/GroupedMMUtils.h#L188-L193
+    _grouped_mm_fallback_kwargs = (
+        {"tags": (torch.Tag.cudagraph_unsafe,)} if hasattr(torch.Tag, "cudagraph_unsafe") else {}
+    )
     torch.library.custom_op(
         "transformers::grouped_mm_fallback",
         _grouped_mm_fallback,
         mutates_args=(),
         schema="(Tensor input, Tensor weight, Tensor offs) -> Tensor",
+        **_grouped_mm_fallback_kwargs,
     )
     torch.library.register_fake("transformers::grouped_mm_fallback", _grouped_mm_fallback_fake)
     torch.library.register_autograd(
@@ -333,11 +341,25 @@ if is_torch_available():
         _grouped_mm_fallback_bwd,
         mutates_args=(),
         schema="(Tensor input, Tensor weight, Tensor offs, Tensor grad_output) -> (Tensor, Tensor)",
+        **_grouped_mm_fallback_kwargs,
     )
     torch.library.register_fake(
         "transformers::grouped_mm_fallback_backward",
         _grouped_mm_fallback_backward_fake,
     )
+    # torch's own grouped_mm syncs the same way on GPUs without its native kernel (bf16 on Hopper and Blackwell
+    # datacenter only), tagged once CUDA is initialized
+    if hasattr(torch.Tag, "cudagraph_unsafe") and hasattr(torch.ops.aten, "_grouped_mm"):
+
+        def _tag_torch_grouped_mm():
+            native = torch.version.hip is None and all(
+                torch.cuda.get_device_capability(i)[0] in (9, 10) for i in range(torch.cuda.device_count())
+            )
+            tags = torch.ops.aten._grouped_mm.default.tags
+            if not native and torch.Tag.cudagraph_unsafe not in tags:
+                tags.append(torch.Tag.cudagraph_unsafe)
+
+        torch.cuda._lazy_call(_tag_torch_grouped_mm)
 
 
 def _can_use_grouped_mm(input: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> bool:
@@ -615,10 +637,10 @@ ALL_EXPERTS_FUNCTIONS = ExpertsInterface()
 def _cuda_strategy(device: torch.device) -> tuple[float, bool]:
     """
     NVIDIA GPUs: memory bandwidth (bytes/s) from the memory clock (kHz) at double data rate, and a native grouped
-    matmul kernel on Hopper and Blackwell datacenter GPUs.
+    matmul kernel on Hopper and Blackwell datacenter GPUs. Bandwidth is 0 on torch < 2.10, which doesn't report it.
     """
     properties = torch.cuda.get_device_properties(device)
-    bandwidth = 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    bandwidth = 2 * getattr(properties, "memory_clock_rate", 0) * 1e3 * getattr(properties, "memory_bus_width", 0) / 8
     return bandwidth, torch.cuda.get_device_capability(device)[0] in (9, 10)
 
 
@@ -636,7 +658,10 @@ def _rocm_strategy(device: torch.device) -> tuple[float, bool]:
         transfers_per_clock = 16
     elif (9, 4) <= capability < (10, 0):
         transfers_per_clock = 4
-    bandwidth = transfers_per_clock * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    # 0 on torch < 2.10, which doesn't report them
+    clock_rate = getattr(properties, "memory_clock_rate", 0)
+    bus_width = getattr(properties, "memory_bus_width", 0)
+    bandwidth = transfers_per_clock * clock_rate * 1e3 * bus_width / 8
     return bandwidth, False
 
 

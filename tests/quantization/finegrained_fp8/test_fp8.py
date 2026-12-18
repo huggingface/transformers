@@ -510,9 +510,11 @@ class FP8LinearTest(unittest.TestCase):
 
         linear(x).sum().backward()
 
+        # The backward runs in the input's dtype: the weight and its scales are cast to it before they are multiplied
         scale = linear.weight_scale_inv.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
-        expected = torch.ones(1, 5, 384, device=self.device) @ (linear.weight.float() * scale)
-        torch.testing.assert_close(x.grad.float(), expected, rtol=1e-2, atol=1e-1)
+        weight = linear.weight.to(torch.bfloat16) * scale.to(torch.bfloat16)
+        expected = torch.ones(1, 5, 384, dtype=torch.bfloat16, device=self.device) @ weight
+        torch.testing.assert_close(x.grad, expected, rtol=1e-2, atol=1e-1)
 
     def test_grouped_linear_backward_goes_through_dequantized_weight(self):
         """
@@ -527,10 +529,11 @@ class FP8LinearTest(unittest.TestCase):
 
         linear(x).sum().backward()
 
+        # The backward runs in the input's dtype: the weight and its scales are cast to it before they are multiplied
         scale = linear.weight_scale_inv.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
-        weight = (linear.weight.float() * scale).view(2, 256, 256)
-        expected = torch.ones(3, 2, 1, 256, device=self.device) @ weight
-        torch.testing.assert_close(x.grad.float(), expected.squeeze(2), rtol=1e-2, atol=1e-1)
+        weight = (linear.weight.to(torch.bfloat16) * scale.to(torch.bfloat16)).view(2, 256, 256)
+        expected = torch.ones(3, 2, 1, 256, dtype=torch.bfloat16, device=self.device) @ weight
+        torch.testing.assert_close(x.grad, expected.squeeze(2), rtol=1e-2, atol=1e-1)
 
 
 class FP8EmbeddingTest(unittest.TestCase):
@@ -692,3 +695,28 @@ class FP8ModulesToNotConvertTest(unittest.TestCase):
         forget_gate = model.model.layers[0].self_attn.forget_gate
         self.assertNotIsInstance(forget_gate.f_a_proj, FP8Linear)
         self.assertIsInstance(forget_gate.f_b_proj, FP8Linear)
+
+    @parameterized.expand([False, True])
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_unquantized_weights_merged_on_load_take_the_requested_dtype(self, dequantize):
+        # The checkpoint's bf16 `q_conv1d`, `k_conv1d` and `v_conv1d` load merged into `conv1d`
+        from transformers import KimiLinearConfig, KimiLinearForCausalLM
+
+        config = KimiLinearConfig(
+            vocab_size=64, pad_token_id=0, bos_token_id=1, eos_token_id=2, hidden_size=64, intermediate_size=64,
+            num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4, layer_types=["linear_attention"],
+            mlp_layer_types=["dense"], linear_conv_kernel_dim=2, linear_head_dim=16, linear_num_heads=4,
+        )  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            KimiLinearForCausalLM(config).to(torch.bfloat16).save_pretrained(f"{tmp}/bf16")
+            quantized = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(weight_block_size=(16, 16)), device_map="cpu"
+            )
+            quantized.save_pretrained(f"{tmp}/fp8")
+            model = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/fp8",
+                quantization_config=FineGrainedFP8Config(dequantize=dequantize),
+                dtype=torch.float32,
+                device_map="cpu",
+            )
+        self.assertEqual(model.model.layers[0].self_attn.conv1d.weight.dtype, torch.float32)

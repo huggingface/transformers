@@ -14,7 +14,7 @@
 
 import copy
 import unittest
-from unittest.mock import patch
+from contextlib import contextmanager
 
 import pytest
 from packaging import version
@@ -41,7 +41,12 @@ from transformers.testing_utils import (
     slow,
     torch_device,
 )
-from transformers.utils import is_hqq_available, is_optimum_quanto_available, is_torch_greater_or_equal
+from transformers.utils import (
+    is_hqq_available,
+    is_kernels_available,
+    is_optimum_quanto_available,
+    is_torch_greater_or_equal,
+)
 
 
 if is_torch_available():
@@ -52,6 +57,7 @@ if is_torch_available():
         AutoTokenizer,
         Cache,
         CLIPVisionConfig,
+        CompileConfig,
         CTRLConfig,
         CTRLLMHeadModel,
         DynamicCache,
@@ -313,12 +319,14 @@ class CacheTest(unittest.TestCase):
         calibrated_scale = calibrated_scale.clone()
 
         # Even states with a much larger amplitude do not change the scale, which is frozen after calibration
-        cached_keys, _ = layer.update(torch.randn(1, 2, 1, 8) * 100, torch.randn(1, 2, 1, 8))
+        prefill_amax = keys.abs().amax()
+        new_keys = torch.tensor([-2.0, 2.0]).repeat(4).expand(1, 2, 1, 8) * prefill_amax
+        cached_keys, _ = layer.update(new_keys, torch.randn_like(new_keys))
         self.assertEqual(cached_keys.shape, (1, 2, 6, 8))
         self.assertEqual(cached_keys.dtype, keys.dtype)
-        quantized_keys, scale = layer._quantized_keys
+        _, scale = layer._quantized_keys
         self.assertTrue(torch.equal(scale, calibrated_scale))
-        self.assertEqual(quantized_keys.shape, (1, 2, 6, 8))
+        torch.testing.assert_close(cached_keys[:, :, -1:], new_keys.sign() * prefill_amax)
 
     def test_fp8_quantized_cache_rejects_group_wise_options(self):
         """Tests that the `fp8` backend, which quantizes per-tensor, does not silently drop the group-wise options."""
@@ -367,6 +375,131 @@ class CacheTest(unittest.TestCase):
         self.assertFalse(layers[2].is_sliding)
         self.assertIsInstance(layers[3], StaticSlidingWindowLayer)
         self.assertEqual(layers[3].max_cache_len, 48)
+
+    def _sliding_window_model(self, attn_implementation="sdpa", sliding_window=4):
+        config = Gemma3TextConfig(
+            vocab_size=99,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            sliding_window=sliding_window,
+            layer_types=["sliding_attention", "full_attention"],
+            pad_token_id=0,
+        )
+        model = AutoModelForCausalLM.from_config(config).to(torch_device).eval()
+        # Flash attention applies its own causal and sliding windows, from the order of the keys
+        if attn_implementation.startswith("kernels-community/"):
+            if not (is_kernels_available() and torch_device == "cuda"):
+                self.skipTest("Flash attention needs the kernels library and a CUDA device")
+            model = model.to(torch.bfloat16)
+        model.set_attn_implementation(attn_implementation)
+        return model
+
+    @parameterized.expand([("sdpa",), ("eager",), ("flex_attention",), ("kernels-community/flash-attn2",)])
+    def test_static_cache_with_sliding_layers(self, attn_implementation):
+        """Generation past the window of a ring buffer matches a dynamic cache, with or without padding."""
+        model = self._sliding_window_model(attn_implementation)
+        generation_kwargs = {"max_new_tokens": 10, "min_new_tokens": 10, "do_sample": False}
+        padded_ids = torch.randint(1, 99, (2, 7), device=torch_device)
+        padded_ids[0, :3] = 0
+        inputs = [
+            {"input_ids": torch.randint(1, 99, (1, 3), device=torch_device)},
+            {"input_ids": torch.randint(1, 99, (1, 9), device=torch_device)},
+            {"input_ids": padded_ids, "attention_mask": (padded_ids != 0).long()},
+        ]
+        for prompt in inputs:
+            with self.subTest(shape=tuple(prompt["input_ids"].shape)):
+                # Flex is stupid and tries to auto compile internally the flex_attention call even though disable_compile=True
+                if attn_implementation == "flex_attention":
+                    with torch.compiler.set_stance("force_eager"):
+                        expected = model.generate(**prompt, **generation_kwargs)
+                        output = model.generate(
+                            **prompt, cache_implementation="static", disable_compile=True, **generation_kwargs
+                        )
+                else:
+                    expected = model.generate(**prompt, **generation_kwargs)
+                    output = model.generate(
+                        **prompt, cache_implementation="static", disable_compile=True, **generation_kwargs
+                    )
+                self.assertTrue(torch.equal(output, expected))
+
+    @parameterized.expand([("sdpa",), ("eager",), ("flex_attention",), ("kernels-community/flash-attn2",)])
+    def test_static_cache_with_sliding_layers_multi_token_updates(self, attn_implementation):
+        """Chunks that wrap around the ring buffer attend to the same states as with a dynamic cache."""
+        model = self._sliding_window_model(attn_implementation)
+        input_ids = torch.randint(1, 99, (1, 13), device=torch_device)
+        for chunks in ([3, 3, 1, 1, 5], [2, 5, 6], [6, 1, 6]):
+            static_cache = StaticCache(config=model.config, max_cache_len=20)
+            dynamic_cache = DynamicCache(config=model.config)
+            start = 0
+            for length in chunks:
+                chunk = input_ids[:, start : start + length]
+                attention_mask = torch.ones(1, start + length, dtype=torch.long, device=torch_device)
+                with torch.no_grad():
+                    # Flex is stupid and tries to auto compile internally the flex_attention call even though disable_compile=True
+                    if attn_implementation == "flex_attention":
+                        with torch.compiler.set_stance("force_eager"):
+                            logits = model(chunk, attention_mask=attention_mask, cache=static_cache).logits
+                            expected = model(chunk, attention_mask=attention_mask, cache=dynamic_cache).logits
+                    else:
+                        logits = model(chunk, attention_mask=attention_mask, cache=static_cache).logits
+                        expected = model(chunk, attention_mask=attention_mask, cache=dynamic_cache).logits
+                torch.testing.assert_close(logits, expected, msg=f"chunks {chunks}, start {start}")
+                start += length
+
+    @require_torch_accelerator
+    def test_static_cache_with_sliding_layers_compiles_once(self):
+        """Decoding past the window of a ring buffer compiles one graph with static shapes."""
+        model = self._sliding_window_model()
+        input_ids = torch.randint(1, 99, (1, 3), device=torch_device)
+        generation_kwargs = {"max_new_tokens": 10, "min_new_tokens": 10, "do_sample": False}
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            output = model.generate(
+                input_ids,
+                cache_implementation="static",
+                compile_config=CompileConfig(dynamic=False, fullgraph=True),
+                **generation_kwargs,
+            )
+        self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], 1)
+        self.assertTrue(torch.equal(output, model.generate(input_ids, **generation_kwargs)))
+
+    @require_torch_accelerator
+    def test_static_cache_with_sliding_layers_compiles_for_another_length(self):
+        """A second compiled generate with a different cache length, shorter than the window, matches eager."""
+        model = self._sliding_window_model(sliding_window=32)
+        input_ids = torch.randint(1, 99, (2, 4), device=torch_device)
+        torch._dynamo.reset()
+        for max_new_tokens in (5, 9):
+            generation_kwargs = {
+                "max_new_tokens": max_new_tokens,
+                "min_new_tokens": max_new_tokens,
+                "do_sample": False,
+            }
+            output = model.generate(input_ids, cache_implementation="static", **generation_kwargs)
+            self.assertTrue(torch.equal(output, model.generate(input_ids, **generation_kwargs)))
+
+    def test_static_sliding_window_layer_mask_sizes(self):
+        """The mask offsets map every slot of the ring buffer back to its position, negative if it is unwritten."""
+        layer = StaticSlidingWindowLayer(max_cache_len=8, sliding_window=4)
+        self.assertEqual(layer.get_mask_sizes(3), (3, 0))
+        layer.update(torch.rand(1, 1, 3, 2), torch.rand(1, 1, 3, 2))
+
+        def positions(query_length):
+            kv_length, kv_offset = layer.get_mask_sizes(query_length)
+            return (torch.arange(kv_length) + kv_offset).tolist()
+
+        # The new token is written in slot 3 before it attends, slot `s` holds position `s`
+        self.assertEqual(positions(1), [0, 1, 2, 3])
+        # Two new tokens follow the window in order, whose unwritten slot is at a negative position
+        self.assertEqual(positions(2), [-1, 0, 1, 2, 3, 4])
+        layer.update(torch.rand(1, 1, 3, 2), torch.rand(1, 1, 3, 2))
+        # Positions 3, 4 and 5 overwrote slots 3, 0 and 1
+        self.assertEqual(positions(1), [4, 5, 6, 3])
 
     @require_torch_accelerator
     def test_offloaded_cache_prefetches_across_linear_attention_layers(self):
@@ -420,6 +553,56 @@ class CacheTest(unittest.TestCase):
                 keys, values = cache.update(new_states, new_states.clone(), layer_idx)
                 torch.testing.assert_close(keys, torch.cat([states, new_states], dim=-2), rtol=0, atol=0)
                 torch.testing.assert_close(values, torch.cat([states, new_states], dim=-2), rtol=0, atol=0)
+
+    @require_torch_accelerator
+    def test_offloaded_static_cache_with_only_sliding_layers(self):
+        """
+        Regression test for `offloaded_static` on models whose layers are all sliding (e.g. Mistral-7B-v0.1 or
+        Phi-3-mini). `StaticCache` only offloads the non-sliding layers by default, so no layer is offloaded, and
+        `update` used to raise `ValueError: True is not in list` while looking for a layer to prefetch.
+        """
+        config = LlamaConfig(
+            hidden_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4, sliding_window=8
+        )
+        cache = StaticCache(config=config, max_cache_len=32, offloading=True)
+        self.assertTrue(all(cache.is_sliding))
+
+        for seq_len in (5, 1):
+            for layer_idx in range(2):
+                states = torch.rand(1, 4, seq_len, 16, device=torch_device)
+                keys, _ = cache.update(states, states.clone(), layer_idx)
+                self.assertEqual(keys.device.type, torch.device(torch_device).type)
+
+    @require_torch_gpu
+    def test_offloaded_hybrid_cache_skips_linear_parts(self):
+        """
+        Test that full linear or hybrid linear+full layers keep the linear part on device all the time, i.e. they are not offloaded.
+        """
+        hybrid_classes = [
+            LinearAttentionAndFullAttentionLayer,
+            LinearAttentionAndSlidingWindowAttentionLayer,
+            LinearAttentionAndStaticFullAttentionLayer,
+            LinearAttentionAndStaticSlidingWindowAttentionLayer,
+        ]
+        layers = [cls(number_of_states=1, sliding_window=4096, max_cache_len=30) for cls in hybrid_classes]
+        cache = Cache(layers=layers, offloading=True, offload_only_non_sliding=False)
+
+        # Update conv parts
+        for i in range(len(layers)):
+            conv_state = torch.rand(1, 12, 4, device=torch_device)
+            cache.update_conv_state(conv_state, i)
+
+        # Now update the kv and check devices
+        for i in range(len(layers)):
+            k, v = torch.rand(1, 1, 1, 1, device=torch_device), torch.rand(1, 1, 1, 1, device=torch_device)
+            cache.update(k, v, i)
+            # sync in case some movements are not finished on some streams
+            torch.cuda.synchronize(torch_device)
+            # linear part should still be on device
+            self.assertTrue(cache.get_conv_state(i).device.type == torch_device)
+            # k/v should be offloaded
+            self.assertTrue(cache.layers[i].keys.device.type == "cpu")
+            self.assertTrue(cache.layers[i].values.device.type == "cpu")
 
     def test_chunked_prefill_static_cache_per_layer_head_shapes(self):
         """
@@ -1532,49 +1715,66 @@ class CacheHardIntegrationTest(unittest.TestCase):
         tokenizer = AutoTokenizer.from_pretrained(model_repo)
         inputs = tokenizer(["The quick brown fox jumps over the lazy dog"], return_tensors="pt").to(torch_device)
         generation_kwargs = {"max_new_tokens": 3, "do_sample": False, "cache_implementation": "static"}
+        batch_size, seq_len = inputs.input_ids.shape
+        prefill_chunk_size = max(seq_len // 2, 1)
+        generation_config = GenerationConfig(
+            prefill_chunk_size=prefill_chunk_size, num_return_sequences=batch_size, num_beams=0, **generation_kwargs
+        )
+
+        @contextmanager
+        def monitor_early_init():
+            original = Cache.early_initialization
+            COUNTER = [0]
+            CALL_KWARGS = {}
+
+            def _new_early_init(*args, **kwargs):
+                COUNTER[0] += 1
+                CALL_KWARGS.update(kwargs.copy())
+                original(*args, **kwargs)
+
+            try:
+                Cache.early_initialization = _new_early_init
+                yield COUNTER, CALL_KWARGS
+            finally:
+                Cache.early_initialization = original
 
         # Without chunked prefill, the static cache is left to lazily initialize on the (eager) prefill.
-        with patch.object(Cache, "early_initialization", autospec=True) as eager_init:
+        with monitor_early_init() as (call_count, call_kwargs):
             model.generate(**inputs, **generation_kwargs)
-        eager_init.assert_not_called()
+        self.assertEqual(call_count[0], 0)
 
-        # Drop the (now initialized) cache so the chunked-prefill call re-allocates and initializes a fresh one.
-        model._cache = None
         # With chunked prefill, `generate` must initialize the static cache itself, before the prefill runs.
-        prefill_chunk_size = max(inputs.input_ids.shape[-1] // 2, 1)
-        with patch.object(Cache, "early_initialization", autospec=True, wraps=Cache.early_initialization) as init:
+        with monitor_early_init() as (call_count, call_kwargs):
             model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-        init.assert_called_once()
+        self.assertEqual(call_count[0], 1)
 
         # Under TP, eager init is still used but the head count is sharded by `_tp_size` (one device per rank).
         tc = model.config.get_text_config(decoder=True)
         num_kv_heads = getattr(tc, "num_key_value_heads", None) or tc.num_attention_heads
-        model._cache = None
         model._tp_size = num_kv_heads  # divides evenly -> 1 head per rank
-        with patch.object(Cache, "early_initialization", autospec=True) as tp_init:
-            model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-        tp_init.assert_called_once()
-        self.assertEqual(tp_init.call_args.kwargs["num_heads"], 1)
+        with monitor_early_init() as (call_count, call_kwargs):
+            # We cannot actually call `generate` with TP here without crashing, so just call up to the cache's preparation
+            _ = model._prepare_cache_for_generation(generation_config, {}, None, batch_size, seq_len + 3)
+        self.assertEqual(call_count[0], 1)
+        self.assertEqual(call_kwargs["num_heads"], 1)
 
         # A plan that leaves the key projection unsharded keeps every head on each rank.
         tp_plan = model._tp_plan
         for plan in ({}, {"model.layers.*.self_attn.k_proj": "colwise_gather_output"}):
-            model._cache = None
             model._tp_plan = plan
-            with patch.object(Cache, "early_initialization", autospec=True) as tp_init:
-                model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-            tp_init.assert_called_once()
-            self.assertEqual(tp_init.call_args.kwargs["num_heads"], num_kv_heads)
+            with monitor_early_init() as (call_count, call_kwargs):
+                # We cannot actually call `generate` with TP here without crashing, so just call up to the cache's preparation
+                _ = model._prepare_cache_for_generation(generation_config, {}, None, batch_size, seq_len + 3)
+            self.assertEqual(call_count[0], 1)
+            self.assertEqual(call_kwargs["num_heads"], num_kv_heads)
         model._tp_plan = tp_plan
         model._tp_size = None
 
         # A multi-device `device_map` (single `model.device` can't cover all layers) skips eager init -> lazy.
-        model._cache = None
         model.hf_device_map = {"a": 0, "b": 1}
-        with patch.object(Cache, "early_initialization", autospec=True) as md_init:
-            model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-        md_init.assert_not_called()
-        del model.hf_device_map
+        with monitor_early_init() as (call_count, call_kwargs):
+            model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size, disable_compile=True)
+        self.assertEqual(call_count[0], 0)
 
     @require_torch_multi_accelerator
     @slow
@@ -1942,6 +2142,48 @@ class CacheExportIntegrationTest(unittest.TestCase):
             strict=strict,
         )
 
+    @pytest.mark.torch_export_test
+    def test_hybrid_cache_export_decodes_past_sliding_window(self):
+        """The exported decode keeps the sliding layers and generates like eager once their window is full."""
+        from transformers.integrations.executorch import TorchExportableModuleWithHybridCache
+
+        config = Gemma3TextConfig(
+            vocab_size=99,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            sliding_window=4,
+            layer_types=["sliding_attention", "full_attention"],
+        )
+        torch.manual_seed(0)
+        model = AutoModelForCausalLM.from_config(config).eval()
+        prompt = torch.randint(1, 99, (1, 3))
+        new_tokens = 10
+        expected = model.generate(
+            prompt,
+            max_new_tokens=new_tokens,
+            min_new_tokens=new_tokens,
+            do_sample=False,
+            cache_implementation="static",
+        )[0].tolist()
+
+        module = TorchExportableModuleWithHybridCache(model, batch_size=1, max_cache_len=16)
+        self.assertIsInstance(module.cache.layers[0], StaticSlidingWindowLayer)
+        with torch.no_grad():
+            decode = torch.export.export(
+                module, (), {"input_ids": prompt[:, :1], "cache_position": torch.tensor([0])}, strict=False
+            ).module()
+            # Feed the prompt one token at a time, as the ExecuTorch runner does, then decode greedily
+            ids = prompt[0].tolist()
+            for position in range(prompt.shape[1] + new_tokens - 1):
+                logits = decode(input_ids=torch.tensor([[ids[position]]]), cache_position=torch.tensor([position]))
+                if position >= prompt.shape[1] - 1:
+                    ids.append(int(logits[0, -1].argmax()))
+        self.assertEqual(ids, expected)
+
 
 class SyntheticCacheTest(unittest.TestCase):
     """Tests cache behavior with simple dummy data."""
@@ -2040,13 +2282,13 @@ class SyntheticCacheTest(unittest.TestCase):
         prefill:       [1.0, 2.0, 0.0, 0.0]
         update pos 2:  [1.0, 2.0, 3.0, 0.0]
 
-        Scenario 2: Update causing slide
+        Scenario 2: Update past the window (a ring buffer: position p is in slot p % window_size)
         prefill:       [1.0, 2.0, 3.0, 4.0]
-        update pos 4:  [2.0, 3.0, 4.0, 5.0] (shift happens as pos > window_size-1)
+        update pos 4:  [5.0, 2.0, 3.0, 4.0]
 
         Scenario 3: Long prompt handling (prompt_len > window_size)
         input:         [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
-        result:        [3.0, 4.0, 5.0, 6.0] (keeps last window_size tokens)
+        result:        [5.0, 6.0, 3.0, 4.0] (keeps last window_size tokens)
         """
         # Scenario 1: Update within window, no slide yet
         config = copy.deepcopy(self.config)
@@ -2084,7 +2326,7 @@ class SyntheticCacheTest(unittest.TestCase):
         )
         self.assertEqual(
             sliding_cache.layers[0].keys[0, 0, :, 0].tolist(),
-            [2.0, 3.0, 4.0, 5.0],
+            [5.0, 2.0, 3.0, 4.0],
             "Fully sliding StaticCache Scenario 2 failed",
         )
 
@@ -2098,7 +2340,7 @@ class SyntheticCacheTest(unittest.TestCase):
         )
         self.assertEqual(
             sliding_cache.layers[0].keys[0, 0, :, 0].tolist(),
-            [3.0, 4.0, 5.0, 6.0],
+            [5.0, 6.0, 3.0, 4.0],
             "Fully sliding StaticCache Scenario 3 failed",
         )
 
@@ -2175,7 +2417,7 @@ class SyntheticCacheTest(unittest.TestCase):
         prefill:
         static: [1.0, 2.0, 3.0]
         sliding: [10.0, 20.0, 30.0]
-            (stores only [20.0, 30.0])
+            (stores only [30.0, 20.0], position p is in slot p % 2)
 
         update pos 4:
         static: [1.0, 2.0, 3.0, 5.0]
@@ -2189,7 +2431,7 @@ class SyntheticCacheTest(unittest.TestCase):
 
         # Prefill both layers up to cache capacity
         prefill_static = torch.tensor([1.0, 2.0, 3.0])[None, None, :, None]
-        # Sliding window is 2, so it should return full [10.0, 20.0, 30.0], but store only [20.0, 30.0]
+        # Sliding window is 2, so it should return full [10.0, 20.0, 30.0], but store only [30.0, 20.0]
         prefill_sliding = torch.tensor([10.0, 20.0, 30.0])[None, None, :, None]
 
         # Update static layer (layer 0)
@@ -2219,7 +2461,7 @@ class SyntheticCacheTest(unittest.TestCase):
         )
         self.assertEqual(
             hybrid_cache.layers[1].keys[0, 0, :, 0].tolist(),
-            [20.0, 30.0],
+            [30.0, 20.0],
             "Initial sliding layer state is wrong",
         )
         self.assertEqual(
@@ -2253,7 +2495,7 @@ class SyntheticCacheTest(unittest.TestCase):
             "Static layer did not update as expected.",
         )
 
-        # The sliding layer should have shifted, discarding the first element and adding the new one at the end
+        # The sliding layer should have overwritten its oldest element
         self.assertEqual(
             hybrid_cache.layers[1].keys[0, 0, :, 0].tolist(),
             [30.0, 50.0],
@@ -2272,12 +2514,12 @@ class SyntheticCacheTest(unittest.TestCase):
         ─────────────────────────────────────────────
         Prefill:
             static   : [1, 2, 3]
-            sliding  : [10, 20, 30]   (cache keeps [20, 30])
+            sliding  : [10, 20, 30]   (cache keeps [30, 20], position p is in slot p % 2)
         +1 token:
             static   : [1, 2, 3, 5]
             sliding  : [30, 50]       (returned [30, 50])
         +2 tokens:
-            sliding  : [60, 70]       (returned [50, 60, 70])
+            sliding  : [60, 70]       (returned [30, 50, 60, 70])
         """
 
         config = copy.deepcopy(self.config)
@@ -2307,7 +2549,7 @@ class SyntheticCacheTest(unittest.TestCase):
         self.assertEqual(res_static[0][0, 0, :, 0].tolist(), [1.0, 2.0, 3.0, 0.0])
         # Sliding layer returned full prompt but stored the tail
         self.assertEqual(res_sliding[0][0, 0, :, 0].tolist(), [10.0, 20.0, 30.0])
-        self.assertEqual(chunked_cache.layers[1].keys[0, 0, :, 0].tolist(), [20.0, 30.0])
+        self.assertEqual(chunked_cache.layers[1].keys[0, 0, :, 0].tolist(), [30.0, 20.0])
 
         # 2) ONE-TOKEN UPDATE (normal decode)
         new_static = torch.tensor(5.0)[None, None, None, None]
@@ -2338,8 +2580,8 @@ class SyntheticCacheTest(unittest.TestCase):
 
         # Cache now keeps the latest two tokens
         self.assertEqual(chunked_cache.layers[1].keys[0, 0, :, 0].tolist(), [60.0, 70.0])
-        # Returned tensor contains previous last token + new ones
-        self.assertEqual(res_two[0][0, 0, :, 0].tolist(), [50.0, 60.0, 70.0])
+        # Returned tensor contains the previous window + new ones
+        self.assertEqual(res_two[0][0, 0, :, 0].tolist(), [30.0, 50.0, 60.0, 70.0])
 
     def test_hybrid_chunked_cache_extra_cases(self):
         """
@@ -2350,10 +2592,10 @@ class SyntheticCacheTest(unittest.TestCase):
         Single sliding layer, max_cache_len = 3.
 
         Step 0 (prefill 2 tokens, update_len < max_cache_len
-            cache = [10, 20,  0]         returned [10, 20, 0]
+            cache = [10, 20,  0]         returned [10, 20]
 
         Step 1 (add 2 tokens, p = 2, update_len = 2,  p + update_len = 4 > max_cache_len)
-            cache = [20, 30, 40]         returned [10, 20, 30, 40]
+            cache = [40, 20, 30]         returned [0, 10, 20, 30, 40] (the previous window in order, then the new tokens)
         """
 
         config = copy.deepcopy(self.config)
@@ -2373,7 +2615,7 @@ class SyntheticCacheTest(unittest.TestCase):
 
         # internal cache should have first two tokens and a zero pad
         self.assertEqual(cache.layers[0].keys[0, 0, :, 0].tolist(), [10.0, 20.0, 0.0])
-        self.assertEqual(returned_0[0][0, 0, :, 0].tolist(), [10.0, 20.0, 0.0])
+        self.assertEqual(returned_0[0][0, 0, :, 0].tolist(), [10.0, 20.0])
 
         # Step 1 : multi-token update crossing the window boundary
         second_chunk = torch.tensor([30.0, 40.0])[None, None, :, None]  # L = 2
@@ -2383,8 +2625,8 @@ class SyntheticCacheTest(unittest.TestCase):
             layer_idx=0,
         )
 
-        self.assertEqual(cache.layers[0].keys[0, 0, :, 0].tolist(), [20.0, 30.0, 40.0])
-        self.assertEqual(returned_1[0][0, 0, :, 0].tolist(), [10.0, 20.0, 30.0, 40.0])
+        self.assertEqual(cache.layers[0].keys[0, 0, :, 0].tolist(), [40.0, 20.0, 30.0])
+        self.assertEqual(returned_1[0][0, 0, :, 0].tolist(), [0.0, 10.0, 20.0, 30.0, 40.0])
 
 
 ALL_DYNAMIC_LAYERS = (
@@ -2773,8 +3015,12 @@ class CacheCroppingTests(unittest.TestCase):
                 window = sliding_window - int(cache_implementation == "dynamic_sliding")
                 live_length = min(seq_length, window)
                 expected_kv = states[:, None, -live_length:, :]
-                torch.testing.assert_close(layer.keys[..., :live_length, :], expected_kv)
-                torch.testing.assert_close(layer.values[..., :live_length, :], 2 * expected_kv)
+                # Static layers are ring buffers, read them in chronological order
+                slots = torch.arange(live_length)
+                if cache_implementation == "static_sliding":
+                    slots = (slots + seq_length - live_length) % sliding_window
+                torch.testing.assert_close(layer.keys[..., slots, :], expected_kv)
+                torch.testing.assert_close(layer.values[..., slots, :], 2 * expected_kv)
 
             if cache_implementation == "static_sliding":
                 self.assertFalse(layer.keys_history)
