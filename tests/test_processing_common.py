@@ -509,7 +509,7 @@ class ProcessorTesterMixin:
         numpify: bool = False,
         torchify: bool = False,
         size: list[int] | None = None,
-        nested: bool = False,
+        nested: bool = True,
     ):
         """This function prepares a list of PIL images for testing"""
         image_inputs = prepare_image_inputs(
@@ -550,7 +550,8 @@ class ProcessorTesterMixin:
     def prepare_audio_inputs(self, batch_size: int = 1, audio_lengths: list[int] | None = None):
         """This function prepares a list of numpy audio."""
         if audio_lengths is not None:
-            if batch_size is not None and batch_size != len(audio_lengths):
+            # `batch_size=1` is the default value
+            if batch_size != 1 and batch_size != len(audio_lengths):
                 raise ValueError(
                     "Audio inputs cannot be prepared because inferred batch size doesn't match explicitly passed batch size!"
                 )

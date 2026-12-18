@@ -427,7 +427,7 @@ class NeoMMEProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     def test_model_input_names(self):
         processor = self.get_processor()
-        image_inputs = self._apply_images(processor, self.prepare_images_inputs())
+        image_inputs = self._apply_images(processor, self.prepare_images_inputs(nested=False))
         self.assertSetEqual(set(image_inputs.keys()), set(processor.model_input_names))
 
         # Text queries must not include vision inputs.

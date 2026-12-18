@@ -83,7 +83,10 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_multiple_images_preserve_grid_order(self):
         processor = self.get_processor()
         output = processor(
-            images=[self.prepare_images_inputs(size={"height": h, "width": w}) for h, w in [[56, 56], [112, 56]]],
+            images=[
+                self.prepare_images_inputs(nested=False, size={"height": h, "width": w})
+                for h, w in [[56, 56], [112, 56]]
+            ],
             text=(
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> "
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> describe this image"

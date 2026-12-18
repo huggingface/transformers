@@ -39,6 +39,3 @@ class Gemma3nProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def prepare_processor_dict():
         """Override this method to provide custom kwargs for processor initialization."""
         return {"audio_seq_length": 7, "image_seq_length": 5}
-
-    def prepare_images_inputs(self, *args, nested: bool = True, **kwargs):
-        return super().prepare_images_inputs(*args, **kwargs, nested=nested)

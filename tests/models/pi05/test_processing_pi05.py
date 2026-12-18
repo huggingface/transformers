@@ -56,8 +56,6 @@ class PI05ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         return {"state_q01": [-1.0] * 8, "state_q99": [1.0] * 8, "chunk_size": 10}
 
     # Override as PI0.5 needs images to be an explicitly nested batch
-    def prepare_images_inputs(self, *args, nested: bool = True, **kwargs):
-        return super().prepare_images_inputs(*args, **kwargs, nested=nested)
 
     def test_subprocessor_defaults_1_images(self):
         image_processor = self.get_component("image_processor")
@@ -108,12 +106,10 @@ class PI05ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     @require_torch
     def test_multi_camera_padding_and_masks(self):
         processor = self.get_processor()
-        image_a = self.prepare_images_inputs()
-        image_b = self.prepare_images_inputs()
-        image_c = self.prepare_images_inputs()
+        image = self.prepare_images_inputs(nested=False)[0]
 
         outputs = processor(
-            images=[[image_a, image_b], [image_c]],
+            images=[[image, image], [image]],
             text=["task a", "task b"],
             return_tensors="pt",
         )

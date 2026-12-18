@@ -92,10 +92,6 @@ class Lfm2VlProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         return {"chat_template": chat_template}
 
-    # Override as Lfm2VL needs images/video to be an explicitly nested batch
-    def prepare_images_inputs(self, *args, nested: bool = True, **kwargs):
-        return super().prepare_images_inputs(*args, **kwargs, nested=nested)
-
     def get_split_image_expected_tokens(self, processor, image_rows, image_cols, add_thumbnail, image_seq_len):
         text_split_images = [self.image_start_token_id]
         num_patches_tile = processor.image_processor.tile_size // processor.image_processor.encoder_patch_size

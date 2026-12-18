@@ -76,10 +76,6 @@ class EmbeddingGemma2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"expected_dim": 0, "output_length": 1},
         ]
 
-    # Override as EmbeddingGemma 2 needs images to be an explicitly nested batch
-    def prepare_images_inputs(self, *args, nested: bool = True, **kwargs):
-        return super().prepare_images_inputs(*args, **kwargs, nested=nested)
-
     @require_torch
     def test_video_timestamps(self):
         """`add_timestamps=False` omits the timestamps and concatenates one block per frame."""
