@@ -407,8 +407,6 @@ def convert(hf_repo_dir: str, output_dir: str, audio_tokenizer_dir: str, audio_t
         chat_template=CHAT_TEMPLATE.strip() + "\n",
         condition_names=lm["condition_names"],
         condition_edges=lm["condition_edges"],
-        silence_frame=generation["silence_frame"],
-        max_silence_prefill_frames=generation["silence_prefill_max_frames"],
         # the token layout comes from the model config, so `processor_config.json` and `config.json` agree
         num_codebooks=config.num_codebooks,
         audio_stream_eos_id=config.audio_stream_eos_id,

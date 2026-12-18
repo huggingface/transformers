@@ -53,6 +53,13 @@ AUDIO_PAD, AUDIO_EOS, AUDIO_TOKEN, TEXT_PAD = 4097, 4096, 8196, 0
 LOUDNESS, FMAX, SPEAKING_RATE = 8197, 8208, 8219
 UNKNOWN_CONDITIONS = [LOUDNESS + 10, FMAX + 10, SPEAKING_RATE + 30]
 CONDITION_TOKENS = "<|loudness_unknown|><|fmax_unknown|><|speaking_rate_unknown|>"
+# the checkpoint's `config.silence_frame`
+SILENCE_FRAME = [1918, 746, 3544, 234, 1267, 2914, 3944, 2849, 326, 1337]
+
+
+def silence_frames(processor, num_frames: int = 3) -> "torch.Tensor":
+    """The delayed frames of the silence prefill `generate` ends the prompt with."""
+    return processor.build_delay_pattern(torch.tensor(SILENCE_FRAME).repeat(num_frames, 1), num_frames)
 
 
 def prompt(text: str, voice: bool = False) -> str:
@@ -104,6 +111,9 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # the class and the feature extractors, not processor kwargs
         for key in ("processor_class", "feature_extractor", "codec_feature_extractor"):
             processor_dict.pop(key)
+        # the silence prefill is built by `generate` from the model config: `from_pretrained` ignores these keys
+        for key in ("silence_frame", "max_silence_prefill_frames"):
+            processor_dict.pop(key, None)
         with open(
             hf_hub_download(cls.checkpoint, "chat_template.jinja", revision=cls.revision),
             encoding="utf-8",
@@ -299,7 +309,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     def _generate_outputs(self, processor, frames):
         """`generate` output for codec `frames`, from the silence prefill on (3 silence frames, then delayed frames)."""
-        return torch.cat([processor._get_silence_frames(3), processor.build_delay_pattern(frames)])[None]
+        return torch.cat([silence_frames(processor), processor.build_delay_pattern(frames)])[None]
 
     def test_decode_take(self):
         """
@@ -310,7 +320,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         hop_length = processor.audio_tokenizer.config.hop_length
         frames = torch.arange(6 * NUM_CODEBOOKS).reshape(6, NUM_CODEBOOKS)
         frames[-1] = AUDIO_EOS
-        silence = processor._get_silence_frames(3)
+        silence = silence_frames(processor)
         audio_sequences = self._generate_outputs(processor, frames)
         # with the prompt's frames before them, the tokens tell where the silence prefill starts
         voice_frames = processor.build_delay_pattern(self._reference_codes())[None]
@@ -465,7 +475,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         rows[:, -1] = torch.where(is_text, input_ids, AUDIO_TOKEN)
         rows[is_audio, :-1] = inputs["audio_input_ids"][0]
         # `generate` ends the prompt with the silence prefill
-        silence_rows = torch.nn.functional.pad(processor._get_silence_frames(3), (0, 1), value=AUDIO_TOKEN)
+        silence_rows = torch.nn.functional.pad(silence_frames(processor), (0, 1), value=AUDIO_TOKEN)
         return torch.cat([rows, silence_rows]).tolist()
 
     @slow

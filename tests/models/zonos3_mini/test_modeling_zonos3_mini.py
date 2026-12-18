@@ -585,6 +585,8 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     revision = "refs/pr/7"
     codec_checkpoint = "Zyphra/ZAC-1"
     codec_revision = "refs/pr/1"
+    # the checkpoint's `config.silence_frame`
+    silence_frame = [1918, 746, 3544, 234, 1267, 2914, 3944, 2849, 326, 1337]
 
     @classmethod
     def setUpClass(cls):
@@ -625,9 +627,8 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         rows[:, -1] = torch.where(is_text, input_ids, processor.audio_token_id)
         rows[is_audio, :-1] = inputs["audio_input_ids"][index][inputs["audio_input_ids_mask"][index]].cpu()
         # `generate` ends the prompt with the silence prefill
-        silence_rows = torch.nn.functional.pad(
-            processor._get_silence_frames(3), (0, 1), value=processor.audio_token_id
-        )
+        silence = processor.build_delay_pattern(torch.tensor(self.silence_frame).repeat(3, 1), 3)
+        silence_rows = torch.nn.functional.pad(silence, (0, 1), value=processor.audio_token_id)
         return torch.cat([rows, silence_rows]).tolist()
 
     def _with_silence_prefill(self, model, inputs):

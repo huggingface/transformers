@@ -100,8 +100,6 @@ class Zonos3MiniProcessor(ProcessorMixin):
         condition_bucket_counts: list[int] = (10, 10, 30),
         condition_names: list[str] = ("loudness", "fmax", "speaking_rate"),
         condition_edges: dict[str, list[float]] = CONDITION_EDGES,
-        silence_frame: list[int] = (1918, 746, 3544, 234, 1267, 2914, 3944, 2849, 326, 1337),
-        max_silence_prefill_frames: int = 30,
         reference_max_frames: int = 900,
         overlap_frames: int = 4,
         decode_context_frames: int = 30,
@@ -127,10 +125,6 @@ class Zonos3MiniProcessor(ProcessorMixin):
             The names of the conditions, in the order of the condition tokens.
         condition_edges (`dict[str, list[float]]`, *optional*, defaults to the edges of ZONOS3-Mini):
             The bucket edges of each condition, to bucket `condition_values`.
-        silence_frame (`list[int]`, *optional*, defaults to `[1918, 746, 3544, 234, 1267, 2914, 3944, 2849, 326, 1337]`):
-            The codec codes of a silence frame, for the silence prefill.
-        max_silence_prefill_frames (`int`, *optional*, defaults to 30):
-            The maximum number of silence frames.
         reference_max_frames (`int`, *optional*, defaults to 900):
             Reference codes are cut to this many frames.
         overlap_frames (`int`, *optional*, defaults to 4):
@@ -149,8 +143,6 @@ class Zonos3MiniProcessor(ProcessorMixin):
         self.condition_names = list(condition_names)
         self.condition_edges = {name: list(edges) for name, edges in condition_edges.items()}
         self.condition_bucket_counts = list(condition_bucket_counts)
-        self.silence_frame = list(silence_frame)
-        self.max_silence_prefill_frames = max_silence_prefill_frames
         self.num_codebooks = num_codebooks
         self.audio_stream_eos_id = audio_stream_eos_id
         self.audio_stream_bos_id = audio_stream_bos_id
@@ -229,11 +221,6 @@ class Zonos3MiniProcessor(ProcessorMixin):
         with torch.no_grad():
             encoded = audio_tokenizer.encode(**inputs)
         return [codes[:, mask.bool()].T for codes, mask in zip(encoded.audio_codes, encoded.audio_codes_mask)]
-
-    def _get_silence_frames(self, num_frames: int) -> "torch.Tensor":
-        """The delayed frames `(num_frames, num_codebooks)` of the silence the prompt ends with."""
-        silence = torch.tensor(self.silence_frame, dtype=torch.long).repeat(num_frames, 1)
-        return self.build_delay_pattern(silence, num_frames)
 
     def build_delay_pattern(self, codes: "torch.Tensor", length: int | None = None) -> "torch.Tensor":
         num_frames, num_codebooks = codes.shape
