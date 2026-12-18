@@ -38,8 +38,6 @@ if is_torch_available():
     from torch.nn.utils.rnn import pad_sequence
 
 
-# the pause marks `[pause:<seconds>]` are bucketed with these edges into the controls `⟨pause:1⟩` to `⟨pause:10⟩`
-PAUSE_EDGES = (0.35, 0.5, 0.65, 0.85, 1.15, 1.5, 2.0, 2.8, 3.7, 5.0)
 SURFACE_PATTERN = re.compile(
     r"\[(?P<backchannel>backchannel:)?speaker[: ](?P<speaker>\d{1,2})\]|\[pause:(?P<pause>\d+(?:\.\d+)?)s?\]"
 )
@@ -79,6 +77,8 @@ class Zonos3SmallProcessor(ProcessorMixin):
         tts_audio_latents_stride: int = 2,
         audio_token: str = "<|zonos_text_pad|>",
         context_audio_token: str = "⟨context_audio⟩",
+        num_speakers: int = 16,
+        pause_edges: list[float] = (0.35, 0.5, 0.65, 0.85, 1.15, 1.5, 2.0, 2.8, 3.7, 5.0),
     ):
         r"""
         feature_extractor ([`ZacFeatureExtractor`]):
@@ -104,6 +104,12 @@ class Zonos3SmallProcessor(ProcessorMixin):
         context_audio_token (`str`, *optional*, defaults to `"⟨context_audio⟩"`):
             The context-audio token (the model config's `context_audio_token_id`). In a prompt of the chat template it
             is a placeholder: one clip of `audio`, the audio the model listens to.
+        num_speakers (`int`, *optional*, defaults to 16):
+            The number of speaker labels: `[speaker:k]` and `[backchannel:speaker:k]` have a control token for `k` from
+            1 to `num_speakers` and stay text otherwise.
+        pause_edges (`list[float]`, *optional*, defaults to `[0.35, 0.5, 0.65, 0.85, 1.15, 1.5, 2.0, 2.8, 3.7, 5.0]`):
+            The bucket edges, in seconds, of the pause controls: `[pause:<seconds>]` takes the control `⟨pause:k⟩` of
+            the `k`-th edge it reaches and stays text under the first one.
         """
         self.audio_token = tokenizer.audio_token if hasattr(tokenizer, "audio_token") else audio_token
         self.context_audio_token = context_audio_token
@@ -114,6 +120,8 @@ class Zonos3SmallProcessor(ProcessorMixin):
         self.audio_stream_bos_id = audio_stream_bos_id
         self.audio_latents_stride = audio_latents_stride
         self.tts_audio_latents_stride = tts_audio_latents_stride
+        self.num_speakers = num_speakers
+        self.pause_edges = list(pause_edges)
         super().__init__(tokenizer, feature_extractor, audio_tokenizer=audio_tokenizer, chat_template=chat_template)
 
     @property
@@ -130,17 +138,16 @@ class Zonos3SmallProcessor(ProcessorMixin):
             "audio_labels",
         ]
 
-    @staticmethod
-    def _surface_token(match: re.Match) -> str:
+    def _surface_token(self, match: re.Match) -> str:
         """
-        The control token of a speaker label or pause mark; pauses under 0.35 s and speakers outside 1..16 stay
-        text.
+        The control token of a speaker label or pause mark; pauses under the first edge of `pause_edges` and speakers
+        outside 1 to `num_speakers` stay text.
         """
         if match["pause"] is not None:
-            bucket = bisect.bisect_right(PAUSE_EDGES, float(match["pause"]) + 1e-9)
+            bucket = bisect.bisect_right(self.pause_edges, float(match["pause"]) + 1e-9)
             return f"⟨pause:{bucket}⟩" if bucket else match[0]
         speaker = int(match["speaker"])
-        if not 1 <= speaker <= 16:
+        if not 1 <= speaker <= self.num_speakers:
             return match[0]
         return f"⟨{'backchannel' if match['backchannel'] else 'speaker'}:{speaker}⟩"
 
@@ -464,9 +471,10 @@ class Zonos3SmallProcessor(ProcessorMixin):
         token_ids = torch.as_tensor(token_ids)
         if token_ids.ndim == 2:
             return [self.decode_text(row) for row in token_ids]
-        surfaces = {f"⟨speaker:{k}⟩": f"[speaker:{k}]" for k in range(1, 17)}
-        surfaces |= {f"⟨backchannel:{k}⟩": f"[backchannel:speaker:{k}]" for k in range(1, 17)}
-        surfaces |= {f"⟨pause:{k}⟩": f"[pause:{edge:g}]" for k, edge in enumerate(PAUSE_EDGES, 1)}
+        speakers = range(1, self.num_speakers + 1)
+        surfaces = {f"⟨speaker:{k}⟩": f"[speaker:{k}]" for k in speakers}
+        surfaces |= {f"⟨backchannel:{k}⟩": f"[backchannel:speaker:{k}]" for k in speakers}
+        surfaces |= {f"⟨pause:{k}⟩": f"[pause:{edge:g}]" for k, edge in enumerate(self.pause_edges, 1)}
         # the controls are the ids from `⟨system⟩` on; the tokenizer drops the special tokens of a run of text ids
         first_control_id = self.tokenizer.convert_tokens_to_ids("⟨system⟩")
         pieces, run = [], []
