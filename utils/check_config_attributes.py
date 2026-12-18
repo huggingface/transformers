@@ -84,6 +84,8 @@ SPECIAL_CASES_TO_ALLOW = {
         "condition_bucket_counts",
         "silence_frame",
     ],
+    # Read by the generation mixins (`generation_zonos3_small.py`, `generation_zonos3_mini.py`)
+    "Zonos3SmallConfig": ["audio_stream_eos_id", "silence_frame"],
     "Gemma4UnifiedAudioConfig": ["audio_embed_dim"],  # Used as meta data for other attributes/properties
     "Gemma4UnifiedVisionConfig": [
         "patch_size",
