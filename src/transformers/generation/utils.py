@@ -1995,15 +1995,7 @@ class GenerationMixin(ContinuousMixin):
         self: "GenerativePreTrainedModel", generation_config, input_ids_length, has_default_max_length
     ):
         """Performs validation related to the resulting generated length"""
-        # 1. Max length warnings related to poor parameterization
-        if has_default_max_length and generation_config.max_new_tokens is None:
-            # 20 is the default max_length of the generation config
-            warnings.warn(
-                f"Using the model-agnostic default `max_length` (={generation_config.max_length}) to control the "
-                "generation length. We recommend setting `max_new_tokens` to control the maximum length of the "
-                "generation.",
-                UserWarning,
-            )
+        # 1. Max length error
         if input_ids_length >= generation_config.max_length:
             input_ids_string = "decoder_input_ids" if self.config.is_encoder_decoder else "input_ids"
             raise ValueError(
@@ -2049,13 +2041,6 @@ class GenerationMixin(ContinuousMixin):
         """Prepared max and min length in generation configs to avoid clashes between similar attributes"""
 
         if generation_config.max_new_tokens is not None:
-            if not has_default_max_length and generation_config.max_length is not None:
-                logger.warning(
-                    f"Both `max_new_tokens` (={generation_config.max_new_tokens}) and `max_length`(="
-                    f"{generation_config.max_length}) seem to have been set. `max_new_tokens` will take precedence. "
-                    "Please refer to the documentation for more information. "
-                    "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
-                )
             generation_config.max_length = generation_config.max_new_tokens + input_ids_length
 
         # If both `inputs_embeds` and `input_ids` are passed, we correct length with `inputs_tensor.shape`
@@ -2075,13 +2060,6 @@ class GenerationMixin(ContinuousMixin):
 
         # same for min length
         if generation_config.min_new_tokens is not None:
-            if not has_default_min_length:
-                logger.warning(
-                    f"Both `min_new_tokens` (={generation_config.min_new_tokens}) and `min_length`(="
-                    f"{generation_config.min_length}) seem to have been set. `min_new_tokens` will take precedence. "
-                    "Please refer to the documentation for more information. "
-                    "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
-                )
             generation_config.min_length = generation_config.min_new_tokens + input_ids_length
 
         elif (
@@ -2122,6 +2100,10 @@ class GenerationMixin(ContinuousMixin):
         # with ``strict=True``. deepcopy can only be processed if ``strict=False``.
         generation_config = copy.deepcopy(generation_config)
 
+        # Lengths set by the user: once the defaults are merged, we can't tell them apart
+        user_max_length = kwargs.get("max_length") or generation_config.max_length
+        user_min_length = kwargs.get("min_length") or generation_config.min_length
+
         # First set values from the loaded `self.generation_config`, then set default values (BC)
         #
         # Only update values that are `None`, i.e. these values were not explicitly set by users to `generate()`,
@@ -2134,6 +2116,29 @@ class GenerationMixin(ContinuousMixin):
 
         # Finally, if there are any kwargs, update config with it -> highest priority at the end
         model_kwargs = generation_config.update(**kwargs)
+
+        if generation_config.max_new_tokens is not None:
+            if user_max_length is not None:
+                logger.warning(
+                    f"Both `max_new_tokens` (={generation_config.max_new_tokens}) and `max_length`(="
+                    f"{user_max_length}) seem to have been set. `max_new_tokens` will take precedence. "
+                    "Please refer to the documentation for more information. "
+                    "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
+                )
+        elif user_max_length is None and self.generation_config.max_length is None:
+            warnings.warn(
+                f"Using the model-agnostic default `max_length` (={generation_config.max_length}) to control the "
+                "generation length. We recommend setting `max_new_tokens` to control the maximum length of the "
+                "generation.",
+                UserWarning,
+            )
+        if generation_config.min_new_tokens is not None and user_min_length is not None:
+            logger.warning(
+                f"Both `min_new_tokens` (={generation_config.min_new_tokens}) and `min_length`(="
+                f"{user_min_length}) seem to have been set. `min_new_tokens` will take precedence. "
+                "Please refer to the documentation for more information. "
+                "(https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)"
+            )
 
         # Related to #40039: prior to this PR, models with sliding window attention were forced to have
         # `cache_implementation="hybrid"` (the static sliding window cache). For these models, we now want to use
