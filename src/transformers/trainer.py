@@ -4513,6 +4513,10 @@ class Trainer:
         else:
             commit_message = f"Training in progress, epoch {int(self.state.epoch)}"
 
+        def warn_on_upload_failure(folder, job):
+            if not job.cancelled() and (error := job.exception()) is not None:
+                logger.warning(f"Failed to upload '{folder}' to the Hub: {error}")
+
         model_push_job = hf_api().upload_folder(
             repo_id=self.hub_model_id,
             folder_path=output_dir,
@@ -4522,6 +4526,7 @@ class Trainer:
             ignore_patterns=["_*", f"{PREFIX_CHECKPOINT_DIR}-*"],
             revision=self.args.hub_revision,
         )
+        model_push_job.add_done_callback(partial(warn_on_upload_failure, output_dir))
 
         push_jobs = [model_push_job]
 
@@ -4538,6 +4543,7 @@ class Trainer:
                 run_as_future=True,
                 revision=self.args.hub_revision,
             )
+            checkpoint_push.add_done_callback(partial(warn_on_upload_failure, checkpoint_folder))
             push_jobs.append(checkpoint_push)
 
         if self.push_in_progress is None or self.push_in_progress.is_done():
