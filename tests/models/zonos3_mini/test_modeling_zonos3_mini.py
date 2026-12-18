@@ -580,9 +580,9 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     SPEAKER_EMBEDDING_ATOL = 5e-6
     WAVEFORM_ATOL = 5e-7
 
-    # TODO: at release, "Zyphra/ZONOS3-Mini-transformers" without a revision, and no `audio_tokenizer=` (codec lines)
-    checkpoint = "Zyphra/ZONOS3-Mini-transformers"
-    revision = "refs/pr/3"
+    # TODO: at release, "Zyphra/ZONOS3-Mini" without a revision, and no `audio_tokenizer=` (codec lines)
+    checkpoint = "Zyphra/ZONOS3-Mini"
+    revision = "refs/pr/7"
     codec_checkpoint = "Zyphra/ZAC-1"
     codec_revision = "refs/pr/1"
 

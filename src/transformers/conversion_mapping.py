@@ -1706,7 +1706,7 @@ def _build_checkpoint_conversion_mapping():
                 operations=[MergeModulelist(dim=0)],
             ),
         ],
-        # Zyphra/ZONOS3-Mini-transformers keys: speaker encoder at the top level, attention residual queries named after the
+        # Zyphra/ZONOS3-Mini keys: speaker encoder at the top level, attention residual queries named after the
         # original depth router
         "zonos3_mini": [
             WeightRenaming(r"^speaker_encoder\.", "model.speaker_encoder."),

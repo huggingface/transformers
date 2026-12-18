@@ -45,8 +45,8 @@ pip install zyphra-textnorm
 from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
-model_id = "Zyphra/ZONOS3-Mini-transformers"
-revision = "refs/pr/3"  # TODO: drop at release
+model_id = "Zyphra/ZONOS3-Mini"
+revision = "refs/pr/7"  # TODO: drop at release
 codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
@@ -78,8 +78,8 @@ processor.save_audio(audio, "output.wav")
 from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
-model_id = "Zyphra/ZONOS3-Mini-transformers"
-revision = "refs/pr/3"  # TODO: drop at release
+model_id = "Zyphra/ZONOS3-Mini"
+revision = "refs/pr/7"  # TODO: drop at release
 codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
@@ -115,8 +115,8 @@ processor.save_audio(audio, "output_voice_cloning.wav")
 from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
-model_id = "Zyphra/ZONOS3-Mini-transformers"
-revision = "refs/pr/3"  # TODO: drop at release
+model_id = "Zyphra/ZONOS3-Mini"
+revision = "refs/pr/7"  # TODO: drop at release
 codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
@@ -160,8 +160,8 @@ Three properties of the speech can be requested with `condition_values`. Each va
 from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
-model_id = "Zyphra/ZONOS3-Mini-transformers"
-revision = "refs/pr/3"  # TODO: drop at release
+model_id = "Zyphra/ZONOS3-Mini"
+revision = "refs/pr/7"  # TODO: drop at release
 codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
@@ -196,8 +196,8 @@ processor.save_audio(audio, "output_conditions.wav")
 from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
 
 
-model_id = "Zyphra/ZONOS3-Mini-transformers"
-revision = "refs/pr/3"  # TODO: drop at release
+model_id = "Zyphra/ZONOS3-Mini"
+revision = "refs/pr/7"  # TODO: drop at release
 codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
 model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")

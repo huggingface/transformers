@@ -67,9 +67,9 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     # a 1 s clip is 60 frames of the tiny ZAC-1 below, one audio token each: its prompt is 79 tokens
     audio_unstructured_max_length = 100
 
-    # TODO: at release, "Zyphra/ZONOS3-Mini-transformers" without a revision, and no `audio_tokenizer=` (codec lines)
-    checkpoint = "Zyphra/ZONOS3-Mini-transformers"
-    revision = "refs/pr/3"
+    # TODO: at release, "Zyphra/ZONOS3-Mini" without a revision, and no `audio_tokenizer=` (codec lines)
+    checkpoint = "Zyphra/ZONOS3-Mini"
+    revision = "refs/pr/7"
     codec_checkpoint = "Zyphra/ZAC-1"
     codec_revision = "refs/pr/1"
 

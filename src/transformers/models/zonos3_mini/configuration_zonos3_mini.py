@@ -34,7 +34,7 @@ SPEAKER_ENCODER_STAGES = [
 ]
 
 
-@auto_docstring(checkpoint="Zyphra/ZONOS3-Mini-transformers")
+@auto_docstring(checkpoint="Zyphra/ZONOS3-Mini")
 @strict
 class Zonos3MiniSpeakerEncoderConfig(PreTrainedConfig):
     r"""
@@ -108,7 +108,7 @@ class Zonos3MiniSpeakerEncoderConfig(PreTrainedConfig):
                 channels = out_channels
 
 
-@auto_docstring(checkpoint="Zyphra/ZONOS3-Mini-transformers")
+@auto_docstring(checkpoint="Zyphra/ZONOS3-Mini")
 @strict
 class Zonos3MiniConfig(PreTrainedConfig):
     r"""
