@@ -910,8 +910,7 @@ class TableTransformerDecoder(TableTransformerPreTrainedModel):
             hidden_states = layer_outputs[0]
 
             if self.config.auxiliary_loss:
-                hidden_states = self.layernorm(hidden_states)
-                intermediate += (hidden_states,)
+                intermediate += (self.layernorm(hidden_states),)
 
             if output_attentions:
                 all_self_attns += (layer_outputs[1],)

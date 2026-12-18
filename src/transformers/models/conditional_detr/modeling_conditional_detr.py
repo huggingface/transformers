@@ -1298,8 +1298,7 @@ class ConditionalDetrDecoder(ConditionalDetrPreTrainedModel):
             )
 
             if self.config.auxiliary_loss:
-                hidden_states = self.layernorm(hidden_states)
-                intermediate += (hidden_states,)
+                intermediate += (self.layernorm(hidden_states),)
 
         # finally, apply layernorm
         hidden_states = self.layernorm(hidden_states)
