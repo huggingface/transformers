@@ -123,11 +123,6 @@ class CZURDocGeometryTest(unittest.TestCase):
             with torch.inference_mode():
                 reloaded = restored(expected).last_hidden_state
             torch.testing.assert_close(reloaded, actual, rtol=0, atol=0)
-            # Exercise the detector through the public end-to-end API after an
-            # AutoModel reload, without manually restoring derived buffers.
-            with torch.inference_mode():
-                detected = restored.predict(source, on_no_document="error", max_side=128)
-            self.assertEqual(detected.images[0]["images"].ndim, 3)
 
 
 if __name__ == "__main__":

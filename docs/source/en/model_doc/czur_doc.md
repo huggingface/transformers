@@ -39,27 +39,18 @@ pip install timm torchvision opencv-python
 
 ### Single input inference
 
-Load the converted checkpoint with `AutoImageProcessor` and `AutoModel`.
+Load the converted checkpoint with `AutoModel`.
 
 The example below reads `data/document.jpg`, as in the original CZUR CLI example,
 and saves the cropped and dewarped image.
 
 ```python
-import torch
 from PIL import Image
 
-from transformers import AutoImageProcessor, AutoModel
+from transformers import AutoModel
 
 checkpoint = "CZUR-Research/czur_doc_small_hf"
-image_processor = AutoImageProcessor.from_pretrained(checkpoint)
-device = "cuda:0" if torch.cuda.is_available() else "cpu"
-model = AutoModel.from_pretrained(
-    checkpoint, use_kernels=False, low_cpu_mem_usage=False, device_map=device
-).eval()
-# The detector stride is derived from the config rather than stored in the checkpoint.
-head = model.detector.model[-1]
-if head.stride.is_meta:
-    head.stride = torch.tensor(model.config.crop_config["strides"], dtype=torch.float32, device=device)
+model = AutoModel.from_pretrained(checkpoint, use_kernels=False).eval()
 image = Image.open("data/document.jpg")
 outputs = model.predict(image, max_side=3000, fill="white")
 results = outputs.images
@@ -83,20 +74,12 @@ separately, then the resized inputs are stacked for Stage1 inference. Final
 images can have different sizes.
 
 ```python
-import torch
 from PIL import Image
 
-from transformers import AutoImageProcessor, AutoModel
+from transformers import AutoModel
 
 checkpoint = "CZUR-Research/czur_doc_small_hf"
-image_processor = AutoImageProcessor.from_pretrained(checkpoint)
-device = "cuda:0" if torch.cuda.is_available() else "cpu"
-model = AutoModel.from_pretrained(
-    checkpoint, use_kernels=False, low_cpu_mem_usage=False, device_map=device
-).eval()
-head = model.detector.model[-1]
-if head.stride.is_meta:
-    head.stride = torch.tensor(model.config.crop_config["strides"], dtype=torch.float32, device=device)
+model = AutoModel.from_pretrained(checkpoint, use_kernels=False).eval()
 images = [Image.open("data/document.jpg"), Image.open("data/magazine.jpg")]
 outputs = model.predict(images, max_side=3000)
 results = outputs.images
@@ -110,9 +93,9 @@ By default, images without a reliable document detection retain their full
 source extent before dewarping. Pass `on_no_document="error"` to
 `model.predict` to raise an exception instead.
 
-To dewarp an image without corner detection, load the model with `crop=False`
-and call the image processor with `crop=False`. This also omits the crop weight
-download. To provide your own corners, pass `document_corners=[corners]`, with
+To dewarp an image without corner detection, pass `crop=False` to
+`model.predict()`. This skips detection but does not change the checkpoint files
+downloaded. To provide your own corners, pass `document_corners=[corners]`, with
 one finite `(4, 2)` array in source-image pixel coordinates per image.
 
 For perspective cropping without UV dewarping, pass `dewarp=False` to
@@ -120,20 +103,18 @@ For perspective cropping without UV dewarping, pass `dewarp=False` to
 
 `AutoModel.from_pretrained()` and `AutoImageProcessor.from_pretrained()` accept
 `cache_dir`, `revision`, `token`, `force_download`, and `local_files_only`.
-Set `local_files_only=True` to use a previously cached checkpoint offline. The
-examples disable low-memory loading because the detector's derived stride tensor
-must be materialized before inference.
+Set `local_files_only=True` to use a previously cached checkpoint offline.
 
-### Save and load with Auto classes
+### Load the image processor directly
 
-The original CZUR bundle has its own configuration and separate component weights.
-After importing it, save a Transformers checkpoint to load it with Auto classes:
+The model's `predict()` method creates the processor it needs internally. Use
+`AutoImageProcessor` directly when you need the lower-level preprocessing and
+post-processing APIs:
 
 ```python
-from transformers import AutoImageProcessor, AutoModel
+from transformers import AutoImageProcessor
 
 checkpoint = "CZUR-Research/czur_doc_small_hf"
-model = AutoModel.from_pretrained(checkpoint, use_kernels=False)
 image_processor = AutoImageProcessor.from_pretrained(checkpoint, backend="pil")
 ```
 

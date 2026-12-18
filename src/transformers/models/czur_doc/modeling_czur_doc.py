@@ -1215,9 +1215,9 @@ class CZURDocModel(PreTrainedModel):
             # intentionally not checkpoint parameters. Initialize them here so
             # AutoModel reloads can run predict() without manual repair.
             head = self.detector.model[-1]
-            head.stride = torch.tensor(self.detector.config["strides"], dtype=torch.float32)
-            head.anchors = torch.empty(0)
-            head.strides = torch.empty(0)
+            head.stride = torch.tensor(self.detector.config["strides"], dtype=torch.float32, device="cpu")
+            head.anchors = torch.empty(0, device="cpu")
+            head.strides = torch.empty(0, device="cpu")
         self.geometry = ConvNeXtV2TinyUNetDewarpModel(**config.uv_config)
         # Include deterministic sampling/normalization buffers in converted
         # checkpoints so loading under the meta device preserves their values.
