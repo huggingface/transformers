@@ -1625,12 +1625,12 @@ class Zonos3MiniModel(Zonos3MiniPreTrainedModel):
         if speaker_embeddings is not None:
             # the speaker encoder runs in float32 (and released voices store float32 embeddings): they join the
             # sequence in the dtype of the language model
-            speaker_embeds = self.speaker_proj(speaker_embeddings.to(self.speaker_proj.weight.dtype))
+            speaker_embeddings = self.speaker_proj(speaker_embeddings.to(self.speaker_proj.weight.dtype))
             torch_compilable_check(
-                speaker_token_mask.sum() == speaker_embeds.shape[0],
-                f"Speaker tokens do not match the {speaker_embeds.shape[0]} speaker embeddings.",
+                speaker_token_mask.sum() == speaker_embeddings.shape[0],
+                f"Speaker tokens do not match the {speaker_embeddings.shape[0]} speaker embeddings.",
             )
-            inputs_embeds = inputs_embeds.masked_scatter(speaker_token_mask[..., None].bool(), speaker_embeds)
+            inputs_embeds = inputs_embeds.masked_scatter(speaker_token_mask[..., None].bool(), speaker_embeddings)
 
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)

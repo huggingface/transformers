@@ -203,9 +203,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         codes = self._reference_codes()
         num_frames = len(codes) + NUM_CODEBOOKS - 1
 
-        inputs = processor(
-            text=prompt("hello world", voice=True), speaker_reference_codes=[codes], return_tensors="pt"
-        )
+        inputs = processor(text=prompt("hello world", voice=True), speaker_audio_codes=[codes], return_tensors="pt")
 
         input_ids = inputs["input_ids"][0]
         self.assertTrue((input_ids[:num_frames] == AUDIO_TOKEN).all())
@@ -258,7 +256,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         plain = processor(text=[prompt(item) for item in texts], return_tensors="pt")
         voiced = processor(
             text=[prompt(item, voice=True) for item in texts],
-            speaker_reference_codes=[codes, codes[:2]],
+            speaker_audio_codes=[codes, codes[:2]],
             return_tensors="pt",
         )
 
@@ -283,10 +281,10 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         for kwargs in (
             {"text": prompt("hello"), "condition_values": {"pitch": 1.0}},
             {"text": prompt("hello", voice=True)},
-            {"text": prompt("hello"), "speaker_reference_codes": [codes]},
+            {"text": prompt("hello"), "speaker_audio_codes": [codes]},
             {"text": prompt("hello"), "return_tensors": "np"},
         ):
-            with self.subTest(**{k: v for k, v in kwargs.items() if k != "speaker_reference_codes"}):
+            with self.subTest(**{k: v for k, v in kwargs.items() if k != "speaker_audio_codes"}):
                 with self.assertRaises(ValueError):
                     processor(**kwargs)
 
@@ -346,7 +344,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # with the reference codes, their last `decode_context_frames` are decoded first, then dropped from the audio
         reference = self._reference_codes()
         with mock.patch.object(processor.audio_tokenizer, "decode", side_effect=decode) as codec_decode:
-            audio = processor.decode(audio_sequences, speaker_reference_codes=[reference], decode_context_frames=2)[0]
+            audio = processor.decode(audio_sequences, speaker_audio_codes=[reference], decode_context_frames=2)[0]
         audio_codes = codec_decode.call_args_list[0].args[0]
         self.assertEqual(audio_codes.shape, (1, NUM_CODEBOOKS, 2 + 3 + 5))
         torch.testing.assert_close(audio_codes[0, :, :2].T, reference[-2:])
@@ -373,7 +371,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     def test_apply_chat_template_voice(self):
         """
-        `audio` item -> voice placeholder, filled by a clip or by `speaker_reference_codes`, as the processor does.
+        `audio` item -> voice placeholder, filled by a clip or by `speaker_audio_codes`, as the processor does.
         Common audio chat tests are multi-turn (skipped).
         """
         processor = self.get_processor()
@@ -384,9 +382,9 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             conversation,
             tokenize=True,
             return_dict=True,
-            processor_kwargs={"speaker_reference_codes": [codes]},
+            processor_kwargs={"speaker_audio_codes": [codes]},
         )
-        expected = processor(text=prompt("hello world", voice=True), speaker_reference_codes=[codes])
+        expected = processor(text=prompt("hello world", voice=True), speaker_audio_codes=[codes])
         for key in expected:
             torch.testing.assert_close(inputs[key], expected[key])
 
@@ -407,13 +405,13 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         codes = self._reference_codes()
         inputs = processor(
             text=prompt("It costs $5 [laugh].", voice=True),
-            speaker_reference_codes=[codes],
+            speaker_audio_codes=[codes],
             condition_values={"loudness": -25.0},
             language="en",
         )
         expected = processor(
             text=prompt("It costs five dollars [laugh].", voice=True),
-            speaker_reference_codes=[codes],
+            speaker_audio_codes=[codes],
             condition_values={"loudness": -25.0},
             text_normalization=False,
         )
@@ -500,7 +498,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
         reference = processor(
             text=prompt(expected["text"], voice=True),
-            speaker_reference_codes=[voice["codes"]],
+            speaker_audio_codes=[voice["codes"]],
             return_tensors="pt",
         )
         embedding = processor(

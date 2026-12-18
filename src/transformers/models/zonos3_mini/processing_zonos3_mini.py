@@ -66,8 +66,8 @@ class Zonos3MiniProcessorKwargs(ProcessingKwargs, total=False):
         edges. Conditions that are missing or `None` are unknown.
     speaker_embeddings (`torch.Tensor` of shape `(batch_size, 192)`, *optional*):
         Speaker embeddings, one per item: each takes the place of a speaker token of the prompt.
-    speaker_reference_codes (`list[torch.Tensor]`, *optional*):
-        Precomputed reference codes, one `(num_frames, num_codebooks)` tensor per item, e.g. the `codes` of a
+    speaker_audio_codes (`list[torch.Tensor]`, *optional*):
+        Precomputed codes of a voice, one `(num_frames, num_codebooks)` tensor per item, e.g. the `codes` of a
         `voices/<Name>.safetensors` file of the checkpoint, loaded with `safetensors`.
     """
 
@@ -75,7 +75,7 @@ class Zonos3MiniProcessorKwargs(ProcessingKwargs, total=False):
     text_normalization: bool
     condition_values: dict | list | None
     speaker_embeddings: object | None
-    speaker_reference_codes: list | None
+    speaker_audio_codes: list | None
 
 
 @requires(backends=("torch",))
@@ -246,7 +246,7 @@ class Zonos3MiniProcessor(ProcessorMixin):
         audio: AudioInput | None = None,
         **kwargs: Unpack[Zonos3MiniProcessorKwargs],
     ):
-        voices = [audio, kwargs.get("speaker_reference_codes"), kwargs.get("speaker_embeddings")]
+        voices = [audio, kwargs.get("speaker_audio_codes"), kwargs.get("speaker_embeddings")]
         num_voices = sum(len(voice) for voice in voices if voice is not None)
         num_audio_tokens = sum(prompt.count(self.audio_token) for prompt in text)
         if num_voices != num_audio_tokens:
@@ -290,14 +290,14 @@ class Zonos3MiniProcessor(ProcessorMixin):
 
         # tokenize the voice clips
         speaker_embeddings = output_kwargs.get("speaker_embeddings")
-        reference_codes = output_kwargs.get("speaker_reference_codes") or []
+        speaker_audio_codes = output_kwargs.get("speaker_audio_codes") or []
         if audio is not None:
-            reference_codes = self._process_audio(audio, **audio_kwargs)
+            speaker_audio_codes = self._process_audio(audio, **audio_kwargs)
 
         # a voice is the delayed frames of its reference codes, or a speaker embedding
         voice_frames = [
             self.build_delay_pattern(torch.as_tensor(codes)[: self.reference_max_frames].cpu())
-            for codes in reference_codes
+            for codes in speaker_audio_codes
         ]
 
         # expand audio tokens in text: one audio token per frame of the voice, or one speaker token
@@ -349,7 +349,7 @@ class Zonos3MiniProcessor(ProcessorMixin):
         audio_input_ids: "torch.Tensor",
         input_ids: "torch.Tensor | None" = None,
         silence_prefill_frames: int | None = None,
-        speaker_reference_codes: "list[torch.Tensor] | None" = None,
+        speaker_audio_codes: "list[torch.Tensor] | None" = None,
         decode_context_frames: int | None = None,
     ) -> "torch.Tensor | list[torch.Tensor]":
         r"""
@@ -365,7 +365,7 @@ class Zonos3MiniProcessor(ProcessorMixin):
                 are those of their last audio tokens. When not given, `audio_input_ids` holds these frames only.
             silence_prefill_frames (`int`, *optional*):
                 The number of silence frames of the prompts, the processor's default if not given.
-            speaker_reference_codes (`list[torch.Tensor]`, *optional*):
+            speaker_audio_codes (`list[torch.Tensor]`, *optional*):
                 The reference codes of each item: when given, the last `decode_context_frames` of them are decoded
                 before the speech (and dropped), for a smoother start.
             decode_context_frames (`int`, *optional*):
@@ -407,10 +407,9 @@ class Zonos3MiniProcessor(ProcessorMixin):
 
         # and after the last frames of the reference codes, as many for every item
         num_context_frames = 0
-        if speaker_reference_codes is not None and start == 0:
+        if speaker_audio_codes is not None and start == 0:
             reference_codes = [
-                torch.as_tensor(codes, dtype=torch.long)[: self.reference_max_frames]
-                for codes in speaker_reference_codes
+                torch.as_tensor(codes, dtype=torch.long)[: self.reference_max_frames] for codes in speaker_audio_codes
             ]
             num_context_frames = min(decode_context_frames, *(len(codes) for codes in reference_codes))
             context = torch.stack([codes[len(codes) - num_context_frames :] for codes in reference_codes])

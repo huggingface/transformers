@@ -701,7 +701,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         inputs = self.processor(
             text=prompt(self.expected["prompt"]["text"], voice=True),
-            speaker_reference_codes=[self.voice["codes"]],
+            speaker_audio_codes=[self.voice["codes"]],
             text_normalization=False,
             return_tensors="pt",
         ).to(torch_device)
@@ -725,7 +725,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         inputs = self.processor(
             text=prompt(self.expected["prompt"]["text"], voice=True),
-            speaker_reference_codes=[self.voice["codes"]],
+            speaker_audio_codes=[self.voice["codes"]],
             text_normalization=False,
             return_tensors="pt",
         )
@@ -765,7 +765,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         inputs = self.processor(
             text=[prompt(item, voice=True) for item in expected["texts"]],
-            speaker_reference_codes=[self.voice["codes"]] * len(expected["texts"]),
+            speaker_audio_codes=[self.voice["codes"]] * len(expected["texts"]),
             text_normalization=False,
             return_tensors="pt",
         ).to(torch_device)
@@ -834,7 +834,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         inputs = self.processor(
             text=prompt(expected["text"], voice=True),
-            speaker_reference_codes=[self.voice["codes"]],
+            speaker_audio_codes=[self.voice["codes"]],
             text_normalization=False,
             return_tensors="pt",
         ).to(torch_device)
@@ -908,7 +908,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             condition_values[name] = self.processor.condition_edges[name][bucket - 1]
         inputs = self.processor(
             text=prompt(expected["text"], voice=True),
-            speaker_reference_codes=[self.voice["codes"]],
+            speaker_audio_codes=[self.voice["codes"]],
             condition_values=condition_values,
             text_normalization=False,
             return_tensors="pt",
@@ -957,7 +957,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         inputs = self.processor(
             text=prompt(expected["text"], voice=True),
-            speaker_reference_codes=[self.voice["codes"]],
+            speaker_audio_codes=[self.voice["codes"]],
             language="en",
             return_tensors="pt",
         )
