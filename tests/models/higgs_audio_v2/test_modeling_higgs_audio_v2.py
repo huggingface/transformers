@@ -463,7 +463,10 @@ class HiggsAudioV2ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Te
 
     # TODO (ydshieh): check what happens
     @pytest.mark.generate
-    @pytest.mark.skip(reason="Fails on CI since #51877, needs investigation.")
+    @pytest.mark.skip(
+        reason="Silently skipped before #51877 (no `cache` returned by `model(**inputs)`). Now it runs and continuing "
+        "generation from the cache does not match a single `generate` call. Needs investigation."
+    )
     def test_generate_continue_from_cache(self):
         # Tests that we can continue generating from past key values, returned from a previous `generate` call
         for model_class in self.all_generative_model_classes:
