@@ -130,7 +130,7 @@ def _load_model(ckpt_path, device, use_small=False, model_type="text"):
     state_dict = checkpoint["model"]
     # fixup checkpoint
     unwanted_prefix = "_orig_mod."
-    for k in state_dict:
+    for k in list(state_dict.keys()):
         if k.startswith(unwanted_prefix):
             # replace part of the key with corresponding layer name in HF implementation
             new_k = k[len(unwanted_prefix) :]
