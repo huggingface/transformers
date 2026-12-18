@@ -73,8 +73,9 @@ SPECIAL_CASES_TO_ALLOW = {
     ],  # Used via the `input_size` property
     "NemotronAsrStreamingEncoderConfig": ["num_mel_bins"],  # Used via the `subsampling_out_hidden_size` property
     "ZacConfig": ["frame_rate"],  # Read through the `hop_length` property
-    # Read through the `input_sizes` and `internal_sampling_rate` properties
-    "ZacDecoderConfig": ["latent_size", "frame_rate"],
+    # Read through the `input_sizes` and `internal_sampling_rate` properties; `mlp_ratio` through `per_layer_config`
+    "ZacDecoderConfig": ["latent_size", "frame_rate", "mlp_ratio"],
+    "ZacEncoderConfig": ["mlp_ratio"],  # Read through `per_layer_config`
     "Zonos3MiniConfig": [
         "codebook_size",  # Used via the `audio_vocab_size` property
         # Read by the generation mixin (`generation_zonos3_mini.py`), not by the modeling file
