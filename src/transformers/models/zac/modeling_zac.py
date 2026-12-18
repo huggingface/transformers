@@ -713,7 +713,7 @@ class ZacAcousticResidualVectorQuantizer(nn.Module):
         return self.from_codes(audio_codes)[0]
 
 
-class ZacISTFTHead(nn.Module):
+class ZacIstftHead(nn.Module):
     """iSTFT head of one resolution: hidden states -> spectrogram (log-magnitude and phase) -> inverse STFT -> audio."""
 
     def __init__(self, config: ZacDecoderConfig, n_fft: int):
@@ -810,8 +810,8 @@ class ZacResampler(torchaudio.transforms.Resample):
         return resampled.transpose(1, 2).flatten(1)[:, :num_samples].to(waveform.dtype)
 
 
-class ZacMultiResolutionISTFTHead(nn.Module):
-    """Causal ConvNeXt layers, then one [`ZacISTFTHead`] per FFT size, mixed into one signal by [`ZacMixer`]."""
+class ZacMultiResolutionIstftHead(nn.Module):
+    """Causal ConvNeXt layers, then one [`ZacIstftHead`] per FFT size, mixed into one signal by [`ZacMixer`]."""
 
     def __init__(self, config: ZacDecoderConfig):
         super().__init__()
@@ -824,7 +824,7 @@ class ZacMultiResolutionISTFTHead(nn.Module):
         )
         self.norm = nn.LayerNorm(hidden_size, eps=1e-6)
 
-        self.branches = nn.ModuleList([ZacISTFTHead(config, n_fft) for n_fft in config.istft_n_ffts])
+        self.branches = nn.ModuleList([ZacIstftHead(config, n_fft) for n_fft in config.istft_n_ffts])
         self.mixer = ZacMixer(config)
 
     def forward(self, hidden_states: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -1039,7 +1039,7 @@ class ZacPreTrainedModel(PreTrainedModel):
         super()._init_weights(module)
         if isinstance(module, Snake1d):
             init.ones_(module.alpha)
-        elif isinstance(module, ZacISTFTHead):
+        elif isinstance(module, ZacIstftHead):
             init.copy_(module.window, torch.hann_window(module.n_fft, periodic=True))
         elif isinstance(module, ZacResampler):
             init.copy_(module.kernel, ZacResampler(module.orig_freq, module.new_freq).kernel)
@@ -1111,7 +1111,7 @@ class ZacDecoderModel(ZacPreTrainedModel):
     def __init__(self, config: ZacDecoderConfig):
         super().__init__(config)
         self.stages = nn.ModuleList([ZacDecoderStage(config, stage_idx) for stage_idx in range(len(config.depths))])
-        self.head = ZacMultiResolutionISTFTHead(config)
+        self.head = ZacMultiResolutionIstftHead(config)
         self.resampler = ZacResampler(config.internal_sampling_rate, config.sampling_rate)
         self.post_init()
 
