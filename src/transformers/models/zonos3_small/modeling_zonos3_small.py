@@ -950,7 +950,7 @@ class Zonos3SmallAttentionResidual(nn.Module):
 class Zonos3SmallAudioEncoderAttention(nn.Module):
     """
     Bidirectional attention of the audio encoder: unweighted query / key norms and a learned per-head temperature on
-    the queries, as [`Zonos3SmallAttention`], with fused query / key / value projections and no output gate.
+    the queries, as [`Zonos3SmallAttention`], without its output gate.
     """
 
     def __init__(self, config: Zonos3SmallConfig):
@@ -961,7 +961,9 @@ class Zonos3SmallAudioEncoderAttention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.is_causal = False
         hidden_size = config.audio_encoder_hidden_size
-        self.qkv_proj = nn.Linear(hidden_size, 3 * hidden_size, bias=False)
+        self.q_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.k_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.v_proj = nn.Linear(hidden_size, hidden_size, bias=False)
         self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
         self.q_norm = Zonos3SmallUnweightedRMSNorm(config.qk_norm_eps)
         self.k_norm = Zonos3SmallUnweightedRMSNorm(config.qk_norm_eps)
@@ -978,14 +980,10 @@ class Zonos3SmallAudioEncoderAttention(nn.Module):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        qkv_states = self.qkv_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        query_states, key_states, value_states = qkv_states.chunk(3, dim=1)
-        # the checkpoint holds the two features of each rotary pair side by side: move them to the two halves
-        # `apply_rotary_pos_emb` rotates, before the norms (their reduction order sets the bfloat16 rounding)
-        query_states = query_states.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
-        key_states = key_states.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
-        query_states = self.q_norm(query_states) * self.temperature.abs().unsqueeze(-1)
-        key_states = self.k_norm(key_states)
+        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        query_states = query_states * self.temperature.abs().unsqueeze(-1)
+        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         # float32 cos/sin: the rotation runs in float32, as the original does
         cos, sin = position_embeddings
@@ -1011,19 +1009,19 @@ class Zonos3SmallAudioEncoderAttention(nn.Module):
 
 
 class Zonos3SmallAudioEncoderMLP(nn.Module):
-    """Gated feed-forward with a fused projection, as [`Phi3MLP`] with the up rows before the gate rows."""
-
     def __init__(self, config: Zonos3SmallConfig):
         super().__init__()
-        intermediate_size = config.audio_encoder_intermediate_size
-        self.up_gate_proj = nn.Linear(config.audio_encoder_hidden_size, 2 * intermediate_size, bias=False)
-        self.down_proj = nn.Linear(intermediate_size, config.audio_encoder_hidden_size, bias=False)
+        self.config = config
+        self.hidden_size = config.audio_encoder_hidden_size
+        self.intermediate_size = config.audio_encoder_intermediate_size
+        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        up_states, gate = self.up_gate_proj(hidden_states).chunk(2, dim=-1)
-        up_states = up_states * self.act_fn(gate)
-        return self.down_proj(up_states)
+    def forward(self, x):
+        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        return down_proj
 
 
 class Zonos3SmallAudioEncoderLayer(GradientCheckpointingLayer):

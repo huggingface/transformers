@@ -1740,8 +1740,18 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.wo\.", ".attention.o_proj."),
             WeightRenaming(r"\.temp", ".attention.temperature"),
             WeightRenaming(r"\.w2\.", ".feed_forward.down_proj."),
-            WeightRenaming(r"\.wqkv\.", ".attention.qkv_proj."),
-            WeightRenaming(r"\.w13\.", ".feed_forward.up_gate_proj."),
+            # Audio encoder: fused query / key / value rows (query and key saved for interleaved RoPE) and fused up /
+            # gate rows
+            WeightConverter(
+                source_patterns="wqkv",
+                target_patterns=["attention.q_proj", "attention.k_proj", "attention.v_proj"],
+                operations=[Chunk(dim=0), PermuteForRope(permute_layer_names=["q_proj", "k_proj"])],
+            ),
+            WeightConverter(
+                source_patterns="w13",
+                target_patterns=["feed_forward.up_proj", "feed_forward.gate_proj"],
+                operations=[Chunk(dim=0)],
+            ),
             # Query and key projections: saved for interleaved RoPE, the model uses rotate-half
             WeightConverter(
                 source_patterns=r"self_attn\.q_proj\.weight",
