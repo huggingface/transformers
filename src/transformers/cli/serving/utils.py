@@ -19,6 +19,7 @@ import asyncio
 import copy
 import enum
 import gc
+import inspect
 import itertools
 import json
 import multiprocessing
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     import pydantic
     import tokenizers
     import torch
+    from openai.types.audio import TranscriptionDiarizedSegment
 
     from transformers import (
         ContinuousBatchingConfig,
@@ -780,6 +782,141 @@ class Detokenizer:
             self.task.cancel()
 
 
+def _decode_transcription(
+    token_ids: "torch.Tensor | list[list[int]]", processor: "ProcessorMixin | PreTrainedTokenizerFast"
+) -> list[str]:
+    """Decode the generated tokens into one transcript per chunk of audio, without the framing of audio LLMs."""
+    # Audio LLMs such as Qwen3-ASR write a prefix before the transcript, which `transcription_only` removes
+    if "return_format" in inspect.signature(processor.decode).parameters:
+        texts = processor.decode(token_ids, return_format="transcription_only")
+    else:
+        texts = processor.decode(token_ids, skip_special_tokens=True)
+    return [text.strip() for text in texts]
+
+
+def speaker_labels(words: list[dict]) -> list[str]:
+    """The speaker label of each word: as OpenAI does, speakers are labeled `A`, `B`, ... in order of first
+    appearance."""
+    labels = {}
+    return [labels.setdefault(word["speaker"], chr(ord("A") + len(labels))) for word in words]
+
+
+def words_to_diarized_segments(words: list[dict], max_gap: float = 1.0) -> list["TranscriptionDiarizedSegment"]:
+    """Group the words into speaker turns, labeled as by `speaker_labels`. A turn goes on while its speaker's next word
+    starts within `max_gap` seconds, even if someone else talks in between: overlapping speech is timed word by word,
+    so cutting at every change of speaker in time order splits the turns into single words."""
+    from openai.types.audio import TranscriptionDiarizedSegment
+
+    segments, turns = [], {}
+    for word, speaker in zip(words, speaker_labels(words)):
+        start, end = word["timestamp"]
+        turn = turns.get(speaker)
+        if turn is not None and start - turn.end <= max_gap:
+            turn.end = round(end, 3)
+            turn.text += f" {word['text']}"
+        else:
+            turns[speaker] = TranscriptionDiarizedSegment(
+                id=f"seg_{len(segments)}",
+                type="transcript.text.segment",
+                start=round(start, 3),
+                end=round(end, 3),
+                speaker=speaker,
+                text=word["text"],
+            )
+            segments.append(turns[speaker])
+    return segments
+
+
+class TranscriptionDetokenizer(Detokenizer):
+    """
+    Turns the tokens of a transcription into text, as they come from the model's process (see
+    `GenerateRunner.generate_transcription`), for audio
+    cut in chunks that are generated together: each generation step sends one token per chunk, in order.
+
+    Each chunk is decoded incrementally, as in :class:`Detokenizer`. Their text goes to `queue` in order: the first
+    chunk as it is generated, each next one once the chunks before it are done, joined by a space as in the full
+    response.
+
+    Args:
+        processor (`ProcessorMixin | PreTrainedTokenizerFast`): The model's processor.
+        num_chunks (`int`): The number of chunks of audio.
+        eos_token_id (`int | list[int]`, *optional*): The tokens that end a chunk's transcript.
+        queue (`asyncio.Queue`): Receives the text, on the event loop.
+    """
+
+    def __init__(
+        self,
+        processor: "ProcessorMixin | PreTrainedTokenizerFast",
+        num_chunks: int,
+        eos_token_id: "int | list[int] | None",
+        queue: asyncio.Queue,
+    ):
+        from tokenizers.decoders import DecodeStream
+
+        # ProcessorMixin exposes the fast tokenizer as .tokenizer; PreTrainedTokenizerFast is already one.
+        super().__init__(getattr(processor, "tokenizer", processor)._tokenizer, queue)  # type: ignore[union-attr]
+        self._processor = processor
+        self._eos_token_ids = set(eos_token_id if isinstance(eos_token_id, list) else [eos_token_id])
+        # Audio LLMs such as Qwen3-ASR write `language English<asr_text>` before the transcript
+        self._prefixed = "return_format" in inspect.signature(processor.decode).parameters
+        self._sent = ""
+        # One of each per chunk of audio. A prefixed chunk's text is held back until its prefix is over, or until it
+        # ends: then the model wrote no prefix and its text is the whole output
+        self._token_ids = [[] for _ in range(num_chunks)]
+        self._decode_streams = [DecodeStream([], skip_special_tokens=True) for _ in range(num_chunks)]
+        self._texts = ["" for _ in range(num_chunks)]
+        self._held = [self._prefixed for _ in range(num_chunks)]
+        self._finished = [False for _ in range(num_chunks)]
+
+    def _send(self) -> None:
+        """Send what the transcript adds to the text sent so far: the done chunks, then the first one generating."""
+        texts = []
+        for text, held, finished in zip(self._texts, self._held, self._finished):
+            if held:
+                break
+            texts.append(text.strip())
+            if not finished:
+                break
+        text = " ".join(texts)
+        # Sent text cannot be taken back: only send text that extends it
+        if text.startswith(self._sent) and text != self._sent:
+            self._queue.put_nowait(text[len(self._sent) :])
+            self._sent = text
+
+    def put_token(self, token_id: int) -> None:
+        """A token from the model's process: the next chunk's, each generation step sending one per chunk."""
+        chunk = self.total_tokens % len(self._texts)
+        self.total_tokens += 1
+        if not self._finished[chunk]:
+            self._put_chunk_token(chunk, token_id)
+        if chunk == len(self._texts) - 1:
+            self._send()
+
+    def _put_chunk_token(self, chunk: int, token_id: int) -> None:
+        if token_id in self._eos_token_ids:
+            self._finished[chunk], self._held[chunk] = True, False
+            return
+        self._token_ids[chunk].append(token_id)
+        text = self._decode_streams[chunk].step(self._tokenizer, token_id)
+        if text is None:
+            return
+        self._texts[chunk] += text
+        if self._held[chunk]:
+            # Hacky way to spot the end of the prefix we don't stream (e.g. Qwen3-ASR's
+            # `language English<asr_text>`): until it is generated, `transcription_only` has nothing to cut and
+            # returns the text decoded so far
+            transcript = _decode_transcription([self._token_ids[chunk]], self._processor)[0]
+            if transcript != self._texts[chunk].strip():
+                self._texts[chunk], self._held[chunk] = transcript, False
+
+    def end(self) -> None:
+        """The request ended: sends what is left, then queues ``None``."""
+        self._finished = [True for _ in self._finished]
+        self._held = [False for _ in self._held]
+        self._send()
+        self._queue.put_nowait(None)
+
+
 # In a model's process: running its requests
 # More than the requests an API server ever sends: each has a range of ids of its own
 IDS_PER_API_SERVER = 1 << 40
@@ -873,6 +1010,45 @@ class GenerateRunner:
         self.count_tokens(prompt=prompt_length(inputs))
         self.unfinished_request_ids.add(request_id)
         self.queue.put((request_id, generate_tokens, (), stream))
+
+    def generate_transcription(
+        self, request_id: int, inputs: dict, generation_kwargs: dict, word_timestamps: bool, stream: bool
+    ) -> None:
+        """Transcribes a batch of chunks of audio, with the model's generation config and the request's
+        `generation_kwargs` on top. With `word_timestamps`, the model's word timestamp head (e.g. Nemotron 3.5
+        Transcribe's) also runs, and ``processor.align_word_timestamps`` times each word and attributes it to a speaker.
+
+        The request's result is the generated tokens of each chunk, and with `word_timestamps` the transcript's words as
+        `{"text", "timestamp", "speaker"}` in time order, `speaker` being the `N` of the model's `<spk:N>` tags.
+        """
+
+        def transcribe(
+            model: "PreTrainedModel", processor: Any, streamer: Any = None
+        ) -> tuple[list[list[int]], list[dict]]:
+            from transformers import BatchFeature
+
+            # The processor returns float32 features, which the audio encoder only takes in the model's dtype
+            model_inputs = BatchFeature(inputs).to(model.device, model.dtype)
+            generate_kwargs = {"return_word_timestamp_logits": True} if word_timestamps else {}
+            outputs = model.generate(**model_inputs, **generation_kwargs, **generate_kwargs, streamer=streamer)
+            sequences = outputs.sequences if word_timestamps else outputs
+            if "input_ids" in model_inputs:
+                sequences = sequences[:, model_inputs.input_ids.shape[-1] :]
+            if streamer is None:  # counted as they stream otherwise
+                self.count_tokens(generated=sequences.numel())
+            # Nothing generated: no words to align
+            if not word_timestamps or sequences[0].numel() == 0:
+                return sequences.tolist(), []
+            timestamps = processor.align_word_timestamps(
+                processor.decode(sequences[0], skip_special_tokens=False),
+                outputs.word_timestamp_logits,
+                model_inputs.input_features_mask,
+                outputs.speaker_logits,
+            )
+            return sequences.tolist(), timestamps["chunks"]
+
+        self.unfinished_request_ids.add(request_id)
+        self.queue.put((request_id, transcribe, (), stream))
 
     def submit(self, request_id: int, function: Callable, args: tuple, stream: bool) -> None:
         self.unfinished_request_ids.add(request_id)
@@ -1096,13 +1272,6 @@ class CBGenerateRunner(GenerateRunner):
             if output.is_finished():
                 del self.active_requests[request_id]
                 finished.append((request_id, None if stream else list(generated)))
-
-
-def transcribe(model: "PreTrainedModel", processor: Any, inputs: dict, streamer=None) -> list[int]:
-    """Runs in the model's process (see `EngineClient.submit`): the audio's transcription, as token ids."""
-    inputs = {name: value.to(model.device) for name, value in inputs.items()}
-    inputs["input_features"] = inputs["input_features"].to(model.dtype)
-    return model.generate(**inputs, streamer=streamer)[0].tolist()
 
 
 def decision_model_class(model_id: str) -> "type[PreTrainedModel] | None":

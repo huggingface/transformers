@@ -231,7 +231,10 @@ class Serve:
             chat_template_kwargs=self.chat_template_kwargs,
         )
 
-        transcription_handler = TranscriptionHandler(model_manager)
+        transcription_handler = TranscriptionHandler(
+            model_manager=model_manager,
+            generation_state=self.generation_state,
+        )
 
         systemone_handler = SystemOneHandler(
             model_manager=model_manager,
