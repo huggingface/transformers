@@ -1119,7 +1119,8 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             compressed-tensors decompresses them on the first forward pass.
         use_optimized_inference (`bool`, *optional*, defaults to `False`): when `True`, the layers whose scheme we
             have kernels for keep their quantized weights and run through those kernels (currently W8A8 FP8, on
-            CUDA SM89+, XPU, or MPS with torch >= 2.15, and W4A4 MXFP4 on XPU Xe3P+ with torch >= 2.15). Inference only, and opt-in: without it the
+            CUDA SM89+, XPU, or MPS with torch >= 2.15, W8A8 MXFP8 on XPU with torch >= 2.15, and W4A4 MXFP4 on XPU
+            Xe3P+ with torch >= 2.15). Inference only, and opt-in: without it the
             model goes through the regular compressed-tensors route. Ignored when `dequantize=True`.
     """
 
@@ -1182,9 +1183,9 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
                     "kernels to run on. Setting `use_optimized_inference=False`."
                 )
                 self.use_optimized_inference = False
-            elif not (self.has_fp8_modules or self.has_mxfp4_modules):
+            elif not (self.has_fp8_modules or self.has_mxfp8_modules or self.has_mxfp4_modules):
                 logger.info(
-                    "There are no kernels for this scheme. We only support fp8 and mxfp4 for now for compressed tensors. "
+                    "There are no kernels for this scheme. We only support fp8, mxfp8 and mxfp4 for now for compressed tensors. "
                     "Setting `use_optimized_inference=False`."
                 )
                 self.use_optimized_inference = False
@@ -1255,7 +1256,9 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
 
     @property
     def has_fp8_modules(self):
-        """Whether any config group quantizes weights to FP8 (float, 8 bits). Quantization
+        """Whether any config group uses FP8 weights with tensor/channel scales supported by the row-wise kernel,
+        or block scales supported by the block-wise kernel. The group strategy (including MXFP8, see
+        `has_mxfp8_modules`) is excluded. Quantization
         may only cover part of the model: each group scopes its scheme with `targets`, and
         mixed configs (e.g. Kimi: FP8 attention + INT4 experts) combine FP8 with other
         schemes."""
@@ -1264,7 +1267,29 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             return False
         for group in ct_qconfig.config_groups.values():
             weights = group.weights  # ty: ignore
-            if weights is not None and weights.type == "float" and weights.num_bits == 8:
+            if (
+                weights is not None
+                and weights.type == "float"
+                and weights.num_bits == 8
+                and weights.strategy in ("channel", "tensor", "block")
+            ):
+                return True
+        return False
+
+    @property
+    def has_mxfp8_modules(self):
+        """Whether any config group is W8A8 MXFP8 (`mxfp8-quantized` with quantized activations)."""
+        ct_qconfig = self.quantization_config
+        if ct_qconfig is None:
+            return False
+        for group in ct_qconfig.config_groups.values():
+            activations = group.input_activations
+            if (
+                (group.format or ct_qconfig.format) == "mxfp8-quantized"
+                and activations is not None
+                and activations.type == "float"
+                and activations.num_bits == 8
+            ):
                 return True
         return False
 

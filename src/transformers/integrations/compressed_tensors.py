@@ -392,8 +392,8 @@ def replace_with_compressed_tensors_fp8_linear(
     matching modules are replaced, everything else keeps its dense weights.
     `modules_to_not_convert` holds additional transformers-side exclusions
     (e.g. `_keep_in_fp32_modules`). `linear_cls` is the replacement class:
-    `CompressedTensorsFP8Linear` (channel / tensor strategy) or `CompressedTensorsFP8BlockLinear`
-    (block strategy).
+    `CompressedTensorsFP8Linear` (channel / tensor strategy), `CompressedTensorsFP8BlockLinear`
+    (block strategy) or `CompressedTensorsMXFP8Linear` (MXFP8).
     """
     from compressed_tensors.utils.match import match_named_modules
 
@@ -534,6 +534,68 @@ def replace_with_compressed_tensors_mxfp4_linear(model, targets, ignore=None, mo
             "Please double check your model architecture."
         )
     return replaced_names
+
+
+def has_mxfp8_kernel() -> bool:
+    """Whether `torch.nn.functional.scaled_mm` can run an MXFP8 x MXFP8 GEMM with unswizzled E8M0 block scales.
+    Only Intel XPU is supported."""
+    return torch.xpu.is_available() and is_torch_greater_or_equal("2.15", accept_dev=True)
+
+
+def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dynamically quantize a 2D tensor to MXFP8 (OCP MX spec) in pure PyTorch.
+
+    Returns:
+        Tuple of (x_fp8, scale): float8_e4m3fn tensor of shape (M, K) and uint8 E8M0 exponents of shape (M, K // 32).
+    """
+    blocks = x.to(torch.float32).unflatten(-1, (-1, _MX_BLOCK_SIZE))
+    amax = blocks.abs().amax(dim=-1, keepdim=True)
+    # Shared exponent: floor(log2(amax)) - emax(E4M3)=8, clamped to the E8M0 range.
+    exponent = torch.floor(torch.log2(torch.where(amax > 0, amax, torch.ones_like(amax)))) - 8
+    exponent = exponent.clamp(-127, 127)
+    x_fp8 = torch.clamp(blocks / torch.exp2(exponent), min=_FP8_MIN, max=_FP8_MAX).flatten(-2).to(_FP8_DTYPE)
+    scale = (exponent.squeeze(-1) + 127).to(torch.uint8)
+    return x_fp8, scale
+
+
+class CompressedTensorsMXFP8Linear(nn.Linear):
+    """Linear layer for compressed-tensors W8A8 MXFP8 (`mxfp8-quantized`) models.
+
+    Keeps the checkpoint layout: FP8 `weight` and `weight_scale` (uint8 E8M0 exponents, one per block of 32 input
+    features). Activations are dynamically quantized to MXFP8 via `quantize_mxfp8` and the matmul runs through
+    `torch.nn.functional.scaled_mm` with 1x32 block scaling.
+    """
+
+    def __init__(self, in_features: int, out_features: int, has_bias: bool = False):
+        if in_features % _MX_BLOCK_SIZE != 0:
+            raise ValueError(f"MXFP8 needs in_features divisible by {_MX_BLOCK_SIZE}, got {in_features}.")
+        super().__init__(in_features, out_features)
+
+        self.weight = nn.Parameter(torch.empty(out_features, in_features, dtype=_FP8_DTYPE))
+        self.weight_scale = nn.Parameter(
+            torch.empty(out_features, in_features // _MX_BLOCK_SIZE, dtype=torch.uint8), requires_grad=False
+        )
+
+        if has_bias:
+            self.bias = nn.Parameter(torch.empty(self.out_features))
+        else:
+            self.register_parameter("bias", None)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        output_shape = (*input.shape[:-1], -1)
+        x_quantized, x_scale = quantize_mxfp8(input.reshape(-1, input.shape[-1]))
+        output = torch.nn.functional.scaled_mm(
+            x_quantized,
+            self.weight.t(),
+            x_scale.view(torch.float8_e8m0fnu),
+            torch.nn.functional.ScalingType.BlockWise1x32,
+            self.weight_scale.view(torch.float8_e8m0fnu),
+            torch.nn.functional.ScalingType.BlockWise1x32,
+            output_dtype=input.dtype,
+        )
+        if self.bias is not None:
+            output = output + self.bias
+        return output.reshape(output_shape)
 
 
 def _get_fp8_linear(model, full_layer_name):
