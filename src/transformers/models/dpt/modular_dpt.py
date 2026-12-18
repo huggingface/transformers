@@ -198,6 +198,8 @@ class DPTImageProcessor(BeitImageProcessor):
                 do_convert_rgb=False,
                 input_data_format=ChannelDimension.FIRST,
             )
+            if len(processed_depth_maps) != len(images):
+                raise ValueError(f"Got {len(images)} images and {len(processed_depth_maps)} depth maps.")
             depth_maps_kwargs = kwargs.copy()
             # No resize as the loss function expects the depth maps at their original resolution.
             depth_maps_kwargs.update(

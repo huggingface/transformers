@@ -37,8 +37,8 @@ def ForDepthEstimationLoss(
         predictions (`torch.Tensor` of shape `(batch_size, height, width)`):
             Predicted depth.
         labels (`torch.Tensor` of shape `(batch_size, label_height, label_width)`):
-            Ground truth depth. Only pixels with a positive depth in `[min_depth, max_depth]` contribute to the loss.
-            The loss is zero if there are no such pixels.
+            Ground truth depth. Only pixels with a finite positive depth in `[min_depth, max_depth]` contribute to the
+            loss. The loss is zero if there are no such pixels.
         min_depth (`float`, *optional*, defaults to 0.0):
             Minimum valid ground truth depth.
         max_depth (`float`, *optional*):
@@ -60,19 +60,19 @@ def ForDepthEstimationLoss(
         predictions[:, None], size=labels.shape[-2:], mode="bilinear", align_corners=True
     )[:, 0]
 
-    valid_mask = (labels > 0) & (labels >= min_depth)
+    valid_mask = torch.isfinite(labels) & (labels > 0) & (labels >= min_depth)
     if max_depth is not None:
         valid_mask &= labels <= max_depth
 
     diff_log = torch.log(labels.where(valid_mask, 1.0)) - torch.log(predictions.clamp(min=eps).where(valid_mask, 1.0))
-    num_valid = valid_mask.sum()
-    has_valid = num_valid > 0
-    num_valid = num_valid.clamp(min=1)
+    num_valid = valid_mask.sum().clamp(min=1)
+    mean = diff_log.sum() / num_valid
+    variance = (diff_log - mean).square().where(valid_mask, 0.0).sum() / num_valid
+    loss = variance + (1 - silog_lambda) * mean.square()
 
-    loss = diff_log.pow(2).sum() / num_valid - silog_lambda * (diff_log.sum() / num_valid).pow(2)
-
-    # guard against empty valid mask
-    return torch.sqrt(loss.where(has_valid, 1.0)).where(has_valid, 0.0)
+    # guard against the infinite gradient of sqrt at zero, e.g. for an empty valid mask
+    is_zero = loss == 0
+    return loss.masked_fill(is_zero, 1.0).sqrt().masked_fill(is_zero, 0.0)
 
 
 def normalize_affine(

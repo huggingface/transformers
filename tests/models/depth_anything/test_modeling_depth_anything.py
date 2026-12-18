@@ -15,6 +15,8 @@
 
 import unittest
 
+import pytest
+
 from transformers import DepthAnythingConfig, Dinov2Config
 from transformers.file_utils import is_torch_available, is_vision_available
 from transformers.testing_utils import require_torch, require_vision, slow, torch_device
@@ -187,14 +189,18 @@ class DepthAnythingModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestComp
     def test_model_get_set_embeddings(self):
         pass
 
-    def test_for_depth_estimation_loss(self):
+    @pytest.mark.parametrize("loss_max_depth", [20, None])
+    def test_for_depth_estimation_loss(self, loss_max_depth):
         config, pixel_values, _ = self.model_tester.prepare_config_and_inputs()
         model = DepthAnythingForDepthEstimation(config).to(torch_device).eval()
+        # the head keeps the max_depth it was created with, this only changes the max_depth filter of the loss
+        model.config.max_depth = loss_max_depth
 
         with torch.no_grad():
             predicted_depth = model(pixel_values).predicted_depth
             labels = predicted_depth / 2
             labels[:, 0] = 0  # invalid pixels are ignored
+            labels[:, 1] = float("inf")  # non-finite pixels are ignored
             loss = model(pixel_values, labels=labels).loss
 
         # Every valid log difference is log(2), so the SiLog loss is log(2) * sqrt(1 - silog_loss_lambda)

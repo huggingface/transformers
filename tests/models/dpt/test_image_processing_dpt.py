@@ -118,6 +118,9 @@ class DPTImageProcessingTest(ImageProcessingTestMixin, PostProcessSemanticSegmen
             with self.assertRaises(ValueError):
                 image_processor(images, segmentation_maps=list(depth_maps), depth_maps=list(depth_maps))
 
+            with self.assertRaises(ValueError):
+                image_processor(images, depth_maps=list(depth_maps[:1]))
+
     # Copied from transformers.tests.models.beit.test_image_processing_beit.BeitImageProcessingTest.test_call_segmentation_maps
     def test_call_segmentation_maps(self):
         for image_processing_class in self.image_processing_classes.values():
