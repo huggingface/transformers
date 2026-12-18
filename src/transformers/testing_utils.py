@@ -968,8 +968,9 @@ def require_torch_multi_accelerator(test_case):
     without multiple accelerators. To run *only* the multi_accelerator tests, assuming all test names contain
     multi_accelerator: $ pytest -sv ./tests -k "multi_accelerator"
 
-    The test process has to use the accelerators itself, so these tests are skipped on devices in
-    `SINGLE_PROCESS_DEVICES`, where a process can use only one of them.
+    These tests place tensors on several accelerators from the test process (e.g. `device_map` across devices), so
+    they are skipped on devices in `SINGLE_PROCESS_DEVICES` (e.g. TPU), where a process can only use one of the
+    visible accelerators.
     """
     if not is_torch_available():
         return unittest.skip(reason="test requires PyTorch")(test_case)
