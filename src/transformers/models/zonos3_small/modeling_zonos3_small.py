@@ -22,8 +22,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 from torch import nn
-from torch.nn import functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
@@ -74,14 +74,18 @@ class Zonos3SmallRMSNorm(nn.RMSNorm):
 
 
 class Zonos3SmallUnweightedRMSNorm(nn.Module):
-    """RMS norm without weight, one rounding as [`Zonos3SmallRMSNorm`]."""
+    """RMS norm without weight, in float32 and rounded once to the input dtype, as [`Zonos3SmallRMSNorm`]."""
 
-    def __init__(self, eps: float = 1e-6):
+    def __init__(self, eps: float = 1.0e-6):
         super().__init__()
-        self.eps = eps
+        self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return F.rms_norm(hidden_states, (hidden_states.shape[-1],), eps=self.eps)
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return hidden_states.to(input_dtype)
 
 
 # NOTE: the FLA package does not re-cast to `input_dtype` in its implementation, maybe we should do the same

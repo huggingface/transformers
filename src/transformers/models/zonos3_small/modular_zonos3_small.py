@@ -18,7 +18,6 @@ from dataclasses import dataclass
 import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
-from torch.nn import functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
@@ -49,6 +48,7 @@ from ..zonos3_mini.modeling_zonos3_mini import (
     Zonos3MiniRotaryEmbedding,
     Zonos3MiniSparseMoeBlock,
     Zonos3MiniTopKRouter,
+    Zonos3MiniUnweightedRMSNorm,
 )
 from .generation_zonos3_small import Zonos3SmallGenerationMixin
 
@@ -196,15 +196,15 @@ class Zonos3SmallRMSNorm(nn.RMSNorm):
     """
 
 
-class Zonos3SmallUnweightedRMSNorm(nn.Module):
-    """RMS norm without weight, one rounding as [`Zonos3SmallRMSNorm`]."""
-
-    def __init__(self, eps: float = 1e-6):
-        super().__init__()
-        self.eps = eps
+class Zonos3SmallUnweightedRMSNorm(Zonos3MiniUnweightedRMSNorm):
+    """RMS norm without weight, in float32 and rounded once to the input dtype, as [`Zonos3SmallRMSNorm`]."""
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return F.rms_norm(hidden_states, (hidden_states.shape[-1],), eps=self.eps)
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return hidden_states.to(input_dtype)
 
 
 class Zonos3SmallRMSNormGated(LaraMiniRMSNormGated):
