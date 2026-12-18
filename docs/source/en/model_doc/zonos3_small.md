@@ -38,7 +38,7 @@ ZONOS3-Small scales the [ZONOS3-Mini](./zonos3_mini) architecture ([technical re
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
-model_id = "Zyphra-staging/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
+model_id = "Zyphra/ZONOS3-Small"
 revision = "refs/pr/1"  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
@@ -71,7 +71,7 @@ processor.save_audio(audio, "output.wav")
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
-model_id = "Zyphra-staging/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
+model_id = "Zyphra/ZONOS3-Small"
 revision = "refs/pr/1"  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
@@ -114,7 +114,7 @@ processor.save_audio(audio, "output_voice_cloning.wav")
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
-model_id = "Zyphra-staging/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
+model_id = "Zyphra/ZONOS3-Small"
 revision = "refs/pr/1"  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
@@ -153,7 +153,7 @@ processor.save_audio(audio, "output_voice_design.wav")
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
-model_id = "Zyphra-staging/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
+model_id = "Zyphra/ZONOS3-Small"
 revision = "refs/pr/1"  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
@@ -173,7 +173,7 @@ print(text)
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
-model_id = "Zyphra-staging/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
+model_id = "Zyphra/ZONOS3-Small"
 revision = "refs/pr/1"  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
@@ -209,7 +209,7 @@ print(text)
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
-model_id = "Zyphra-staging/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
+model_id = "Zyphra/ZONOS3-Small"
 revision = "refs/pr/1"  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
@@ -245,7 +245,7 @@ print(text)
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
-model_id = "Zyphra-staging/ZONOS3-Small-0000046200-bf16"  # TODO: "Zyphra/ZONOS3-Small" at release
+model_id = "Zyphra/ZONOS3-Small"
 revision = "refs/pr/1"  # TODO: drop at release
 processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
 model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")

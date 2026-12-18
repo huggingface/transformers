@@ -45,7 +45,7 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     audio_input_name = "audio_latents"
 
     # TODO: at release, "Zyphra/ZONOS3-Small" without a revision
-    checkpoint = "Zyphra-staging/ZONOS3-Small-0000046200-bf16"
+    checkpoint = "Zyphra/ZONOS3-Small"
     revision = "refs/pr/1"
 
     @classmethod
