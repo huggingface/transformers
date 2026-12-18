@@ -437,14 +437,16 @@ class MllamaTextCrossAttention(nn.Module):
         """Input shape: Batch x Time x Channel"""
         bsz, q_len, _ = hidden_states.size()
         query_states = self.q_proj(hidden_states)
-        query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
+        query_states = query_states.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
         query_states = self.q_norm(query_states)
 
         if cross_attention_states is not None:
             key_states = self.k_proj(cross_attention_states)
             value_states = self.v_proj(cross_attention_states)
-            key_states = key_states.view(bsz, -1, self.num_key_value_heads, self.head_dim).transpose(1, 2)
-            value_states = value_states.view(bsz, -1, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+            # The vision states hold one row per image tile, so a sample's key/value sequence spans several rows
+            kv_len = cross_attention_states.shape[:-1].numel() // bsz
+            key_states = key_states.view(bsz, kv_len, -1, self.head_dim).transpose(1, 2)
+            value_states = value_states.view(bsz, kv_len, -1, self.head_dim).transpose(1, 2)
 
             key_states = self.k_norm(key_states)
             if cache is not None:
@@ -549,9 +551,9 @@ class MllamaTextSelfAttention(nn.Module):
         key_states = self.k_proj(hidden_states)
         value_states = self.v_proj(hidden_states)
 
-        query_states = query_states.view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
-        key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
-        value_states = value_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+        query_states = query_states.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
+        key_states = key_states.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
+        value_states = value_states.view(bsz, q_len, -1, self.head_dim).transpose(1, 2)
 
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
@@ -1168,6 +1170,7 @@ class MllamaForCausalLM(MllamaPreTrainedModel, GenerationMixin):
     config: MllamaTextConfig
     _can_compile_fullgraph = True  # only the LLM without cross attn can do compile
     base_model_prefix = "language_model"
+    _tp_plan = {"lm_head": "colwise_gather_output"}
 
     def __init__(self, config: MllamaTextConfig):
         super().__init__(config.get_text_config())
@@ -1398,6 +1401,7 @@ class MllamaModel(MllamaPreTrainedModel):
 class MllamaForConditionalGeneration(MllamaPreTrainedModel, GenerationMixin):
     # _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _can_compile_fullgraph = True  # every cache layer is a fixed-size `StaticLayer`, see `_prepare_static_cache`
+    _tp_plan = {"lm_head": "colwise_gather_output"}
 
     def __init__(self, config: MllamaConfig):
         super().__init__(config)

@@ -31,7 +31,7 @@ from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, loggi
 from ...utils.deprecation import deprecate_kwarg
 from ..auto import AutoModel, AutoModelForCausalLM
 from ..internvl.modeling_internvl import InternVLMultiModalProjector
-from ..nemotron_h.modeling_nemotron_h import NemotronHRMSNorm
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from .configuration_nemotron_h_omni import NemotronH_Omni_Reasoning_V3_Config
 
 
@@ -41,7 +41,7 @@ logger = logging.get_logger(__name__)
 __all__ = ["NemotronH_Omni_Reasoning_V3PreTrainedModel", "NemotronH_Omni_Reasoning_V3"]
 
 
-class NemotronH_Omni_RMSNorm(NemotronHRMSNorm):
+class NemotronH_Omni_RMSNorm(Olmo2RMSNorm):
     pass
 
 
