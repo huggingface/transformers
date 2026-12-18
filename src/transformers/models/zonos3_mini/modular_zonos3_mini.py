@@ -373,7 +373,7 @@ class Zonos3MiniSpeakerEncoderPositionalConvEmbedding(nn.Module):
         return hidden_states.transpose(1, 2)
 
 
-class Zonos3MiniSpeakerEncoderMECTBlock(nn.Module):
+class Zonos3MiniSpeakerEncoderMectBlock(nn.Module):
     """
     MECT block: residual convolution blocks on the `(channels, frequency bins, frames)` maps, then a transformer layer
     on the frames, whose features are the frequency bins and channels flattened together. Every block keeps that
@@ -754,7 +754,7 @@ class Zonos3MiniSpeakerEncoderModel(Zonos3MiniSpeakerEncoderPreTrainedModel):
             stage = nn.ModuleList()
             for num_res_blocks, out_channels, freq_stride, time_stride, expansion in block_specs:
                 stage.append(
-                    Zonos3MiniSpeakerEncoderMECTBlock(
+                    Zonos3MiniSpeakerEncoderMectBlock(
                         config, in_channels, out_channels, num_res_blocks, (freq_stride, time_stride), expansion
                     )
                 )
