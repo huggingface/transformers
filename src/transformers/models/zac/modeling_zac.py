@@ -721,8 +721,8 @@ class ZacISTFTHead(nn.Module):
         self.n_fft = n_fft
         self.hop_length = config.istft_hop_length
         self.window = nn.Buffer(torch.hann_window(n_fft, dtype=torch.float32), persistent=False)
-        # in float32 whatever the model's dtype (`_keep_in_fp32_modules_strict`)
-        self.linear = nn.Linear(config.hidden_sizes[-1], 2 * (n_fft // 2 + 1)).float()
+        # float32 also when built from `__init__` / `from_config` (`_keep_in_fp32_modules_strict` acts at load only)
+        self.linear = nn.Linear(config.hidden_sizes[-1], 2 * (n_fft // 2 + 1), dtype=torch.float32)
 
     def forward(
         self, hidden_states: torch.Tensor, mask: torch.Tensor | None = None
@@ -771,6 +771,7 @@ class ZacMixer(nn.Conv1d):
     """Linear FIR filter (centred) that mixes the audio of the iSTFT heads, one channel each, into one signal."""
 
     def __init__(self, config: ZacDecoderConfig):
+        # float32 also when built from `__init__` / `from_config`, as for the iSTFT heads
         super().__init__(len(config.istft_n_ffts), 1, kernel_size=127, padding=63, bias=False, dtype=torch.float32)
 
     def forward(self, audio: list[torch.Tensor]) -> torch.Tensor:
