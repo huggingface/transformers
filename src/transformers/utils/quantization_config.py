@@ -1119,7 +1119,7 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
             compressed-tensors decompresses them on the first forward pass.
         use_optimized_inference (`bool`, *optional*, defaults to `False`): when `True`, the layers whose scheme we
             have kernels for keep their quantized weights and run through those kernels (currently W8A8 FP8, on
-            CUDA SM89+, XPU, or MPS with torch >= 2.15, W8A8 MXFP8 on XPU with torch >= 2.15, and W4A4 MXFP4 on XPU
+            CUDA SM89+, XPU, or MPS with torch >= 2.15, W8A8 MXFP8 on XPU with torch >= 2.15, and W4A4 MXFP4 / NVFP4 on XPU
             Xe3P+ with torch >= 2.15). Inference only, and opt-in: without it the
             model goes through the regular compressed-tensors route. Ignored when `dequantize=True`.
     """
@@ -1183,9 +1183,11 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
                     "kernels to run on. Setting `use_optimized_inference=False`."
                 )
                 self.use_optimized_inference = False
-            elif not (self.has_fp8_modules or self.has_mxfp8_modules or self.has_mxfp4_modules):
+            elif not (
+                self.has_fp8_modules or self.has_mxfp8_modules or self.has_mxfp4_modules or self.has_nvfp4_modules
+            ):
                 logger.info(
-                    "There are no kernels for this scheme. We only support fp8, mxfp8 and mxfp4 for now for compressed tensors. "
+                    "There are no kernels for this scheme. We only support fp8, mxfp8, mxfp4 and nvfp4 for now for compressed tensors. "
                     "Setting `use_optimized_inference=False`."
                 )
                 self.use_optimized_inference = False
@@ -1289,6 +1291,23 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
                 and activations is not None
                 and activations.type == "float"
                 and activations.num_bits == 8
+            ):
+                return True
+        return False
+
+    @property
+    def has_nvfp4_modules(self):
+        """Whether any config group is W4A4 NVFP4 (`nvfp4-pack-quantized` with quantized activations)."""
+        ct_qconfig = self.quantization_config
+        if ct_qconfig is None:
+            return False
+        for group in ct_qconfig.config_groups.values():
+            activations = group.input_activations
+            if (
+                (group.format or ct_qconfig.format) == "nvfp4-pack-quantized"
+                and activations is not None
+                and activations.type == "float"
+                and activations.num_bits == 4
             ):
                 return True
         return False

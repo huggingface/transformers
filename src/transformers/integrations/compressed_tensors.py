@@ -393,7 +393,7 @@ def replace_with_compressed_tensors_fp8_linear(
     `modules_to_not_convert` holds additional transformers-side exclusions
     (e.g. `_keep_in_fp32_modules`). `linear_cls` is the replacement class:
     `CompressedTensorsFP8Linear` (channel / tensor strategy), `CompressedTensorsFP8BlockLinear`
-    (block strategy) or `CompressedTensorsMXFP8Linear` (MXFP8).
+    (block strategy), `CompressedTensorsMXFP8Linear` (MXFP8) or `CompressedTensorsNVFP4Linear` (NVFP4).
     """
     from compressed_tensors.utils.match import match_named_modules
 
@@ -591,6 +591,89 @@ class CompressedTensorsMXFP8Linear(nn.Linear):
             torch.nn.functional.ScalingType.BlockWise1x32,
             self.weight_scale.view(torch.float8_e8m0fnu),
             torch.nn.functional.ScalingType.BlockWise1x32,
+            output_dtype=input.dtype,
+        )
+        if self.bias is not None:
+            output = output + self.bias
+        return output.reshape(output_shape)
+
+
+_NVFP4_BLOCK_SIZE = 16
+
+
+def has_nvfp4_kernel() -> bool:
+    """Whether `torch.nn.functional.scaled_mm` can run a two-level-scaled NVFP4 x NVFP4 GEMM with unswizzled FP8
+    block scales. Only Intel XPU with native FP4 support (see `has_mxfp4_kernel`) is supported."""
+    return has_mxfp4_kernel()
+
+
+def quantize_nvfp4(x: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dynamically quantize a 2D tensor to NVFP4 in pure PyTorch, with the same two-level scaling as
+    compressed-tensors: the value of an element is `e2m1 * block_scale / global_scale`.
+
+    Args:
+        x: Input tensor of shape (M, K), K divisible by 16.
+        global_scale: The calibrated per-tensor scale that maps the block scales into the FP8 range.
+
+    Returns:
+        Tuple of (packed, scale): uint8 tensor of shape (M, K // 2) with two E2M1 values per
+        byte (low nibble first) and float8_e4m3fn block scales of shape (M, K // 16).
+    """
+    global_scale = global_scale.to(torch.float32)
+    blocks = x.to(torch.float32).unflatten(-1, (-1, _NVFP4_BLOCK_SIZE))
+    amax = blocks.abs().amax(dim=-1, keepdim=True)
+    # Block scale: maps the block maximum to the E2M1 maximum (6), rounded to FP8.
+    scale = (amax * (global_scale / 6.0)).clamp(max=_FP8_MAX).to(_FP8_DTYPE)
+    decode_scale = scale.to(torch.float32) / global_scale
+    scaled = torch.where(decode_scale > 0, blocks / decode_scale, torch.zeros_like(blocks))
+    boundaries = torch.tensor(_E2M1_BOUNDARIES, dtype=torch.float32, device=x.device)
+    codes = torch.bucketize(scaled.abs().clamp(max=6.0), boundaries).to(torch.uint8)
+    codes = (codes | ((scaled < 0).to(torch.uint8) << 3)).flatten(-2)
+    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
+    return packed, scale.squeeze(-1)
+
+
+class CompressedTensorsNVFP4Linear(nn.Module):
+    """Linear layer for compressed-tensors W4A4 NVFP4 (`nvfp4-pack-quantized`) models.
+
+    Keeps the checkpoint layout: `weight_packed` (uint8, two E2M1 values per byte, low nibble first),
+    `weight_scale` (FP8, one per block of 16 input features) and the per-tensor `weight_global_scale` and
+    `input_global_scale`. Activations are dynamically quantized to NVFP4 via `quantize_nvfp4`, using the
+    calibrated `input_global_scale`, and the matmul runs through `torch.nn.functional.scaled_mm` with
+    two-level (1x16 block + per-tensor) scaling.
+    """
+
+    def __init__(self, in_features: int, out_features: int, has_bias: bool = False):
+        super().__init__()
+        if in_features % _NVFP4_BLOCK_SIZE != 0:
+            raise ValueError(f"NVFP4 needs in_features divisible by {_NVFP4_BLOCK_SIZE}, got {in_features}.")
+        self.in_features = in_features
+        self.out_features = out_features
+        self.weight_packed = nn.Parameter(
+            torch.empty(out_features, in_features // 2, dtype=torch.uint8), requires_grad=False
+        )
+        self.weight_scale = nn.Parameter(
+            torch.empty(out_features, in_features // _NVFP4_BLOCK_SIZE, dtype=_FP8_DTYPE), requires_grad=False
+        )
+        self.weight_global_scale = nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False)
+        self.input_global_scale = nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False)
+        if has_bias:
+            self.bias = nn.Parameter(torch.empty(out_features))
+        else:
+            self.register_parameter("bias", None)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        output_shape = (*input.shape[:-1], -1)
+        x_packed, x_scale = quantize_nvfp4(input.reshape(-1, input.shape[-1]), self.input_global_scale)
+        ScalingType = torch.nn.functional.ScalingType
+        # compressed-tensors divides the block scales by the global scale; the kernel multiplies by it.
+        output = torch.nn.functional.scaled_mm(
+            x_packed.view(torch.float4_e2m1fn_x2),
+            self.weight_packed.view(torch.float4_e2m1fn_x2).t(),
+            [x_scale, self.input_global_scale.to(torch.float32).reciprocal()],
+            [ScalingType.BlockWise1x16, ScalingType.TensorWise],
+            [self.weight_scale, self.weight_global_scale.to(torch.float32).reciprocal()],
+            [ScalingType.BlockWise1x16, ScalingType.TensorWise],
             output_dtype=input.dtype,
         )
         if self.bias is not None:

@@ -79,6 +79,17 @@ def _is_mxfp4_scheme(scheme, default_format=None) -> bool:
     )
 
 
+def _is_nvfp4_scheme(scheme, default_format=None) -> bool:
+    """Whether a compressed-tensors scheme is W4A4 NVFP4 (the only NVFP4 variant with a matmul kernel)."""
+    activations = scheme.input_activations
+    return (
+        (scheme.format or default_format) == "nvfp4-pack-quantized"
+        and activations is not None
+        and activations.type == "float"
+        and activations.num_bits == 4
+    )
+
+
 class CompressedTensorsHfQuantizer(HfQuantizer):
     """
     Quantizer for the compressed_tensors package. Loads and restores models to
@@ -90,7 +101,8 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
     FP8 layers quantized with the block strategy (`block_structure=[128, 128]`, W8A8) run through block-wise
     `scaled_mm` via `CompressedTensorsFP8BlockLinear` on CUDA SM90 (cuBLASLt >= 12.9) or XPU.
     Likewise, W4A4 MXFP4 layers run through block-scaled MXFP4 `scaled_mm` via `CompressedTensorsMXFP4Linear`
-    on Intel XPU with native MXFP4 support (Xe3P+) and torch >= 2.15, and W8A8 MXFP8 layers via
+    on Intel XPU with native MXFP4 support (Xe3P+) and torch >= 2.15, W4A4 NVFP4 layers via
+    `CompressedTensorsNVFP4Linear` on the same hardware, and W8A8 MXFP8 layers via
     `CompressedTensorsMXFP8Linear` on Intel XPU with torch >= 2.15.
 
     Otherwise the model goes through the regular compressed-tensors route: `dequantize=True`
@@ -142,7 +154,17 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
             )
             self.use_fp8_kernel = False
 
-        from ..integrations.compressed_tensors import has_mxfp4_kernel, has_mxfp8_kernel
+        from ..integrations.compressed_tensors import has_mxfp4_kernel, has_mxfp8_kernel, has_nvfp4_kernel
+
+        self.use_nvfp4_kernel = (
+            self.quantization_config.use_optimized_inference and self.quantization_config.has_nvfp4_modules
+        )
+        if self.use_nvfp4_kernel and not has_nvfp4_kernel():
+            logger.warning_once(
+                "Ignoring `use_optimized_inference=True` for NVFP4 layers: the NVFP4 matmul kernel needs an Intel XPU "
+                "with native FP4 support (Xe3P+) and torch >= 2.15, and none was found."
+            )
+            self.use_nvfp4_kernel = False
 
         self.use_mxfp8_kernel = (
             self.quantization_config.use_optimized_inference and self.quantization_config.has_mxfp8_modules
@@ -232,6 +254,28 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 modules_to_not_convert=self.modules_to_not_convert,
                 linear_cls=CompressedTensorsMXFP8Linear,
             )
+        if self.use_nvfp4_kernel:
+            from ..integrations.compressed_tensors import (
+                CompressedTensorsNVFP4Linear,
+                replace_with_compressed_tensors_fp8_linear,
+            )
+
+            nvfp4_groups = {
+                name: group
+                for name, group in ct_config.config_groups.items()
+                if _is_nvfp4_scheme(group, ct_config.format)
+            }
+            ct_config.config_groups = {
+                name: group for name, group in ct_config.config_groups.items() if name not in nvfp4_groups
+            }
+            self.modules_to_not_convert = self.get_modules_to_not_convert(model, None, model._keep_in_fp32_modules)
+            replace_with_compressed_tensors_fp8_linear(
+                model,
+                targets=[target for group in nvfp4_groups.values() for target in group.targets],
+                ignore=ct_config.ignore,
+                modules_to_not_convert=self.modules_to_not_convert,
+                linear_cls=CompressedTensorsNVFP4Linear,
+            )
         if self.use_mxfp4_kernel:
             from ..integrations.compressed_tensors import replace_with_compressed_tensors_mxfp4_linear
 
@@ -274,8 +318,8 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
     @property
     def is_trainable(self):
-        # The FP8/MXFP8/MXFP4 kernel paths are inference-only; load with `dequantize=True` to fine-tune.
-        return not (self.use_fp8_kernel or self.use_mxfp8_kernel or self.use_mxfp4_kernel)
+        # The FP8/MXFP8/MXFP4/NVFP4 kernel paths are inference-only; load with `dequantize=True` to fine-tune.
+        return not (self.use_fp8_kernel or self.use_mxfp8_kernel or self.use_mxfp4_kernel or self.use_nvfp4_kernel)
 
     @property
     def is_compileable(self) -> bool:
@@ -283,7 +327,7 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
     def is_qat_trainable(self) -> bool:
         """Loaded Models can carry out quantization aware training"""
-        if self.use_fp8_kernel or self.use_mxfp8_kernel or self.use_mxfp4_kernel:
+        if self.use_fp8_kernel or self.use_mxfp8_kernel or self.use_mxfp4_kernel or self.use_nvfp4_kernel:
             return False
         # models need to be decompressed carry out qat
         return self.quantization_config.dequantize or not self.quantization_config.is_quantization_compressed

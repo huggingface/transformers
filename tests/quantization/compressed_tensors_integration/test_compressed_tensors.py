@@ -3,7 +3,13 @@ import os
 import tempfile
 import unittest
 
-from transformers import AutoModelForCausalLM, AutoTokenizer, CompressedTensorsConfig
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    CompressedTensorsConfig,
+    LlamaConfig,
+    LlamaForCausalLM,
+)
 from transformers.testing_utils import (
     backend_empty_cache,
     require_compressed_tensors,
@@ -17,6 +23,81 @@ from transformers.utils import is_torch_available
 
 if is_torch_available():
     import torch
+
+
+def _save_tiny_quantized_llama(preset, save_directory):
+    """Quantize a tiny random Llama with a compressed-tensors preset scheme (weights and activations) and save it
+    compressed. Returns input ids for it.
+
+    The dimensions are multiples of 128 so that every scheme (128x128 blocks, groups of 32 or 16) divides them, and
+    span at least two blocks: compressed-tensors takes a block scale with a single column for a channel scale when
+    it decompresses.
+    """
+    from compressed_tensors.compressors import ModelCompressor
+    from compressed_tensors.quantization import (
+        QuantizationConfig,
+        QuantizationStatus,
+        apply_quantization_config,
+        preset_name_to_scheme,
+    )
+    from compressed_tensors.quantization.utils.helpers import calculate_qparams, generate_gparam
+
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        vocab_size=64,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+    )
+    model = LlamaForCausalLM(config).eval()
+    input_ids = torch.randint(0, config.vocab_size, (2, 7))
+
+    # Calibrate the input ranges, needed by the schemes with a global activation scale (NVFP4)
+    input_ranges, hooks = {}, []
+    for name, module in model.named_modules():
+        if isinstance(module, torch.nn.Linear):
+            hooks.append(
+                module.register_forward_pre_hook(
+                    lambda module, args, name=name: input_ranges.__setitem__(name, (args[0].min(), args[0].max()))
+                )
+            )
+    with torch.no_grad():
+        model(input_ids)
+    for hook in hooks:
+        hook.remove()
+
+    scheme = preset_name_to_scheme(preset, ["Linear"])
+    apply_quantization_config(model, QuantizationConfig(config_groups={"group_0": scheme}, ignore=["lm_head"]))
+
+    args = scheme.weights
+    for name, module in model.named_modules():
+        if not hasattr(module, "weight_scale"):
+            continue
+        weight = module.weight.detach()
+        global_scale = None
+        if hasattr(module, "weight_global_scale"):
+            global_scale = generate_gparam(weight.min(), weight.max())
+            module.weight_global_scale.data = global_scale.to(module.weight_global_scale.dtype)
+        if args.strategy == "block":
+            block_height, block_width = args.block_structure
+            blocks = weight.unflatten(0, (-1, block_height)).unflatten(-1, (-1, block_width))
+            min_vals, max_vals = blocks.amin(dim=(1, 3)), blocks.amax(dim=(1, 3))
+        else:
+            groups = weight.unflatten(-1, (-1, args.group_size))
+            min_vals, max_vals = groups.amin(dim=-1), groups.amax(dim=-1)
+        scale, _ = calculate_qparams(min_vals, max_vals, args, global_scale=global_scale)
+        module.weight_scale.data = scale.to(module.weight_scale.dtype)
+        if hasattr(module, "input_global_scale"):
+            module.input_global_scale.data = generate_gparam(*input_ranges[name]).to(module.input_global_scale.dtype)
+        module.quantization_status = QuantizationStatus.FROZEN
+
+    compressor = ModelCompressor.from_pretrained_model(model)
+    compressor.compress_model(model)
+    model.save_pretrained(save_directory)
+    compressor.update_config(save_directory)
+    return input_ids
 
 
 @require_compressed_tensors
@@ -298,3 +379,51 @@ class CompressedTensorsTest(unittest.TestCase):
             outputs = model(**inputs, labels=labels)
         # smoke model: perplexity only needs to stay in the same ballpark as the dense model (~1255)
         self.assertLessEqual(torch.exp(outputs.loss), 5000.0)
+
+    def _test_optimized_inference(self, preset, linear_cls_name, hardware_check_name, min_cosine_similarity):
+        """With `use_optimized_inference=True`, the linear layers of a checkpoint quantized with `preset` are
+        replaced with `linear_cls_name` and the model stays close to the dequantized one."""
+        from transformers.integrations import compressed_tensors as integration
+
+        if not getattr(integration, hardware_check_name)():
+            self.skipTest(f"test requires hardware supporting {preset} optimized inference")
+        linear_cls = getattr(integration, linear_cls_name)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            input_ids = _save_tiny_quantized_llama(preset, tmp_dir).to(torch_device)
+            model = AutoModelForCausalLM.from_pretrained(
+                tmp_dir, device_map=torch_device, dtype=torch.float32, quantization_config=self.optimized
+            )
+            dequantized_model = AutoModelForCausalLM.from_pretrained(
+                tmp_dir,
+                device_map=torch_device,
+                dtype=torch.float32,
+                quantization_config=CompressedTensorsConfig(dequantize=True),
+            )
+
+        # The 7 projections of the single decoder layer; `lm_head` is ignored by the checkpoint
+        self.assertEqual(sum(isinstance(module, linear_cls) for module in model.modules()), 7)
+        self.assertNotIsInstance(model.lm_head, linear_cls)
+
+        with torch.no_grad():
+            logits = model(input_ids).logits.flatten()
+            expected = dequantized_model(input_ids).logits.flatten()
+        # The dequantized model does not quantize the activations, so the outputs are close but not equal
+        cosine_similarity = torch.nn.functional.cosine_similarity(logits, expected, dim=0).item()
+        self.assertGreater(cosine_similarity, min_cosine_similarity)
+
+    @require_torch_accelerator
+    def test_fp8_block_optimized_inference(self):
+        self._test_optimized_inference("FP8_BLOCK", "CompressedTensorsFP8BlockLinear", "has_fp8_block_kernel", 0.99)
+
+    @require_torch_accelerator
+    def test_mxfp8_optimized_inference(self):
+        self._test_optimized_inference("MXFP8", "CompressedTensorsMXFP8Linear", "has_mxfp8_kernel", 0.99)
+
+    @require_torch_accelerator
+    def test_mxfp4_optimized_inference(self):
+        self._test_optimized_inference("MXFP4", "CompressedTensorsMXFP4Linear", "has_mxfp4_kernel", 0.95)
+
+    @require_torch_accelerator
+    def test_nvfp4_optimized_inference(self):
+        self._test_optimized_inference("NVFP4", "CompressedTensorsNVFP4Linear", "has_nvfp4_kernel", 0.95)
