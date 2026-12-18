@@ -163,7 +163,7 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
             CompressedTensorsMXFP8Linear,
             CompressedTensorsNVFP4Linear,
             has_fp8_block_kernel,
-            replace_with_compressed_tensors_fp8_linear,
+            replace_with_compressed_tensors_linear,
         )
 
         ct_config = deepcopy(self.compressor.quantization_config)
@@ -195,14 +195,17 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
             (self.use_mxfp4_kernel, "mxfp4-pack-quantized", 4, CompressedTensorsMXFP4Linear),
         ):
             if enabled:
-                replacements[linear_cls] = self.quantization_config.get_float_activation_groups(format_name, bits)
+                # Looked up in `ct_config`, the config the groups are popped from below
+                replacements[linear_cls] = self.quantization_config._get_float_activation_groups(
+                    ct_config, format_name, bits
+                )
 
         if replacements:
             self.modules_to_not_convert = self.get_modules_to_not_convert(model, None, model._keep_in_fp32_modules)
         for linear_cls, names in replacements.items():
             # Only the groups not handled by a kernel go through apply_quantization_config below.
             groups = [ct_config.config_groups.pop(name) for name in names]
-            replace_with_compressed_tensors_fp8_linear(
+            replace_with_compressed_tensors_linear(
                 model,
                 targets=[target for group in groups for target in group.targets],
                 ignore=ct_config.ignore,

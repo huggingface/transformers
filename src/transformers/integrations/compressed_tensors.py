@@ -382,7 +382,7 @@ class CompressedTensorsFP8BlockLinear(nn.Linear):
         return output.reshape(output_shape)
 
 
-def replace_with_compressed_tensors_fp8_linear(
+def replace_with_compressed_tensors_linear(
     model, targets=None, ignore=None, modules_to_not_convert=None, linear_cls=CompressedTensorsFP8Linear
 ):
     """Replace matching nn.Linear modules with the requested compressed-tensors linear class.
@@ -432,6 +432,10 @@ def replace_with_compressed_tensors_fp8_linear(
     return replaced_names
 
 
+# BC, the function only handled `CompressedTensorsFP8Linear` at first.
+replace_with_compressed_tensors_fp8_linear = replace_with_compressed_tensors_linear
+
+
 _MX_BLOCK_SIZE = 32
 
 
@@ -467,7 +471,8 @@ def has_mxfp4_kernel() -> bool:
 
 
 def quantize_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Dynamically quantize a 2D tensor to MXFP4 (OCP MX spec) in pure PyTorch.
+    """Dynamically quantize a 2D tensor to MXFP4 in pure PyTorch. The shared exponent of a block is rounded like
+    compressed-tensors does (up from 1.75 * 2**e), not floored like in the OCP MX spec.
 
     Returns:
         Tuple of (packed, scale): uint8 tensor of shape (M, K // 2) with two E2M1 values per
@@ -527,7 +532,8 @@ def has_mxfp8_kernel() -> bool:
 
 
 def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Dynamically quantize a 2D tensor to MXFP8 (OCP MX spec) in pure PyTorch.
+    """Dynamically quantize a 2D tensor to MXFP8 in pure PyTorch. The shared exponent of a block is rounded like
+    compressed-tensors does (up from 1.75 * 2**e), not floored like in the OCP MX spec.
 
     Returns:
         Tuple of (x_fp8, scale): float8_e4m3fn tensor of shape (M, K) and uint8 E8M0 exponents of shape (M, K // 32).

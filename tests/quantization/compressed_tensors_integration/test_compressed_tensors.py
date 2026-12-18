@@ -403,8 +403,13 @@ class CompressedTensorsTest(unittest.TestCase):
             self.assertFalse(zero_block.any())
 
     def test_fp8_block_kernel_fallback(self):
+        from transformers.integrations.compressed_tensors import (
+            CompressedTensorsFP8BlockLinear,
+            CompressedTensorsFP8Linear,
+        )
+
         with tempfile.TemporaryDirectory() as tmp_dir:
-            _save_tiny_quantized_llama("FP8_BLOCK", tmp_dir)
+            input_ids = _save_tiny_quantized_llama("FP8_BLOCK", tmp_dir)
             with (
                 patch("torch.xpu.is_available", return_value=True),
                 patch("transformers.integrations.compressed_tensors.has_fp8_block_kernel", return_value=False),
@@ -414,6 +419,12 @@ class CompressedTensorsTest(unittest.TestCase):
                 )
         self.assertTrue(model.hf_quantizer.is_trainable)
         self.assertFalse(model.hf_quantizer.get_weight_conversions())
+        # No layer is replaced: the model takes the regular compressed-tensors route
+        fp8_layers = (CompressedTensorsFP8BlockLinear, CompressedTensorsFP8Linear)
+        self.assertFalse(any(isinstance(module, fp8_layers) for module in model.modules()))
+        with torch.no_grad():
+            logits = model(input_ids).logits
+        self.assertTrue(logits.isfinite().all())
 
     def _test_optimized_inference(self, preset, linear_cls_name, hardware_check_name, min_cosine_similarity):
         """With `use_optimized_inference=True`, the linear layers of a checkpoint quantized with `preset` are

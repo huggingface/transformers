@@ -1278,9 +1278,10 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
                 return True
         return False
 
-    def get_float_activation_groups(self, format_name: str, num_bits: int) -> list[str]:
-        """Return matching group names, excluding weight-only schemes such as MXFP4A16."""
-        ct_qconfig = self.quantization_config
+    @staticmethod
+    def _get_float_activation_groups(ct_qconfig, format_name: str, num_bits: int) -> list[str]:
+        """Return the names of the groups of a compressed-tensors config matching `format_name` whose input
+        activations are quantized to `num_bits` floats, excluding weight-only schemes such as MXFP4A16."""
         if ct_qconfig is None:
             return []
         return [
@@ -1295,17 +1296,17 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
     @property
     def has_mxfp8_modules(self):
         """Whether any config group is W8A8 MXFP8 (`mxfp8-quantized` with quantized activations)."""
-        return bool(self.get_float_activation_groups("mxfp8-quantized", 8))
+        return bool(self._get_float_activation_groups(self.quantization_config, "mxfp8-quantized", 8))
 
     @property
     def has_nvfp4_modules(self):
         """Whether any config group is W4A4 NVFP4 (`nvfp4-pack-quantized` with quantized activations)."""
-        return bool(self.get_float_activation_groups("nvfp4-pack-quantized", 4))
+        return bool(self._get_float_activation_groups(self.quantization_config, "nvfp4-pack-quantized", 4))
 
     @property
     def has_mxfp4_modules(self):
         """Whether any config group is W4A4 MXFP4 (`mxfp4-pack-quantized` with quantized activations)."""
-        return bool(self.get_float_activation_groups("mxfp4-pack-quantized", 4))
+        return bool(self._get_float_activation_groups(self.quantization_config, "mxfp4-pack-quantized", 4))
 
     @property
     def is_quantized(self):
