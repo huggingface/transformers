@@ -241,6 +241,7 @@ extras["deepspeed-testing"] = extras["deepspeed"] + extras["testing"] + extras["
 extras["all"] = (
     extras["torch"]
     + extras["vision"]
+    + extras["audio"]
     + extras["video"]
     + extras["timm"]
     + extras["sentencepiece"]
