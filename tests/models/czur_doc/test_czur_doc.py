@@ -3,6 +3,7 @@
 Run with CZUR_DOC_BUNDLE=/path/to/czur_doc python -m unittest discover
 -s tests/models/czur_doc. The native package must be importable for parity.
 """
+# ruff: noqa: E402, I001
 
 import os
 import tempfile
@@ -10,18 +11,25 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-import torch
-from PIL import Image
 
 from transformers.testing_utils import (
     is_cv2_available,
     is_timm_available,
     is_torch_available,
     is_torchvision_available,
+    is_vision_available,
 )
 
 
-CZURDOC_AVAILABLE = all((is_torch_available(), is_torchvision_available(), is_timm_available(), is_cv2_available()))
+CZURDOC_AVAILABLE = all(
+    (is_torch_available(), is_torchvision_available(), is_timm_available(), is_cv2_available(), is_vision_available())
+)
+if not CZURDOC_AVAILABLE:
+    raise unittest.SkipTest("CZUR Doc tests require PyTorch, torchvision, timm, OpenCV, and Pillow")
+
+import torch  # noqa: E402
+from PIL import Image  # noqa: E402
+
 if CZURDOC_AVAILABLE:
     from transformers.models.czur_doc import CZURDocConfig, CZURDocImageProcessor, CZURDocModel
 

@@ -1,3 +1,5 @@
+# ruff: noqa: E402, I001
+
 import unittest
 
 from transformers.testing_utils import (
@@ -5,16 +7,23 @@ from transformers.testing_utils import (
     is_timm_available,
     is_torch_available,
     is_torchvision_available,
+    is_vision_available,
     slow,
 )
 
-from ...test_modeling_common import ModelTesterMixin
-from ...test_processing_common import url_to_local_path
+CZURDOC_AVAILABLE = all(
+    (is_torch_available(), is_torchvision_available(), is_timm_available(), is_cv2_available(), is_vision_available())
+)
+if not CZURDOC_AVAILABLE:
+    raise unittest.SkipTest("CZUR Doc tests require PyTorch, torchvision, timm, OpenCV, and Pillow")
+
+from ...test_modeling_common import ModelTesterMixin  # noqa: E402
+from ...test_processing_common import url_to_local_path  # noqa: E402
 
 
-CZURDOC_AVAILABLE = all((is_torch_available(), is_torchvision_available(), is_timm_available(), is_cv2_available()))
 if CZURDOC_AVAILABLE:
     from transformers import CZURDocModel
+
 
 class CZURDocModelTester:
     batch_size = 2
