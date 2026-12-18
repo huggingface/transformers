@@ -1736,21 +1736,12 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"refcomp_transformer\.in_norm\.", "audio_encoder.input_norm."),
             WeightRenaming(r"refcomp_transformer\.w_in\.", "audio_encoder.input_proj."),
             WeightRenaming(r"refcomp_transformer\.out_norm\.", "audio_encoder.norm."),
-            WeightRenaming(
-                r"refcomp_transformer\.layers\.(\d+)\.attention_norm\.", r"audio_encoder.layers.\1.input_layernorm."
-            ),
-            WeightRenaming(
-                r"refcomp_transformer\.layers\.(\d+)\.ffn_norm\.", r"audio_encoder.layers.\1.post_attention_layernorm."
-            ),
-            WeightRenaming(
-                r"refcomp_transformer\.layers\.(\d+)\.wqkv\.", r"audio_encoder.layers.\1.self_attn.qkv_proj."
-            ),
-            WeightRenaming(r"refcomp_transformer\.layers\.(\d+)\.wo\.", r"audio_encoder.layers.\1.self_attn.o_proj."),
-            WeightRenaming(
-                r"refcomp_transformer\.layers\.(\d+)\.temp", r"audio_encoder.layers.\1.self_attn.temperature"
-            ),
-            WeightRenaming(r"refcomp_transformer\.layers\.(\d+)\.w13\.", r"audio_encoder.layers.\1.mlp.up_gate_proj."),
-            WeightRenaming(r"refcomp_transformer\.layers\.(\d+)\.w2\.", r"audio_encoder.layers.\1.mlp.down_proj."),
+            WeightRenaming(r"refcomp_transformer\.layers\.", "audio_encoder.layers."),
+            WeightRenaming(r"\.wo\.", ".attention.o_proj."),
+            WeightRenaming(r"\.temp", ".attention.temperature"),
+            WeightRenaming(r"\.w2\.", ".feed_forward.down_proj."),
+            WeightRenaming(r"\.wqkv\.", ".attention.qkv_proj."),
+            WeightRenaming(r"\.w13\.", ".feed_forward.up_gate_proj."),
             # Query and key projections: saved for interleaved RoPE, the model uses rotate-half
             WeightConverter(
                 source_patterns=r"self_attn\.q_proj\.weight",
