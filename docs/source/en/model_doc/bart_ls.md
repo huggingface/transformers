@@ -19,6 +19,20 @@ rendered properly in your Markdown viewer.
 
 [BART-LS](https://huggingface.co/papers/2209.10052) adapts [BART](./bart) to long documents. Each encoder layer attends within non-overlapping blocks of 1,024 tokens. The last four layers also attend across blocks by averaging projected keys and values over overlapping windows of 18 tokens with stride 12. The decoder uses standard BART attention.
 
+## Load the pretrained model
+
+The [pretrained BART-LS checkpoint](https://huggingface.co/joshuaxia/bart-ls) is a community conversion of Meta's denoising model. Use the encoder to extract representations from a document. For summarization, use the [GovReport checkpoint](#summarize-a-long-report).
+
+```python
+from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained("joshuaxia/bart-ls")
+model = AutoModelForSeq2SeqLM.from_pretrained("joshuaxia/bart-ls")
+inputs = tokenizer("The team published <sentinel_0> on Friday.", return_tensors="pt")
+encoded = model.get_encoder()(**inputs)
+print(encoded.last_hidden_state.shape)
+```
+
 ## Convert the original checkpoint
 
 Download [model_100k.pt](https://dl.fbaipublicfiles.com/lsbart/model_100k.pt) and [dict.txt](https://dl.fbaipublicfiles.com/lsbart/dict.txt) from the [original project](https://github.com/facebookresearch/bart_ls). From a Transformers checkout, run the following command. The converter reads the GPT-2 byte-pair merges from [openai-community/gpt2](https://huggingface.co/openai-community/gpt2) and uses the original dictionary to assign token IDs, including 341 sentinel tokens.
@@ -26,18 +40,6 @@ Download [model_100k.pt](https://dl.fbaipublicfiles.com/lsbart/model_100k.pt) an
 ```bash
 python src/transformers/models/bart_ls/convert_bart_ls_original_checkpoint_to_pytorch.py \
     --checkpoint model_100k.pt --dictionary dict.txt --output_dir ./bart-ls
-```
-
-The pretrained checkpoint reconstructs spans replaced by sentinel tokens. For summarization, use a fine-tuned checkpoint such as the one below.
-
-```python
-from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-
-tokenizer = AutoTokenizer.from_pretrained("./bart-ls")
-model = AutoModelForSeq2SeqLM.from_pretrained("./bart-ls")
-inputs = tokenizer("The team published <sentinel_0> on Friday.", return_tensors="pt")
-encoded = model.get_encoder()(**inputs)
-print(encoded.last_hidden_state.shape)
 ```
 
 ## Summarize a long report

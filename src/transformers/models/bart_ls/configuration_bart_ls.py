@@ -24,11 +24,10 @@ from ...utils import auto_docstring
 
 
 @auto_docstring(
-    checkpoint="https://dl.fbaipublicfiles.com/lsbart/model_100k.pt",
+    checkpoint="joshuaxia/bart-ls",
     custom_intro=(
-        "Configuration for [`BartLSModel`]. Defaults match Meta's "
-        "[pretrained BART-LS checkpoint](https://dl.fbaipublicfiles.com/lsbart/model_100k.pt). "
-        "Convert the fairseq weights and dictionary before loading them with Transformers."
+        "Configuration for [`BartLSModel`]. Defaults match the "
+        "[pretrained BART-LS checkpoint](https://huggingface.co/joshuaxia/bart-ls)."
     ),
 )
 @strict
