@@ -16,7 +16,6 @@
 from ...image_processing_utils import select_best_resolution
 from ...processing_utils import MultiModalData, ProcessorMixin
 from ...utils import auto_docstring, logging
-from .image_processing_magma import get_magma_grid_pinpoints
 
 
 logger = logging.get_logger(__name__)
@@ -89,7 +88,7 @@ class MagmaProcessor(ProcessorMixin):
             )
             max_num_crops = images_kwargs["max_num_crops"]
             base_img_size = images_kwargs["base_img_size"]
-            possible_resolutions = get_magma_grid_pinpoints(max_num_crops, base_img_size)
+            possible_resolutions = self.image_processor.get_grid_pinpoints(max_num_crops, base_img_size)
 
             batch_num_image_tokens = []
             num_image_patches = []

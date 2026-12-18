@@ -34,28 +34,6 @@ from ...processing_utils import ImagesKwargs, Unpack
 from ...utils import TensorType, auto_docstring
 
 
-def get_magma_grid_pinpoints(max_num_crops: int, base_img_size: int) -> list[tuple[int, int]]:
-    """
-    Builds the resolutions an image may be resized to, as Magma's `process_anyres_image` does.
-
-    Every resolution is a `(rows, cols)` grid of `base_img_size` crops holding at most `max_num_crops` crops.
-
-    Args:
-        max_num_crops (`int`):
-            The largest number of crops a grid may hold.
-        base_img_size (`int`):
-            The height and width of a single crop.
-
-    Returns:
-        `list[tuple[int, int]]`: the candidate resolutions, as `(height, width)`.
-    """
-    grid_pinpoints = []
-    for num_patch_height in range(1, max_num_crops + 1):
-        for num_patch_width in range(1, max_num_crops // num_patch_height + 1):
-            grid_pinpoints.append((num_patch_height * base_img_size, num_patch_width * base_img_size))
-    return grid_pinpoints
-
-
 class MagmaImageProcessorKwargs(ImagesKwargs, total=False):
     r"""
     max_num_crops (`int`, *optional*):
@@ -95,6 +73,28 @@ class MagmaImageProcessor(TorchvisionBackend):
     ) -> BatchFeature:
         return super().preprocess(images, *args, **kwargs)
 
+    @staticmethod
+    def get_grid_pinpoints(max_num_crops: int, base_img_size: int) -> list[tuple[int, int]]:
+        """
+        Builds the resolutions an image may be resized to, as Magma's `process_anyres_image` does.
+
+        Every resolution is a `(rows, cols)` grid of `base_img_size` crops holding at most `max_num_crops` crops.
+
+        Args:
+            max_num_crops (`int`):
+                The largest number of crops a grid may hold.
+            base_img_size (`int`):
+                The height and width of a single crop.
+
+        Returns:
+            `list[tuple[int, int]]`: the candidate resolutions, as `(height, width)`.
+        """
+        grid_pinpoints = []
+        for num_patch_height in range(1, max_num_crops + 1):
+            for num_patch_width in range(1, max_num_crops // num_patch_height + 1):
+                grid_pinpoints.append((num_patch_height * base_img_size, num_patch_width * base_img_size))
+        return grid_pinpoints
+
     def _get_image_patches(
         self,
         image: "torch.Tensor",
@@ -105,7 +105,7 @@ class MagmaImageProcessor(TorchvisionBackend):
         """
         Cuts an image into the crops of the grid that fits it best, and returns them with the shape of that grid.
         """
-        possible_resolutions = get_magma_grid_pinpoints(max_num_crops, base_img_size)
+        possible_resolutions = self.get_grid_pinpoints(max_num_crops, base_img_size)
         image_size = get_image_size(image, channel_dim=ChannelDimension.FIRST)
         best_resolution = select_best_resolution(image_size, possible_resolutions)
         # Magma stretches the image onto the grid instead of padding it to keep the aspect ratio, and resizes with

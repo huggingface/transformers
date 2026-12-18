@@ -14,7 +14,7 @@
 
 import unittest
 
-from transformers.models.magma.image_processing_magma import get_magma_grid_pinpoints
+from transformers.models.magma.image_processing_magma import MagmaImageProcessor
 from transformers.testing_utils import require_torch, require_vision
 from transformers.utils import is_vision_available
 
@@ -41,7 +41,6 @@ class MagmaImageProcessingTester(ImageProcessingTester):
 
     def _num_crops(self, image):
         from transformers.image_processing_utils import select_best_resolution
-        from transformers.models.magma.image_processing_magma import get_magma_grid_pinpoints
 
         if isinstance(image, Image.Image):
             width, height = image.size
@@ -53,7 +52,7 @@ class MagmaImageProcessingTester(ImageProcessingTester):
         else:
             raise TypeError(f"Unsupported image type {type(image)}")
         best_resolution = select_best_resolution(
-            (height, width), get_magma_grid_pinpoints(self.max_num_crops, self.base_img_size)
+            (height, width), MagmaImageProcessor.get_grid_pinpoints(self.max_num_crops, self.base_img_size)
         )
         return (best_resolution[0] // self.base_img_size) * (best_resolution[1] // self.base_img_size)
 
@@ -73,7 +72,7 @@ class MagmaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
     def test_grid_pinpoints(self):
         """Every grid holds at most `max_num_crops` crops of `base_img_size`, as Magma's own code builds them."""
         self.assertEqual(
-            get_magma_grid_pinpoints(4, 512),
+            MagmaImageProcessor.get_grid_pinpoints(4, 512),
             [
                 (512, 512),
                 (512, 1024),
@@ -85,7 +84,7 @@ class MagmaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
                 (2048, 512),
             ],
         )
-        self.assertEqual(get_magma_grid_pinpoints(1, 512), [(512, 512)])
+        self.assertEqual(MagmaImageProcessor.get_grid_pinpoints(1, 512), [(512, 512)])
 
     def test_crop_grid_follows_aspect_ratio(self):
         """A wide image is cut into a row of crops, a tall one into a column, and a square one into a block."""

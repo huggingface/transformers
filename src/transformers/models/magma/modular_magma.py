@@ -48,20 +48,14 @@ class MagmaConfig(LlavaNextConfig):
         vision_config (`Union[AutoConfig, dict]`, *optional*, defaults to `ConvNextConfig`):
             The config object or dictionary of the vision backbone. Magma uses a ConvNeXt-XXLarge trunk taken from
             [laion/CLIP-convnext_xxlarge-laion2B-s34B-b82K-augreg](https://huggingface.co/laion/CLIP-convnext_xxlarge-laion2B-s34B-b82K-augreg).
-        text_config (`Union[AutoConfig, dict]`, *optional*, defaults to `LlamaConfig`):
-            The config object or dictionary of the text backbone.
         image_token_index (`int`, *optional*, defaults to 128257):
             The image token index to encode the image prompt.
-        projector_hidden_act (`str`, *optional*, defaults to `"gelu"`):
-            The activation function used by the multimodal projector.
         vision_feature_layer (`Union[int, list[int]]`, *optional*, defaults to -1):
             The index of the ConvNeXt stage whose feature map is fed to the projector. Magma uses the last stage,
             which the original implementation calls `clip_vis_dense`.
         vision_feature_select_strategy (`str`, *optional*, defaults to `"full"`):
             The feature selection strategy used to select the vision feature from the vision backbone. Magma's
             ConvNeXt trunk has no `CLS` token, so only `"full"` is meaningful here.
-        multimodal_projector_bias (`bool`, *optional*, defaults to `True`):
-            Whether to use bias in the multimodal projector.
         tie_word_embeddings (`bool`, *optional*, defaults to `False`):
             Whether the model's input and output word embeddings should be tied.
 
