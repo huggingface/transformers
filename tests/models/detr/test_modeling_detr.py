@@ -424,6 +424,21 @@ class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
             self.assertIsNotNone(outputs.auxiliary_outputs)
             self.assertEqual(len(outputs.auxiliary_outputs), self.model_tester.num_hidden_layers - 1)
 
+    def test_auxiliary_loss_does_not_change_decoder_output(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = DetrModel(config).to(torch_device).eval()
+
+        with torch.no_grad():
+            # non-trivial affine parameters, otherwise the layernorm is a no-op on the already normalized layer outputs
+            model.decoder.layernorm.weight.normal_()
+            model.decoder.layernorm.bias.normal_()
+            expected = model(**inputs_dict).last_hidden_state
+            model.config.auxiliary_loss = True
+            outputs = model(**inputs_dict)
+
+        torch.testing.assert_close(outputs.last_hidden_state, expected)
+        torch.testing.assert_close(outputs.intermediate_hidden_states[-1], expected)
+
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
 
