@@ -704,6 +704,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("zaya", "ZayaModel"),
         ("zonos3_mini", "Zonos3MiniModel"),
         ("zonos3_mini_speaker_encoder", "Zonos3MiniSpeakerEncoderModel"),
+        ("zonos3_small", "Zonos3SmallModel"),
     ]
 )
 

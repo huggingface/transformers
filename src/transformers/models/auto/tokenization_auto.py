@@ -393,6 +393,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("yoso", "AlbertTokenizer" if is_tokenizers_available() else None),
         ("zaya", "GemmaTokenizer" if is_tokenizers_available() else None),
         ("zonos3_mini", "TokenizersBackend" if is_tokenizers_available() else None),
+        ("zonos3_small", "TokenizersBackend" if is_tokenizers_available() else None),
     ]
 )
 

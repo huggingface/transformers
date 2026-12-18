@@ -877,6 +877,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("zoedepth", "ZoeDepthConfig"),
         ("zonos3_mini", "Zonos3MiniConfig"),
         ("zonos3_mini_speaker_encoder", "Zonos3MiniSpeakerEncoderConfig"),
+        ("zonos3_small", "Zonos3SmallConfig"),
     ]
 )
 
@@ -1473,6 +1474,7 @@ PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("wav2vec2-bert", "Wav2Vec2BertProcessor"),
         ("whisper", "WhisperProcessor"),
         ("zonos3_mini", "Zonos3MiniProcessor"),
+        ("zonos3_small", "Zonos3SmallProcessor"),
     ]
 )
 

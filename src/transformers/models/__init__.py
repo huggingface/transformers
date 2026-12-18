@@ -603,6 +603,7 @@ if TYPE_CHECKING:
     from .zaya import *
     from .zoedepth import *
     from .zonos3_mini import *
+    from .zonos3_small import *
 else:
     import sys
 
