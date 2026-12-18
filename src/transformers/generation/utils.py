@@ -1682,9 +1682,8 @@ class GenerationMixin(ContinuousMixin):
         if generation_config.renormalize_logits is True:
             processors.append(LogitNormalization())
 
-        # TODO (joao): find a strategy to specify the order of the processors
-        # Note: it's very important to merge with the user-provided `logits_processor` at the very end, to avoid adding the same processor
-        # twice
+        # Note: it's very important to merge with the user-provided `logits_processor` at the very end, to avoid adding the same
+        # processors twice
         processors = self._merge_criteria_processor_list(processors, logits_processor)
         return processors
 
