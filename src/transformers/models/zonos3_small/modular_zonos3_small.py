@@ -138,7 +138,7 @@ class Zonos3SmallConfig(Zonos3MiniConfig):
     linear_num_key_heads: int = 12
     linear_num_value_heads: int = 24
     moe_intermediate_size: int = 2560
-    moe_latent_size: int = 640
+    moe_latent_size: int = positive_int_field(default=640)
     num_experts: int = 256
     num_experts_per_tok: int = 8
     pad_token_id: int | None = None

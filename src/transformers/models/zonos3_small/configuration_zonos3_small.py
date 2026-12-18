@@ -130,7 +130,7 @@ class Zonos3SmallConfig(PreTrainedConfig):
     bos_token_id: int | None = 2
     eos_token_id: int | list[int] | None = 40967
     qk_norm_eps: float = interval(min=0.0)(default=1e-6)
-    moe_latent_size: int = 640
+    moe_latent_size: int = positive_int_field(default=640)
     mlp_layer_types: list[str] | None = None
     num_codebooks: int = positive_int_field(default=10)
     codebook_size: int = positive_int_field(default=4096)
