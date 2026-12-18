@@ -1,9 +1,10 @@
-import os
 import unittest
 
-from transformers import CZURDocModel
-from transformers.image_utils import load_image
-from transformers.testing_utils import require_torch, slow
+from transformers.testing_utils import is_cv2_available, require_cv2, require_torch, slow
+
+
+if is_cv2_available():
+    from transformers import CZURDocModel
 
 from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
@@ -42,6 +43,7 @@ class CZURDocModelTester:
         )
 
 
+@require_cv2
 @require_torch
 class CZURDocModelTest(ModelTesterMixin, unittest.TestCase):
     """Standard model-test entry point; end-to-end Hub coverage is below."""
@@ -68,9 +70,9 @@ class CZURDocModelTest(ModelTesterMixin, unittest.TestCase):
 
 class CZURDocHubIntegrationTest(unittest.TestCase):
     @slow
-    @unittest.skipUnless(os.environ.get("RUN_CZUR_DOC_HUB_TESTS"), "Requires Hub integration test opt-in")
     def test_auto_model_predict_runs_detector(self):
         from transformers import AutoModel
+        from transformers.image_utils import load_image
 
         model = AutoModel.from_pretrained("CZUR-Research/czur_doc_small_hf", use_kernels=False)
         image_path = url_to_local_path(

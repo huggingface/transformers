@@ -13,9 +13,14 @@ import numpy as np
 import torch
 from PIL import Image
 
-from transformers.models.czur_doc import CZURDocConfig, CZURDocImageProcessor, CZURDocModel
+from transformers.testing_utils import is_cv2_available, require_cv2
 
 
+if is_cv2_available():
+    from transformers.models.czur_doc import CZURDocConfig, CZURDocImageProcessor, CZURDocModel
+
+
+@require_cv2
 class CZURDocGeometryTest(unittest.TestCase):
     def test_config_round_trip(self):
         config = CZURDocConfig(crop_config={"input_size": 64}, uv_config={"uv_size": 16}, blur_uv=False)
