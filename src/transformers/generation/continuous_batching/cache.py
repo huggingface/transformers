@@ -483,28 +483,45 @@ class PagedAttentionCache:
         layer_idx: int,
         kwargs: dict[str, Any],  # updated in place
     ) -> tuple[torch.Tensor, torch.Tensor]:  # shape [1, num_kv_heads, seqlen_q + past_length, head_dim]
-        """Updates the cache or the kwargs before entering the flash attention wrapper. The kwargs are updated in place.
-        For an index-based update, the keys and values are actually updated to seqlen "seqlen_q + past_length". For a
-        block table update, the KV states are untouched but the kwargs are filled with what is needed to call flash.
+        """Updates the cache and / or the kwargs before entering the flash attention wrapper. The kwargs are updated
+        in place. They hold a block table, write indices and read indices for each group, each set to None if the batch
+        does not use it.
+
+        For reading:
+          - if a read index is provided, the cache is read here and the keys and values are updated to seqlen
+            "seqlen_q + past_length"
+          - if a block table is provided, the cache is read from in the attention
+          - if neither is provided, the cache is not read from anywhere (a batch with new requests only)
+
+        For writing:
+          - if a write index is provided, the new KV states are written to the cache in this function
+          - if it is not, and a block table is provided, the cache is written to in the attention
+          - if neither is provided, the cache is not written to anywhere (eval only batch, never happens in CB)
+
+        This allows for a diversity of behavior that supports all attention types: SDPA, where no block table is
+        supported, FA2, where the block table is used to read and write the cache, and FA4, where the block table is
+        used to read the cache but not write it.
         """
         allocator = self.layer_to_allocator[layer_idx]
+
+        # Retrieve the variables used to write the cache: write index and block table
+        write_index = kwargs["write_index"][allocator.index]
+        block_table = kwargs["block_table"][allocator.index]
 
         # Select the right keywords arguments for this layer. These are always needed.
         kwargs["cu_seq_lens_k"] = kwargs["cu_seq_lens_k"][allocator.layer_type].to(torch.int32)
         kwargs["max_length_k"] = kwargs["max_length_k"][allocator.layer_type]
 
-        # Block table "update": no real update, just prepare the kwargs for the flash call, which will update the cache
-        block_table = kwargs.get("block_table")
+        # Block table "update": prepare the kwargs for the flash call, which will update the cache if it can
+        kwargs["block_table"] = block_table
         if block_table is not None:
             k_cache, v_cache = allocator.get_cache_for_block_table(layer_idx)
-            kwargs["block_table"] = block_table[allocator.index]
             kwargs["k_cache"] = k_cache
             kwargs["v_cache"] = v_cache
 
         # Index-based update: actually update the cache and return full KV
-        else:
+        if write_index is not None:
             read_index = kwargs["read_index"][allocator.index]
-            write_index = kwargs["write_index"][allocator.index]
             # Allocator update is done with the KV cache shape: [seqlen_q, num_kv_heads, head_dim]. We also return the
             # KV states in the same shape they were passed. It will help when we unify with regular Cache.
             key_states, value_states = (x.squeeze(0).transpose(0, 1) for x in (key_states, value_states))

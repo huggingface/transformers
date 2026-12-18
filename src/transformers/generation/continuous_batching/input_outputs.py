@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import inspect
 import warnings
 from functools import partial
 from itertools import repeat
@@ -22,6 +23,7 @@ import torch
 from transformers.configuration_utils import PretrainedConfig
 from transformers.generation.configuration_utils import ContinuousBatchingConfig
 
+from ...modeling_flash_attention_utils import lazy_import_flash_attention
 from ...utils import get_available_devices
 from .cache import PagedAttentionCache
 from .cache_allocators import FULL_ATTENTION, SLIDING_ATTENTION
@@ -279,8 +281,8 @@ class ContinuousBatchingIOs:
             # Only transfer the block table if the batch uses it
             if self.current_batch.use_block_table:
                 other.block_table.copy_(self.block_table, non_blocking=non_blocking)
-            # Otherwise, we transfer the write indices (and read indices if the batch uses any cache reads)
-            else:
+            # If the write indices are used, we transfer them (and read indices if the batch uses any cache reads)
+            if self._is_write_index_used():
                 other.write_index_storage.copy_(self.write_index_storage, non_blocking=non_blocking)
                 if self.current_batch.max_kv_read > 0:
                     other.read_index_storage.copy_(self.read_index_storage, non_blocking=non_blocking)
@@ -401,8 +403,8 @@ class ContinuousBatchingIOs:
         self.true_write_sizes = [0 for _ in range(num_attn_types)]
         self.req_id_to_new_token_position = {}
 
-        # Prepare accumulators. For batches with no past cache to read, we leave read_index empty: the cache.update
-        # will detect the 0-size indices and skip the read.
+        # Prepare accumulators. For batches with no past cache to read, read_index stays None and so do the
+        # read indices passed to the model: the allocators then skip the read.
         input_ids = []
         position_ids = []
         cumulative_seqlens_q = [0]
@@ -410,6 +412,7 @@ class ContinuousBatchingIOs:
         cumulative_seqlens_k = {layer_type: [0] for layer_type in self.cumulative_seqlens_k.keys()}
         write_index = [[] for _ in range(num_attn_types)]
         read_index = None if self.current_batch.max_kv_read == 0 else [[] for _ in range(num_attn_types)]
+        use_write_index = self._is_write_index_used()
 
         # Go through all the requests in the batch
         for i, future_state in enumerate(batch.requests):
@@ -433,11 +436,11 @@ class ContinuousBatchingIOs:
                 cumulative_seqlens_k[layer_type].append(cumulative_seqlens_k[layer_type][-1] + seqlen_k)
                 self.max_length_k[layer_type] = max(self.max_length_k[layer_type], seqlen_k)
 
-            # We extend the read and write indices for the cache, or fill the block table if the kernel can read and
-            # write the cache itself
+            # We fill the block table if the kernel reads the cache pages itself, and extend the read and write indices
+            # for the cache if they are used
             if self.current_batch.use_block_table:
                 self.cache.fill_block_table(state.request_id, past_length, query_length, self.numpy_block_table[:, i])
-            else:
+            if use_write_index:
                 self.cache.extend_read_and_write_indices(
                     state.request_id, past_length, query_length, read_index, write_index
                 )
@@ -496,8 +499,8 @@ class ContinuousBatchingIOs:
             layer_type_seqlens_k.extend(repeat(total_seqlen_k, fake_sequences))
             self.cumulative_seqlens_k[layer_type][: len(layer_type_seqlens_k)] = to_tensor(layer_type_seqlens_k)
 
-        # If we are not using the block table, we populate the write indices (and maybe the read indices)
-        if not self.current_batch.use_block_table:
+        # If the write indices are used, we populate them (and maybe the read indices)
+        if use_write_index:
             to_index_tensor = partial(torch.tensor, dtype=torch.int64, device=self.device)
             for i, group_write_indices in enumerate(write_index):
                 self.write_index_storage[i, : len(group_write_indices)] = to_index_tensor(group_write_indices)
@@ -506,11 +509,16 @@ class ContinuousBatchingIOs:
                 for i, group_read_indices in enumerate(read_index):
                     self.read_index_storage[i, : len(group_read_indices)] = to_index_tensor(group_read_indices)
                     self.true_read_sizes[i] = len(group_read_indices)
-        # Otherwise, if the numpy block table is not a view of the block table tensor, copy the array into the tensor
-        elif self.device.type != "cpu":
+        # If the block table is used copy the array into it (unless the numpy block table is a view of its tensor)
+        if self.current_batch.use_block_table and self.device.type != "cpu":
             b_size = self._get_num_sequences()
             tensor_view = torch.from_numpy(self.numpy_block_table[:, :b_size])
             self.block_table[:, :b_size].copy_(tensor_view)
+
+    def _is_write_index_used(self) -> bool:
+        """Returns whether the current batch writes the cache through the write indices. Every batch does, except the
+        ones that use the block table with a kernel that writes the cache itself (FA2 and FA3)."""
+        return not (self.current_batch.use_block_table and self._block_table_kernel_writes_cache)
 
     def _get_num_sequences(self) -> int:
         """Get the number of sequences for the current batch, accounting for padding if there is any."""
@@ -539,7 +547,7 @@ class ContinuousBatchingIOs:
             read_index=[],
             write_index=[],
             cache=self.cache,
-            block_table=self.block_table[:, :num_sequences] if self.current_batch.use_block_table else None,
+            block_table=[],
             use_cache=False,
             is_causal=self.attention_mask is None,  # False for SDPA and eager, True for flash
         )

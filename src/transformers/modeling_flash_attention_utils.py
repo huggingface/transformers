@@ -149,6 +149,7 @@ _loaded_implementation = None
 _flash_fn = None
 _flash_varlen_fn = None
 _flash_with_kvcache_fn = None
+_flash_with_kvcache_writes_cache = False
 _pad_fn = None
 _unpad_fn = None
 
@@ -161,7 +162,7 @@ _hf_api_to_flash_mapping = {
     "sliding_window": "window_size",
 }
 # alternative names within the different flash attention APIs, e.g. for attention sinks
-_flash_api_alternative_names = {"s_aux": "learnable_sink", "block_table": "page_table"}
+_flash_api_alternative_names = {"s_aux": "learnable_sink", "block_table": "page_table", "cache_seqlens": "seqused_k"}
 
 
 def _lazy_imports(
@@ -204,7 +205,8 @@ def _lazy_imports(
     elif implementation == "flash_attention_4" or fa_fallback_version == 4:
         from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
 
-        flash_attn_with_kvcache = None  # not supported yet
+        varlen_can_read_block_table = _can_flash_varlen_read_block_table(flash_attn_varlen_func)
+        flash_attn_with_kvcache = flash_attn_varlen_func if varlen_can_read_block_table else None
 
     # Otherwise, use the `kernels` package as a fallback
     else:
@@ -234,6 +236,10 @@ def _lazy_imports(
                 "it can only be used with continuous batching and does not support the full functionality for "
                 "the base transformers generation methods."
             )
+        # Kernels without `flash_attn_with_kvcache`, like FA4, may still read the paged cache with their varlen function
+        if flash_attn_with_kvcache is None and _can_flash_varlen_read_block_table(flash_attn_varlen_func):
+            flash_attn_with_kvcache = flash_attn_varlen_func
+
         if flash_attn_with_kvcache is None:
             logger.warning(
                 f"The loaded flash attention implementation at `{implementation}` does not support block tables, so"
@@ -242,6 +248,15 @@ def _lazy_imports(
             )
 
     return flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache, pad_input, unpad_input
+
+
+def _can_flash_varlen_read_block_table(flash_varlen_fn: Callable) -> bool:
+    """Returns whether a varlen flash function can read a paged cache on this device. FA4's varlen function takes a
+    `page_table`, but only supports it on GPUs of compute capability 9.x, 10.x and 11.x: it raises an error on 8.x and
+    12.x."""
+    if "page_table" not in inspect.signature(flash_varlen_fn).parameters or not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability()[0] in (9, 10, 11)
 
 
 def _lazy_define_process_function(flash_function):
@@ -281,7 +296,7 @@ def lazy_import_flash_attention(
     if implementation is None and _loaded_implementation is None:
         raise ValueError("Could not find any flash attn implementation based on your environment.")
 
-    global _flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn
+    global _flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _flash_with_kvcache_writes_cache, _pad_fn, _unpad_fn
     global _process_flash_kwargs_fn, _process_with_kvcache_kwargs_fn
     if implementation is not None and _loaded_implementation != implementation:
         _flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn = _lazy_imports(
@@ -293,6 +308,11 @@ def lazy_import_flash_attention(
         # Paged flash attention is not compatible with torch.compile, so we decorate it here (unless it doesnt exist)
         if _flash_with_kvcache_fn is not None:
             _flash_with_kvcache_fn = torch.compiler.disable(_flash_with_kvcache_fn)
+
+        # Paged kernels that can write the cache (FA2, FA3) name it `k_cache`. FA4's varlen function names it `k`
+        _flash_with_kvcache_writes_cache = (
+            _flash_with_kvcache_fn is not None and "k_cache" in inspect.signature(_flash_with_kvcache_fn).parameters
+        )
 
         # Some kernels, like the MSA kernel from minimax, have no varlen function. In this case, the varlen path
         # can never be used, so no need to build a processing function for it, just return a dict builder.
@@ -736,8 +756,11 @@ def _process_flash_attention_kwargs(
         elif supports_mapping["page_table"]:
             flash_kwargs["page_table"] = block_table  # FA3 (vllm)
 
-    if supports_mapping["cache_seqlens"] and cache_seqlens is not None:
-        flash_kwargs["cache_seqlens"] = cache_seqlens
+    if cache_seqlens is not None:
+        if supports_mapping["cache_seqlens"]:
+            flash_kwargs["cache_seqlens"] = cache_seqlens  # FA2, FA3
+        elif supports_mapping["seqused_k"]:
+            flash_kwargs["seqused_k"] = cache_seqlens  # FA4
 
     if qv is not None:
         if not supports_mapping["qv"]:
@@ -832,7 +855,7 @@ def _flash_attention_forward(
     # Case 2. Some models pass directly pre-computed `cu_seqlens` so we don't need to infer it from position ids. It is
     # safe to use `flash_varlen_fn` knowing we already have all necessary the kwargs.
     is_fa_with_varlen_kwargs = all(x is not None for x in (cu_seq_lens_q, cu_seq_lens_k, max_length_q, max_length_k))
-    # We can also use `flash_kvcache_fn` to update the paged cache during the call if the kwargs are provided
+    # We can also use `flash_kvcache_fn` to read (and update, if it can) the paged cache if the kwargs are provided
     is_fa_with_paged_kwargs = all(x is not None for x in (block_table, cu_seq_lens_k, k_cache, v_cache))
 
     # Extract the flash attention kwargs that have been requested (and are supported by the implementation)
@@ -850,18 +873,22 @@ def _flash_attention_forward(
         **kwargs,
     )
 
-    # There is a block table: we use the paged flash function to compute attention and update the cache
+    # There is a block table: we use the paged flash function to compute attention and update the cache if it can
     if is_fa_with_paged_kwargs:
         if qv is not None:
             raise ValueError("`qv` is not supported with a block table: MLA layers must expand their latents.")
         # Flash paged happens in [seq_len, 1, num_heads, head_dim] format to match the cache
         q, k, v = (x.reshape(-1, 1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
-        # NOTE: here k.size(0) is the number of sequences because this is decode only (for now)
-        cache_seqlens = cu_seq_lens_k[1 : k.size(0) + 1] - cu_seq_lens_k[: k.size(0)] - 1
+        # NOTE: here k.size(0) is the number of sequences because this is decode only (for now). We also account for
+        # the extra token flash attention writes to the cache, if there is one (eg. FA2 write, FA4 does not)
+        extra_token = int(_flash_with_kvcache_writes_cache)
+        cache_seqlens = cu_seq_lens_k[1 : k.size(0) + 1] - cu_seq_lens_k[: k.size(0)] - extra_token
         flash_kwargs = flash_kwargs_fn(
             max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, block_table=block_table, cache_seqlens=cache_seqlens
         )
-        out = flash_kvcache_fn(q, k_cache, v_cache, k, v, **flash_kwargs)
+        # Kernels that write the cache append the new keys and values, the others read a cache that already holds them
+        new_kv = (k, v) if _flash_with_kvcache_writes_cache else ()
+        out = flash_kvcache_fn(q, k_cache, v_cache, *new_kv, **flash_kwargs)
         out = out[0] if isinstance(out, tuple) else out
         return out.view(batch_size, -1, *out.shape[-2:])
 

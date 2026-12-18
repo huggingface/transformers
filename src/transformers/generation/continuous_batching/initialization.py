@@ -26,7 +26,7 @@ from ...modeling_flash_attention_utils import lazy_import_flash_attention
 from ...utils import is_torch_xpu_available
 from ...utils.generic import is_flash_attention_requested
 from .cache import ATTN_TYPE_TO_ALLOCATOR, group_layers_by_attn_type
-from .utils import WorkloadHints, get_accelerator_graph_name, logger
+from .utils import WorkloadHints, find_head_dim, get_accelerator_graph_name, logger
 
 
 FALLBACK_DEFAULTS = {
@@ -37,6 +37,23 @@ FALLBACK_DEFAULTS = {
 BOUNDS = {
     "page_size": (4, 2**32),
 }
+
+
+def _is_fa4_block_table_edge_case(config: PretrainedConfig, warn: bool) -> bool:
+    """Returns true if this is an edge case for FA4 that prevents it to read the block table. This lives in a small
+    helper to not overburden the code, as this is a very specific edge case."""
+    major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else None
+    disable_block_table = (
+        is_flash_attention_requested(config, version=4)
+        and major in (10, 11)
+        and find_head_dim(config.get_text_config()) == 256
+    )
+    if disable_block_table and warn:
+        logger.warning(
+            "Although the block table is available, it is not used because Flash Attention 4 does not support it for a"
+            f"head dim of 256 on this GPU with compute capability 10.x or 11.x ({major = })."
+        )
+    return disable_block_table
 
 
 def resolve_continuous_batching_config(
@@ -138,18 +155,21 @@ def ensure_block_table_is_available(
     # Then, if the block table is not turned off, check if it is available
     if cb_config.max_blocks_per_request != 0:
         cuda_available = torch.cuda.is_available()
-        fa_cuda = is_flash_attention_requested(config, version=[2, 3]) and cuda_available
+        fa_cuda = is_flash_attention_requested(config, version=[2, 3, 4]) and cuda_available
         # XPU support is given through its kernel variation `kernels-community/flash-attn2`
         xpu_available = is_torch_xpu_available()
         fa_xpu = is_flash_attention_requested(config, version=2) and xpu_available
         if fa_cuda or fa_xpu:  # Block table is only supported on these
             flash_attn_with_kvcache = lazy_import_flash_attention(config._attn_implementation)[0][2]
+            if _is_fa4_block_table_edge_case(config, warn=user_requested):
+                flash_attn_with_kvcache = None
             # Throw a warning only if the block table was requested by the user
             if flash_attn_with_kvcache is None:
                 if user_requested:
                     logger.warning(
-                        f"Although {cb_config.max_blocks_per_request = }, the block table is not available "
-                        f"because `flash_attn_with_kvcache` is not available for {config._attn_implementation = }."
+                        f"Although {cb_config.max_blocks_per_request = }, the block table is not available because "
+                        f"flash_attn_with_kvcache` is not available for {config._attn_implementation = } on this "
+                        "device. Check `lazy_import_flash_attention` for more details."
                     )
                 cb_config.max_blocks_per_request = 0
         # Specific warning for unsupported attention implementation/device combinations
@@ -158,7 +178,7 @@ def ensure_block_table_is_available(
                 logger.warning(
                     f"Although {cb_config.max_blocks_per_request = }, the block table is not available "
                     "because the attention implementation and device combination is not supported. Supported "
-                    "combinations are Flash Attention 2/3 on CUDA, or Flash Attention 2 on XPU through "
+                    "combinations are Flash Attention 2/3/4 on CUDA, or Flash Attention 2 on XPU through "
                     "`kernels-community/flash-attn2`. "
                     f"Got {config._attn_implementation = }, {cuda_available = }, {xpu_available = }."
                 )
