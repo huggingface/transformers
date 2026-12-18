@@ -342,7 +342,7 @@ The level supplies a default [`CompileConfig`] to varlen and decode batches. It 
 
 ### Block table
 
-Decode batches (one query token per request) can use the `flash_attn_with_kvcache` kernel instead of the variable-length kernel. This is faster because the kernel reads and writes the paged KV cache in-place through a block table, rather than gathering the KV through indices. A decode batch uses the block table if every request in it fits in the block table. For now, varlen batches never use it. See [Paged attention](./paged_attention) for kernel-level details.
+Decode batches (one query token per request) can read the paged KV cache in-place through a block table, rather than gathering the KV through indices. With FlashAttention 2 and 3, the `flash_attn_with_kvcache` kernel does it and also writes the new keys and values to the cache, which is faster than the gather. A decode batch uses the block table if every request in it fits in the block table. For now, varlen batches never use it. See [Paged attention](./paged_attention) for kernel-level details.
 
 The block table is sized by `max_blocks_per_request`, which dimensions the per-request block table. By default this is auto-inferred. If `max_prompt_length` and `max_generated_length` are set on the manager, the block table is sized to fit the maximum sequence length. Otherwise, a fallback default (32 blocks per request) is used.
 
@@ -358,12 +358,15 @@ Set `max_blocks_per_request=0` to disable the block table and force every batch 
 cb_config = ContinuousBatchingConfig(max_blocks_per_request=0)
 ```
 
-The block table relies on the `flash_attn_with_kvcache` kernel, which is available for two device and attention implementation combinations.
+The block table is available for three device and attention implementation combinations.
 
 | Device | `attn_implementation` |
 |---|---|
 | CUDA | `flash_attention_2` or `flash_attention_3` |
+| CUDA, compute capability 9.x, 10.x or 11.x | `flash_attention_4`, except with a head dim of 256 on 10.x and 11.x |
 | XPU | [flash_attention_2](https://huggingface.co/kernels-community/flash-attn2) |
+
+FlashAttention 4 has no `flash_attn_with_kvcache`. Its decode batches write the new keys and values to the cache through indices, then its variable-length kernel reads the cache pages through the block table.
 
 For any other combination, or when the kernel can't be imported, varlen and decode batches both gather their KV through indices. It logs a warning only when you set `max_blocks_per_request` explicitly.
 

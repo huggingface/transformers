@@ -144,6 +144,12 @@ class ContinuousBatchingIOs:
         self.model_dtype = model_dtype
         self.max_requests_per_batch = continuous_batching_config.max_requests_per_batch
         self.return_logprobs = continuous_batching_config.return_logprobs
+        # FA2 and FA3 append the new keys and values to the cache in the block table kernel. FA4 cannot, so its block
+        # table batches also write the cache through the write indices
+        self._block_table_kernel_writes_cache = False
+        if cache.max_block_table_length > 0:
+            block_table_kernel = lazy_import_flash_attention(config._attn_implementation)[0][2]
+            self._block_table_kernel_writes_cache = "k_cache" in inspect.signature(block_table_kernel).parameters
         # Setup input-related accumulators
         self.current_batch = ScheduledBatch([], False, 0, 0)
         self.true_read_sizes = [0 for _ in cache.cache_allocators]
@@ -326,15 +332,12 @@ class ContinuousBatchingIOs:
                     torch.finfo(self.model_dtype).min
                 )
 
-        # If this is a full reset, we reset every tensors
-        if full_reset:
-            self.numpy_block_table[:, :b_size] = -1
-            self._reset_read_and_write_indices(q_len, kv_len)
-        # If this is not a full reset, and we are going to use the block table, we only reset it
-        elif self.current_batch.use_block_table:
-            self.numpy_block_table[:, :b_size] = -1
-        # Otherwise, the read and write indices are the ones used, so we reset them
-        else:
+        # The block table is reset if this is a full reset or if we are going to use it. Kernels that cannot write the
+        # cache (FA4) may still load an entry for padding sequences, so they get page 0 instead of -1
+        if full_reset or self.current_batch.use_block_table:
+            self.numpy_block_table[:, :b_size] = -1 if self._block_table_kernel_writes_cache else 0
+        # The read and write indices are reset if this is a full reset or if we are going to use them
+        if full_reset or self._is_write_index_used():
             self._reset_read_and_write_indices(q_len, kv_len)
 
     def _reset_read_and_write_indices(self, q_len: int, kv_len: int) -> None:
@@ -569,16 +572,17 @@ class ContinuousBatchingIOs:
         # to constant `1` to avoid dynamo guards on these changing integer values. This applies throughout this method.
         kwargs["max_length_q"] = 1 if self.current_batch.use_block_table else self.max_length_q
 
-        # For the attributes that are lists of tensors, we construct list of tensor references
+        # For the attributes that are lists of tensors, we construct lists of tensor references. The block table and the
+        # read and write indices are None for the groups that don't use them, which tells `cache.update` what to do
+        use_write_index = self._is_write_index_used()
         for i in range(len(self.cache.cache_allocators)):
+            block_table = self.block_table[i, :num_sequences] if self.current_batch.use_block_table else None
+            kwargs["block_table"].append(block_table)
             write_index_size = q_size if self.current_batch.is_padded else self.true_write_sizes[i]
-            kwargs["write_index"].append(self.write_index_storage[i, :write_index_size])
-            # If there is no cache to read, pass a list of empty tensors so `cache.update` uses the write-only fast path
-            if self.current_batch.max_kv_read == 0:
-                read_index_size = 0
-            else:
-                read_index_size = kv_size if self.current_batch.is_padded else self.true_read_sizes[i]
-            kwargs["read_index"].append(self.read_index_storage[i, :read_index_size])
+            kwargs["write_index"].append(self.write_index_storage[i, :write_index_size] if use_write_index else None)
+            read_index_size = kv_size if self.current_batch.is_padded else self.true_read_sizes[i]
+            read_index = self.read_index_storage[i, :read_index_size] if self.current_batch.max_kv_read > 0 else None
+            kwargs["read_index"].append(read_index)
 
         # For the attributes that are dict of tensors, we first fill the dict with the actual values
         for layer_type, seqlens_k in self.cumulative_seqlens_k.items():

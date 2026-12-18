@@ -63,6 +63,8 @@ The `flash_attn_with_kvcache` kernel reads the paged cache in place through a bl
 
 This kernel interacts with the paged cache using a `block_table` to index into the cache and update it in-place. The block table has shape `(batch_size, max_blocks_per_seq)`, where each row contains the physical locations of a request's cache blocks in the KV cache tensor.
 
+FlashAttention 4 has no `flash_attn_with_kvcache` and can't update the cache. Continuous batching writes the new keys and values first, and FlashAttention 4's `flash_attn_varlen_func` reads the cache pages through its `page_table`.
+
 ### Indexing mechanism
 
 The kernel uses `cache_seqlens` to retrieve the cache length for each sequence. It assumes each query token belongs to a different sequence (one token per sequence).
