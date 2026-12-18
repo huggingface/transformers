@@ -1317,9 +1317,9 @@ class ZacModel(ZacPreTrainedModel, PreTrainedAudioTokenizerBase):
         >>> from datasets import Audio, load_dataset
         >>> from transformers import AutoFeatureExtractor, AutoModel
 
-        >>> model_id, revision = "Zyphra/ZAC-1", "refs/pr/1"  # TODO: no revision at release
-        >>> model = AutoModel.from_pretrained(model_id, revision=revision)
-        >>> feature_extractor = AutoFeatureExtractor.from_pretrained(model_id, revision=revision)
+        >>> model_id = "Zyphra/ZAC-1"
+        >>> model = AutoModel.from_pretrained(model_id)
+        >>> feature_extractor = AutoFeatureExtractor.from_pretrained(model_id)
 
         >>> dataset = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
         >>> dataset = dataset.cast_column("audio", Audio(sampling_rate=feature_extractor.sampling_rate))

@@ -410,9 +410,7 @@ class ZacIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     AUTOCAST_ATOL = 5e-3
     AUTOCAST_BATCH_ATOL = 2e-2
 
-    # TODO: at release, "Zyphra/ZAC-1" without a revision
     checkpoint = "Zyphra/ZAC-1"
-    revision = "refs/pr/1"
 
     @classmethod
     def setUpClass(cls):
@@ -434,10 +432,10 @@ class ZacIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         return audio[: int(seconds * 44100)]
 
     def _load_model(self, **kwargs):
-        return AutoModel.from_pretrained(self.checkpoint, revision=self.revision, device_map=torch_device, **kwargs)
+        return AutoModel.from_pretrained(self.checkpoint, device_map=torch_device, **kwargs)
 
     def _load_feature_extractor(self):
-        return AutoFeatureExtractor.from_pretrained(self.checkpoint, revision=self.revision)
+        return AutoFeatureExtractor.from_pretrained(self.checkpoint)
 
     def _check_decode(self, model, case):
         expected = self.expected[case]
