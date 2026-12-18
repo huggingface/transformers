@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections import defaultdict
 from collections.abc import Callable
 
 import torch
@@ -1775,6 +1776,96 @@ LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING = {
     },
 }
 
+# The config attribute that sets the mask of a layer type: layers of that type with different values need different masks
+LAYER_PATTERN_TO_MASK_ATTRIBUTE = {
+    "sliding_attention": "sliding_window",
+    "chunked_attention": "attention_chunk_size",
+}
+
+
+def _group_layers_by_mask(config: PreTrainedConfig) -> dict[str, list[list[int]]]:
+    """
+    Groups the layer indices of each layer type by the mask they need, i.e. by their `sliding_window` or
+    `attention_chunk_size` for the layer types that use one, e.g. `{"full_attention": [[0, 4]], "sliding_attention":
+    [[1, 2, 3], [5]]}`. A layer type with more than one group needs masks keyed by layer index.
+    """
+    groups = defaultdict(list)
+    for layer_type in set(config.layer_types):
+        attribute = LAYER_PATTERN_TO_MASK_ATTRIBUTE.get(layer_type)
+        # Without such an attribute, all the layers of the type share their mask
+        indices_by_value = (
+            config.get_layer_indices_by_value(attribute) if attribute else {"": range(len(config.layer_types))}
+        )
+        for indices in indices_by_value.values():
+            group = [layer_idx for layer_idx in indices if config.layer_types[layer_idx] == layer_type]
+            if group:
+                groups[layer_type].append(group)
+    return groups
+
+
+def create_masks_per_layer(
+    config: PreTrainedConfig,
+    inputs_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | dict | None,
+    cache: Cache | None,
+    position_ids: torch.Tensor | None = None,
+    **kwargs,
+) -> dict[int, torch.Tensor | BlockMask | None]:
+    """
+    Create the masks keyed by layer index, for configs where `sliding_window` or `attention_chunk_size` differ between
+    layers of the same type. Layers needing the same mask share it.
+
+    Args:
+        config (`PreTrainedConfig`):
+            The model config.
+        inputs_embeds (`torch.Tensor`):
+            The input embeddings of shape (batch_size, query_length, hidden_dim). This is used only to infer the
+            batch size, query length and dtype.
+        attention_mask (`torch.Tensor` or `dict`, optional):
+            The 2D attention mask corresponding to padded tokens of shape (batch_size, number_of_seen_tokens+q_length).
+            It can also be an already prepared 4D mask, or a dict of already prepared masks keyed by layer index, or by
+            layer type when the layers of each type share their mask.
+        cache (`Cache`, optional):
+            The past key values, if we use a cache.
+        position_ids (`torch.Tensor`, optional)
+            A 2D tensor of shape (batch_size, query_length) indicating the positions of each token in the sequences.
+        kwargs:
+            Other arguments forwarded to the mask creation functions, e.g. `or_mask_function`.
+    """
+    groups = _group_layers_by_mask(config)
+    for layer_type in groups:
+        if isinstance(LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING[layer_type], dict):
+            raise ValueError(f"`{layer_type}` layers need several masks, so they can't have one mask per layer.")
+
+    if isinstance(attention_mask, dict):
+        # The masks were already prepared correctly per layers
+        if all(isinstance(key, int) for key in attention_mask) and len(attention_mask) == len(config.layer_types):
+            return attention_mask
+        # There is a mixup that we cannot recover from, as we don't know which value was used to create the mask
+        if any(len(layer_groups) > 1 for layer_groups in groups.values()):
+            raise ValueError(
+                "The masks were prepared per layer type, but layers of the same type need different masks here."
+            )
+        # The masks were prepared per layer type, but we don't have any groups, so simply reorganize per layers
+        return {layer_idx: attention_mask[layer_type] for layer_idx, layer_type in enumerate(config.layer_types)}
+
+    mask_kwargs = {
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": attention_mask,
+        "cache": cache,
+        "position_ids": position_ids,
+        **kwargs,
+    }
+    causal_masks = {}
+    for layer_type, layer_groups in groups.items():
+        mask_function = LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING[layer_type]
+        for layer_indices in layer_groups:
+            # The first layer of the group stands for all of them, also in the cache
+            layer_idx = layer_indices[0]
+            mask = mask_function(config=config.per_layer_config[layer_idx], layer_idx=layer_idx, **mask_kwargs)
+            causal_masks.update(dict.fromkeys(layer_indices, mask))
+    return causal_masks
+
 
 @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache", expose_in_signature=True)
 def create_masks_for_generate(
@@ -1836,6 +1927,9 @@ def create_masks_for_generate(
         # Without a registered attention-mask function, defer to the model by returning the raw attention mask
         if any(layer_type not in LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING for layer_type in layer_patterns):
             return attention_mask
+        # Layers of the same type with different windows or chunk sizes need masks keyed by layer index
+        if any(x in (effective_config.per_layer_attributes or ()) for x in LAYER_PATTERN_TO_MASK_ATTRIBUTE.values()):
+            return create_masks_per_layer(**mask_kwargs)
         causal_masks = {}
         for layer_pattern in layer_patterns:
             mask_function = LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING[layer_pattern]
