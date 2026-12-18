@@ -3942,7 +3942,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         with CaptureLogger(logger) as cl:
             bart_model.generate(input_ids, stopping_criteria=stopping_criteria, max_length=32)
         self.assertTrue(
-            "custom stopping criteria of type <class 'transformers.generation.stopping_criteria.MaxLengthCriteria'> has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
+            "custom stopping criteria of type MaxLengthCriteria has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
             in cl.out
         )
 
@@ -6349,7 +6349,7 @@ class GenerationIntegrationTests(unittest.TestCase):
 
         # Keep everything default except temperature to only create TemperatureLogitsWarper automatically
         generation_config = GenerationConfig(do_sample=True, temperature=0.8)
-        user_provided_processors = [TemperatureLogitsWarper(0.8)]
+        user_provided_processors = LogitsProcessorList([TemperatureLogitsWarper(0.8)])
 
         logger = logging.get_logger("transformers.generation.utils")
         with CaptureLogger(logger) as cl:
@@ -6364,7 +6364,7 @@ class GenerationIntegrationTests(unittest.TestCase):
 
         # Now, if we provided the same processor, but with a different temperature than the generation_config, it must
         # still be used but with a warning
-        new_temperature_processors = [TemperatureLogitsWarper(0.9)]
+        new_temperature_processors = LogitsProcessorList([TemperatureLogitsWarper(0.9)])
         with CaptureLogger(logger) as cl:
             created_processors = model._get_logits_processor(
                 generation_config, logits_processor=new_temperature_processors
