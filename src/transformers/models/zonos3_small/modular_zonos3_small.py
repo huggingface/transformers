@@ -429,25 +429,13 @@ class Zonos3SmallDecoderLayer(Zonos3MiniDecoderLayer):
     [`Zonos3MiniDecoderLayer`] with block attention residuals: the layer carries the closed blocks and the partial sum
     of the current one, as [`Inkling2SlidingDecoderLayer`]; a new block starts every `attention_residual_block_size // 2`
     layers (two sublayer outputs per layer).
+
+    The released checkpoint uses full attention on every fourth layer (3, 7, ..., 47) and gated DeltaNet on the others,
+    a dense MLP on layer 0 and the sparse mixture of experts on layers 1-47.
     """
 
     def __init__(self, config: Zonos3SmallConfig, layer_idx: int):
-        GradientCheckpointingLayer.__init__(self)
-        self.layer_type = config.layer_types[layer_idx]
-        self.input_layernorm = Zonos3SmallRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = Zonos3SmallRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        # CODEPATH: the released checkpoint uses full attention on every fourth layer (3, 7, ..., 47), gated DeltaNet
-        # on the others
-        if self.layer_type == "linear_attention":
-            self.linear_attn = Zonos3SmallGatedDeltaNet(config, layer_idx)
-        else:
-            self.self_attn = Zonos3SmallAttention(config, layer_idx)
-        # CODEPATH: the released checkpoint uses `"dense"` on layer 0 and `"sparse"` on layers 1-47
-        if config.mlp_layer_types[layer_idx] == "sparse":
-            self.mlp = Zonos3SmallSparseMoeBlock(config)
-        else:
-            self.mlp = Zonos3SmallMLP(config)
-        self.attention_residual = Zonos3SmallAttentionResidual(config)
+        super().__init__(config, layer_idx)
         self.starts_new_block = layer_idx % (config.attention_residual_block_size // 2) == 0
 
     def forward(
