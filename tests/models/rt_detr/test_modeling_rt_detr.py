@@ -580,16 +580,17 @@ class RTDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
     def test_decoder_look_forward_twice(self):
         """In training, the boxes of a decoder layer must also refine the undetached boxes of the previous layer."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        model = RTDetrForObjectDetection(config)
-        model.to(torch_device)
-        model.train()
+        config.decoder_layers = 3
+        model = RTDetrForObjectDetection(config).to(torch_device).train()
 
         outputs = model(**inputs_dict)
         outputs.pred_boxes.sum().backward()  # backprop through boxes from the last layer
 
+        heads = model.model.decoder.bbox_embed
         # bbox_embed of second to last layer must have a gradient
-        previous_bbox_embed_grad = model.model.decoder.bbox_embed[-2].layers[-1].bias.grad
-        self.assertGreater(previous_bbox_embed_grad.abs().sum().item(), 0)
+        self.assertGreater(heads[-2].layers[-1].bias.grad.abs().sum().item(), 0)
+        # gradient must stop there, earlier layers only receive detached boxes
+        self.assertEqual(heads[-3].layers[-1].bias.grad.count_nonzero().item(), 0)
 
     def _prepare_matcher_and_targets(self, num_queries, num_targets):
         config = RTDetrConfig(num_labels=4)
