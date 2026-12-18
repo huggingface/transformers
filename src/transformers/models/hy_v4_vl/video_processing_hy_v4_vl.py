@@ -17,8 +17,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 import math
-from dataclasses import replace
 
 import numpy as np
 import torch
@@ -338,14 +338,6 @@ class HYV4VLVideoProcessor(BaseVideoProcessor):
         num_patches = grid_t * grid_h * grid_w
 
         return num_patches, grid_t, grid_h, grid_w
-
-    def _decode_and_sample_videos(self, videos, *args, **kwargs):
-        videos, metadata = super()._decode_and_sample_videos(videos, *args, **kwargs)
-        metadata = list(metadata)
-        for i, (video, meta) in enumerate(zip(videos, metadata)):
-            if meta and meta.frames_indices is not None and len(meta.frames_indices) != len(video):
-                metadata[i] = replace(meta, frames_indices=None)
-        return videos, metadata
 
     @staticmethod
     def smart_resize(

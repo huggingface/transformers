@@ -231,11 +231,6 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
         torch.testing.assert_close(split_positions[:, :, 19:], expected[:, :, 18:] + 1)
         torch.testing.assert_close(split_deltas, deltas)
 
-        grid = torch.tensor([[2, 2, 2], [1, 2, 6]], device=torch_device)
-        types = torch.tensor([[2, 2, 0, 0, 0, 0], [2] * 6], device=torch_device)
-        with self.assertRaisesRegex(ValueError, "batch boundary"):
-            model.get_rope_index(types.eq(2).long() * model.config.video_token_id, types, video_grid_thw=grid)
-
 
 @slow
 @require_torch

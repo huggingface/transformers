@@ -1436,7 +1436,6 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
             device=input_ids.device,
         )
         if video_grid_thw is not None:
-            self._check_video_boundaries(input_ids, video_grid_thw)
             video_grid_thw = torch.repeat_interleave(video_grid_thw, video_grid_thw[:, 0], dim=0)
             video_grid_thw[:, 0] = 1
         grid_iters = {
@@ -1655,8 +1654,6 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
         if mm_encoder_outputs.get("video") is not None:
-            if position_ids is not None and input_ids is not None and cache is None:
-                self._check_video_boundaries(input_ids, video_grid_thw, mm_encoder_outputs["video"])
             video_embeds = torch.cat(mm_encoder_outputs["video"].pooler_output, dim=0).to(
                 inputs_embeds.device, inputs_embeds.dtype
             )
@@ -1688,19 +1685,6 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
         return MultimodalMoeBaseModelOutputWithPast(
             **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
         )
-
-    def _check_video_boundaries(self, input_ids, grid, video=None):
-        if video is not None:
-            sizes = input_ids.new_tensor([len(clip) for clip in video.pooler_output])
-        else:
-            merge = self.config.vision_config.spatial_merge_size
-            t, h, w = grid.unbind(-1)
-            sizes = t * (h // merge) * (w // merge + 1)
-        boundaries = (input_ids == self.config.video_start_token_id) | (input_ids == self.config.video_end_token_id)
-        boundaries[:-1, -1] = True
-        counts = (input_ids == self.config.video_token_id).flatten().cumsum(0).view_as(input_ids)
-        if not torch.isin(counts[boundaries], nn.functional.pad(sizes.cumsum(0), (1, 0)).to(input_ids.device)).all():
-            raise ValueError("Video placeholders cross a video or batch boundary.")
 
 
 @auto_docstring
@@ -1876,18 +1860,6 @@ class HYV4VLForConditionalGeneration(HYV4VLPreTrainedModel, GenerationMixin):
         position_ids = torch.cat([text_positions, vision_positions], dim=0)
 
         return position_ids
-
-    def _prepare_model_inputs(self, inputs, bos_token_id, model_kwargs):
-        inputs, name, kwargs = super()._prepare_model_inputs(inputs, bos_token_id, model_kwargs)
-        # Explicit positions bypass get_rope_index. Check the uncached prompt before chunking.
-        grid = kwargs.get("video_grid_thw")
-        video = (kwargs.get("mm_encoder_outputs") or {}).get("video")
-        if name == "input_ids" and kwargs.get("position_ids") is not None and (grid is not None or video is not None):
-            cache, mask = kwargs.get("cache"), kwargs.get("attention_mask")
-            full_prompt = mask is None or mask.shape[1] == inputs.shape[1]
-            start = cache.get_seq_length() if cache is not None and full_prompt else 0
-            self.model._check_video_boundaries(inputs[:, start:], grid, video)
-        return inputs, name, kwargs
 
 
 __all__ = [

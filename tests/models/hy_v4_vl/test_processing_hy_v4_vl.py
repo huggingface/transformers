@@ -151,7 +151,7 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 (output.input_ids == getattr(processor.tokenizer, f"{name}_end_token_id")).sum().item(), count
             )
 
-    @parameterized.expand([(1, [0, 1, 3]), (2, [0.5, 3]), (3, [1.5]), (2, []), (2, [0, 1], []), (2, [0, 1], range(4))])
+    @parameterized.expand([(1, [0, 1, 3]), (2, [0.5, 3]), (3, [1.5]), (2, []), (2, [0, 1], [])])
     def test_video_frame_prompts(self, patch_size, expected_times, indices=(0, 4, 12)):
         metadata = {"total_num_frames": 13, "frames_indices": list(indices), "fps": 4} if indices else None
         frame = "<image_start>" + "<video>" * 3 + "<image_end>"
