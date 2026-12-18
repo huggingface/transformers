@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tokenization class for model T5."""
 
+import os
 import re
 
 from tokenizers import Tokenizer, decoders, normalizers, pre_tokenizers, processors
@@ -77,9 +78,31 @@ class T5Tokenizer(TokenizersBackend):
         _spm_precompiled_charsmap=None,
         extra_ids=100,
         additional_special_tokens=None,
+        vocab_file=None,
         **kwargs,
     ):
         self._extra_ids = extra_ids
+        self.vocab_file = vocab_file
+
+        # Direct construction bypasses TokenizersBackend's SentencePiece conversion.
+        # Load the supplied model here instead of silently using the fallback vocabulary.
+        if vocab is None and vocab_file is not None:
+            if not os.path.isfile(vocab_file):
+                raise OSError(
+                    f"Could not find the SentencePiece vocabulary file at '{vocab_file}'. "
+                    "Please provide a valid path to a SentencePiece model."
+                )
+            try:
+                converted_kwargs = self._convert_from_sentencepiece(
+                    vocab_file, {"extra_ids": extra_ids, "vocab_file": vocab_file}
+                )
+            except Exception as error:
+                raise ValueError(
+                    f"Could not load the SentencePiece vocabulary file at '{vocab_file}'. "
+                    "Please provide a valid SentencePiece model."
+                ) from error
+            vocab = converted_kwargs["vocab"]
+            _spm_precompiled_charsmap = converted_kwargs.get("_spm_precompiled_charsmap")
 
         # Handle extra_ids and additional_special_tokens
         if additional_special_tokens is not None:
@@ -134,6 +157,7 @@ class T5Tokenizer(TokenizersBackend):
             pad_token=pad_token,
             extra_ids=extra_ids,
             additional_special_tokens=additional_special_tokens,
+            vocab_file=vocab_file,
             **kwargs,
         )
 

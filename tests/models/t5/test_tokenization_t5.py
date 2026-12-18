@@ -11,7 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import tempfile
 import unittest
+from pathlib import Path
 
 from transformers import T5Tokenizer
 from transformers.testing_utils import get_tests_dir, require_sentencepiece, require_tokenizers
@@ -27,6 +29,27 @@ SAMPLE_VOCAB = get_tests_dir("fixtures/test_sentencepiece.model")
 class T5TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
     from_pretrained_id = "google-t5/t5-small"
     tokenizer_class = T5Tokenizer
+
+    def test_vocab_file_is_loaded(self):
+        import sentencepiece as spm
+
+        tokenizer = self.tokenizer_class(vocab_file=SAMPLE_VOCAB)
+        sentencepiece_vocab_size = spm.SentencePieceProcessor(model_file=SAMPLE_VOCAB).vocab_size()
+
+        self.assertEqual(tokenizer.vocab_size, sentencepiece_vocab_size + tokenizer._extra_ids)
+        self.assertEqual(tokenizer.tokenize("This is a test"), ["▁This", "▁is", "▁", "a", "▁test"])
+
+    def test_vocab_file_missing(self):
+        with self.assertRaisesRegex(OSError, "Could not find the SentencePiece vocabulary file"):
+            self.tokenizer_class(vocab_file="does-not-exist.model")
+
+    def test_vocab_file_invalid(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            invalid_vocab = Path(tmpdir) / "invalid.model"
+            invalid_vocab.write_bytes(b"not a SentencePiece model")
+
+            with self.assertRaisesRegex(ValueError, "Could not load the SentencePiece vocabulary file"):
+                self.tokenizer_class(vocab_file=str(invalid_vocab))
 
     integration_expected_tokens = ['▁This', '▁is', '▁', 'a', '▁test', '▁', '😊', '▁I', '▁was', '▁born', '▁in', '▁9', '2000', ',', '▁and', '▁this', '▁is', '▁fal', 's', 'é', '.', '▁', '生活的真谛是', '▁Hi', '▁Hello', '▁Hi', '▁Hello', '▁Hello', '▁', '<', 's', '>', '▁hi', '<', 's', '>', 'there', '▁The', '▁following', '▁string', '▁should', '▁be', '▁properly', '▁encode', 'd', ':', '▁Hello', '.', '▁But', '▁', 'i', 'r', 'd', '▁and', '▁', 'ปี', '▁', 'i', 'r', 'd', '▁', 'ด', '▁Hey', '▁how', '▁are', '▁you', '▁doing']  # fmt: skip
     integration_expected_token_ids = [100, 19, 3, 9, 794, 3, 2, 27, 47, 2170, 16, 668, 13527, 6, 11, 48, 19, 12553, 7, 154, 5, 3, 2, 2018, 8774, 2018, 8774, 8774, 3, 2, 7, 3155, 7102, 2, 7, 3155, 12137, 37, 826, 6108, 225, 36, 3085, 23734, 26, 10, 8774, 5, 299, 3, 23, 52, 26, 11, 3, 2, 3, 23, 52, 26, 3, 2, 9459, 149, 33, 25, 692]  # fmt: skip
