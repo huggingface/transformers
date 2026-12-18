@@ -49,7 +49,7 @@ def _json(text: str, args: dict) -> Any:
     """JSON parser with optional dialect knobs for LLM-emitted quirks.
 
     `args`:
-      - `unquoted_keys` (bool): quote bare-identifier keys before parsing.
+      - `unquoted_keys` (bool): quote bare keys before parsing.
       - `string_delims` ([[open, close], ...]): strings delimited by these
         custom markers are pre-extracted, then restored as standard JSON strings.
       - `allow_non_json` (bool): return stripped text if parsing fails.
@@ -73,10 +73,12 @@ def _json(text: str, args: dict) -> Any:
 
     if unquoted_keys:
         # The first alternative swallows whole quoted strings (escapes included) and puts them back untouched,
-        # so that key-like text inside a string value is never rewritten. Only the second one is a bare key.
+        # so that key-like text inside a string value is never rewritten. Only the second one is a bare key: any text
+        # up to the colon without JSON punctuation or string placeholders, as keys from tool schemas and user data
+        # can look like `$gt`, `Content-Type` or `First Name`.
         working = re.sub(
-            r'"(?:\\.|[^"\\])*"|(?<=[{,])(\s*)(\w+)(\s*):',
-            lambda m: m.group(0) if m.group(2) is None else f'{m.group(1)}"{m.group(2)}"{m.group(3)}:',
+            r'"(?:\\.|[^"\\])*"|(?<=[{,])(\s*)([^"{}\[\],:\x01\x02]+?)(\s*):',
+            lambda m: m.group(0) if m.group(2) is None else f"{m.group(1)}{json.dumps(m.group(2))}{m.group(3)}:",
             working,
         )
 
