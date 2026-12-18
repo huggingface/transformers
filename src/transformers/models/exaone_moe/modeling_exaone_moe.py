@@ -344,6 +344,7 @@ class ExaoneMoeDecoderLayer(GradientCheckpointingLayer):
     def __init__(self, config: ExaoneMoeConfig, layer_idx: int):
         super().__init__()
         # K-EXAONE 2.0 sets `sliding_window` and `swiglu_limit` per layer
+        model_config = config
         config = config.per_layer_config[layer_idx]
         self.hidden_size = config.hidden_size
         self.self_attn = ExaoneMoeAttention(config=config, layer_idx=layer_idx)
@@ -352,6 +353,8 @@ class ExaoneMoeDecoderLayer(GradientCheckpointingLayer):
         )
         self.input_layernorm = ExaoneMoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = ExaoneMoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # The attention dispatches on the model's config, which `set_attn_implementation` updates
+        self.self_attn.config = model_config
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(

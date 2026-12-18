@@ -213,8 +213,11 @@ class ExaoneMoeSparseMoEBlock(DeepseekV3MoE):
 class ExaoneMoeDecoderLayer(OlmoeDecoderLayer):
     def __init__(self, config: ExaoneMoeConfig, layer_idx: int):
         # K-EXAONE 2.0 sets `sliding_window` and `swiglu_limit` per layer
+        model_config = config
         config = config.per_layer_config[layer_idx]
         super().__init__(config, layer_idx)
+        # The attention dispatches on the model's config, which `set_attn_implementation` updates
+        self.self_attn.config = model_config
         self.mlp = (
             ExaoneMoeSparseMoEBlock(config) if config.mlp_layer_types[layer_idx] == "sparse" else ExaoneMoeMLP(config)
         )
