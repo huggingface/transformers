@@ -67,8 +67,6 @@ from transformers.cli.serving.utils import (
 )
 from transformers.testing_utils import (
     CaptureLogger,
-    require_audio,
-    require_multipart,
     require_serve,
     require_torch,
     require_torch_accelerator,
@@ -3207,8 +3205,6 @@ class TestReasoningGemma(_TestReasoningBase, ServeIntegrationTestCase):
 
 
 @slow
-@require_audio
-@require_multipart
 @require_serve
 class TestTranscription(ServeIntegrationTestCase):
     """Integration tests for POST /v1/audio/transcriptions with whisper-tiny."""

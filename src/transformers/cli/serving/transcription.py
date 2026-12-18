@@ -94,13 +94,6 @@ class TranscriptionHandler:
         Returns:
             `JSONResponse | StreamingResponse`: Transcription result or SSE stream.
         """
-        from transformers.utils.import_utils import is_multipart_available
-
-        if not is_multipart_available():
-            raise ImportError(
-                "Missing python-multipart dependency for file uploads. Install with `pip install python-multipart`"
-            )
-
         async with request.form() as form:
             self._validate_request(set(form.keys()))
             file_field = form["file"]

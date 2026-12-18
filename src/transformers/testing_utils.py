@@ -1921,9 +1921,17 @@ def require_openai(test_case):
 
 def require_serve(test_case):
     """
-    Decorator marking a test that requires the serving dependencies (fastapi, uvicorn, pydantic, openai).
+    Decorator marking a test that requires the serving dependencies installed with `transformers[serving]`: the
+    server packages (fastapi, uvicorn, pydantic, openai, python-multipart) plus the vision and audio dependencies.
     """
-    return unittest.skipUnless(is_serve_available(), "test requires serving dependencies")(test_case)
+    has_serving_extra = (
+        is_serve_available()
+        and is_multipart_available()
+        and is_vision_available()
+        and is_torchvision_available()
+        and is_audio_available()
+    )
+    return unittest.skipUnless(has_serving_extra, "test requires serving dependencies")(test_case)
 
 
 def require_mistral_common(test_case, min_version: str = MISTRAL_COMMON_MIN_VERSION):
