@@ -3934,7 +3934,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         with CaptureLogger(logger) as cl:
             bart_model.generate(input_ids, stopping_criteria=stopping_criteria)
         self.assertTrue(
-            "custom stopping criteria of type <class 'transformers.generation.stopping_criteria.MaxLengthCriteria'> has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
+            "custom stopping criteria of type MaxLengthCriteria has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
             in cl.out
         )
 
@@ -5412,7 +5412,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         with CaptureLogger(logger) as cl:
             bart_model.generate(input_ids, logits_processor=logits_processor, min_length=10)
         self.assertTrue(
-            "custom logits processor of type <class 'transformers.generation.logits_process.MinLengthLogitsProcessor'> has been passed to `.generate()`, but it was also created in `.generate()"
+            "custom logits processor of type MinLengthLogitsProcessor has been passed to `.generate()`, but it was also created in `.generate()"
             in cl.out
         )
 
