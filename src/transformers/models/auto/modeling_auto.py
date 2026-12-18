@@ -696,6 +696,9 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("yue2_acoustic_tokenizer_decoder", "YuE2AcousticTokenizerDecoderModel"),
         ("yue2_acoustic_tokenizer_encoder", "YuE2AcousticTokenizerEncoderModel"),
         ("yue2_vae", "YuE2AcousticTokenizerModel"),
+        ("zac", "ZacModel"),
+        ("zac_decoder", "ZacDecoderModel"),
+        ("zac_encoder", "ZacEncoderModel"),
         ("zamba", "ZambaModel"),
         ("zamba2", "Zamba2Model"),
         ("zaya", "ZayaModel"),
@@ -2238,6 +2241,7 @@ MODEL_FOR_AUDIO_TOKENIZATION_NAMES = OrderedDict(
         ("wavtokenizer", "WavTokenizerModel"),
         ("xcodec2", "Xcodec2Model"),
         ("yue2_vae", "YuE2AcousticTokenizerModel"),
+        ("zac", "ZacModel"),
     ]
 )
 
