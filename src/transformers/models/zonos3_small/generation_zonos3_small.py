@@ -15,14 +15,19 @@
 import torch
 
 from ...generation import GenerationConfig, GenerationMixin, LogitsProcessorList, StoppingCriteriaList
-from ...generation.logits_process import LogitsProcessor, SuppressTokensLogitsProcessor
+from ...generation.logits_process import (
+    LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    InfNanRemoveLogitsProcessor,
+    LogitsProcessor,
+    MinPLogitsWarper,
+    SuppressTokensLogitsProcessor,
+    TemperatureLogitsWarper,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
+)
 from ...generation.stopping_criteria import StoppingCriteria
 from ...utils import add_start_docstrings
-from ..zonos3_mini.generation_zonos3_mini import (
-    LOGITS_PROCESSOR_INPUTS_DOCSTRING,
-    Zonos3MiniDelayPatternLogitsProcessor,
-    Zonos3MiniGenerationMixin,
-)
+from ..zonos3_mini.generation_zonos3_mini import Zonos3MiniDelayPatternLogitsProcessor, Zonos3MiniGenerationMixin
 
 
 class Zonos3SmallDelayPatternLogitsProcessor(LogitsProcessor):
@@ -157,7 +162,12 @@ class Zonos3SmallGenerationMixin(Zonos3MiniGenerationMixin):
     """
 
     # `suppress_tokens` (the context-audio placeholder, a text id) is a no-op on audio scores
-    _supported_logits_processor_types = Zonos3MiniGenerationMixin._supported_logits_processor_types + (
+    _supported_logits_processor_types = (
+        TemperatureLogitsWarper,
+        TopKLogitsWarper,
+        TopPLogitsWarper,
+        MinPLogitsWarper,
+        InfNanRemoveLogitsProcessor,
         SuppressTokensLogitsProcessor,
     )
 
