@@ -27,6 +27,7 @@ from ...integrations import use_experts_implementation
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import ModelOutput, MoeCausalLMOutputWithPast, MoeModelOutputWithPast
+from ...modeling_rope_utils import RopeParameters
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import (
@@ -47,7 +48,6 @@ from ..llama.modeling_llama import LlamaRMSNorm, apply_rotary_pos_emb, eager_att
 from ..olmo_hybrid.modeling_olmo_hybrid import OlmoHybridRotaryEmbedding
 from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeExperts, Qwen2MoeMLP
 from ..qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
-from ..qwen3_next.configuration_qwen3_next import Qwen3NextConfig
 from ..qwen3_next.modeling_qwen3_next import Qwen3NextPreTrainedModel
 from ..resnet.modeling_resnet import ResNetShortCut
 from ..wav2vec2.modeling_wav2vec2 import Wav2Vec2Attention, Wav2Vec2EncoderLayer, Wav2Vec2FeedForward
@@ -142,7 +142,7 @@ class Zonos3MiniSpeakerEncoderConfig(PreTrainedConfig):
 
 @auto_docstring(checkpoint="Zyphra/ZONOS3-Mini")
 @strict
-class Zonos3MiniConfig(Qwen3NextConfig):
+class Zonos3MiniConfig(PreTrainedConfig):
     r"""
     linear_conv_kernel_dim (`int`, *optional*, defaults to 4):
         Kernel size of the causal convolution of the gated DeltaNet layers.
@@ -196,9 +196,6 @@ class Zonos3MiniConfig(Qwen3NextConfig):
 
     model_type = "zonos3_mini"
     sub_configs_defaults = {"speaker_encoder_config": SubConfigSpec(config_class=Zonos3MiniSpeakerEncoderConfig)}
-    base_model_tp_plan = AttributeError()
-    base_model_pp_plan = AttributeError()
-    base_model_ep_plan = AttributeError()
 
     vocab_size: int = 8250
     hidden_size: int = 1024
@@ -206,15 +203,30 @@ class Zonos3MiniConfig(Qwen3NextConfig):
     num_hidden_layers: int = 11
     num_attention_heads: int = 16
     num_key_value_heads: int = 4
-    head_dim: int = 32
+    hidden_act: str = "silu"
+    max_position_embeddings: int = 32768
+    initializer_range: float = 0.02
     rms_norm_eps: float = 1e-5
-    qk_norm_eps: float = interval(min=0.0)(default=1e-6)
+    use_cache: bool = True
+    tie_word_embeddings: bool = False
+    rope_parameters: RopeParameters | dict | None = None
+    attention_bias: bool = False
+    attention_dropout: float | int = 0.0
+    head_dim: int = 32
+    linear_conv_kernel_dim: int = 4
+    linear_key_head_dim: int = 128
+    linear_value_head_dim: int = 128
     linear_num_key_heads: int = 4
     linear_num_value_heads: int = 4
     moe_intermediate_size: int = 1536
-    moe_latent_size: int = positive_int_field(default=256)
-    num_experts: int = 64
     num_experts_per_tok: int = 2
+    num_experts: int = 64
+    layer_types: list[str] | None = None
+    pad_token_id: int | None = 0
+    bos_token_id: int | None = None
+    eos_token_id: int | list[int] | None = 3
+    qk_norm_eps: float = interval(min=0.0)(default=1e-6)
+    moe_latent_size: int = positive_int_field(default=256)
     mlp_layer_types: list[str] | None = None
     num_codebooks: int = positive_int_field(default=10)
     codebook_size: int = positive_int_field(default=4096)
@@ -225,15 +237,6 @@ class Zonos3MiniConfig(Qwen3NextConfig):
     final_logit_softcapping: float = interval(min=0.0, exclude_min=True)(default=15.0)
     speaker_encoder_config: dict | PreTrainedConfig | None = None
     audio_token_id: int = interval(min=0)(default=8196)
-    pad_token_id: int | None = 0
-    eos_token_id: int | list[int] | None = 3
-
-    decoder_sparse_step = AttributeError()
-    norm_topk_prob = AttributeError()
-    mlp_only_layers = AttributeError()
-    shared_expert_intermediate_size = AttributeError()
-    output_router_logits = AttributeError()
-    router_aux_loss_coef = AttributeError()
 
     def __post_init__(self, **kwargs):
         if self.rope_parameters is None:
@@ -244,7 +247,7 @@ class Zonos3MiniConfig(Qwen3NextConfig):
             ]
         if self.mlp_layer_types is None:
             self.mlp_layer_types = ["dense"] + ["sparse"] * (self.num_hidden_layers - 1)
-        PreTrainedConfig.__post_init__(self, **kwargs)
+        super().__post_init__(**kwargs)
 
     @property
     def audio_vocab_size(self) -> int:

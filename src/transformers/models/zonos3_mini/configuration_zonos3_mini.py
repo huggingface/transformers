@@ -163,6 +163,7 @@ class Zonos3MiniConfig(PreTrainedConfig):
     """
 
     model_type = "zonos3_mini"
+    sub_configs_defaults = {"speaker_encoder_config": SubConfigSpec(config_class=Zonos3MiniSpeakerEncoderConfig)}
 
     vocab_size: int = 8250
     hidden_size: int = 1024
@@ -192,7 +193,6 @@ class Zonos3MiniConfig(PreTrainedConfig):
     pad_token_id: int | None = 0
     bos_token_id: int | None = None
     eos_token_id: int | list[int] | None = 3
-    sub_configs_defaults = {"speaker_encoder_config": SubConfigSpec(config_class=Zonos3MiniSpeakerEncoderConfig)}
     qk_norm_eps: float = interval(min=0.0)(default=1e-6)
     moe_latent_size: int = positive_int_field(default=256)
     mlp_layer_types: list[str] | None = None
