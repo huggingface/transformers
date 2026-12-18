@@ -57,7 +57,7 @@ if _check_distributed_checkpointing_available():
     from torch.distributed.tensor.placement_types import _StridedShard
 
 
-_MIN_CAPPED_FILE_BYTES = 2**30
+_MIN_CAPPED_FILE_BYTES = 5 * 10**9
 
 
 def _redistribute_state_dict(state_dict, reference_state_dict: dict | None = None):
