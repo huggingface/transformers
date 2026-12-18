@@ -37,20 +37,15 @@ mono = interval(min=1, max=1)
 @strict
 class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
     r"""
-    encoder_config (`None`, *optional*):
-        Set to `None` to drop the encoder, e.g. to only decode latents. Otherwise it is derived from the other fields,
-        which the encoder and the decoder share.
-    decoder_config (`None`, *optional*):
-        Set to `None` to drop the decoder, e.g. to only encode audio. Otherwise it is derived from the other fields.
     audio_channels (`int`, *optional*, defaults to 1):
         Number of channels in the audio data; the released checkpoints, and this implementation, are mono.
-    upsampling_ratios (`list[int]`, *optional*):
-        Kernel size and stride ratios of the decoder's transposed convolutions; the encoder uses them in reverse order.
-        If not specified, defaults to `[6, 5, 4]`.
     num_filters (`int`, *optional*, defaults to 64):
         Number of convolution kernels of the first `PocketTTSAudioTokenizerConv1d` layer of the encoder.
     num_residual_layers (`int`, *optional*, defaults to 1):
         Number of residual layers.
+    upsampling_ratios (`list[int]`, *optional*):
+        Kernel size and stride ratios of the decoder's transposed convolutions; the encoder uses them in reverse order.
+        If not specified, defaults to `[6, 5, 4]`.
     last_kernel_size (`int`, *optional*, defaults to 3):
         Kernel size for the last convolution layer.
     residual_kernel_size (`int`, *optional*, defaults to 3):
@@ -71,6 +66,9 @@ class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
         not.
     upsample_groups (`int`, *optional*, defaults to 512):
         Number of groups of the transposed convolution that upsamples the latents to the SEANet rate.
+    use_streaming (`bool`, *optional*, defaults to `False`):
+        Whether the encoder streams by default: it then returns the padding cache and key-value cache to pass to the
+        next call.
     latent_stride (`int`, *optional*, defaults to 16):
         Number of SEANet frames per latent frame: the stride of the encoder's convolution that downsamples the SEANet
         output to the latents, and of the decoder's transposed one that upsamples them back. A latent frame covers
@@ -79,9 +77,10 @@ class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
         Dimension of the continuous latents. Mimi's residual vector quantizer is replaced by this bottleneck: the
         encoder's downsampling convolution outputs `latent_dim` channels, and the decoder projects them back to
         `hidden_size` before upsampling.
-    use_streaming (`bool`, *optional*, defaults to `False`):
-        Whether the encoder streams by default: it then returns the padding cache and key-value cache to pass to the
-        next call.
+    upsample_hidden_size (`int`, *optional*):
+        Width the decoder projects the latents to and upsamples them at. When it differs from `hidden_size`, a linear
+        layer without bias then projects the upsampled latents to `hidden_size`, the width of the decoder transformer
+        and of the SEANet decoder. Defaults to `hidden_size`.
 
     Example:
 
@@ -131,10 +130,12 @@ class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
 
     latent_stride: int = positive_int_field(default=16)
     latent_dim: int = positive_int_field(default=32)
+    upsample_hidden_size: int | None = positive_int_field(default=None)
 
     def __post_init__(self, **kwargs):
         self.upsampling_ratios = self.upsampling_ratios if self.upsampling_ratios else [6, 5, 4]
         self.head_dim = self.head_dim or self.hidden_size // self.num_attention_heads
+        self.upsample_hidden_size = self.upsample_hidden_size or self.hidden_size
         # set to `False` by `encoder_config=None` / `decoder_config=None`, see `encoder_config`
         self._has_encoder = self._has_decoder = True
         super().__post_init__(**kwargs)
@@ -143,10 +144,6 @@ class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
     def encodec_frame_rate(self) -> int:
         hop_length = np.prod(self.upsampling_ratios)
         return math.ceil(self.sampling_rate / hop_length)
-
-    @property
-    def num_codebooks(self) -> int:
-        raise AttributeError("The Pocket TTS audio tokenizer has continuous latents, not codebooks.")
 
     @property
     def frame_size(self) -> int:

@@ -12,8 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+from typing import TYPE_CHECKING
+
 from ..utils import PushToHubMixin
 from .import_utils import get_device_type
+
+
+if TYPE_CHECKING:
+    from kernels import Mode
 
 
 KERNELS_SUPPORTED_DEVICE_TYPES = ["cuda", "rocm", "xpu", "npu", "neuron", "tpu", "mps"]
@@ -21,31 +28,33 @@ KERNELS_SUPPORTED_DEVICE_TYPES = ["cuda", "rocm", "xpu", "npu", "neuron", "tpu",
 
 def infer_device(model):
     """
-    Infers the device type from the model parameters.
+    Infers the device type from the model's first parameter or its `device` attribute.
+
     Args:
         model: The model instance.
 
     Returns:
         The device type.
     """
-    EXAMPLE_MAPPING = """
-    {
-        "RMSNorm": {
-            "cuda":
-                "kernels-community/layer_norm:LlamaRMSNorm",
-            ...
-        },
-        ...
-    }
-    """
-    try:
-        param = next(model.parameters())
-    except StopIteration:
-        raise ValueError(
-            f"Cannot determine model device, please provide a device to the mapping. Example: {EXAMPLE_MAPPING}"
-        )
+    device = None
 
-    return get_device_type(param.device)
+    # Option 1: Infer from the model's parameters
+    param = next(model.parameters(), None)
+    if param is not None:
+        device = param.device
+
+    # Option 2: Infer from the model's device attribute
+    if device is None:
+        try:
+            device = getattr(model, "device", None)
+        except StopIteration:
+            # PreTrainedModel.device iterates through params
+            device = None
+
+    if device is None:
+        raise ValueError("Cannot determine model device. Set `model.device` for parameterless modules.")
+
+    return get_device_type(device)
 
 
 def add_to_mapping(
@@ -128,7 +137,7 @@ class KernelConfig(PushToHubMixin):
             if hasattr(module, "kernel_layer_name"):
                 self.registered_layer_names[name] = module.kernel_layer_name
 
-    def sanitize_kernel_mapping(self, model):
+    def sanitize_kernel_mapping(self, model) -> "KernelConfig":
         """
         Validates the kernel_mapping to ensure that:
         1. Each layer_name in the mapping is registered in the model (i.e., the model contains a module with a matching kernel_layer_name).
@@ -143,6 +152,9 @@ class KernelConfig(PushToHubMixin):
 
         Args:
             model: The model instance whose modules are checked for registered kernel_layer_name attributes.
+
+        Returns:
+            A new configuration with the validated mapping and the model's registered layer names.
 
         Raises:
             ValueError: If a layer_name is not registered in the model, if a device is not supported,
@@ -190,15 +202,20 @@ class KernelConfig(PushToHubMixin):
             ...
         }
         """
-        self.store_registered_layer_names(model)
         # Validate that the kernel mapping is a dict
         if not isinstance(self.kernel_mapping, dict):
             raise ValueError(
                 f"Kernel mapping must be a dict of the following format: {MAPPING_FORMAT}, got: {type(self.kernel_mapping)}"
             )
 
-        for layer_name, kernel in self.kernel_mapping.items():
-            if layer_name not in self.registered_layer_names.values():
+        sanitized = KernelConfig(
+            copy.deepcopy(self.kernel_mapping),
+            use_local_kernel=self.use_local_kernel,
+            inherit_mapping=self.inherit_mapping,
+        )
+        sanitized.store_registered_layer_names(model)
+        for layer_name, kernel in sanitized.kernel_mapping.items():
+            if layer_name not in sanitized.registered_layer_names.values():
                 raise ValueError(
                     f"Layer {layer_name} is not registered in the model, please register it first using use_kernel_forward_from_hub"
                 )
@@ -247,7 +264,9 @@ class KernelConfig(PushToHubMixin):
             else:
                 raise ValueError(f"Kernel mapping must follow the format: {MAPPING_FORMAT}, got: {kernel}")
 
-    def create_compatible_mapping(self, model, compile=False):
+        return sanitized
+
+    def create_compatible_mapping(self, device: str, mode: "Mode") -> dict:
         """
         Transforms a simple kernel_mapping of the form:
             {
@@ -294,51 +313,40 @@ class KernelConfig(PushToHubMixin):
 
         that's compatible with the kernels library.
 
-        The device is inferred from the model's parameters if not provided.
-        The Mode is inferred from the model's training state.
+        Args:
+            device: The device type to select kernels for, such as `"cuda"` or `"rocm"`.
+            mode: The kernels `Mode` to use, including any compilation flags.
+
+        Returns:
+            A mapping for this device and mode. The original `kernel_mapping` is unchanged.
         """
-        from kernels import Mode
-
         compatible_mapping = {}
-        current_device = infer_device(model)
         for layer_name, kernel in self.kernel_mapping.items():
-            # Infer Mode: use Mode.TRAINING if model is training, else use Mode.INFERENCE
-            mode = Mode.TRAINING if model.training else Mode.INFERENCE
-            if compile:
-                mode = mode | Mode.TORCH_COMPILE
+            # Skip conversion if already compatible with the kernels library.
+            if isinstance(kernel, dict) and all(not isinstance(repo, (str, tuple)) for repo in kernel.values()):
+                compatible_mapping[layer_name] = kernel
+                continue
 
-            if isinstance(kernel, (str, tuple)):
-                kernel = {current_device: kernel}
+            # Skip if there's no kernel repo for this device, or the device is not supported.
+            repo = kernel.get(device) if isinstance(kernel, dict) else kernel
+            if device not in KERNELS_SUPPORTED_DEVICE_TYPES or repo is None:
+                continue
 
-            for device, repo in kernel.items():
-                if device != current_device:
-                    continue
+            # Extract version, revision and trust metadata if provided.
+            repo_name, metadata = repo if isinstance(repo, tuple) else (repo, {"version": 1})
+            if self.use_local_kernel:
+                add_to_mapping_local(layer_name, device, repo_name, mode, compatible_mapping)
+                continue
 
-                if self.use_local_kernel:
-                    add_to_mapping_local(layer_name, device, repo, mode, compatible_mapping)
-                    continue
+            add_to_mapping(
+                layer_name,
+                device=device,
+                repo_name=repo_name,
+                mode=mode,
+                compatible_mapping=compatible_mapping,
+                version=metadata.get("version"),
+                revision=metadata.get("revision"),
+                trust_remote_code=metadata.get("trust_remote_code", False),
+            )
 
-                # Infer metadata (revision/version/trust_remote_code)
-                if isinstance(repo, tuple):
-                    repo_name, metadata = repo
-                    revision = metadata.get("revision", None)
-                    version = metadata.get("version", None)
-                    trust_remote_code = metadata.get("trust_remote_code", False)
-                else:
-                    repo_name = repo
-                    revision = None
-                    version = 1
-                    trust_remote_code = False
-
-                add_to_mapping(
-                    layer_name,
-                    device=device,
-                    repo_name=repo_name,
-                    mode=mode,
-                    compatible_mapping=compatible_mapping,
-                    version=version,
-                    revision=revision,
-                    trust_remote_code=trust_remote_code,
-                )
-
-        self.kernel_mapping = compatible_mapping
+        return compatible_mapping

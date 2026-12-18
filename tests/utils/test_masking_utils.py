@@ -14,9 +14,14 @@
 
 import unittest
 
+import pytest
+from parameterized import parameterized
+
 from transformers.testing_utils import (
     is_torch_available,
+    require_flash_attn,
     require_torch,
+    require_torch_accelerator,
     require_torch_greater_or_equal,
     torch_device,
 )
@@ -31,10 +36,12 @@ if is_torch_available():
     from transformers import DynamicCache, LlamaConfig, Qwen3NextConfig, StaticCache
     from transformers.cache_utils import DynamicSlidingWindowLayer
     from transformers.masking_utils import (
+        bidirectional_mask_function,
         create_bidirectional_mask,
         create_causal_mask,
         create_chunked_causal_mask,
         create_masks_for_generate,
+        create_masks_per_layer,
         create_recurrent_attention_mask,
         create_sliding_window_causal_mask,
         find_packed_sequence_indices,
@@ -532,6 +539,19 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertTrue(padded_mask[0] is not None)
         self.assertTrue(padded_mask[1] is not None)
 
+    @require_flash_attn
+    @require_torch_accelerator
+    @pytest.mark.flash_attn_test
+    @parameterized.expand([(create_causal_mask,), (create_bidirectional_mask,), (create_sliding_window_causal_mask,)])
+    def test_flash_attention_raises_on_mask_overlay(self, mask_fn):
+        # Flash Attention only receives the padding mask, so it would silently drop the overlay
+        config = LlamaConfig(sliding_window=4, attn_implementation="flash_attention_2")
+        inputs_embeds = torch.zeros(1, 8, 16)
+        with self.assertRaisesRegex(ValueError, "Flash Attention cannot handle mask overlays"):
+            mask_fn(
+                config, inputs_embeds, attention_mask=None, cache=None, or_mask_function=bidirectional_mask_function
+            )
+
     def test_recurrent_mask_kept_on_continued_multi_token_forward(self):
         """
         Continued multi-token forwards (chunked prefill, cache continuation) must still receive the
@@ -587,6 +607,62 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
 
         # `None` (no padding) is deferred too.
         self.assertIsNone(create_masks_for_generate(config, inputs_embeds=None, attention_mask=None, cache=None))
+
+    def test_create_masks_per_layer_with_per_layer_sliding_windows(self):
+        """Test that the masks are correctly prepared for the correct layers with per_layer_configs."""
+        config = LlamaConfig(
+            num_hidden_layers=4,
+            sliding_window=2,
+            layer_types=["sliding_attention", "sliding_attention", "full_attention", "sliding_attention"],
+            per_layer_config={1: {"sliding_window": 4}},
+            attn_implementation="eager",
+        )
+        mask_kwargs = {
+            "inputs_embeds": torch.zeros(1, 6, 8),
+            "attention_mask": torch.ones(1, 6, dtype=torch.long),
+            "cache": DynamicCache(config=config),
+        }
+
+        masks = create_masks_per_layer(config=config, **mask_kwargs)
+        self.assertEqual(sorted(masks), [0, 1, 2, 3])
+        # Layers needing the same mask share it
+        self.assertIs(masks[0], masks[3])
+        self.assertEqual(len({id(mask) for mask in masks.values()}), 3)
+        for layer_idx, create_mask in enumerate(
+            [create_sliding_window_causal_mask, create_sliding_window_causal_mask, create_causal_mask]
+        ):
+            expected = create_mask(config=config.per_layer_config[layer_idx], layer_idx=layer_idx, **mask_kwargs)
+            torch.testing.assert_close(masks[layer_idx], expected)
+
+        # Masks prepared per layer type can't tell the windows apart
+        masks_per_type = {"full_attention": masks[2], "sliding_attention": masks[0]}
+        with self.assertRaisesRegex(ValueError, "prepared per layer type"):
+            create_masks_per_layer(config=config, **{**mask_kwargs, "attention_mask": masks_per_type})
+
+    def test_create_masks_per_layer_maps_masks_prepared_per_layer_type(self):
+        """Test that without several values for `sliding_window` or `attention_chunk_size`, the masks are
+        remapped to layer indices if they exist per layer-type."""
+        config = LlamaConfig(
+            num_hidden_layers=3,
+            sliding_window=2,
+            layer_types=["sliding_attention", "full_attention", "sliding_attention"],
+        )
+        masks_per_type = {"full_attention": torch.zeros(1), "sliding_attention": torch.ones(1)}
+        masks = create_masks_per_layer(
+            config=config, inputs_embeds=torch.zeros(1, 6, 8), attention_mask=masks_per_type, cache=None
+        )
+        for layer_idx, layer_type in enumerate(config.layer_types):
+            self.assertIs(masks[layer_idx], masks_per_type[layer_type])
+
+    def test_create_masks_per_layer_rejects_layer_types_with_several_masks(self):
+        config = LlamaConfig(
+            num_hidden_layers=2,
+            sliding_window=2,
+            layer_types=["hybrid_sliding", "hybrid_sliding"],
+            per_layer_config={1: {"sliding_window": 4}},
+        )
+        with self.assertRaisesRegex(ValueError, "hybrid_sliding"):
+            create_masks_per_layer(config=config, inputs_embeds=torch.zeros(1, 6, 8), attention_mask=None, cache=None)
 
     def test_causal_mask_default_layer_skips_linear_layers(self):
         """A linear layer is not sliding either, so the default must not pick it over the full-attention layer."""
@@ -645,3 +721,44 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         # This must be correct
         self.assertEqual(causal_mask.shape, (1, 1, 1, prefill_size + 1))
         self.assertTrue(causal_mask.all())
+
+    def test_build_selection_mask(self):
+        from transformers.masking_utils import build_selection_mask
+
+        # Standard selection with -1 padding, out-of-range indices, duplicates, and boundary indices
+        topk_indices = torch.tensor(
+            [
+                [
+                    [0, 2, 2, -1, 10],  # col 0 valid + duplicate + invalid
+                    [3, -1, -5, 8, 3],  # col 0 absent + out-of-range (kv_length) + duplicates
+                    [-1, -1, 8, 9, -2],  # all invalid
+                ]
+            ],
+            dtype=torch.int32,
+        )
+        mask = build_selection_mask(topk_indices, kv_length=8)
+        expected = torch.tensor(
+            [
+                [
+                    [True, False, True, False, False, False, False, False],
+                    [False, False, False, True, False, False, False, False],
+                    [False, False, False, False, False, False, False, False],
+                ]
+            ],
+            dtype=torch.bool,
+        )
+        self.assertEqual(mask.dtype, torch.bool)
+        self.assertTrue(mask.is_contiguous())
+        self.assertTrue(torch.equal(mask, expected))
+
+        # Edge cases: kv_length == 0, kv_length == 1 (with/without 0), and empty selection dimension
+        empty_kv = build_selection_mask(topk_indices, kv_length=0)
+        self.assertEqual(empty_kv.shape, (1, 3, 0))
+        self.assertEqual(empty_kv.dtype, torch.bool)
+
+        kv1 = build_selection_mask(torch.tensor([[[-1, 0, 2], [-1, -1, 2]]], dtype=torch.int32), kv_length=1)
+        self.assertTrue(torch.equal(kv1, torch.tensor([[[True], [False]]], dtype=torch.bool)))
+
+        empty_k = build_selection_mask(torch.empty((2, 4, 0), dtype=torch.int32), kv_length=5)
+        self.assertEqual(empty_k.shape, (2, 4, 5))
+        self.assertFalse(empty_k.any().item())

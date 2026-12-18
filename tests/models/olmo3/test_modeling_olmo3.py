@@ -34,6 +34,7 @@ from transformers.utils import is_torchao_available
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...distributed_testing_utils import run_distributed
 from ...test_tensor_parallel_mixin import _test_tp_generation_quantized_impl
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -58,7 +59,7 @@ class Olmo3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Olmo3ModelTest(CausalLMModelTest, unittest.TestCase):
+class Olmo3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Olmo3ModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`
@@ -237,6 +238,7 @@ class Olmo3IntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", None): 'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nWho would win in a fight - a dinosaur or a cow named Moo Moo?\nassistant\nThis is a fun and imaginative question! Let’s break it down:\n\n### 1. **A Dinosaur (General Case)**\nDinosaurs were a huge and diverse group, spanning from tiny feathered raptors to massive sauropods like *Brachiosaurus* or *Tyrannosaurus rex',
+                ("xpu", 5): 'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nWho would win in a fight - a dinosaur or a cow named Moo Moo?\nassistant\nThis is a fun and imaginative question! Let’s break it down:\n\n### 1. **A Dinosaur (General Case)**\nDinosaurs were a huge and diverse group, spanning from tiny feathered raptors to massive sauropods like *Brachiosaurus* or *Tyrannosaurus rex',
             }
         )  # fmt: skip
 
@@ -255,6 +257,10 @@ class Olmo3IntegrationTest(unittest.TestCase):
                 ("cuda", None): [
                     'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nWho would win in a fight - a dinosaur or a cow named Moo Moo?\nassistant\nThis is a fun and imaginative question! Let’s break it down:\n\n### 1. **A Dinosaur (General Case)**\nDinosaurs were a huge and diverse group, spanning from tiny feathered raptors to massive sauropods like *Brachiosaurus* or *Tyrannosaurus rex',
                     'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nSimply put, the theory of relativity\nassistant\nSure! In simple terms, **the theory of relativity** is Einstein\u2019s explanation of how space, time, and gravity work. It has two main parts:\n\n1. **Special Relativity (1905):**  \n   This says that the laws of physics are the same for everyone moving at a constant speed (',
+                ],
+                ("xpu", 5): [
+                    'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nWho would win in a fight - a dinosaur or a cow named Moo Moo?\nassistant\nThis is a fun and imaginative question! Let’s break it down:\n\n### 1. **A Dinosaur (General Case)**\nDinosaurs were a huge and diverse group, spanning from tiny feathered raptors to massive sauropods like *Brachiosaurus* or *Tyrannosaurus rex',
+                    'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nSimply put, the theory of relativity\nassistant\nSure! In simple terms, **the theory of relativity** is Einstein\u2019s explanation of how space, time, and gravity work. It has two main parts:\n\n1. **Special Relativity (1905):**  \n   This says that the laws of physics are the same for everyone moving at constant speed (not',
                 ],
             }
         )  # fmt: skip
@@ -276,6 +282,7 @@ class Olmo3IntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", None): """It looks like you've pasted a very lengthy and repetitive list of "This is a nice place""",
+                ("xpu", 5): """It looks like you've pasted a very long list of "This is a nice place" statements""",
             }
         )  # fmt: skip
 

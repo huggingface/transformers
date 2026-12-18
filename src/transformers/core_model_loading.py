@@ -462,6 +462,63 @@ class LinearToConv3d(ConversionOps):
         return Conv3dToLinear(in_channels=self.in_channels, kernel_size=self.kernel_size)
 
 
+class FuseWeightNorm(ConversionOps):
+    """
+    Folds a weight-normalized weight, saved as its magnitude `weight_g` and direction `weight_v` (the two source patterns,
+    in this order), into a plain weight: `weight_g * weight_v / norm(weight_v)`, the norm being taken over every
+    dimension but the first, as `torch.nn.utils.parametrizations.weight_norm` (with its default `dim=0`) computes it at
+    every forward.
+    """
+
+    @torch.no_grad
+    def convert(
+        self, input_dict: dict[str, torch.Tensor], source_patterns: list[str], target_patterns: list[str], **kwargs
+    ) -> dict[str, torch.Tensor]:
+        if len(source_patterns) != 2 or len(target_patterns) != 1:
+            raise ValueError(
+                "`FuseWeightNorm` folds the magnitude and the direction of a weight-normalized weight into one weight, "
+                "so it expects 2 source patterns (`weight_g`, then `weight_v`) and 1 target pattern, but got "
+                f"{source_patterns} and {target_patterns}."
+            )
+        weight_g, weight_v = input_dict.pop(source_patterns[0]), input_dict.pop(source_patterns[1])
+        weight_g = weight_g[0] if isinstance(weight_g, list) else weight_g
+        weight_v = weight_v[0] if isinstance(weight_v, list) else weight_v
+        norm = torch.linalg.vector_norm(weight_v, dim=tuple(range(1, weight_v.ndim)), keepdim=True)
+        return {target_patterns[0]: weight_v * (weight_g / norm)}
+
+    @property
+    def reverse_op(self) -> ConversionOps:
+        return UnfuseWeightNorm()
+
+
+class UnfuseWeightNorm(ConversionOps):
+    """
+    Splits a plain weight into the magnitude `weight_g` and direction `weight_v` of weight normalization (the two target
+    patterns, in this order): `weight_g = norm(weight)` and `weight_v = weight`, which [`FuseWeightNorm`] folds back.
+    The norm is taken over every dimension but the first, as `torch.nn.utils.parametrizations.weight_norm` (with its
+    default `dim=0`).
+    """
+
+    @torch.no_grad
+    def convert(
+        self, input_dict: dict[str, torch.Tensor], source_patterns: list[str], target_patterns: list[str], **kwargs
+    ) -> dict[str, torch.Tensor]:
+        if len(input_dict) != 1 or len(target_patterns) != 2:
+            raise ValueError(
+                "`UnfuseWeightNorm` splits one weight into the magnitude and the direction of weight normalization, "
+                "so it expects 1 source weight and 2 target patterns (`weight_g`, then `weight_v`), but got "
+                f"{list(input_dict)} and {target_patterns}."
+            )
+        tensors = next(iter(input_dict.values()))
+        weight = tensors[0] if isinstance(tensors, list) else tensors
+        weight_g = torch.linalg.vector_norm(weight, dim=tuple(range(1, weight.ndim)), keepdim=True)
+        return {target_patterns[0]: weight_g, target_patterns[1]: weight}
+
+    @property
+    def reverse_op(self) -> ConversionOps:
+        return FuseWeightNorm()
+
+
 class PermuteForRope(ConversionOps):
     """
     Applies the permutation required to convert complex RoPE weights to the split sin/cos format.
@@ -1093,6 +1150,7 @@ class WeightTransform:
             # inside that matched named group
             replaced_group_idx = self.compiled_sources.groupindex[matching_group_name] + 1
             replacement = replacement.replace(r"\1", match_object.group(replaced_group_idx))
+
         renamed_key = key_to_match.replace(match_object.group(0), replacement, 1)
         if prefix_dot is not None:
             renamed_key = prefix_dot + renamed_key
@@ -1586,7 +1644,9 @@ def set_param_for_module(
     else:
         if not isinstance(param_value, torch.nn.Parameter) and not is_dtensor(ref):
             if param_name not in module_obj._buffers:
-                param_value = torch.nn.Parameter(param_value, requires_grad=param_value.is_floating_point())
+                param_value = torch.nn.Parameter(
+                    param_value, requires_grad=ref.requires_grad and param_value.is_floating_point()
+                )
 
         # Remove from missing keys (it's either mismatched, or all good)
         loading_info.missing_keys.discard(target_name)
@@ -1924,7 +1984,7 @@ def convert_and_load_state_dict_in_model(
                 # Skip params quantized on load. Casting them first would zero int8 storage or round fp8 twice.
                 _dtype = empty_param.dtype
             if hf_quantizer and hf_quantizer.pre_quantized:
-                _dtype = hf_quantizer.get_new_dtype(mapping, tensor, _dtype)
+                _dtype = hf_quantizer.get_new_dtype(mapping, tensor, _dtype, original_key)
 
             # A converter collects its checkpoint tensors into lists (e.g. one tensor per expert); the position in
             # the list lets the sharding op tell which slice of the param each one is
@@ -1940,11 +2000,10 @@ def convert_and_load_state_dict_in_model(
             if is_dtensor(empty_param):
                 sharding_op = DtensorShardOperation(empty_param)
 
-            # Some parameters are so large (qwen4_exp ple_embedding is about ~95 GiB) that we cannot afford to perform the Operations
-            # directly on the device, as it will completely blow up the memory during the ops memory spike. So defer to "cpu", then
-            # accelerate will take care of putting back on correct device after loading
-            # Note that we only do it with `device_map` but not with `tp_plan`, as tp will perform local sharding before, so memory
-            # spike during conversion ops should be fine
+            # Very large params (e.g. qwen4_exp ple_embedding ~95 GiB) would blow up memory if sharded
+            # on-device, so defer to "cpu"; accelerate moves them back afterwards. Only for `device_map`,
+            # not `tp_plan`, since tp shards locally first and the conversion spike is small.
+            # TODO: move comment to the force_cpu doc, the flow is broken.
             if sharding_op is None and isinstance(mapping, WeightConverter) and mapping.force_cpu:
                 param_device = "cpu"
 

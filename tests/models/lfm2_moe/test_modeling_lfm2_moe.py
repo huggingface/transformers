@@ -27,6 +27,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -49,7 +50,7 @@ class Lfm2MoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Lfm2MoeModelTest(CausalLMModelTest, unittest.TestCase):
+class Lfm2MoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     all_model_classes = (Lfm2MoeModel, Lfm2MoeForCausalLM) if is_torch_available() else ()
     pipeline_model_mapping = (
         {
@@ -172,6 +173,9 @@ class Lfm2MoeIntegrationTest(unittest.TestCase):
             {
                 ("cuda", 8): [
                     "In 1st century A.D., the Roman Empire controlled much of Europe, North Africa, and parts of Western Asia. Which"
+                ],
+                ("xpu", 5): [
+                    "In 1st century A.D., the Roman Empire controlled much of Europe, North Africa, and parts of the Middle East."
                 ],
             }
         )

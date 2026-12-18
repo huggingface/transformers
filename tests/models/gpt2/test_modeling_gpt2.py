@@ -28,8 +28,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -138,7 +139,7 @@ class GPT2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GPT2ModelTest(CausalLMModelTest, unittest.TestCase):
+class GPT2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     # `all_model_classes` is overwritten because of `GPT2DoubleHeadsModel`
     all_model_classes = (
         (
