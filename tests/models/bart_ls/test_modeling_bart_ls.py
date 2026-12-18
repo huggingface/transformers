@@ -125,6 +125,28 @@ class BartLSModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
         torch.testing.assert_close(reference.encoder_last_hidden_state, output.encoder_last_hidden_state[:, :21])
         torch.testing.assert_close(reference.logits, output.logits)
 
+    def test_decoder_length_limit(self):
+        config = self.model_tester.get_config()
+        model = BartLSForConditionalGeneration(config).to(torch_device).eval()
+        limit = config.max_decoder_position_embeddings
+        ids = torch.arange(3, 3 + limit + 1, device=torch_device).unsqueeze(0)
+
+        error = rf"at most {limit} decoder tokens.*got {limit + 1}.*decoder_input_ids"
+
+        # Without a target, BART shifts the entire source into the shorter decoder.
+        with self.assertRaisesRegex(ValueError, error):
+            model(ids)
+        with self.assertRaisesRegex(ValueError, error):
+            model(ids[:, :2], decoder_input_ids=ids)
+
+        with torch.no_grad():
+            with self.assertRaisesRegex(ValueError, error):
+                model(ids[:, :2], decoder_inputs_embeds=model.get_input_embeddings()(ids))
+            outputs = model(ids, decoder_input_ids=ids[:, :limit], use_cache=True)
+            self.assertEqual(outputs.logits.shape[1], limit)
+            with self.assertRaisesRegex(ValueError, error):
+                model(ids, decoder_input_ids=ids[:, :1], cache=outputs.cache)
+
     def test_cached_generation_roundtrip(self):
         config = self.model_tester.get_config()
         model = BartLSForConditionalGeneration(config).eval()
@@ -163,7 +185,11 @@ class BartLSIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             )
         convert_checkpoint(root / checkpoint, root / "dict.txt", root / "converted")
         tokenizer = AutoTokenizer.from_pretrained(root / "converted")
-        model = AutoModelForSeq2SeqLM.from_pretrained(root / "converted", attn_implementation="eager").eval()
+        model = (
+            AutoModelForSeq2SeqLM.from_pretrained(root / "converted", attn_implementation="eager")
+            .to(torch_device)
+            .eval()
+        )
         return tokenizer, model
 
     def test_original_checkpoint(self):
@@ -172,11 +198,11 @@ class BartLSIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         )
         self.assertEqual(tokenizer.encode("<sentinel_340>", add_special_tokens=False), [50605])
         # Span two encoder blocks and leave the last one partially filled.
-        inputs = tokenizer("The quick brown fox jumps over the lazy dog. " * 109, return_tensors="pt")
+        inputs = tokenizer("The quick brown fox jumps over the lazy dog. " * 109, return_tensors="pt").to(torch_device)
         self.assertEqual(inputs.input_ids.shape[-1], 1093)
-        logits = model(**inputs, decoder_input_ids=torch.tensor([[2, 0, 133, 42]])).logits
+        logits = model(**inputs, decoder_input_ids=torch.tensor([[2, 0, 133, 42]], device=torch_device)).logits
         # Reference computed with Meta's block_noglobal and pooling attention on the fairseq weights.
-        expected = torch.tensor([13.2646, -2.3310, 3.9373, -2.2790, 9.7291])
+        expected = torch.tensor([13.2646, -2.3310, 3.9373, -2.2790, 9.7291], device=torch_device)
         torch.testing.assert_close(logits[0, 0, :5], expected, atol=1e-3, rtol=1e-4)
         self.assertEqual(logits.argmax(-1).tolist(), [[50265, 50265, 2119, 1842]])
 
@@ -191,7 +217,7 @@ class BartLSIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             for region in range(1, 37)
         )
         report += " We recommend that the department require regional officials to document and verify all guardrail repairs."
-        inputs = tokenizer(report, return_tensors="pt")
+        inputs = tokenizer(report, return_tensors="pt").to(torch_device)
         self.assertEqual(inputs.input_ids.shape[-1], 1182)
 
         # Check the greedy prefix against the original weights without forcing EOS at the cutoff.

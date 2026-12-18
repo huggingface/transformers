@@ -21,7 +21,7 @@ rendered properly in your Markdown viewer.
 
 ## Load the pretrained model
 
-The [pretrained BART-LS checkpoint](https://huggingface.co/joshuaxia/bart-ls) is a community conversion of Meta's denoising model. Use the encoder to extract representations from a document. For summarization, use the [GovReport checkpoint](#summarize-a-long-report).
+The [pretrained BART-LS checkpoint](https://huggingface.co/joshuaxia/bart-ls) is a community conversion of Meta's denoising model. Use `model.get_encoder()` for feature extraction, including when passing a model to `pipeline("feature-extraction", ...)`. For summarization, use the [GovReport checkpoint](#summarize-a-long-report).
 
 ```python
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
@@ -71,7 +71,7 @@ print(tokenizer.decode(outputs[0], skip_special_tokens=True))
 ## Usage notes
 
 - The encoder accepts up to 16,384 tokens. Use right padding and pass the attention mask. The model handles incomplete blocks internally.
-- The decoder accepts up to 1,024 tokens. For long inputs, pass `decoder_input_ids` or `labels` when calling the model directly. Without either, the model shifts the source tokens to construct the decoder input.
+- The decoder accepts up to 1,024 tokens, including cached tokens. For long inputs, pass `decoder_input_ids` or `labels` when calling the model directly. Without either, the model shifts the source tokens to construct the decoder input.
 - With eager attention and `output_attentions=True`, encoder attention weights describe local blocks. The batch and block dimensions are folded together. Pooling attention weights are not returned.
 
 ## BartLSConfig

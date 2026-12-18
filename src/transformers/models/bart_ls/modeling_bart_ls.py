@@ -41,7 +41,14 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torchdynamo_compiling, logging
+from ...utils import (
+    TransformersKwargs,
+    auto_docstring,
+    can_return_tuple,
+    is_torchdynamo_compiling,
+    logging,
+    torch_compilable_check,
+)
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
@@ -708,6 +715,20 @@ class BartLSModel(BartLSPreTrainedModel):
             Decoder tokens. For long documents, pass a target sequence within the decoder position limit.
             If omitted, the input sequence is shifted to the right.
         """
+        decoder_inputs = decoder_inputs_embeds if decoder_inputs_embeds is not None else decoder_input_ids
+        if decoder_inputs is None:
+            decoder_inputs = input_ids
+        if decoder_inputs is not None:
+            cache_length = cache.get_seq_length() if cache is not None else 0
+            decoder_length = cache_length + decoder_inputs.shape[1]
+            limit = self.config.max_decoder_position_embeddings
+            torch_compilable_check(
+                decoder_length <= limit,
+                lambda: (
+                    f"BART-LS supports at most {limit} decoder tokens including cached tokens, but got {decoder_length}. "
+                    "For long documents, pass shorter `decoder_input_ids` or use `model.get_encoder()` for feature extraction."
+                ),
+            )
         # different to other models, BartLS automatically creates decoder_input_ids from
         # input_ids if no decoder_input_ids are provided
         if decoder_input_ids is None and decoder_inputs_embeds is None:

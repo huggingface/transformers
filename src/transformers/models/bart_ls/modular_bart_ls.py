@@ -18,10 +18,11 @@ from huggingface_hub.dataclasses import strict
 from torch import nn
 from torch.nn import functional as F
 
-from ...modeling_outputs import BaseModelOutput
+from ...cache_utils import Cache
+from ...modeling_outputs import BaseModelOutput, Seq2SeqModelOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, logging
+from ...utils import TransformersKwargs, auto_docstring, logging, torch_compilable_check
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..bart.configuration_bart import BartConfig
@@ -216,13 +217,50 @@ class BartLSDecoder(BartDecoder):
 
 @auto_docstring
 class BartLSModel(BartModel):
-    def forward(self, **super_kwargs):
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        decoder_input_ids: torch.LongTensor | None = None,
+        decoder_attention_mask: torch.LongTensor | None = None,
+        encoder_outputs: list[torch.Tensor] | None = None,
+        cache: Cache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        decoder_inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | Seq2SeqModelOutput:
         r"""
         decoder_input_ids (`torch.LongTensor` of shape `(batch_size, target_sequence_length)`, *optional*):
             Decoder tokens. For long documents, pass a target sequence within the decoder position limit.
             If omitted, the input sequence is shifted to the right.
         """
-        return super().forward(**super_kwargs)
+        decoder_inputs = decoder_inputs_embeds if decoder_inputs_embeds is not None else decoder_input_ids
+        if decoder_inputs is None:
+            decoder_inputs = input_ids
+        if decoder_inputs is not None:
+            cache_length = cache.get_seq_length() if cache is not None else 0
+            decoder_length = cache_length + decoder_inputs.shape[1]
+            limit = self.config.max_decoder_position_embeddings
+            torch_compilable_check(
+                decoder_length <= limit,
+                lambda: (
+                    f"BART-LS supports at most {limit} decoder tokens including cached tokens, but got {decoder_length}. "
+                    "For long documents, pass shorter `decoder_input_ids` or use `model.get_encoder()` for feature extraction."
+                ),
+            )
+        return super().forward(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            decoder_input_ids=decoder_input_ids,
+            decoder_attention_mask=decoder_attention_mask,
+            encoder_outputs=encoder_outputs,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            decoder_inputs_embeds=decoder_inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
 
 
 @auto_docstring
