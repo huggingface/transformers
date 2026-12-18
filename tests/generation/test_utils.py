@@ -4394,11 +4394,14 @@ class GenerationIntegrationTests(unittest.TestCase):
         self.assertNotIn("Both `max_new_tokens` (=5) and `max_length`", cl.out)
         self.assertNotIn("Both `min_new_tokens` (=2) and `min_length`", cl.out)
 
-        # Lengths set by the user do
-        with CaptureLogger(logger) as cl:
-            model.generate(input_ids, max_new_tokens=5, max_length=50, min_new_tokens=2, min_length=3)
-        self.assertIn("Both `max_new_tokens` (=5) and `max_length`(=50)", cl.out)
-        self.assertIn("Both `min_new_tokens` (=2) and `min_length`(=3)", cl.out)
+        # Lengths set by the user do, even if they equal the model's
+        for max_length, min_length in [(50, 3), (100, 1)]:
+            with CaptureLogger(logger) as cl:
+                model.generate(
+                    input_ids, max_new_tokens=5, max_length=max_length, min_new_tokens=2, min_length=min_length
+                )
+            self.assertIn(f"Both `max_new_tokens` (=5) and `max_length`(={max_length})", cl.out)
+            self.assertIn(f"Both `min_new_tokens` (=2) and `min_length`(={min_length})", cl.out)
 
     def test_length_warning_assisted_generation(self):
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
@@ -202,6 +203,12 @@ class VibeVoiceGenerationMixin(GenerationMixin):
             "input_ids": torch.full((batch_size, 1), self.config.audio_bos_token_id, dtype=torch.long, device=device),
             "attention_mask": torch.ones((batch_size, 1), dtype=torch.long, device=device),
         }
+        # Drop the lengths computed for the positive branch: they are not set by the user
+        generation_config = copy.deepcopy(generation_config)
+        if generation_config.max_new_tokens is not None:
+            generation_config.max_length = None
+        if generation_config.min_new_tokens is not None:
+            generation_config.min_length = None
         # Reuse the standard config prep to resolve generation defaults for the negative branch
         negative_generation_config, negative_model_kwargs = self._prepare_generation_config(
             generation_config, **negative_kwargs
