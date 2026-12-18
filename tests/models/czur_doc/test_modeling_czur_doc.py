@@ -4,21 +4,32 @@ import unittest
 from PIL import Image
 
 from transformers import CZURDocModel
-from transformers.testing_utils import require_torch
+from transformers.testing_utils import require_torch, slow
 
 from ...test_modeling_common import ModelTesterMixin
+from ...test_processing_common import url_to_local_path
 
 
 class CZURDocModelTester:
+    main_input_name = "pixel_values"
+    has_attentions = False
+    test_resize_embeddings = False
+    batch_size = 2
+    is_training = False
+
     def __init__(self, parent):
         self.parent = parent
 
     def prepare_config_and_inputs_for_common(self):
         import torch
 
+        config = self.get_config()
+        return config, {"pixel_values": torch.rand(self.batch_size, 3, 32, 32)}
+
+    def get_config(self):
         from transformers import CZURDocConfig
 
-        config = CZURDocConfig(
+        return CZURDocConfig(
             crop_config=None,
             uv_config={
                 "input_size": 32,
@@ -33,7 +44,6 @@ class CZURDocModelTester:
                 "backbone_dims": (8, 16, 24, 32),
             },
         )
-        return config, {"pixel_values": torch.rand(2, 3, 32, 32)}
 
 
 @require_torch
@@ -47,11 +57,17 @@ class CZURDocModelTest(ModelTesterMixin, unittest.TestCase):
 
 
 class CZURDocHubIntegrationTest(unittest.TestCase):
+    @slow
     @unittest.skipUnless(os.environ.get("RUN_CZUR_DOC_HUB_TESTS"), "Requires Hub integration test opt-in")
     def test_auto_model_predict_runs_detector(self):
         from transformers import AutoModel
 
         model = AutoModel.from_pretrained("CZUR-Research/czur_doc_small_hf", use_kernels=False)
-        image = Image.open("data/document.jpg").convert("RGB")
+        image_path = url_to_local_path(
+            "https://raw.githubusercontent.com/CZUR-Developer/czur_doc/"
+            "32cc6c9468ce8712035685e2c4362b3ab16f2c7e/data/document.jpg"
+        )
+        image = Image.open(image_path).convert("RGB")
         outputs = model.predict(image, on_no_document="error")
         self.assertEqual(outputs.document_corners[0].shape, (4, 2))
+        self.assertEqual(outputs.crop_metadata[0]["crop_status"], "detected")

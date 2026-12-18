@@ -23,7 +23,7 @@ from timm.layers import DropPath
 from torchvision.ops import nms
 
 from ...modeling_utils import PreTrainedModel
-from ...utils import ModelOutput
+from ...utils import ModelOutput, can_return_tuple
 from .configuration_czur_doc import CZURDocConfig
 from .image_processing_czur_doc import CZURDocImageProcessor
 
@@ -1221,6 +1221,7 @@ class CZURDocModel(PreTrainedModel):
         self.geometry._non_persistent_buffers_set.clear()
         self.post_init()
 
+    @can_return_tuple
     def forward(self, pixel_values, **kwargs):
         """Run the geometry stage on already cropped and normalized tensors."""
         prediction = self.geometry(pixel_values.float())
