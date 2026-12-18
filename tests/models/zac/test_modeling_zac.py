@@ -150,6 +150,14 @@ class ZacModelTest(ModelTesterMixin, unittest.TestCase):
     def test_model_forward(self):
         self.model_tester.create_and_check_model_forward(*self.model_tester.prepare_config_and_inputs())
 
+    @staticmethod
+    def _prepare_config_headdim(config, requested_dim):
+        # The common helper reads `hidden_size` / `num_attention_heads` on the global config, where the per-layer
+        # configs of the stages keep them off. The tiny config's heads are already wide enough.
+        if min(config.encoder_config.head_dim, config.decoder_config.head_dim) < requested_dim:
+            raise ValueError(f"Set `head_dim` to at least {requested_dim} in `ZacModelTester.get_config`.")
+        return config
+
     @unittest.skip(reason="no token embeddings")
     def test_model_get_set_embeddings(self):
         pass

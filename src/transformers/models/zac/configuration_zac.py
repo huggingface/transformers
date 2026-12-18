@@ -29,6 +29,25 @@ from ...utils.type_validators import interval, positive_int_field
 from ..auto import AutoConfig
 
 
+def per_stage_to_per_layer_config(config: "ZacEncoderConfig | ZacDecoderConfig") -> dict[int, dict]:
+    """
+    `per_layer_config` of the transformer layers: each layer takes the width, head count, MLP size and sliding window of
+    its stage.
+    """
+    stage_configs = [
+        {
+            "hidden_size": hidden_size,
+            "num_attention_heads": hidden_size // config.head_dim,
+            "num_key_value_heads": hidden_size // config.head_dim,
+            "intermediate_size": hidden_size * config.mlp_ratio,
+            "sliding_window": window,
+        }
+        for hidden_size, window in zip(config.hidden_sizes, config.sliding_windows)
+    ]
+    layer_configs = [stage_config for stage_config, depth in zip(stage_configs, config.depths) for _ in range(depth)]
+    return {layer_idx: dict(layer_config) for layer_idx, layer_config in enumerate(layer_configs)}
+
+
 @auto_docstring(checkpoint="Zyphra/ZAC-1")
 @strict
 class ZacEncoderConfig(PreTrainedConfig):
@@ -110,7 +129,14 @@ class ZacEncoderConfig(PreTrainedConfig):
     def __post_init__(self, **kwargs):
         if self.rope_parameters is None:
             self.rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
+        # always derived from the per-stage lists, so a saved copy never overrides them
+        kwargs["per_layer_config"] = per_stage_to_per_layer_config(self)
         super().__post_init__(**kwargs)
+
+    @property
+    def num_hidden_layers(self) -> int:
+        """Number of transformer layers over all the stages."""
+        return sum(self.depths)
 
     def validate_architecture(self):
         num_stages = len(self.hidden_sizes)
@@ -214,12 +240,8 @@ class ZacDecoderConfig(PreTrainedConfig):
     def __post_init__(self, **kwargs):
         if self.rope_parameters is None:
             self.rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
-        # the sliding window of each layer's stage, read by `DynamicCache(config=...)`; always derived from
-        # `sliding_windows`, so a saved copy never overrides it
-        layer_windows = [window for window, depth in zip(self.sliding_windows, self.depths) for _ in range(depth)]
-        kwargs["per_layer_config"] = {
-            layer_idx: {"sliding_window": window} for layer_idx, window in enumerate(layer_windows)
-        }
+        # always derived from the per-stage lists, so a saved copy never overrides them
+        kwargs["per_layer_config"] = per_stage_to_per_layer_config(self)
         super().__post_init__(**kwargs)
 
     @property

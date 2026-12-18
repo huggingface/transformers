@@ -45,13 +45,30 @@ from ..liquid_codec.modeling_liquid_codec import (
     LiquidCodecOutput,
 )
 from ..mimi.modeling_mimi import (
-    MimiAttention,
     MimiLayerScale,
-    MimiMLP,
     MimiPreTrainedModel,
     MimiRotaryEmbedding,
     MimiTransformerLayer,
 )
+
+
+def per_stage_to_per_layer_config(config: "ZacEncoderConfig | ZacDecoderConfig") -> dict[int, dict]:
+    """
+    `per_layer_config` of the transformer layers: each layer takes the width, head count, MLP size and sliding window of
+    its stage.
+    """
+    stage_configs = [
+        {
+            "hidden_size": hidden_size,
+            "num_attention_heads": hidden_size // config.head_dim,
+            "num_key_value_heads": hidden_size // config.head_dim,
+            "intermediate_size": hidden_size * config.mlp_ratio,
+            "sliding_window": window,
+        }
+        for hidden_size, window in zip(config.hidden_sizes, config.sliding_windows)
+    ]
+    layer_configs = [stage_config for stage_config, depth in zip(stage_configs, config.depths) for _ in range(depth)]
+    return {layer_idx: dict(layer_config) for layer_idx, layer_config in enumerate(layer_configs)}
 
 
 @auto_docstring(checkpoint="Zyphra/ZAC-1")
@@ -135,7 +152,14 @@ class ZacEncoderConfig(PreTrainedConfig):
     def __post_init__(self, **kwargs):
         if self.rope_parameters is None:
             self.rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
+        # always derived from the per-stage lists, so a saved copy never overrides them
+        kwargs["per_layer_config"] = per_stage_to_per_layer_config(self)
         super().__post_init__(**kwargs)
+
+    @property
+    def num_hidden_layers(self) -> int:
+        """Number of transformer layers over all the stages."""
+        return sum(self.depths)
 
     def validate_architecture(self):
         num_stages = len(self.hidden_sizes)
@@ -239,12 +263,8 @@ class ZacDecoderConfig(PreTrainedConfig):
     def __post_init__(self, **kwargs):
         if self.rope_parameters is None:
             self.rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
-        # the sliding window of each layer's stage, read by `DynamicCache(config=...)`; always derived from
-        # `sliding_windows`, so a saved copy never overrides it
-        layer_windows = [window for window, depth in zip(self.sliding_windows, self.depths) for _ in range(depth)]
-        kwargs["per_layer_config"] = {
-            layer_idx: {"sliding_window": window} for layer_idx, window in enumerate(layer_windows)
-        }
+        # always derived from the per-stage lists, so a saved copy never overrides them
+        kwargs["per_layer_config"] = per_stage_to_per_layer_config(self)
         super().__post_init__(**kwargs)
 
     @property
@@ -535,51 +555,21 @@ class ZacRotaryEmbedding(MimiRotaryEmbedding):
     pass
 
 
-# Differs from the parent: hidden size, head count and sliding window are per stage
-class ZacAttention(MimiAttention):
-    """Causal sliding-window attention of one encoder or decoder transformer stage."""
-
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int, layer_idx: int):
-        super().__init__(config, layer_idx)
-        self.hidden_size = config.hidden_sizes[stage_idx]
-        self.num_heads = self.hidden_size // config.head_dim
-        self.num_key_value_heads = self.num_heads
-        self.sliding_window = config.sliding_windows[stage_idx]
-
-
-# Differs from the parent: per-stage width, intermediate size `mlp_ratio * hidden_size`
-class ZacMLP(MimiMLP):
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int):
-        super().__init__(config)
-        self.fc1 = nn.Linear(
-            config.hidden_sizes[stage_idx], config.hidden_sizes[stage_idx] * config.mlp_ratio, bias=False
-        )
-        self.fc2 = nn.Linear(
-            config.hidden_sizes[stage_idx] * config.mlp_ratio, config.hidden_sizes[stage_idx], bias=False
-        )
-
-
-# Differs from the parent: per-stage width, initial scale kept on the module for `_init_weights`
+# Differs from the parent: initial scale kept on the module for `_init_weights`
 class ZacLayerScale(MimiLayerScale):
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int):
+    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig):
         super().__init__(config)
-        del channels  # noqa: F821
-        del initial_scale  # noqa: F821
-        self.scale = nn.Parameter(torch.full((config.hidden_sizes[stage_idx],), config.layer_scale_initial_scale))
         self.initial_scale = config.layer_scale_initial_scale
 
 
-# Differs from the parent: per-stage width
+# Differs from the parent: built from the config of its layer (width, heads, MLP size and window of its stage)
 class ZacTransformerLayer(MimiTransformerLayer):
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int, layer_idx: int):
+    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, layer_idx: int):
+        model_config = config
+        config = config.per_layer_config[layer_idx]
         super().__init__(config, layer_idx)
-        self.hidden_size = config.hidden_sizes[stage_idx]
-        self.self_attn = ZacAttention(config, stage_idx, layer_idx)
-        self.mlp = ZacMLP(config, stage_idx)
-        self.input_layernorm = nn.LayerNorm(self.hidden_size, eps=config.norm_eps)
-        self.post_attention_layernorm = nn.LayerNorm(self.hidden_size, eps=config.norm_eps)
-        self.self_attn_layer_scale = ZacLayerScale(config, stage_idx)
-        self.mlp_layer_scale = ZacLayerScale(config, stage_idx)
+        # the attention reads its implementation from the model's config, which `set_attn_implementation` updates
+        self.self_attn.config = model_config
 
 
 class ZacEncoderStage(nn.Module):
@@ -598,10 +588,7 @@ class ZacEncoderStage(nn.Module):
 
         first_layer_idx = sum(config.depths[:stage_idx])
         self.layers = nn.ModuleList(
-            [
-                ZacTransformerLayer(config, stage_idx, first_layer_idx + layer_idx)
-                for layer_idx in range(config.depths[stage_idx])
-            ]
+            [ZacTransformerLayer(config, first_layer_idx + layer_idx) for layer_idx in range(config.depths[stage_idx])]
         )
 
         self.output_proj = nn.Linear(config.hidden_sizes[stage_idx], config.output_sizes[stage_idx], bias=False)
@@ -646,12 +633,11 @@ class ZacDecoderStage(nn.Module):
         self.sliding_window = config.sliding_windows[stage_idx]
 
         self.input_proj = nn.Linear(config.input_sizes[stage_idx], config.hidden_sizes[stage_idx], bias=False)
-        self.rotary_emb = ZacRotaryEmbedding(config)
 
         self.first_layer_idx = sum(config.depths[:stage_idx])
         self.layers = nn.ModuleList(
             [
-                ZacTransformerLayer(config, stage_idx, self.first_layer_idx + layer_idx)
+                ZacTransformerLayer(config, self.first_layer_idx + layer_idx)
                 for layer_idx in range(config.depths[stage_idx])
             ]
         )
@@ -661,7 +647,12 @@ class ZacDecoderStage(nn.Module):
             self.upsampling_ratio = config.upsampling_ratios[stage_idx]
             self.output_proj = nn.Linear(config.hidden_sizes[stage_idx], config.hidden_sizes[stage_idx], bias=False)
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs: Unpack[TransformersKwargs]) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
         hidden_states = self.input_proj(hidden_states)
 
         attention_mask = create_causal_mask(
@@ -673,14 +664,13 @@ class ZacDecoderStage(nn.Module):
             layer_idx=self.first_layer_idx,
         )
 
-        position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device)[None]
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        # in the dtype of the stage: under autocast, the latents (and so the positions) stay float32
+        position_embeddings = tuple(
+            embedding[:, : hidden_states.shape[1]].to(hidden_states.dtype) for embedding in position_embeddings
+        )
         for layer in self.layers:
             hidden_states = layer(
-                hidden_states,
-                attention_mask=attention_mask,
-                position_embeddings=position_embeddings,
-                **kwargs,
+                hidden_states, attention_mask=attention_mask, position_embeddings=position_embeddings, **kwargs
             )
 
         if self.output_proj is not None:
@@ -748,7 +738,7 @@ class ZacAcousticResidualVectorQuantizer(DacResidualVectorQuantizer):
 
 
 # Differs from the parent: one head per `n_fft`, frames centred as `torch.istft(center=True)`, magnitudes clamped
-class ZacISTFTHead(LiquidCodecISTFTHead):
+class ZacIstftHead(LiquidCodecISTFTHead):
     """iSTFT head of one resolution: hidden states -> spectrogram (log-magnitude and phase) -> inverse STFT -> audio."""
 
     def __init__(self, config: ZacDecoderConfig, n_fft: int):
@@ -757,8 +747,8 @@ class ZacISTFTHead(LiquidCodecISTFTHead):
         self.n_fft = n_fft
         self.hop_length = config.istft_hop_length
         self.window = nn.Buffer(torch.hann_window(n_fft, dtype=torch.float32), persistent=False)
-        # in float32 whatever the model's dtype (`_keep_in_fp32_modules_strict`)
-        self.linear = nn.Linear(config.hidden_sizes[-1], 2 * (n_fft // 2 + 1)).float()
+        # float32 also when built from `__init__` / `from_config` (`_keep_in_fp32_modules_strict` acts at load only)
+        self.linear = nn.Linear(config.hidden_sizes[-1], 2 * (n_fft // 2 + 1), dtype=torch.float32)
 
     def forward(
         self, hidden_states: torch.Tensor, mask: torch.Tensor | None = None
@@ -806,6 +796,7 @@ class ZacMixer(nn.Conv1d):
     """Linear FIR filter (centred) that mixes the audio of the iSTFT heads, one channel each, into one signal."""
 
     def __init__(self, config: ZacDecoderConfig):
+        # float32 also when built from `__init__` / `from_config`, as for the iSTFT heads
         super().__init__(len(config.istft_n_ffts), 1, kernel_size=127, padding=63, bias=False, dtype=torch.float32)
 
     def forward(self, audio: list[torch.Tensor]) -> torch.Tensor:
@@ -844,8 +835,8 @@ class ZacResampler(torchaudio.transforms.Resample):
         return resampled.transpose(1, 2).flatten(1)[:, :num_samples].to(waveform.dtype)
 
 
-class ZacMultiResolutionISTFTHead(nn.Module):
-    """Causal ConvNeXt layers, then one [`ZacISTFTHead`] per FFT size, mixed into one signal by [`ZacMixer`]."""
+class ZacMultiResolutionIstftHead(nn.Module):
+    """Causal ConvNeXt layers, then one [`ZacIstftHead`] per FFT size, mixed into one signal by [`ZacMixer`]."""
 
     def __init__(self, config: ZacDecoderConfig):
         super().__init__()
@@ -858,7 +849,7 @@ class ZacMultiResolutionISTFTHead(nn.Module):
         )
         self.norm = nn.LayerNorm(hidden_size, eps=1e-6)
 
-        self.branches = nn.ModuleList([ZacISTFTHead(config, n_fft) for n_fft in config.istft_n_ffts])
+        self.branches = nn.ModuleList([ZacIstftHead(config, n_fft) for n_fft in config.istft_n_ffts])
         self.mixer = ZacMixer(config)
 
     def forward(self, hidden_states: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -1062,7 +1053,7 @@ class ZacPreTrainedModel(MimiPreTrainedModel):
         PreTrainedModel._init_weights(self, module)
         if isinstance(module, Snake1d):
             init.ones_(module.alpha)
-        elif isinstance(module, ZacISTFTHead):
+        elif isinstance(module, ZacIstftHead):
             init.copy_(module.window, torch.hann_window(module.n_fft, periodic=True))
         elif isinstance(module, ZacResampler):
             init.copy_(module.kernel, ZacResampler(module.orig_freq, module.new_freq).kernel)
@@ -1133,8 +1124,9 @@ class ZacDecoderModel(ZacPreTrainedModel):
 
     def __init__(self, config: ZacDecoderConfig):
         super().__init__(config)
+        self.rotary_emb = ZacRotaryEmbedding(config)
         self.stages = nn.ModuleList([ZacDecoderStage(config, stage_idx) for stage_idx in range(len(config.depths))])
-        self.head = ZacMultiResolutionISTFTHead(config)
+        self.head = ZacMultiResolutionIstftHead(config)
         self.resampler = ZacResampler(config.internal_sampling_rate, config.sampling_rate)
         self.post_init()
 
@@ -1155,8 +1147,14 @@ class ZacDecoderModel(ZacPreTrainedModel):
         """
         # Padding needs no attention mask: every layer is causal and the padding comes after the valid frames
         hidden_states = latents.transpose(1, 2)
+
+        # positions of the last stage, the longest: each stage takes as many as it has frames
+        num_frames = hidden_states.shape[1] * math.prod(self.config.upsampling_ratios)
+        position_ids = torch.arange(num_frames, device=hidden_states.device)[None]
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
         for stage in self.stages:
-            hidden_states = stage(hidden_states, **kwargs)
+            hidden_states = stage(hidden_states, position_embeddings=position_embeddings, **kwargs)
         hidden_states = hidden_states.transpose(1, 2)
 
         frames_mask = None
@@ -1186,9 +1184,9 @@ class ZacModel(ZacPreTrainedModel, PreTrainedAudioTokenizerBase):
 
     def __init__(self, config: ZacConfig):
         super().__init__(config)
-        self.encoder = ZacEncoderModel(config.encoder_config) if config.encoder_config is not None else None
+        self.encoder = AutoModel.from_config(config.encoder_config) if config.encoder_config is not None else None
         self.quantizer = ZacResidualVectorQuantizer(config)
-        self.decoder = ZacDecoderModel(config.decoder_config) if config.decoder_config is not None else None
+        self.decoder = AutoModel.from_config(config.decoder_config) if config.decoder_config is not None else None
         self.post_init()
 
     def _split_into_chunks(
