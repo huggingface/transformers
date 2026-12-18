@@ -44,10 +44,12 @@ class DecisionPipeline(Pipeline):
         questions (`dict`, *optional*):
             Questions to ask the input, as the `state` of a request.
         assets (`dict`, *optional*):
-            Images keyed by a placeholder: wherever the placeholder appears in a string of the state, the instructions
-            or the criteria, the model sees the image. An image is a System One asset (`{"type": "image", "format":
-            "png", "data_base64": ...}`), a PIL image, a path or a URL. Needs a model with a processor that handles
-            images.
+            Images or audio clips keyed by a placeholder: wherever the placeholder appears in a string of the state, the
+            instructions or the criteria, the model sees the image or hears the clip. An image is a System One asset
+            (`{"type": "image", "format": "png", "data_base64": ...}`), a PIL image, a path or a URL. An audio clip is
+            a System One asset (`{"type": "audio", "format": "wav", "data_base64": ...}`), a waveform (a 1-D numpy
+            array at the sampling rate of the model), or a path or URL to an audio file. Needs a model with a processor
+            that handles images or audio, e.g. `Qwen/Qwen2.5-VL-3B-Instruct` or `Qwen/Qwen2-Audio-7B-Instruct`.
 
     Returns `dict` (or a list of `dict`): the answers keyed by question name, in the System One format.
     """
@@ -92,7 +94,10 @@ class DecisionPipeline(Pipeline):
         for inputs, questions in prompts:  # the logits of the labels before each mark
             inputs = dict(inputs)
             marks = inputs.pop("marks")
-            logits = model(**inputs, use_cache=False, logits_to_keep=marks - 1).logits[0]
+            if model._supports_logits_to_keep():
+                logits = model(**inputs, use_cache=False, logits_to_keep=marks - 1).logits[0]
+            else:  # e.g. Qwen2-Audio: all the logits, then those before each mark
+                logits = model(**inputs, use_cache=False).logits[0, marks - 1]
             labels = [logits[i, self.label_token_ids(tuple(q.labels))] for i, q in enumerate(questions)]
             scores.append(process_scores(decision_config, inputs["input_ids"], marks, questions, labels))
         return {"prompts": prompts, "scores": scores}

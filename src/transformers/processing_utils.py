@@ -2554,6 +2554,11 @@ class ProcessorMixin(PushToHubMixin):
             else:
                 return_tensors = None
 
+            # Audio can also come in `processor_kwargs`, like images below, for templates that place it from other
+            # variables (loaded at the sampling rate of the audio processor)
+            if audio := processor_kwargs.pop("audio", None):
+                batch_audios = list(audio)
+
             # Audio was loaded/resampled by us above, so let the audio processor know at which rate.
             # (we additionally preserve the location of the kwarg in the nested structure kwargs -> processor -> audio)
             if batch_audios:
