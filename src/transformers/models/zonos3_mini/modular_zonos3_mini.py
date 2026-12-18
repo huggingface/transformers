@@ -275,19 +275,8 @@ class Zonos3MiniOutputWithPast(MoeCausalLMOutputWithPast):
 
 
 class Zonos3MiniSpeakerEncoderAttention(Wav2Vec2Attention):
-    def __init__(
-        self,
-        embed_dim: int,
-        num_heads: int,
-        dropout: float = 0.0,
-        is_decoder: bool = False,
-        bias: bool = True,
-        is_causal: bool = False,
-        config: Zonos3MiniSpeakerEncoderConfig | None = None,
-    ):
-        super().__init__(embed_dim, num_heads, dropout, is_decoder, bias, is_causal, config)
-        # the eager attention of this file is the language model's grouped-query one
-        self.num_key_value_groups = 1
+    # the eager attention of this file is the language model's grouped-query one
+    num_key_value_groups = 1
 
 
 class Zonos3MiniSpeakerEncoderSoftMoeBlock(nn.Module):
@@ -825,7 +814,8 @@ class Zonos3MiniSpeakerEncoderModel(Zonos3MiniSpeakerEncoderPreTrainedModel):
         # The backbone has no padding mask and its time-strided blocks repeat frames back to the input length, so a
         # padded batch would not be exact: each clip runs alone on its valid frames.
         speaker_embeddings = []
-        for features, length in zip(input_features, input_features_mask.sum(-1).tolist()):
+        # host-side lengths: each clip is sliced to its own number of frames
+        for features, length in zip(input_features, input_features_mask.sum(-1).tolist()):  # trf-ignore: TRF056
             # bounds for `torch.export`, which sees `length` as an unknown integer
             torch._check(length > 2)
             torch._check(length <= features.shape[0])

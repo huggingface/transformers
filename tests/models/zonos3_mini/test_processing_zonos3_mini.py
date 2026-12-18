@@ -64,6 +64,8 @@ def prompt(text: str, voice: bool = False) -> str:
 @require_torchaudio
 class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = Zonos3MiniProcessor
+    # a 1 s clip is 60 frames of the tiny ZAC-1 below, one audio token each: its prompt is 79 tokens
+    audio_unstructured_max_length = 100
 
     # TODO: at release, "Zyphra/ZONOS3-Mini-transformers" without a revision, and no `audio_tokenizer=` (codec lines)
     checkpoint = "Zyphra/ZONOS3-Mini-transformers"
@@ -99,19 +101,8 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             encoding="utf-8",
         ) as f:
             processor_dict = json.load(f)
-        # keys the checkpoint's file keeps: `from_pretrained` drops them, the processor does not take them
-        for key in (
-            "processor_class",
-            "feature_extractor",
-            "codec_feature_extractor",
-            "audio_token_id",
-            "audio_eos_token_id",
-            "audio_pad_token_id",
-            "codebook_size",
-            "text_pad_token_id",
-            "languages",
-            "markup_tags",
-        ):
+        # the class and the feature extractors, not processor kwargs
+        for key in ("processor_class", "feature_extractor", "codec_feature_extractor"):
             processor_dict.pop(key)
         with open(
             hf_hub_download(cls.checkpoint, "chat_template.jinja", revision=cls.revision),
@@ -147,14 +138,12 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             self.enterContext(mock.patch.object(Zonos3MiniProcessor, "text_normalization", False))
         if self._testMethodName.startswith("test_apply_chat_template_audio_"):
             self.skipTest(reason="chat template takes one `user` turn: common conversation has several")
-        if self._testMethodName in (
-            "test_structured_kwargs_nested_from_dict_2_audio",
-            "test_unstructured_kwargs_2_audio",
-            "test_unstructured_kwargs_batched_2_audio",
-        ):
-            self.skipTest(reason="prompt with a clip is longer than the common `max_length`: text is not truncated")
-        if self._testMethodName in ("test_processor_with_multiple_inputs", "test_chat_template_audio_sampling_rate"):
+        if self._testMethodName == "test_processor_with_multiple_inputs":
             self.skipTest(reason="clip encoded into `audio_input_ids` frames: no feature tensor")
+        if self._testMethodName == "test_chat_template_audio_sampling_rate":
+            self.skipTest(
+                reason="clips load at the codec feature extractor's rate, not `feature_extractor`'s (speaker)"
+            )
 
     def test_processor_from_and_save_pretrained_as_nested_dict(self):
         """Overridden: codec feature extractor has no auto class, checked through the reloaded processor."""
@@ -486,7 +475,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         codes and as speaker embedding. The original's rows hold `num_codebooks` audio columns and a text column, padded
         where a row has no audio or no text: `_rows` builds them from the tokens and the frames.
 
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/reproducer_prompt.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_prompt.py
         """
         with open(FIXTURES_PATH, encoding="utf-8") as f:
             expected = json.load(f)["prompt"]

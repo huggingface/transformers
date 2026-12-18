@@ -387,9 +387,12 @@ def convert(hf_repo_dir: str, output_dir: str, audio_tokenizer_dir: str, audio_t
     model.save_pretrained(output_dir)
 
     tokenizer = convert_tokenizer(hf_repo_dir, output_dir, lm["condition_names"], lm["condition_bucket_counts"])
-    audio_tokenizer = ZacModel.from_pretrained(audio_tokenizer_dir)
-    # what the processor's `processor_config.json` points to
-    audio_tokenizer.name_or_path = audio_tokenizer_repo
+    # `processor_config.json` gets an `audio_tokenizer` entry only with `audio_tokenizer_repo`: `from_pretrained` always
+    # loads that entry (from the repo's default revision), even when `audio_tokenizer=` is passed
+    audio_tokenizer = None
+    if audio_tokenizer_repo is not None:
+        audio_tokenizer = ZacModel.from_pretrained(audio_tokenizer_dir)
+        audio_tokenizer.name_or_path = audio_tokenizer_repo
     processor = Zonos3MiniProcessor(
         Zonos3MiniFeatureExtractor(
             sampling_rate=release["sampling_rate"],
@@ -443,8 +446,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--audio_tokenizer_repo",
-        default=AUDIO_TOKENIZER_REPO,
-        help="Hub repo of the audio tokenizer the saved processor points to.",
+        default=None,
+        help=(
+            "Hub repo of the audio tokenizer the saved processor points to, loadable at its default revision. Without "
+            "it the processor config has no audio tokenizer: pass `audio_tokenizer=` to `from_pretrained`."
+        ),
     )
     parser.add_argument(
         "--push_to_hub", default=None, help="Optional Hub repo id to open pull requests on with the converted files."

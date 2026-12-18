@@ -167,7 +167,6 @@ class Zonos3MiniForConditionalGenerationTest(ModelTesterMixin, GenerationTesterM
             "test_beam_search_generate_dict_outputs_use_cache",
             "test_model_parallel_beam_search",
             "test_prompt_lookup_decoding_matches_greedy_search",
-            "test_prompt_lookup_decoding_stops_at_eos",
         ):
             self.skipTest(reason="greedy search and sampling only")
 
@@ -566,16 +565,16 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     """
     goldens (`tests/fixtures/zonos3_mini/expected_results.json`): remote code of Zyphra/ZONOS3-Mini-hf@e39d30d, float32,
     CUDA (CPU: sampled case, speaker embedding)
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/@ced6267186
+        reproducers: https://huggingface.co/datasets/eustlb/transformers-reproducers/tree/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini
 
     Goldens hold the original's rows (`num_codebooks` audio columns + 1 text column): `_rows` / `_generated_rows` build them.
     `dtype=torch.float32`: original runs float32, checkpoint is bfloat16 (bf16 drift up to 0.31 on logits).
     `use_kernels=False`: Hub gated-norm kernel moves float32 logits by 0.02.
-
-    TODO: goldens from a DGX A100, not the CI A10G: run reproduce / measure / confirm on the A10G
+    Goldens made on the CI A10G (HF Jobs, transformers CI image).
     """
 
-    # DGX A100 vs goldens: 1.8e-5 logits (max 13.3), 2.1e-6 speaker embedding, 1.8e-7 waveform (CPU)
+    # Vs goldens: 1.8e-5 logits (max 13.3), 2.0e-6 speaker embedding, 1.7e-7 waveform (CPU) on the CI A10G;
+    # 2.0e-5, 2.0e-6, 1.7e-7 on an A100
     RTOL = 0
     LOGITS_ATOL = 5e-5
     SPEAKER_EMBEDDING_ATOL = 5e-6
@@ -654,7 +653,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         """
         Last-position logits of the reference-codes prompt (its tokens: `test_prompt_rows_match_reference`).
 
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/reproducer_logits.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_logits.py
         """
         expected = self.expected["logits"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
@@ -682,7 +681,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         Sampled speech with the release's defaults until it stops by itself, then decoded. On CPU: the original draws
         from a CPU generator seeded with 0, which only the global RNG on CPU reproduces.
 
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/reproducer_generate.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_generate.py
         """
         expected = self.expected["generate"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
@@ -718,7 +717,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         Two prompts of different lengths as one left-padded batch: each item's prompt, last-position logits and greedy
         frames (until the item stops by itself) match the original run on that prompt alone (top-k 1).
 
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/reproducer_batch.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_batch.py
         """
         expected = self.expected["batch"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
@@ -757,7 +756,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         Speaker embedding of a 5 s clip (`embed_speaker` of the original, on CPU). The speaker encoder is float32 in
         the bfloat16 checkpoint: no `dtype=`.
 
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/reproducer_speaker_embedding.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_speaker_embedding.py
         """
         expected = self.expected["speaker_embedding"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
@@ -787,7 +786,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         Speaker guidance (`guidance_scale=1.5`): the prompt, the prompt without its voice and conditions, and the
         greedy frames (until the item stops by itself) match the original's speaker CFG (top-k 1).
 
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/reproducer_guidance.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_guidance.py
         """
         expected = self.expected["guidance"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
@@ -827,7 +826,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         Embedding mode (`speaker_embeddings`): the prompt with its speaker token and the last-position logits match the
         original conditioned on the voice's speaker embedding.
 
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/reproducer_embedding.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_embedding.py
         """
         expected = self.expected["embedding"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
@@ -857,7 +856,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         A speaking rate and a loudness as values (bucketed with the checkpoint's edges): the prompt, its
         condition tokens and the last-position logits match the original.
 
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/reproducer_conditions.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_conditions.py
         """
         expected = self.expected["conditions"]
         model = Zonos3MiniForConditionalGeneration.from_pretrained(
@@ -896,7 +895,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         A voice clip in reference mode: the processor's audio tokenizer encodes it into the same reference prefix as the
         original ZAC-1 encoder, and the prompt matches the original's.
 
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/reproducer_voice_clip.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_voice_clip.py
         """
         expected = self.expected["voice_clip"]
 
@@ -917,7 +916,7 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         The text normalization (`language="en"`) reads a date, a price and a number as the original does, and the
         prompt matches.
 
-        staging: eustlb/transformers-reproducers-staging/zonos3_mini/reproducer_text_normalization.py@ced6267186
+        reproducer: https://huggingface.co/datasets/eustlb/transformers-reproducers/blob/c94adf483ef89bbea30d6921f429b42dbc5d55e8/zonos3_mini/reproducer_text_normalization.py
         """
         expected = self.expected["text_normalization"]
 

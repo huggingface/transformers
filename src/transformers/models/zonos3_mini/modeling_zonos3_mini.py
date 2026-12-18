@@ -113,6 +113,9 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
 class Zonos3MiniSpeakerEncoderAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
 
+    # the eager attention of this file is the language model's grouped-query one
+    num_key_value_groups = 1
+
     def __init__(
         self,
         embed_dim: int,
@@ -143,8 +146,6 @@ class Zonos3MiniSpeakerEncoderAttention(nn.Module):
         self.v_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
         self.q_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
         self.out_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
-        # the eager attention of this file is the language model's grouped-query one
-        self.num_key_value_groups = 1
 
     def forward(
         self,
@@ -1477,7 +1478,8 @@ class Zonos3MiniSpeakerEncoderModel(Zonos3MiniSpeakerEncoderPreTrainedModel):
         # The backbone has no padding mask and its time-strided blocks repeat frames back to the input length, so a
         # padded batch would not be exact: each clip runs alone on its valid frames.
         speaker_embeddings = []
-        for features, length in zip(input_features, input_features_mask.sum(-1).tolist()):
+        # host-side lengths: each clip is sliced to its own number of frames
+        for features, length in zip(input_features, input_features_mask.sum(-1).tolist()):  # trf-ignore: TRF056
             # bounds for `torch.export`, which sees `length` as an unknown integer
             torch._check(length > 2)
             torch._check(length <= features.shape[0])
