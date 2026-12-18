@@ -1750,9 +1750,9 @@ class GenerationMixin(ContinuousMixin):
                             "stopping criteria" if isinstance(custom, StoppingCriteria) else "logits processor"
                         )
                         logger.warning_once(
-                            f"A custom {object_type} of type {type(custom)} has been passed to `.generate()`, but it "
-                            f"was also created in `.generate()`, given its parameterization. The custom {type(custom)} "
-                            f"will take precedence. Please check the docstring of {type(custom)} to see related "
+                            f"A custom {object_type} of type {type(custom).__name__} has been passed to `.generate()`, but it "
+                            f"was also created in `.generate()`, given its parameterization. The custom {type(custom).__name__} "
+                            f"will take precedence. Please check the docstring of {type(custom).__name__} to see related "
                             "`.generate()` flags."
                         )
                     final_list.append(custom)
