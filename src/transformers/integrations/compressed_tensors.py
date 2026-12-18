@@ -385,7 +385,7 @@ class CompressedTensorsFP8BlockLinear(nn.Linear):
 def replace_with_compressed_tensors_fp8_linear(
     model, targets=None, ignore=None, modules_to_not_convert=None, linear_cls=CompressedTensorsFP8Linear
 ):
-    """Replace nn.Linear modules with CompressedTensorsFP8Linear for compressed-tensors FP8 loading.
+    """Replace matching nn.Linear modules with the requested compressed-tensors linear class.
 
     Quantization may only cover part of the model: `targets` / `ignore` are the
     compressed-tensors patterns (class names or `re:` regexes) from the config — only
@@ -393,7 +393,8 @@ def replace_with_compressed_tensors_fp8_linear(
     `modules_to_not_convert` holds additional transformers-side exclusions
     (e.g. `_keep_in_fp32_modules`). `linear_cls` is the replacement class:
     `CompressedTensorsFP8Linear` (channel / tensor strategy), `CompressedTensorsFP8BlockLinear`
-    (block strategy), `CompressedTensorsMXFP8Linear` (MXFP8) or `CompressedTensorsNVFP4Linear` (NVFP4).
+    (block strategy), `CompressedTensorsMXFP8Linear` (MXFP8), `CompressedTensorsMXFP4Linear` (MXFP4)
+    or `CompressedTensorsNVFP4Linear` (NVFP4).
     """
     from compressed_tensors.utils.match import match_named_modules
 
@@ -425,15 +426,35 @@ def replace_with_compressed_tensors_fp8_linear(
 
     if not replaced_names:
         logger.warning(
-            "You are loading your model using compressed-tensors FP8 but no linear modules were found. "
+            f"No linear modules were found to replace with {linear_cls.__name__}. "
             "Please double check your model architecture."
         )
     return replaced_names
 
 
-# Midpoints between consecutive E2M1 magnitudes, used for round-to-nearest.
-_E2M1_BOUNDARIES = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 _MX_BLOCK_SIZE = 32
+
+
+def _pack_e2m1(x: torch.Tensor) -> torch.Tensor:
+    """Round to nearest even and pack two signed E2M1 codes per byte, low nibble first."""
+    magnitude = x.abs().clamp(max=6.0)
+    # E2M1 spacing is 0.5 up to 2, 1 up to 4, then 2. Each interval starts on an even code.
+    codes = torch.where(magnitude < 2, (magnitude * 2).round(), magnitude.round() + 2)
+    codes = torch.where(magnitude > 4, (magnitude / 2).round() + 4, codes).to(torch.uint8)
+    codes = (codes | ((x < 0).to(torch.uint8) << 3)).flatten(-2)
+    return codes[..., 0::2] | (codes[..., 1::2] << 4)
+
+
+def _quantize_mx_blocks(x: torch.Tensor, offset: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize 32-element blocks and return their biased E8M0 exponents."""
+    blocks = x.to(torch.float32).unflatten(-1, (-1, _MX_BLOCK_SIZE))
+    amax = blocks.abs().amax(dim=-1, keepdim=True)
+    # Match compressed-tensors' round_to_power_2: add half a one-bit mantissa ULP before
+    # extracting the biased float32 exponent. This carries into the exponent at 1.75 * 2**e.
+    biased = ((amax.view(torch.int32) + (1 << 21)) >> 23) - offset
+    biased = torch.where(amax > 0, biased.clamp(0, 254), 127)
+    scaled = blocks / torch.exp2((biased - 127).float())
+    return scaled, biased.squeeze(-1).to(torch.uint8)
 
 
 def has_mxfp4_kernel() -> bool:
@@ -452,18 +473,8 @@ def quantize_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         Tuple of (packed, scale): uint8 tensor of shape (M, K // 2) with two E2M1 values per
         byte (low nibble first) and uint8 E8M0 exponents of shape (M, K // 32).
     """
-    blocks = x.to(torch.float32).unflatten(-1, (-1, _MX_BLOCK_SIZE))
-    amax = blocks.abs().amax(dim=-1, keepdim=True)
-    # Shared exponent: floor(log2(amax)) - emax(E2M1)=2, clamped to the E8M0 range.
-    exponent = torch.floor(torch.log2(torch.where(amax > 0, amax, torch.ones_like(amax)))) - 2
-    exponent = exponent.clamp(-127, 127)
-    scaled = blocks / torch.exp2(exponent)
-    boundaries = torch.tensor(_E2M1_BOUNDARIES, dtype=torch.float32, device=x.device)
-    codes = torch.bucketize(scaled.abs().clamp(max=6.0), boundaries).to(torch.uint8)
-    codes = (codes | ((scaled < 0).to(torch.uint8) << 3)).flatten(-2)
-    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
-    scale = (exponent.squeeze(-1) + 127).to(torch.uint8)
-    return packed, scale
+    scaled, scale = _quantize_mx_blocks(x, offset=2)
+    return _pack_e2m1(scaled), scale
 
 
 class CompressedTensorsMXFP4Linear(nn.Module):
@@ -487,7 +498,6 @@ class CompressedTensorsMXFP4Linear(nn.Module):
         self.weight_scale = nn.Parameter(
             torch.empty(out_features, in_features // _MX_BLOCK_SIZE, dtype=torch.uint8), requires_grad=False
         )
-        self.weight_shape = nn.Parameter(torch.tensor([out_features, in_features]), requires_grad=False)
         if has_bias:
             self.bias = nn.Parameter(torch.empty(out_features))
         else:
@@ -510,32 +520,6 @@ class CompressedTensorsMXFP4Linear(nn.Module):
         return output.reshape(output_shape)
 
 
-def replace_with_compressed_tensors_mxfp4_linear(model, targets, ignore=None, modules_to_not_convert=None):
-    """Replace the nn.Linear modules matching `targets` (minus `ignore`) with `CompressedTensorsMXFP4Linear`."""
-    from compressed_tensors.utils.match import match_named_modules
-
-    from ..quantizers.quantizers_utils import should_convert_module
-
-    replaced_names = []
-    for module_name, module in list(match_named_modules(model, targets, ignore=ignore)):
-        if not isinstance(module, nn.Linear) or not should_convert_module(module_name, modules_to_not_convert):
-            continue
-        new_module = CompressedTensorsMXFP4Linear(
-            in_features=module.in_features,
-            out_features=module.out_features,
-            has_bias=module.bias is not None,
-        )
-        model.set_submodule(module_name, new_module)
-        replaced_names.append(module_name)
-
-    if not replaced_names:
-        logger.warning(
-            "You are loading your model using compressed-tensors MXFP4 but no linear modules were found. "
-            "Please double check your model architecture."
-        )
-    return replaced_names
-
-
 def has_mxfp8_kernel() -> bool:
     """Whether `torch.nn.functional.scaled_mm` can run an MXFP8 x MXFP8 GEMM with unswizzled E8M0 block scales.
     Only Intel XPU is supported."""
@@ -548,13 +532,8 @@ def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     Returns:
         Tuple of (x_fp8, scale): float8_e4m3fn tensor of shape (M, K) and uint8 E8M0 exponents of shape (M, K // 32).
     """
-    blocks = x.to(torch.float32).unflatten(-1, (-1, _MX_BLOCK_SIZE))
-    amax = blocks.abs().amax(dim=-1, keepdim=True)
-    # Shared exponent: floor(log2(amax)) - emax(E4M3)=8, clamped to the E8M0 range.
-    exponent = torch.floor(torch.log2(torch.where(amax > 0, amax, torch.ones_like(amax)))) - 8
-    exponent = exponent.clamp(-127, 127)
-    x_fp8 = torch.clamp(blocks / torch.exp2(exponent), min=_FP8_MIN, max=_FP8_MAX).flatten(-2).to(_FP8_DTYPE)
-    scale = (exponent.squeeze(-1) + 127).to(torch.uint8)
+    scaled, scale = _quantize_mx_blocks(x, offset=8)
+    x_fp8 = scaled.clamp(min=_FP8_MIN, max=_FP8_MAX).flatten(-2).to(_FP8_DTYPE)
     return x_fp8, scale
 
 
@@ -626,11 +605,7 @@ def quantize_nvfp4(x: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.T
     scale = (amax * (global_scale / 6.0)).clamp(max=_FP8_MAX).to(_FP8_DTYPE)
     decode_scale = scale.to(torch.float32) / global_scale
     scaled = torch.where(decode_scale > 0, blocks / decode_scale, torch.zeros_like(blocks))
-    boundaries = torch.tensor(_E2M1_BOUNDARIES, dtype=torch.float32, device=x.device)
-    codes = torch.bucketize(scaled.abs().clamp(max=6.0), boundaries).to(torch.uint8)
-    codes = (codes | ((scaled < 0).to(torch.uint8) << 3)).flatten(-2)
-    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
-    return packed, scale.squeeze(-1)
+    return _pack_e2m1(scaled), scale.squeeze(-1)
 
 
 class CompressedTensorsNVFP4Linear(nn.Module):

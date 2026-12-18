@@ -2,6 +2,7 @@ import gc
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from transformers import (
     AutoModelForCausalLM,
@@ -380,6 +381,40 @@ class CompressedTensorsTest(unittest.TestCase):
         # smoke model: perplexity only needs to stay in the same ballpark as the dense model (~1255)
         self.assertLessEqual(torch.exp(outputs.loss), 5000.0)
 
+    def test_fp4_rounding_and_packing(self):
+        from transformers.integrations.compressed_tensors import quantize_mxfp4, quantize_nvfp4
+
+        # Both scales are one. Each pair of E2M1 codes is packed low nibble first, with ties to even.
+        x = torch.tensor([[0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -6.0] + [0.0] * 24])
+        expected = torch.tensor([[0x20, 0x42, 0x64, 0xF6] + [0] * 12], dtype=torch.uint8)
+        torch.testing.assert_close(quantize_mxfp4(x)[0], expected)
+        torch.testing.assert_close(quantize_nvfp4(x, torch.ones(1))[0], expected)
+
+    def test_mx_shared_exponent(self):
+        from transformers.integrations.compressed_tensors import quantize_mxfp4, quantize_mxfp8
+
+        # compressed-tensors rounds the shared power of two up at 1.75 * 2**e.
+        x = torch.tensor([[6.75, 7.0, 7.5, 8.0, 0.0]]).repeat_interleave(32, dim=1)
+        for quantize, offset in ((quantize_mxfp4, 2), (quantize_mxfp8, 8)):
+            values, scales = quantize(x)
+            expected = torch.tensor([[2, 3, 3, 3]], dtype=torch.uint8) + (127 - offset)
+            torch.testing.assert_close(scales[:, :4], expected)
+            zero_block = values.view(torch.uint8).unflatten(-1, (5, -1))[:, -1]
+            self.assertFalse(zero_block.any())
+
+    def test_fp8_block_kernel_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            _save_tiny_quantized_llama("FP8_BLOCK", tmp_dir)
+            with (
+                patch("torch.xpu.is_available", return_value=True),
+                patch("transformers.integrations.compressed_tensors.has_fp8_block_kernel", return_value=False),
+            ):
+                model = AutoModelForCausalLM.from_pretrained(
+                    tmp_dir, device_map="cpu", quantization_config=self.optimized
+                )
+        self.assertTrue(model.hf_quantizer.is_trainable)
+        self.assertFalse(model.hf_quantizer.get_weight_conversions())
+
     def _test_optimized_inference(self, preset, linear_cls_name, hardware_check_name, min_cosine_similarity):
         """With `use_optimized_inference=True`, the linear layers of a checkpoint quantized with `preset` are
         replaced with `linear_cls_name` and the model stays close to the dequantized one."""
@@ -391,9 +426,15 @@ class CompressedTensorsTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             input_ids = _save_tiny_quantized_llama(preset, tmp_dir).to(torch_device)
-            model = AutoModelForCausalLM.from_pretrained(
-                tmp_dir, device_map=torch_device, dtype=torch.float32, quantization_config=self.optimized
+            model, loading_info = AutoModelForCausalLM.from_pretrained(
+                tmp_dir,
+                device_map=torch_device,
+                dtype=torch.float32,
+                quantization_config=self.optimized,
+                output_loading_info=True,
             )
+            self.assertFalse(loading_info["missing_keys"])
+            self.assertFalse(loading_info["unexpected_keys"])
             dequantized_model = AutoModelForCausalLM.from_pretrained(
                 tmp_dir,
                 device_map=torch_device,

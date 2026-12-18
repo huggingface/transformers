@@ -57,39 +57,6 @@ def _has_fp8_block_kernel_scheme(scheme) -> bool:
     )
 
 
-def _is_mxfp8_scheme(scheme, default_format=None) -> bool:
-    """Whether a compressed-tensors scheme is W8A8 MXFP8 (the only MXFP8 variant with a matmul kernel)."""
-    activations = scheme.input_activations
-    return (
-        (scheme.format or default_format) == "mxfp8-quantized"
-        and activations is not None
-        and activations.type == "float"
-        and activations.num_bits == 8
-    )
-
-
-def _is_mxfp4_scheme(scheme, default_format=None) -> bool:
-    """Whether a compressed-tensors scheme is W4A4 MXFP4 (the only MXFP4 variant with a matmul kernel)."""
-    activations = scheme.input_activations
-    return (
-        (scheme.format or default_format) == "mxfp4-pack-quantized"
-        and activations is not None
-        and activations.type == "float"
-        and activations.num_bits == 4
-    )
-
-
-def _is_nvfp4_scheme(scheme, default_format=None) -> bool:
-    """Whether a compressed-tensors scheme is W4A4 NVFP4 (the only NVFP4 variant with a matmul kernel)."""
-    activations = scheme.input_activations
-    return (
-        (scheme.format or default_format) == "nvfp4-pack-quantized"
-        and activations is not None
-        and activations.type == "float"
-        and activations.num_bits == 4
-    )
-
-
 class CompressedTensorsHfQuantizer(HfQuantizer):
     """
     Quantizer for the compressed_tensors package. Loads and restores models to
@@ -189,20 +156,22 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
             return
         from compressed_tensors.quantization import apply_quantization_config
 
-        ct_config = deepcopy(self.compressor.quantization_config)
-        if self.use_fp8_kernel:
-            from ..integrations.compressed_tensors import (
-                CompressedTensorsFP8BlockLinear,
-                CompressedTensorsFP8Linear,
-                has_fp8_block_kernel,
-                replace_with_compressed_tensors_fp8_linear,
-            )
+        from ..integrations.compressed_tensors import (
+            CompressedTensorsFP8BlockLinear,
+            CompressedTensorsFP8Linear,
+            CompressedTensorsMXFP4Linear,
+            CompressedTensorsMXFP8Linear,
+            CompressedTensorsNVFP4Linear,
+            has_fp8_block_kernel,
+            replace_with_compressed_tensors_fp8_linear,
+        )
 
+        ct_config = deepcopy(self.compressor.quantization_config)
+        replacements = {}
+        if self.use_fp8_kernel:
             # Quantization may only target a subset of the layers: each config group scopes
             # its scheme with `targets` (class names or `re:` regexes) minus `ignore`.
-            fp8_groups = {
-                name: group for name, group in ct_config.config_groups.items() if _is_fp8_scheme(group)
-            }
+            fp8_groups = {name: group for name, group in ct_config.config_groups.items() if _is_fp8_scheme(group)}
             block_groups = {name: group for name, group in fp8_groups.items() if _is_fp8_block_scheme(group)}
             if block_groups and not (
                 has_fp8_block_kernel() and all(_has_fp8_block_kernel_scheme(group) for group in block_groups.values())
@@ -215,84 +184,30 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 )
                 fp8_groups = {name: group for name, group in fp8_groups.items() if name not in block_groups}
                 block_groups = {}
-            ct_config.config_groups = {
-                name: group for name, group in ct_config.config_groups.items() if name not in fp8_groups
-            }
-            self.modules_to_not_convert = self.get_modules_to_not_convert(model, None, model._keep_in_fp32_modules)
-            rowwise_groups = {name: group for name, group in fp8_groups.items() if name not in block_groups}
-            for groups, linear_cls in (
-                (rowwise_groups, CompressedTensorsFP8Linear),
-                (block_groups, CompressedTensorsFP8BlockLinear),
-            ):
-                if groups:
-                    replace_with_compressed_tensors_fp8_linear(
-                        model,
-                        targets=[target for group in groups.values() for target in group.targets],
-                        ignore=ct_config.ignore,
-                        modules_to_not_convert=self.modules_to_not_convert,
-                        linear_cls=linear_cls,
-                    )
-        if self.use_mxfp8_kernel:
-            from ..integrations.compressed_tensors import (
-                CompressedTensorsMXFP8Linear,
-                replace_with_compressed_tensors_fp8_linear,
-            )
+            self.use_fp8_kernel = bool(fp8_groups)
+            for name in fp8_groups:
+                linear_cls = CompressedTensorsFP8BlockLinear if name in block_groups else CompressedTensorsFP8Linear
+                replacements.setdefault(linear_cls, []).append(name)
 
-            mxfp8_groups = {
-                name: group
-                for name, group in ct_config.config_groups.items()
-                if _is_mxfp8_scheme(group, ct_config.format)
-            }
-            ct_config.config_groups = {
-                name: group for name, group in ct_config.config_groups.items() if name not in mxfp8_groups
-            }
+        for enabled, format_name, bits, linear_cls in (
+            (self.use_mxfp8_kernel, "mxfp8-quantized", 8, CompressedTensorsMXFP8Linear),
+            (self.use_nvfp4_kernel, "nvfp4-pack-quantized", 4, CompressedTensorsNVFP4Linear),
+            (self.use_mxfp4_kernel, "mxfp4-pack-quantized", 4, CompressedTensorsMXFP4Linear),
+        ):
+            if enabled:
+                replacements[linear_cls] = self.quantization_config.get_float_activation_groups(format_name, bits)
+
+        if replacements:
             self.modules_to_not_convert = self.get_modules_to_not_convert(model, None, model._keep_in_fp32_modules)
+        for linear_cls, names in replacements.items():
+            # Only the groups not handled by a kernel go through apply_quantization_config below.
+            groups = [ct_config.config_groups.pop(name) for name in names]
             replace_with_compressed_tensors_fp8_linear(
                 model,
-                targets=[target for group in mxfp8_groups.values() for target in group.targets],
+                targets=[target for group in groups for target in group.targets],
                 ignore=ct_config.ignore,
                 modules_to_not_convert=self.modules_to_not_convert,
-                linear_cls=CompressedTensorsMXFP8Linear,
-            )
-        if self.use_nvfp4_kernel:
-            from ..integrations.compressed_tensors import (
-                CompressedTensorsNVFP4Linear,
-                replace_with_compressed_tensors_fp8_linear,
-            )
-
-            nvfp4_groups = {
-                name: group
-                for name, group in ct_config.config_groups.items()
-                if _is_nvfp4_scheme(group, ct_config.format)
-            }
-            ct_config.config_groups = {
-                name: group for name, group in ct_config.config_groups.items() if name not in nvfp4_groups
-            }
-            self.modules_to_not_convert = self.get_modules_to_not_convert(model, None, model._keep_in_fp32_modules)
-            replace_with_compressed_tensors_fp8_linear(
-                model,
-                targets=[target for group in nvfp4_groups.values() for target in group.targets],
-                ignore=ct_config.ignore,
-                modules_to_not_convert=self.modules_to_not_convert,
-                linear_cls=CompressedTensorsNVFP4Linear,
-            )
-        if self.use_mxfp4_kernel:
-            from ..integrations.compressed_tensors import replace_with_compressed_tensors_mxfp4_linear
-
-            mxfp4_groups = {
-                name: group
-                for name, group in ct_config.config_groups.items()
-                if _is_mxfp4_scheme(group, ct_config.format)
-            }
-            ct_config.config_groups = {
-                name: group for name, group in ct_config.config_groups.items() if name not in mxfp4_groups
-            }
-            self.modules_to_not_convert = self.get_modules_to_not_convert(model, None, model._keep_in_fp32_modules)
-            replace_with_compressed_tensors_mxfp4_linear(
-                model,
-                targets=[target for group in mxfp4_groups.values() for target in group.targets],
-                ignore=ct_config.ignore,
-                modules_to_not_convert=self.modules_to_not_convert,
+                linear_cls=linear_cls,
             )
 
         apply_quantization_config(model, ct_config, run_compressed=False)
