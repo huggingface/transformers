@@ -107,6 +107,7 @@ from .logits_process import (
     TopPLogitsWarper,
     TypicalLogitsWarper,
     UnbatchedClassifierFreeGuidanceLogitsProcessor,
+    best_effort_equal,
 )
 from .stopping_criteria import (
     ConfidenceCriteria,
@@ -1745,7 +1746,7 @@ class GenerationMixin(ContinuousMixin):
             for custom in custom_list:
                 if type(custom) is type(default):
                     # Only warn if the two instances are actually different
-                    if vars(custom) != vars(default):
+                    if not best_effort_equal(custom, default):
                         object_type = (
                             "stopping criteria" if isinstance(custom, StoppingCriteria) else "logits processor"
                         )
