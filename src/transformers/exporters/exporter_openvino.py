@@ -50,6 +50,7 @@ from typing import Any
 
 from ..utils import logging
 from ..utils.import_utils import is_openvino_available, is_openvino_greater_or_equal, is_torch_available
+from . import exporter_dynamo
 from .configs import ExportFormat, OpenVINOConfig
 from .exporter_dynamo import DynamoExporter, is_cache_object
 from .metadata import ExportMetadata, record_output_structure
@@ -63,6 +64,7 @@ from .utils import (
     get_leaf_tensors,
     module_device,
     module_dtype,
+    patch_attribute,
     patch_model_outputs,
     quantize_converted_model,
     register_fx_node_fix,
@@ -132,6 +134,9 @@ class OpenVINOExporter(DynamoExporter):
         # From here on the inputs match the graph's dtypes: calibration and the state folding read them too.
         with (
             apply_patches("openvino"),
+            patch_attribute(exporter_dynamo, "_BOUND_SLIDING_WINDOW_CACHES", lambda _: False)
+            if config.stateful
+            else contextlib.nullcontext(),
             patch_16bit_model(model, sample_inputs) as sample_inputs,
             patch_model_outputs(model) as (inputs_names, outputs_names, traced_outputs),
         ):
