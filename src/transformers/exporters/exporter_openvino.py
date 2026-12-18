@@ -263,16 +263,12 @@ def _use_numpy_broadcasts(ov_model: openvino.Model, keep_kv_cache_broadcasts: bo
 
 
 def _is_repeat_kv_broadcast(node) -> bool:
-    """Whether `node` is `repeat_kv`'s `Unsqueeze -> Broadcast -> Reshape` feeding only SDPAs, on a cache `Concat`
-    returned as is (the cache update the plugin fuses)."""
+    """Whether `node` is `repeat_kv`'s `Unsqueeze -> Broadcast -> Reshape` on a cache `Concat`, feeding only SDPAs."""
     consumers = node.output(0).get_target_inputs()
     unsqueeze = node.input_value(0).get_node()
     if unsqueeze.get_type_name() != "Unsqueeze" or len(consumers) != 1:
         return False
-    concat = unsqueeze.input_value(0).get_node()
-    if concat.get_type_name() != "Concat" or not any(
-        target.get_node().get_type_name() == "Result" for target in concat.output(0).get_target_inputs()
-    ):
+    if unsqueeze.input_value(0).get_node().get_type_name() != "Concat":
         return False
     reshape = next(iter(consumers)).get_node()
     return reshape.get_type_name() == "Reshape" and all(
