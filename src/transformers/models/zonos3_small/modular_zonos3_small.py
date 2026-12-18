@@ -173,8 +173,8 @@ class Zonos3SmallConfig(Zonos3MiniConfig):
             )
 
 
-@dataclass
 @auto_docstring
+@dataclass
 class Zonos3SmallOutputWithPast(MoeCausalLMOutputWithPast):
     r"""
     loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` or `audio_labels` is provided):

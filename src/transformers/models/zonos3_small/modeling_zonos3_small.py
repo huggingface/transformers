@@ -50,8 +50,8 @@ from .configuration_zonos3_small import Zonos3SmallConfig
 from .generation_zonos3_small import Zonos3SmallGenerationMixin
 
 
-@dataclass
 @auto_docstring
+@dataclass
 class Zonos3SmallOutputWithPast(MoeCausalLMOutputWithPast):
     r"""
     loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` or `audio_labels` is provided):

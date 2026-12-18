@@ -481,8 +481,8 @@ class Zonos3SmallProcessor(ProcessorMixin):
             sampling_rate (`int`, *optional*):
                 Sampling rate of the waveforms, the audio tokenizer's by default.
         """
-        requires_backends(self, ["soundfile"])
         sampling_rate = self.audio_tokenizer.config.sampling_rate if sampling_rate is None else sampling_rate
+        requires_backends(self, ["soundfile"])
         audio = make_list_of_audio(audio)
         saving_path = [saving_path] if isinstance(saving_path, (str, Path)) else saving_path
         if len(audio) != len(saving_path):
