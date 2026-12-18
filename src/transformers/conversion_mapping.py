@@ -1706,6 +1706,23 @@ def _build_checkpoint_conversion_mapping():
                 operations=[MergeModulelist(dim=0)],
             ),
         ],
+        # Zyphra/ZONOS3-Mini keys: speaker encoder at the top level, attention residual queries named after the
+        # original depth router
+        "zonos3_mini": [
+            WeightRenaming(r"^speaker_encoder\.", "model.speaker_encoder."),
+            WeightRenaming(r"depth_queries", "attention_residual_queries"),
+            # Query and key projections: saved for interleaved RoPE, the model uses rotate-half
+            WeightConverter(
+                source_patterns=r"self_attn\.q_proj\.weight",
+                target_patterns="self_attn.q_proj.weight",
+                operations=[PermuteForRope()],
+            ),
+            WeightConverter(
+                source_patterns=r"self_attn\.k_proj\.weight",
+                target_patterns="self_attn.k_proj.weight",
+                operations=[PermuteForRope()],
+            ),
+        ],
         "liquid_codec": [
             # released keys: backbones under `lfm.`, STFT ends at top level, quantizer projections under `fsq.`
             WeightRenaming(source_patterns=r"^_frontend\.out\.", target_patterns="encoder.subsampler.out_proj."),

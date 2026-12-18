@@ -875,6 +875,8 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("zamba2", "Zamba2Config"),
         ("zaya", "ZayaConfig"),
         ("zoedepth", "ZoeDepthConfig"),
+        ("zonos3_mini", "Zonos3MiniConfig"),
+        ("zonos3_mini_speaker_encoder", "Zonos3MiniSpeakerEncoderConfig"),
     ]
 )
 
@@ -1209,6 +1211,7 @@ SPECIAL_MODEL_TYPE_TO_MODULE_NAME = OrderedDict(
         ("yue2_vae", "yue2_acoustic_tokenizer"),
         ("zac_decoder", "zac"),
         ("zac_encoder", "zac"),
+        ("zonos3_mini_speaker_encoder", "zonos3_mini"),
     ]
 )
 
@@ -1293,6 +1296,7 @@ FEATURE_EXTRACTOR_MAPPING_NAMES = OrderedDict(
         ("whisper", "WhisperFeatureExtractor"),
         ("xcodec2", "Xcodec2FeatureExtractor"),
         ("zac", "ZacFeatureExtractor"),
+        ("zonos3_mini", "Zonos3MiniFeatureExtractor"),
     ]
 )
 
@@ -1468,6 +1472,7 @@ PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("wav2vec2", "Wav2Vec2Processor"),
         ("wav2vec2-bert", "Wav2Vec2BertProcessor"),
         ("whisper", "WhisperProcessor"),
+        ("zonos3_mini", "Zonos3MiniProcessor"),
     ]
 )
 

@@ -1327,6 +1327,8 @@
         title: YuE2 Acoustic Tokenizer
       - local: model_doc/zac
         title: ZAC-1
+      - local: model_doc/zonos3_mini
+        title: ZONOS3-Mini
       title: Audio models
     - sections:
       - local: model_doc/pe_video
