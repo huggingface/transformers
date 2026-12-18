@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Testing suite for the PyTorch MiniCPM4 model."""
+"""Testing suite for the PyTorch MiniCPM model."""
 
 import json
 import tempfile
@@ -27,12 +27,12 @@ from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 if is_torch_available():
     import torch
 
-    from transformers import AutoTokenizer, MiniCPM4Config, MiniCPM4ForCausalLM, MiniCPM4Model, MiniCPMConfig
+    from transformers import AutoTokenizer, MiniCPMConfig, MiniCPMForCausalLM, MiniCPMModel
 
 
-class MiniCPM4ModelTester(CausalLMModelTester):
+class MiniCPMModelTester(CausalLMModelTester):
     if is_torch_available():
-        base_model_class = MiniCPM4Model
+        base_model_class = MiniCPMModel
 
     def __init__(
         self,
@@ -58,13 +58,13 @@ class MiniCPM4ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MiniCPM4ModelTest(CausalLMModelTest, unittest.TestCase):
-    model_tester_class = MiniCPM4ModelTester
+class MiniCPMModelTest(CausalLMModelTest, unittest.TestCase):
+    model_tester_class = MiniCPMModelTester
     model_split_percents = [0.5, 0.7, 0.8]
 
-    _torch_compile_train_cls = MiniCPM4ForCausalLM if is_torch_available() else None
+    _torch_compile_train_cls = MiniCPMForCausalLM if is_torch_available() else None
 
-    def test_legacy_config_identifiers_use_native_minicpm4_class(self):
+    def test_minicpm_config_loads_with_or_without_model_type(self):
         checkpoint_config = {
             "architectures": ["MiniCPMForCausalLM"],
             "auto_map": {"AutoConfig": "configuration_minicpm.MiniCPMConfig"},
@@ -84,53 +84,52 @@ class MiniCPM4ModelTest(CausalLMModelTest, unittest.TestCase):
             "scale_depth": 1.4,
             "dim_model_base": 256,
         }
-        for legacy_model_type in (None, "minicpm"):
-            with self.subTest(model_type=legacy_model_type), tempfile.TemporaryDirectory() as directory:
-                if legacy_model_type is not None:
-                    checkpoint_config["model_type"] = legacy_model_type
-                else:
-                    checkpoint_config.pop("model_type", None)
-                Path(directory, "config.json").write_text(json.dumps(checkpoint_config), encoding="utf-8")
-                if legacy_model_type is None:
+        for model_type in (None, "minicpm"):
+            with self.subTest(model_type=model_type), tempfile.TemporaryDirectory() as directory:
+                config_dict = checkpoint_config.copy()
+                if model_type is not None:
+                    config_dict["model_type"] = model_type
+                Path(directory, "config.json").write_text(json.dumps(config_dict), encoding="utf-8")
+                if model_type is None:
                     with self.assertRaisesRegex(ValueError, "contains custom code"):
                         AutoConfig.from_pretrained(directory, trust_remote_code=False)
-                    config = MiniCPM4Config.from_pretrained(directory)
+                    config = MiniCPMConfig.from_pretrained(directory)
                 else:
                     config = AutoConfig.from_pretrained(directory, trust_remote_code=False)
 
-            self.assertIsInstance(config, MiniCPM4Config)
-            self.assertEqual(config.model_type, "minicpm4")
-            self.assertTrue(config.tie_word_embeddings)
-            self.assertIsNone(config.pad_token_id)
+                self.assertIsInstance(config, MiniCPMConfig)
+                self.assertEqual(config.model_type, "minicpm")
+                self.assertEqual(config.rope_parameters["rope_type"], "longrope")
+                self.assertTrue(config.tie_word_embeddings)
+                self.assertIsNone(config.pad_token_id)
 
     @slow
-    def test_bitcpm_config_is_not_routed_to_minicpm4(self):
-        config_dict, _ = MiniCPMConfig.get_config_dict(
-            "openbmb/BitCPM4-1B",
-            revision="70d989c4972efa636e8a2211975515d188e000b0",
-        )
-        with self.assertRaisesRegex(ValueError, "not supported by MiniCPM4"):
-            MiniCPMConfig.from_dict(config_dict)
-
-    @slow
-    def test_older_minicpm_config_is_not_routed_to_minicpm4(self):
-        with self.assertRaisesRegex(ValueError, "not supported by MiniCPM4"):
+    def test_bitcpm_config_without_model_type_requires_remote_code(self):
+        with self.assertRaisesRegex(ValueError, "contains custom code"):
             AutoConfig.from_pretrained(
-                "optimum-intel-internal-testing/tiny-random-minicpm",
-                revision="1927b1cf467bc1c53eec3101cd323aeb2469963c",
+                "openbmb/BitCPM4-1B",
+                revision="70d989c4972efa636e8a2211975515d188e000b0",
+                trust_remote_code=False,
+            )
+
+    @slow
+    def test_minicpm_embedding_config_requires_custom_pooling(self):
+        with self.assertRaisesRegex(ValueError, "MiniCPM embedding checkpoints use custom pooling"):
+            AutoConfig.from_pretrained(
+                "openbmb/MiniCPM-Embedding-Light",
                 trust_remote_code=False,
             )
 
 
 @slow
 @require_torch
-class MiniCPM4IntegrationTest(unittest.TestCase):
+class MiniCPMIntegrationTest(unittest.TestCase):
     model_id = "openbmb/MiniCPM4-0.5B"
 
     @require_torch_accelerator
     def test_minicpm4_0_5b_logits(self):
         input_ids = torch.tensor([[1, 1507, 8107, 1379, 8360, 1410]], device=torch_device)
-        model = MiniCPM4ForCausalLM.from_pretrained(
+        model = MiniCPMForCausalLM.from_pretrained(
             self.model_id,
             trust_remote_code=False,
             dtype="auto",
@@ -148,7 +147,7 @@ class MiniCPM4IntegrationTest(unittest.TestCase):
     @require_torch_accelerator
     def test_minicpm4_0_5b_generation(self):
         tokenizer = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=False)
-        model = MiniCPM4ForCausalLM.from_pretrained(
+        model = MiniCPMForCausalLM.from_pretrained(
             self.model_id,
             trust_remote_code=False,
             dtype="auto",

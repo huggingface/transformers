@@ -319,8 +319,8 @@ if TYPE_CHECKING:
     from .mgp_str import *
     from .mimi import *
     from .mimo_v2_flash import *
+    from .minicpm import *
     from .minicpm3 import *
-    from .minicpm4 import *
     from .minicpm5_moe import *
     from .minicpm_ocr import *
     from .minicpmv4_6 import *

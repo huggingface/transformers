@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2025-06-09 and contributed to Hugging Face Transformers on 2026-12-11.*
+*This model was published in HF papers on 2025-06-09 and contributed to Hugging Face Transformers on 2026-12-18.*
 
 <div style="float: right;">
     <div class="flex flex-wrap space-x-1">
@@ -23,18 +23,20 @@ rendered properly in your Markdown viewer.
     </div>
 </div>
 
-# MiniCPM4
+# MiniCPM
 
-[MiniCPM4](https://huggingface.co/papers/2506.07900) is a family of decoder-only language models from OpenBMB designed for efficient on-device inference. It uses grouped-query attention, SwiGLU feed-forward layers, RMS normalization, and LongRoPE. MiniCPM4 also scales its embeddings, residual branches, and language-model logits to keep training stable across model sizes.
+MiniCPM and [MiniCPM4](https://huggingface.co/papers/2506.07900) are decoder-only language models from OpenBMB. They share a dense decoder with grouped-query attention, SwiGLU feed-forward layers, RMS normalization, and scaling for embeddings, residual branches, and logits. The original MiniCPM checkpoints use standard RoPE, and the MiniCPM4 checkpoints use LongRoPE.
 
-MiniCPM4 uses the `minicpm4` model type and the `MiniCPM4` class prefix in Transformers. For supported checkpoints saved with the legacy `minicpm` model type, [`MiniCPMConfig`] redirects loading to [`MiniCPM4Config`]. Checkpoints without a `model_type`, such as MiniCPM4-0.5B, can be loaded directly with [`MiniCPM4ForCausalLM`] while their Hub configuration metadata is being updated.
+Use [`AutoModelForCausalLM`] for checkpoints that declare `model_type="minicpm"`, such as MiniCPM4-8B and MiniCPM4.1-8B. Load checkpoints that omit `model_type`, such as the original MiniCPM 1B and 2B checkpoints and MiniCPM4-0.5B, directly with [`MiniCPMForCausalLM`].
 
 The original code can be found at [OpenBMB/MiniCPM](https://github.com/OpenBMB/MiniCPM).
 
 This model was contributed by [Sushmanth Reddy](https://github.com/sushmanthreddy).
 
-The following checkpoints use the same native [`MiniCPM4ForCausalLM`] implementation:
+The following checkpoints use the native [`MiniCPMForCausalLM`] implementation.
 
+- [`openbmb/MiniCPM-1B-sft-bf16`](https://huggingface.co/openbmb/MiniCPM-1B-sft-bf16)
+- [`openbmb/MiniCPM-2B-sft-bf16`](https://huggingface.co/openbmb/MiniCPM-2B-sft-bf16)
 - [`openbmb/MiniCPM4-0.5B`](https://huggingface.co/openbmb/MiniCPM4-0.5B)
 - [`openbmb/MiniCPM4-8B`](https://huggingface.co/openbmb/MiniCPM4-8B)
 - [`openbmb/MiniCPM4.1-8B`](https://huggingface.co/openbmb/MiniCPM4.1-8B), an updated 8B checkpoint with a 65,536-token context window and hybrid reasoning support
@@ -45,41 +47,37 @@ The following checkpoints use the same native [`MiniCPM4ForCausalLM`] implementa
 The example below loads MiniCPM4 without custom model code.
 
 ```python
-from transformers import AutoTokenizer, MiniCPM4ForCausalLM
+from transformers import AutoTokenizer, MiniCPMForCausalLM
 
 
 checkpoint = "openbmb/MiniCPM4-0.5B"
 tokenizer = AutoTokenizer.from_pretrained(checkpoint)
-model = MiniCPM4ForCausalLM.from_pretrained(checkpoint, dtype="auto", device_map="auto")
+model = MiniCPMForCausalLM.from_pretrained(checkpoint, dtype="auto", device_map="auto")
 
 inputs = tokenizer("Large language models are", return_tensors="pt").to(model.device)
 outputs = model.generate(**inputs, max_new_tokens=32, do_sample=False)
 print(tokenizer.decode(outputs[0], skip_special_tokens=True))
 ```
 
-## MiniCPM4Config
-
-[[autodoc]] MiniCPM4Config
-
 ## MiniCPMConfig
 
 [[autodoc]] MiniCPMConfig
 
-## MiniCPM4Model
+## MiniCPMModel
 
-[[autodoc]] MiniCPM4Model
+[[autodoc]] MiniCPMModel
     - forward
 
-## MiniCPM4ForCausalLM
+## MiniCPMForCausalLM
 
-[[autodoc]] MiniCPM4ForCausalLM
+[[autodoc]] MiniCPMForCausalLM
     - forward
 
-## MiniCPM4ForSequenceClassification
+## MiniCPMForSequenceClassification
 
-[[autodoc]] MiniCPM4ForSequenceClassification
+[[autodoc]] MiniCPMForSequenceClassification
     - forward
 
-## MiniCPM4PreTrainedModel
+## MiniCPMPreTrainedModel
 
-[[autodoc]] MiniCPM4PreTrainedModel
+[[autodoc]] MiniCPMPreTrainedModel
