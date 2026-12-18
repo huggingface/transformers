@@ -21,7 +21,7 @@ import re
 import traceback
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
@@ -2085,20 +2085,6 @@ def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch
     Revert the conversion mapping that was used to load the model with `from_pretrained`, or the default one
     if the model was created in another way and is part of the default mappings.
     """
-    return dict(revert_weight_conversion_stream(model, state_dict.items()))
-
-
-def revert_weight_conversion_stream(
-    model: PreTrainedModel, named_tensors: Iterable[tuple[str, torch.Tensor]]
-) -> Iterator[tuple[str, torch.Tensor]]:
-    """
-    Same as `revert_weight_conversion`, but on a stream of `(name, tensor)` pairs, so that the whole state dict is never
-    materialized at once (e.g. to send the weights of a sharded model, gathered one at a time). A checkpoint tensor
-    rebuilt from several model weights (e.g. a fused `qkv_proj` from `q_proj`, `k_proj` and `v_proj`) is yielded once
-    all of them have arrived, so only the pieces of the checkpoint tensors still incomplete are held.
-
-    Raises a `ValueError` at the end of the stream if a checkpoint tensor is still missing some of its pieces.
-    """
     weight_conversions = getattr(model, "_weight_conversions", None)
     # In this case, the model was not created with `from_pretrained` -> let's check if it's in the hardcoded
     # mappings, and recreate the mapping from there if it is
@@ -2116,8 +2102,7 @@ def revert_weight_conversion_stream(
 
     # We did not find any operations to perform -> quick escape
     if weight_conversions is None:
-        yield from named_tensors
-        return
+        return state_dict
 
     # Important: we need to revert the order here, so that potential conversions from submodels are performed first
     weight_conversions = weight_conversions[::-1]
@@ -2127,36 +2112,35 @@ def revert_weight_conversion_stream(
     converters = [entry for entry in reverse_weight_conversions if isinstance(entry, WeightConverter)]
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
-    # The converters still waiting for some of their pieces, by the name of the tensor they rebuild
-    pending: dict[str, WeightConverter] = {}
-    for original_key, tensor in named_tensors:
+    conversion_mapping: dict[str, WeightTransform] = {}
+    state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
+    for original_key, tensor in state_dict:
         # In reverse order, we must first apply the converters, then the renamings on the results from the conversion. For many-to-one and
         # many-to-many conversions, this means that the renamings must be applied after calling `convert`, because otherwise the Converter
         # cannot infer the future names based on only its internal patterns, as the renamings may act on some parts of the internal
         # `self.source/target_patterns` (for one-to-many and one-to-one, the final name would be enough to infer it technically)
         renamed_key, source_pattern = apply_converters(original_key, converters)
+        if source_pattern is not None:
+            new_converter = deepcopy(pattern_to_converter[source_pattern])
+            # each target key gets its own converter instance
+            mapping = conversion_mapping.setdefault(renamed_key, new_converter)
         # If not matching a Converter, we can directly apply the renamings to the key
-        if source_pattern is None:
-            yield apply_renamings(original_key, renamings), tensor
-            continue
+        else:
+            renamed_key = apply_renamings(original_key, renamings)
+            mapping = conversion_mapping.setdefault(renamed_key, WeightRenaming(original_key, renamed_key))
+            source_pattern = original_key
 
-        # each target key gets its own converter instance
-        converter = pending.setdefault(renamed_key, deepcopy(pattern_to_converter[source_pattern]))
-        converter.add_tensor(renamed_key, original_key, source_pattern, tensor)
-        # A converter takes one model weight per source pattern: wait until they have all arrived
-        if len(converter.collected_tensors) < len(converter.source_patterns):
-            continue
+        mapping.add_tensor(renamed_key, original_key, source_pattern, tensor)
 
-        del pending[renamed_key]
-        realized_value = converter.convert(renamed_key, model=model, config=model.config)
+    new_state_dict = {}
+    for first_param_name, reversed_converter in conversion_mapping.items():
+        # Apply the reverse converter
+        realized_value = reversed_converter.convert(first_param_name, model=model, config=model.config)
         for target_name, param in realized_value.items():
             param = param[0] if isinstance(param, list) else param
-            # Apply the Renamings now, once the conversion is done for all keys
-            yield apply_renamings(target_name, renamings), param
+            # If it was a Converter, we need to apply the Renamings now, once the conversion is done for all keys
+            if isinstance(reversed_converter, WeightConverter):
+                target_name = apply_renamings(target_name, renamings)
+            new_state_dict[target_name] = param
 
-    if pending:
-        incomplete = {key: sorted(converter.layer_targets[key]) for key, converter in pending.items()}
-        raise ValueError(
-            f"Some checkpoint tensors could not be rebuilt, because some of the weights they are made of are missing. "
-            f"Only these were given, by checkpoint tensor: {incomplete}"
-        )
+    return new_state_dict
