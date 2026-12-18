@@ -1621,9 +1621,6 @@ class GenerationMixin(ContinuousMixin):
                 )
             )
 
-        # TODO (joao): find a strategy to specify the order of the processors
-        processors = self._merge_criteria_processor_list(processors, logits_processor)
-
         # Processors previously known as `LogitsWarpers`, only applied with sampling strategies
         if generation_config.do_sample:
             # In beam methods, we need to keep at least one non-eos token to explore continuations that might have a
@@ -1681,10 +1678,14 @@ class GenerationMixin(ContinuousMixin):
                     self.config.get_text_config().vocab_size, device
                 )
             )
-
         # `LogitNormalization` should always be the last logit processor, when present
         if generation_config.renormalize_logits is True:
             processors.append(LogitNormalization())
+
+        # TODO (joao): find a strategy to specify the order of the processors
+        # Note: it's very important to merge with the user-provided `logits_processor` at the very end, to avoid adding the same processor
+        # twice
+        processors = self._merge_criteria_processor_list(processors, logits_processor)
         return processors
 
     def _get_stopping_criteria(
