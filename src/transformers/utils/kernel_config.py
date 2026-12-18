@@ -87,8 +87,6 @@ def add_to_mapping_local(layer_name, device, repo_name, mode, compatible_mapping
     if device not in KERNELS_SUPPORTED_DEVICE_TYPES:
         raise ValueError(f"Only devices in {KERNELS_SUPPORTED_DEVICE_TYPES} are supported, got: {device}")
     repo_path, _, repo_layer_name = repo_name.rpartition(":")
-    if not repo_path or not repo_layer_name or "/" in repo_layer_name or "\\" in repo_layer_name:
-        raise ValueError(f"Expected a local kernel in the format 'path:layer_name', got {repo_name!r}")
     compatible_mapping[layer_name] = {
         device: {
             mode: LocalLayerRepository(

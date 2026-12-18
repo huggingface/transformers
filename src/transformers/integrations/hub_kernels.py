@@ -777,7 +777,7 @@ def register_kernel_replacements_and_fusions(
 
         repo_str, metadata = applicable_repo
         repo_id, _, layer_name_in_repo = repo_str.rpartition(":")
-        if not repo_id or not layer_name_in_repo or "/" in layer_name_in_repo or "\\" in layer_name_in_repo:
+        if not repo_id or not layer_name_in_repo:
             raise ValueError(f"Invalid kernel repo string {repo_str!r} for layer {layer_name!r}")
 
         if kernel_config.use_local_kernel:
