@@ -207,6 +207,14 @@ kernel_config = KernelConfig(
         }
     }
 )
+```
+
+### Move a model to another device
+
+Moving a model with `model.to()` doesn't change its kernels. Call `model.set_use_kernels(True)` after the move to apply the kernels mapped to the new device.
+
+```py
+model = AutoModelForCausalLM.from_pretrained(
     "Qwen/Qwen3-0.6B",
     use_kernels=True,
     kernel_config=kernel_config,
