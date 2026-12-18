@@ -574,7 +574,6 @@ class ZacDecoderStage(nn.Module):
         self.sliding_window = config.sliding_windows[stage_idx]
 
         self.input_proj = nn.Linear(config.input_sizes[stage_idx], config.hidden_sizes[stage_idx], bias=False)
-        self.rotary_emb = ZacRotaryEmbedding(config)
 
         self.first_layer_idx = sum(config.depths[:stage_idx])
         self.layers = nn.ModuleList(
@@ -589,7 +588,12 @@ class ZacDecoderStage(nn.Module):
             self.upsampling_ratio = config.upsampling_ratios[stage_idx]
             self.output_proj = nn.Linear(config.hidden_sizes[stage_idx], config.hidden_sizes[stage_idx], bias=False)
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs: Unpack[TransformersKwargs]) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
         hidden_states = self.input_proj(hidden_states)
 
         attention_mask = create_causal_mask(
@@ -601,14 +605,13 @@ class ZacDecoderStage(nn.Module):
             layer_idx=self.first_layer_idx,
         )
 
-        position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device)[None]
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        # in the dtype of the stage: under autocast, the latents (and so the positions) stay float32
+        position_embeddings = tuple(
+            embedding[:, : hidden_states.shape[1]].to(hidden_states.dtype) for embedding in position_embeddings
+        )
         for layer in self.layers:
             hidden_states = layer(
-                hidden_states,
-                attention_mask=attention_mask,
-                position_embeddings=position_embeddings,
-                **kwargs,
+                hidden_states, attention_mask=attention_mask, position_embeddings=position_embeddings, **kwargs
             )
 
         if self.output_proj is not None:
@@ -1110,6 +1113,7 @@ class ZacDecoderModel(ZacPreTrainedModel):
 
     def __init__(self, config: ZacDecoderConfig):
         super().__init__(config)
+        self.rotary_emb = ZacRotaryEmbedding(config)
         self.stages = nn.ModuleList([ZacDecoderStage(config, stage_idx) for stage_idx in range(len(config.depths))])
         self.head = ZacMultiResolutionIstftHead(config)
         self.resampler = ZacResampler(config.internal_sampling_rate, config.sampling_rate)
@@ -1132,8 +1136,14 @@ class ZacDecoderModel(ZacPreTrainedModel):
         """
         # Padding needs no attention mask: every layer is causal and the padding comes after the valid frames
         hidden_states = latents.transpose(1, 2)
+
+        # positions of the last stage, the longest: each stage takes as many as it has frames
+        num_frames = hidden_states.shape[1] * math.prod(self.config.upsampling_ratios)
+        position_ids = torch.arange(num_frames, device=hidden_states.device)[None]
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
         for stage in self.stages:
-            hidden_states = stage(hidden_states, **kwargs)
+            hidden_states = stage(hidden_states, position_embeddings=position_embeddings, **kwargs)
         hidden_states = hidden_states.transpose(1, 2)
 
         frames_mask = None
