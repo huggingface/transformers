@@ -257,6 +257,8 @@ class SmolVLMVideoProcessor(BaseVideoProcessor):
             )
 
         total_num_frames = metadata.total_num_frames
+        fps = fps if fps is not None else self.fps
+        num_frames = num_frames if num_frames is not None else self.num_frames
 
         # Step 1) Estimate how many frames we'd sample at `target_fps`, fallback if target_fps <= 0
         estimated_frames = int(round(fps * metadata["duration"]))

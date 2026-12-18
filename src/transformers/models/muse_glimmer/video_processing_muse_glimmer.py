@@ -221,6 +221,9 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
             )
             metadata.fps = 24
 
+        fps = fps if fps is not None else self.fps
+        num_frames = num_frames if num_frames is not None else self.num_frames
+
         total_num_frames = metadata.total_num_frames
         num_frames = min(int(total_num_frames * fps / metadata.fps), num_frames, total_num_frames)
         num_frames = max(temporal_patch_size, (num_frames // temporal_patch_size) * temporal_patch_size)

@@ -49,7 +49,6 @@ class Glm4vProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     @property
     def video_sampling_expectations(self):
         return [
-            {"num_frames": 3, "fps": None, "expected_dim": 0, "output_length": 4},
             {"num_frames": None, "fps": 3, "expected_dim": 0, "output_length": 4},
             {"do_sample_frames": False, "fps": 10, "expected_dim": 0, "output_length": 24},
             {"do_sample_frames": False, "expected_dim": 0, "output_length": 24},

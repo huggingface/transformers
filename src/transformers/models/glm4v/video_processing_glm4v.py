@@ -118,6 +118,23 @@ class Glm4vVideoProcessor(BaseVideoProcessor):
     def __init__(self, **kwargs: Unpack[Glm4vVideoProcessorInitKwargs]):
         super().__init__(**kwargs)
 
+    def _merge_and_standardize_kwargs(self, **kwargs) -> dict:
+        """
+        Override from image processors because in video we don't want
+        to set sampling parameters to default yet. We need to check
+        that user-passed parameters aren't conflicting first. Using
+        default values as fallback is usually delegated to the sampling
+        fn itself (`self.sample_frames`)
+        """
+        for kwarg_name in self.valid_kwargs.__annotations__:
+            kwargs.setdefault(kwarg_name, getattr(self, kwarg_name, None))
+
+        if kwargs.get("num_frames") is not None and kwargs.get("fps") is None:
+            raise ValueError(
+                "GLM processors cannot sample by `target_num_frames`, please pass `target_fps` instead or disable sampling!"
+            )
+        return self._standardize_kwargs(**kwargs)
+
     def sample_frames(
         self,
         metadata: VideoMetadata,
