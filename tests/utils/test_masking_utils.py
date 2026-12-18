@@ -34,7 +34,7 @@ if is_torch_available():
     from torch.nn.attention.flex_attention import create_block_mask
 
     from transformers import DynamicCache, LlamaConfig, Qwen3NextConfig, StaticCache
-    from transformers.cache_utils import DynamicSlidingWindowLayer, StaticSlidingWindowLayer
+    from transformers.cache_utils import DynamicSlidingWindowLayer
     from transformers.masking_utils import (
         bidirectional_mask_function,
         create_bidirectional_mask,
@@ -407,74 +407,39 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
 
         self.assertTrue((chunked_attention_mask == EXPECTED_CHUNKED_MASK).all())
 
-    def test_chunked_mask_static_cache_flash_attention(self):
+    def test_chunked_mask_fa_raise_outside_chunk_size(self):
+        """Test if we go beyond the chunk size, we raise if trying to create a mask with FA as we cannot respect the pattern"""
         config = LlamaConfig(attention_chunk_size=4, num_hidden_layers=1)
         config._attn_implementation = "flash_attention_2"
+        caches = [DynamicCache(config=config), StaticCache(config=config, max_cache_len=8)]
 
-        cache = StaticCache(config=config, max_cache_len=8)
-        self.assertEqual(len(cache), 1)
-        self.assertIsInstance(cache.layers[0], StaticSlidingWindowLayer)
+        for cache in caches:
+            # Just to make sure
+            self.assertEqual(len(cache), 1)
+            self.assertTrue(cache.layers[0].is_sliding)
 
-        batch_size = 2
-        # Prefill within chunk_size (empty cache -> scalar kv_offset)
-        prefill_embeds = torch.empty(batch_size, 2, config.hidden_size)
-        prefill_mask = torch.tensor([[0, 1], [1, 1]])
-        self.assertIsNone(
-            create_chunked_causal_mask(config=config, inputs_embeds=prefill_embeds, attention_mask=None, cache=cache)
-        )
-        mask = create_chunked_causal_mask(
-            config=config, inputs_embeds=prefill_embeds, attention_mask=prefill_mask, cache=cache
-        )
-        self.assertTrue(torch.equal(mask, torch.tensor([[False, True], [True, True]])))
+            # Prefill within the chunk_size, until `chunk_size - 1`
+            cache.update(torch.rand(1, 2, 3, 8), torch.rand(1, 2, 3, 8), 0)
 
-        # Populate 2 cached tokens
-        cache.update(torch.rand(batch_size, 2, 2, 8), torch.rand(batch_size, 2, 2, 8), 0)
-
-        # Single-token decode within chunk_size (tensor kv_offset with unwritten slot 3)
-        decode_embeds = torch.empty(batch_size, 1, config.hidden_size)
-        decode_mask = torch.tensor([[0, 1, 1], [1, 1, 1]])
-        mask = create_chunked_causal_mask(
-            config=config, inputs_embeds=decode_embeds, attention_mask=decode_mask, cache=cache
-        )
-        self.assertTrue(torch.equal(mask, torch.tensor([[False, True, True, False], [True, True, True, False]])))
-        mask_no_pad = create_chunked_causal_mask(
-            config=config, inputs_embeds=decode_embeds, attention_mask=None, cache=cache
-        )
-        self.assertTrue(torch.equal(mask_no_pad, torch.tensor([[True, True, True, False], [True, True, True, False]])))
-
-        # Multi-token decode reaching exact chunk_size (4 tokens total) vs crossing chunk_size (5 tokens total)
-        multi_decode_embeds = torch.empty(batch_size, 2, config.hidden_size)
-        multi_decode_mask = torch.tensor([[0, 1, 1, 1], [1, 1, 1, 1]])
-        mask = create_chunked_causal_mask(
-            config=config, inputs_embeds=multi_decode_embeds, attention_mask=multi_decode_mask, cache=cache
-        )
-        self.assertTrue(
-            torch.equal(
-                mask, torch.tensor([[False, False, False, True, True, True], [False, False, True, True, True, True]])
+            # Adding only 1 should work (exactly the window size) and create a None mask since all positions are valid
+            mask = create_chunked_causal_mask(
+                config=config, inputs_embeds=torch.empty(1, 1, 12), attention_mask=None, cache=cache
             )
-        )
-        with self.assertRaisesRegex(ValueError, "Flash attention cannot handle chunked attention"):
-            create_chunked_causal_mask(
-                config=config,
-                inputs_embeds=torch.empty(batch_size, 3, config.hidden_size),
-                attention_mask=None,
-                cache=cache,
-            )
+            self.assertIsNone(mask)
+            # Trying to add 2 more tokens should fail
+            with self.assertRaisesRegex(ValueError, "Flash attention cannot handle chunked attention"):
+                create_chunked_causal_mask(
+                    config=config, inputs_embeds=torch.empty(1, 2, 12), attention_mask=None, cache=cache
+                )
 
-        # Advance to 3 cached tokens -> single-token decode at exact chunk_size boundary (4 tokens total)
-        cache.update(torch.rand(batch_size, 2, 1, 8), torch.rand(batch_size, 2, 1, 8), 0)
-        self.assertIsNone(
-            create_chunked_causal_mask(config=config, inputs_embeds=decode_embeds, attention_mask=None, cache=cache)
-        )
-        mask = create_chunked_causal_mask(
-            config=config, inputs_embeds=decode_embeds, attention_mask=multi_decode_mask, cache=cache
-        )
-        self.assertTrue(torch.equal(mask, torch.tensor([[False, True, True, True], [True, True, True, True]])))
+            # Adding 1 more token to the cache, so the total is exactly chunk_size
+            cache.update(torch.rand(1, 2, 1, 8), torch.rand(1, 2, 1, 8), 0)
 
-        # Advance to 4 cached tokens -> single-token decode crosses chunk_size (5 tokens total)
-        cache.update(torch.rand(batch_size, 2, 1, 8), torch.rand(batch_size, 2, 1, 8), 0)
-        with self.assertRaisesRegex(ValueError, "Flash attention cannot handle chunked attention"):
-            create_chunked_causal_mask(config=config, inputs_embeds=decode_embeds, attention_mask=None, cache=cache)
+            # Trying to add 1 more token should fail
+            with self.assertRaisesRegex(ValueError, "Flash attention cannot handle chunked attention"):
+                create_chunked_causal_mask(
+                    config=config, inputs_embeds=torch.empty(1, 1, 12), attention_mask=None, cache=cache
+                )
 
     def _assert_packed_blockwise_overlay_preserves_isolation(self, mask_fn):
         config = LlamaConfig()

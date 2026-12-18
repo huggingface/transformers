@@ -1503,7 +1503,8 @@ def create_chunked_causal_mask(
         exceeds_chunk_size = (
             (torch.arange(kv_length, device=kv_offset.device) + kv_offset >= chunk_size).any()
             if isinstance(kv_offset, torch.Tensor)
-            else kv_length + kv_offset >= chunk_size
+            # Note that here it's not `>=` as kv_length is the number of kv while arange starts at 0 in indexing space
+            else kv_length + kv_offset > chunk_size
         )
         if exceeds_chunk_size:
             raise ValueError(
