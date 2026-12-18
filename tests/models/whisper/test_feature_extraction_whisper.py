@@ -254,6 +254,19 @@ class WhisperFeatureExtractionTest(SequenceFeatureExtractionTestMixin, unittest.
             == 4
         )
 
+    def test_normalization_attention_mask(self):
+        extractor = self.feature_extraction_class(return_attention_mask=True)
+        audio = [np.arange(1600, dtype=np.float32), np.arange(3200, dtype=np.float32)]
+        kwargs = {"sampling_rate": 16000, "padding": "longest", "do_normalize": True, "return_tensors": "np"}
+
+        batch = extractor(audio, **kwargs)
+        self.assertEqual(batch.attention_mask.shape, (2, batch.input_features.shape[-1]))
+        np.testing.assert_array_equal(batch.attention_mask.sum(axis=1), [10, 20])
+
+        without_mask = extractor(audio, return_attention_mask=False, **kwargs)
+        self.assertNotIn("attention_mask", without_mask)
+        np.testing.assert_allclose(without_mask.input_features, batch.input_features)
+
     @require_torch
     def test_double_precision_pad(self):
         import torch
