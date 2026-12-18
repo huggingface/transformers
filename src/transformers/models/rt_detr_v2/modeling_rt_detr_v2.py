@@ -614,6 +614,7 @@ class RTDetrV2Decoder(RTDetrV2PreTrainedModel):
         intermediate_logits = ()
 
         reference_points = F.sigmoid(reference_points)
+        reference_points_undetached = reference_points
 
         # https://github.com/lyuwenyu/RT-DETR/blob/94f5e16708329d2f2716426868ec89aa774af016/rtdetr_pytorch/src/zoo/rtdetr/rtdetr_decoder.py#L252
         for idx, decoder_layer in enumerate(self.layers):
@@ -636,11 +637,18 @@ class RTDetrV2Decoder(RTDetrV2PreTrainedModel):
             if self.bbox_embed is not None:
                 predicted_corners = self.bbox_embed[idx](hidden_states)
                 new_reference_points = F.sigmoid(predicted_corners + inverse_sigmoid(reference_points))
+                # look forward twice: in training, the output boxes refine the undetached boxes of the previous layer
+                output_reference_points = (
+                    F.sigmoid(predicted_corners + inverse_sigmoid(reference_points_undetached))
+                    if self.training
+                    else new_reference_points
+                )
+                reference_points_undetached = new_reference_points
                 reference_points = new_reference_points.detach()
 
             intermediate += (hidden_states,)
             intermediate_reference_points += (
-                (new_reference_points,) if self.bbox_embed is not None else (reference_points,)
+                (output_reference_points,) if self.bbox_embed is not None else (reference_points,)
             )
 
             if self.class_embed is not None:
