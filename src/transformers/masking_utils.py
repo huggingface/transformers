@@ -1788,7 +1788,6 @@ def _group_layers_by_mask(config: PreTrainedConfig) -> dict[str, list[list[int]]
         indices_by_value = (
             config.get_layer_indices_by_value(attribute) if attribute else {"": range(len(config.layer_types))}
         )
-
         for indices in indices_by_value.values():
             group = [layer_idx for layer_idx in indices if config.layer_types[layer_idx] == layer_type]
             if group:
