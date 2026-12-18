@@ -17,6 +17,7 @@ import json
 import unittest
 import warnings
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from huggingface_hub import hf_hub_download
@@ -144,7 +145,8 @@ class Zonos3MiniModelTester:
             "audio_input_ids": audio_input_ids,
             "audio_input_ids_mask": audio_input_ids_mask,
             "attention_mask": attention_mask,
-            "speaker_embeddings": floats_tensor([self.batch_size, config.speaker_encoder_config.embedding_size]),
+            # a voice clip, so the speaker encoder runs in the common tests
+            "speaker_input_features": floats_tensor([self.batch_size, 40, config.speaker_encoder_config.num_mel_bins]),
             "speaker_token_mask": speaker_token_mask,
         }
         return config, inputs_dict
@@ -154,7 +156,6 @@ class Zonos3MiniModelTester:
 class Zonos3MiniForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
     all_model_classes = (Zonos3MiniModel, Zonos3MiniForConditionalGeneration) if is_torch_available() else ()
     test_resize_embeddings = False
-    test_all_params_have_gradient = False  # speaker encoder unused when `speaker_embeddings` given
 
     def setUp(self):
         self.model_tester = Zonos3MiniModelTester(self)
@@ -172,6 +173,38 @@ class Zonos3MiniForConditionalGenerationTest(ModelTesterMixin, GenerationTesterM
 
     def test_config(self):
         self.config_tester.run_common_tests()
+
+    def _prepare_config_and_inputs_with_speaker_embeddings(self):
+        config, inputs_dict = Zonos3MiniModelTester.prepare_config_and_inputs_for_common(self.model_tester)
+        inputs_dict.pop("speaker_input_features")
+        inputs_dict["speaker_embeddings"] = floats_tensor(
+            [self.model_tester.batch_size, config.speaker_encoder_config.embedding_size]
+        )
+        return config, inputs_dict
+
+    def test_eager_matches_fa2_generate(self):
+        """
+        Overridden: the speaker encoder is float32 (`_keep_in_fp32_modules_strict`) and flash attention takes half
+        precision only: speaker embeddings are passed instead of voice clips.
+        """
+        with mock.patch.object(
+            self.model_tester,
+            "prepare_config_and_inputs_for_common",
+            self._prepare_config_and_inputs_with_speaker_embeddings,
+        ):
+            super().test_eager_matches_fa2_generate()
+
+    def test_sdpa_can_dispatch_on_flash(self):
+        """
+        Overridden: the speaker encoder is float32 (`_keep_in_fp32_modules_strict`) and the SDPA flash backend takes
+        half precision only: speaker embeddings are passed instead of voice clips.
+        """
+        with mock.patch.object(
+            self.model_tester,
+            "prepare_config_and_inputs_for_common",
+            self._prepare_config_and_inputs_with_speaker_embeddings,
+        ):
+            super().test_sdpa_can_dispatch_on_flash()
 
     def test_loss(self):
         """
@@ -206,12 +239,14 @@ class Zonos3MiniForConditionalGenerationTest(ModelTesterMixin, GenerationTesterM
         audio_input_ids_mask[:, -1] = False
         speaker_token_mask = inputs_dict["speaker_token_mask"].clone()
         speaker_token_mask[1:] = False
-        spectrogram = floats_tensor([self.model_tester.batch_size, 40, config.speaker_encoder_config.num_mel_bins])
+        speaker_embeddings = floats_tensor(
+            [self.model_tester.batch_size, config.speaker_encoder_config.embedding_size]
+        )
 
         for bad_inputs in (
             {"audio_input_ids_mask": audio_input_ids_mask},
             {"speaker_token_mask": speaker_token_mask},
-            {"speaker_input_features": spectrogram},
+            {"speaker_embeddings": speaker_embeddings},
         ):
             with self.subTest(next(iter(bad_inputs))), self.assertRaises(ValueError):
                 model(**{**inputs_dict, **bad_inputs})
@@ -219,11 +254,10 @@ class Zonos3MiniForConditionalGenerationTest(ModelTesterMixin, GenerationTesterM
     def test_speaker_clip_matches_its_embeddings(self):
         """
         forward(speaker_input_features=clip) == forward(speaker_embeddings=get_speaker_embeddings(clip)).
-        Common inputs pass embeddings: the clip path is never run.
+        Common tests only check the clip path runs.
         """
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        inputs_dict.pop("speaker_embeddings")
-        spectrogram = floats_tensor([self.model_tester.batch_size, 40, config.speaker_encoder_config.num_mel_bins])
+        spectrogram = inputs_dict.pop("speaker_input_features")
 
         for model_class in self.all_model_classes:
             model = model_class(config).to(torch_device).eval()
@@ -329,11 +363,10 @@ class Zonos3MiniForConditionalGenerationTest(ModelTesterMixin, GenerationTesterM
     def test_generate_without_cache_runs_speaker_encoder_once(self):
         """
         Speaker clip embedded once before decoding, not at every no-cache step.
-        Common inputs pass embeddings: the speaker encoder never runs in `generate`.
+        Common tests do not count the speaker encoder calls.
         """
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        inputs_dict.pop("speaker_embeddings")
-        spectrogram = floats_tensor([self.model_tester.batch_size, 40, config.speaker_encoder_config.num_mel_bins])
+        spectrogram = inputs_dict.pop("speaker_input_features")
         model = Zonos3MiniForConditionalGeneration(config).to(torch_device).eval()
         num_calls = []
         model.model.speaker_encoder.register_forward_hook(lambda *args: num_calls.append(1))
