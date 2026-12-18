@@ -754,7 +754,22 @@ class Zonos3SmallForConditionalGeneration(Zonos3SmallPreTrainedModel, Zonos3Smal
         self.audio_lm_head = nn.Linear(config.hidden_size, config.num_codebooks * config.audio_vocab_size, bias=False)
         self.post_init()
 
-    def get_audio_features(self, audio_latents, audio_latents_mask, audio_latents_stride, **kwargs):
+    @auto_docstring
+    def get_audio_features(
+        self,
+        audio_latents: torch.FloatTensor,
+        audio_latents_mask: torch.BoolTensor,
+        audio_latents_stride: torch.LongTensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | BaseModelOutputWithPooling:
+        r"""
+        audio_latents (`torch.FloatTensor` of shape `(num_clips, num_frames, audio_latent_size)`):
+            Codec latent frames of the context audio clips, right-padded (see [`Zonos3SmallProcessor`]).
+        audio_latents_mask (`torch.BoolTensor` of shape `(num_clips, num_frames)`):
+            Mask of the valid frames of `audio_latents`.
+        audio_latents_stride (`torch.LongTensor` of shape `(num_clips,)`):
+            Number of frames per context-audio token of each clip (2 for a voice reference, 8 for listened audio).
+        """
         return self.model.get_audio_features(audio_latents, audio_latents_mask, audio_latents_stride, **kwargs)
 
     @can_return_tuple
