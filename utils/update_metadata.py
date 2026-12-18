@@ -254,39 +254,18 @@ NON_AUXILIARY_PARAM_NAMES = {"bias"}
 
 # Known alternative weight names that may appear after index 0 in `serialized_names`
 # (e.g. `CompressedTensorsHfQuantizer` lists both `weight` and `weight_packed` under `"weight"`).
-KNOWN_WEIGHT_NAMES = {"weight_packed", "qweight", "dqweight"}
+KNOWN_WEIGHT_NAMES = {"weight_packed"}
 
 
 def _get_static_quantized_element_size(quantizer_cls: type) -> float | None:
     """Return constant `quantized_element_size` if it doesn't depend on instance/config state."""
     prop = getattr(quantizer_cls, "quantized_element_size", None)
-    if prop is None:
-        return None
-    if isinstance(prop, (int, float)):
-        return float(prop)
     if isinstance(prop, property) and prop.fget is not None:
         try:
-            dummy = object.__new__(quantizer_cls)
-            val = prop.fget(dummy)
-            if isinstance(val, (int, float)):
-                return float(val)
+            prop = prop.fget(object.__new__(quantizer_cls))
         except Exception:
             return None
-    return None
-
-
-def _get_static_serialized_names(quantizer_cls: type) -> dict | None:
-    """Return class-level `serialized_names` dict, skipping dynamic `@property` descriptors."""
-    raw = inspect.getattr_static(quantizer_cls, "serialized_names", None)
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, property):
-        return None
-    for base in quantizer_cls.__mro__[1:]:
-        base_raw = inspect.getattr_static(base, "serialized_names", None)
-        if isinstance(base_raw, dict) and base_raw:
-            return base_raw
-    return None
+    return float(prop) if isinstance(prop, (int, float)) else None
 
 
 def _split_weight_and_aux_names(serialized_names: dict[str, list[str]]) -> tuple[list[str], list[str]]:
@@ -331,9 +310,9 @@ def get_quantization_metadata() -> dict:
         if element_size is not None:
             entry["quantized_element_size"] = element_size
 
-        serialized_names = _get_static_serialized_names(quantizer_cls)
-        if serialized_names:
-            weights, aux = _split_weight_and_aux_names(serialized_names)
+        raw_serialized_names = inspect.getattr_static(quantizer_cls, "serialized_names", None)
+        if isinstance(raw_serialized_names, dict) and raw_serialized_names:
+            weights, aux = _split_weight_and_aux_names(raw_serialized_names)
             if weights:
                 entry["weight_names"] = weights
             if aux:
