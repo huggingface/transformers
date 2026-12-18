@@ -339,11 +339,6 @@ def get_quantization_metadata() -> dict:
             if aux:
                 entry["auxiliary_names"] = aux
 
-        # Populated automatically once quantizers declare `checkpoint_renames` (mixed-nvfp4-fp8-plan / PR #50245).
-        checkpoint_renames = getattr(quantizer_cls, "checkpoint_renames", None)
-        if isinstance(checkpoint_renames, dict) and checkpoint_renames:
-            entry["checkpoint_renames"] = dict(checkpoint_renames)
-
         if entry:
             quantizers_out[method] = entry
 
