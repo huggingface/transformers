@@ -4403,6 +4403,14 @@ class GenerationIntegrationTests(unittest.TestCase):
             self.assertIn(f"Both `max_new_tokens` (=5) and `max_length`(={max_length})", cl.out)
             self.assertIn(f"Both `min_new_tokens` (=2) and `min_length`(={min_length})", cl.out)
 
+        # Same when the model sets `max/min_new_tokens` and the user sets `max/min_length`
+        model.generation_config.max_new_tokens = 5
+        model.generation_config.min_new_tokens = 2
+        with CaptureLogger(logger) as cl:
+            model.generate(input_ids, max_length=50, min_length=3)
+        self.assertIn("Both `max_new_tokens` (=5) and `max_length`(=50)", cl.out)
+        self.assertIn("Both `min_new_tokens` (=2) and `min_length`(=3)", cl.out)
+
     def test_length_warning_assisted_generation(self):
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
         assistant = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
