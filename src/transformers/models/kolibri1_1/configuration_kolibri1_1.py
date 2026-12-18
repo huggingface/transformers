@@ -25,17 +25,17 @@ from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 
 
-@auto_docstring(checkpoint="Aleph-Alpha/Kolibri-1.1")
+@auto_docstring(checkpoint="Aleph-Alpha/Bienenelfe-1.1")
 @strict
 class Kolibri1_1Config(PreTrainedConfig):
     r"""
     index_layers (`list[int]`, *optional*):
         Indices of the indexed-attention layers that select a new pool of candidate keys (indexers). Every other
         indexed-attention layer rescores the pool of the closest preceding indexer (reindexer). Must contain the first
-        indexed-attention layer. Defaults to Kolibri 1.1's layout: the 1st, 3rd, 4th and 6th indexed-attention layers.
+        indexed-attention layer. Defaults to Bienenelfe 1.1's layout: the 1st, 3rd, 4th and 6th indexed-attention layers.
     kv_source_layers (`list[int]`, *optional*):
         For each layer, the index of the layer whose keys and values it attends to. An indexed-attention layer that reads
-        those of an earlier layer has no key/value projections of its own. Defaults to Kolibri 1.1's layout: of its 10
+        those of an earlier layer has no key/value projections of its own. Defaults to Bienenelfe 1.1's layout: of its 10
         indexed-attention layers, the 2nd and 3rd read the keys and values of the 1st, the 7th to 9th those of the 6th
         and the 10th those of the 1st, while the 1st, 4th, 5th and 6th produce their own. Configs with more
         indexed-attention layers must set it explicitly. The entries of sliding-attention layers must be their own index.
@@ -52,7 +52,7 @@ class Kolibri1_1Config(PreTrainedConfig):
     index_num_sink_tokens (`int`, *optional*, defaults to 8):
         Number of leading tokens that every query of a sparse layer attends to.
     mlp_only_layers (`list[int]`, *optional*):
-        Indices of the layers with a dense MLP instead of a mixture of experts. Defaults to Kolibri 1.1's layout: the
+        Indices of the layers with a dense MLP instead of a mixture of experts. Defaults to Bienenelfe 1.1's layout: the
         first two layers.
     mlp_only_intermediate_size (`int`, *optional*, defaults to 3584):
         Intermediate size of the dense MLPs of `mlp_only_layers`.
@@ -112,9 +112,9 @@ class Kolibri1_1Config(PreTrainedConfig):
     num_experts: int = 384
     norm_topk_prob: bool = False
     output_router_logits: bool = False
-    pad_token_id: int | None = None
+    pad_token_id: int | None = 127901
     bos_token_id: int | None = None
-    eos_token_id: int | list[int] | None = None
+    eos_token_id: int | list[int] | None = 127906
     head_dim: int = 128
     shared_expert_intermediate_size: int = 512
     layer_types: list[str] | None = None

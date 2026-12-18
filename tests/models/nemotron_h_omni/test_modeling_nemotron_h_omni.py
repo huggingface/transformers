@@ -352,13 +352,6 @@ class NemotronHOmniModelTestMixin:
     def test_model_base_model_prefix(self):
         pass
 
-    @unittest.skip(
-        reason="`_config_zero_init` sets every `*_std` config field to a scalar, which RADIO's strict `norm_std` "
-        "(a per-channel list) rejects"
-    )
-    def test_can_load_ignoring_mismatched_shapes(self):
-        pass
-
 
 @require_torch
 class NemotronHOmniVision2TextModelTest(NemotronHOmniModelTestMixin, VLMModelTest, unittest.TestCase):
@@ -493,11 +486,6 @@ class NemotronHOmniAudio2TextModelTest(NemotronHOmniModelTestMixin, ALMModelTest
         "and RADIO saves `layer_scale*.lambda1` / `summary_idxs` absent from it"
     )
     def test_save_pretrained_matches_hub_checkpoint(self):
-        pass
-
-    # Why do we have two classes that run same tests across with same inputs? FIXME with proper multimodal tester
-    @unittest.skip("The tester has no image in input dict")
-    def test_multimodal_outputs_are_returned(self):
         pass
 
     @parameterized.expand([True, False, None])

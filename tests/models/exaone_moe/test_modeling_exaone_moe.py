@@ -30,6 +30,7 @@ from transformers.testing_utils import (
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -47,7 +48,7 @@ class ExaoneMoeModelTester(CausalLMModelTester):
 
 
 @require_torch
-class ExaoneMoeModelTest(CausalLMModelTest, unittest.TestCase):
+class ExaoneMoeModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = ExaoneMoeModelTester
     model_split_percents = [0.5, 0.8, 0.9]
 

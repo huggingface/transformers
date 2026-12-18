@@ -34,6 +34,7 @@ from zipfile import is_zipfile
 
 import torch
 from huggingface_hub import is_offline_mode, split_torch_state_dict_into_shards
+from huggingface_hub.utils import httpx
 from packaging import version
 from safetensors import safe_open
 from safetensors.torch import load as _safe_load_bytes
@@ -3874,7 +3875,7 @@ class PreTrainedModel(
         kernel_config: KernelConfig | None = None,
         mode: "Mode | None" = None,
         device_map: dict | None = None,
-        local_files_only: bool = False,
+        local_files_only: bool | None = None,
     ):
         """
         Set whether or not to use the `kernels` library to kernelize some layers of the model.
@@ -3882,16 +3883,19 @@ class PreTrainedModel(
             use_kernels (`bool`):
                 Whether or not to use the `kernels` library to kernelize some layers of the model.
             kernel_config (`KernelConfig`, *optional*):
-                The kernel configuration to use to kernelize the model. If `None`, the default kernel mapping will be used.
+                The kernel configuration to use. If omitted, reuse the model's configuration or the default mapping.
             mode (`Mode`, *optional*):
                 The mode that should be applied during `kernelize`. Optional, defaults to either training or inference mode
                 based on the internal `training` flag.
             device_map (`dict`, *optional*):
-                The resolved device map used to infer and cache the execution device when parameters are offloaded.
-            local_files_only (`bool`, *optional*, defaults to `False`):
-                Whether or not to fall back to the PyTorch implementation, as in offline mode, if the kernels can't
-                be loaded.
+                The resolved device map used to infer the execution device during model loading.
+            local_files_only (`bool`, *optional*):
+                Whether to fall back to PyTorch if the kernels can't be loaded. If omitted, reuse the last value
+                passed to `from_pretrained` or `set_use_kernels`, which defaults to `False`.
         """
+        if local_files_only is not None:
+            self._kernels_local_files_only = local_files_only
+
         if use_kernels:
             if not is_kernels_available():
                 raise ValueError(
@@ -3911,14 +3915,7 @@ class PreTrainedModel(
                         f"Expected `kernel_config` to be of type `KernelConfig` but got {type(kernel_config)}"
                     )
 
-                # Since kernel_config is a correct value, set it as an attribute of the model so it can be used.
-                self.kernel_config = kernel_config
-
-                # This will make sure the mapping is valid, and the layers are registered in the model
-                kernel_config.sanitize_kernel_mapping(self)
-
-                # This will create a compatible mapping for the model with the kernels library
-                kernel_config.create_compatible_mapping(self)
+                self.kernel_config = kernel_config.sanitize_kernel_mapping(self)
 
             # Save the mode it was kernelized with to allow rekernalization under special circumstances
             self._kernels_mode = (
@@ -3926,8 +3923,14 @@ class PreTrainedModel(
             )
             try:
                 kernelize(self, device_map=device_map)
+            # Before ValueError: some Hub errors, like BadRequestError, are also ValueErrors
+            except httpx.HTTPError as e:
+                logger.warning_once(
+                    f"Hub error while loading the hub kernels, falling back to the reference PyTorch implementation: {e}"
+                )
+                self.reset_kernels()
             except ValueError as e:
-                if not (local_files_only or is_offline_mode()):
+                if not (getattr(self, "_kernels_local_files_only", False) or is_offline_mode()):
                     raise e
                 logger.warning_once(
                     f"Failed to load the hub kernels in offline mode, falling back to the reference PyTorch "
@@ -4444,7 +4447,7 @@ class PreTrainedModel(
             # For remote kernels, we need to apply the context manager
             allow_all_kernels_context = [allow_all_hub_kernels()] if allow_all_kernels else []
             with ContextManagers(allow_all_kernels_context):
-                register_kernel_replacements_and_fusions(cls, config, kernel_config)
+                kernel_config = register_kernel_replacements_and_fusions(cls, config, kernel_config, device_map)
 
         model_init_context = cls.get_init_context(dtype, is_quantized, _is_ds_init_called, allow_all_kernels, config)
 

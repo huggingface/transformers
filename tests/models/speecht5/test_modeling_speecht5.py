@@ -37,6 +37,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -144,7 +145,7 @@ class SpeechT5ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SpeechT5ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class SpeechT5ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = SpeechT5ModelTester
 
     all_model_classes = (SpeechT5Model,) if is_torch_available() else ()
@@ -154,7 +155,6 @@ class SpeechT5ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase
         else {}
     )
     is_encoder_decoder = True
-
     test_resize_embeddings = False
 
     def setUp(self):
@@ -1617,7 +1617,6 @@ class SpeechT5HifiGanTest(ModelTesterMixin, unittest.TestCase):
 
     test_resize_embeddings = False
     test_resize_position_embeddings = False
-    test_mismatched_shapes = False
     test_missing_keys = False
     is_encoder_decoder = False
     has_attentions = False

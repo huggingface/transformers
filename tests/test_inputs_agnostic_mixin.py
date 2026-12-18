@@ -750,10 +750,11 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
                     " `persistent=False`",
                 )
 
-    def test_can_load_ignoring_mismatched_shapes(self):
-        if not self.test_mismatched_shapes:
-            self.skipTest(reason="test_mismatched_shapes is set to False")
-
+    def test_can_load_classifier_ignoring_mismatched_shapes(self):
+        """
+        Tests that models with a classifier head can be loaded
+        without error if ignoring_mismatched_shapes=True is set.
+        """
         # Set seed for deterministic weight initialization
         set_seed(42)
 
@@ -2211,8 +2212,10 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
         model(**model_kwargs)
 
 
+# Checks that the test setup is sane (small model tester, expected tester mixins). The name must not start with
+# `Test`: pytest would collect this mixin on its own (default `python_classes = "Test*"`).
 @require_torch
-class TesterInterfaceMixin(ModelTesterHost):
+class SetupSanityTesterMixin(ModelTesterHost):
     def test_num_layers_is_small(self):
         # TODO (if possible): Avoid exceptional cases, especially for `OwlViT`.
         # ⛔ DO NOT edit this list (unless there is really nothing to tweak in the model tester class and approved by the reviewer) ⛔!
@@ -2237,7 +2240,7 @@ class TesterInterfaceMixin(ModelTesterHost):
             "Gemma3nTextModelTest": 4,  # need to test KV shared layer for both types: `full_attention` and `sliding_attention`
             "Gemma3nVision2TextModelTest": 4,  # need to test KV shared layer for both types: `full_attention` and `sliding_attention`
             "MistralLarge4ModelTest": 4,  # need to test KV shared layer for both types: RoPE and NoPE
-            "Kolibri1_1ModelTest": 5,  # a sliding layer, plus sparse indexers and reindexers that produce or reuse K/V
+            "Bienenelfe1_1ModelTest": 5,  # a sliding layer, plus sparse indexers and reindexers that produce or reuse K/V
             "BeitModelTest": 4,  # BeitForSemanticSegmentation requires config.out_indices to be a list of 4 integers
             "ZambaModelTest": 5,  # The minimum number to test beyond the initial ["mamba", "mamba", "hybrid"] in `ZambaConfig._layers_block_type`
             "Wav2Vec2BertModelTest": 4,

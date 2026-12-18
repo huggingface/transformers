@@ -17,7 +17,7 @@ import copy
 import math
 import random
 from contextlib import contextmanager
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from typing import Any, ClassVar, Protocol
 
 from transformers import PreTrainedConfig, PreTrainedModel, is_torch_available, set_seed
 from transformers.integrations import HfDeepSpeedConfig
@@ -59,7 +59,7 @@ def _config_zero_init(config):
             or "_std" in key
             or "initializer_factor" in key
             or ("layer_scale" in key and key != "use_layer_scale")
-        ):
+        ) and (isinstance(getattr(configs_no_init, key), float) or getattr(configs_no_init, key) is None):
             setattr(configs_no_init, key, 1e-10)
         if isinstance(getattr(configs_no_init, key, None), PreTrainedConfig):
             no_init_subconfig = _config_zero_init(getattr(configs_no_init, key))
@@ -391,12 +391,14 @@ class ModelTesterProtocol(Protocol):
     def prepare_config_and_inputs_for_common(self) -> tuple[PreTrainedConfig, dict[str, Any]]: ...
 
 
-@runtime_checkable
-class ModelTesterHost(Protocol):
+class ModelTesterHost:
     """
-    Contract between the input-agnostic mixins and the class that hosts them (a `unittest.TestCase`
-    composed from `ModelTesterMixin`). Defaults live ONCE in `ModelTesterMixin`; model test files override
-    them as plain class attributes. Nothing is assigned here, so this class can never shadow those defaults.
+    Contract between the input-agnostic mixins and the class that hosts them (a test class composed from
+    `ModelTesterMixin`). Defaults live ONCE in `ModelTesterMixin`; model test files override them as plain
+    class attributes. Nothing is assigned here, so this class can never shadow those defaults.
+
+    This is a plain class on purpose, not a `typing.Protocol`: a protocol gives its subclasses an `__init__`, and
+    pytest doesn't collect test classes with an `__init__` (unless they inherit from `unittest.TestCase`).
     """
 
     # --- Lego constructors, provided by each model's test class ---
@@ -410,6 +412,5 @@ class ModelTesterHost(Protocol):
 
     # --- Opt-out flags, one per mixin/group ---
     test_resize_embeddings: ClassVar[bool]
-    test_mismatched_shapes: ClassVar[bool]
     test_missing_keys: ClassVar[bool]
     test_can_init_all_missing_weights_before_2023: ClassVar[bool]
