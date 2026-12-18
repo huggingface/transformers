@@ -750,10 +750,11 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
                     " `persistent=False`",
                 )
 
-    def test_can_load_ignoring_mismatched_shapes(self):
-        if not self.test_mismatched_shapes:
-            self.skipTest(reason="test_mismatched_shapes is set to False")
-
+    def test_can_load_classifier_ignoring_mismatched_shapes(self):
+        """
+        Tests that models with a classifier head can be loaded
+        without error if ignoring_mismatched_shapes=True is set.
+        """
         # Set seed for deterministic weight initialization
         set_seed(42)
 
@@ -1534,6 +1535,13 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
                     self.assertFalse(
                         m.gradient_checkpointing, f"Module {n} does not have gradient_checkpointing set to False"
                     )
+
+            model.activation_checkpointing_enable()
+            num_hooks = len(getattr(model, "_require_grads_hooks", []))
+            model.activation_checkpointing_enable()
+            self.assertEqual(len(getattr(model, "_require_grads_hooks", [])), num_hooks)
+            model.activation_checkpointing_disable()
+            self.assertFalse(getattr(model, "_require_grads_hooks", None))
 
     def test_peft_gradient_checkpointing_enable_disable(self):
         config = self.model_tester.get_config()
