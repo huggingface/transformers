@@ -828,6 +828,12 @@ def is_yt_dlp_available() -> bool:
 
 @lru_cache
 @_make_compile_constant
+def is_zyphra_textnorm_available() -> bool:
+    return _is_package_available("zyphra_textnorm")[0]
+
+
+@lru_cache
+@_make_compile_constant
 def is_libcst_available() -> bool:
     return _is_package_available("libcst")[0]
 
@@ -2297,6 +2303,13 @@ UROMAN_IMPORT_ERROR = """
 `pip install uroman`. Please note that you may need to restart your runtime after installation.
 """
 
+# docstyle-ignore
+ZYPHRA_TEXTNORM_IMPORT_ERROR = """
+{0} requires the zyphra-textnorm library to normalize the text but it was not found in your environment. You can
+install it with pip: `pip install zyphra-textnorm`. If the text is already in spoken form, pass
+`text_normalization=False` instead.
+"""
+
 
 # docstyle-ignore
 SACREMOSES_IMPORT_ERROR = """
@@ -2473,6 +2486,7 @@ BACKENDS_MAPPING = OrderedDict(
         ("pandas", (is_pandas_available, PANDAS_IMPORT_ERROR)),
         ("phonemizer", (is_phonemizer_available, PHONEMIZER_IMPORT_ERROR)),
         ("uroman", (is_uroman_available, UROMAN_IMPORT_ERROR)),
+        ("zyphra_textnorm", (is_zyphra_textnorm_available, ZYPHRA_TEXTNORM_IMPORT_ERROR)),
         ("pretty_midi", (is_pretty_midi_available, PRETTY_MIDI_IMPORT_ERROR)),
         ("levenshtein", (is_levenshtein_available, LEVENSHTEIN_IMPORT_ERROR)),
         ("librosa", (is_librosa_available, LIBROSA_IMPORT_ERROR)),
