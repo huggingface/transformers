@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import math
 
 import torch
@@ -26,6 +27,7 @@ from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging, torch_compilable_check
 from ..auto import AutoConfig
+from ..detr.modeling_detr import DetrFrozenBatchNorm2d
 from ..rt_detr.modeling_rt_detr import (
     RTDetrAIFILayer,
     RTDetrConvNormLayer,
@@ -34,7 +36,6 @@ from ..rt_detr.modeling_rt_detr import (
     RTDetrDecoderOutput,
     RTDetrEncoderLayer,
     RTDetrForObjectDetection,
-    RTDetrFrozenBatchNorm2d,
     RTDetrHybridEncoder,
     RTDetrMLPPredictionHead,
     RTDetrModel,
@@ -343,7 +344,7 @@ class DFineGate(nn.Module):
         return hidden_states
 
 
-class DFineFrozenBatchNorm2d(RTDetrFrozenBatchNorm2d):
+class DFineFrozenBatchNorm2d(DetrFrozenBatchNorm2d):
     pass
 
 
@@ -673,24 +674,22 @@ class DFineMLPPredictionHead(RTDetrMLPPredictionHead):
 
 
 class DFinePreTrainedModel(RTDetrPreTrainedModel):
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         PreTrainedModel._init_weights(self, module)
         # initialize linear layer bias value according to a given probability value.
-        if isinstance(module, (DFineForObjectDetection, DFineDecoder)):
-            if module.class_embed is not None:
-                for layer in module.class_embed:
-                    prior_prob = self.config.initializer_bias_prior_prob or 1 / (self.config.num_labels + 1)
-                    bias = float(-math.log((1 - prior_prob) / prior_prob))
-                    init.xavier_uniform_(layer.weight)
-                    init.constant_(layer.bias, bias)
+        if isinstance(module, DFineForObjectDetection):
+            for layer in module.model.decoder.class_embed:
+                prior_prob = self.config.initializer_bias_prior_prob or 1 / (self.config.num_labels + 1)
+                bias = float(-math.log((1 - prior_prob) / prior_prob))
+                init.xavier_uniform_(layer.weight)
+                init.constant_(layer.bias, bias)
 
-            if module.bbox_embed is not None:
-                for layer in module.bbox_embed:
-                    init.constant_(layer.layers[-1].weight, 0)
-                    init.constant_(layer.layers[-1].bias, 0)
+            for layer in module.model.decoder.bbox_embed:
+                init.constant_(layer.layers[-1].weight, 0)
+                init.constant_(layer.layers[-1].bias, 0)
 
+        if isinstance(module, DFineDecoder):
             if hasattr(module, "reg_scale"):
                 init.constant_(module.reg_scale, self.config.reg_scale)
 
@@ -787,14 +786,14 @@ class DFineDecoder(RTDetrDecoder):
     def __init__(self, config: DFineConfig):
         self.eval_idx = config.eval_idx if config.eval_idx >= 0 else config.decoder_layers + config.eval_idx
         super().__init__(config=config)
-        self.reg_scale = nn.Parameter(torch.tensor([config.reg_scale]), requires_grad=False)
+        self.reg_scale = nn.Buffer(torch.tensor([config.reg_scale]))
         self.max_num_bins = config.max_num_bins
         self.d_model = config.d_model
         self.layer_scale = config.layer_scale
         self.pre_bbox_head = DFineMLP(config.hidden_size, config.hidden_size, 4, 3)
         self.integral = DFineIntegral(config)
         self.num_head = config.decoder_attention_heads
-        self.up = nn.Parameter(torch.tensor([config.up]), requires_grad=False)
+        self.up = nn.Buffer(torch.tensor([config.up]))
         self.lqe_layers = nn.ModuleList([DFineLQE(config) for _ in range(config.decoder_layers)])
         self.layers = nn.ModuleList(
             [DFineDecoderLayer(config) for _ in range(config.decoder_layers)]
@@ -951,8 +950,8 @@ class DFineForObjectDetection(RTDetrForObjectDetection):
             ]
         )
 
-        self.model.decoder.class_embed = self.class_embed
-        self.model.decoder.bbox_embed = self.bbox_embed
+        self.model.decoder.class_embed = copy.deepcopy(self.class_embed)
+        self.model.decoder.bbox_embed = copy.deepcopy(self.bbox_embed)
         # Initialize weights and apply final processing
         self.post_init()
 

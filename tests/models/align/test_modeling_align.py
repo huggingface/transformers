@@ -27,15 +27,12 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -184,8 +181,8 @@ class AlignVisionModelTest(ModelTesterMixin, unittest.TestCase):
                 outputs = model(**self._prepare_for_class(inputs_dict, model_class))
 
             hidden_states = outputs.encoder_hidden_states if config.is_encoder_decoder else outputs.hidden_states
-            num_blocks = sum(config.num_block_repeats) * 4
-            self.assertEqual(len(hidden_states), num_blocks)
+            # One hidden state per block, plus the encoder's input
+            self.assertEqual(len(hidden_states), config.num_hidden_layers + 1)
 
             self.assertListEqual(
                 list(hidden_states[0].shape[-2:]),
@@ -427,7 +424,7 @@ class AlignModelTester:
 
 
 @require_torch
-class AlignModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class AlignModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (AlignModel,) if is_torch_available() else ()
     pipeline_model_mapping = {"feature-extraction": AlignModel} if is_torch_available() else {}
 

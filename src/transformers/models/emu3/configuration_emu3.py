@@ -16,7 +16,7 @@
 
 from huggingface_hub.dataclasses import strict
 
-from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...configuration_utils import PreTrainedConfig
 from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 
@@ -93,8 +93,16 @@ class Emu3TextConfig(PreTrainedConfig):
     ```"""
 
     model_type = "emu3_text_model"
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.mlp.gate_proj": "colwise",
+        "layers.*.mlp.up_proj": "colwise",
+        "layers.*.mlp.down_proj": "rowwise",
+    }
     base_config_key = "text_config"
-    keys_to_ignore_at_inference = ["past_key_values"]
     default_theta = 1000000.0
 
     vocab_size: int = 184622
@@ -127,10 +135,9 @@ class Emu3Config(PreTrainedConfig):
     """
 
     model_type = "emu3"
-    keys_to_ignore_at_inference = ["past_key_values"]
     sub_configs_defaults = {
-        "vq_config": SubConfigSpec(config_class=Emu3VQVAEConfig),
-        "text_config": SubConfigSpec(config_class=Emu3TextConfig),
+        "vq_config": Emu3VQVAEConfig,
+        "text_config": Emu3TextConfig,
     }
 
     vq_config: dict | Emu3VQVAEConfig | None = None

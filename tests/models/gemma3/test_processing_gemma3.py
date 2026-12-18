@@ -31,10 +31,6 @@ class Gemma3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     model_id = "hf-internal-testing/tiny-gemma3"
 
     @classmethod
-    def _setup_test_attributes(cls, processor):
-        cls.image_token = processor.boi_token
-
-    @classmethod
     def _setup_image_processor(cls):
         image_processor_class = cls._get_component_class_from_processor("image_processor")
         gemma3_image_processor_kwargs = {
@@ -171,12 +167,9 @@ class Gemma3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
         text = [f"This is an image {getattr(self, 'image_token', '')}"] * len(image_inputs)
         inputs = processor(
-            text=text, images=image_inputs, padding=True, return_mm_token_type_ids=True, return_tensors="pt"
+            text=text, images=image_inputs, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
         )
 
-        if "mm_token_type_ids" not in inputs:
-            self.skipTest("Processor doesn't support `mm_token_type_ids`")
-
-        num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
+        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
         num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
         self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
