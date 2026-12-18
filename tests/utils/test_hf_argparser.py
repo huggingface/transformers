@@ -457,3 +457,13 @@ class HfArgumentParserTest(unittest.TestCase):
         parser = HfArgumentParser(TrainingArguments)
         training_args = parser.parse_args_into_dataclasses()[0]
         self.assertEqual(training_args.accelerator_config.gradient_accumulation_kwargs["num_steps"], 2)
+
+    def test_17_hyphenated_args_file_flag(self):
+        parser = HfArgumentParser(WithDefaultExample)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            args_file = Path(tmp_dir) / "custom.args"
+            args_file.write_text("--foo 17 --baz from-file", encoding="utf-8")
+            (parsed_args,) = parser.parse_args_into_dataclasses(
+                ["--args-file", str(args_file)], look_for_args_file=False, args_file_flag="--args-file"
+            )
+        self.assertEqual(parsed_args, WithDefaultExample(foo=17, baz="from-file"))
