@@ -78,7 +78,7 @@ class Sam3HungarianMatcher(nn.Module):
         Args:
             outputs (`dict`):
                 A dictionary that contains at least these entries:
-                * "logits": Tensor of dim [batch_size, num_queries] or [batch_size, num_queries, 1] with the
+                * "logits": Tensor of dim [batch_size, num_queries] with the
                   binary classification logits
                 * "pred_boxes": Tensor of dim [batch_size, num_queries, 4] with the
                   predicted box coordinates in cxcywh format.
@@ -159,8 +159,6 @@ class Sam3Loss(nn.Module):
         if "pred_boxes" not in outputs:
             raise KeyError("No pred_boxes found in outputs")
         src_logits = outputs["logits"]
-        if src_logits.dim() == 3:
-            src_logits = src_logits.squeeze(-1)
         prob = src_logits.sigmoid()
 
         idx = self._get_source_permutation_idx(indices)
@@ -305,7 +303,7 @@ class Sam3Loss(nn.Module):
         """
         Args:
             outputs:
-                "logits": (B, Q) or (B, Q, 1) binary classification logits
+                "logits": (B, Q) binary classification logits
                 "pred_boxes": (B, Q, 4) cxcywh normalized
                 "pred_masks": (B, Q, H, W) mask logits
                 "presence_logits": (B, 1) optional presence logits

@@ -204,7 +204,7 @@ class Sam3Config(PreTrainedConfig):
         Configuration for the DETR decoder.
     mask_decoder_config (`dict` or `Sam3MaskDecoderConfig`, *optional*):
         Configuration for the mask decoder.
-    auxiliary_loss (`bool`, *optional*, defaults to `False`):
+    auxiliary_loss (`bool`, *optional*, defaults to `True`):
         Whether to compute auxiliary decoding losses. Applies deep supervision on intermediate decoder layers.
     ce_loss_coefficient (`float`, *optional*, defaults to 20.0):
         Weight for the IoU-adaptive binary cross-entropy classification loss.
@@ -288,7 +288,7 @@ class Sam3Config(PreTrainedConfig):
     detr_decoder_config: dict | PreTrainedConfig | None = None
     mask_decoder_config: dict | PreTrainedConfig | None = None
     initializer_range: float = 0.02
-    auxiliary_loss: bool = False
+    auxiliary_loss: bool = True
     ce_loss_coefficient: float = 20.0
     bbox_loss_coefficient: float = 5.0
     giou_loss_coefficient: float = 2.0

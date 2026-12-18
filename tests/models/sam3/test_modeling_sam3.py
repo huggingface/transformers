@@ -915,7 +915,7 @@ class Sam3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         loss_fn = Sam3Loss(Sam3Config())
 
         pred_logits = torch.tensor(
-            [[[1.2], [-0.5], [0.1], [-1.0]], [[-0.8], [0.9], [-0.2], [-1.5]]],
+            [[1.2, -0.5, 0.1, -1.0], [-0.8, 0.9, -0.2, -1.5]],
             dtype=torch.float32,
             requires_grad=True,
         )
