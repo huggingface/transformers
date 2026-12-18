@@ -47,6 +47,7 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.import_utils import is_torchdynamo_exporting
 from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ..auto import AutoModel
 from .configuration_zonos3_mini import Zonos3MiniConfig, Zonos3MiniSpeakerEncoderConfig
 from .generation_zonos3_mini import Zonos3MiniGenerationMixin
 
@@ -1515,8 +1516,8 @@ class Zonos3MiniModel(Zonos3MiniPreTrainedModel):
         self.attention_residual_queries = nn.Parameter(
             torch.zeros(2 * config.num_hidden_layers + 1, config.hidden_size)
         )
-        # in `_keep_in_fp32_modules_strict`: created in float32 whatever the default dtype is
-        self.speaker_encoder = Zonos3MiniSpeakerEncoderModel(config.speaker_encoder_config).to(dtype=torch.float32)
+        # float32 whatever the default dtype is (`from_pretrained` keeps it so through `_keep_in_fp32_modules_strict`)
+        self.speaker_encoder = AutoModel.from_config(config.speaker_encoder_config, dtype=torch.float32)
         self.post_init()
 
     @can_return_tuple
