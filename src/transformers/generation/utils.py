@@ -1745,13 +1745,15 @@ class GenerationMixin(ContinuousMixin):
             using_custom = False
             for custom in custom_list:
                 if type(custom) is type(default):
-                    object_type = "stopping criteria" if isinstance(custom, StoppingCriteria) else "logits processor"
-                    logger.warning_once(
-                        f"A custom {object_type} of type {type(custom)} has been passed to `.generate()`, but it "
-                        f"was also created in `.generate()`, given its parameterization. The custom {type(custom)} "
-                        f"will take precedence. Please check the docstring of {type(custom)} to see related "
-                        "`.generate()` flags."
-                    )
+                    # Only warn if the two instances are actually different
+                    if vars(custom) != vars(default):
+                        object_type = "stopping criteria" if isinstance(custom, StoppingCriteria) else "logits processor"
+                        logger.warning_once(
+                            f"A custom {object_type} of type {type(custom)} has been passed to `.generate()`, but it "
+                            f"was also created in `.generate()`, given its parameterization. The custom {type(custom)} "
+                            f"will take precedence. Please check the docstring of {type(custom)} to see related "
+                            "`.generate()` flags."
+                        )
                     final_list.append(custom)
                     using_custom = True
                     break
