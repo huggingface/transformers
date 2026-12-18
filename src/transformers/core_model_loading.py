@@ -2111,6 +2111,7 @@ def _apply_reverse_weight_conversions(
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
     conversion_mapping: dict[str, WeightTransform] = {}
+    conversion_inputs: dict[str, list[str]] = defaultdict(list)
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
         # In reverse order, we must first apply the converters, then the renamings on the results from the conversion. For many-to-one and
@@ -2129,11 +2130,10 @@ def _apply_reverse_weight_conversions(
             source_pattern = original_key
 
         mapping.add_tensor(renamed_key, original_key, source_pattern, tensor)
+        conversion_inputs[renamed_key].append(original_key)
 
     transforms = []
     for first_param_name, reversed_converter in conversion_mapping.items():
-        # Read the inputs before `convert`, which consumes the collected tensors
-        input_names = sorted(set().union(*reversed_converter.layer_targets.values()), key=dot_natural_key)
         # Apply the reverse converter
         realized_value = reversed_converter.convert(first_param_name, model=model, config=model.config)
         reverted = {}
@@ -2143,7 +2143,7 @@ def _apply_reverse_weight_conversions(
             if isinstance(reversed_converter, WeightConverter):
                 target_name = apply_renamings(target_name, renamings)
             reverted[target_name] = param
-        transforms.append((input_names, reverted))
+        transforms.append((conversion_inputs[first_param_name], reverted))
 
     return transforms
 
@@ -2153,5 +2153,9 @@ def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch
     Revert the conversion mapping that was used to load the model with `from_pretrained`, or the default one
     if the model was created in another way and is part of the default mappings.
     """
-    transforms = _apply_reverse_weight_conversions(model, state_dict, _build_reverse_weight_conversions(model))
+    reverse_weight_conversions = _build_reverse_weight_conversions(model)
+    if not reverse_weight_conversions:
+        return state_dict
+
+    transforms = _apply_reverse_weight_conversions(model, state_dict, reverse_weight_conversions)
     return {name: param for _, reverted in transforms for name, param in reverted.items()}
