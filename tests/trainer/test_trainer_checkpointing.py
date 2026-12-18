@@ -29,6 +29,7 @@ import signal
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -130,6 +131,28 @@ class TrainerCheckpointSaveTest(TestCasePlus, TrainerIntegrationCommon):
         trainer = get_regression_trainer(output_dir=tmp_dir, save_steps=5, pretrained=False)
         trainer.train()
         self.check_saved_checkpoints(tmp_dir, 5, int(self.n_epochs * 64 / self.batch_size), False)
+
+    @patch("transformers.trainer.hf_api")
+    def test_failed_checkpoint_upload_warns(self, mock_hf_api):
+        def upload_folder(folder_path, **kwargs):
+            job = Future()
+            if Path(folder_path).name == "checkpoint-1":
+                job.set_exception(OSError("Upload denied"))
+            else:
+                job.set_result(None)
+            return job
+
+        mock_hf_api.return_value.upload_folder.side_effect = upload_folder
+        tmp_dir = self.get_auto_remove_tmp_dir()
+        trainer = get_regression_trainer(
+            output_dir=tmp_dir, max_steps=2, save_steps=1, push_to_hub=True, hub_strategy="checkpoint"
+        )
+        with self.assertLogs("transformers.trainer", level="WARNING") as logs:
+            trainer.train()
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertRegex(logs.output[0], "checkpoint-1.*Upload denied")
+        self.check_saved_checkpoints(tmp_dir, 1, 2)
 
     def test_save_collator_tokenizer_by_default(self):
         class FakeCollator:
