@@ -743,8 +743,8 @@ class FP8Experts(nn.Module):
         self.has_bias = has_bias
         self.has_gate = has_gate
         self.block_size = block_size
-        self.hidden_dim = config.hidden_size
         self.activation_scheme = activation_scheme
+        self.hidden_dim = getattr(config, "moe_latent_size", None) or config.hidden_size
         self.num_experts = _first_attr(config, "num_local_experts", "num_experts")
         self.intermediate_dim = _first_attr(config, "moe_intermediate_size", "intermediate_size")
         self.swiglu_alpha = getattr(config, "swiglu_alpha", None)
@@ -1006,6 +1006,10 @@ def replace_with_fp8_linear(
                     expert_dtype=quantization_config.expert_dtype,
                     swiglu_limit=swiglu_limit,
                 )
+                # TODO: can we do this more elegantly?
+                if hasattr(module, "act_fn"):
+                    new_module.act_fn = module.act_fn
+
             elif type(module) is nn.Linear:
                 # Vanilla `nn.Linear` → standard FP8Linear swap.
                 new_module = FP8Linear(
