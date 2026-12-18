@@ -54,7 +54,7 @@ conversation = [
     {
         "role": "user",
         "content": [
-            {"type": "text", "text": "Hello! This is ZONOS3-Mini running in Transformers."}
+            {"type": "text", "text": "ZONOS3-Mini is now available in Transformers."}
         ],
     }
 ]
