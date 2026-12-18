@@ -592,6 +592,7 @@ class Zonos3MiniSpeakerEncoderModelTest(ModelTesterMixin, unittest.TestCase):
         pass
 
 
+@slow
 @require_torch
 @require_torchaudio
 class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
