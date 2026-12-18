@@ -335,7 +335,7 @@ class TrainerFullEvalMemoryTest(TestCasePlus):
         # With full eval, `train` moves the model itself, unless a distributed backend is in charge of placement.
         for backend_flag, expected_moves in [(None, 1), ("is_fsdp_enabled", 0), ("is_deepspeed_enabled", 0)]:
             with self.subTest(backend_flag=backend_flag), tempfile.TemporaryDirectory() as tmp_dir:
-                trainer = get_regression_trainer(bf16_full_eval=True, output_dir=tmp_dir)
+                trainer = get_regression_trainer(fp16_full_eval=True, output_dir=tmp_dir)
                 self.assertFalse(trainer.place_model_on_device)
                 if backend_flag is not None:
                     setattr(trainer, backend_flag, True)
