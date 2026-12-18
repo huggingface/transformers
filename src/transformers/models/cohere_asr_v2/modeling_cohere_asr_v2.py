@@ -1472,6 +1472,17 @@ class CohereAsrV2ForConditionalGeneration(CohereAsrV2PreTrainedModel, Generation
             [`CohereAsrV2AlignmentLogits`] without `word_boundary_logits`, which skips the word boundary head: for
             [`~CohereAsrV2Processor.align_word_timestamps`]. `return_alignment_logits` takes precedence if both are
             passed.
+
+        Args:
+            input_features (`Any`, *optional*):
+                The raw audio input features used to encode the speech signal into hidden states for decoding.
+            attention_mask (`Any`, *optional*):
+                A boolean mask indicating which tokens in the input sequence are valid, typically derived from the
+                audio chunking.
+
+        Returns:
+            `CohereAsrV2GenerateOutput`: A `CohereAsrV2GenerateOutput` object containing the generated transcription
+            sequences and, if requested, the alignment logits.
         """
         if kwargs.get("decoder_input_ids") is None and kwargs.get("decoder_inputs_embeds") is None:
             raise ValueError(

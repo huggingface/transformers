@@ -365,6 +365,30 @@ class Exaone4Model(Exaone4PreTrainedModel):
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPast:
+        """
+        Call this function to run the Exaone4 model forward pass on input embeddings or token IDs.
+
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                Pass integer indices of input tokens in the sequence, which are converted to embeddings if
+                `inputs_embeds` is not provided.
+            attention_mask (`torch.Tensor`, *optional*):
+                Provide a tensor indicating valid positions for attention calculations, which may be transformed into a
+                dictionary of masks based on configuration.
+            position_ids (`torch.LongTensor`, *optional*):
+                Supply integer indices defining the position of each token in the sequence, generated automatically if
+                not specified.
+            cache (`Cache`, *optional*):
+                Pass an optional cache object to store key and value states for efficient generation across layers.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Provide pre-computed embeddings for the input tokens as an alternative to passing `input_ids`.
+            use_cache (`bool`, *optional*):
+                Enable caching of key and value states during the forward pass to optimize subsequent inference steps.
+
+        Returns:
+            `tuple | BaseModelOutputWithPast`: A tuple or BaseModelOutputWithPast containing the final hidden states
+            and an optional cache object if caching was enabled.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -504,14 +528,34 @@ class Exaone4ForCausalLM(Exaone4PreTrainedModel, GenerationMixin):
 
 
 class Exaone4ForSequenceClassification(GenericForSequenceClassification, Exaone4PreTrainedModel):
-    pass
+    """
+    Exaone4ForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's architecture and parameters.
+    """
 
 
 class Exaone4ForTokenClassification(GenericForTokenClassification, Exaone4PreTrainedModel):
-    pass
+    """
+    Exaone4ForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model architecture and parameters.
+    """
 
 
 class Exaone4ForQuestionAnswering(GenericForQuestionAnswering, Exaone4PreTrainedModel):
+    """
+    A model for question answering based on the Exaone4 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's parameters and architecture details.
+    """
+
     base_model_prefix = "transformer"  # For BC, where `transformer` was used instead of `model`
 
 

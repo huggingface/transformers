@@ -74,7 +74,13 @@ class MobileNetV2ImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[MobileNetV2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images so the shortest edge is 256 with bilinear interpolation, center crops to 224x224, rescales by
+        `1/255`, and normalizes with mean and standard deviation `0.5`, by default; any segmentation maps get the same
+        resize and crop.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

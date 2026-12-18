@@ -122,6 +122,16 @@ def compute_retention_mask(video_embeds: torch.Tensor, num_tubelets: int, q: flo
 
 
 class NemotronH_Omni_Reasoning_V3(NemotronH_Omni_Reasoning_V3PreTrainedModel, GenerationMixin):
+    """
+    NemotronH_Omni_Reasoning_V3 is a multimodal model class that integrates language, vision, and audio towers for
+    reasoning tasks.
+
+    Args:
+        config (`NemotronH_Omni_Reasoning_V3_Config`):
+            The configuration object containing settings for the language model, vision model, optional audio tower,
+            and projector dimensions.
+    """
+
     def __init__(self, config: NemotronH_Omni_Reasoning_V3_Config):
         super().__init__(config)
         self.image_token_id = config.image_token_id
@@ -198,8 +208,10 @@ class NemotronH_Omni_Reasoning_V3(NemotronH_Omni_Reasoning_V3PreTrainedModel, Ge
         """
         torch_compilable_check(
             image_grid_hw.prod(-1).sum() == pixel_values.shape[0],
-            lambda: f"`pixel_values` holds {pixel_values.shape[0]} patches but `image_grid_hw` describes "
-            f"{int(image_grid_hw.prod(-1).sum())}",
+            lambda: (
+                f"`pixel_values` holds {pixel_values.shape[0]} patches but `image_grid_hw` describes "
+                f"{int(image_grid_hw.prod(-1).sum())}"
+            ),
         )
         pixel_values = pixel_values.to(dtype=self.vision_model.config.torch_dtype)
         vision_outputs = self.vision_model(pixel_values, image_grid_hw=image_grid_hw, **kwargs)
@@ -326,8 +338,10 @@ class NemotronH_Omni_Reasoning_V3(NemotronH_Omni_Reasoning_V3PreTrainedModel, Ge
         num_tokens = special_mask.sum()
         torch_compilable_check(
             num_tokens * inputs_embeds.shape[-1] == features.numel(),
-            lambda: f"Got {features.numel() // inputs_embeds.shape[-1]} feature vectors for {int(num_tokens)} "
-            f"placeholder tokens (id {token_id})",
+            lambda: (
+                f"Got {features.numel() // inputs_embeds.shape[-1]} feature vectors for {int(num_tokens)} "
+                f"placeholder tokens (id {token_id})"
+            ),
         )
         return special_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
 

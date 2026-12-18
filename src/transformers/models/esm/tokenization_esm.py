@@ -33,6 +33,20 @@ def load_vocab_file(vocab_file):
 class EsmTokenizer(PreTrainedTokenizer):
     """
     Constructs an ESM tokenizer.
+
+    Args:
+        vocab_file (`str`):
+            The path to the vocabulary file containing the list of tokens.
+        unk_token (`str`, *optional*, defaults to `"<unk>"`):
+            The token representing unknown words, defaulting to '<unk>'.
+        cls_token (`str`, *optional*, defaults to `"<cls>"`):
+            The classification token, defaulting to '<cls>'.
+        pad_token (`str`, *optional*, defaults to `"<pad>"`):
+            The padding token, defaulting to '<pad>'.
+        mask_token (`str`, *optional*, defaults to `"<mask>"`):
+            The mask token, defaulting to '<mask>'.
+        eos_token (`str`, *optional*, defaults to `"<eos>"`):
+            The end-of-sequence token, defaulting to '<eos>'.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -89,6 +103,18 @@ class EsmTokenizer(PreTrainedTokenizer):
     def build_inputs_with_special_tokens(
         self, token_ids_0: list[int], token_ids_1: list[int] | None = None
     ) -> list[int]:
+        """
+        Builds a single sequence or a pair of sequences by adding special tokens to the provided token IDs.
+
+        Args:
+            token_ids_0 (`list[int]`):
+                The list of token IDs for the first sequence.
+            token_ids_1 (`list[int]`, *optional*):
+                An optional list of token IDs for the second sequence.
+
+        Returns:
+            `list[int]`: A list of integers representing the input sequence with special tokens added.
+        """
         cls = [self.cls_token_id]
         sep = [self.eos_token_id]  # No sep token in ESM vocabulary
         if token_ids_1 is None:
@@ -133,6 +159,18 @@ class EsmTokenizer(PreTrainedTokenizer):
         return mask
 
     def save_vocabulary(self, save_directory, filename_prefix):
+        """
+        Saves the vocabulary to a file in the specified directory.
+
+        Args:
+            save_directory (`Any`):
+                The directory where the vocabulary will be saved.
+            filename_prefix (`Any`):
+                An optional prefix for the filename of the vocabulary file.
+
+        Returns:
+            `tuple[str]`: A tuple containing the path to the saved vocabulary file.
+        """
         vocab_file = os.path.join(save_directory, (filename_prefix + "-" if filename_prefix else "") + "vocab.txt")
         with open(vocab_file, "w", encoding="utf-8") as f:
             f.write("\n".join(self.all_tokens))

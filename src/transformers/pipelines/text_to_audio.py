@@ -52,6 +52,17 @@ class TextToAudioPipeline(Pipeline):
     from `generation.configuration_utils.py._get_default_generation_params()` will be used.
     - max_new_tokens: 256
 
+    Args:
+        vocoder (`Optional[object]`, *optional*):
+            An optional vocoder model used to convert spectrograms into audio waveforms if the underlying model outputs
+            spectrograms. If not provided, it may be automatically loaded based on the model type.
+        sampling_rate (`Optional[int]`, *optional*):
+            An optional sampling rate for the generated audio. If not provided, it is inferred from the model
+            configuration, generation config, or processor feature extractor.
+        noise_scheduler (`Optional[object]`, *optional*):
+            An optional noise scheduler used during the generation process if required by the specific model
+            architecture.
+
     Example:
 
     ```python

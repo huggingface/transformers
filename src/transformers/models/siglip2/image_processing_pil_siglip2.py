@@ -132,7 +132,13 @@ class Siglip2ImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[Siglip2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image, bilinear by default, so it spans at most 256 patches, rescales it by `1/255`, normalizes it
+        with mean and std `0.5`, then splits it into flattened patches of `patch_size` (16 by default), returning
+        `pixel_values`, `pixel_attention_mask` and `spatial_shapes`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Siglip2ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

@@ -227,6 +227,14 @@ class Olmo2ForCausalLM(OlmoForCausalLM):
 
 
 class Olmo2ForSequenceClassification(OlmoForSequenceClassification):
+    """
+    A model for sequence classification tasks using the Olmo2 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

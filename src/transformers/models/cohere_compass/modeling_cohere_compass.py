@@ -851,6 +851,14 @@ class CohereCompassVisionBlock(GradientCheckpointingLayer):
 
 @auto_docstring
 class CohereCompassVisionModel(CohereCompassPreTrainedModel):
+    """
+    The CohereCompassVisionModel class is the main vision encoder model for the CohereCompass architecture.
+
+    Args:
+        config (`CohereCompassVisionConfig`):
+            A configuration object of type `CohereCompassVisionConfig` that defines the model's hyperparameters.
+    """
+
     config: CohereCompassVisionConfig
     input_modalities = ("image",)
     _can_record_outputs = {
@@ -903,6 +911,10 @@ class CohereCompassVisionModel(CohereCompassPreTrainedModel):
         self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
     ) -> tuple | BaseModelOutputWithDeepstackFeatures:
         """
+        Call this function to process visual inputs by embedding patches, applying positional and rotary embeddings,
+        running transformer blocks with optional deepstack feature extraction, and returning a tuple containing the
+        final hidden states, pooled output, and intermediate deepstack features.
+
         Args:
             hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
                 The final hidden states of the model.
@@ -1362,9 +1374,17 @@ class CohereCompassModel(CohereCompassPreTrainedModel):
     """
 )
 class CohereCompassForConditionalGeneration(CohereCompassPreTrainedModel, GenerationMixin):
+    """
+    CohereCompassForConditionalGeneration is a model class for conditional generation using the CohereCompass architecture.
+
+    Args:
+        config (`CohereCompassConfig`):
+            The configuration object that defines the model's parameters and dimensions.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     def __init__(self, config: CohereCompassConfig):

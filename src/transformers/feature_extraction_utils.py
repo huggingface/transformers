@@ -174,6 +174,9 @@ class BatchFeature(UserDict):
             Values that don't have an array-like structure (e.g., strings, dicts, lists of strings) are
             automatically skipped and won't be converted to tensors. Ragged arrays (lists of arrays with
             different lengths) are still attempted, though they may raise errors during conversion.
+
+        Returns:
+            `BatchFeature`: The same BatchFeature instance after modifying its values in place.
         """
         if tensor_type is None:
             return self
@@ -342,6 +345,8 @@ class FeatureExtractionMixin(PushToHubMixin):
                 The values in kwargs of any keys which are feature extractor attributes will be used to override the
                 loaded values. Behavior concerning key/value pairs whose keys are *not* feature extractor attributes is
                 controlled by the `return_unused_kwargs` keyword parameter.
+            local_files_only (`bool`, *optional*, defaults to `False`):
+                Whether or not to only use local files and not attempt to download any new files from the cache.
 
         Returns:
             A feature extractor of type [`~feature_extraction_utils.FeatureExtractionMixin`].
@@ -367,7 +372,8 @@ class FeatureExtractionMixin(PushToHubMixin):
         )
         assert feature_extractor.return_attention_mask is False
         assert unused_kwargs == {"foo": False}
-        ```"""
+        ```
+        """
         kwargs["cache_dir"] = cache_dir
         kwargs["force_download"] = force_download
         kwargs["local_files_only"] = local_files_only
@@ -401,6 +407,9 @@ class FeatureExtractionMixin(PushToHubMixin):
                 namespace).
             kwargs (`dict[str, Any]`, *optional*):
                 Additional key word arguments passed along to the [`~utils.PushToHubMixin.push_to_hub`] method.
+
+        Returns:
+            `List[str]`: A list containing the path to the saved feature extractor JSON file.
         """
         if os.path.isfile(save_directory):
             raise AssertionError(f"Provided path ({save_directory}) should be a directory, not a file")

@@ -1218,6 +1218,10 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
                 Padding cache of the encoder's causal convolutions, returned by the previous call when streaming.
             use_streaming (`bool`, *optional*):
                 Whether to encode in streaming mode, returning the caches to pass to the next call.
+
+        Returns:
+            `PocketTTSAudioTokenizerEncoderOutput`: A `PocketTTSAudioTokenizerEncoderOutput` object containing the
+            transposed latents, an optional mask for valid frames, and cached states or attentions if requested.
         """
         if self.encoder is None:
             raise ValueError(
@@ -1263,6 +1267,10 @@ class PocketTTSAudioTokenizerModel(PocketTTSAudioTokenizerPreTrainedModel, PreTr
                 Continuous latents to decode, one frame per `config.frame_size` audio samples.
             decoder_cache (`Cache`, *optional*):
                 Key-value cache of the decoder transformer, returned by the previous call when decoding in chunks.
+
+        Returns:
+            `PocketTTSAudioTokenizerDecoderOutput`: A `PocketTTSAudioTokenizerDecoderOutput` object containing the
+            decoded audio values along with any cached states or attentions from the decoder.
         """
         if self.decoder is None:
             raise ValueError(

@@ -1872,6 +1872,12 @@ class Dots3NoteForConditionalGeneration(Dots3NotePreTrainedModel, GenerationMixi
         self.post_init()
 
     def get_audio_features(self, *args, **kwargs):
+        """
+        Call this method to extract audio features from the underlying Dots3Note model.
+
+        Returns:
+            `Any`: The return value is whatever `self.model.get_audio_features` returns.
+        """
         return self.model.get_audio_features(*args, **kwargs)
 
     @can_return_tuple

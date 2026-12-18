@@ -1769,6 +1769,14 @@ class BigBirdModel(BigBirdPreTrainedModel):
 
 
 class BigBirdForPreTraining(BigBirdPreTrainedModel):
+    """
+    BigBirdForPreTraining is a model for pre-training BigBird architectures.
+
+    Args:
+        config (`BigBirdConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     _tied_weights_keys = {
         "cls.predictions.decoder.bias": "cls.predictions.bias",
         "cls.predictions.decoder.weight": "bert.embeddings.word_embeddings.weight",

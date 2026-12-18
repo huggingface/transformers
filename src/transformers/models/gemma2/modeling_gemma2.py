@@ -536,11 +536,23 @@ class Gemma2ForCausalLM(Gemma2PreTrainedModel, GenerationMixin):
 
 
 class Gemma2ForSequenceClassification(GenericForSequenceClassification, Gemma2PreTrainedModel):
-    pass
+    """
+    Gemma2ForSequenceClassification is a model class for sequence classification tasks using the Gemma2 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's hyperparameters and architecture details.
+    """
 
 
 class Gemma2ForTokenClassification(GenericForTokenClassification, Gemma2PreTrainedModel):
-    pass
+    """
+    Gemma2ForTokenClassification is a model class for token classification tasks using the Gemma 2 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 __all__ = [

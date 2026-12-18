@@ -152,6 +152,10 @@ class BackboneConfigMixin:
         """
         Serializes this instance to a Python dictionary. Override the default `to_dict()` from `PreTrainedConfig` to
         include the `out_features` and `out_indices` attributes.
+
+        Returns:
+            `dict`: A Python dictionary containing the serialized configuration with `out_features` and `out_indices`
+            keys added.
         """
         output = super().to_dict()
         output["out_features"] = output.pop("_out_features", None)
@@ -187,6 +191,10 @@ def filter_output_hidden_states(forward_function):
 
 
 class BackboneMixin:
+    """
+    A mixin class that provides backbone initialization and output feature management for transformer models.
+    """
+
     backbone_type: BackboneType | None = None
 
     # Attribute to indicate if the backbone has attention and can return attention outputs.

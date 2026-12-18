@@ -38,7 +38,13 @@ class TimesformerVideoProcessor(BaseVideoProcessor):
     do_sample_frames = False
     model_input_names = ["pixel_values"]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts each video's frames to RGB, then by default resizes the shortest edge to 224, center-crops to 224x224,
+        rescales by `1/255`, and normalizes with mean `[0.485, 0.456, 0.406]` and std `[0.229, 0.224, 0.225]`. Returns
+        the batch with the video tensors under `pixel_values`.
+        """
+    )
     def preprocess(self, videos: VideoInput, **kwargs: Unpack[VideosKwargs]) -> BatchFeature:
         batch = super().preprocess(videos, **kwargs)
         batch["pixel_values"] = batch.pop("pixel_values_videos")

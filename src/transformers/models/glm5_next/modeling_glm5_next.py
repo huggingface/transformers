@@ -1825,6 +1825,14 @@ class Glm5NextVisionRotaryEmbedding(nn.Module):
 
 @auto_docstring
 class Glm5NextVisionModel(Glm5NextPreTrainedModel):
+    """
+    Glm5NextVisionModel is a model class for the GLM-Ocr vision architecture.
+
+    Args:
+        config (`Glm5NextVisionConfig`):
+            The configuration object that defines the model's hyperparameters and dimensions.
+    """
+
     config: Glm5NextVisionConfig
     input_modalities = ("image", "video")
     _no_split_modules = ["Glm5NextVisionBlock"]
@@ -2167,7 +2175,7 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
 
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     input_modalities = ("image", "video", "text")

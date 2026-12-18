@@ -754,6 +754,10 @@ class TrainingArguments:
         resume_from_checkpoint (`str`, *optional*):
             The path to a folder with a valid checkpoint for your model. This argument is not directly used by
             [`Trainer`], it's intended to be used by your training/evaluation scripts instead.
+        local_rank (`int`, *optional*, defaults to -1):
+            The rank of the process in a distributed setting. This parameter is typically set automatically by the
+            launch script (e.g., `torchrun` or `deepspeed`) and should not be manually specified unless running a
+            custom distributed setup.
     """
 
     # Fields that accept dict values via CLI as JSON strings (e.g., '{"key": "value"}').
@@ -2074,6 +2078,10 @@ class TrainingArguments:
         argument.
 
         The choice between the main and replica process settings is made according to the return value of `should_log`.
+
+        Returns:
+            `int`: The integer log level to be used by the current process, determined by the `should_log` flag and the
+            configured `log_level` or `log_level_replica` settings.
         """
 
         # convert to int
@@ -2120,6 +2128,9 @@ class TrainingArguments:
             desc (`str`, *optional*, defaults to `"work"`):
                 a work description to be used in debug logs
 
+
+        Returns:
+            `Any`: The value yielded by the body of the context manager.
         """
         if is_torch_available() and self.world_size > 1:
             main_process_desc = "main local process" if local else "main process"
@@ -2154,6 +2165,15 @@ class TrainingArguments:
     def get_warmup_steps(self, num_training_steps: int):
         """
         Get number of steps used for a linear warmup.
+
+        Args:
+            num_training_steps (`int`):
+                The total number of training steps to perform, used to compute the warmup duration when `warmup_steps`
+                is specified as a float ratio.
+
+        Returns:
+            `int`: The calculated integer number of warmup steps, either equal to `self.warmup_steps` if it is at least
+            1, or the ceiling of the product of `num_training_steps` and `self.warmup_steps` otherwise.
         """
         warmup_steps = (
             int(self.warmup_steps) if self.warmup_steps >= 1 else math.ceil(num_training_steps * self.warmup_steps)
@@ -2176,6 +2196,10 @@ class TrainingArguments:
         """
         Serializes this instance while replace `Enum` by their values (for JSON serialization support). It obfuscates
         the token values by removing their value.
+
+        Returns:
+            `dict`: A dictionary containing all user-facing configuration parameters with Enum values replaced by their
+            string values and token values obfuscated.
         """
         # Exclude non-init fields (they aren't user-facing config)
         d = {field.name: getattr(self, field.name) for field in fields(self) if field.init}
@@ -2205,12 +2229,20 @@ class TrainingArguments:
     def to_json_string(self):
         """
         Serializes this instance to a JSON string.
+
+        Returns:
+            `str`: A JSON string representation of the instance's dictionary, formatted with an indentation of two
+            spaces.
         """
         return json.dumps(self.to_dict(), indent=2)
 
     def to_sanitized_dict(self) -> dict[str, Any]:
         """
         Sanitized serialization to use with TensorBoard's hparams
+
+        Returns:
+            `dict[str, Any]`: A dictionary containing the training arguments converted to a format suitable for
+            TensorBoard's hparams, where all values are either of basic types or string representations.
         """
         d = self.to_dict()
         d = {**d, "train_batch_size": self.train_batch_size, "eval_batch_size": self.eval_batch_size}
@@ -2280,6 +2312,10 @@ class TrainingArguments:
             gradient_checkpointing (`bool`, *optional*):
                 Deprecated alias of `activation_checkpointing`, will be removed in v6.
 
+        Returns:
+            `TrainingArguments`: The modified `TrainingArguments` instance with the training-related attributes
+            updated.
+
         Example:
 
         ```py
@@ -2343,6 +2379,9 @@ class TrainingArguments:
             loss_only (`bool`, *optional*, defaults to `False`):
                 Ignores all outputs except the loss.
 
+        Returns:
+            `TrainingArguments`: The `TrainingArguments` instance itself, allowing for method chaining.
+
         Example:
 
         ```py
@@ -2384,6 +2423,9 @@ class TrainingArguments:
                 The batch size per device (GPU/TPU core/CPU...) used for testing.
             loss_only (`bool`, *optional*, defaults to `False`):
                 Ignores all outputs except the loss.
+
+        Returns:
+            `TrainingArguments`: The TrainingArguments instance with updated testing configuration.
 
         Example:
 
@@ -2430,6 +2472,10 @@ class TrainingArguments:
 
                 This should not be activated when the different nodes use the same storage as the files will be saved
                 with the same names for each node.
+
+        Returns:
+            `TrainingArguments`: The modified `TrainingArguments` instance with the new save strategy and related
+            parameters applied.
 
         Example:
 
@@ -2501,6 +2547,9 @@ class TrainingArguments:
                 node.
             replica_level (`str`, *optional*, defaults to `"passive"`):
                 Logger log level to use on replicas. Same choices as `log_level`
+
+        Returns:
+            `TrainingArguments`: The updated TrainingArguments instance with the new logging configuration applied.
 
         Example:
 
@@ -2577,6 +2626,9 @@ class TrainingArguments:
             revision (`str`, *optional*):
                 The revision to use when pushing to the Hub. Can be a branch name, a tag, or a commit hash.
 
+        Returns:
+            `TrainingArguments`: The `self` object, allowing for method chaining.
+
         Example:
 
         ```py
@@ -2628,6 +2680,9 @@ class TrainingArguments:
                 Optional arguments that are supplied to AnyPrecisionAdamW (only useful when
                 `optim="adamw_anyprecision"`).
 
+        Returns:
+            `TrainingArguments`: The modified `TrainingArguments` instance with updated optimizer settings.
+
         Example:
 
         ```py
@@ -2673,6 +2728,9 @@ class TrainingArguments:
             warmup_steps (`float`, *optional*, defaults to 0):
                 Number of steps used for a linear warmup from 0 to `learning_rate`.  Should be an integer or a float in range `[0,1)`.
                 If smaller than 1, will be interpreted as ratio of steps used for a linear warmup from 0 to `learning_rate`.
+
+        Returns:
+            `TrainingArguments`: The modified `TrainingArguments` instance with the updated scheduler configuration.
 
         Example:
 
@@ -2746,6 +2804,15 @@ class TrainingArguments:
                 Random seed to be used with data samplers. If not set, random generators for data sampling will use the
                 same seed as `self.seed`. This can be used to ensure reproducibility of data sampling, independent of
                 the model seed.
+            train_batch_size (`int`, *optional*, defaults to 8):
+                The number of examples per device to process during training, which updates
+                `per_device_train_batch_size`.
+            eval_batch_size (`int`, *optional*, defaults to 8):
+                The number of examples per device to process during evaluation, which updates
+                `per_device_eval_batch_size`.
+
+        Returns:
+            `TrainingArguments`: The `TrainingArguments` instance itself, allowing for method chaining.
 
         Example:
 

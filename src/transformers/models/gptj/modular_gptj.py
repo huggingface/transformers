@@ -418,10 +418,27 @@ class GPTJForCausalLM(GPTJPreTrainedModel, GenerationMixin):
 
 
 class GPTJForSequenceClassification(GenericForSequenceClassification, GPTJPreTrainedModel):
+    """
+    GPTJForSequenceClassification is a model class for sequence classification tasks using the GPTJ architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model, such as hidden size
+            and number of attention heads.
+    """
+
     base_model_prefix = "transformer"
 
 
 class GPTJForQuestionAnswering(GenericForQuestionAnswering, GPTJPreTrainedModel):
+    """
+    GPTJForQuestionAnswering is a model class for question answering tasks using the GPTJ architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     base_model_prefix = "transformer"
 
     def get_input_embeddings(self):

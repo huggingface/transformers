@@ -478,7 +478,13 @@ class ApertusForCausalLM(ApertusPreTrainedModel, GenerationMixin):
 
 
 class ApertusForTokenClassification(GenericForTokenClassification, ApertusPreTrainedModel):
-    pass
+    """
+    ApertusForTokenClassification is a model for token classification.
+
+    Args:
+        config (`Config`):
+            The configuration object to use when initializing the model.
+    """
 
 
 __all__ = ["ApertusModel", "ApertusForCausalLM", "ApertusForTokenClassification", "ApertusPreTrainedModel"]

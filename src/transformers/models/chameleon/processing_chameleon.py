@@ -92,7 +92,13 @@ class ChameleonProcessor(ProcessorMixin):
     def image_token_ids(self) -> list[int]:
         return [self.image_token_id, self.image_start_token_id, self.image_end_token_id]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Appends the tokenizer's `sep_token` to each text prompt unless `return_for_text_completion=True`, then
+        tokenizes the text and processes the images, returning a `BatchFeature` with `input_ids`, `attention_mask`, and
+        `pixel_values`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

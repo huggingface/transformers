@@ -389,6 +389,15 @@ class InstructBlipEncoder(nn.Module):
 
 
 class InstructBlipVisionModel(InstructBlipPreTrainedModel):
+    """
+    InstructBlipVisionModel is a model class that inherits from InstructBlipPreTrainedModel and implements the vision
+    encoder for the InstructBLIP architecture.
+
+    Args:
+        config (`InstructBlipVisionConfig`):
+            The configuration object of type InstructBlipVisionConfig that defines the model's hyperparameters.
+    """
+
     main_input_name = "pixel_values"
     input_modalities = ("image",)
     config: InstructBlipVisionConfig
@@ -903,6 +912,18 @@ class InstructBlipModel(InstructBlipPreTrainedModel):
     def get_placeholder_mask(self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                Optional tensor of token indices; if provided, it is compared directly against the configured image
+                token ID to create the mask.
+            inputs_embeds (`torch.Tensor`):
+                Tensor of input embeddings used when `input_ids` is not provided; the method compares these embeddings
+                against the embedding of the image token ID to determine the mask.
+
+        Returns:
+            `torch.Tensor`: A boolean tensor with an additional dimension indicating which positions in the input
+            correspond to image placeholders.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(

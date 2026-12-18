@@ -273,6 +273,17 @@ class Gemma4UnifiedImageProcessor(TorchvisionBackend):
         images: ImageInput,
         **kwargs: Unpack[Gemma4UnifiedImageProcessorKwargs],
     ) -> BatchFeature:
+        """
+        Preprocesses input images for the Gemma4Unified model.
+
+        Args:
+            images (`ImageInput`):
+                The input images to preprocess, which can be a single image or a batch of images.
+
+        Returns:
+            `BatchFeature`: A BatchFeature containing the processed pixel values, image position IDs, and the number of
+            soft tokens per image.
+        """
         return super().preprocess(images, **kwargs)
 
     def _preprocess(

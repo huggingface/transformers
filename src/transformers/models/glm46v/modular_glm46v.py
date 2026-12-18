@@ -86,6 +86,14 @@ class Glm46VModel(Glm4vModel):
 
 
 class Glm46VForConditionalGeneration(Glm4vForConditionalGeneration):
+    """
+    A model for conditional generation that processes text, images, and videos.
+
+    Args:
+        config (`Glm46VConfig`):
+            An instance of `Glm46VConfig` containing the configuration parameters for the model.
+    """
+
     pass
 
 

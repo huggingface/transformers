@@ -337,6 +337,14 @@ class MiniCPM3ForCausalLM(LlamaForCausalLM):
 
 
 class MiniCPM3ForSequenceClassification(LlamaForSequenceClassification):
+    """
+    MiniCPM3ForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's architecture and parameters.
+    """
+
     pass
 
 

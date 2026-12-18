@@ -167,6 +167,17 @@ class NemotronH_Omni_Reasoning_V3Processor(ProcessorMixin):
         `video_metadata` the video processor returns. The tokenizer has no real `<video>` token, so
         the chunks use the image token; the model tells image from video by which `pixel_values_*`
         argument was passed.
+
+        Args:
+            video_inputs (`dict`):
+                A dictionary containing the processed video data, including the number of frames, metadata, and pixel
+                values for all temporal groups.
+            video_idx (`int`):
+                The index of the specific video within the batch to process.
+
+        Returns:
+            `str`: A string containing newline-separated blocks, where each block consists of a label describing the
+            frames in a temporal patch followed by the corresponding image tokens.
         """
         num_frames = int(video_inputs["num_frames"][video_idx])
         video_metadata = video_inputs["video_metadata"][video_idx]
@@ -281,17 +292,37 @@ class NemotronH_Omni_Reasoning_V3Processor(ProcessorMixin):
         return MultiModalData(**vision_data)
 
     def batch_decode(self, *args, **kwargs):
-        """Forward to the tokenizer's [`~PreTrainedTokenizer.batch_decode`]."""
+        """Forward to the tokenizer's [`~PreTrainedTokenizer.batch_decode`].
+
+        Returns:
+            `list[str]`: A list of decoded strings from the tokenizer's batch_decode method.
+        """
         return self.tokenizer.batch_decode(*args, **kwargs)
 
     def decode(self, *args, **kwargs):
-        """Forward to the tokenizer's [`~PreTrainedTokenizer.decode`]."""
+        """Forward to the tokenizer's [`~PreTrainedTokenizer.decode`].
+
+        Returns:
+            `str`: The decoded text from the tokenizer, which is a string.
+        """
         return self.tokenizer.decode(*args, **kwargs)
 
     def post_process_image_text_to_text(
         self, generated_outputs, skip_special_tokens=True, clean_up_tokenization_spaces=False, **kwargs
     ):
-        """Decode the model's generated token ids into text."""
+        """Decode the model's generated token ids into text.
+
+        Args:
+            generated_outputs (`Union[list, BatchFeature]`):
+                The generated outputs containing token ids to be decoded into text.
+            skip_special_tokens (`bool`, *optional*, defaults to `True`):
+                If True, special tokens are skipped during decoding.
+            clean_up_tokenization_spaces (`bool`, *optional*, defaults to `False`):
+                If True, extra spaces around punctuation and at the end of the string are removed.
+
+        Returns:
+            `list[str]`: A list of strings representing the decoded text from the generated token ids.
+        """
         return self.tokenizer.batch_decode(
             generated_outputs,
             skip_special_tokens=skip_special_tokens,

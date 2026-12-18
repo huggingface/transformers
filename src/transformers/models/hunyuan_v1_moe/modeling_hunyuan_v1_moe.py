@@ -597,7 +597,14 @@ class HunYuanMoEV1ForCausalLM(HunYuanMoEV1PreTrainedModel, GenerationMixin):
 
 
 class HunYuanMoEV1ForSequenceClassification(GenericForSequenceClassification, HunYuanMoEV1PreTrainedModel):
-    pass
+    """
+    HunYuanMoEV1ForSequenceClassification is a model class for sequence classification tasks using the HunYuanMoE
+    architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 __all__ = [

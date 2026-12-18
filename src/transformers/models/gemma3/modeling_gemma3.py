@@ -754,6 +754,20 @@ class Gemma3Model(Gemma3PreTrainedModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The tokenized input text sequence, which may contain special image placeholder tokens identified by
+                `config.image_token_id`.
+            inputs_embeds (`torch.Tensor`):
+                The embedded representation of the input sequence, used as an alternative to `input_ids` if they are
+                not provided.
+            image_features (`torch.Tensor`):
+                The tensor containing the extracted multimodal features from the vision tower that must match the count
+                of image placeholders.
+
+        Returns:
+            `torch.Tensor`: A boolean mask indicating which positions in the input correspond to image placeholders.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(
@@ -1046,6 +1060,14 @@ class Gemma3TextForSequenceClassification(GenericForSequenceClassification, Gemm
 
 
 class Gemma3ForSequenceClassification(GenericForSequenceClassification, Gemma3PreTrainedModel):
+    """
+    Gemma3ForSequenceClassification is a model class for sequence classification tasks using the Gemma 3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
@@ -1059,6 +1081,34 @@ class Gemma3ForSequenceClassification(GenericForSequenceClassification, Gemma3Pr
         labels: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> SequenceClassifierOutputWithPast:
+        """
+        Call this function to run the Gemma3 model forward pass for sequence classification.
+
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                A tensor of token indices representing the input sequence, or `None` if using pre-embedded inputs.
+            pixel_values (`torch.Tensor`, *optional*):
+                A tensor of pixel values representing image inputs, or `None` if no images are provided.
+            attention_mask (`torch.Tensor`, *optional*):
+                A tensor indicating which tokens in the input are valid, or `None` if all tokens are considered valid.
+            position_ids (`torch.LongTensor`, *optional*):
+                A tensor specifying the position index for each token in the input sequence, or `None` to use default
+                positions.
+            cache (`Cache`, *optional*):
+                An optional cache object containing past key and value states for efficient inference with attention
+                mechanisms.
+            token_type_ids (`torch.LongTensor`, *optional*):
+                A tensor indicating different types of tokens in the input sequence, such as distinguishing sentence A
+                from sentence B, or `None` if not needed.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Pre-computed embeddings for the input tokens, used instead of `input_ids` when available.
+            labels (`torch.LongTensor`, *optional*):
+                A tensor of ground truth labels for computing loss during training, or `None` for inference.
+
+        Returns:
+            `SequenceClassifierOutputWithPast`: The output of the sequence classifier containing logits and other
+            relevant information.
+        """
         return super().forward(
             input_ids=input_ids,
             attention_mask=attention_mask,

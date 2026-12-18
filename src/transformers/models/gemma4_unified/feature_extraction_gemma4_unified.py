@@ -114,6 +114,10 @@ class Gemma4UnifiedAudioFeatureExtractor(SequenceFeatureExtractor):
                 Whether to truncate audio above `max_length` tokens.
             return_tensors (`str`, *optional*):
                 The type of tensors to return.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the padded input features and an `input_features_mask`
+            key with a boolean array indicating valid tokens.
         """
         # Normalize input to list of 1-D arrays
         if isinstance(raw_speech, np.ndarray) and raw_speech.ndim == 1:

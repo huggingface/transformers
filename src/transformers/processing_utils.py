@@ -758,6 +758,17 @@ class ProcessorMixin(PushToHubMixin):
         audio: AudioInput | None = None,
         **kwargs: Unpack[ProcessingKwargs],
     ):
+        r"""
+        images (`ImageInput`, *optional*):
+            Optional input images to be processed by the image processor if it exists.
+        text (`TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput]`, *optional*):
+            Optional input text which can be a string, list of strings, pre-tokenized input, or list of pre-tokenized
+            inputs.
+        videos (`VideoInput`, *optional*):
+            Optional input videos to be processed by the video processor if it exists.
+        audio (`AudioInput`, *optional*):
+            Optional input audio to be processed by the audio processor if it exists.
+        """
         images, text, videos, audio = self.prepare_inputs_layout(
             images=images, text=text, videos=videos, audio=audio, **kwargs
         )
@@ -828,6 +839,23 @@ class ProcessorMixin(PushToHubMixin):
         Normalize and prefetch inputs before processing. Wraps text in a list for multimodal
         processors, fetches remote images and audio if URLs are provided, and ensures audio
         is properly batched. Returns the normalized `(images, text, videos, audio)` tuple.
+
+        Args:
+            images (`ImageInput`, *optional*):
+                The input images to be processed. If provided and an image processor exists, remote images are fetched
+                via the image processor.
+            text (`TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput]`, *optional*):
+                The input text which may be a string, pre-tokenized input, or a list of these. If the processor
+                supports special multimodal tokens and the input is a single string, it is wrapped in a list.
+            videos (`VideoInput`, *optional*):
+                The input videos to be processed. This parameter is passed through without modification in this method.
+            audio (`AudioInput`, *optional*):
+                The input audio which may be a URL or file path. If provided and an audio processor exists, the audio
+                is fetched and converted into a list.
+
+        Returns:
+            `tuple`: A tuple containing the normalized and prefetched images, text, videos, and audio inputs ready for
+            further processing.
         """
         # To support BC with models in pre-MLLM era, don't wrap text in list
         if self.all_special_multimodal_tokens and text is not None:
@@ -1283,6 +1311,9 @@ class ProcessorMixin(PushToHubMixin):
                 namespace).
             kwargs (`dict[str, Any]`, *optional*):
                 Additional key word arguments passed along to the [`~utils.PushToHubMixin.push_to_hub`] method.
+
+        Returns:
+            `list[str]`: A list containing the paths to the saved files.
         """
         os.makedirs(save_directory, exist_ok=True)
 
@@ -1965,6 +1996,20 @@ class ProcessorMixin(PushToHubMixin):
                 Additional keyword arguments passed along to both
                 [`~feature_extraction_utils.FeatureExtractionMixin.from_pretrained`] and
                 [`~tokenization_utils_base.PreTrainedTokenizer.from_pretrained`].
+            cache_dir (`str | os.PathLike`, *optional*):
+                The directory where files will be cached, if not specified the default cache directory is used.
+            force_download (`bool`, *optional*, defaults to `False`):
+                Whether to overwrite existing cached files and force re-downloading them.
+            local_files_only (`bool`, *optional*, defaults to `False`):
+                Whether or not to use only local files and not attempt to download any new models.
+            token (`str | bool`, *optional*):
+                The token to use as HTTP bearer authorization for remote files, which can also be `True` or `None`.
+            revision (`str`, *optional*, defaults to `"main"`):
+                The specific model version to use when downloading the model.
+
+        Returns:
+            `SpecificProcessorType`: An instance of the processor class initialized with the configuration and weights
+            from the pretrained model.
         """
         kwargs["cache_dir"] = cache_dir
         kwargs["force_download"] = force_download
@@ -2179,6 +2224,9 @@ class ProcessorMixin(PushToHubMixin):
         """
         This method forwards all its arguments to PreTrainedTokenizer's [`~PreTrainedTokenizer.batch_decode`]. Please
         refer to the docstring of this method for more information.
+
+        Returns:
+            `list[str]`: A list of decoded strings corresponding to the input token sequences.
         """
         if not hasattr(self, "tokenizer"):
             raise ValueError(f"Cannot batch decode text: {self.__class__.__name__} has no tokenizer.")
@@ -2188,6 +2236,9 @@ class ProcessorMixin(PushToHubMixin):
         """
         This method forwards all its arguments to PreTrainedTokenizer's [`~PreTrainedTokenizer.decode`]. Please refer to
         the docstring of this method for more information.
+
+        Returns:
+            `str | List[str]`: The decoded text string or list of strings produced by the tokenizer.
         """
         if not hasattr(self, "tokenizer"):
             raise ValueError(f"Cannot decode text: {self.__class__.__name__} has no tokenizer.")
@@ -2483,6 +2534,33 @@ class ProcessorMixin(PushToHubMixin):
                 See the tokenizer's `apply_chat_template`.
                 Requires `tokenize=True`. Defaults to `tokenizer.sanitize_control_tokens` when the output is tokenized
                 and `return_assistant_tokens_mask` is not set.
+            tools (`list[dict]`, *optional*):
+                A list of tool definitions passed to the template for use in function calls within the conversation.
+            documents (`list[dict[str, str]]`, *optional*):
+                A list of document objects that can be referenced by the chat template variables.
+            add_generation_prompt (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to append a generation prompt at the end of the formatted text.
+            continue_final_message (`bool | str`, *optional*, defaults to `False`):
+                A boolean or string specifying whether to continue the final message in the conversation or start a new
+                one.
+            return_assistant_tokens_mask (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to return a mask identifying tokens generated by the assistant.
+            tokenize (`bool`, *optional*, defaults to `False`):
+                A boolean flag determining if the formatted prompt should be converted into token IDs using the
+                tokenizer.
+            return_tensors (`str | TensorType | None`, *optional*, defaults to `"auto"`):
+                The type of tensors to return if tokenization is enabled, such as 'pt' for PyTorch tensors.
+            return_dict (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to return a dictionary containing all processed outputs instead of
+                just the input IDs.
+            load_audio_from_video (`bool`, *optional*, defaults to `False`):
+                A boolean flag specifying whether to extract audio from video inputs when processing multimodal data.
+            processor_kwargs (`dict`, *optional*):
+                A dictionary containing additional keyword arguments to pass to the underlying processor methods.
+
+        Returns:
+            `str`: Either a formatted string prompt, a tensor of token IDs, or a dictionary containing the processed
+            inputs depending on the `tokenize` and `return_dict` flags.
         """
         processor_kwargs = processor_kwargs or {}
 
@@ -2717,11 +2795,18 @@ class OmniModalProcessorMixin(ProcessorMixin):
         **kwargs: Unpack[OmniModalProcessingKwargs],
     ):
         r"""
+        images (`ImageInput`, *optional*):
+            A list of image tensors or paths to be processed by the image processor if available.
+        text (`TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput]`, *optional*):
+            The input text which can be raw strings, pre-tokenized inputs, or lists thereof, containing potential
+            placeholders for other modalities.
+        videos (`VideoInput`, *optional*):
+            A list of video tensors or paths to be processed by the video processor if available.
+        audio (`AudioInput`, *optional*):
+            A list of audio tensors or paths to be processed by the audio processor if available.
         audio_from_video_indices (`list[int]`, *optional*):
-            A list that describes the source of each audio slot where
-                - `None` -> standalone audio associated with no video track
-                - `i`    -> audio extracted from videos[i]
-            If `audio` has one entry per slot, the audio of `videos[i]` is taken from it instead of decoded.
+            An optional list indicating the source of each audio slot where None represents standalone audio and an
+            integer i indicates audio extracted from videos[i].
         """
         images, text, videos, audio = self.prepare_inputs_layout(
             images=images, text=text, videos=videos, audio=audio, **kwargs

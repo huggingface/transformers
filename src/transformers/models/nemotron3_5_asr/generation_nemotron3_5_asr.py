@@ -26,6 +26,21 @@ class Nemotron3_5AsrGenerationMixin(NemotronAsrStreamingGenerationMixin):
     @deprecate_kwarg("past_key_values", "6.0.0", new_name="cache")
     @deprecate_kwarg("cache_params", "6.0.0", new_name="cache")
     def generate(self, inputs=None, generation_config=None, **kwargs):
+        """
+        Generate audio transcription text from input audio features using the Nemotron 3.5 ASR model with RNN-T
+        architecture.
+
+        Args:
+            inputs (`Union[torch.Tensor, None]`, *optional*):
+                The input audio features or tokens to process for transcription, which can be `None` if not explicitly
+                provided.
+            generation_config (`GenerationConfig`, *optional*):
+                An optional configuration object containing parameters that control the generation process, such as
+                temperature and max length.
+
+        Returns:
+            `str`: A generated transcription string representing the decoded audio content.
+        """
         self._prompt_ids = kwargs.pop("prompt_ids", None)
         get_audio_features = self.get_audio_features
 

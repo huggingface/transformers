@@ -171,14 +171,39 @@ class MistralForCausalLM(LlamaForCausalLM):
 
 
 class MistralForTokenClassification(LlamaForTokenClassification):
+    """
+    MistralForTokenClassification is a model class for token classification tasks using the Mistral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class MistralForSequenceClassification(LlamaForSequenceClassification):
+    """
+    MistralForSequenceClassification is a model class for sequence classification tasks using the Mistral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
-class MistralForQuestionAnswering(GenericForQuestionAnswering, MistralPreTrainedModel): ...
+class MistralForQuestionAnswering(GenericForQuestionAnswering, MistralPreTrainedModel):
+    """
+    MistralForQuestionAnswering is a model class for question answering tasks using the Mistral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
+    ...
 
 
 __all__ = [

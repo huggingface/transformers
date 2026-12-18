@@ -242,13 +242,40 @@ class Qwen2MoeForCausalLM(MixtralForCausalLM, GenerationMixin):
         self.model = Qwen2MoeModel(config)
 
 
-class Qwen2MoeForSequenceClassification(GenericForSequenceClassification, Qwen2MoePreTrainedModel): ...
+class Qwen2MoeForSequenceClassification(GenericForSequenceClassification, Qwen2MoePreTrainedModel):
+    """
+    A model for sequence classification tasks using the Qwen2Moe architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
+    ...
 
 
-class Qwen2MoeForTokenClassification(GenericForTokenClassification, Qwen2MoePreTrainedModel): ...
+class Qwen2MoeForTokenClassification(GenericForTokenClassification, Qwen2MoePreTrainedModel):
+    """
+    A model for token classification using the Qwen2Moe architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
+    ...
 
 
-class Qwen2MoeForQuestionAnswering(GenericForQuestionAnswering, Qwen2MoePreTrainedModel): ...
+class Qwen2MoeForQuestionAnswering(GenericForQuestionAnswering, Qwen2MoePreTrainedModel):
+    """
+    A model for question answering using the Qwen2Moe architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use in combination with the model.
+    """
+
+    ...
 
 
 __all__ = [

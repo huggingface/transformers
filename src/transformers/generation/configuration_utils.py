@@ -1019,6 +1019,9 @@ class GenerationConfig(PushToHubMixin):
                 The values in kwargs of any keys which are configuration attributes will be used to override the loaded
                 values. Behavior concerning key/value pairs whose keys are *not* configuration attributes is controlled
                 by the `return_unused_kwargs` keyword parameter.
+            local_files_only (`bool`, *optional*, defaults to `False`):
+                Whether or not to only look at local files (i.e., do not try to download the model from
+                huggingface.co).
 
         Returns:
             [`GenerationConfig`]: The configuration object instantiated from this pretrained model.
@@ -1049,7 +1052,8 @@ class GenerationConfig(PushToHubMixin):
 
         >>> unused_kwargs
         {'foo': False}
-        ```"""
+        ```
+        """
         config_file_name = config_file_name if config_file_name is not None else GENERATION_CONFIG_NAME
 
         proxies = kwargs.pop("proxies", None)
@@ -1488,6 +1492,19 @@ class WatermarkingConfig(BaseWatermarkingConfig):
         - context_width(`int`):
             The number of previous tokens kept when seeding. Only "selfhash" uses all of them; "lefthash" seeds on
             the last token alone, so `context_width > 1` does not change its green lists.
+
+    Args:
+        greenlist_ratio (`float`, *optional*, defaults to 0.25):
+            The ratio of green tokens used to the vocabulary size, which defaults to 0.25.
+        bias (`float`, *optional*, defaults to 2.0):
+            The bias value added to the logits of selected green tokens, which defaults to 2.0.
+        hashing_key (`int`, *optional*, defaults to 15485863):
+            An integer hashing key used for watermarking, which defaults to 15485863.
+        seeding_scheme (`str`, *optional*, defaults to `"lefthash"`):
+            The algorithm for selecting green tokens, accepting either 'lefthash' or 'selfhash', with 'lefthash' as the
+            default.
+        context_width (`int`, *optional*, defaults to 1):
+            The number of previous tokens kept when seeding, which defaults to 1.
     """
 
     def __init__(

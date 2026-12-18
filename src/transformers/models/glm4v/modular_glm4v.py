@@ -563,6 +563,15 @@ class Glm4vPreTrainedModel(Qwen2_5_VLPreTrainedModel):
 
 
 class Glm4vVisionModel(Glm4vPreTrainedModel):
+    """
+    Glm4vVisionModel is a model class for processing vision inputs.
+
+    Args:
+        config (`Glm4vVisionConfig`):
+            A configuration object of type `Glm4vVisionConfig` that defines the model's architecture and
+            hyperparameters.
+    """
+
     config: Glm4vVisionConfig
     input_modalities = ("image", "video")
     _no_split_modules = ["Glm4vVisionBlock"]
@@ -933,6 +942,15 @@ class Glm4vModel(Qwen2VLModel):
 
 
 class Glm4vForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
+    """
+    Glm4vForConditionalGeneration is a model class for conditional generation using the GLM-4V architecture.
+
+    Args:
+        config (`Glm4vConfig`):
+            The configuration object specifying the model parameters, passed to the parent initializer and used to
+            construct the language model and linear head.
+    """
+
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,

@@ -81,6 +81,9 @@ class VibeVoiceAcousticTokenizerFeatureExtractor(SequenceFeatureExtractor):
         **kwargs,
     ) -> BatchFeature:
         """
+        Call the feature extractor to process audio input into a batch of tensors with optional padding and
+        normalization.
+
         Args:
             audio (`np.ndarray`, `torch.Tensor`, `list[np.ndarray]`, `list[torch.Tensor]`:
                 The sequence or batch of sequences to be processed. Each sequence can be a numpy array, a torch tensor,
@@ -101,7 +104,19 @@ class VibeVoiceAcousticTokenizerFeatureExtractor(SequenceFeatureExtractor):
             pad_to_multiple_of (`int`, *optional*):
                 If set will pad the sequence to a multiple of the provided value. Defaults to
                 `self.pad_to_multiple_of` if not provided.
+            max_length (`int`, *optional*):
+                The maximum length to pad sequences to if `padding` is set to `'max_length'`, or the maximum acceptable
+                input length for the model if not provided.
+            return_attention_mask (`bool | None`, *optional*, defaults to `True`):
+                Whether to return the attention mask as part of the output, which is renamed to `padding_mask` in the
+                returned dictionary.
+            return_tensors (`str | None`, *optional*, defaults to `"pt"`):
+                The type of tensors to return, which must be `'pt'` for PyTorch tensors; other values raise an error.
 
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing normalized audio inputs as tensors and optionally a
+            padding mask.
         """
         if pad_to_multiple_of is None:
             pad_to_multiple_of = self.pad_to_multiple_of

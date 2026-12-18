@@ -27,7 +27,13 @@ if is_torch_available():
 
 
 class ModelRunner(ABC):
-    """Runs one exported program on its backend: `runner(**kwargs)` returns what the source model returns."""
+    """Runs one exported program on its backend: `runner(**kwargs)` returns what the source model returns.
+
+    Args:
+        metadata (`ExportMetadata`):
+            An `ExportMetadata` object containing the export specification, output tree structure, and constants
+            required to reconstruct model outputs.
+    """
 
     def __init__(self, metadata: ExportMetadata):
         self.metadata = metadata
@@ -45,7 +51,16 @@ class ModelRunner(ABC):
         return getattr(torch, self.metadata.export_dtype)
 
     def unflatten(self, outputs: list) -> Any:
-        """Rebuild the model's outputs from the program's flat ones (which come last) and the recorded constants."""
+        """Rebuild the model's outputs from the program's flat ones (which come last) and the recorded constants.
+
+        Args:
+            outputs (`list`):
+                A list containing the flattened outputs from the program, where the last elements correspond to the
+                flat leaves and earlier elements are constants.
+
+        Returns:
+            `Any`: The reconstructed output structure of the model built from the leaves and tree specification.
+        """
         tensors = iter(outputs[len(outputs) - (self.out_spec.num_leaves - len(self.out_constants)) :])
         leaves = [
             self.out_constants[index] if index in self.out_constants else next(tensors)
@@ -57,7 +72,19 @@ class ModelRunner(ABC):
     @abstractmethod
     def from_program(cls, program: Any, metadata: ExportMetadata, device=None) -> ModelRunner:
         """A runner for a program as an export returns it or [`~HfExporter.load_program`] reads it back, on
-        `device` (the backend's default when `None`)."""
+        `device` (the backend's default when `None`).
+
+        Args:
+            program (`Any`):
+                The exported program to run, which can be returned by a runner or loaded via `HfExporter.load_program`.
+            metadata (`ExportMetadata`):
+                Export metadata containing information about the output specification and constants.
+            device (`Any`, *optional*):
+                The target device where the program will execute; defaults to the backend's default if not provided.
+
+        Returns:
+            `ModelRunner`: A new ModelRunner instance configured to run the provided program on the specified device.
+        """
 
     @abstractmethod
     def __call__(self, share_inputs: bool = True, share_outputs: bool = False, **kwargs) -> Any:

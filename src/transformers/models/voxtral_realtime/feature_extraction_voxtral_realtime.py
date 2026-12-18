@@ -52,6 +52,9 @@ class VoxtralRealtimeFeatureExtractor(SequenceFeatureExtractor):
                 The window length for the STFT computation.
             padding_value (`float`, *optional*, defaults to 0.0):
                 Padding value used to pad the audio. Should correspond to silences.
+            global_log_mel_max (`float`, *optional*, defaults to 1.5):
+                Maximum value for the global log-mel spectrogram normalization. If set, it is used to clamp the
+                maximum value of the log-spectrogram during feature extraction.
     """
 
     model_input_names = ["input_features", "attention_mask"]

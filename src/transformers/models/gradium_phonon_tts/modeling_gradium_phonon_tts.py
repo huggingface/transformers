@@ -877,7 +877,16 @@ class GradiumPhononTTSForConditionalGeneration(GradiumPhononTTSPreTrainedModel, 
         self.latent_stats_num_updates += 1
 
     def denormalize_latents(self, audio_latents: torch.Tensor) -> torch.Tensor:
-        """Maps latents from the flow head's normalised space to the audio tokenizer's."""
+        """Maps latents from the flow head's normalised space to the audio tokenizer's.
+
+        Args:
+            audio_latents (`torch.Tensor`):
+                The input tensor containing normalized audio latents that need to be converted.
+
+        Returns:
+            `torch.Tensor`: A tensor of the same shape as the input, containing the denormalized audio latents cast to
+            the input's data type.
+        """
         return (audio_latents * self.latent_std + self.latent_mean).to(audio_latents.dtype)
 
 

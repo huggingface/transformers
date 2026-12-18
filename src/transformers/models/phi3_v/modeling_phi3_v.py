@@ -177,6 +177,19 @@ class Phi3VModel(Phi3VPreTrainedModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The input token IDs tensor. If provided, it is used to identify placeholder tokens by comparing them
+                against the configured image token ID.
+            inputs_embeds (`torch.Tensor`):
+                The input embeddings tensor. This is used if `input_ids` is not provided to generate a mask based on
+                the embedding corresponding to the image token ID.
+            image_features (`torch.Tensor`):
+                The tensor containing the multimodal image features extracted from the vision tower.
+
+        Returns:
+            `torch.Tensor`: A boolean mask indicating which positions in the input correspond to image placeholders.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(

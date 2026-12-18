@@ -50,15 +50,41 @@ class ModuleFusionSpec:
     target_modules_patterns: tuple[str, ...] = ()
 
     def get_empty_log(self, model_name: str) -> str:
-        """Return the log message emitted when no compatible modules are found."""
+        """Return the log message emitted when no compatible modules are found.
+
+        Args:
+            model_name (`str`):
+                The name of the model for which the log message is generated.
+
+        Returns:
+            `str`: A string containing a message stating that no compatible classes were found to fuse for the given
+            model name.
+        """
         return f"No compatible {type(self).__name__} classes found to fuse for {model_name}"
 
     def is_fusable(self, module: nn.Module) -> bool:
-        """Return whether `module` is compatible with this fusion family."""
+        """Return whether `module` is compatible with this fusion family.
+
+        Args:
+            module (`nn.Module`):
+                The `nn.Module` instance to check for compatibility.
+
+        Returns:
+            `bool`: A boolean indicating whether the module is compatible with this fusion family.
+        """
         raise NotImplementedError
 
     def is_fused(self, module: nn.Module) -> bool:
-        """Return whether `module` is an instance of a class built by `make_fused_class`."""
+        """Return whether `module` is an instance of a class built by `make_fused_class`.
+
+        Args:
+            module (`nn.Module`):
+                The module to check, which must be an instance of `nn.Module`.
+
+        Returns:
+            `bool`: A boolean indicating whether the provided module is an instance of a class built by
+            `make_fused_class`.
+        """
         raise NotImplementedError
 
     def make_fused_class(self, original_cls: type[nn.Module]) -> type[nn.Module]:
@@ -66,7 +92,16 @@ class ModuleFusionSpec:
         raise NotImplementedError
 
     def make_transforms(self, module: nn.Module) -> list[WeightTransform]:
-        """Build the weight transforms that load and save the fused `module` in the original checkpoint layout."""
+        """Build the weight transforms that load and save the fused `module` in the original checkpoint layout.
+
+        Args:
+            module (`nn.Module`):
+                The `nn.Module` instance that has been fused, for which the weight transforms are being constructed.
+
+        Returns:
+            `list[WeightTransform]`: A list of `WeightTransform` objects that handle loading and saving weights for the
+            specified module.
+        """
         raise NotImplementedError
 
 
@@ -210,7 +245,19 @@ def _iter_enabled_fusions(fusion_config: Mapping[str, bool | Mapping[str, Any]])
 def get_fusion_patch_mapping(
     cls: "type[PreTrainedModel]", config: "PretrainedConfig", fusion_config: Mapping[str, bool | Mapping[str, Any]]
 ) -> dict[str, type[nn.Module]]:
-    """Return the module classes to replace while one model of class `cls` is initialized with `fusion_config`."""
+    """Return the module classes to replace while one model of class `cls` is initialized with `fusion_config`.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object of the pre-trained model class `cls` that will be initialized.
+        fusion_config (`Mapping[str, bool | Mapping[str, Any]]`):
+            A mapping defining which fusions are enabled, where each value can be a boolean or another mapping
+            specifying fusion details.
+
+    Returns:
+        `dict[str, type[nn.Module]]`: A dictionary containing the module classes that should be replaced during the
+        initialization of the model.
+    """
 
     patch_mapping = {}
     for fusion_name in _iter_enabled_fusions(fusion_config):
@@ -223,7 +270,16 @@ def get_fusion_patch_mapping(
 
 
 def get_fusion_weight_transforms(model: nn.Module) -> list[WeightTransform]:
-    """Return the weight transforms that load and save the fused modules of `model` in the original checkpoint layout."""
+    """Return the weight transforms that load and save the fused modules of `model` in the original checkpoint layout.
+
+    Args:
+        model (`nn.Module`):
+            An nn.Module instance representing the model containing potentially fused modules.
+
+    Returns:
+        `list[WeightTransform]`: A list of WeightTransform objects corresponding to the fused modules found in the
+        model.
+    """
 
     transforms = {
         tuple(transform.source_patterns): transform

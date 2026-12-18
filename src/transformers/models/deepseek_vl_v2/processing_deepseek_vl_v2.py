@@ -42,7 +42,14 @@ class DeepseekVLV2Processor(ProcessorMixin):
         self.downsample_ratio = downsample_ratio
         super().__init__(image_processor, tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Decides per image whether to tile it into patches by counting image tokens in each prompt: unless
+        `crop_to_patches` is passed, an image is tiled only when its prompt contains at most two images. Then processes
+        the images with the image processor and tokenizes the text with image placeholders expanded, returning
+        everything as a `BatchFeature`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

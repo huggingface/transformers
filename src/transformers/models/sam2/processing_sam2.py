@@ -50,7 +50,13 @@ class Sam2Processor(ProcessorMixin):
         self.point_pad_value = point_pad_value
         self.target_size = target_size if target_size is not None else self.image_processor.size["height"]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes images and segmentation maps with the image processor (or records `original_sizes` alone when no
+        images are given), validates `input_points`, `input_labels` and `input_boxes`, pads points and labels to a
+        common shape, and rescales point and box coordinates from the original to the target size.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

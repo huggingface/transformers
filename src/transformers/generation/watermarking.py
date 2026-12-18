@@ -198,6 +198,16 @@ class WatermarkDetector:
     ) -> WatermarkDetectorOutput | np.ndarray:
         """
                 Args:
+                    input_ids (`torch.LongTensor`):
+                        A `torch.LongTensor` containing the token IDs of the text to be analyzed for watermarks. It is
+                        recommended to remove the prompt from this input as it can negatively affect detection
+                        accuracy.
+                    z_threshold (`float`, *optional*, defaults to 3.0):
+                        A float value that determines the sensitivity of the detector; higher values reduce sensitivity
+                        while lower values increase it, with a default of 3.0.
+                    return_dict (`bool`, *optional*, defaults to `False`):
+                        A boolean flag indicating whether to return a `WatermarkDetectorOutput` object or just the
+                        boolean predictions array, defaulting to False.
                 input_ids (`torch.LongTensor`):
                     The watermark generated text. It is advised to remove the prompt, which can affect the detection.
                 z_threshold (`Dict`, *optional*, defaults to `3.0`):
@@ -540,6 +550,16 @@ class SynthIDTextWatermarkDetector:
     def __call__(self, tokenized_outputs: torch.Tensor):
         # eos mask is computed, skip first ngram_len - 1 tokens
         # eos_mask will be of shape [batch_size, output_len]
+        """
+        Call the detector to determine if the provided tokenized outputs contain a watermark.
+
+        Args:
+            tokenized_outputs (`torch.Tensor`):
+                The input tensor containing tokenized text outputs.
+
+        Returns:
+            `torch.Tensor`: The result of the detector module applied to the computed g-values and combined mask.
+        """
         eos_token_mask = self.logits_processor.compute_eos_token_mask(
             input_ids=tokenized_outputs,
             eos_token_id=self.tokenizer.eos_token_id,

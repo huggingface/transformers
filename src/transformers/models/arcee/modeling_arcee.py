@@ -481,17 +481,38 @@ class ArceeForCausalLM(ArceePreTrainedModel, GenerationMixin):
 
 @auto_docstring(checkpoint="arcee-ai/AFM-4.5B")
 class ArceeForSequenceClassification(GenericForSequenceClassification, ArceePreTrainedModel):
-    pass
+    """
+    A model for sequence classification tasks using a Arcee pre-trained transformer.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use for initializing the model.
+    """
 
 
 @auto_docstring(checkpoint="arcee-ai/AFM-4.5B")
 class ArceeForQuestionAnswering(GenericForQuestionAnswering, ArceePreTrainedModel):
+    """
+    ArceeForQuestionAnswering is a model class for performing question answering tasks using the Arcee architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     base_model_prefix = "transformer"  # For BC, where `transformer` was used instead of `model`
 
 
 @auto_docstring(checkpoint="arcee-ai/AFM-4.5B")
 class ArceeForTokenClassification(GenericForTokenClassification, ArceePreTrainedModel):
-    pass
+    """
+    A Arcee-based model for token classification tasks.
+
+    Args:
+        config (`ArceeConfig`):
+            The model configuration object, typically an instance of ArceeConfig, which defines the model's
+            architecture and parameters.
+    """
 
 
 __all__ = [

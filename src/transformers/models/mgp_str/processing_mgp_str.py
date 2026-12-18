@@ -47,6 +47,12 @@ class MgpstrProcessor(ProcessorMixin):
 
     @auto_docstring
     def __call__(self, text=None, images=None, **kwargs):
+        r"""
+        text (`Optional[Union[str, List[str]]]`, *optional*):
+            The text input to be processed, which can be a string or a batch of strings.
+        images (`Optional[Union[torch.Tensor, List[torch.Tensor]]]`, *optional*):
+            The image input to be processed, which can be a tensor or a list of tensors.
+        """
         model_inputs = super().__call__(images=images, text=text, **kwargs)
         if text is not None and images is not None:
             model_inputs["labels"] = model_inputs.pop("input_ids")

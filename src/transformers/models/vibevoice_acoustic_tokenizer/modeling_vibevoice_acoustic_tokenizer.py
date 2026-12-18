@@ -371,6 +371,15 @@ class VibeVoiceAcousticTokenizerPreTrainedModel(PreTrainedModel):
 
 
 class VibeVoiceAcousticTokenizerEncoderModel(VibeVoiceAcousticTokenizerPreTrainedModel):
+    """
+    VibeVoiceAcousticTokenizerEncoderModel is a model class that implements the encoder part of the Vibe Voice acoustic
+    tokenizer.
+
+    Args:
+        config (`VibeVoiceAcousticTokenizerEncoderConfig`):
+            The configuration object containing all necessary parameters for initializing the model components.
+    """
+
     config: VibeVoiceAcousticTokenizerEncoderConfig
 
     def __init__(self, config: VibeVoiceAcousticTokenizerEncoderConfig):
@@ -392,6 +401,23 @@ class VibeVoiceAcousticTokenizerEncoderModel(VibeVoiceAcousticTokenizerPreTraine
         self.post_init()
 
     def forward(self, hidden_states, padding_cache=None, use_cache=False, **kwargs):
+        """
+        Call the forward pass of the VibeVoiceAcousticTokenizerEncoderModel to process acoustic token inputs through
+        its stem, convolutional layers, and head.
+
+        Args:
+            hidden_states (`Any`):
+                The input hidden states tensor containing the acoustic features to be processed by the model.
+            padding_cache (`Any`, *optional*):
+                An optional cache object for padding operations used during the convolutional layers; if not provided
+                and caching is enabled, a new cache is created.
+            use_cache (`Any`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to use the padding cache for efficient sequential processing.
+
+        Returns:
+            `VibeVoiceAcousticTokenizerEncoderOutput`: An instance of VibeVoiceAcousticTokenizerEncoderOutput
+            containing the permuted latent representations and the associated padding cache.
+        """
         if use_cache and padding_cache is None:
             padding_cache = VibeVoiceAcousticTokenizerConv1dPaddingCache()
 
@@ -464,6 +490,15 @@ class VibeVoiceAcousticTokenizerDecoderLayer(nn.Module):
 
 
 class VibeVoiceAcousticTokenizerDecoderModel(VibeVoiceAcousticTokenizerPreTrainedModel):
+    """
+    VibeVoiceAcousticTokenizerDecoderModel is a model class that implements the decoder for the Vibe Voice Acoustic
+    Tokenizer.
+
+    Args:
+        config (`VibeVoiceAcousticTokenizerDecoderConfig`):
+            The configuration object containing all necessary parameters to initialize the model components.
+    """
+
     config: VibeVoiceAcousticTokenizerDecoderConfig
 
     def __init__(self, config: VibeVoiceAcousticTokenizerDecoderConfig):
@@ -485,6 +520,23 @@ class VibeVoiceAcousticTokenizerDecoderModel(VibeVoiceAcousticTokenizerPreTraine
         self.post_init()
 
     def forward(self, hidden_states, padding_cache=None, use_cache=False, **kwargs):
+        """
+        Call the forward method of the VibeVoiceAcousticTokenizerDecoderModel to process acoustic token inputs through
+        the model's stem, convolutional layers, and head.
+
+        Args:
+            hidden_states (`Any`):
+                The input hidden states tensor containing the acoustic features to be processed by the decoder.
+            padding_cache (`Any`, *optional*):
+                An optional cache object used to store padding information for efficient sequential processing; if not
+                provided and `use_cache` is true, a new cache is created.
+            use_cache (`Any`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to use caching mechanisms for the convolutional operations.
+
+        Returns:
+            `VibeVoiceAcousticTokenizerDecoderOutput`: A VibeVoiceAcousticTokenizerDecoderOutput object containing the
+            generated audio tokens and the associated padding cache.
+        """
         if use_cache and padding_cache is None:
             padding_cache = VibeVoiceAcousticTokenizerConv1dPaddingCache()
 
@@ -511,15 +563,15 @@ class VibeVoiceAcousticTokenizerModel(VibeVoiceAcousticTokenizerPreTrainedModel)
     @auto_docstring
     def encode(self, input_values, padding_cache=None, use_cache=None, sample=True):
         r"""
-        input_values (`torch.Tensor` of shape `(batch_size, channels, sequence_length)`):
+        input_values (`torch.Tensor`):
             Input audio waveform to be encoded into latent representation.
         padding_cache (`VibeVoiceAcousticTokenizerConv1dPaddingCache`, *optional*):
             Cache object for streaming mode to maintain convolution states across layers.
         use_cache (`bool`, *optional*):
             Whether to use caching for convolution states.
-        sample (`bool`, *optional*):
-            Whether to add Gaussian noise to the latents (σ-VAE: the noise scale is drawn per batch item from
-            N(0, `config.vae_std`)). If False, the encoder output is returned as is.
+        sample (`bool`, *optional*, defaults to `True`):
+            Whether to add Gaussian noise to the latents (σ-VAE: the noise scale is drawn per batch item from N(0,
+            `config.vae_std`)). If False, the encoder output is returned as is.
         """
         encoder_output = self.encoder(input_values, padding_cache=padding_cache, use_cache=use_cache)
 
@@ -538,12 +590,12 @@ class VibeVoiceAcousticTokenizerModel(VibeVoiceAcousticTokenizerPreTrainedModel)
     @auto_docstring
     def decode(self, latents, padding_cache=None, use_cache=False):
         r"""
-        latents (`torch.Tensor` of shape `(batch_size, channels, sequence_length)`):
-            Input latent representation to be decoded back into audio.
+        latents (`torch.Tensor`):
+            The input latent tensor representing encoded audio, which is permuted before being passed to the decoder.
         padding_cache (`VibeVoiceAcousticTokenizerConv1dPaddingCache`, *optional*):
-            Cache object for streaming mode to maintain convolution states across layers.
-        use_cache (`bool`, *optional*):
-            Whether to use caching for convolution states.
+            An optional cache object used in streaming mode to maintain convolution states across layers.
+        use_cache (`bool`, *optional*, defaults to `False`):
+            A boolean flag indicating whether to use caching for convolution states during decoding.
         """
         latents = latents.permute(0, 2, 1)
         return self.decoder(latents, padding_cache=padding_cache, use_cache=use_cache)

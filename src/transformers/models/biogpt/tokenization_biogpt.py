@@ -280,6 +280,18 @@ class BioGptTokenizer(PreTrainedTokenizer):
         return [1] + ([0] * len(token_ids_0))
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Saves the tokenizer's vocabulary and BPE merge rules to files in the specified directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary files will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix added to the filenames of the saved vocabulary files.
+
+        Returns:
+            `tuple[str]`: A tuple containing the paths to the saved vocabulary file and the merges file.
+        """
         if not os.path.isdir(save_directory):
             logger.error(f"Vocabulary path ({save_directory}) should be a directory")
             return

@@ -137,7 +137,13 @@ class NeoMMEImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[NeoMMEImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, rescales pixel values by `1/255`, normalizes with mean and standard deviation `0.5`,
+        and splits each image into patches of `patch_size` (32 by default), returning the flattened patches in
+        `pixel_values` and each image's grid size in `image_grid_hw`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[NeoMMEImageProcessorKwargs]) -> BatchFeature:
         r"""
         Returns:

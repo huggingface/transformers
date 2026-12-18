@@ -1039,9 +1039,18 @@ class MuseGlimmerModel(MuseGlimmerPreTrainedModel):
 
 @auto_docstring
 class MuseGlimmerForConditionalGeneration(MuseGlimmerPreTrainedModel, GenerationMixin):
+    """
+    MuseGlimmerForConditionalGeneration is a model class for conditional generation using the GLM-4V architecture.
+
+    Args:
+        config (`MuseGlimmerConfig`):
+            The configuration object specifying the model parameters, passed to the parent initializer and used to
+            construct the language model and linear head.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
     input_modalities = ("image", "video", "text")
 

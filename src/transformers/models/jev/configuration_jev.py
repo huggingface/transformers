@@ -133,7 +133,18 @@ class JevConfig(PreTrainedConfig):
 
     @staticmethod
     def decision_config(head_configs: dict, text_config: dict):
-        """The decision config of a checkpoint that ships a JEV head next to its weights, from its config files."""
+        """The decision config of a checkpoint that ships a JEV head next to its weights, from its config files.
+
+        Args:
+            head_configs (`dict`):
+                A dictionary containing the decision_config or judge_config from the checkpoint files.
+            text_config (`dict`):
+                A dictionary containing the text model configuration, used to detect model type for prompt formatting.
+
+        Returns:
+            `DecisionConfig | None`: A DecisionConfig object for vLLM or JEV decision models, or None if neither
+            configuration is found.
+        """
         from ...decision import DecisionConfig, Question
 
         if "codes" in (vllm := head_configs.get("decision_config") or {}):  # vLLM decision models

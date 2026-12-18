@@ -30,6 +30,12 @@ class ClvpProcessor(ProcessorMixin):
 
     @auto_docstring
     def __call__(self, *args, text=None, audio=None, **kwargs):
+        r"""
+        text (`Any`, *optional*):
+            The textual input to be processed, which defaults to `None` if not provided.
+        audio (`Any`, *optional*):
+            The audio input to be processed, which defaults to `None` if not provided.
+        """
         raw_speech = kwargs.pop("raw_speech", None)
         if raw_speech is not None:
             logger.warning(

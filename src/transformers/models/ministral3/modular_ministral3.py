@@ -103,14 +103,38 @@ class Ministral3ForCausalLM(MistralForCausalLM):
 
 
 class Ministral3ForTokenClassification(GenericForTokenClassification, Ministral3PreTrainedModel):
+    """
+    Ministral3ForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use when initializing the model.
+    """
+
     pass
 
 
 class Ministral3ForSequenceClassification(GenericForSequenceClassification, Ministral3PreTrainedModel):
+    """
+    Ministral3ForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use when initializing the model.
+    """
+
     pass
 
 
 class Ministral3ForQuestionAnswering(GenericForQuestionAnswering, Ministral3PreTrainedModel):
+    """
+    A model for question answering based on the Ministral3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's parameters and architecture details.
+    """
+
     pass
 
 

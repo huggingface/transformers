@@ -381,6 +381,15 @@ class Qwen2_5_VLPreTrainedModel(PreTrainedModel):
 
 
 class Qwen2_5_VisionTransformerPretrainedModel(Qwen2_5_VLPreTrainedModel):
+    """
+    Qwen2_5_VisionTransformerPretrainedModel is a pretrained model class for the Qwen2.5 Vision Transformer
+    architecture.
+
+    Args:
+        config (`Qwen2_5_VLVisionConfig`):
+            The configuration object of type `Qwen2_5_VLVisionConfig` that defines the model's hyperparameters.
+    """
+
     config: Qwen2_5_VLVisionConfig
     _no_split_modules = ["Qwen2_5_VLVisionBlock"]
     _input_embed_layer = "patch_embed"
@@ -428,6 +437,10 @@ class Qwen2_5_VisionTransformerPretrainedModel(Qwen2_5_VLPreTrainedModel):
         self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
     ) -> tuple | BaseModelOutputWithPooling:
         """
+        Call this function to process vision inputs through the Qwen2.5 Vision Transformer model, applying patch
+        embedding, rotary embeddings, and transformer blocks with windowed attention before returning a
+        BaseModelOutputWithPooling object containing the final hidden states and pooled output.
+
         Args:
             hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
                 The final hidden states of the model.
@@ -1255,9 +1268,20 @@ class Qwen2_5_VLModel(Qwen2_5_VLPreTrainedModel):
 
 
 class Qwen2_5_VLForConditionalGeneration(Qwen2_5_VLPreTrainedModel, GenerationMixin):
+    # Reference: fix gemma3 grad acc #37208
+    """
+    Qwen2_5_VLForConditionalGeneration is a multimodal causal language model class designed for conditional generation
+    tasks using Qwen2.5-VL.
+
+    Args:
+        config (`Qwen2_5_VLConfig`):
+            The configuration object specifying the model's architecture and parameters, passed to the parent
+            initializer and used to construct the underlying vision-language model and linear head.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     def __init__(self, config: Qwen2_5_VLConfig):

@@ -176,7 +176,13 @@ class MllamaProcessor(ProcessorMixin):
         self.bos_token = tokenizer.bos_token
         super().__init__(image_processor, tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Nests the images per text sample, inserts `bos_token` and `image_token` into each prompt, tokenizes the text,
+        and runs the images through the image processor. When both are given, it builds a dense `cross_attention_mask`
+        from the `image_token` positions and per-image tile counts.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

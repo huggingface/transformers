@@ -247,7 +247,12 @@ class FlavaImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[FlavaImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image to 224x224 with bicubic resampling, center-crops to 224x224, rescales by `1/255`, and
+        normalizes with FLAVA's image mean and standard deviation, all by default, and returns a `BatchFeature`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[FlavaImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

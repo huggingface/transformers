@@ -188,6 +188,15 @@ class HunYuanMoEV1ForCausalLM(DeepseekV2ForCausalLM):
 
 
 class HunYuanMoEV1ForSequenceClassification(LlamaForSequenceClassification):
+    """
+    HunYuanMoEV1ForSequenceClassification is a model class for sequence classification tasks using the HunYuanMoE
+    architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

@@ -695,6 +695,8 @@ ROPE_INIT_FUNCTIONS: dict[str, Callable[..., tuple["torch.Tensor", float]]] = {
 
 class RopeParameters(TypedDict, total=False):
     """
+    A dictionary containing configuration parameters for Rotary Positional Embeddings (RoPE) variants.
+
     Args:
         rope_theta (`float`, *optional*, defaults to `RotaryEmbeddingConfigMixin.default_theta`):
             The base period of the RoPE embeddings. Optional in serialized configs — if omitted,

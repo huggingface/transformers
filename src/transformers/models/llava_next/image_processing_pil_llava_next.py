@@ -68,7 +68,13 @@ class LlavaNextImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[LlavaNextImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Splits each image into patches at the `image_grid_pinpoints` resolution that best matches its aspect ratio,
+        then resizes each patch to shortest edge 224, center-crops to 224x224, rescales by `1/255`, and normalizes.
+        Pads batches to a common patch count and returns `pixel_values` and `image_sizes`.
+        """
+    )
     def preprocess(
         self, images: ImageInput | list[ImageInput], *args, **kwargs: Unpack[LlavaNextImageProcessorKwargs]
     ) -> BatchFeature:

@@ -1056,6 +1056,14 @@ class BailingHybridPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class BailingHybridModel(BailingHybridPreTrainedModel):
+    """
+    The BailingHybridModel class is the main model architecture for the BailingHybrid language model.
+
+    Args:
+        config (`BailingHybridConfig`):
+            A configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     def __init__(self, config: BailingHybridConfig):
         super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)

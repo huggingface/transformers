@@ -367,7 +367,13 @@ class RTDetrImageProcessor(TorchvisionBackend):
 
         return image, pixel_mask, annotation
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images so the shortest edge is 800 and the longest edge at most 1333, rescales by `1/255`, normalizes
+        with mean `[0.485, 0.456, 0.406]` and std `[0.229, 0.224, 0.225]`, then pads, adjusting any annotations to
+        match the padding and optionally returning segmentation masks, all by default.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

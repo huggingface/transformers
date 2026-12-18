@@ -149,11 +149,14 @@ class DiaProcessor(ProcessorMixin):
         **kwargs: Unpack[DiaProcessorKwargs],
     ):
         r"""
-        output_labels (`bool`, *optional*, defaults to `False`):
-            Whether to return labels for training. When `True`, the processor generates labels from the decoder input
-            sequence by shifting it by one position. Labels use special values: `-100` for tokens to ignore in loss
-            computation (padding and BOS tokens), and `-101` for audio frames used only for the backbone model (when
-            `depth_decoder_labels_ratio < 1.0`). Cannot be used together with `generation=True`.
+        text (`str | list[str]`):
+            The input text data, which can be a single string or a list of strings.
+        audio (`AudioInput`, *optional*):
+            Optional audio data; if provided, it is processed alongside the text, but if omitted, the method operates
+            in TTS mode starting with all-BOS tokens.
+        output_labels (`bool | None`, *optional*, defaults to `False`):
+            A boolean flag indicating whether to generate labels for training by shifting the decoder input sequence
+            and marking padding/BOS tokens with special values.
         """
         output_kwargs = self._merge_kwargs(**kwargs)
         audio_kwargs = output_kwargs["audio_kwargs"]
@@ -256,6 +259,10 @@ class DiaProcessor(ProcessorMixin):
         Args:
             decoder_input_ids (`torch.Tensor`): The complete output sequence of the decoder.
             audio_prompt_len (`int`): The audio prefix length (e.g. when using voice cloning).
+
+        Returns:
+            `list[torch.Tensor]`: A list of decoded audio waveforms, where each element corresponds to one input
+            sequence in the batch.
         """
         output_kwargs = self._merge_kwargs(
             **kwargs,
@@ -322,6 +329,16 @@ class DiaProcessor(ProcessorMixin):
         """
         Decodes a single sequence of audio codebooks into the respective audio waveform via the
         `audio_tokenizer`. See [`~DacModel.decode`] and [`~DiaProcessor.batch_decode`] for more information.
+
+        Args:
+            decoder_input_ids (`torch.Tensor`):
+                A PyTorch tensor containing the audio codebook sequence to be decoded, which must have exactly one
+                sample in its first dimension.
+            audio_prompt_len (`int`, *optional*):
+                An optional integer specifying the length of the audio prompt used during decoding.
+
+        Returns:
+            `torch.Tensor`: The decoded audio waveform as a PyTorch tensor.
         """
         if decoder_input_ids.shape[0] != 1:
             raise ValueError(

@@ -466,7 +466,27 @@ class PI05ForConditionalGeneration(PI0ForConditionalGeneration):
         num_steps: int | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """Run flow matching inference to generate actions."""
+        """Run flow matching inference to generate actions.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The input token IDs representing the text prompt, which must be a `torch.LongTensor`.
+            pixel_values (`torch.Tensor`):
+                The pixel values of the input image, which must be a `torch.Tensor`.
+            noise (`torch.Tensor`, *optional*):
+                Optional initial random noise tensor; if not provided, it is sampled from a normal distribution with
+                mean 0 and standard deviation 1.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional boolean mask indicating padded positions in the input sequence.
+            pixel_attention_mask (`torch.BoolTensor`, *optional*):
+                An optional boolean mask indicating padded positions in the input image.
+            num_steps (`int`, *optional*):
+                The number of denoising steps to perform; if not specified, the value from the model configuration is
+                used.
+
+        Returns:
+            `torch.Tensor`: A `torch.Tensor` containing the generated actions after completing the denoising process.
+        """
 
         num_steps = num_steps or self.config.num_inference_steps
         batch_size = input_ids.shape[0]

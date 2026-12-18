@@ -343,6 +343,15 @@ class HqqConfig(QuantizationConfigMixin):
     def from_dict(cls, config: dict[str, Any]):
         """
         Override from_dict, used in AutoQuantizationConfig.from_dict in quantizers/auto.py
+
+        Args:
+            config (`dict[str, Any]`):
+                A dictionary containing the configuration data, specifically requiring keys for `quant_config` and
+                `skip_modules`.
+
+        Returns:
+            `HqqConfig`: An initialized instance of the HqqConfig class with its attributes set according to the input
+            dictionary.
         """
         instance = cls()
         instance.quant_config = config["quant_config"]
@@ -551,6 +560,9 @@ class BitsAndBytesConfig(QuantizationConfigMixin):
     def is_quantizable(self):
         r"""
         Returns `True` if the model is quantizable, `False` otherwise.
+
+        Returns:
+            `bool`: `True` if either `load_in_8bit` or `load_in_4bit` is set to `True`, otherwise `False`
         """
         return self.load_in_8bit or self.load_in_4bit
 
@@ -558,6 +570,10 @@ class BitsAndBytesConfig(QuantizationConfigMixin):
         r"""
         This method returns the quantization method used for the model. If the model is not quantizable, it returns
         `None`.
+
+        Returns:
+            `str or None`: A string indicating the quantization method ('llm_int8', 'fp4', or 'nf4') or None if no
+            quantization is active.
         """
         if self.load_in_8bit:
             return "llm_int8"
@@ -782,6 +798,9 @@ class GPTQConfig(QuantizationConfigMixin):
     def to_dict_optimum(self):
         """
         Get compatible dict for optimum gptq config
+
+        Returns:
+            `dict`: A dictionary containing the GPTQ configuration settings compatible with optimum
         """
         return self.to_dict()
 
@@ -789,6 +808,15 @@ class GPTQConfig(QuantizationConfigMixin):
     def from_dict_optimum(cls, config_dict):
         """
         Get compatible class with optimum gptq config dict
+
+        Args:
+            config_dict (`dict`):
+                A dictionary containing keyword arguments that will be passed to the class constructor to initialize
+                the configuration object.
+
+        Returns:
+            `GPTQConfig`: An initialized instance of the class constructed using the key-value pairs from the input
+            dictionary.
         """
 
         config = cls(**config_dict)
@@ -1220,6 +1248,9 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
 
         Serializes this instance to a Python dictionary. Returns:
             `dict[str, Any]`: Dictionary of all the attributes that make up this configuration instance.
+
+        Returns:
+            `dict[str, Any]`: A dictionary containing all the attributes that make up this configuration instance.
         """
         quantization_config = {}
         if self.quantization_config is not None:
@@ -1527,11 +1558,21 @@ class TorchAoConfig(QuantizationConfigMixin):
             raise TypeError(f"quant_type must be an AOBaseConfig instance, got {type(self.quant_type)}")
 
     def get_apply_tensor_subclass(self):
-        """Return the quantization config to apply."""
+        """Return the quantization config to apply.
+
+        Returns:
+            `AOBaseConfig`: The `quant_type` attribute of the configuration instance, which is an `AOBaseConfig` object
+            specifying the quantization type.
+        """
         return self.quant_type
 
     def to_dict(self):
-        """Convert configuration to a dictionary."""
+        """Convert configuration to a dictionary.
+
+        Returns:
+            `dict`: A dictionary representing the configuration with the `quant_type` key set to a nested dictionary
+            containing the default value from the underlying AOBaseConfig.
+        """
         d = super().to_dict()
 
         from torchao.core.config import config_to_dict
@@ -1542,7 +1583,18 @@ class TorchAoConfig(QuantizationConfigMixin):
 
     @classmethod
     def from_dict(cls, config_dict, return_unused_kwargs=False, **kwargs):
-        """Create configuration from a dictionary."""
+        """Create configuration from a dictionary.
+
+        Args:
+            config_dict (`dict`):
+                A dictionary containing the configuration parameters, including a 'quant_type' key with a 'default'
+                sub-key.
+            return_unused_kwargs (`bool`, *optional*, defaults to `False`):
+                Whether to return unused keyword arguments (default is False).
+
+        Returns:
+            `TorchAoConfig`: A TorchAoConfig instance created from the provided dictionary configuration.
+        """
         from torchao.core.config import config_from_dict
 
         config_dict = config_dict.copy()
@@ -1747,6 +1799,10 @@ class FineGrainedFP8Config(QuantizationConfigMixin):
 
 
 class QuarkConfig(QuantizationConfigMixin):
+    """
+    A configuration class for Quark-based quantization methods.
+    """
+
     def __init__(
         self,
         **kwargs,

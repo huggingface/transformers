@@ -185,14 +185,38 @@ class Qwen2ForCausalLM(LlamaForCausalLM):
 
 
 class Qwen2ForSequenceClassification(LlamaForSequenceClassification):
+    """
+    Qwen2ForSequenceClassification is a model class for sequence classification tasks using the Qwen2 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class Qwen2ForTokenClassification(LlamaForTokenClassification):
+    """
+    A model for token classification using the Qwen2 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class Qwen2ForQuestionAnswering(LlamaForQuestionAnswering):
+    """
+    A model for question answering using the Qwen2 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     pass
 
 

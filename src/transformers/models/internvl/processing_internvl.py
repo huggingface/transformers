@@ -69,7 +69,13 @@ class InternVLProcessor(ProcessorMixin):
     def image_token_ids(self) -> list[int]:
         return [self.image_token_id, self.start_image_token_id, self.end_image_token_id]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes the text and processes the images and videos, then merges the patches of each image and the frames of
+        each video into a single `pixel_values` array, ordered by where the image and video placeholders appear in the
+        text.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

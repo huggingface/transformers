@@ -441,6 +441,25 @@ class PI05Model(PI05PreTrainedModel):
         self.vlm.set_input_embeddings(value)
 
     def embed_prefix(self, input_ids, pixel_values, pixel_attention_mask, attention_mask=None):
+        """
+        This method embeds image prefixes by extracting features from the VLM and merging them with text embeddings
+        based on special image tokens.
+
+        Args:
+            input_ids (`Any`):
+                The input token IDs where special image tokens are identified to trigger embedding replacement.
+            pixel_values (`Any`):
+                The raw pixel values of the images used to generate visual features via the VLM.
+            pixel_attention_mask (`Any`):
+                A mask indicating valid positions in the pixel values tensor, used to align camera slots with image
+                tokens.
+            attention_mask (`Any`, *optional*):
+                An optional attention mask for the input sequence.
+
+        Returns:
+            `torch.Tensor`: A tensor containing merged embeddings where special image tokens are replaced with
+            corresponding image feature embeddings while other tokens retain their original text embeddings.
+        """
         batch_size, max_num_cameras = pixel_attention_mask.shape
         pixel_values = pixel_values.flatten(0, 1)
         image_features = self.vlm.get_image_features(pixel_values).pooler_output
@@ -649,7 +668,27 @@ class PI05ForConditionalGeneration(PI05PreTrainedModel):
         num_steps: int | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """Run flow matching inference to generate actions."""
+        """Run flow matching inference to generate actions.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The input token IDs representing the text prompt, which must be a `torch.LongTensor`.
+            pixel_values (`torch.Tensor`):
+                The pixel values of the input image, which must be a `torch.Tensor`.
+            noise (`torch.Tensor`, *optional*):
+                Optional initial random noise tensor; if not provided, it is sampled from a normal distribution with
+                mean 0 and standard deviation 1.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional boolean mask indicating padded positions in the input sequence.
+            pixel_attention_mask (`torch.BoolTensor`, *optional*):
+                An optional boolean mask indicating padded positions in the input image.
+            num_steps (`int`, *optional*):
+                The number of denoising steps to perform; if not specified, the value from the model configuration is
+                used.
+
+        Returns:
+            `torch.Tensor`: A `torch.Tensor` containing the generated actions after completing the denoising process.
+        """
 
         num_steps = num_steps or self.config.num_inference_steps
         batch_size = input_ids.shape[0]

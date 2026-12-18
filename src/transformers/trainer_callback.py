@@ -90,6 +90,14 @@ class TrainerState:
         stateful_callbacks (`list[StatefulTrainerCallback]`, *optional*):
             Callbacks attached to the `Trainer` that should have their states be saved or restored.
             Relevant callbacks should implement a `state` and `from_state` function.
+        num_train_epochs (`int`, *optional*, defaults to 0):
+            The number of training epochs to run during training, stored as an integer with a default value of 0.
+        trial_name (`str`, *optional*):
+            The name of the trial when running hyperparameter search, set from the trainer's hp_name function when
+            available.
+        trial_params (`dict[str, str | float | int | bool]`, *optional*):
+            A dictionary of hyperparameter values from the trial when running hyperparameter search, stored as a dict
+            with string keys and values of type str, float, int, or bool.
     """
 
     epoch: float = 0
@@ -141,14 +149,27 @@ class TrainerState:
             self.stateful_callbacks = stateful_callbacks
 
     def save_to_json(self, json_path: str):
-        """Save the content of this instance in JSON format inside `json_path`."""
+        """Save the content of this instance in JSON format inside `json_path`.
+
+        Args:
+            json_path (`str`):
+                The path to the file where the JSON representation of the instance will be written.
+        """
         json_string = json.dumps(dataclasses.asdict(self), indent=2, sort_keys=True) + "\n"
         with open(json_path, "w", encoding="utf-8") as f:
             f.write(json_string)
 
     @classmethod
     def load_from_json(cls, json_path: str):
-        """Create an instance from the content of `json_path`."""
+        """Create an instance from the content of `json_path`.
+
+        Args:
+            json_path (`str`):
+                The path to the JSON file containing the serialized state data.
+
+        Returns:
+            `TrainerState`: A new `TrainerState` instance populated with the data from the JSON file.
+        """
         with open(json_path, encoding="utf-8") as f:
             text = f.read()
         return cls(**json.loads(text))
@@ -158,6 +179,14 @@ class TrainerState:
         Calculates and stores the absolute value for logging,
         eval, and save steps based on if it was a proportion
         or not.
+
+        Args:
+            args (`object`):
+                An object containing configuration attributes such as `logging_steps`, `eval_steps`, and `save_steps`
+                that may be specified as either absolute integers or proportions.
+            max_steps (`int`):
+                The total number of update steps to perform during the current training run, used to scale proportion-
+                based step configurations.
         """
         for step_kind in ("logging", "eval", "save"):
             num_steps = getattr(args, f"{step_kind}_steps")
@@ -169,6 +198,17 @@ class TrainerState:
     def init_training_references(self, trainer, max_steps, num_train_epochs, trial):
         """
         Stores the initial training references needed in `self`
+
+        Args:
+            trainer (`object`):
+                The trainer object used to retrieve hyperparameter names, trial objects, and process zero status.
+            max_steps (`int`):
+                The total number of update steps to perform during the current training run.
+            num_train_epochs (`int`):
+                The total number of epochs to train for.
+            trial (`object | None`):
+                An optional trial object from a hyperparameter search framework like Optuna, which may be used to store
+                trial parameters.
         """
         if trainer.hp_name is not None and trainer._trial is not None:
             # use self._trial because the Optuna hpo only call `_hp_search_setup(trial)` instead of passing trial
@@ -346,88 +386,233 @@ class TrainerCallback:
     def on_init_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called at the end of the initialization of the [`Trainer`].
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object that is returned to the Trainer and can be used to make some decisions.
         """
 
     def on_train_begin(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called at the beginning of training.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object that is returned to the Trainer and can be used to make some decisions.
         """
 
     def on_train_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called at the end of training.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object that is returned to the Trainer and can be used to make some decisions.
         """
 
     def on_epoch_begin(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called at the beginning of an epoch.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object that is returned to the Trainer and can be used to make some decisions.
         """
 
     def on_epoch_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called at the end of an epoch.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object that is returned to the Trainer and can be used to make some decisions.
         """
 
     def on_step_begin(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called at the beginning of a training step. If using gradient accumulation, one training step might take
         several inputs.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object returned to the Trainer that can be modified to make decisions about the training loop.
         """
 
     def on_pre_optimizer_step(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called before the optimizer step but after gradient clipping. Useful for monitoring gradients.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object returned to the Trainer that can be modified to make decisions about the training loop.
         """
 
     def on_optimizer_step(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called after the optimizer step but before gradients are zeroed out. Useful for monitoring gradients.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object returned to the Trainer that can be modified to make decisions about the training loop.
         """
 
     def on_substep_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called at the end of an substep during gradient accumulation.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object that is returned to the Trainer and can be used to make some decisions.
         """
 
     def on_step_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called at the end of a training step. If using gradient accumulation, one training step might take
         several inputs.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object returned to the Trainer that can be modified to make decisions about the training loop.
         """
 
     def on_evaluate(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called after an evaluation phase.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object returned to the Trainer that can be modified to make decisions about the training loop.
         """
 
     def on_predict(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, metrics, **kwargs):
         """
         Event called after a successful prediction.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object returned to the Trainer that can be modified to make decisions about the training loop.
+            metrics (`dict[str, float]`):
+                The metrics computed during the prediction phase.
         """
 
     def on_save(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called after a checkpoint save.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object that is returned to the Trainer and can be used to make some decisions.
         """
 
     def on_log(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called after logging the last logs.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object returned to the Trainer that can be modified to make decisions about the training flow.
         """
 
     def on_prediction_step(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called after a prediction step.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object that is returned to the Trainer and can be used to make some decisions.
         """
 
     def on_push_begin(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
         """
         Event called before pushing the model to the hub, at the beginning of Trainer.push_to_hub and Trainer._push_from_checkpoint.
+
+        Args:
+            args (`TrainingArguments`):
+                The training arguments used to instantiate the Trainer.
+            state (`TrainerState`):
+                The current state of the Trainer.
+            control (`TrainerControl`):
+                The object returned to the Trainer that can be modified to make decisions about the event.
         """
 
 
 class CallbackHandler(TrainerCallback):
-    """Internal class that just calls the list of callbacks in order."""
+    """Internal class that just calls the list of callbacks in order.
+
+    Args:
+        callbacks (`list`):
+            A list of callback instances or classes to be added to the handler, which will be invoked sequentially at
+            specific training events.
+        model (`object`):
+            The model instance used by the callbacks, stored for access within the `call_event` method.
+        processing_class (`object`):
+            The processing class instance used by the callbacks, stored for access within the `call_event` method.
+        optimizer (`object`):
+            The optimizer instance used by the callbacks, stored for access within the `call_event` method.
+        lr_scheduler (`object`):
+            The learning rate scheduler instance used by the callbacks, stored for access within the `call_event`
+            method.
+    """
 
     def __init__(self, callbacks, model, processing_class, optimizer, lr_scheduler):
         self.callbacks = []
@@ -625,6 +810,10 @@ class ProgressCallback(TrainerCallback):
     """
     A [`TrainerCallback`] that displays the progress of training or evaluation.
     You can modify `max_str_len` to control how long strings are truncated when logging.
+
+    Args:
+        max_str_len (`int`, *optional*, defaults to 100):
+            The maximum length of strings to display in logs; longer strings are truncated with a message.
     """
 
     def __init__(self, max_str_len: int = 100):

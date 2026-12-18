@@ -431,6 +431,14 @@ class MPNetModel(MPNetPreTrainedModel):
 
 
 class MPNetForMaskedLM(MPNetPreTrainedModel):
+    """
+    The MPNetForMaskedLM model is a masked language modeling head built on top of the MPNet encoder.
+
+    Args:
+        config (`MPNetConfig`):
+            An instance of MPNetConfig containing the configuration options for the model.
+    """
+
     _tied_weights_keys = {
         "lm_head.decoder.weight": "mpnet.embeddings.word_embeddings.weight",
         "lm_head.decoder.bias": "lm_head.bias",

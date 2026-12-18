@@ -346,6 +346,15 @@ class DecisionTransformerGPT2PreTrainedModel(PreTrainedModel):
 
 
 class DecisionTransformerGPT2Model(DecisionTransformerGPT2PreTrainedModel):
+    """
+    The DecisionTransformerGPT2Model class is a GPT-2 based model for decision transformer tasks.
+
+    Args:
+        config (`DecisionTransformerConfig`):
+            The configuration object containing all necessary parameters to initialize the model, such as hidden size
+            and number of layers.
+    """
+
     def __init__(self, config: DecisionTransformerConfig):
         super().__init__(config)
 
@@ -387,6 +396,37 @@ class DecisionTransformerGPT2Model(DecisionTransformerGPT2PreTrainedModel):
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPastAndCrossAttentions:
+        """
+        Call this function to run the forward pass of the Decision Transformer GPT-2 model on input token IDs or
+        embeddings.
+
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                The sequence of token indices to be encoded, which must be provided if `inputs_embeds` is not given.
+            cache (`Cache`, *optional*):
+                An optional cache object to store key and value states for efficient inference across multiple steps.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional tensor indicating which tokens in the input are valid for attention calculations.
+            token_type_ids (`torch.LongTensor`, *optional*):
+                Optional segment token indices that can be used to distinguish different types of tokens in the
+                sequence.
+            position_ids (`torch.LongTensor`, *optional*):
+                Optional position indices for each token in the sequence, used to define positional embeddings.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Optional pre-computed embeddings corresponding to the input tokens, which must be provided if
+                `input_ids` is not given.
+            encoder_hidden_states (`torch.Tensor`, *optional*):
+                Optional hidden states from an encoder model to be used as additional inputs for cross-attention
+                layers.
+            encoder_attention_mask (`torch.Tensor`, *optional*):
+                Optional mask for the encoder hidden states to control their contribution during cross-attention.
+            use_cache (`bool`, *optional*):
+                A boolean flag indicating whether to use the cache mechanism to store past key and value states.
+
+        Returns:
+            `BaseModelOutputWithPastAndCrossAttentions`: A BaseModelOutputWithPastAndCrossAttentions object containing
+            the last hidden state and the cache.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 

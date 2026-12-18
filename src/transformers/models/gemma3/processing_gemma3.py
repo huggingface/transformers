@@ -55,7 +55,12 @@ class Gemma3Processor(ProcessorMixin):
             **kwargs,
         )
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes the images with the image processor, expands the image tokens in the text to match, tokenizes the
+        text, and returns the batch with the multimodal token type ids stored under the key `token_type_ids`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

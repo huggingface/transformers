@@ -361,6 +361,10 @@ class RagRetriever:
             The tokenizer used for the generator part of the RagModel.
         index ([`~models.rag.retrieval_rag.Index`], optional, defaults to the one defined by the configuration):
             If specified, use this index instead of the one built using the configuration
+        init_retrieval (`bool`, *optional*, defaults to `True`):
+            A boolean flag that determines whether to immediately load the index into memory during initialization. If
+            set to `True`, the `init_retrieval` method is called; otherwise, the index remains unloaded until
+            explicitly initialized later.
 
     Examples:
 
@@ -396,7 +400,8 @@ class RagRetriever:
     >>> from transformers import RagRetriever
 
     >>> retriever = RagRetriever.from_pretrained("facebook/rag-sequence-nq", index_name="legacy")
-    ```"""
+    ```
+    """
 
     def __init__(self, config, question_encoder_tokenizer, generator_tokenizer, index=None, init_retrieval=True):
         self._init_retrieval = init_retrieval
@@ -498,6 +503,10 @@ class RagRetriever:
                 Input strings decoded by `preprocess_query`.
             prefix (`str`):
                 Prefix added at the beginning of each input, typically used with T5-based models.
+            n_docs (`int`):
+                The number of documents to retrieve for each input string, used to iterate through the document lists.
+            return_tensors (`optional`, *optional*):
+                Optional argument passed to the tokenizer to specify the format of the returned tensors.
 
         Return:
             `tuple(tensors)`: a tuple consisting of two elements: contextualized `input_ids` and a compatible

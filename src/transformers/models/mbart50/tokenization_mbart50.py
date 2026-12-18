@@ -62,6 +62,10 @@ class MBart50Tokenizer(TokenizersBackend):
         mask_token (`str`, *optional*, defaults to `"<mask>"`):
             The token used for masking values. This is the token used when training this model with masked language
             modeling. This is the token which the model will try to predict.
+        vocab (`str | dict | list`, *optional*):
+            The path to the vocabulary file, a dictionary of token scores, or a list of tuples containing token strings
+            and their scores. If provided as a list, it is converted into a format compatible with the Fairseq
+            vocabulary alignment used by this tokenizer.
 
     Examples:
 
@@ -73,7 +77,8 @@ class MBart50Tokenizer(TokenizersBackend):
     >>> tgt_text = "Şeful ONU declară că nu există o soluţie militară în Siria"
     >>> model_inputs = tokenizer(src_text, text_target=tgt_text, return_tensors="pt")
     >>> # model(**model_inputs) should work
-    ```"""
+    ```
+    """
 
     vocab_files_names = VOCAB_FILES_NAMES
     model_input_names = ["input_ids", "attention_mask"]
@@ -264,7 +269,13 @@ class MBart50Tokenizer(TokenizersBackend):
         return self.set_tgt_lang_special_tokens(self.tgt_lang)
 
     def set_src_lang_special_tokens(self, src_lang: str) -> None:
-        """Reset the special tokens to the source lang setting. prefix=[src_lang_code] and suffix=[eos]."""
+        """Reset the special tokens to the source lang setting. prefix=[src_lang_code] and suffix=[eos].
+
+        Args:
+            src_lang (`str`):
+                The string representing the source language code used to determine the appropriate language identifier
+                for the prefix token.
+        """
         self.cur_lang_code_id = self.convert_tokens_to_ids(src_lang)
         self.prefix_tokens = [self.cur_lang_code_id]
         self.suffix_tokens = [self.eos_token_id]
@@ -279,7 +290,13 @@ class MBart50Tokenizer(TokenizersBackend):
         )
 
     def set_tgt_lang_special_tokens(self, tgt_lang: str) -> None:
-        """Reset the special tokens to the target language setting. prefix=[tgt_lang_code] and suffix=[eos]."""
+        """Reset the special tokens to the target language setting. prefix=[tgt_lang_code] and suffix=[eos].
+
+        Args:
+            tgt_lang (`str`):
+                The string representing the target language code used to update the prefix and suffix special tokens
+                for processing sequences in that language.
+        """
         self.cur_lang_code_id = self.convert_tokens_to_ids(tgt_lang)
         self.prefix_tokens = [self.cur_lang_code_id]
         self.suffix_tokens = [self.eos_token_id]

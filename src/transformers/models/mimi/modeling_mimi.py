@@ -1404,6 +1404,27 @@ class MimiModel(MimiPreTrainedModel):
         """
         Encodes the input audio waveform into discrete codes of shape `(batch_size, num_quantizers, frames)`: the
         latents of [`MimiEncoderModel.forward`], quantized.
+
+        Args:
+            input_values (`torch.Tensor`):
+                The raw audio input converted to float, typically with shape `(batch_size, channels, sequence_length)`.
+            padding_mask (`torch.Tensor`, *optional*):
+                An optional tensor indicating which inputs are to be ignored due to padding, where elements are 1 for
+                not masked or 0 for masked.
+            num_quantizers (`float`, *optional*):
+                An optional number of quantizers (codebooks) to use; if not provided, all quantizers are used by
+                default.
+            encoder_cache (`Cache`, *optional*):
+                An optional pre-computed cache of hidden-states from the self-attention blocks in the encoder to speed
+                up sequential processing.
+            padding_cache (`MimiConv1dPaddingCache`, *optional*):
+                An optional cache specific to the convolutional padding layer used in the encoder.
+            use_streaming (`bool`, *optional*):
+                An optional boolean flag to enable streaming mode for the encoding process.
+
+        Returns:
+            `MimiEncoderOutput`: A `MimiEncoderOutput` object containing the discrete audio codes, encoder cache,
+            padding cache, hidden states, and attentions.
         """
         if self.encoder is None:
             raise ValueError(
@@ -1437,6 +1458,20 @@ class MimiModel(MimiPreTrainedModel):
         """
         Decodes the given frames into an output audio waveform: the codes are dequantized into the latents of
         [`MimiDecoderModel.forward`].
+
+        Args:
+            audio_codes (`torch.Tensor`):
+                The discrete code embeddings of shape `(batch_size, num_quantizers, frames)` to be decoded.
+            padding_mask (`torch.Tensor`, *optional*):
+                An optional tensor indicating which inputs are to be ignored due to padding, where elements are either
+                1 for not masked or 0 for masked.
+            decoder_cache (`Cache`, *optional*):
+                An optional pre-computed cache of hidden-states (key and values in the self-attention blocks) used to
+                speed up sequential decoding of the decoder transformer.
+
+        Returns:
+            `MimiDecoderOutput`: A `MimiDecoderOutput` object containing the decoded audio waveform and associated
+            metadata.
         """
         if self.decoder is None:
             raise ValueError(

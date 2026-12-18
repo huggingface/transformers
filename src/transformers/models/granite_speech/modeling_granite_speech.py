@@ -498,6 +498,12 @@ class GraniteSpeechForConditionalGeneration(GraniteSpeechPreTrainedModel, Genera
         self.post_init()
 
     def get_audio_features(self, *args, **kwargs):
+        """
+        Call this function to extract audio features from the model's underlying audio encoder.
+
+        Returns:
+            `Any`: The return value is whatever `self.model.get_audio_features` returns.
+        """
         return self.model.get_audio_features(*args, **kwargs)
 
     @can_return_tuple

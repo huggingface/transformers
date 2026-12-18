@@ -128,7 +128,13 @@ class DPTImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[DPTImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images to 384x384 (bicubic) by default, rescales by `1/255`, and normalizes with mean and std of 0.5,
+        returning them as `pixel_values`. Segmentation maps, if given, are resized but not rescaled or normalized, with
+        label values optionally reduced by 1, and returned as int64 `labels`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,
@@ -332,7 +338,23 @@ class DPTImageProcessorPil(PilBackend):
     def post_process_depth_estimation(
         self, outputs: "DepthEstimatorOutput", target_sizes: TensorType | list[tuple[int, int]] | None = None
     ) -> list[dict[str, TensorType]]:
-        """Converts the raw output of [`DepthEstimatorOutput`] into final depth predictions."""
+        """Converts the raw output of [`DepthEstimatorOutput`] into final depth predictions.
+
+        Args:
+            outputs (`DepthEstimatorOutput`):
+                `outputs` (`DepthEstimatorOutput`): The raw outputs from the depth estimation model containing the
+                predicted depth tensor.
+            target_sizes (`TensorType | list[tuple[int, int]]`, *optional*):
+                `target_sizes` (`TensorType`, `list[tuple[int, int]]`, or `None`, *optional*): A list of tuples
+                specifying the target size (height, width) for each image in the batch. If provided, the predicted
+                depths are resized to these dimensions using bicubic interpolation; otherwise, they remain at their
+                original resolution.
+
+        Returns:
+            `list[dict[str, TensorType]]`: A list of dictionaries where each dictionary contains a single key
+            `predicted_depth` mapping to the corresponding depth prediction tensor, optionally resized to the specified
+            target sizes.
+        """
         import torch
 
         predicted_depth = outputs.predicted_depth

@@ -91,6 +91,10 @@ class M2M100Tokenizer(PreTrainedTokenizer):
 
             - `alpha`: Smoothing parameter for unigram sampling, and dropout probability of merge operations for
               BPE-dropout.
+        bos_token (`str`, *optional*, defaults to `"<s>"`):
+            The beginning of sequence token used to mark the start of a sequence, defaults to "<s>".
+        num_madeup_words (`int`, *optional*, defaults to 8):
+            The number of made-up words to use for unknown tokens, defaults to 8.
 
     Examples:
 
@@ -103,7 +107,8 @@ class M2M100Tokenizer(PreTrainedTokenizer):
     >>> tgt_text = "Şeful ONU declară că nu există o soluţie militară în Siria"
     >>> model_inputs = tokenizer(src_text, text_target=tgt_text, return_tensors="pt")
     >>> outputs = model(**model_inputs)  # should work
-    ```"""
+    ```
+    """
 
     vocab_files_names = VOCAB_FILES_NAMES
     model_input_names = ["input_ids", "attention_mask"]
@@ -294,6 +299,19 @@ class M2M100Tokenizer(PreTrainedTokenizer):
         self.sp_model = load_spm(self.spm_file, self.sp_model_kwargs)
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Saves the vocabulary and SentencePiece model to a directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary files will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix for the filenames of the saved vocabulary files.
+
+        Returns:
+            `tuple[str]`: A tuple containing the paths to the saved vocabulary JSON file and the saved SentencePiece
+            model file as strings.
+        """
         save_dir = Path(save_directory)
         if not save_dir.is_dir():
             raise OSError(f"{save_directory} should be a directory")

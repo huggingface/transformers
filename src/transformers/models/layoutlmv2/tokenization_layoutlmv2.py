@@ -153,6 +153,13 @@ class LayoutLMv2Tokenizer(TokenizersBackend):
         strip_accents (`bool`, *optional*):
             Whether or not to strip all accents. If this option is not specified, then it will be determined by the
             value for `lowercase` (as in the original LayoutLMv2).
+        vocab (`str | dict[str, int]`, *optional*):
+            File containing the vocabulary or a vocabulary dictionary. If None, a default vocabulary is created with
+            special tokens.
+        clean_up_tokenization_spaces (`bool`, *optional*, defaults to `True`):
+            Whether or not to clean up tokenization spaces. This parameter is passed to the parent class.
+        model_max_length (`int`, *optional*, defaults to 512):
+            The maximum length of the model's inputs. This parameter is passed to the parent class.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -282,6 +289,10 @@ class LayoutLMv2Tokenizer(TokenizersBackend):
                 Word-level bounding boxes. Each bounding box should be normalized to be on a 0-1000 scale.
             word_labels (`List[int]`, `List[List[int]]`, *optional*):
                 Word-level integer labels (for token classification tasks such as FUNSD, CORD).
+            padding_side (`str`, *optional*):
+                The side on which to pad tokens, either 'left' or 'right'.
+            return_tensors (`str | TensorType`, *optional*):
+                The type of tensors to return (e.g., 'pt', 'np', 'tf'), or `None` to return Python lists.
         """
 
         # Input type checking for clearer error

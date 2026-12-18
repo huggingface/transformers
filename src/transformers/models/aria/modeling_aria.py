@@ -849,6 +849,20 @@ class AriaModel(AriaPreTrainedModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The tensor of token IDs for the input sequence, which is used to locate placeholder tokens if
+                `inputs_embeds` is not provided.
+            inputs_embeds (`torch.Tensor`):
+                The tensor of input embeddings for the sequence, which is used to locate placeholder tokens if
+                `input_ids` is None.
+            image_features (`torch.Tensor`):
+                The tensor containing the extracted visual features from the image inputs.
+
+        Returns:
+            `torch.Tensor`: A boolean tensor indicating which positions in the input correspond to multimodal
+            placeholders.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(

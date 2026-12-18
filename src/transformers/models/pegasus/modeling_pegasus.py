@@ -1013,6 +1013,14 @@ class PegasusDecoderWrapper(PegasusPreTrainedModel):
 
 
 class PegasusForCausalLM(PegasusPreTrainedModel, GenerationMixin):
+    """
+    PegasusForCausalLM is a model class for causal language modeling using the Pegasus architecture.
+
+    Args:
+        config (`PegasusConfig`):
+            The configuration object that defines the model's hyperparameters and architecture.
+    """
+
     _tied_weights_keys = {
         "lm_head.weight": "model.decoder.embed_tokens.weight",
     }

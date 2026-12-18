@@ -126,7 +126,13 @@ class ZoeDepthImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[ZoeDepthImageProcessorKwargs]) -> None:
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Rescales images by `1/255`, pads them with reflection padding proportional to the square root of their
+        dimensions, resizes to fit within `{'height': 384, 'width': 512}` keeping the aspect ratio and snapping to
+        multiples of `1/32`, then normalizes with mean and std `0.5`, all by default.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[ZoeDepthImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

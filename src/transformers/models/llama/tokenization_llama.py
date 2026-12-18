@@ -82,6 +82,8 @@ class LlamaTokenizer(TokenizersBackend):
             Whether or not the default system prompt for Llama should be used
         add_prefix_space (`bool`, *optional*):
             Whether or not the tokenizer should automatically add a prefix space
+        legacy (`bool`, *optional*, defaults to `False`):
+            A boolean flag that, when set to True, enables legacy behavior for the tokenizer initialization.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES

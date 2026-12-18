@@ -60,7 +60,14 @@ EXPORT_BACKENDS: dict[str, ExportBackend] = {
 
 def register_backend(exporter: type[HfExporter], runner: type[ModelRunner] | None = None) -> None:
     """Register an exporter, with its `config_class`, under its `export_format`, and the runner that runs its exports,
-    so the auto classes find them."""
+    so the auto classes find them.
+
+    Args:
+        exporter (`type[HfExporter]`):
+            A class that extends `HfExporter`, which defines the export logic and its configuration class.
+        runner (`type[ModelRunner]`, *optional*):
+            An optional class that extends `ModelRunner` to handle the execution of exports.
+    """
     if not (isinstance(exporter, type) and issubclass(exporter, HfExporter)):
         raise TypeError(f"The exporter must extend HfExporter, got {exporter!r}.")
     if not (isinstance(exporter.config_class, type) and issubclass(exporter.config_class, ExportConfigMixin)):

@@ -74,7 +74,13 @@ class GlmAsrProcessor(ProcessorMixin):
         self.max_audio_len = max_audio_len
         super().__init__(feature_extractor, tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes the text (left-padded by default) and processes the audio into `input_features`, returning only
+        PyTorch tensors; when `output_labels=True`, also returns `labels` in which audio positions and padding tokens
+        are set to `-100`.
+        """
+    )
     def __call__(
         self,
         text: TextInput | list[TextInput],

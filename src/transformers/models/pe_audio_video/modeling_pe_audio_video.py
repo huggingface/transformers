@@ -737,6 +737,16 @@ class AudioVideoEmbeddings(ModelOutput):
 
 
 class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
+    """
+    PeAudioVideoModel is a model class that integrates audio, video, and text encoders with contrastive heads for
+    multimodal learning.
+
+    Args:
+        config (`PeAudioVideoConfig`):
+            The configuration object containing settings for the text, audio, video, and audio-video components of the
+            model.
+    """
+
     _tied_weights_keys = {
         r"audio_model\.text_model\.(?!rotary_emb)": r"^text_model\.(?!rotary_emb)",
         r"video_model\.text_model\.(?!rotary_emb)": r"^text_model\.(?!rotary_emb)",

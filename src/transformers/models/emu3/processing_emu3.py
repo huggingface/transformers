@@ -89,7 +89,13 @@ class Emu3Processor(ProcessorMixin):
         self.downsample_ratio = 8
         super().__init__(image_processor, tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Appends an image prompt with token height and width computed from `ratio`, `image_area`, and `downsample_ratio`
+        to each text sample when `return_for_image_generation=True`, then processes images and text with the image
+        processor and tokenizer and adds `image_sizes` to the output.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

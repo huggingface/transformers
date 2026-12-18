@@ -1337,6 +1337,18 @@ class FlavaImageCodebook(FlavaPreTrainedModel):
                 param.requires_grad = False
 
     def get_codebook_indices(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """
+        Get image tokens for an image by computing the argmax of the logits produced by the model's blocks.
+
+        Args:
+            pixel_values (`torch.Tensor`):
+                Pixel values of shape `(batch_size, num_channels, height, width)`. Codebook pixel values can be
+                obtained using [`AutoImageProcessor`] by passing `return_codebook_pixels=True`.
+
+        Returns:
+            `torch.Tensor`: A tensor containing the indices corresponding to the most likely codebook entries for each
+            position in the input.
+        """
         f"""
         Args:
             pixel_values (`torch.Tensor` of shape `(batch_size, num_channels, height, width)`):
@@ -1367,10 +1379,35 @@ class FlavaImageCodebook(FlavaPreTrainedModel):
         return torch.argmax(z_logits, axis=1)
 
     def get_codebook_probs(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """
+        Call this function to compute the probability distribution over codebook indices for a given image.
+
+        Args:
+            pixel_values (`torch.Tensor`):
+                `torch.Tensor` of shape `(batch_size, num_channels, height, width)` containing the pixel values of the
+                input image.
+
+        Returns:
+            `torch.Tensor`: A `torch.Tensor` of shape `(batch_size, vocab_size)` containing the softmax probabilities
+            for each token in the batch.
+        """
         z_logits = self.blocks(pixel_values)
         return nn.Softmax(dim=1)(z_logits)
 
     def forward(self, pixel_values: torch.Tensor, **kwargs) -> torch.Tensor:
+        """
+        Call this function to process input pixel values through the model's blocks and return the resulting raw hidden
+        states.
+
+        Args:
+            pixel_values (`torch.Tensor`):
+                A 4D tensor of shape `(batch_size, num_channels, height, width)` containing the pixel values to be
+                processed.
+
+        Returns:
+            `torch.Tensor`: The raw hidden states produced by passing the input pixel values through the model's
+            internal blocks.
+        """
         f"""
         Args:
             pixel_values (`torch.Tensor` of shape `(batch_size, num_channels, height, width)`):

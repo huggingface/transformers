@@ -101,7 +101,13 @@ class PI0Processor(ProcessorMixin):
 
         super().__init__(image_processor, tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Builds one prompt per sample with `image_seq_length` image tokens per camera image followed by the text,
+        tokenizes it, normalizes `state` and `actions` with the dataset mean and standard deviation, and pads each
+        sample's camera images to the same count with a `pixel_attention_mask`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | list[ImageInput] | list[list[ImageInput]] | None,

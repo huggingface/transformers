@@ -56,7 +56,12 @@ class Swin2SRImageProcessorPil(PilBackend):
             kwargs.setdefault("size_divisor", pad_size)
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Rescales pixel values by `1/255` and pads each image so its height and width are multiples of `8`, both on by
+        default.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

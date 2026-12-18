@@ -94,6 +94,16 @@ def add_to_mapping_local(layer_name, device, repo_name, mode, compatible_mapping
 class KernelConfig(PushToHubMixin):
     """
     Kernel configuration class. This class is used to configure the kernel mapping for a model.
+
+    Args:
+        kernel_mapping (`dict`, *optional*):
+            A dictionary defining the mapping between layer names and their corresponding kernels, which can include
+            remote repository references or local paths.
+        use_local_kernel (`bool`, *optional*, defaults to `False`):
+            A boolean flag indicating whether to use locally installed kernels instead of those fetched from a remote
+            repository.
+        inherit_mapping (`bool`, *optional*, defaults to `True`):
+            A boolean flag determining whether the kernel mapping should inherit settings from a parent configuration.
     """
 
     def __init__(self, kernel_mapping=None, use_local_kernel=False, inherit_mapping=True):
@@ -298,6 +308,12 @@ class KernelConfig(PushToHubMixin):
 
         The device is inferred from the model's first parameter or its `device` attribute.
         The Mode is inferred from the model's training state.
+
+        Args:
+            model (`model`):
+                The model instance from which the device and training state are inferred.
+            compile (`bool`, *optional*, defaults to `False`):
+                If True, adds TORCH_COMPILE mode to the inferred mode.
         """
         from kernels import Mode
 

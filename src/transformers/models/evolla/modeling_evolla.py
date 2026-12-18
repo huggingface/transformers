@@ -1262,6 +1262,15 @@ class EvollaPreTrainedModel(PreTrainedModel):
 
 
 class EvollaModel(EvollaPreTrainedModel):
+    """
+    EvollaModel is the model class that initializes the embedding layer, protein encoder, decoder layers, and
+    normalization components.
+
+    Args:
+        config (`EvollaConfig`):
+            The configuration object containing all necessary parameters for initializing the model's architecture.
+    """
+
     def __init__(self, config: EvollaConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
@@ -1390,6 +1399,15 @@ class EvollaModel(EvollaPreTrainedModel):
 
 
 class EvollaForProteinText2Text(EvollaPreTrainedModel, GenerationMixin):
+    """
+    EvollaForProteinText2Text is a model class for protein text-to-text generation tasks.
+
+    Args:
+        config (`EvollaConfig`):
+            The configuration object containing all parameters required to initialize the model, including vocabulary
+            size and hidden dimensions.
+    """
+
     def __init__(self, config: EvollaConfig):
         super().__init__(config)
         self.model = EvollaModel(config)

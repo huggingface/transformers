@@ -1706,6 +1706,14 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
 
 @auto_docstring
 class HYV4VLForConditionalGeneration(HYV4VLPreTrainedModel, GenerationMixin):
+    """
+    A model for conditional generation using the HYV4VL architecture.
+
+    Args:
+        config (`HYV4VLConfig`):
+            An instance of HYV4VLConfig containing the model configuration.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}

@@ -15,6 +15,18 @@ from ...processing_utils import ProcessorMixin
 
 
 class PeAudioVideoProcessor(ProcessorMixin):
+    """
+    PeAudioVideoProcessor is a processor class for handling audio and video data.
+
+    Args:
+        feature_extractor (`object`, *optional*):
+            An optional feature extractor object used to process the audio component of the input data.
+        video_processor (`object`, *optional*):
+            An optional video processor object used to handle the video component of the input data.
+        tokenizer (`object`, *optional*):
+            An optional tokenizer object used to process textual inputs associated with the media.
+    """
+
     def __init__(self, feature_extractor=None, video_processor=None, tokenizer=None, **kwargs):
         super().__init__(feature_extractor, video_processor, tokenizer, **kwargs)
 

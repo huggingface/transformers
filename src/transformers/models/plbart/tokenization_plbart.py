@@ -95,6 +95,10 @@ class PLBartTokenizer(SentencePieceBackend):
                 using forward-filtering-and-backward-sampling algorithm.
             - `alpha`: Smoothing parameter for unigram sampling, and dropout probability of merge operations for
               BPE-dropout.
+        additional_special_tokens (`list`, *optional*):
+            A list of additional special tokens to be added to the tokenizer's vocabulary.
+        clean_up_tokenization_spaces (`bool`, *optional*, defaults to `True`):
+            A boolean flag indicating whether to remove extra spaces from the tokenized output.
 
     Examples:
 
@@ -105,7 +109,8 @@ class PLBartTokenizer(SentencePieceBackend):
     >>> example_python_phrase = "def maximum(a,b,c):NEW_LINE_INDENTreturn max([a,b,c])"
     >>> expected_translation_english = "Returns the maximum value of a b c."
     >>> inputs = tokenizer(example_python_phrase, text_target=expected_translation_english, return_tensors="pt")
-    ```"""
+    ```
+    """
 
     vocab_files_names = VOCAB_FILES_NAMES
     model_input_names = ["input_ids", "attention_mask"]

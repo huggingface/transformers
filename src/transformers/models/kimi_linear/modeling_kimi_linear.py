@@ -969,6 +969,14 @@ class KimiLinearPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class KimiLinearModel(KimiLinearPreTrainedModel):
+    """
+    The KimiLinearModel class is the main model architecture for the KimiLinear language model.
+
+    Args:
+        config (`KimiLinearConfig`):
+            A configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     def __init__(self, config: KimiLinearConfig):
         super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)

@@ -554,15 +554,36 @@ class DiffLlamaForCausalLM(DiffLlamaPreTrainedModel, GenerationMixin):
 
 
 class DiffLlamaForSequenceClassification(GenericForSequenceClassification, DiffLlamaPreTrainedModel):
-    pass
+    """
+    DiffLlamaForSequenceClassification is a model class for sequence classification tasks using the DiffLlama
+    architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 class DiffLlamaForQuestionAnswering(GenericForQuestionAnswering, DiffLlamaPreTrainedModel):
+    """
+    A model for question answering using the DiffLlama architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use in combination with the model.
+    """
+
     base_model_prefix = "transformer"  # For BC, where `transformer` was used instead of `model`
 
 
 class DiffLlamaForTokenClassification(GenericForTokenClassification, DiffLlamaPreTrainedModel):
-    pass
+    """
+    A model for token classification using the DiffLlama architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 __all__ = [

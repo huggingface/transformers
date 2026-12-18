@@ -1233,6 +1233,18 @@ class Florence2VisionBackbone(Florence2VisionPreTrainedModel):
     def forward(
         self, hidden_states: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
     ) -> tuple | BaseModelOutputWithPooling:
+        """
+        Call this function to process input hidden states through the Florence2 vision backbone's convolutional and
+        transformer layers.
+
+        Args:
+            hidden_states (`torch.Tensor`):
+                The input tensor containing the hidden states to be processed by the model.
+
+        Returns:
+            `tuple | BaseModelOutputWithPooling`: A BaseModelOutputWithPooling object containing the final hidden state
+            after processing.
+        """
         target_dtype = self.convs[0].conv.weight.dtype
         hidden_states = hidden_states.to(dtype=target_dtype)
         for conv, block in zip(self.convs, self.blocks):

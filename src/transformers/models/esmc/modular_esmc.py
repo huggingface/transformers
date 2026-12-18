@@ -431,6 +431,14 @@ class EsmcForSequenceClassification(EsmForSequenceClassification):
 
 
 class EsmcForTokenClassification(GenericForTokenClassification, EsmcPreTrainedModel):
+    """
+    EsmcForTokenClassification is a model class for token classification using the ESMC architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use for initializing the model's components.
+    """
+
     base_model_prefix = "esmc"
 
 

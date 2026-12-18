@@ -106,6 +106,15 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         """
         Build a `tokenizers.Tokenizer` backend from the available serialization files (tokenizer.json, sentencepiece
         models, tekken.json, vocab/merges).
+
+        Args:
+            trust_remote_code (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to allow loading code from remote sources when necessary for
+                tokenizer initialization.
+
+        Returns:
+            `dict`: A dictionary containing the extracted tokenizer components such as vocab, merges, post_processor,
+            and other configuration settings required to reconstruct the tokenizer.
         """
         # Preserve kwargs for possible downstream use
         local_kwargs = dict(kwargs)
@@ -563,6 +572,19 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             return True
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Saves the vocabulary of this tokenizer to a directory.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary files should be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix for the filename of the vocabulary file.
+
+        Returns:
+            `tuple[str]`: A tuple containing the path to the saved vocabulary file, or None if the save directory is
+            not valid.
+        """
         if not os.path.isdir(save_directory):
             logger.error(f"Vocabulary path ({save_directory}) should be a directory")
             return
@@ -602,6 +624,14 @@ class TokenizersBackend(PreTrainedTokenizerBase):
                 `"hf"` or `None` for the default HuggingFace format.
             kwargs (`dict[str, Any]`, *optional*):
                 Additional key word arguments passed along to the [`~utils.PushToHubMixin.push_to_hub`] method.
+            save_directory (`str | os.PathLike`):
+                The path (string or `os.PathLike`) where the tokenizer will be saved.
+            legacy_format (`bool`, *optional*):
+                An optional boolean flag passed to the base class method to control the serialization format.
+            filename_prefix (`str`, *optional*):
+                An optional string prefix added to all saved files' names.
+            push_to_hub (`bool`, *optional*, defaults to `False`):
+                A boolean indicating whether to push the tokenizer to the Hub after saving locally.
 
         Returns:
             A tuple of `str`: The files saved.

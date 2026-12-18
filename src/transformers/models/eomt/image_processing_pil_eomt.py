@@ -278,7 +278,13 @@ class EomtImageProcessorPil(PilBackend):
         )
         return padded_image
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images and segmentation maps to 640x640 with bilinear interpolation, rescales pixel values by `1/255`,
+        and normalizes them with mean `[0.485, 0.456, 0.406]` and std `[0.229, 0.224, 0.225]`, returning the result as
+        a `BatchFeature`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,
@@ -574,7 +580,32 @@ class EomtImageProcessorPil(PilBackend):
         stuff_classes: list[int] | None = None,
         size: dict[str, int] | None = None,
     ):
-        """Post-processes model outputs into final panoptic segmentation prediction."""
+        """Post-processes model outputs into final panoptic segmentation prediction.
+
+        Args:
+            outputs (`Any`):
+                The model outputs containing `masks_queries_logits` and `class_queries_logits` tensors for batch
+                processing.
+            target_sizes (`list[tuple[int, int]]`):
+                A list of tuples specifying the original height and width for each image in the batch to resize masks
+                accordingly.
+            threshold (`float`, *optional*, defaults to 0.8):
+                A float value used to filter out low-confidence object detections during post-processing.
+            mask_threshold (`float`, *optional*, defaults to 0.5):
+                A float value determining the minimum probability for a pixel to be considered part of an object mask.
+            overlap_mask_area_threshold (`float`, *optional*, defaults to 0.8):
+                A float value defining the minimum overlap area required between detected segments to merge them.
+            stuff_classes (`list[int]`, *optional*):
+                An optional list of integer class IDs representing background or 'stuff' classes to exclude from
+                instance segmentation.
+            size (`dict[str, int]`, *optional*):
+                An optional dictionary specifying the target size for resizing; if not provided, the processor's
+                default size is used.
+
+        Returns:
+            `list[dict]`: A list of dictionaries where each entry contains a `segmentation` tensor and a
+            `segments_info` list describing the predicted objects for one image.
+        """
 
         size = size if size is not None else self.size
 
@@ -620,7 +651,23 @@ class EomtImageProcessorPil(PilBackend):
     def post_process_instance_segmentation(
         self, outputs, target_sizes: list[tuple[int, int]], threshold: float = 0.8, size: dict[str, int] | None = None
     ):
-        """Post-processes model outputs into Instance Segmentation Predictions."""
+        """Post-processes model outputs into Instance Segmentation Predictions.
+
+        Args:
+            outputs (`Any`):
+                The model outputs containing `masks_queries_logits` and `class_queries_logits` tensors.
+            target_sizes (`list[tuple[int, int]]`):
+                A list of tuples representing the original height and width for each image in the batch.
+            threshold (`float`, *optional*, defaults to 0.8):
+                The score threshold above which an instance is considered valid, defaulting to 0.8.
+            size (`dict[str, int]`, *optional*):
+                An optional dictionary specifying the target size for resizing masks; if not provided, the processor's
+                default size is used.
+
+        Returns:
+            `list[dict]`: A list of dictionaries where each dictionary contains a segmentation mask tensor and a list
+            of segment information objects with id, label_id, and score.
+        """
 
         size = size if size is not None else self.size
 

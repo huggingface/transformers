@@ -169,7 +169,13 @@ class GotOcr2Processor(ProcessorMixin):
 
         return images, text, box, color
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Requires images and, when no text is given, builds an OCR prompt from the `box`, `color`, `format` and
+        `multi_page` options; processes the images into `pixel_values`, replaces image placeholders in the text with
+        expanded image-token strings, tokenizes the text, and returns a `BatchFeature`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

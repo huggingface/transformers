@@ -476,6 +476,14 @@ class StableLmModel(StableLmPreTrainedModel):
 
 # Copied from transformers.models.persimmon.modeling_persimmon.PersimmonForCausalLM with PERSIMMON->STABLELM,Persimmon->StableLm
 class StableLmForCausalLM(StableLmPreTrainedModel, GenerationMixin):
+    """
+    StableLmForCausalLM is a model class for causal language modeling using the StableLm architecture.
+
+    Args:
+        config (`StableLmConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
     # Copied from transformers.models.llama.modeling_llama.LlamaForCausalLM.__init__ with LLAMA->STABLELM,Llama->StableLm
@@ -548,10 +556,29 @@ class StableLmForCausalLM(StableLmPreTrainedModel, GenerationMixin):
         )
 
 
-class StableLmForSequenceClassification(GenericForSequenceClassification, StableLmPreTrainedModel): ...
+class StableLmForSequenceClassification(GenericForSequenceClassification, StableLmPreTrainedModel):
+    """
+    StableLmForSequenceClassification is a model class for sequence classification tasks using the StableLM
+    architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's architecture and parameters.
+    """
+
+    ...
 
 
-class StableLmForTokenClassification(GenericForTokenClassification, StableLmPreTrainedModel): ...
+class StableLmForTokenClassification(GenericForTokenClassification, StableLmPreTrainedModel):
+    """
+    StableLmForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use in combination with the model.
+    """
+
+    ...
 
 
 __all__ = [

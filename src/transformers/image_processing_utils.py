@@ -213,7 +213,16 @@ class BaseImageProcessor(ImageProcessingMixin):
         self._valid_kwargs_names = list(self.valid_kwargs.__annotations__.keys())
 
     def __call__(self, images: ImageInput, *args, **kwargs: Unpack[ImagesKwargs]) -> BatchFeature:
-        """Preprocess an image or a batch of images."""
+        """Preprocess an image or a batch of images.
+
+        Args:
+            images (`ImageInput`):
+                The input image or batch of images to be processed, which can be a PIL Image, NumPy array, or torch
+                Tensor.
+
+        Returns:
+            `BatchFeature`: A BatchFeature object containing the preprocessed pixel values.
+        """
         return self.preprocess(images, *args, **kwargs)
 
     def process_image(self, *args, **kwargs):
@@ -530,6 +539,9 @@ class BaseImageProcessor(ImageProcessingMixin):
                 from the input image. Can be one of:
                 - `"channels_first"` or `ChannelDimension.FIRST`: image in (num_channels, height, width) format.
                 - `"channels_last"` or `ChannelDimension.LAST`: image in (height, width, num_channels) format.
+
+        Returns:
+            `np.ndarray`: The center-cropped image as a NumPy array.
         """
         size = get_size_dict(size)
         if "height" not in size or "width" not in size:

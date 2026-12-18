@@ -996,10 +996,26 @@ class AXK2ForCausalLM(AXK2PreTrainedModel, GenerationMixin):
 
 
 class AXK2ForSequenceClassification(GenericForSequenceClassification, AXK2PreTrainedModel):
+    """
+    AXK2ForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model architecture and parameters.
+    """
+
     pass
 
 
 class AXK2ForTokenClassification(GenericForTokenClassification, AXK2PreTrainedModel):
+    """
+    AXK2ForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     pass
 
 

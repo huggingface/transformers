@@ -752,6 +752,10 @@ def flex_attention_mask(
 class AttentionMaskInterface(GeneralInterface):
     # Class instance object, so that a call to `register` can be reflected into all other files correctly, even if
     # a new instance is created (in order to locally override a given function)
+    """
+    A class interface that provides attention mask implementations for various backends.
+    """
+
     _global_mapping = {
         "sdpa": sdpa_mask,
         "eager": eager_mask,

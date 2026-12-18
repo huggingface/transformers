@@ -53,6 +53,38 @@ logger = logging.get_logger(__name__)
 
 
 class Seq2SeqTrainer(Trainer):
+    """
+    Seq2SeqTrainer is a trainer class designed for sequence-to-sequence tasks that handles model initialization,
+    training, evaluation, and prediction with support for generation configurations.
+
+    Args:
+        model (`Union[PreTrainedModel, nn.Module]`, *optional*):
+            The model to train or evaluate, which can be a pretrained model or a generic neural network module.
+        args (`TrainingArguments`, *optional*):
+            The training arguments that configure the training process, including settings for generation if
+            applicable.
+        data_collator (`DataCollator`, *optional*):
+            A function or object responsible for collating batch data from the dataset into input tensors.
+        train_dataset (`Union[Dataset, IterableDataset, datasets.Dataset]`, *optional*):
+            The dataset containing the training examples used to update the model's weights.
+        eval_dataset (`Dataset | dict[str, Dataset]`, *optional*):
+            The dataset used for evaluation, which can be a single dataset or a dictionary mapping names to datasets.
+        processing_class (`Union[PreTrainedTokenizerBase, BaseImageProcessor, FeatureExtractionMixin, ProcessorMixin]`, *optional*):
+            The tokenizer, image processor, feature extractor, or processor used to prepare inputs for the model.
+        model_init (`Callable[[], PreTrainedModel]`, *optional*):
+            A callable that initializes the model from scratch without relying on weights saved in the config files.
+        compute_loss_func (`Callable`, *optional*):
+            An optional function to compute the loss value given inputs, labels, and model predictions.
+        compute_metrics (`Callable[[EvalPrediction], dict]`, *optional*):
+            An optional function to compute metrics given the predictions and labels from the evaluation step.
+        callbacks (`list[TrainerCallback]`, *optional*):
+            A list of callback functions that are called at various stages during the training loop.
+        optimizers (`tuple[torch.optim.Optimizer | None, torch.optim.lr_scheduler.LambdaLR | None]`, *optional*, defaults to `(None, None)`):
+            A tuple containing the optimizer and learning rate scheduler used for updating model parameters.
+        preprocess_logits_for_metrics (`Callable[[torch.Tensor, torch.Tensor], torch.Tensor]`, *optional*):
+            An optional function to preprocess model logits before they are passed to the metrics computation function.
+    """
+
     def __init__(
         self,
         model: Union["PreTrainedModel", nn.Module] | None = None,
@@ -237,6 +269,11 @@ class Seq2SeqTrainer(Trainer):
             - label_ids (`np.ndarray`, *optional*): The labels (if the dataset contained some).
             - metrics (`dict[str, float]`, *optional*): The potential dictionary of metrics (if the dataset contained
               labels).
+
+        Returns:
+            `PredictionOutput`: A namedtuple with the following keys: predictions as the predictions on test_dataset,
+            label_ids as the labels if the dataset contained some, and metrics as the potential dictionary of metrics
+            if the dataset contained labels.
         """
 
         gen_kwargs = gen_kwargs.copy()

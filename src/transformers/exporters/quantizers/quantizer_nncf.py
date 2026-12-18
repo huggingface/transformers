@@ -60,6 +60,24 @@ class NNCFQuantizationConfig(QuantizationConfigMixin):
     Arguments of `nncf.quantize`: int8 activations and weights, calibrated on the quantizer's `calibration_dataset`.
     A field left to `None` keeps NNCF's default, except `model_type`, which defaults to `nncf.ModelType.TRANSFORMER`.
     See [`nncf.quantize`](https://openvinotoolkit.github.io/nncf/autoapi/nncf/index.html#nncf.quantize) for each one.
+
+    Args:
+        mode (`Any`, *optional*):
+            The quantization mode passed to NNCF, where leaving it as `None` uses the default value.
+        preset (`Any`, *optional*):
+            The preset configuration passed to NNCF, where leaving it as `None` uses the default value.
+        target_device (`Any`, *optional*):
+            The target device for quantization, where leaving it as `None` uses the default value.
+        subset_size (`int`, *optional*):
+            The size of the subset used for calibration, where leaving it as `None` uses the default value.
+        fast_bias_correction (`bool`, *optional*):
+            Whether to enable fast bias correction, where leaving it as `None` uses the default value.
+        model_type (`Any`, *optional*):
+            The model type passed to NNCF, which defaults to `nncf.ModelType.TRANSFORMER` if left as `None`.
+        ignored_scope (`Any`, *optional*):
+            The scope of parameters to ignore during quantization, where leaving it as `None` uses the default value.
+        advanced_parameters (`Any`, *optional*):
+            Additional advanced parameters passed to NNCF, where leaving it as `None` uses the default value.
     """
 
     mode: Any = None
@@ -81,6 +99,39 @@ class NNCFWeightCompressionConfig(QuantizationConfigMixin):
     default. See
     [`nncf.compress_weights`](https://openvinotoolkit.github.io/nncf/autoapi/nncf/index.html#nncf.compress_weights) for
     each one.
+
+    Args:
+        mode (`Any`, *optional*):
+            Specifies the compression mode, such as int8 or int4, where a value of `None` uses NNCF's default.
+        ratio (`float`, *optional*):
+            Sets the compression ratio for the weights, with `None` indicating the use of NNCF's default.
+        group_size (`int`, *optional*):
+            Defines the group size for grouped quantization, defaulting to NNCF's setting if `None`.
+        ignored_scope (`Any`, *optional*):
+            Determines which layers or scopes to ignore during compression, using NNCF defaults when `None`.
+        all_layers (`bool`, *optional*):
+            Indicates whether all layers should be compressed, relying on NNCF defaults if set to `None`.
+        sensitivity_metric (`Any`, *optional*):
+            Specifies the metric used to evaluate sensitivity in data-aware methods, defaulting to NNCF's choice if
+            `None`.
+        subset_size (`int`, *optional*):
+            Sets the size of the subset used for calibration in data-aware methods, using NNCF defaults when `None`.
+        awq (`bool`, *optional*):
+            Enables AWQ (Activation-aware Weight Quantization) for int4 compression, with `None` keeping NNCF's default
+            behavior.
+        scale_estimation (`bool`, *optional*):
+            Activates scale estimation for int4 compression, defaulting to NNCF settings if `None`.
+        gptq (`bool`, *optional*):
+            Enables GPTQ (Gradient-based Pruning and Training Quantization) for int4 compression, available only in
+            OpenVINO.
+        lora_correction (`bool`, *optional*):
+            Applies LoRA correction for int4 compression, supported exclusively in OpenVINO.
+        backup_mode (`Any`, *optional*):
+            Configures the backup mode for compression, falling back to NNCF defaults when `None`.
+        compression_format (`Any`, *optional*):
+            Defines the output format for the compressed weights, using NNCF defaults if `None`.
+        advanced_parameters (`Any`, *optional*):
+            Allows passing additional advanced parameters for customization, defaulting to NNCF settings when `None`.
     """
 
     mode: Any = None

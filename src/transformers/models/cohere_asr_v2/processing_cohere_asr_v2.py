@@ -209,7 +209,13 @@ class CohereAsrV2Processor(ProcessorMixin):
         self.word_boundary_min_duration_frames = word_boundary_min_duration_frames
         super().__init__(feature_extractor, tokenizer, alignment_tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Extracts audio features (chunking long audio) and tokenizes each prompt with the decoder start token `▁`
+        prepended, repeated per chunk. With `output_labels=True`, builds shifted `labels` masking the prompt and
+        special tokens except `<|endoftext|>` to `-100`, and rejects chunked audio.
+        """
+    )
     def __call__(
         self,
         audio: AudioInput,

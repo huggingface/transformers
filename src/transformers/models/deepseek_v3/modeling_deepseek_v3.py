@@ -703,10 +703,27 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel, GenerationMixin):
 
 
 class DeepseekV3ForSequenceClassification(GenericForSequenceClassification, DeepseekV3PreTrainedModel):
+    """
+    DeepseekV3ForSequenceClassification is a model class for sequence classification tasks using the DeepseekV3
+    architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class DeepseekV3ForTokenClassification(GenericForTokenClassification, DeepseekV3PreTrainedModel):
+    """
+    A model for token classification using the DeepseekV3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The model configuration object.
+    """
+
     pass
 
 

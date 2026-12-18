@@ -96,7 +96,13 @@ class MossTranscribeDiarizeProcessor(ProcessorMixin):
             r"\[(?P<start>[^\[\]]+)\]\[S(?P<speaker>\d+)\](?P<content>.*?)\[(?P<end>[^\[\]]+)\]", re.DOTALL
         )
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes the text and extracts the audio features into a `BatchFeature` of PyTorch tensors, requiring
+        `return_tensors='pt'`. When `output_labels=True`, also adds `labels` copied from `input_ids` with the audio and
+        padding tokens set to `-100`.
+        """
+    )
     def __call__(
         self,
         text: TextInput | list[TextInput],
@@ -280,6 +286,10 @@ class MossTranscribeDiarizeProcessor(ProcessorMixin):
                 - `"transcription_only"`: Return a list of extracted transcription strings.
 
                 `skip_special_tokens` is automatically enforced (hard-set) to `True` for `"parsed"` and `"transcription_only"`.
+
+        Returns:
+            `list`: A list of raw decoded strings, a list of lists of parsed speaker dictionaries with timestamps, or a
+            list of extracted transcription strings depending on the `return_format` argument.
         """
         return_types = ["raw", "parsed", "transcription_only"]
         if return_format not in return_types:

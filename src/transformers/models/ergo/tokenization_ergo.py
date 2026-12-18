@@ -108,6 +108,15 @@ class ErgoTokenizer(TokenizersBackend):
         never merges into control, unknown or byte pieces. Control and unknown pieces become special tokens.
         User-defined pieces, which are runs of whitespace, become ordinary added tokens that are matched on the
         normalized text.
+
+        Args:
+            vocab (`dict[str, int]`):
+                A dictionary mapping token strings to their integer IDs, which is used to assign IDs to the pieces
+                extracted from the SentencePiece model.
+
+        Returns:
+            `dict`: The modified `kwargs` dictionary containing the generated `merges`, updated `vocab`, and an
+            `added_tokens_decoder` populated with special tokens derived from the SentencePiece pieces.
         """
         from ...convert_slow_tokenizer import SentencePieceExtractor
 

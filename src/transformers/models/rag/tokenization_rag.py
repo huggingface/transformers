@@ -23,6 +23,17 @@ logger = logging.get_logger(__name__)
 
 
 class RagTokenizer:
+    """
+    RagTokenizer is a class that manages tokenization for both the question encoder and the generator in Retrieval-
+    Augmented Generation tasks.
+
+    Args:
+        question_encoder (`Any`):
+            The tokenizer instance used to encode input questions, passed as an argument to the constructor.
+        generator (`Any`):
+            The tokenizer instance used to decode generated answers, passed as an argument to the constructor.
+    """
+
     def __init__(self, question_encoder, generator):
         self.question_encoder = question_encoder
         self.generator = generator

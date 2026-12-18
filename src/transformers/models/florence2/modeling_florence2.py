@@ -554,6 +554,18 @@ class Florence2VisionBackbone(Florence2VisionPreTrainedModel):
     def forward(
         self, hidden_states: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
     ) -> tuple | BaseModelOutputWithPooling:
+        """
+        Call this function to process input hidden states through the Florence2 vision backbone's convolutional and
+        transformer layers.
+
+        Args:
+            hidden_states (`torch.Tensor`):
+                The input tensor containing the hidden states to be processed by the model.
+
+        Returns:
+            `tuple | BaseModelOutputWithPooling`: A BaseModelOutputWithPooling object containing the final hidden state
+            after processing.
+        """
         target_dtype = self.convs[0].conv.weight.dtype
         hidden_states = hidden_states.to(dtype=target_dtype)
         for conv, block in zip(self.convs, self.blocks):
@@ -693,6 +705,20 @@ class Florence2Model(Florence2PreTrainedModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The tensor of token IDs for the input sequence, which is used to locate placeholder tokens if
+                `inputs_embeds` is not provided.
+            inputs_embeds (`torch.Tensor`):
+                The tensor of input embeddings for the sequence, which is used to locate placeholder tokens if
+                `input_ids` is None.
+            image_features (`torch.Tensor`):
+                The tensor containing the extracted visual features from the image inputs.
+
+        Returns:
+            `torch.Tensor`: A boolean tensor indicating which positions in the input correspond to multimodal
+            placeholders.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(

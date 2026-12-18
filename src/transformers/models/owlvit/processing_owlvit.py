@@ -68,7 +68,13 @@ class OwlViTProcessor(ProcessorMixin):
     def __init__(self, image_processor=None, tokenizer=None, **kwargs):
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes text prompts, padding batched query lists to the maximum number of queries with `" "` strings, and
+        runs images and query images through the image processor; when `query_images` are given, their
+        `query_pixel_values` replace the text encodings.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

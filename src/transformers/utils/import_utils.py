@@ -2567,6 +2567,19 @@ IMPORT_STRUCTURE_T = dict[BACKENDS_T, dict[str, set[str]]]
 class _LazyModule(ModuleType):
     """
     Module class that surfaces all objects but only performs associated imports when the objects are requested.
+
+    Args:
+        module_file (`str`):
+            The file path string for the module.
+        import_structure (`IMPORT_STRUCTURE_T`):
+            A dictionary defining the import structure with keys as module paths and values as lists of objects to
+            import.
+        module_spec (`importlib.machinery.ModuleSpec`, *optional*):
+            An optional module specification from importlib.machinery.
+        extra_objects (`dict[str, object]`, *optional*):
+            An optional dictionary of additional objects to expose in the module.
+        explicit_import_shortcut (`dict[str, list[str]]`, *optional*):
+            An optional dictionary mapping names to lists of shortcut imports.
     """
 
     # Very heavily inspired by optuna.integration._IntegrationModule
@@ -3098,6 +3111,14 @@ def requires(*, backends=()):
     - Attaching a `__backends` tuple to an object to see what are the necessary backends for it
       to execute correctly without instantiating it
     - The '@requires' string is used to dynamically import objects
+
+    Args:
+        backends (`tuple or list`, *optional*, defaults to `()`):
+            A tuple or list of backend names or version constraints that the decorated object requires to run
+            correctly.
+
+    Returns:
+        `function or type`: The original function or class, optionally wrapped with a check for required backends.
     """
 
     if not isinstance(backends, (tuple, list)):
@@ -3538,6 +3559,16 @@ def define_import_structure(module_path: str, prefix: str | None = None) -> IMPO
     The import structure is a dict defined with frozensets as keys, and dicts of strings to sets of objects.
 
     If `prefix` is not None, it will add that prefix to all keys in the returned dict.
+
+    Args:
+        module_path (`str`):
+            The string path to the module from which the import structure should be derived.
+        prefix (`str`, *optional*):
+            An optional string prefix that, if provided, will be added to all keys in the returned dictionary.
+
+    Returns:
+        `IMPORT_STRUCTURE_T`: A dictionary with frozensets as keys mapping to dictionaries of strings to sets of
+        objects representing the import structure.
     """
     import_structure = create_import_structure_from_path(module_path)
     spread_dict = spread_import_structure(import_structure)

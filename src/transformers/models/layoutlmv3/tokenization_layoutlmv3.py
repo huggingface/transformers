@@ -277,6 +277,11 @@ class LayoutLMv3Tokenizer(TokenizersBackend):
                 Word-level bounding boxes. Each bounding box should be normalized to be on a 0-1000 scale.
             word_labels (`List[int]`, `List[List[int]]`, *optional*):
                 Word-level integer labels (for token classification tasks such as FUNSD, CORD).
+            padding_side (`str`, *optional*):
+                The side on which to pad sequences, either 'left' or 'right'.
+            return_tensors (`str | TensorType`, *optional*):
+                The type of tensors to return, such as 'pt' for PyTorch tensors, 'np' for NumPy arrays, or 'tf' for
+                TensorFlow tensors.
         """
 
         # Input type checking for clearer error
@@ -488,6 +493,16 @@ class LayoutLMv3Tokenizer(TokenizersBackend):
             text_pair (`List[str]` or `List[int]`, *optional*):
                 Optional second sequence to be encoded. This can be a list of strings (words of a single example) or a
                 list of list of strings (words of a batch of examples).
+            boxes (`list[list[int]]`, *optional*):
+                Optional bounding boxes for the text. This can be a list of lists of integers representing the bounding
+                box coordinates.
+            word_labels (`list[int]`, *optional*):
+                Optional word-level labels for the text. This can be a list of integers representing labels for each
+                word.
+            padding_side (`str`, *optional*):
+                Optional side to pad on. This can be a string specifying which side to pad or None.
+            return_tensors (`str | TensorType`, *optional*):
+                Optional type of tensors to return. This can be a string, TensorType, or None.
         """
 
         # Backward compatibility for 'truncation_strategy', 'pad_to_max_length'

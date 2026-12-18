@@ -485,14 +485,34 @@ class SeedOssForCausalLM(SeedOssPreTrainedModel, GenerationMixin):
 
 
 class SeedOssForSequenceClassification(GenericForSequenceClassification, SeedOssPreTrainedModel):
-    pass
+    """
+    SeedOssForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`Config`):
+            The configuration object to use when initializing the model.
+    """
 
 
 class SeedOssForTokenClassification(GenericForTokenClassification, SeedOssPreTrainedModel):
-    pass
+    """
+    SeedOssForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`Config`):
+            The configuration object to use when initializing the model.
+    """
 
 
 class SeedOssForQuestionAnswering(GenericForQuestionAnswering, SeedOssPreTrainedModel):
+    """
+    A model class for question answering based on the SeedOss architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     base_model_prefix = "transformer"  # For BC, where `transformer` was used instead of `model`
 
 

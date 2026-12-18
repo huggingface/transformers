@@ -480,11 +480,23 @@ class HeliumForCausalLM(HeliumPreTrainedModel, GenerationMixin):
 
 
 class HeliumForSequenceClassification(GenericForSequenceClassification, HeliumPreTrainedModel):
-    pass
+    """
+    A model for sequence classification using a Helium pre-trained model.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing the model parameters.
+    """
 
 
 class HeliumForTokenClassification(GenericForTokenClassification, HeliumPreTrainedModel):
-    pass
+    """
+    A model for token classification using the Helium architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 __all__ = [

@@ -383,7 +383,13 @@ class Mask2FormerImageProcessor(TorchvisionBackend):
 
         return images, pixel_mask, segmentation_maps
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images so the shortest edge is 800 and the longest edge at most 1333 with bilinear interpolation,
+        rescales by `1/255`, normalizes with ImageNet mean and standard deviation, and pads to dimensions divisible by
+        32, all by default, returning a `BatchFeature` with images and segmentation maps.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

@@ -121,7 +121,13 @@ class LlavaOnevisionImageProcessor(LlavaNextImageProcessor):
 
         return padded_images
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Splits each single image into 384x384 patches at the best resolution from `image_grid_pinpoints`, plus a
+        384x384 resize of the whole image, and pads multi-image samples to square instead. All are converted to RGB,
+        rescaled by `1/255`, normalized, then the batch padded to a common tile count.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[LlavaOnevisionImageProcessorKwargs]) -> BatchFeature:
         if isinstance(images, (tuple, list)) and isinstance(images[0], (tuple, list)):
             # if the first element is a list, we assume that all elements are lists
@@ -282,7 +288,13 @@ class LlavaOnevisionImageProcessorPil(LlavaNextImageProcessorPil):
 
         return result
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Splits each single-image sample into 384x384 patches at the `image_grid_pinpoints` resolution closest to its
+        aspect ratio, pads multi-image samples to square instead, then resizes, rescales by `1/255` and normalizes
+        every patch, and pads the batch to the same number of patches.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[LlavaOnevisionImageProcessorKwargs]) -> BatchFeature:
         if isinstance(images, (tuple, list)) and isinstance(images[0], (tuple, list)):
             # if the first element is a list, we assume that all elements are lists

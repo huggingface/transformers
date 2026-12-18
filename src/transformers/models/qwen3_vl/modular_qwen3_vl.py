@@ -391,6 +391,14 @@ class Qwen3VLPreTrainedModel(Qwen2VLPreTrainedModel):
 
 
 class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
+    """
+    The Qwen3VLVisionModel class is the main vision encoder model for the Qwen3VL architecture.
+
+    Args:
+        config (`Qwen3VLVisionConfig`):
+            A configuration object of type `Qwen3VLVisionConfig` that defines the model's hyperparameters.
+    """
+
     config: Qwen3VLVisionConfig
     input_modalities = ("image", "video")
     _can_record_outputs = {
@@ -443,6 +451,10 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
         self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
     ) -> tuple | BaseModelOutputWithDeepstackFeatures:
         """
+        Call this function to process visual inputs by embedding patches, applying positional and rotary embeddings,
+        running transformer blocks with optional deepstack feature extraction, and returning a tuple containing the
+        final hidden states, pooled output, and intermediate deepstack features.
+
         Args:
             hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
                 The final hidden states of the model.
@@ -794,6 +806,14 @@ class Qwen3VLModel(Qwen2VLModel):
 
 
 class Qwen3VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
+    """
+    Qwen3VLForConditionalGeneration is a model class for conditional generation using the Qwen3VL architecture.
+
+    Args:
+        config (`Qwen3VLConfig`):
+            The configuration object that defines the model's parameters and dimensions.
+    """
+
     @auto_docstring
     def get_image_features(self, **super_kwargs) -> tuple | BaseModelOutputWithDeepstackFeatures:
         return super().get_image_features(**super_kwargs)

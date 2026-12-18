@@ -811,7 +811,13 @@ class DogeForCausalLM(DogePreTrainedModel, GenerationMixin):
 
 
 class DogeForSequenceClassification(GenericForSequenceClassification, DogePreTrainedModel):
-    pass
+    """
+    A model for sequence classification tasks using a Doge pre-trained transformer.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use for initializing the model.
+    """
 
 
 __all__ = ["DogeForCausalLM", "DogeModel", "DogePreTrainedModel", "DogeForSequenceClassification"]

@@ -79,6 +79,17 @@ def default_data_collator(features: list[InputDataClass], return_tensors="pt") -
 
     Does not do any additional preprocessing: property names of the input object will be used as corresponding inputs
     to the model. See glue and ner for example of how it's useful.
+
+    Args:
+        features (`list[InputDataClass]`):
+            A list of `InputDataClass` instances representing the batch to be collated, where all items are assumed to
+            have the same attributes.
+        return_tensors (`Any`, *optional*, defaults to `"pt"`):
+            The type of tensors to return, which can be "pt" for PyTorch or "np" for NumPy.
+
+    Returns:
+        `dict[str, Any]`: A dictionary containing the collated batch data with property names from the input objects
+        used as keys.
     """
 
     # In this function we'll make the assumption that all `features` in the batch
@@ -806,6 +817,18 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
     ) -> tuple[Any, Any]:
         """
         Prepare masked tokens inputs/labels for masked language modeling.
+
+        Args:
+            inputs (`Any`):
+                The input sequence of tokens to be processed, which will be modified in place to contain masked tokens.
+            special_tokens_mask (`Any`, *optional*):
+                An optional boolean mask indicating the positions of special tokens that should not be masked.
+            offset_mapping (`Any`, *optional*):
+                An optional mapping used to identify word boundaries when whole-word masking is enabled.
+
+        Returns:
+            `tuple[Any, Any]`: A tuple containing the modified input sequence with masked tokens and the corresponding
+            label sequence where unmasked tokens are set to -100.
         """
         import torch
 
@@ -903,6 +926,19 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
     ) -> tuple[Any, Any]:
         """
         Prepare masked tokens inputs/labels for masked language modeling.
+
+        Args:
+            inputs (`Any`):
+                The input sequence to be processed, which can be a list of lists or a numpy array representing token
+                IDs.
+            special_tokens_mask (`Any`, *optional*):
+                An optional boolean mask indicating which tokens are special tokens that should not be masked.
+            offset_mapping (`Any`, *optional*):
+                An optional mapping used to identify word boundaries when whole-word masking is enabled.
+
+        Returns:
+            `tuple[Any, Any]`: A tuple containing the modified input sequence with masked tokens replaced and the
+            corresponding label sequence where unmasked tokens are set to -100.
         """
         labels = np.copy(inputs)
         # We sample a few tokens in each sequence for MLM training (with probability `self.mlm_probability`)
@@ -1039,6 +1075,18 @@ class DataCollatorForPermutationLanguageModeling(DataCollatorMixin):
 
     - collates batches of tensors, honoring their tokenizer's pad_token
     - preprocesses batches for permutation language modeling with procedures specific to XLNet
+
+    Args:
+        tokenizer (`PreTrainedTokenizerBase`):
+            The tokenizer instance used to process the input examples and access token IDs for masking.
+        plm_probability (`float`, *optional*, defaults to 0.16666666666666666):
+            The probability of reserving a context around a span of masked tokens, controlling how frequently spans are
+            masked relative to their length.
+        max_span_length (`int`, *optional*, defaults to 5):
+            The maximum length of a contiguous span of tokens that can be masked in a single step during preprocessing.
+        return_tensors (`str`, *optional*, defaults to `"pt"`):
+            The type of tensors to return (e.g., 'pt' for PyTorch or 'np' for NumPy), determining which backend's
+            collation method is invoked.
     """
 
     tokenizer: PreTrainedTokenizerBase
@@ -1072,6 +1120,16 @@ class DataCollatorForPermutationLanguageModeling(DataCollatorMixin):
                span_length]` and mask tokens `start_index:start_index + span_length`
             4. Set `cur_len = cur_len + context_length`. If `cur_len < max_len` (i.e. there are tokens remaining in the
                sequence to be processed), repeat from Step 1.
+
+        Args:
+            inputs (`Any`):
+                The input tensor containing token IDs for a batch of sequences, which must have an even sequence
+                length.
+
+        Returns:
+            `tuple[Any, Any, Any, Any]`: A tuple containing the modified input tensor with masked tokens replaced by
+            the mask token ID, a permutation mask tensor indicating which tokens can attend to others, a target mapping
+            tensor initialized as identity matrices, and the labels tensor with non-masked tokens set to -100.
         """
         import torch
 
@@ -1171,6 +1229,15 @@ class DataCollatorForPermutationLanguageModeling(DataCollatorMixin):
                span_length]` and mask tokens `start_index:start_index + span_length`
             4. Set `cur_len = cur_len + context_length`. If `cur_len < max_len` (i.e. there are tokens remaining in the
                sequence to be processed), repeat from Step 1.
+
+        Args:
+            inputs (`Any`):
+                A NumPy array containing the token IDs for a batch of sequences, where each row represents one
+                sequence.
+
+        Returns:
+            `tuple[Any, Any, Any, Any]`: A tuple containing the modified inputs with masked tokens, the permutation
+            mask, the target mapping, and the labels with non-masked tokens set to -100.
         """
         if self.tokenizer.mask_token is None:
             raise ValueError(

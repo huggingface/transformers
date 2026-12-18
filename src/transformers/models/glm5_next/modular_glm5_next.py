@@ -1788,7 +1788,13 @@ class Glm5NextImageProcessor(GlmgaImageProcessor):
     max_image_tokens = 8000
     valid_kwargs = Glm5NextImageProcessorKwargs
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them bicubically so dimensions are multiples of `patch_size * merge_size` with
+        pixel count between `min_image_tokens` (16) and `max_image_tokens` (8000), rescales by `1/255`, normalizes, and
+        patchifies into 14x14 patches, returning `pixel_values` and `image_grid_thw`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Glm5NextImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 
@@ -1942,7 +1948,13 @@ class Glm5NextImageProcessorPil(GlmgaImageProcessorPil):
     max_image_tokens = 8000
     valid_kwargs = Glm5NextImageProcessorKwargs
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them with bicubic interpolation so the longest edge is 1 pixel by default,
+        rescales pixel values by `1/255`, and normalizes with `image_mean` and `image_std`, returning the result as a
+        `BatchFeature` of tensors.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Glm5NextImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

@@ -918,6 +918,15 @@ class Emu3ForCausalLM(LlamaForCausalLM, Emu3PreTrainedModel, GenerationMixin):
 
 
 class Emu3Model(Emu3PreTrainedModel):
+    """
+    The Emu3Model class is a multimodal model that combines text and image processing capabilities.
+
+    Args:
+        config (`Emu3Config`):
+            An instance of `Emu3Config` containing the configuration parameters for the model, including settings for
+            the text model, VQ-VAE, and vocabulary mapping.
+    """
+
     def __init__(self, config: Emu3Config):
         super().__init__(config)
         self.text_model = Emu3TextModel._from_config(config.text_config)
@@ -944,6 +953,9 @@ class Emu3Model(Emu3PreTrainedModel):
                 The tensors corresponding to the input images.
             image_sizes (`torch.LongTensor` of shape `(batch_size, 2)`):
                 The sizes of the images in the batch, being (height, width) for each image.
+
+        Returns:
+            `torch.LongTensor`: A concatenated tensor of BPE tokens representing the processed images.
         """
         vqmodel_outputs: Emu3VQVAEModelOutput = self.vqmodel.encode(pixel_values, image_sizes, return_dict=True)
         bpe_tokens_list = [
@@ -991,6 +1003,9 @@ class Emu3Model(Emu3PreTrainedModel):
                 Height of the generated image before upsampling.
             width (`int`):
                 Width of the generated image before upsampling.
+
+        Returns:
+            `torch.Tensor`: The decoded image as a tensor of continuous pixel values.
         """
         sequences = image_tokens[:, :-3].view(-1, height, width + 1)
         image_tokens = self.vocabulary_mapping.convert_bpe2img(sequences)
@@ -1003,6 +1018,20 @@ class Emu3Model(Emu3PreTrainedModel):
         """
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The tensor of token IDs for the input sequence, which may contain special image placeholder tokens.
+            inputs_embeds (`torch.Tensor`):
+                The tensor of input embeddings corresponding to the input sequence, used if `input_ids` is not
+                provided.
+            image_features (`torch.Tensor`):
+                The tensor containing the continuous feature representations of the images that correspond to the
+                placeholder tokens.
+
+        Returns:
+            `torch.Tensor`: A boolean tensor indicating which positions in the input sequence correspond to image
+            placeholder tokens.
         """
         if input_ids is None:
             special_image_mask = inputs_embeds == self.get_input_embeddings()(
@@ -1079,6 +1108,14 @@ class Emu3Model(Emu3PreTrainedModel):
 
 
 class Emu3ForConditionalGeneration(Emu3PreTrainedModel, GenerationMixin):
+    """
+    Emu3ForConditionalGeneration is a model for conditional generation that supports both image and text modalities.
+
+    Args:
+        config (`Emu3Config`):
+            The configuration object to use for initializing the model.
+    """
+
     output_modalities = ("image", "text")
     _tied_weights_keys = {"lm_head.weight": "model.text_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}

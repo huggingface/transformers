@@ -53,7 +53,13 @@ class LogitsProcessor:
     # True if it is, False if it is not, None if it is not yet known.
     supports_continuous_batching: bool | None = None
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Raises a `NotImplementedError` when called, since this is an abstract class; concrete logits processors implement
+    this call to modify the `scores` (logits) based on `input_ids` and return the processed scores.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError(
             f"{self.__class__} is an abstract class. Only classes inheriting this class can be called."
@@ -69,6 +75,8 @@ class LogitsProcessorList(list):
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor, **kwargs) -> torch.Tensor:
         r"""
+        Call this function to sequentially apply each logits processor in the list to the input scores.
+
         Args:
             input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
                 Indices of input sequence tokens in the vocabulary. [What are input IDs?](../glossary#input-ids)
@@ -151,7 +159,13 @@ class MinLengthLogitsProcessor(LogitsProcessor):
         self.min_length = min_length
         self.eos_token_id = eos_token_id
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Sets the scores of every end-of-sequence token to `-inf` while the generated sequence is still shorter than
+    `min_length`, and returns the scores unchanged once that length is reached.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         vocab_tensor = torch.arange(scores.shape[-1], device=scores.device)
         eos_token_mask = torch.isin(vocab_tensor, self.eos_token_id)
@@ -223,7 +237,14 @@ class MinNewTokensLengthLogitsProcessor(LogitsProcessor):
         self.min_new_tokens = min_new_tokens
         self.eos_token_id = eos_token_id
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Sets the logits of the end-of-sequence token(s) to `-inf` while the number of tokens generated after the prompt
+    (sequence length minus `prompt_length_to_skip`) is below `min_new_tokens`, and returns the scores unchanged
+    otherwise.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         new_tokens_length = input_ids.shape[-1] - self.prompt_length_to_skip
         scores_processed = scores.clone()
@@ -297,7 +318,12 @@ class TemperatureLogitsWarper(LogitsProcessor):
 
         self.temperature = temperature
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Divides the logits in `scores` by the temperature and returns the scaled logits; `input_ids` is ignored.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         scores_processed = scores / self.temperature
         return scores_processed
@@ -370,7 +396,14 @@ class RepetitionPenaltyLogitsProcessor(LogitsProcessor):
         self.logits_indices = None
         self.cu_seq_lens_q = None
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Multiplies negative logits by `penalty` and divides positive ones by it for every token already present in
+    `input_ids`, optionally ignoring the first `prompt_ignore_length` prompt tokens, and handles both 2D scores and 3D
+    packed-sequence scores.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         vocab_size = scores.shape[-1]
         # In this case simply cut the prompt
@@ -483,7 +516,14 @@ class EncoderRepetitionPenaltyLogitsProcessor(LogitsProcessor):
         self.penalty = 1 / penalty
         self.encoder_input_ids = encoder_input_ids
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Repeats the encoder input ids to match the number of score rows when the batch is larger, then multiplies the
+    scores at those token positions by `penalty` if negative and divides them by `penalty` if positive, writing the
+    adjusted values back into the scores.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         encoder_input_ids = (
             self.encoder_input_ids.repeat_interleave(scores.shape[0] // self.encoder_input_ids.shape[0], dim=0)
@@ -552,7 +592,13 @@ class TopPLogitsWarper(LogitsProcessor):
         self.filter_value = filter_value
         self.min_tokens_to_keep = min_tokens_to_keep
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Sorts the scores ascending, computes the cumulative softmax probabilities, and masks to `-inf` every token whose
+    cumulative probability falls at or below `1 - top_p`, always keeping at least `min_tokens_to_keep` tokens.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         sorted_logits, sorted_indices = torch.sort(scores, descending=False)
         cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
@@ -615,7 +661,13 @@ class TopKLogitsWarper(LogitsProcessor):
         self.filter_value = filter_value
         self.min_tokens_to_keep = min_tokens_to_keep  # used for CB processor initialization
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Clamps `top_k` to the number of logits in `scores`, then sets every logit smaller than the k-th largest one to
+    `filter_value`, leaving only the top `k` logits unchanged.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         top_k = min(self.top_k, scores.size(-1))  # Safety check
         # Remove all tokens with a probability less than the last token of the top-k
@@ -789,6 +841,21 @@ class MinPLogitsWarper(LogitsProcessor):
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         # Convert logits to probabilities
+        """
+        Calling this method applies min-p sampling to the provided logits by filtering out tokens with probabilities
+        below a scaled threshold.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The sequence of input token IDs, which is passed but not directly used in the filtering logic shown
+                here.
+            scores (`torch.Tensor`):
+                The logits tensor for the next token prediction that will be converted to probabilities and filtered.
+
+        Returns:
+            `torch.Tensor`: A tensor containing the processed scores where low-probability tokens have been replaced
+            with a specified filter value.
+        """
         probs = torch.softmax(scores, dim=-1)
         # Get the probability of the top token for each sequence in the batch
         top_probs = probs.amax(dim=-1, keepdim=True)
@@ -870,7 +937,14 @@ class TypicalLogitsWarper(LogitsProcessor):
         self.mass = mass
         self.min_tokens_to_keep = min_tokens_to_keep
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Computes the entropy of the score distribution, ranks tokens by how far their negative log-probability is from that
+    entropy, and sets the scores of tokens beyond where the cumulative probability of the ranked tokens reaches `mass`
+    to `filter_value`, keeping at least `min_tokens_to_keep` tokens.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         # calculate entropy
         normalized = torch.nn.functional.log_softmax(scores, dim=-1)
@@ -949,7 +1023,13 @@ class EpsilonLogitsWarper(LogitsProcessor):
         self.filter_value = filter_value
         self.min_tokens_to_keep = min_tokens_to_keep
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Sets the logits of every token whose softmax probability is below `epsilon` to `filter_value`, while always keeping
+    the `min_tokens_to_keep` tokens with the highest logits.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         # Determine which indices to remove
         probabilities = scores.softmax(dim=-1)
@@ -1032,7 +1112,14 @@ class EtaLogitsWarper(LogitsProcessor):
         self.filter_value = filter_value
         self.min_tokens_to_keep = min_tokens_to_keep
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Computes a dynamic cutoff `eta` from the entropy of the score distribution, capped at `epsilon`, and sets the
+    logits of every token whose softmax probability falls below `eta` to `filter_value`, while always keeping the
+    `min_tokens_to_keep` highest-probability tokens.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         probabilities = scores.softmax(dim=-1)
         entropy = torch.distributions.Categorical(logits=scores).entropy()
@@ -1146,7 +1233,13 @@ class NoRepeatNGramLogitsProcessor(LogitsProcessor):
             raise ValueError(f"`ngram_size` has to be a strictly positive integer, but is {ngram_size}")
         self.ngram_size = ngram_size
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Sets the logits of every token that would complete an n-gram already present in `input_ids` to `-inf`, and returns
+    the scores unchanged when the sequence is shorter than the n-gram size.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         cur_len = input_ids.shape[-1]
         # No complete ngram yet, so nothing to ban
@@ -1219,7 +1312,14 @@ class EncoderNoRepeatNGramLogitsProcessor(LogitsProcessor):
         self.batch_size = encoder_input_ids.shape[0]
         self.generated_ngrams = _get_ngrams(encoder_ngram_size, encoder_input_ids, self.batch_size)
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Sets the scores of every token that would complete an n-gram of size `ngram_size` already present in the encoder
+    input to `-inf`, looking up the banned tokens for each hypothesis in the n-gram table of its batch entry and
+    returning a clone of `scores`.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         # B x num_beams
         num_hypos = scores.shape[0]
@@ -1316,7 +1416,14 @@ class SequenceBiasLogitsProcessor(LogitsProcessor):
         self.multi_token_biases = None
         self.prepared_bias_variables = False
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Adds a bias to the scores of tokens that would complete a biased sequence: single-token biases are added on every
+    call, and multi-token biases only when the sequence's prefix matches the end of `input_ids`, returning the biased
+    scores.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         # 1 - Prepares the bias tensors. This is only needed the first time the logit processor is called.
         if not self.prepared_bias_variables:
@@ -1572,7 +1679,13 @@ class PrefixConstrainedLogitsProcessor(LogitsProcessor):
         self._prefix_allowed_tokens_fn = prefix_allowed_tokens_fn
         self._num_beams = num_beams
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Sets the score of every token not allowed by `prefix_allowed_tokens_fn` for each beam's sequence to `-inf`, and
+    forces the allowed tokens to a score of 0 when all of them are already `-inf`.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         mask = torch.full_like(scores, -math.inf)
         batch_size = input_ids.shape[0] // self._num_beams
@@ -1631,7 +1744,13 @@ class ForcedBOSTokenLogitsProcessor(LogitsProcessor):
     def __init__(self, bos_token_id: int):
         self.bos_token_id = bos_token_id
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Forces the first decoded token to be `bos_token_id` by setting every logit to `-inf` and that token's logit to 0
+    when `input_ids` has length 1, and returns the scores unchanged at any later step.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         cur_len = input_ids.shape[-1]
         scores_processed = scores
@@ -1687,7 +1806,13 @@ class ForcedEOSTokenLogitsProcessor(LogitsProcessor):
         if torch.is_floating_point(eos_token_id) or (eos_token_id < 0).any():
             raise ValueError(f"`eos_token_id` has to be a list of positive integers, but is {eos_token_id}")
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Forces the next token to be EOS by setting every logit to `-inf` and the `eos_token_id` logit to 0 when the
+    sequence is exactly `max_length - 1` tokens long, and returns the scores unchanged otherwise.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         cur_len = input_ids.shape[-1]
         scores_processed = scores
@@ -1706,7 +1831,13 @@ class InfNanRemoveLogitsProcessor(LogitsProcessor):
     its use.
     """
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Replaces `NaN` values in the scores with `0.0`, and replaces positive and negative infinities with the largest and
+    smallest finite values representable in the scores' dtype.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         # set all nan values to 0.0
         scores_processed = torch.where(scores != scores, 0.0, scores)
@@ -1804,7 +1935,14 @@ class ExponentialDecayLengthPenalty(LogitsProcessor):
         if torch.is_floating_point(eos_token_id) or (eos_token_id < 0).any():
             raise ValueError(f"`eos_token_id` has to be a list of positive integers, but is {eos_token_id}")
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Returns the scores unchanged until the sequence exceeds `regulation_start` tokens, then adds an exponentially
+    growing penalty to the EOS token's logit, scaled by that logit's absolute value and by `regulation_factor` raised
+    to the number of extra tokens; non-finite EOS logits are left untouched.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         cur_len = input_ids.shape[-1]
         self.eos_token_id = self.eos_token_id.to(scores.device)
@@ -1851,7 +1989,13 @@ class LogitNormalization(LogitsProcessor):
     ```
     """
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Applies `log_softmax` over the last dimension of the scores, returning the normalized log-probabilities for each
+    candidate token.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         scores_processed = scores.log_softmax(dim=-1)
         return scores_processed
@@ -1863,6 +2007,15 @@ class SuppressTokensAtBeginLogitsProcessor(LogitsProcessor):
     generating using `begin_index` tokens. This should ensure that the tokens defined by `begin_suppress_tokens` are
     not generated at the beginning. Originally created for
     [Whisper](https://huggingface.co/docs/transformers/model_doc/whisper).
+
+    Args:
+        begin_suppress_tokens (`List[int]`):
+            A list of token IDs that should be suppressed (set to negative infinity) during the first few generation
+            steps.
+        begin_index (`int`):
+            The number of generation steps after which the suppression of the specified tokens stops.
+        device (`str`, *optional*, defaults to `"cpu"`):
+            The device on which the tensor storing the suppress tokens will be created, defaulting to 'cpu'.
 
     Examples:
 
@@ -1899,7 +2052,13 @@ class SuppressTokensAtBeginLogitsProcessor(LogitsProcessor):
     def set_begin_index(self, begin_index):
         self.begin_index = begin_index
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Sets the logits of every token in `begin_suppress_tokens` to `-inf` when the input sequence has exactly
+    `begin_index` tokens, and returns the scores unchanged at every other step.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         vocab_tensor = torch.arange(scores.shape[-1], device=scores.device)
         suppress_token_mask = torch.isin(vocab_tensor, self.begin_suppress_tokens.to(scores.device))
@@ -1915,6 +2074,13 @@ class SuppressTokensLogitsProcessor(LogitsProcessor):
     This processor can be used to suppress a list of tokens. The processor will set their log probs to `-inf` so
     that they are not generated. Originally created for
     [Whisper](https://huggingface.co/docs/transformers/model_doc/whisper).
+
+    Args:
+        suppress_tokens (`Any`):
+            A list or iterable of token IDs that should be suppressed during generation by setting their logits to
+            negative infinity.
+        device (`str`, *optional*, defaults to `"cpu"`):
+            The device string where the tensor of suppress tokens will be stored, defaulting to 'cpu'.
 
     Examples:
 
@@ -1942,7 +2108,13 @@ class SuppressTokensLogitsProcessor(LogitsProcessor):
     def __init__(self, suppress_tokens, device: str = "cpu"):
         self.suppress_tokens = torch.tensor(list(suppress_tokens), device=device)
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Sets the score of every token listed in `suppress_tokens` to `-inf` across the whole vocabulary, leaving all other
+    scores unchanged.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         vocab_tensor = torch.arange(scores.shape[-1], device=scores.device)
         suppress_token_mask = torch.isin(vocab_tensor, self.suppress_tokens.to(scores.device))
@@ -2040,7 +2212,14 @@ class WhisperTimeStampLogitsProcessor(LogitsProcessor):
     def set_begin_index(self, begin_index):
         self.begin_index = begin_index
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Sets the `<|notimestamps|>` logit to `-inf`, masks text or timestamp tokens so timestamps appear in pairs, and
+    forbids timestamps earlier than the last sampled one. Forces a timestamp as the first generated token, and can
+    force one when its total probability beats any text token.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         # suppress <|notimestamps|> which is handled by without_timestamps
         scores_processed = scores.clone()
@@ -2212,7 +2391,14 @@ class ClassifierFreeGuidanceLogitsProcessor(LogitsProcessor):
                 f"{guidance_scale}."
             )
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Splits the logits batch into a conditional first half and an unconditional second half, and returns `uncond_logits
+    + (cond_logits - uncond_logits) * guidance_scale`, a batch half the size of `scores` with the unconditional logits
+    steered toward the conditional ones.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         # simple check to make sure we have compatible batch sizes between our
         # logits scores (cond + uncond) and input ids (cond only)
@@ -2258,6 +2444,22 @@ class AlternatingCodebooksLogitsProcessor(LogitsProcessor):
         self.codebook_size = codebook_size
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+        """
+        Call this method to enforce alternated generation between the two codebooks of Bark by masking logits based on
+        the current sequence length.
+
+        Args:
+            input_ids (`torch.LongTensor`):
+                The input token IDs tensor, from which the current sequence length is derived to determine which
+                codebook should be active.
+            scores (`torch.Tensor`):
+                The logits tensor that will be modified by setting scores for inactive vocabulary ranges to negative
+                infinity.
+
+        Returns:
+            `torch.Tensor`: A modified logits tensor where scores corresponding to the non-active codebook are set to
+            negative infinity.
+        """
         curr_len = input_ids.shape[-1]
 
         # even -> first codebook, odd -> second codebook
@@ -2380,6 +2582,20 @@ class UnbatchedClassifierFreeGuidanceLogitsProcessor(LogitsProcessor):
         return out.logits
 
     def __call__(self, input_ids, scores):
+        """
+        Call this function to apply classifier-free guidance to the model's logits by computing a weighted average of
+        conditional and unconditional scores.
+
+        Args:
+            input_ids (`Any`):
+                The input token indices passed to the model for generating the next token.
+            scores (`Any`):
+                The raw logits output from the model before applying the guidance scale.
+
+        Returns:
+            `torch.Tensor`: The processed scores after applying the classifier-free guidance formula, which are then
+            used as logits for the next generation step.
+        """
         scores = torch.nn.functional.log_softmax(scores, dim=-1)
         if self.guidance_scale == 1:
             return scores
@@ -2561,7 +2777,14 @@ class WatermarkLogitsProcessor(LogitsProcessor):
                 final_greenlist.append(greedy_predictions[i])
         return torch.tensor(final_greenlist, device=input_seq.device)
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Adds `bias` to the logits of a per-sequence greenlist: the first `greenlist_size` tokens of a vocab permutation
+    seeded by the sequence, or with `seeding_scheme="selfhash"`, top tokens that appear in a greenlist seeded by the
+    sequence plus themselves. Skips sequences shorter than `context_width`.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         if input_ids.shape[-1] < self.context_width:
             logger.warning(
@@ -2750,7 +2973,14 @@ class SynthIDTextWatermarkLogitsProcessor(LogitsProcessor):
         log_probs = torch.where(torch.isfinite(log_probs), log_probs, torch.finfo(log_probs.dtype).min)
         return log_probs
 
-    @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
+    @add_start_docstrings(
+        r"""
+    Watermarks the logits by hashing the last `ngram_len - 1` context tokens with each candidate token to sample per-
+    depth `g` values, reweights the softmax probabilities over `depth` rounds, and returns log-probabilities, skipping
+    the first `ngram_len - 1` calls and repeated contexts.
+""",
+        LOGITS_PROCESSOR_INPUTS_DOCSTRING,
+    )
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         self._check_input_ids_shape(input_ids)
         batch_size, vocab_size = scores.shape

@@ -2288,6 +2288,14 @@ class BigBirdPegasusDecoderWrapper(BigBirdPegasusPreTrainedModel):
 
 
 class BigBirdPegasusForCausalLM(BigBirdPegasusPreTrainedModel, GenerationMixin):
+    """
+    BigBirdPegasusForCausalLM is a model class for causal language modeling using the BigBirdPegasus architecture.
+
+    Args:
+        config (`BigBirdPegasusConfig`):
+            The configuration object that defines the model's parameters and sets it up as a decoder.
+    """
+
     def __init__(self, config: BigBirdPegasusConfig):
         config.is_decoder = True
         config.is_encoder_decoder = False

@@ -73,7 +73,13 @@ class NougatImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[NougatImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Crops the gray margins of each image and, by default, resizes its shortest edge to 672 preserving the aspect
+        ratio, thumbnails it, pads it to 896x672, rescales by `1/255`, and normalizes with mean `[0.485, 0.456, 0.406]`
+        and std `[0.229, 0.224, 0.225]`, returning the images as `pixel_values`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[NougatImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

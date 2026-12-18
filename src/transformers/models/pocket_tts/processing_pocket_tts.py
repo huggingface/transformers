@@ -104,7 +104,13 @@ class PocketTTSProcessor(ProcessorMixin):
             "frames_after_eos",
         ]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes chat-templated prompts and encodes their waveforms (or accepts precomputed latents) into right-padded
+        voice and target latents with masks. For generation, sets `frames_after_eos` per prompt by word count,
+        `frames_after_eos_short_text` for texts up to `short_text_max_words` words.
+        """
+    )
     def __call__(
         self,
         text: TextInput | list[TextInput] | None = None,
@@ -288,6 +294,10 @@ class PocketTTSProcessor(ProcessorMixin):
         Args:
             text (`str`): The text to split.
             max_tokens (`int`, *optional*, defaults to 50): Maximum number of tokens per chunk.
+
+        Returns:
+            `list[str]`: A list of text chunks, where each chunk is a string containing one or more sentence-aligned
+            segments.
         """
 
         def is_decimal_point(tokens: list[int], idx: int) -> bool:
@@ -400,6 +410,15 @@ class PocketTTSProcessor(ProcessorMixin):
             One path per waveform.
         sampling_rate (`int`, *optional*):
             Sampling rate of the waveforms, the feature extractor's (the audio tokenizer's) by default.
+
+        Args:
+            audio (`AudioInput`):
+                The waveform(s), as returned by `decode`, which can be a single tensor/array or a list of them.
+            saving_path (`str | Path | list[str | Path]`):
+                One path per waveform, provided as a string, a Path object, or a list of such paths.
+            sampling_rate (`int`, *optional*):
+                The sampling rate of the waveforms; if not provided, it defaults to the feature extractor's sampling
+                rate.
         """
         sampling_rate = self.feature_extractor.sampling_rate if sampling_rate is None else sampling_rate
         # TODO: @eustlb, this should be in AudioProcessor

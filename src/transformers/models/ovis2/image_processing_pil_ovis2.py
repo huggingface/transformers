@@ -173,7 +173,13 @@ class Ovis2ImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[Ovis2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts each image to RGB, resizes it to 384x384 with bicubic resampling, rescales by `1/255`, and normalizes
+        with the processor's `image_mean` and `image_std`, returning `pixel_values` with a `grids` entry of `[1, 1]`
+        per image.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Ovis2ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

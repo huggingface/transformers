@@ -2022,6 +2022,48 @@ class Gemma3nModel(Gemma3nPreTrainedModel):
             instead of `input_ids`, you should precompute them and forward them along `inputs_embeds`, otherwise the
             token-identity component of the per-layer embeddings is omitted.
 
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                A tensor of shape `(batch_size, sequence_length)` containing the input token indices for the text
+                encoder. Exactly one of `input_ids` or `inputs_embeds` must be provided.
+            pixel_values (`torch.Tensor`, *optional*):
+                A tensor of shape `(batch_size, num_channels, height, width)` containing the raw image pixel values to
+                be processed by the vision tower.
+            input_features (`torch.Tensor`, *optional*):
+                A tensor of shape `(batch_size, num_audio_frames, feature_dim)` containing pre-extracted audio features
+                to be processed by the audio tower.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional tensor of shape `(batch_size, sequence_length)` indicating which input tokens are valid
+                attention targets.
+            input_features_mask (`torch.Tensor`, *optional*):
+                An optional tensor of shape `(batch_size, sequence_length)` where non-zero values mark valid audio
+                frames within the `input_features`.
+            position_ids (`torch.LongTensor`, *optional*):
+                An optional tensor of shape `(batch_size, sequence_length)` specifying the position index for each
+                input token.
+            cache (`Cache`, *optional*):
+                An optional `Cache` object used to store past key values for efficient autoregressive generation,
+                replacing the deprecated `past_key_values` argument.
+            token_type_ids (`torch.LongTensor`, *optional*):
+                An optional tensor of shape `(batch_size, sequence_length)` indicating token types for the input
+                sequence.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                A tensor of shape `(batch_size, sequence_length, hidden_size)` containing the input embeddings. This is
+                an alternative to `input_ids`, but exactly one of them must be specified.
+            per_layer_inputs (`torch.Tensor`, *optional*):
+                An optional tensor of shape `(batch_size, sequence_length, num_hidden_layers,
+                hidden_size_per_layer_input)` containing pre-computed per-layer text embeddings used instead of
+                computing them from `input_ids`.
+            use_cache (`bool`, *optional*):
+                A boolean flag indicating whether to use the `cache` mechanism during the forward pass.
+            mm_encoder_outputs (`dict[str, BaseModelOutputWithPooling]`, *optional*):
+                An optional dictionary containing pre-computed outputs from the multimodal encoders (e.g., image or
+                audio features) to avoid re-processing.
+
+        Returns:
+            `Gemma3nModelOutputWithPast`: A `Gemma3nModelOutputWithPast` object containing the language model outputs
+            along with optional image and audio feature outputs.
+
         Example:
 
         ```python

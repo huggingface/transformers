@@ -357,6 +357,11 @@ class UnivNetFeatureExtractor(SequenceFeatureExtractor):
 
                 - `'pt'`: Return PyTorch `torch.np.array` objects.
                 - `'np'`: Return Numpy `np.ndarray` objects.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the processed input features as a list of numpy arrays,
+            an optional `padding_mask` if attention masking is enabled, and an optional `noise_sequence` if noise
+            generation is requested.
         """
         do_normalize = do_normalize if do_normalize is not None else self.do_normalize
 

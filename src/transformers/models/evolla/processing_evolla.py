@@ -82,7 +82,13 @@ class EvollaProcessor(ProcessorMixin):
         )
         return prompt_inputs
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Interleaves each amino acid (uppercased) with its foldseek character (lowercased) into one sequence and
+        tokenizes it with the protein tokenizer, then applies the chat template to the messages and tokenizes the
+        prompts, truncating to `protein_max_length` (1024) and `text_max_length` (512) by default.
+        """
+    )
     def __call__(
         self,
         proteins: list[dict] | dict | None = None,

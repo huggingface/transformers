@@ -333,6 +333,14 @@ class DeepseekVLHybridModel(DeepseekVLModel):
 
 
 class DeepseekVLHybridForConditionalGeneration(DeepseekVLForConditionalGeneration):
+    """
+    A model for conditional generation using the DeepseekVLHybrid architecture.
+
+    Args:
+        config (`DeepseekVLHybridConfig`):
+            The configuration object to use in this model.
+    """
+
     @can_return_tuple
     @auto_docstring(custom_args=DEEPSEEK_VL_COMMON_CUSTOM_ARGS)
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")

@@ -133,7 +133,12 @@ class SegGptImageProcessorPil(PilBackend):
 
         return rgb_mask
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Preprocesses `images`, `prompt_images`, and `prompt_masks` with the same pipeline: by default converts to RGB,
+        resizes to 448x448 with bicubic resampling, rescales by `1/255`, and normalizes with the ImageNet mean and std.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput | None = None,

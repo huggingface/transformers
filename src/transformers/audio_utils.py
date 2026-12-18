@@ -875,6 +875,14 @@ def optimal_fft_length(window_length: int) -> int:
     of the window or analysis frame. For example, if the window is 400 samples, using an FFT input size of 512 samples
     is more optimal than an FFT size of 400 samples. Using a larger FFT size does not affect the detected frequencies,
     it simply gives a higher frequency resolution (i.e. the frequency bins are smaller).
+
+    Args:
+        window_length (`int`):
+            The length of the analysis window or frame, provided as an integer.
+
+    Returns:
+        `int`: An integer representing the smallest power of two that is greater than or equal to the provided window
+        length.
     """
     return 2 ** int(np.ceil(np.log2(window_length)))
 

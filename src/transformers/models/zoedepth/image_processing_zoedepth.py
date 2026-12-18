@@ -118,7 +118,13 @@ class ZoeDepthImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[ZoeDepthImageProcessorKwargs]) -> None:
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Rescales images by `1/255`, pads them, resizes with bilinear interpolation to fit within 384x512 while keeping
+        the aspect ratio and flooring dimensions to multiples of `1/32`, then normalizes with mean and std `[0.5, 0.5,
+        0.5]`, all by default, returning `pixel_values`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[ZoeDepthImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

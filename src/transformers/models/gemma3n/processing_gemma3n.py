@@ -65,7 +65,13 @@ class Gemma3nProcessor(ProcessorMixin):
             **kwargs,
         )
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes images and audio with the image and audio processors, replaces the placeholders in the text with the
+        corresponding multimodal tokens before tokenizing, and renames `mm_token_type_ids` to `token_type_ids` in the
+        returned `BatchFeature`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

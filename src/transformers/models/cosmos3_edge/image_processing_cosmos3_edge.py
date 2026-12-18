@@ -99,7 +99,13 @@ class Cosmos3EdgeImageProcessor(TorchvisionBackend):
     valid_kwargs = Cosmos3EdgeImageProcessorKwargs
     model_input_names = ["pixel_values", "image_grid_thw"]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB and by default resizes them with bicubic interpolation so dimensions are multiples of
+        `patch_size * merge_size`, rescales by `1/255`, and normalizes. Cuts each image into 14x14 patches returned as
+        `pixel_values`, with its patch grid in `image_grid_thw`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Cosmos3EdgeImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

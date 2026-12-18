@@ -86,7 +86,13 @@ class PaliGemmaProcessor(ProcessorMixin):
 
         super().__init__(image_processor, tokenizer, chat_template=chat_template)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Appends the tokenizer's EOS token to each `suffix` and tokenizes it as a text pair with `text`, processes
+        `images` with the image processor, and builds `labels` by setting prompt tokens (`token_type_ids` of 0) to
+        `-100` so only suffix tokens remain.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

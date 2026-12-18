@@ -484,6 +484,23 @@ class Granite4VisionModel(LlavaNextModel):
         Reshape, unpad and then pack each image_feature into a single image_features tensor containing all visual vectors.
 
         Overrides the parent to apply downsample_rate to height/width calculations.
+
+        Args:
+            image_features (`Any`):
+                A list of tensors containing the raw image features to be processed and packed together.
+            image_sizes (`Any`):
+                A tensor specifying the actual height and width dimensions for each corresponding image in the input
+                list.
+            vision_feature_select_strategy (`Any`):
+                A string indicating the strategy used to select vision features, which influences shape validation
+                logic.
+            image_newline (`Any`, *optional*):
+                An optional parameter representing a newline token vector that can be concatenated to the image
+                features.
+
+        Returns:
+            `List[torch.Tensor]`: A list of tensors where each tensor contains the reshaped, unpadded, and packed
+            visual vectors for the corresponding input image.
         """
         new_image_features = []
         for image_idx, image_feature in enumerate(image_features):

@@ -68,7 +68,13 @@ class IdeficsImageProcessor(TorchvisionBackend):
         super().__init__(**kwargs)
         self.image_size = self.size.height
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes to 224x224, rescales by `1/255`, normalizes, and returns the pixel values
+        tensor rather than a `BatchFeature`; a supplied `transform` is applied to each image instead, after loading
+        URLs/paths as tensors, and the results are stacked into one tensor.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

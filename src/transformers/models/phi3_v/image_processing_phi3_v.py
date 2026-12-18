@@ -56,7 +56,13 @@ class Phi3VImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[Phi3VImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, rescales by `1/255`, normalizes with `image_mean` and `image_std`, and returns
+        `pixel_values` where each image is a 336x336 global view followed by its 336x336 crops, plus `image_sizes` with
+        each image's crop grid.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Phi3VImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

@@ -137,14 +137,38 @@ class Qwen3ForCausalLM(Qwen2ForCausalLM):
 
 
 class Qwen3ForSequenceClassification(Qwen2ForSequenceClassification):
+    """
+    A model for sequence classification tasks using the Qwen3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class Qwen3ForTokenClassification(Qwen2ForTokenClassification):
+    """
+    Qwen3ForTokenClassification is a model class for token classification tasks using the Qwen3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class Qwen3ForQuestionAnswering(Qwen2ForQuestionAnswering):
+    """
+    A model for question answering using the Qwen3 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

@@ -119,7 +119,12 @@ class EfficientLoFTRImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[EfficientLoFTRImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts each image to grayscale, resizes it to height 480 and width 640 using bilinear resampling, and
+        rescales pixel values by `1/255`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[EfficientLoFTRImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

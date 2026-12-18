@@ -57,18 +57,60 @@ class CacheLayerMixin(ABC):
         return f"{self.__class__.__name__}"
 
     @abstractmethod
-    def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None: ...
+    def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        """
+        Initialize the cache layer lazily using the provided key and value states.
+
+        Args:
+            key_states (`torch.Tensor`):
+                The key states tensor to use for initialization.
+            value_states (`torch.Tensor`):
+                The value states tensor to use for initialization.
+        """
+        ...
 
     @abstractmethod
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Update the cache with new key and value states.
+
+        Args:
+            key_states (`torch.Tensor`):
+                The tensor containing the new key states to store in the cache.
+            value_states (`torch.Tensor`):
+                The tensor containing the new value states to store in the cache.
+
+        Returns:
+            `tuple[torch.Tensor, torch.Tensor]`: A tuple containing the updated key and value tensors.
+        """
+        ...
 
     @abstractmethod
-    def get_mask_sizes(self, query_length: int) -> tuple[int, int]: ...
+    def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
+        """
+        Call this method to retrieve the sizes of the key and value masks based on a given query length.
+
+        Args:
+            query_length (`int`):
+                The length of the query sequence for which mask sizes are calculated.
+
+        Returns:
+            `tuple[int, int]`: A tuple containing two integers representing the sizes of the key and value masks
+            respectively.
+        """
+        ...
 
     @abstractmethod
-    def get_seq_length(self) -> int: ...
+    def get_seq_length(self) -> int:
+        """
+        Call this method to retrieve the current sequence length of the cache layer.
+
+        Returns:
+            `int`: The integer representing the current sequence length.
+        """
+        ...
 
     @abstractmethod
     def get_max_length(self) -> int:
@@ -76,6 +118,10 @@ class CacheLayerMixin(ABC):
         Returns the maximum sequence length the layer can hold. A value of `-1` means no maximum, or an undefined
         maximum, for example a dynamic attention layer that grows indefinitely or a linear attention layer that has no
         sequence length dimension.
+
+        Returns:
+            `int`: The maximum sequence length the layer can hold, where a value of -1 indicates no maximum or an
+            undefined maximum such as for dynamic attention layers.
         """
         ...
 
@@ -105,7 +151,13 @@ class CacheLayerMixin(ABC):
                 self.cumulative_length.zero_()
 
     def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        """Reorders this layer's cache for beam search."""
+        """Reorders this layer's cache for beam search.
+
+        Args:
+            beam_idx (`torch.LongTensor`):
+                A tensor of long integers containing the indices to select from the cache, which are moved to the same
+                device as the cache tensors before selection.
+        """
         if self.get_seq_length() > 0:
             self.keys = self.keys.index_select(0, beam_idx.to(self.keys.device))
             self.values = self.values.index_select(0, beam_idx.to(self.values.device))
@@ -121,6 +173,15 @@ class DynamicLayer(CacheLayerMixin):
     is_croppable = True
 
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        """
+        Initialize the cache layer by setting the device and creating empty tensors for keys and values.
+
+        Args:
+            key_states (`torch.Tensor`):
+                The key states tensor used to determine the device and dtype for the new cache tensors.
+            value_states (`torch.Tensor`):
+                The value states tensor used to determine the device and dtype for the new cache tensors.
+        """
         self.device = key_states.device
         self.keys = torch.tensor([], dtype=key_states.dtype, device=self.device)
         self.values = torch.tensor([], dtype=value_states.dtype, device=self.device)
@@ -174,6 +235,11 @@ class DynamicLayer(CacheLayerMixin):
     def crop(self, tokens_to_remove: int) -> None:
         """
         Remove `tokens_to_remove` tokens from the current cache layer.
+
+        Args:
+            tokens_to_remove (`int`):
+                The number of tokens to remove from the cache; must be a negative integer where the absolute value
+                indicates the count, or zero to perform no operation.
         """
         # Legacy path: `tokens_to_remove` represents the final absolute size that the cache should have
         if tokens_to_remove > 0:
@@ -191,13 +257,25 @@ class DynamicLayer(CacheLayerMixin):
         self.values = self.values[..., : -abs(tokens_to_remove), :]
 
     def batch_repeat_interleave(self, repeats: int) -> None:
-        """Repeat the cache `repeats` times in the batch dimension."""
+        """Repeat the cache `repeats` times in the batch dimension.
+
+        Args:
+            repeats (`int`):
+                The number of times to repeat each sample in the batch dimension. This integer determines how many
+                copies of the current cache entries will be created.
+        """
         if self.get_seq_length() > 0:
             self.keys = self.keys.repeat_interleave(repeats, dim=0)
             self.values = self.values.repeat_interleave(repeats, dim=0)
 
     def batch_select_indices(self, indices: torch.Tensor) -> None:
-        """Only keep the `indices` in the batch dimension of the cache."""
+        """Only keep the `indices` in the batch dimension of the cache.
+
+        Args:
+            indices (`torch.Tensor`):
+                A tensor containing the batch indices of the cache entries to keep. The method uses these indices to
+                select rows from both `self.keys` and `self.values` tensors.
+        """
         if self.get_seq_length() > 0:
             self.keys = self.keys[indices, ...]
             self.values = self.values[indices, ...]
@@ -509,6 +587,14 @@ class StaticLayer(CacheLayerMixin):
         If this is unwanted, one can call `early_initialization(...)` on the Cache directly, which will call this
         function ahead-of-time (this is required for `torch.export` for example). It is also required whenever the
         prefill itself ends up in a compiled region (with chunked prefill for instance).
+
+        Args:
+            key_states (`torch.Tensor`):
+                The input key states tensor used to determine the device, batch size, number of heads, and key head
+                dimension for the new static tensors.
+            value_states (`torch.Tensor`):
+                The input value states tensor used to determine the device, batch size, number of heads, and value head
+                dimension for the new static tensors.
         """
         self.device = key_states.device
         self.batch_size, self.num_heads = key_states.shape[:2]
@@ -1062,6 +1148,22 @@ class QuantizedLayer(BaseQuantizedLayer):
 
 
 class QuantoQuantizedLayer(QuantizedLayer):
+    """
+    QuantoQuantizedLayer is a class that implements quantization for the quanto backend.
+
+    Args:
+        nbits (`int`, *optional*, defaults to 4):
+            The number of bits used for quantization, which must be either 2 or 4.
+        axis_key (`int`, *optional*, defaults to 0):
+            The axis along which to quantize the key dimension, restricted to 0 or -1.
+        axis_value (`int`, *optional*, defaults to 0):
+            The axis along which to quantize the value dimension, restricted to 0 or -1.
+        q_group_size (`int`, *optional*, defaults to 64):
+            The size of the groups used for per-channel quantization.
+        residual_length (`int`, *optional*, defaults to 128):
+            The length of the residual connection used during quantization.
+    """
+
     def __init__(
         self,
         nbits: int = 4,
@@ -1117,6 +1219,22 @@ class QuantoQuantizedLayer(QuantizedLayer):
 
 
 class HQQQuantizedLayer(QuantizedLayer):
+    """
+    A quantized layer implementation using the HQQ backend for KV cache compression.
+
+    Args:
+        nbits (`int`, *optional*, defaults to 4):
+            The number of bits used for quantization, which must be one of [1, 2, 3, 4, 8].
+        axis_key (`int`, *optional*, defaults to 0):
+            The axis along which to quantize the key tensor, which must be either 0 or 1.
+        axis_value (`int`, *optional*, defaults to 0):
+            The axis along which to quantize the value tensor, which must be either 0 or 1.
+        q_group_size (`int`, *optional*, defaults to 64):
+            The size of the groups used during the quantization process.
+        residual_length (`int`, *optional*, defaults to 128):
+            The length of the residual component in the quantization scheme.
+    """
+
     def __init__(
         self,
         nbits: int = 4,
@@ -1186,6 +1304,16 @@ class Fp8QuantizedLayer(BaseQuantizedLayer):
     fp8_max = torch.finfo(fp8_dtype).max
 
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        """
+        Call this method to initialize the quantized key and value caches by converting the provided states into FP8
+        format.
+
+        Args:
+            key_states (`torch.Tensor`):
+                The tensor containing the new key states to be quantized and stored.
+            value_states (`torch.Tensor`):
+                The tensor containing the new value states to be quantized and stored.
+        """
         super().lazy_initialization(key_states, value_states)
         self._quantized_keys = self._quantize(key_states)
         self._quantized_values = self._quantize(value_states)
@@ -1949,6 +2077,20 @@ class Cache:
         """
         Initialize all the layers in advance (it's otherwise lazily initialized on the first `update` call).
         This is useful for our `export` recipes, as `export` needs everything in advance.
+
+        Args:
+            batch_size (`int`):
+                The batch size for the fake key-value tensor used during initialization.
+            num_heads (`int | list[int]`):
+                The number of attention heads per layer, provided as an integer or a list matching the number of
+                layers.
+            head_dim (`int | list[int]`):
+                The dimension of each attention head per layer, provided as an integer or a list matching the number of
+                layers.
+            dtype (`torch.dtype`):
+                The data type for the fake key-value tensor used to trigger lazy initialization.
+            device (`torch.device`):
+                The device on which the fake key-value tensor is created.
         """
         # To allow different num_heads and head_dim depending on layers, we accept lists
         if isinstance(num_heads, int):
@@ -1976,7 +2118,15 @@ class Cache:
             layer.lazy_initialization(fake_kv_tensor, fake_kv_tensor)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
-        """Returns the sequence length of the cache for the given layer."""
+        """Returns the sequence length of the cache for the given layer.
+
+        Args:
+            layer_idx (`int`, *optional*, defaults to 0):
+                The index of the layer to query, defaulting to 0 if not provided.
+
+        Returns:
+            `int`: The sequence length of the cache for the specified layer, or 0 if the layer index is out of bounds.
+        """
         if layer_idx >= len(self.layers):
             return 0
         return self.layers[layer_idx].get_seq_length()
@@ -1987,6 +2137,15 @@ class Cache:
         across all layers. Otherwise, return the maximum supported value for the given layer.
         A value of `-1` means no maximum, or undefined maximum, e.g. for dynamic attention layers that can grow indefinitely,
         or linear attention layer that do not have a sequence length dimension.
+
+        Args:
+            layer_idx (`int`, *optional*):
+                The index of the layer to check; if not provided, the function returns the maximum length across all
+                layers.
+
+        Returns:
+            `int`: An integer representing the maximum length of the cache, where -1 indicates no maximum or an
+            undefined maximum.
         """
         # For DynamicCache, where the layers are created at runtime
         if layer_idx is not None and layer_idx >= len(self.layers):
@@ -2032,6 +2191,15 @@ class Cache:
         Return a tuple (kv_length, kv_offset) corresponding to the length and offset that will be returned for
         the given layer at `layer_idx`.
         The masks are then prepared according to the given lengths (kv_length, kv_offset) and patterns for each layer.
+
+        Args:
+            query_length (`int`):
+                The length of the query sequence to use for calculating mask sizes.
+            layer_idx (`int`):
+                The index of the layer in the cache for which to retrieve the mask sizes.
+
+        Returns:
+            `tuple[int, int]`: A tuple containing the calculated key-value length and the corresponding offset.
         """
         # For DynamicCache, where the layers are created at runtime -> if it was not yet created, the size is
         # simply the query_length
@@ -2070,7 +2238,12 @@ class Cache:
             self.layers[layer_idx].reset()
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
-        """Reorder the cache for beam search"""
+        """Reorder the cache for beam search
+
+        Args:
+            beam_idx (`torch.LongTensor`):
+                A `torch.LongTensor` containing the indices used to reorder the cached states for beam search.
+        """
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].reorder_cache(beam_idx)
 
@@ -2080,17 +2253,32 @@ class Cache:
         such as sliding window layers or linear attention layers, this will also restrict the size of the cached states back to their
         minimal working size. This means that `crop(0)` will not necessarily always be a no-op, as it may still remove useless states
         (i.e. states that are not needed for the next `forward`) from the Cache.
+
+        Args:
+            tokens_to_remove (`int`):
+                The number of tokens to remove from the current Cache. This value determines how many past states are
+                discarded during the cropping process.
         """
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].crop(tokens_to_remove)
 
     def batch_repeat_interleave(self, repeats: int):
-        """Repeat and interleave the cache"""
+        """Repeat and interleave the cache
+
+        Args:
+            repeats (`int`):
+                The number of times to repeat and interleave the cache states.
+        """
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].batch_repeat_interleave(repeats)
 
     def batch_select_indices(self, indices: torch.Tensor):
-        """Select indices from the cache"""
+        """Select indices from the cache
+
+        Args:
+            indices (`torch.Tensor`):
+                A `torch.Tensor` containing the indices to select from the cache.
+        """
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].batch_select_indices(indices)
 
@@ -2570,11 +2758,27 @@ class EncoderDecoderCache(Cache):
         return len(self.self_attention_cache)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
-        """Returns the sequence length of the cached states. A layer index can be optionally passed."""
+        """Returns the sequence length of the cached states. A layer index can be optionally passed.
+
+        Args:
+            layer_idx (`int`, *optional*, defaults to 0):
+                The index of the layer for which to retrieve the sequence length, defaulting to 0 if not specified.
+
+        Returns:
+            `int`: The integer sequence length of the cached states for the specified layer.
+        """
         return self.self_attention_cache.get_seq_length(layer_idx)
 
     def get_max_length(self, layer_idx: int | None = None) -> int:
-        """Returns the maximum sequence length (i.e. max capacity) of the cache object"""
+        """Returns the maximum sequence length (i.e. max capacity) of the cache object
+
+        Args:
+            layer_idx (`int`, *optional*):
+                An optional integer specifying which layer index to query; if not provided, it defaults to None.
+
+        Returns:
+            `int`: The maximum sequence length of the cache for the specified layer.
+        """
         return self.self_attention_cache.get_max_length(layer_idx)
 
     def reset(self):
@@ -2584,7 +2788,12 @@ class EncoderDecoderCache(Cache):
             self.is_updated[layer_idx] = False
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
-        """Reorders the cache for beam search, given the selected beam indices."""
+        """Reorders the cache for beam search, given the selected beam indices.
+
+        Args:
+            beam_idx (`torch.LongTensor`):
+                A tensor of long integers containing the indices of the beams to keep after reordering.
+        """
         self.self_attention_cache.reorder_cache(beam_idx)
         self.cross_attention_cache.reorder_cache(beam_idx)
 
@@ -2601,17 +2810,31 @@ class EncoderDecoderCache(Cache):
     def crop(self, tokens_to_remove: int) -> None:
         """
         Remove `tokens_to_remove` tokens from the current cache layer.
+
+        Args:
+            tokens_to_remove (`int`):
+                The number of tokens to remove from the current cache layer.
         """
         self.self_attention_cache.crop(tokens_to_remove)
 
     def batch_repeat_interleave(self, repeats: int):
-        """Repeat the cache `repeats` times in the batch dimension. Used in contrastive search (on the Hub)."""
+        """Repeat the cache `repeats` times in the batch dimension. Used in contrastive search (on the Hub).
+
+        Args:
+            repeats (`int`):
+                The number of times to repeat the cache in the batch dimension.
+        """
         self.check_dynamic_cache(self.batch_repeat_interleave.__name__)
         self.self_attention_cache.batch_repeat_interleave(repeats)
         self.cross_attention_cache.batch_repeat_interleave(repeats)
 
     def batch_select_indices(self, indices: torch.Tensor):
-        """Only keep the `indices` in the batch dimension of the cache. Used in contrastive search (on the Hub)."""
+        """Only keep the `indices` in the batch dimension of the cache. Used in contrastive search (on the Hub).
+
+        Args:
+            indices (`torch.Tensor`):
+                A tensor containing the indices of the batches to keep within the cache's batch dimension.
+        """
         self.check_dynamic_cache(self.batch_select_indices.__name__)
         self.self_attention_cache.batch_select_indices(indices)
         self.cross_attention_cache.batch_select_indices(indices)

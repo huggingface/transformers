@@ -356,7 +356,13 @@ class MllamaImageProcessorPil(PilBackend):
         super()._validate_preprocess_kwargs(**kwargs)
         _validate_mllama_preprocess_arguments(self.do_resize, self.size, self.do_pad, self.max_image_tiles)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes each keeping its aspect ratio to fit a canvas of up to 4 224x224 tiles by
+        default, pads to that canvas, rescales by `1/255`, and normalizes with mean and std `0.5`. Splits into tiles
+        and returns `pixel_values`, `aspect_ratio_ids`, `aspect_ratio_mask` and `num_tiles`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[MllamaImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

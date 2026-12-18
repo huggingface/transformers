@@ -84,7 +84,12 @@ class VitMatteImageProcessor(TorchvisionBackend):
 
         return images
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Rescales the images and trimaps by `1/255`, normalizes them with a mean and standard deviation of `0.5`, and
+        pads them so their height and width are multiples of `32`, returning a `BatchFeature`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

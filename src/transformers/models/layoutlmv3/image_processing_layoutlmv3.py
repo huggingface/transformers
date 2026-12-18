@@ -137,7 +137,13 @@ class LayoutLMv3ImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[LayoutLMv3ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Runs Tesseract OCR on CPU by default to extract words and normalized bounding boxes, resizes to the default
+        `size` of `{'height': 224, 'width': 224}` with bilinear resampling, rescales by `1/255`, normalizes with mean
+        and std of `0.5`, and returns `pixel_values` with the OCR `words` and `boxes`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[LayoutLMv3ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

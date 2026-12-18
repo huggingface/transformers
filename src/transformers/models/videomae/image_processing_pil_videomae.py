@@ -48,7 +48,13 @@ class VideoMAEImageProcessorPil(PilBackend):
     def _prepare_images_structure(self, images: ImageInput, expected_ndims: int = 3) -> ImageInput:
         return make_nested_list_of_images(images, expected_ndims=expected_ndims)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes every frame of each video so its shortest edge is 224 pixels (bilinear), center crops to 224x224,
+        rescales pixel values by `1/255`, and normalizes with per-channel mean and standard deviation of 0.5, all by
+        default.
+        """
+    )
     def preprocess(self, videos: ImageInput, **kwargs: Unpack[ImagesKwargs]) -> BatchFeature:
         r"""
         videos (`ImageInput`):

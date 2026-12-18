@@ -62,7 +62,12 @@ class GLPNImageProcessorPil(PilBackend):
         kwargs.pop("do_resize", None)
         return super()._validate_preprocess_kwargs(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image with bilinear interpolation so its height and width are multiples of 32, then rescales the
+        pixel values by `1/255`, by default.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[GLPNImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

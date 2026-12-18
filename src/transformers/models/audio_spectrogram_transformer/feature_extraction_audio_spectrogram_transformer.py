@@ -180,6 +180,10 @@ class ASTFeatureExtractor(SequenceFeatureExtractor):
 
                 - `'pt'`: Return PyTorch `torch.Tensor` objects.
                 - `'np'`: Return Numpy `np.ndarray` objects.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the processed audio features under the key
+            `input_values`, with optional tensor conversion applied if requested.
         """
 
         if sampling_rate is not None:

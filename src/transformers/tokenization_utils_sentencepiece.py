@@ -102,7 +102,12 @@ class SentencePieceBackend(PreTrainedTokenizer):
         return self.sp_model.get_piece_size()
 
     def get_vocab(self):
-        """Returns vocab as a dict"""
+        """Returns vocab as a dict
+
+        Returns:
+            `dict`: A dictionary mapping token strings to their corresponding integer IDs, combining the base
+            vocabulary and any added tokens.
+        """
         vocab = {self.convert_ids_to_tokens(i): i for i in range(self.vocab_size)}
         vocab.update(self.added_tokens_encoder)
         return vocab
@@ -230,7 +235,16 @@ class SentencePieceBackend(PreTrainedTokenizer):
         return token
 
     def convert_tokens_to_string(self, tokens: list[str]) -> str:
-        """Converts a sequence of tokens (string) in a single string."""
+        """Converts a sequence of tokens (string) in a single string.
+
+        Args:
+            tokens (`list[str]`):
+                A list of token strings to be joined together.
+
+        Returns:
+            `str`: The resulting single string formed by joining the tokens, replacing the SPIECE_UNDERLINE character
+            with a space, and stripping leading or trailing whitespace.
+        """
         out_string = "".join(tokens).replace(SPIECE_UNDERLINE, " ").strip()
         return out_string
 

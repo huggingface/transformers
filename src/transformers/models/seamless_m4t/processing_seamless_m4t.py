@@ -49,7 +49,13 @@ class SeamlessM4TProcessor(ProcessorMixin):
     def __init__(self, feature_extractor, tokenizer):
         super().__init__(feature_extractor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes `text` with the tokenizer or converts `audio` into `input_features` with the audio processor — the
+        two inputs are mutually exclusive — and returns a `BatchEncoding`; `src_lang` and `tgt_lang` are forwarded to
+        the tokenizer.
+        """
+    )
     def __call__(
         self,
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] | None = None,

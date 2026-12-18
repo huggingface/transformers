@@ -1919,13 +1919,24 @@ class Sam3LiteTextMaskDecoder(Sam3LiteTextPreTrainedModel):
 
 
 class Sam3LiteTextModel(Sam3LiteTextPreTrainedModel):
+    # DETR components create float masks from features, so flash/flex attention cannot be dispatched safely.
+    """
+    Sam3LiteTextModel is a model class for the SAM3 Lite Text architecture that integrates vision and text encoders
+    with DETR components.
+
+    Args:
+        config (`Sam3LiteTextConfig`):
+            The configuration object to use for initializing the model's vision encoder, text encoder, and DETR
+            components.
+    """
+
     input_modalities = ["image", "text"]
     base_model_prefix = "detector_model"
     _keys_to_ignore_on_load_unexpected = [
         r"^tracker_model.",
         r"^tracker_neck.",
     ]
-    # DETR components create float masks from features, so flash/flex attention cannot be dispatched safely.
+
     _supports_flash_attn = False
     _supports_flex_attn = False
 

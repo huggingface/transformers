@@ -132,7 +132,13 @@ class SegGptImageProcessor(TorchvisionBackend):
 
         return rgb_mask
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes the images, prompt images, and prompt masks to 448x448 with bicubic interpolation, rescales by `1/255`,
+        normalizes with ImageNet mean and std, and converts to RGB by default; single-channel prompt masks become
+        3-channel via a palette from `num_labels` or channel duplication.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput | None = None,

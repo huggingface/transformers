@@ -684,6 +684,14 @@ class Lfm3VlModel(Lfm3VlPreTrainedModel):
     """
 )
 class Lfm3VlForConditionalGeneration(Lfm3VlPreTrainedModel, GenerationMixin):
+    """
+    A model for conditional generation using the Lfm3Vl architecture.
+
+    Args:
+        config (`Lfm3VlConfig`):
+            An instance of Lfm3VlConfig containing the model configuration.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

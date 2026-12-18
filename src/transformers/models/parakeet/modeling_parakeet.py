@@ -758,6 +758,24 @@ class ParakeetForCTC(ParakeetPreTrainedModel, GenerationMixin):
         compile_config ([`~generation.CompileConfig`], *optional*):
             If provided, `torch.compile` will be applied to the forward calls in the decoding loop.
 
+        Args:
+            input_features (`torch.Tensor`):
+                The input audio features tensor to be processed by the model.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional tensor indicating which tokens in the input are valid, used to mask padding during
+                generation.
+            return_dict_in_generate (`bool`, *optional*, defaults to `False`):
+                A boolean flag that determines whether the output is returned as a dictionary containing additional
+                fields like logits and attentions, or simply as the generated sequence tensor.
+            compile_config (`CompileConfig`, *optional*):
+                An optional configuration object that, if provided, enables `torch.compile` optimization on the forward
+                calls within the decoding loop.
+
+        Returns:
+            `ParakeetCTCGenerateOutput | torch.LongTensor`: Either a `ParakeetCTCGenerateOutput` object containing the
+            generated sequences along with logits, attentions, and hidden states if `return_dict_in_generate` is true,
+            or just the generated sequence tensor otherwise.
+
         Example:
 
         ```python

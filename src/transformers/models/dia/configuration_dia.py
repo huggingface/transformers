@@ -156,7 +156,11 @@ class DiaConfig(PreTrainedConfig):
             raise ValueError("Number of channels must match delay pattern length.")
 
     def get_text_config(self, *args, **kwargs):
-        """Defaulting to audio config as it's the decoder in this case which is usually the text backbone"""
+        """Defaulting to audio config as it's the decoder in this case which is usually the text backbone
+
+        Returns:
+            `DiaDecoderConfig | dict`: The `decoder_config` attribute of the instance.
+        """
         return self.decoder_config
 
 

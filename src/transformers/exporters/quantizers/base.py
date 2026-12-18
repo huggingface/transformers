@@ -60,21 +60,44 @@ class ExportQuantizer(ABC):
         self.calibration_dataset = calibration_dataset
 
     def with_calibration(self, calibration_dataset: Iterable[dict[str, Any]]) -> ExportQuantizer:
-        """A copy of this quantizer that calibrates on `calibration_dataset`."""
+        """A copy of this quantizer that calibrates on `calibration_dataset`.
+
+        Args:
+            calibration_dataset (`Iterable[dict[str, Any]]`):
+                An iterable of dictionaries containing the data samples to use for calibrating the quantizer.
+
+        Returns:
+            `ExportQuantizer`: A new `ExportQuantizer` instance that is a shallow copy of the original but configured
+            to use the provided `calibration_dataset`.
+        """
         quantizer = copy.copy(self)
         quantizer.calibration_dataset = calibration_dataset
         return quantizer
 
     def validate_environment(self, export_format: ExportFormat) -> None:
         """Raise if this quantizer can't run on an `export_format` export, or a package it needs is missing or too old;
-        warn when one differs from the version it is tested on."""
+        warn when one differs from the version it is tested on.
+
+        Args:
+            export_format (`ExportFormat`):
+                The export format to validate against the quantizer's supported formats and package requirements.
+        """
         if export_format not in self.supported_formats:
             supported = ", ".join(sorted(self.supported_formats))
             raise ValueError(f"{self.__class__.__name__} quantizes {supported} exports, not {export_format} ones.")
         check_packages(self.__class__.__name__, self.required_packages, self.min_versions, self.tested_versions)
 
     def traced_calibration(self, sample_inputs: dict[str, Any]) -> CalibrationSet:
-        """Calibration samples as the traced kwargs, for FX-graph quantizers."""
+        """Calibration samples as the traced kwargs, for FX-graph quantizers.
+
+        Args:
+            sample_inputs (`dict[str, Any]`):
+                A dictionary containing the sample inputs where the keys represent the traced argument names.
+
+        Returns:
+            `CalibrationSet`: A `CalibrationSet` object constructed from the internal calibration dataset, the provided
+            sample inputs, and a lambda function that traces inputs using the extracted names.
+        """
         traced_names = list(sample_inputs)
         return CalibrationSet(
             self.calibration_dataset, sample_inputs, lambda sample: traced_inputs(sample, traced_names)
@@ -83,7 +106,21 @@ class ExportQuantizer(ABC):
     @abstractmethod
     def quantize(self, model: Any, sample_inputs: dict[str, Any], export_format: ExportFormat) -> Any:
         """Quantize `model` (the FX graph if `quantizes_fx_graph`, else the backend model) and return the result,
-        calibrated on `calibration_dataset`, or on the export's `sample_inputs` when it has none."""
+        calibrated on `calibration_dataset`, or on the export's `sample_inputs` when it has none.
+
+        Args:
+            model (`Any`):
+                The model to be quantized, which is either the FX graph if `quantizes_fx_graph` is true or the backend
+                model otherwise.
+            sample_inputs (`dict[str, Any]`):
+                A dictionary of sample inputs used for calibration if `calibration_dataset` is not set, or passed
+                directly to the model.
+            export_format (`ExportFormat`):
+                The export format that defines the target backend for the quantization process.
+
+        Returns:
+            `Any`: The quantized model ready for the specified export format.
+        """
 
 
 class CalibrationSet:
@@ -94,6 +131,16 @@ class CalibrationSet:
     they are read) when it has none. They can be any mapping, such as a tokenizer's `BatchEncoding`. `transform` maps
     each forward-kwarg sample to what the quantized model takes (traced kwargs, ONNX feeds, OpenVINO
     port feeds), lazily, one sample at a time, on every pass.
+
+    Args:
+        calibration_dataset (`Iterable[dict[str, Any]] | None`):
+            An iterable of dictionaries representing the primary set of calibration samples, or None if the class
+            should fall back to sample_inputs.
+        sample_inputs (`dict[str, Any]`):
+            A single dictionary of input data used as a fallback for calibration if no calibration_dataset is provided.
+        transform (`Callable[[dict[str, Any]], Any]`):
+            A callable that maps each forward-kwarg sample to the specific format required by the target quantized
+            model.
     """
 
     def __init__(

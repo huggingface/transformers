@@ -408,14 +408,38 @@ class MixtralForCausalLM(MistralForCausalLM):
 
 
 class MixtralForSequenceClassification(MistralForSequenceClassification):
+    """
+    MixtralForSequenceClassification is a model class for sequence classification tasks using the Mixtral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class MixtralForTokenClassification(MistralForTokenClassification):
+    """
+    MixtralForTokenClassification is a model class for token classification using the Mixtral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class MixtralForQuestionAnswering(MistralForQuestionAnswering):
+    """
+    A model for question answering using the Mixtral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

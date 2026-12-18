@@ -66,7 +66,13 @@ class MobileNetV2ImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[MobileNetV2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes the shortest edge to 256 with bilinear interpolation, center crops to 224x224, rescales by `1/255`, and
+        normalizes with mean and std 0.5 by default, applying the same steps to any segmentation maps and returning a
+        `BatchFeature`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

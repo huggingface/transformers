@@ -86,6 +86,12 @@ class MarianTokenizer(PreTrainedTokenizer):
 
             - `alpha`: Smoothing parameter for unigram sampling, and dropout probability of merge operations for
               BPE-dropout.
+        vocab (`str`):
+            A JSON file containing the vocabulary for the source language.
+        target_vocab_file (`str | None`, *optional*):
+            An optional JSON file containing the vocabulary for the target language, used when separate_vocabs is True.
+        separate_vocabs (`bool`, *optional*, defaults to `False`):
+            A boolean flag that determines whether to use separate vocabularies for source and target languages.
 
     Examples:
 
@@ -99,7 +105,8 @@ class MarianTokenizer(PreTrainedTokenizer):
     >>> inputs = tokenizer(src_texts, text_target=tgt_texts, return_tensors="pt", padding=True)
 
     >>> outputs = model(**inputs)  # should work
-    ```"""
+    ```
+    """
 
     vocab_files_names = VOCAB_FILES_NAMES
     model_input_names = ["input_ids", "attention_mask"]
@@ -293,7 +300,18 @@ class MarianTokenizer(PreTrainedTokenizer):
         return out_string.strip()
 
     def build_inputs_with_special_tokens(self, token_ids_0, token_ids_1=None) -> list[int]:
-        """Build model inputs from a sequence by appending eos_token_id."""
+        """Build model inputs from a sequence by appending eos_token_id.
+
+        Args:
+            token_ids_0 (`list[int]`):
+                The first sequence of token IDs to include in the input.
+            token_ids_1 (`list[int] | None`, *optional*):
+                An optional second sequence of token IDs to concatenate with the first sequence.
+
+        Returns:
+            `list[int]`: A list of integers representing the combined token sequences with the end-of-sequence token
+            appended.
+        """
         if token_ids_1 is None:
             return token_ids_0 + [self.eos_token_id]
         # We don't expect to process pairs, but leave the pair logic for API consistency

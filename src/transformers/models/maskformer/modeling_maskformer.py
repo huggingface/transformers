@@ -1844,6 +1844,15 @@ class MaskFormerModel(MaskFormerPreTrainedModel):
 
 
 class MaskFormerForInstanceSegmentation(MaskFormerPreTrainedModel):
+    """
+    MaskFormerForInstanceSegmentation is a model class for instance segmentation that extends
+    MaskFormerPreTrainedModel.
+
+    Args:
+        config (`MaskFormerConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     def __init__(self, config: MaskFormerConfig):
         super().__init__(config)
         self.model = MaskFormerModel(config)

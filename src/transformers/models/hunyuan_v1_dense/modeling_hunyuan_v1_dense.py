@@ -510,7 +510,15 @@ class HunYuanDenseV1ForCausalLM(HunYuanDenseV1PreTrainedModel, GenerationMixin):
 
 
 class HunYuanDenseV1ForSequenceClassification(GenericForSequenceClassification, HunYuanDenseV1PreTrainedModel):
-    pass
+    """
+    HunYuanDenseV1ForSequenceClassification is a model class for sequence classification tasks using the HunYuan Dense
+    V1 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's architecture and hyperparameters, passed as an instance
+            of PretrainedConfig or a dictionary containing its parameters.
+    """
 
 
 __all__ = [

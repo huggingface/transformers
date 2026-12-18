@@ -1605,6 +1605,14 @@ class Qwen4ExpPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
+    """
+    Qwen4ExpTextModel is a model class for the Qwen3.5 MoE text architecture.
+
+    Args:
+        config (`Qwen4ExpTextConfig`):
+            The configuration object that defines the model's architecture and hyperparameters.
+    """
+
     config: Qwen4ExpTextConfig
     _no_split_modules = ["Qwen4ExpTextDecoderLayer"]
     _can_record_outputs = {
@@ -2134,6 +2142,14 @@ class Qwen4ExpVisionBlock(GradientCheckpointingLayer):
 
 @auto_docstring
 class Qwen4ExpVisionModel(Qwen4ExpPreTrainedModel):
+    """
+    The Qwen4ExpVisionModel class is the main model architecture for processing visual inputs.
+
+    Args:
+        config (`Qwen4ExpVisionConfig`):
+            A configuration object of type `Qwen4ExpVisionConfig` that defines the model's hyperparameters.
+    """
+
     config: Qwen4ExpVisionConfig
     input_modalities = ("image", "video")
     _can_record_outputs = {
@@ -2174,6 +2190,9 @@ class Qwen4ExpVisionModel(Qwen4ExpPreTrainedModel):
     @capture_outputs
     def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs) -> torch.Tensor:
         """
+        Call this function to process visual inputs by embedding patches, adding positional embeddings, applying rotary
+        embeddings, and passing the sequence through transformer blocks before merging features.
+
         Args:
             hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
                 The final hidden states of the model.
@@ -2606,10 +2625,21 @@ class Qwen4ExpCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
 
 @auto_docstring
 class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin):
+    """
+    Qwen4ExpForConditionalGeneration is a model class for conditional generation using the Qwen3.5 Mixture of Experts
+    architecture.
+
+    Args:
+        config (`Qwen4ExpConfig`):
+            A `Qwen4ExpConfig` instance that provides the configuration parameters required to initialize the model's
+            language model and linear layers.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
+
     input_modalities = ("image", "video", "text")
 
     _fsdp_plan = {"lm_head": "keep_full_weight"}

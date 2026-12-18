@@ -94,6 +94,9 @@ class Xcodec2FeatureExtractor(SequenceFeatureExtractor):
         **kwargs,
     ) -> BatchFeature:
         """
+        Call this function to compute mel-filter bank features for the semantic encoder and padded audio for the
+        acoustic encoder from input audio data.
+
         Args:
             audio (`np.ndarray`, `torch.Tensor`, `list[np.ndarray]`, `list[torch.Tensor]`):
                 Numpy array or torch tensor with shape (num_channels, sequence_length). A list of such arrays or
@@ -126,6 +129,10 @@ class Xcodec2FeatureExtractor(SequenceFeatureExtractor):
             kwargs (*optional*):
                 Remaining dictionary of keyword arguments that will be passed to the tokenizer or the feature
                 extractor.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` containing the padded audio, padding mask, normalized mel spectrogram
+            features, and a corresponding feature mask.
         """
         if sampling_rate is not None:
             if sampling_rate != self.sampling_rate:

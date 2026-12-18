@@ -439,7 +439,13 @@ class Mask2FormerImageProcessorPil(PilBackend):
 
         return padded_images, pixel_masks, padded_segmentation_maps
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images and segmentation maps so the shortest edge is 800 and the longest edge at most 1333, rescales
+        pixel values by `1/255`, normalizes with mean `[0.485, 0.456, 0.406]` and std `[0.229, 0.224, 0.225]`, and pads
+        to a multiple of 32.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

@@ -662,6 +662,14 @@ class ZambaForCausalLM(LlamaForCausalLM):
 
 
 class ZambaForSequenceClassification(LlamaForSequenceClassification):
+    """
+    ZambaForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use when initializing the model.
+    """
+
     pass
 
 

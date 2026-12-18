@@ -364,7 +364,13 @@ class Qwen3ASRProcessor(ProcessorMixin):
         self.audio_eos_token = self.tokenizer.audio_eos_token
         self.audio_eos_token_id = self.tokenizer.convert_tokens_to_ids(self.audio_eos_token)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes the text into `input_ids` and extracts audio features into `input_features`, returning only PyTorch
+        tensors. When `output_labels=True`, builds `labels` from `input_ids` with audio positions and pad tokens masked
+        to `-100`.
+        """
+    )
     def __call__(
         self,
         text: TextInput | list[TextInput],

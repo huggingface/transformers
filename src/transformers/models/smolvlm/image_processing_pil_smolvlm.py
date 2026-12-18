@@ -206,7 +206,13 @@ class SmolVLMImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[SmolVLMImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts to RGB, resizes the longest edge to 1456 by default, splits into patches of
+        `max_image_size["longest_edge"]` (364 by default) plus a global view, rescales by `1/255`, normalizes with mean
+        and std `0.5`, pads to the batch's largest size, returning `pixel_values` and `pixel_attention_mask`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[SmolVLMImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

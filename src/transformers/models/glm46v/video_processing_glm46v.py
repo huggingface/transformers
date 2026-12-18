@@ -121,6 +121,8 @@ class Glm46VVideoProcessor(BaseVideoProcessor):
         **kwargs,
     ):
         """
+        Sample video frames based on metadata and frame rate requirements, returning indices of frames to extract.
+
         Args:
             metadata (`VideoMetadata`):
                 Metadata of the video containing information about total duration, fps and total number of frames.
@@ -198,7 +200,24 @@ class Glm46VVideoProcessor(BaseVideoProcessor):
         temporal_factor: int,
         **kwargs,
     ) -> "torch.Tensor":
-        """Resize dynamically based on input video aspect ratio."""
+        """Resize dynamically based on input video aspect ratio.
+
+        Args:
+            videos (`torch.Tensor`):
+                A torch.Tensor containing the video frames with shape (batch, num_frames, channel, height, width).
+            size (`SizeDict`):
+                A dictionary containing 'shortest_edge' and 'longest_edge' keys that define the minimum and maximum
+                pixel constraints for resizing.
+            resample (`PILImageResampling | tvF.InterpolationMode | int | None`):
+                The resampling method to use, which can be a PILImageResampling, tvF.InterpolationMode, int, or None.
+            factor (`int`):
+                An integer factor used in the resizing calculation.
+            temporal_factor (`int`):
+                An integer temporal factor used in the resizing calculation.
+
+        Returns:
+            `torch.Tensor`: A torch.Tensor containing the resized video frames.
+        """
         if not size.shortest_edge or not size.longest_edge:
             raise ValueError(f"`size` dict must contain 'shortest_edge' and 'longest_edge' keys but got {size}.")
 

@@ -238,7 +238,13 @@ class EmbeddingGemma2VideoProcessor(BaseVideoProcessor):
             antialias=True,
         )
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Decodes each video, samples frames from it, and converts the frames to RGB. By default it then resizes with
+        bicubic resampling, rescales by `1/255`, and normalizes with mean `[0, 0, 0]` and std `[1, 1, 1]`, returning a
+        `BatchFeature` that includes video metadata when requested.
+        """
+    )
     def preprocess(
         self,
         videos: VideoInput,

@@ -52,7 +52,13 @@ class Sam3VideoProcessor(ProcessorMixin):
         super().__init__(image_processor, video_processor, tokenizer, **kwargs)
         self.target_size = target_size if target_size is not None else self.image_processor.size["height"]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes the given images and any segmentation maps with the image processor, producing `pixel_values`,
+        `original_sizes` and optional `labels`; when only `original_sizes` is given, converts tensor sizes to a CPU
+        list and returns them alone in a `BatchEncoding`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,
@@ -159,6 +165,10 @@ class Sam3VideoProcessor(ProcessorMixin):
                 The maximum number of vision features to cache.
             dtype (`torch.dtype`, *optional*, defaults to `torch.float32`):
                 The torch dtype to use for the whole session.
+
+        Returns:
+            `Sam3VideoInferenceSession`: A Sam3VideoInferenceSession object configured for video inference with the
+            specified devices and settings.
         """
         video_storage_device = video_storage_device if video_storage_device is not None else inference_device
         inference_state_device = inference_state_device if inference_state_device is not None else inference_device

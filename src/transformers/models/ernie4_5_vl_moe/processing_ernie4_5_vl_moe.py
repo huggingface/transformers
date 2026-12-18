@@ -70,6 +70,15 @@ class Ernie4_5_VLMoeProcessor(ProcessorMixin):
         videos: VideoInput | None = None,
         **kwargs: Unpack[ProcessingKwargs],
     ):
+        r"""
+        images (`ImageInput`, *optional*):
+            Optional images to process, passed as a single input or a list of inputs depending on the configuration.
+        text (`TextInput | list[TextInput]`, *optional*):
+            Optional text input, which can be a single string or a list of strings to be processed alongside the images
+            or videos.
+        videos (`VideoInput`, *optional*):
+            Optional video inputs to process, provided in a format compatible with the video processor.
+        """
         model_inputs = super().__call__(images=images, text=text, videos=videos, **kwargs)
         model_inputs["moe_mm_token_type_ids"] = self.create_moe_mm_token_type_ids(model_inputs["input_ids"])
         return model_inputs

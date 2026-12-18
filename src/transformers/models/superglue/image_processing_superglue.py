@@ -135,7 +135,12 @@ class SuperGlueImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[SuperGlueImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to grayscale, resizes them to height 480 and width 640 with bilinear interpolation, and
+        rescales pixel values by `1/255`, returning a `BatchFeature`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[SuperGlueImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

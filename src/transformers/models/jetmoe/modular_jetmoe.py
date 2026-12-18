@@ -514,6 +514,14 @@ class JetMoeModel(MixtralModel):
 
 
 class JetMoeForCausalLM(JetMoePreTrainedModel, GenerationMixin):
+    """
+    JetMoeForCausalLM is a model class for causal language modeling using the JetMoe architecture.
+
+    Args:
+        config (`JetMoeConfig`):
+            The configuration object containing all necessary parameters to initialize the model.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
     def __init__(self, config: JetMoeConfig):
@@ -589,7 +597,16 @@ class JetMoeForCausalLM(JetMoePreTrainedModel, GenerationMixin):
         )
 
 
-class JetMoeForSequenceClassification(GenericForSequenceClassification, JetMoePreTrainedModel): ...
+class JetMoeForSequenceClassification(GenericForSequenceClassification, JetMoePreTrainedModel):
+    """
+    JetMoeForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing the parameters required to initialize the model.
+    """
+
+    ...
 
 
 __all__ = ["JetMoeForCausalLM", "JetMoeModel", "JetMoePreTrainedModel", "JetMoeForSequenceClassification"]

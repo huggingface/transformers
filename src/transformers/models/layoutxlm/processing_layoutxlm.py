@@ -25,7 +25,14 @@ class LayoutXLMProcessor(ProcessorMixin):
     def __init__(self, image_processor=None, tokenizer=None, **kwargs):
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Runs the image processor on the images (which, if `apply_ocr` is enabled, also produces the OCR words and
+        boxes), then tokenizes the text (or those OCR words) together with the boxes, and adds the resulting
+        `pixel_values` to the batch as `image`, repeating each image across its overflowing token samples when
+        truncation splits a document.
+        """
+    )
     def __call__(
         self,
         images,

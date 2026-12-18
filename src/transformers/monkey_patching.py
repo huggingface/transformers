@@ -241,6 +241,10 @@ def apply_patches(mapping: dict[str, type[nn.Module]] | None = None):
         mapping (`dict[str, type[nn.Module]]`, *optional*):
             Patches to apply instead of the registered ones, in the format of [`register_patch_mapping`].
 
+    Returns:
+        `contextlib.AbstractContextManager`: A context manager that yields control to the caller while temporarily
+        applying registered monkey patches, and restores the original classes when exiting the context.
+
     Example:
         ```python
         from transformers import Qwen2MoeModel, Qwen2MoeConfig

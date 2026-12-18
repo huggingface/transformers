@@ -32,6 +32,10 @@ from ...utils.generic import TensorType
 
 @auto_docstring
 class PPDocLayoutV2ImageProcessor(TorchvisionBackend):
+    """
+    A processor for Vision Transformer models that resizes, rescales, and normalizes images.
+    """
+
     resample = PILImageResampling.BICUBIC
     image_mean = [0, 0, 0]
     image_std = [1, 1, 1]

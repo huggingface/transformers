@@ -654,11 +654,24 @@ class GptOssForCausalLM(GptOssPreTrainedModel, GenerationMixin):
 
 
 class GptOssForSequenceClassification(GenericForSequenceClassification, GptOssPreTrainedModel):
-    pass
+    """
+    GptOssForSequenceClassification is a model class for sequence classification tasks using the GPT-OSS architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model, such as hidden size
+            and number of labels.
+    """
 
 
 class GptOssForTokenClassification(GenericForTokenClassification, GptOssPreTrainedModel):
-    pass
+    """
+    GptOssForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use when initializing the model.
+    """
 
 
 __all__ = [

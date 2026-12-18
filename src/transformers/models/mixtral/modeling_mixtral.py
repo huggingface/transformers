@@ -638,15 +638,33 @@ class MixtralForCausalLM(MixtralPreTrainedModel, GenerationMixin):
 
 
 class MixtralForSequenceClassification(GenericForSequenceClassification, MixtralPreTrainedModel):
-    pass
+    """
+    MixtralForSequenceClassification is a model class for sequence classification tasks using the Mixtral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 class MixtralForTokenClassification(GenericForTokenClassification, MixtralPreTrainedModel):
-    pass
+    """
+    MixtralForTokenClassification is a model class for token classification using the Mixtral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 class MixtralForQuestionAnswering(GenericForQuestionAnswering, MixtralPreTrainedModel):
-    pass
+    """
+    A model for question answering using the Mixtral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 __all__ = [

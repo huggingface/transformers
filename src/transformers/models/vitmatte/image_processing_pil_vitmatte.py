@@ -86,7 +86,12 @@ class VitMatteImageProcessorPil(PilBackend):
 
         return image
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Rescales images and trimaps by `1/255`, normalizes them with mean and standard deviation `0.5`, and pads them
+        to dimensions divisible by `size_divisor` (32 by default).
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

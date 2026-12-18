@@ -495,11 +495,23 @@ class GlmForCausalLM(GlmPreTrainedModel, GenerationMixin):
 
 
 class GlmForSequenceClassification(GenericForSequenceClassification, GlmPreTrainedModel):
-    pass
+    """
+    GlmForSequenceClassification is a model class for sequence classification tasks using the GLM architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 class GlmForTokenClassification(GenericForTokenClassification, GlmPreTrainedModel):
-    pass
+    """
+    GlmForTokenClassification is a model class for token classification tasks using the GLM architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 __all__ = [

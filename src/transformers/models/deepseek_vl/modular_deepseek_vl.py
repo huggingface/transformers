@@ -121,6 +121,14 @@ class DeepseekVLModel(JanusModel):
 
 
 class DeepseekVLForConditionalGeneration(JanusForConditionalGeneration):
+    """
+    DeepseekVLForConditionalGeneration is a model class for conditional generation using the Deepseek VL architecture.
+
+    Args:
+        config (`DeepseekVLConfig`):
+            The configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     output_modalities = ("text",)
 
     def prepare_embeddings_for_image_generation(self):

@@ -290,7 +290,13 @@ class MiniCPMV4_6VideoProcessor(BaseVideoProcessor):
         patches = patches.permute(0, 1, 2, 4, 3, 5, 6).reshape(batch, time, num_channels, patch_size, -1)
         return patches
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Decodes each video, samples frames and converts them to RGB by default. When `stack_frames > 1`, interleaves
+        main frames with per-second sub-frame composites, then resizes each unit into slices, rescales by `1/255`,
+        normalizes with mean and std `0.5`, and reshapes into `patch_size` patches.
+        """
+    )
     def preprocess(
         self,
         videos: VideoInput,

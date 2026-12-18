@@ -736,6 +736,18 @@ class ContinuousBatchingManager:
     - `init_continuous_batching`
     - `continuous_batching_context_manager`
     - `generate_batch`
+
+    Args:
+        model (`ProtoPretrainedModel`):
+            The language model used for generation, which will be switched to a continuous batching-friendly attention
+            implementation.
+        generation_config (`GenerationConfig`):
+            Configuration parameters that control how text is generated during inference.
+        continuous_batching_config (`ContinuousBatchingConfig`):
+            Configuration parameters that define the behavior of the continuous batching system, such as queue sizes
+            and processor settings.
+        workload_hints (`WorkloadHints`, *optional*):
+            Optional hints about the expected workload to assist in initializing the continuous batching system.
     """
 
     def __init__(
@@ -819,7 +831,15 @@ class ContinuousBatchingManager:
 
     def switch_to_cb_friendly_attn(self, model: ProtoPretrainedModel, auto_switch_to_flash: bool = True) -> None:
         """Switch the attn implementation of the text model to one that is CB compatible. If auto_switch_to_flash is
-        True, and the attn implementation is SDPA or eager, also switch to flash if it is supported and available."""
+        True, and the attn implementation is SDPA or eager, also switch to flash if it is supported and available.
+
+        Args:
+            model (`ProtoPretrainedModel`):
+                The model whose text model's attention implementation will be modified
+            auto_switch_to_flash (`bool`, *optional*, defaults to `True`):
+                A boolean flag that, when true and the current implementation is SDPA or eager, attempts to switch to a
+                supported flash attention version if the model runs in half precision
+        """
         # Retrieve the text model and config: the rest is left untouched
         text_config = model.config.get_text_config()
         text_model = model if text_config is model.config else model.get_decoder()
@@ -880,7 +900,11 @@ class ContinuousBatchingManager:
     # --------------------------------------------- CONTROL FLOW METHODS --------------------------------------------- #
 
     def is_running(self) -> bool:
-        """Returns True if the background generation thread has been started and is still alive."""
+        """Returns True if the background generation thread has been started and is still alive.
+
+        Returns:
+            `bool`: A boolean indicating whether the background generation thread has been started and is still alive.
+        """
         return self._generation_thread is not None and self._generation_thread.is_alive()
 
     def start(self) -> None:
@@ -906,7 +930,21 @@ class ContinuousBatchingManager:
         """Stop the background generation thread. If the `block` flag is set to True, then this method waits for the
         thread to stop for a maximum time of `timeout` seconds (None means no timeout). If the `keep_for_next_session`
         flag is set to True, then the manager is cached on the model for future use. If the `hard_stop` flag is set,
-        the background generation thread will be stopped immediately and pending requests will be failed."""
+        the background generation thread will be stopped immediately and pending requests will be failed.
+
+        Args:
+            block (`bool`, *optional*, defaults to `True`):
+                If True, waits for the background thread to stop for a maximum duration specified by `timeout` seconds;
+                if False, returns immediately without waiting.
+            timeout (`float`, *optional*):
+                The maximum number of seconds to wait for the background thread to stop when `block` is True; None
+                indicates no timeout limit.
+            keep_for_next_session (`bool`, *optional*, defaults to `False`):
+                If True, caches the manager on the model for reuse in future sessions instead of clearing it.
+            hard_stop (`bool`, *optional*, defaults to `False`):
+                If True, stops the background thread immediately and fails any pending requests rather than flushing
+                them.
+        """
 
         # We expect the batch processor to be initialized at this point. Warn otherwise.
         if self.batch_processor is None:
@@ -957,7 +995,16 @@ class ContinuousBatchingManager:
             device_module.empty_cache()
 
     def join(self, stop_trigger_time: float, timeout: float | None = None) -> None:
-        """Wait for the background thread to finish. Wait can be capped using the timeout argument (in seconds)."""
+        """Wait for the background thread to finish. Wait can be capped using the timeout argument (in seconds).
+
+        Args:
+            stop_trigger_time (`float`):
+                The timestamp when the stop signal was sent to the background thread, used to calculate how long the
+                thread took to stop.
+            timeout (`float`, *optional*):
+                An optional maximum duration in seconds to wait for the thread to finish; if not provided, the method
+                waits indefinitely.
+        """
         # Early return if the thread is not running
         if self._generation_thread is None:
             return None
@@ -993,6 +1040,18 @@ class ContinuousBatchingManager:
         If `reset_prefix_cache` is True, the prefix cache is reset when the pause ends, before the loop runs anything
         with the new weights. Use it when you update the weights inside the pause. Under TP, pass the same value on
         every rank. If another thread already holds the pause, the reset only happens one step after the pause ends.
+
+        Args:
+            release_memory (`bool`, *optional*, defaults to `False`):
+                If True, offloads the KV cache to host memory and frees device memory; if False, no memory is released.
+                This parameter defaults to False.
+            reset_prefix_cache (`bool`, *optional*, defaults to `False`):
+                Whether to reset the prefix cache when the pause ends. Set it when you update the weights inside the
+                pause.
+
+        Returns:
+            `Generator[int | None]`: Yields the number of bytes released by this thread if `release_memory` is True,
+            otherwise yields None.
         """
         # Error out if the caller asks for a pause while no generation loop is running
         if not self.is_running():
@@ -1084,7 +1143,22 @@ class ContinuousBatchingManager:
         record_timestamps: bool = False,
         **logit_processor_kwargs: Any,
     ) -> list[str]:
-        """Utility function to batch `add_request` and return their IDs. Check its documentation for more details."""
+        """Utility function to batch `add_request` and return their IDs. Check its documentation for more details.
+
+        Args:
+            inputs (`list[list[int]]`):
+                A list of lists containing integer token IDs representing the input sequences for each request.
+            max_new_tokens (`int`, *optional*):
+                An optional integer specifying the maximum number of new tokens to generate for each request, or None
+                to use the default from the generation config.
+            streaming (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to stream the generated tokens for the requests.
+            record_timestamps (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to record timestamps during the generation process.
+
+        Returns:
+            `list[str]`: A list of string identifiers corresponding to the added requests.
+        """
         # Infer the request ids of all incoming requests
         num_requests = len(inputs)
         with self._request_lock:
@@ -1113,7 +1187,12 @@ class ContinuousBatchingManager:
 
     def cancel_request(self, request_id: str) -> None:
         """Cancel a request by its ID. If this called from a process that is not a TP driver, it's a no-op: only TP
-        driver processes interact with the manager."""
+        driver processes interact with the manager.
+
+        Args:
+            request_id (`str`):
+                The unique identifier of the request to cancel.
+        """
         if self.is_tp_driver:
             self.cancel_queue.put(request_id)
             self._wake_up_loop.set()
@@ -1122,7 +1201,19 @@ class ContinuousBatchingManager:
     # TODO (remi-or) : this NEEDS to get fixed in a future PR -- it's quite wasteful
     def get_result(self, request_id: str | None = None, timeout: float | None = None) -> GenerationOutput | None:
         """Retrieve one result from the output queue. If an ID is provided, returns the first matching request. If a
-        timeout is provided, returns None after the timeout (in seconds)."""
+        timeout is provided, returns None after the timeout (in seconds).
+
+        Args:
+            request_id (`str`, *optional*):
+                An optional string identifier to filter results; if provided, only the first matching request is
+                returned.
+            timeout (`float`, *optional*):
+                An optional float specifying the maximum time in seconds to wait for a result before returning None.
+
+        Returns:
+            `GenerationOutput | None`: The `GenerationOutput` object corresponding to the retrieved result, or `None`
+            if no matching result is available within the timeout or if the background thread has stopped.
+        """
         # Stop if the output queue is empty and the bg thread is not going to produce new results (crashed or stopped)
         if self.output_router.output_queue.empty():
             if self._generation_thread is None or self.background_thread_status.fatal_error is not None:
@@ -1542,6 +1633,30 @@ class ContinuousMixin:
             - block: whether to block the thread when stopping the manager. Default is True.
             - timeout: maximum time to wait for the thread to stop. Default is None (no timeout).
             - warmup: whether to pre-capture CUDA graphs at the largest sizes before running. Default is True.
+
+        Args:
+            generation_config (`GenerationConfig`, *optional*):
+                An optional generation configuration to use for initializing the manager; if not provided, the model's
+                default generation config is used.
+            block (`bool`, *optional*, defaults to `True`):
+                A boolean indicating whether to block the current thread while waiting for the manager to stop.
+            timeout (`float`, *optional*):
+                The maximum time in seconds to wait for the manager to stop before proceeding; if None, there is no
+                timeout.
+            continuous_batching_config (`ContinuousBatchingConfig`, *optional*):
+                An optional continuous batching configuration to apply when initializing the manager.
+            persistent_manager (`bool`, *optional*, defaults to `False`):
+                A boolean indicating whether to keep the manager alive after stopping instead of destroying it
+                immediately.
+            warmup (`bool`, *optional*, defaults to `True`):
+                A boolean indicating whether to pre-capture CUDA graphs at the largest sizes before processing
+                requests.
+            workload_hints (`WorkloadHints`, *optional*):
+                Optional hints to help the continuous batching manager make better decisions for default values.
+
+        Returns:
+            `Generator[ContinuousBatchingManager]`: A generator that yields the initialized ContinuousBatchingManager
+            instance for use within the context.
         """
         manager = self.init_continuous_batching(
             generation_config=generation_config,

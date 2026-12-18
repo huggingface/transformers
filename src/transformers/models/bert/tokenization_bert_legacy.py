@@ -177,7 +177,16 @@ class BertTokenizerLegacy(PreTrainedTokenizer):
         return self.ids_to_tokens.get(index, self.unk_token)
 
     def convert_tokens_to_string(self, tokens):
-        """Converts a sequence of tokens (string) in a single string."""
+        """Converts a sequence of tokens (string) in a single string.
+
+        Args:
+            tokens (`List[str]`):
+                A list of token strings to be joined and processed.
+
+        Returns:
+            `str`: The reconstructed text as a single string with special prefixes removed and surrounding whitespace
+            stripped.
+        """
         out_string = " ".join(tokens).replace(" ##", "").strip()
         return out_string
 

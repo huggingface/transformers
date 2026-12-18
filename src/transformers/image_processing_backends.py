@@ -103,6 +103,15 @@ class TorchvisionBackend(BaseImageProcessor):
 
         Already-valid image objects (tensors, numpy arrays, PIL Images) are passed through
         unchanged so that callers who pre-load images are unaffected.
+
+        Args:
+            image_url_or_urls (`str | list[str] | list[list[str]]`):
+                A string representing a single URL or file path, or a list/tuple of such strings; if the input is
+                already a valid image object like a tensor, numpy array, or PIL Image, it is returned as-is.
+
+        Returns:
+            `Union[torch.Tensor, List[torch.Tensor]]`: A single `torch.Tensor` if a single URL/path was provided, or a
+            list of `torch.Tensor` objects if a list was provided.
         """
         if isinstance(image_url_or_urls, (list, tuple)):
             return [self.fetch_images(x) for x in image_url_or_urls]
@@ -121,7 +130,22 @@ class TorchvisionBackend(BaseImageProcessor):
         device: Optional["torch.device"] = None,
         **kwargs: Unpack[ImagesKwargs],
     ) -> "torch.Tensor":
-        """Process a single image for torchvision backend."""
+        """Process a single image for torchvision backend.
+
+        Args:
+            image (`ImageInput`):
+                The input image to process, which can be a PIL image, torch tensor, or numpy array.
+            do_convert_rgb (`bool`, *optional*):
+                Whether to convert the image to RGB format; if None, the default behavior is applied based on the image
+                type.
+            input_data_format (`str | ChannelDimension`, *optional*):
+                The channel dimension format to use, either FIRST or LAST; if None, it is inferred from the image.
+            device (`torch.device`, *optional*):
+                Optional torch device to move the processed tensor to.
+
+        Returns:
+            `torch.Tensor`: A torch.Tensor containing the processed image in channel-first format.
+        """
         image_type = get_image_type(image)
         if image_type not in [ImageType.PIL, ImageType.TORCH, ImageType.NUMPY]:
             raise ValueError(f"Unsupported input image type {image_type}")
@@ -156,7 +180,19 @@ class TorchvisionBackend(BaseImageProcessor):
     def convert_to_rgb(
         self, image: "torch.Tensor", input_data_format: str | ChannelDimension | None = None
     ) -> "torch.Tensor":
-        """Convert an image to RGB format."""
+        """Convert an image to RGB format.
+
+        Args:
+            image (`torch.Tensor`):
+                A `torch.Tensor` representing the input image, which may be grayscale (2D), RGB (3-channel), or RGBA
+                (4-channel).
+            input_data_format (`str | ChannelDimension`, *optional*):
+                An optional string or `ChannelDimension` value indicating whether the channel dimension is last or
+                first; if not provided, it is inferred from the image shape.
+
+        Returns:
+            `torch.Tensor`: The converted image as a `torch.Tensor` in RGB format with three channels.
+        """
         # no-op for 3/4-channel inputs and converts only if grayscale
         # NOTEL tvF cannot handle images with no channel dim so fix it before
         if image.ndim == 2:
@@ -192,7 +228,32 @@ class TorchvisionBackend(BaseImageProcessor):
         is_nested: bool | None = False,
         **kwargs,
     ) -> Union[tuple["torch.Tensor", "torch.Tensor"], "torch.Tensor"]:
-        """Pad images using Torchvision with batched operations."""
+        """Pad images using Torchvision with batched operations.
+
+        Args:
+            images (`list[torch.Tensor]`):
+                A list of `torch.Tensor` objects representing the images to be padded.
+            pad_size (`SizeDict`, *optional*):
+                A dictionary specifying the target height and width for padding, or `None` to automatically determine
+                the maximum size from the input images.
+            fill_value (`int | None`, *optional*, defaults to 0):
+                The value used to fill the padded regions, defaulting to 0.
+            padding_mode (`str | None`, *optional*, defaults to `"constant"`):
+                The mode used for padding, defaulting to 'constant'.
+            return_mask (`bool`, *optional*, defaults to `False`):
+                If `True`, returns both the padded images and a corresponding mask tensor indicating the original image
+                areas; otherwise, only returns the padded images.
+            disable_grouping (`bool | None`, *optional*, defaults to `False`):
+                If `True`, prevents grouping images by shape before processing, ensuring each image is padded
+                individually.
+            is_nested (`bool | None`, *optional*, defaults to `False`):
+                Indicates whether the input structure is nested, affecting how images are reordered after processing.
+
+        Returns:
+            `Union[tuple[torch.Tensor, torch.Tensor], torch.Tensor]`: Returns either a single tensor containing the
+            padded images or a tuple of tensors containing the padded images and their corresponding masks, depending
+            on the `return_mask` argument.
+        """
         if pad_size is not None:
             if not (pad_size.height and pad_size.width):
                 raise ValueError(f"Pad size must contain 'height' and 'width' keys only. Got pad_size={pad_size}.")
@@ -239,7 +300,23 @@ class TorchvisionBackend(BaseImageProcessor):
         antialias: bool = True,
         **kwargs,
     ) -> "torch.Tensor":
-        """Resize an image using Torchvision."""
+        """Resize an image using Torchvision.
+
+        Args:
+            image (`torch.Tensor`):
+                A torch.Tensor containing the image to resize.
+            size (`SizeDict`):
+                A SizeDict specifying the target dimensions, which can include height and width, max_height and
+                max_width, or shortest_edge.
+            resample (`PILImageResampling | tvF.InterpolationMode | int`, *optional*):
+                Optional interpolation mode for resizing, which can be a PILImageResampling enum, torchvision
+                InterpolationMode, or an integer; defaults to BILINEAR if not provided.
+            antialias (`bool`, *optional*, defaults to `True`):
+                Boolean flag indicating whether to apply antialiasing during resizing, defaults to True.
+
+        Returns:
+            `torch.Tensor`: A torch.Tensor containing the resized image.
+        """
         # Convert PIL resample to torchvision interpolation if needed
         if resample is not None:
             if isinstance(resample, (PILImageResampling, int)):
@@ -311,7 +388,18 @@ class TorchvisionBackend(BaseImageProcessor):
         scale: float,
         **kwargs,
     ) -> "torch.Tensor":
-        """Rescale an image by a scale factor using Torchvision."""
+        """Rescale an image by a scale factor using Torchvision.
+
+        Args:
+            image (`torch.Tensor`):
+                A `torch.Tensor` representing the input image to be rescaled.
+            scale (`float`):
+                A float value representing the multiplicative factor by which the image will be rescaled.
+
+        Returns:
+            `torch.Tensor`: The rescaled image as a `torch.Tensor` resulting from multiplying the input image by the
+            scale factor.
+        """
         return image * scale
 
     def normalize(
@@ -322,7 +410,21 @@ class TorchvisionBackend(BaseImageProcessor):
         inplace: bool = False,
         **kwargs,
     ) -> "torch.Tensor":
-        """Normalize an image using Torchvision."""
+        """Normalize an image using Torchvision.
+
+        Args:
+            image (`torch.Tensor`):
+                A `torch.Tensor` representing the input image to be normalized.
+            mean (`float | Iterable[float]`):
+                The mean value or iterable of mean values used for normalization.
+            std (`float | Iterable[float]`):
+                The standard deviation value or iterable of standard deviation values used for normalization.
+            inplace (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to perform the operation in-place, defaulting to `False`.
+
+        Returns:
+            `torch.Tensor`: The normalized image as a `torch.Tensor`.
+        """
         return tvF.normalize(image, mean, std, inplace=inplace)
 
     @lru_cache(maxsize=10)
@@ -351,7 +453,27 @@ class TorchvisionBackend(BaseImageProcessor):
         image_mean: float | list[float],
         image_std: float | list[float],
     ) -> "torch.Tensor":
-        """Rescale and normalize images using Torchvision (fused for efficiency)."""
+        """Rescale and normalize images using Torchvision (fused for efficiency).
+
+        Args:
+            images (`torch.Tensor`):
+                A `torch.Tensor` containing the input images to be processed.
+            do_rescale (`bool`):
+                A boolean flag indicating whether to apply a rescaling operation to the images.
+            rescale_factor (`float`):
+                A float value representing the factor by which to rescale the images if `do_rescale` is true.
+            do_normalize (`bool`):
+                A boolean flag indicating whether to apply normalization to the images.
+            image_mean (`float | list[float]`):
+                The mean values used for normalization, provided as either a single float or a list of floats matching
+                the number of channels.
+            image_std (`float | list[float]`):
+                The standard deviation values used for normalization, provided as either a single float or a list of
+                floats matching the number of channels.
+
+        Returns:
+            `torch.Tensor`: The processed `torch.Tensor` containing the rescaled and/or normalized images.
+        """
         image_mean, image_std, do_rescale = self._fuse_mean_std_and_rescale_factor(
             do_normalize=do_normalize,
             image_mean=image_mean,
@@ -378,7 +500,18 @@ class TorchvisionBackend(BaseImageProcessor):
         size: SizeDict,
         **kwargs,
     ) -> "torch.Tensor":
-        """Center crop an image using Torchvision."""
+        """Center crop an image using Torchvision.
+
+        Args:
+            image (`torch.Tensor`):
+                A `torch.Tensor` representing the input image to be cropped.
+            size (`SizeDict`):
+                A dictionary containing 'height' and 'width' keys specifying the target dimensions for the cropped
+                image.
+
+        Returns:
+            `torch.Tensor`: The center-cropped image as a `torch.Tensor`.
+        """
         if size.height is None or size.width is None:
             raise ValueError(f"The size dictionary must have keys 'height' and 'width'. Got {size.keys()}")
         image_height, image_width = image.shape[-2:]
@@ -470,7 +603,20 @@ class PilBackend(BaseImageProcessor):
         input_data_format: str | ChannelDimension | None = None,
         **kwargs: Unpack[ImagesKwargs],
     ) -> np.ndarray:
-        """Process a single image for PIL backend."""
+        """Process a single image for PIL backend.
+
+        Args:
+            image (`ImageInput`):
+                The input image, which can be a PIL Image, a PyTorch tensor, or a NumPy array.
+            do_convert_rgb (`bool`, *optional*):
+                An optional boolean flag indicating whether to convert the image to RGB format before processing.
+            input_data_format (`str | ChannelDimension`, *optional*):
+                An optional string or ChannelDimension enum specifying the expected channel dimension format of the
+                input image.
+
+        Returns:
+            `np.ndarray`: A NumPy array representing the processed image with channels in the first dimension.
+        """
         image_type = get_image_type(image)
         if image_type not in [ImageType.PIL, ImageType.TORCH, ImageType.NUMPY]:
             raise ValueError(f"Unsupported input image type {image_type}")
@@ -505,7 +651,17 @@ class PilBackend(BaseImageProcessor):
         image: np.ndarray,
         input_data_format: str | ChannelDimension | None = None,
     ) -> np.ndarray:
-        """Convert an image to RGB format."""
+        """Convert an image to RGB format.
+
+        Args:
+            image (`np.ndarray`):
+                A NumPy array representing the input image.
+            input_data_format (`str | ChannelDimension`, *optional*):
+                An optional string or channel dimension indicator specifying the input data format.
+
+        Returns:
+            `np.ndarray`: A NumPy array containing the converted RGB image.
+        """
         return convert_to_rgb_pil(image, input_data_format=input_data_format, return_numpy=True)
 
     def pad(
@@ -517,7 +673,28 @@ class PilBackend(BaseImageProcessor):
         return_mask: bool = False,
         **kwargs,
     ) -> tuple[list[np.ndarray], list[np.ndarray]] | list[np.ndarray]:
-        """Pad images to specified size using NumPy."""
+        """Pad images to specified size using NumPy.
+
+        Args:
+            images (`list[np.ndarray]`):
+                A list of input images represented as NumPy arrays.
+            pad_size (`SizeDict`, *optional*):
+                A dictionary specifying the target height and width for the padded images, or None to automatically
+                determine the maximum dimensions from the input list.
+            fill_value (`int | None`, *optional*, defaults to 0):
+                The value used to fill the padded regions when the padding mode is 'constant', defaulting to 0.
+            padding_mode (`str | None`, *optional*, defaults to `"constant"`):
+                The method used for padding, such as 'constant' or other modes supported by NumPy's pad function,
+                defaulting to 'constant'.
+            return_mask (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to return an additional list of binary masks alongside the padded
+                images.
+
+        Returns:
+            `tuple[list[np.ndarray], list[np.ndarray]] | list[np.ndarray]`: A tuple containing the list of padded
+            images and a list of corresponding binary masks if `return_mask` is True, otherwise just the list of padded
+            images.
+        """
         if pad_size is not None:
             if not (pad_size.height and pad_size.width):
                 raise ValueError(f"Pad size must contain 'height' and 'width' keys only. Got pad_size={pad_size}.")
@@ -567,7 +744,23 @@ class PilBackend(BaseImageProcessor):
         reducing_gap: int | None = None,
         **kwargs,
     ) -> np.ndarray:
-        """Resize an image using PIL/NumPy."""
+        """Resize an image using PIL/NumPy.
+
+        Args:
+            image (`np.ndarray`):
+                The input image as a NumPy array to be resized.
+            size (`SizeDict`):
+                A dictionary specifying the target dimensions, which can include 'height' and 'width', or
+                'shortest_edge' and 'longest_edge', or 'max_height' and 'max_width'.
+            resample (`PILImageResampling`, *optional*):
+                An optional interpolation mode from `PILImageResampling` or an integer; if not provided, bilinear
+                interpolation is used by default.
+            reducing_gap (`int`, *optional*):
+                An optional integer parameter passed to the underlying resizing function.
+
+        Returns:
+            `np.ndarray`: The resized image as a NumPy array.
+        """
         # PIL backend only supports PILImageResampling
         if resample is not None and not isinstance(resample, (PILImageResampling, int)):
             if torch_pil_interpolation_mapping is not None and resample in torch_pil_interpolation_mapping:
@@ -616,7 +809,17 @@ class PilBackend(BaseImageProcessor):
         scale: float,
         **kwargs,
     ) -> np.ndarray:
-        """Rescale an image by a scale factor using NumPy."""
+        """Rescale an image by a scale factor using NumPy.
+
+        Args:
+            image (`np.ndarray`):
+                A NumPy array representing the input image to be rescaled.
+            scale (`float`):
+                A float value representing the factor by which the image dimensions should be multiplied.
+
+        Returns:
+            `np.ndarray`: A NumPy array containing the rescaled image.
+        """
         return np_rescale(
             image,
             scale=scale,
@@ -631,7 +834,19 @@ class PilBackend(BaseImageProcessor):
         std: float | Iterable[float],
         **kwargs,
     ) -> np.ndarray:
-        """Normalize an image using NumPy."""
+        """Normalize an image using NumPy.
+
+        Args:
+            image (`np.ndarray`):
+                The input image as a NumPy array, which is expected to be in channel-first format.
+            mean (`float | Iterable[float]`):
+                A float or iterable of floats representing the mean value(s) to subtract from the image.
+            std (`float | Iterable[float]`):
+                A float or iterable of floats representing the standard deviation value(s) to divide the image by.
+
+        Returns:
+            `np.ndarray`: A normalized NumPy array with the same shape as the input image.
+        """
         return np_normalize(
             image,
             mean=mean,
@@ -646,7 +861,18 @@ class PilBackend(BaseImageProcessor):
         size: SizeDict,
         **kwargs,
     ) -> np.ndarray:
-        """Center crop an image using NumPy."""
+        """Center crop an image using NumPy.
+
+        Args:
+            image (`np.ndarray`):
+                A NumPy array representing the input image in channel-first format.
+            size (`SizeDict`):
+                A dictionary containing 'height' and 'width' keys that define the target dimensions for the cropped
+                image.
+
+        Returns:
+            `np.ndarray`: A NumPy array containing the center-cropped image with the specified dimensions.
+        """
         if size.height is None or size.width is None:
             raise ValueError(f"The size dictionary must have keys 'height' and 'width'. Got {size.keys()}")
 

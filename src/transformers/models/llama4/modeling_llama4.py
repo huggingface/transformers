@@ -575,6 +575,14 @@ class Llama4TextModel(Llama4PreTrainedModel):
 
 
 class Llama4ForCausalLM(Llama4PreTrainedModel, GenerationMixin):
+    """
+    Llama4ForCausalLM is a model class for causal language modeling using the Llama4 architecture.
+
+    Args:
+        config (`Llama4TextConfig`):
+            The configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     _no_split_modules = ["Llama4TextDecoderLayer"]
     base_model_prefix = "language_model"
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
@@ -1008,6 +1016,15 @@ class Llama4VisionRotaryEmbedding(nn.Module):
 
 
 class Llama4VisionModel(Llama4PreTrainedModel):
+    """
+    Llama4VisionModel is a model class for processing images using the Llama 4 vision architecture.
+
+    Args:
+        config (`Llama4VisionConfig`):
+            The configuration object that defines the model's hyperparameters such as image size, patch size, hidden
+            size, and number of channels.
+    """
+
     base_model_prefix = "vision_model"
     input_modalities = ("image",)
     _no_split_modules = ["Llama4VisionEncoderLayer"]
@@ -1054,6 +1071,23 @@ class Llama4VisionModel(Llama4PreTrainedModel):
         **kwargs,
     ) -> BaseModelOutputWithPooling | tuple[torch.Tensor, ...]:
         r"""
+
+        Args:
+            pixel_values (`torch.Tensor`):
+                A PyTorch tensor containing the input image data with dimensions representing batch size, number of
+                channels, height, and width.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional PyTorch tensor used to mask attention weights for specific tokens within the sequence.
+            output_attentions (`bool`, *optional*):
+                An optional boolean flag indicating whether to return the attention weights from the transformer
+                layers.
+            output_hidden_states (`bool`, *optional*):
+                An optional boolean flag indicating whether to return all intermediate hidden states from the
+                transformer layers.
+
+        Returns:
+            `BaseModelOutputWithPooling | tuple[torch.Tensor, ...]`: A `BaseModelOutputWithPooling` object containing
+            the final hidden states, optionally including intermediate hidden states and attention weights.
 
         Example:
 
@@ -1140,6 +1174,14 @@ class Llama4VisionModel(Llama4PreTrainedModel):
 
 
 class Llama4ForConditionalGeneration(Llama4PreTrainedModel, GenerationMixin):
+    """
+    Llama4ForConditionalGeneration is a model class for conditional generation tasks using the Llama4 architecture.
+
+    Args:
+        config (`Llama4Config`):
+            The configuration object that defines the model's parameters and structure.
+    """
+
     _no_split_modules = ["Llama4TextDecoderLayer", "Llama4VisionEncoderLayer"]
     _tp_plan = {"lm_head": "colwise_gather_output"}
     base_model_prefix = "model"

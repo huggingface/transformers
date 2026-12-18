@@ -39,7 +39,13 @@ class Pix2StructProcessor(ProcessorMixin):
         tokenizer.return_token_type_ids = False
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts the images to `pixel_values` (passing the text as `header_text` in VQA mode) and tokenizes any text
+        without special tokens by default, renaming `input_ids` and `attention_mask` to `decoder_input_ids` and
+        `decoder_attention_mask`; text-only input is tokenized with special tokens added by default.
+        """
+    )
     def __call__(
         self,
         images=None,

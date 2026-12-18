@@ -76,11 +76,14 @@ class ParakeetProcessor(ProcessorMixin):
         **kwargs: Unpack[ProcessingKwargs],
     ):
         r"""
+        audio (`AudioInput`):
+            The input audio data to be processed by the feature extractor.
+        text (`TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput]`, *optional*):
+            Optional input text which can be a string, pre-tokenized input, or a list of these; if provided, it is used
+            to create label IDs and decoder input IDs.
         sampling_rate (`int`, *optional*):
-            The sampling rate of the input audio in Hz. This should match the sampling rate expected by the feature
-            extractor (defaults to 16000 Hz). If provided, it will be validated against the processor's expected
-            sampling rate, and an error will be raised if they don't match. If not provided, a warning will be
-            issued and the default sampling rate will be assumed.
+            An optional integer specifying the sampling rate of the input audio in Hz, which must match the processor's
+            expected rate or trigger a warning.
         """
         audio = make_list_of_audio(audio)
 
@@ -129,6 +132,16 @@ class ParakeetProcessor(ProcessorMixin):
         """
         Forward arguments to [`~PreTrainedTokenizer.decode`] and post-process the timestamps (if provided for TDT) as
         in the NeMo library.
+
+        Args:
+            durations (`Tensor`, *optional*):
+                An optional tensor of predicted token durations used to compute frame-level timestamps for TDT
+                decoding. If not provided, the method returns only the decoded text without timestamp information.
+
+        Returns:
+            `tuple[str | tuple[str, list[dict]]]`: A tuple containing the list of decoded text strings and, if
+            durations were provided, a list of lists of dictionaries mapping tokens to their start and end frame
+            indices in seconds.
         """
         kwargs.setdefault("group_tokens", self._decoder_type == "ctc")
         decoded = self.tokenizer.decode(*args, **kwargs)

@@ -86,7 +86,20 @@ class DepthProImageProcessor(TorchvisionBackend):
         outputs: "DepthProDepthEstimatorOutput",
         target_sizes: TensorType | list[tuple[int, int]] | None = None,
     ) -> list[dict[str, TensorType]]:
-        """Post-processes the raw depth predictions from the model."""
+        """Post-processes the raw depth predictions from the model.
+
+        Args:
+            outputs (`DepthProDepthEstimatorOutput`):
+                The raw output object from the DepthPro model containing predicted depth tensors and field of view
+                values.
+            target_sizes (`TensorType | list[tuple[int, int]]`, *optional*):
+                Optional target height and width tuples for each sample in the batch; if provided, the depth maps are
+                resized to these dimensions.
+
+        Returns:
+            `list[dict[str, TensorType]]`: A list of dictionaries where each dictionary contains the processed depth
+            tensor, the original field of view value, and the calculated focal length.
+        """
         predicted_depth = outputs.predicted_depth
         fov = outputs.field_of_view
         batch_size = len(predicted_depth)

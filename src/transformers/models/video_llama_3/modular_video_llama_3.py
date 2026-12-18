@@ -327,6 +327,15 @@ class VideoLlama3PreTrainedModel(Qwen2VLPreTrainedModel):
 
 
 class VideoLlama3VisionModel(VideoLlama3PreTrainedModel):
+    """
+    VideoLlama3VisionModel is a model class for the VideoLlama3 vision encoder.
+
+    Args:
+        config (`VideoLlama3VisionConfig`):
+            A configuration object of type `VideoLlama3VisionConfig` that defines the model's architecture and
+            hyperparameters.
+    """
+
     config: VideoLlama3VisionConfig
     main_input_name = "pixel_values"
     input_modalities = ("image",)
@@ -566,6 +575,14 @@ class VideoLlama3Model(Qwen2VLModel):
 
 
 class VideoLlama3ForConditionalGeneration(Qwen2VLForConditionalGeneration):
+    """
+    VideoLlama3ForConditionalGeneration is a model class for conditional generation using the VideoLlama3 architecture.
+
+    Args:
+        config (`VideoLlama3Config`):
+            The configuration object that defines the model's parameters and architecture.
+    """
+
     _can_compile_fullgraph = False
 
     def __init__(self, config: VideoLlama3Config):

@@ -151,7 +151,13 @@ class Kosmos2Processor(ProcessorMixin):
 
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Runs the image processor on the images, inserts `<image>` and patch-index tokens into the text for the image
+        and bboxes, tokenizes it, replaces the placeholder image tokens with real image token ids, and adds an
+        `image_embeds_position_mask` marking them, padding batches to the longest sequence.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

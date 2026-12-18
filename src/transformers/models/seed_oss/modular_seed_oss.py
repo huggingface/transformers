@@ -177,14 +177,38 @@ class SeedOssForCausalLM(LlamaForCausalLM):
 
 
 class SeedOssForSequenceClassification(LlamaForSequenceClassification):
+    """
+    SeedOssForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`Config`):
+            The configuration object to use when initializing the model.
+    """
+
     pass
 
 
 class SeedOssForTokenClassification(LlamaForTokenClassification):
+    """
+    SeedOssForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`Config`):
+            The configuration object to use when initializing the model.
+    """
+
     pass
 
 
 class SeedOssForQuestionAnswering(LlamaForQuestionAnswering):
+    """
+    A model class for question answering based on the SeedOss architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

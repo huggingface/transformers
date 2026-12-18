@@ -35,6 +35,29 @@ if is_torchaudio_available():
 
 
 class GraniteSpeechFeatureExtractor(SequenceFeatureExtractor):
+    """
+    GraniteSpeechFeatureExtractor is a class for extracting mel-spectrogram features from audio inputs using
+    torchaudio.
+
+    Args:
+        sampling_rate (`int`, *optional*, defaults to 16000):
+            The sampling rate of the input audio in hertz, defaulting to 16000.
+        n_fft (`int`, *optional*, defaults to 512):
+            The size of the FFT window used for computing the spectrogram, defaulting to 512.
+        win_length (`int`, *optional*, defaults to 400):
+            The length of the window function applied to each frame, defaulting to 400.
+        hop_length (`int`, *optional*, defaults to 160):
+            The number of samples between adjacent analysis frames, defaulting to 160.
+        n_mels (`int`, *optional*, defaults to 80):
+            The number of Mel frequency bands to compute, defaulting to 80.
+        projector_window_size (`int`, *optional*, defaults to 15):
+            The size of the window used by the projector module, defaulting to 15.
+        projector_downsample_rate (`int`, *optional*, defaults to 5):
+            The downsampling rate applied by the projector module, defaulting to 5.
+        padding_value (`float`, *optional*, defaults to 0.0):
+            The value used to pad audio sequences that are shorter than the maximum length, defaulting to 0.0.
+    """
+
     model_input_names = ["input_features"]
 
     def __init__(

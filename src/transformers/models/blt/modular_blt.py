@@ -880,6 +880,14 @@ class BltPatcher(BltPreTrainedModel):
 
 
 class BltModel(BltPreTrainedModel):
+    """
+    BltModel is a model class for the BLT architecture.
+
+    Args:
+        config (`BltConfig`):
+            A BltConfig object containing the configuration for the model.
+    """
+
     def __init__(self, config: BltConfig):
         super().__init__(config)
         self.gradient_checkpointing = False
@@ -914,6 +922,31 @@ class BltModel(BltPreTrainedModel):
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPast:
+        """
+        Call this function to run the forward pass of the BLT model, processing input tokens through local and global
+        encoders and a decoder to generate hidden states.
+
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                A tensor of token indices representing the input sequence; if provided, `inputs_embeds` must be `None`.
+            patch_lengths (`torch.Tensor`, *optional*):
+                An optional tensor specifying the lengths of patches for the input sequence; if not provided, it is
+                computed based on the patching mode or set to all ones.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional binary mask indicating which tokens in the input are valid.
+            position_ids (`torch.LongTensor`, *optional*):
+                An optional tensor specifying the position indices for each token in the input sequence.
+            cache (`Cache`, *optional*):
+                An optional cache object to store key and value states for efficient inference across multiple calls.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Optional pre-computed embeddings for the input tokens; if provided, `input_ids` must be `None`.
+            use_cache (`bool`, *optional*):
+                A boolean flag indicating whether to use the cache during the forward pass.
+
+        Returns:
+            `tuple | BaseModelOutputWithPast`: A tuple or `BaseModelOutputWithPast` object containing the last hidden
+            state and the cache.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 

@@ -28,6 +28,22 @@ class XCLIPProcessor(ProcessorMixin):
     def __call__(self, images=None, text=None, videos=None, **kwargs):
         # X-CLIP uses the image_processor for video frames. Map videos to images
         # so the base class processes them through image_processor.
+        """
+        Call the X-CLIP processor to encode input images, text, or videos into embeddings.
+
+        Args:
+            images (`Any`, *optional*):
+                A batch of images to process. If not provided but `videos` is, the video frames are treated as images.
+            text (`Any`, *optional*):
+                A batch of text sequences to process.
+            videos (`Any`, *optional*):
+                A batch of videos to process; if provided and `images` is missing, the video frames are mapped to
+                images for processing.
+
+        Returns:
+            `Dict`: The processed outputs containing image, text, and video embeddings along with their corresponding
+            attention masks.
+        """
         if videos is not None and images is None:
             images = videos
         return super().__call__(images=images, text=text, **kwargs)

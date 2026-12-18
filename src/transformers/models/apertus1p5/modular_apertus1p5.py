@@ -92,7 +92,12 @@ class Apertus1p5ImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[Apertus1p5ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them bicubically so each stays between `16,384` and `1,960,000` pixels,
+        rescales by `1/255`, normalizes with mean and std of `0.5`, and pads the images.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Apertus1p5ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

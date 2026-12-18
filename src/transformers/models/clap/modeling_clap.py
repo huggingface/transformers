@@ -1277,6 +1277,14 @@ class ClapPreTrainedModel(PreTrainedModel):
 
 
 class ClapAudioModel(ClapPreTrainedModel):
+    """
+    ClapAudioModel is a model class for processing audio inputs using the CLAP architecture.
+
+    Args:
+        config (`ClapAudioConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     config: ClapAudioConfig
     main_input_name = "input_features"
     input_modalities = "audio"

@@ -292,6 +292,16 @@ class GlmAsrPreTrainedModel(AudioFlamingo3PreTrainedModel): ...
 
 # TODO: @eustlb, this is what WhisperEncoder should look like
 class GlmAsrEncoder(GlmAsrPreTrainedModel):
+    """
+    GlmAsrEncoder is a transformer encoder model for audio processing that applies convolutional layers and rotary
+    embeddings.
+
+    Args:
+        config (`GlmAsrEncoderConfig`):
+            The configuration object containing hyperparameters such as the number of hidden layers, hidden size, and
+            mel bins.
+    """
+
     config: GlmAsrEncoderConfig
     main_input_name = "input_features"
     input_modalities = "audio"

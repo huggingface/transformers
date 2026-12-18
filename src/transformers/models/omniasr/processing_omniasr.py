@@ -212,6 +212,15 @@ class OmniASRProcessor(ProcessorMixin):
         Same as [`~ProcessorMixin.apply_chat_template`], but resolves the language codes of the conversation first.
         The chat template writes the language token as is, so this override is needed to accept ISO 639-1 codes (e.g.
         `"en"` for `"eng_Latn"`), and to raise on unsupported codes instead of silently writing an unknown token.
+
+        Args:
+            conversation (`Conversation`):
+                The conversation data to be templated, which is normalized into a list of dictionaries where language
+                blocks have their codes resolved.
+
+        Returns:
+            `Any`: The result returned by the parent class's `apply_chat_template` method after processing the
+            normalized conversations.
         """
         # We normalize first, because messages can also be dataclasses or pydantic models, and we need dicts
         # to rewrite the language blocks

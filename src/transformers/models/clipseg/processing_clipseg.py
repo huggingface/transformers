@@ -25,7 +25,12 @@ class CLIPSegProcessor(ProcessorMixin):
     def __init__(self, image_processor=None, tokenizer=None, **kwargs):
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Tokenizes a text prompt or preprocesses a visual prompt into `conditional_pixel_values` (only one prompt type
+        is allowed), preprocesses the input images into `pixel_values`, and returns the combined `BatchEncoding`.
+        """
+    )
     def __call__(self, text=None, images=None, visual_prompt=None, **kwargs):
         r"""
         visual_prompt (`PIL.Image.Image`, `np.ndarray`, `torch.Tensor`, `list[PIL.Image.Image]`, `list[np.ndarray]`, `list[torch.Tensor]`):

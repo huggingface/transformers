@@ -1005,12 +1005,26 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
     def transform(self, X):
         """
         Scikit / Keras interface to transformers' pipelines. This method will forward to __call__().
+
+        Args:
+            X (`Any`):
+                The input data to be processed by the pipeline, which is then forwarded to the __call__ method.
+
+        Returns:
+            `Any`: The result returned by the pipeline's __call__ method after processing the input X.
         """
         return self(X)
 
     def predict(self, X):
         """
         Scikit / Keras interface to transformers' pipelines. This method will forward to __call__().
+
+        Args:
+            X (`Any`):
+                The input data passed to the pipeline for processing.
+
+        Returns:
+            `Any`: The result returned by the pipeline's __call__ method after processing the input X.
         """
         return self(X)
 
@@ -1194,6 +1208,14 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
         """
         Preprocess will take the `input_` of a specific pipeline and return a dictionary of everything necessary for
         `_forward` to run properly. It should contain at least one tensor, but might have arbitrary other items.
+
+        Args:
+            input_ (`Any`):
+                The input data of a specific pipeline that needs to be preprocessed.
+
+        Returns:
+            `dict[str, GenericTensor]`: A dictionary containing at least one tensor and potentially other arbitrary
+            items necessary for the `_forward` method to execute properly.
         """
         raise NotImplementedError("preprocess not implemented")
 
@@ -1216,6 +1238,13 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
         Postprocess will receive the raw outputs of the `_forward` method, generally tensors, and reformat them into
         something more friendly. Generally it will output a list or a dict or results (containing just strings and
         numbers).
+
+        Args:
+            model_outputs (`ModelOutput`):
+                The raw outputs from the `_forward` method, typically tensors, that need to be reformatted.
+
+        Returns:
+            `Any`: A list or dictionary containing results made of strings and numbers.
         """
         raise NotImplementedError("postprocess not implemented")
 
@@ -1257,6 +1286,22 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
         return final_iterator
 
     def __call__(self, inputs, *args, num_workers=None, batch_size=None, **kwargs):
+        """
+        Call the pipeline with the given inputs and optional parameters to execute the task.
+
+        Args:
+            inputs (`Any`):
+                The input data for the pipeline, which can be a single item, a list, a dataset, or a generator.
+            num_workers (`int | None`, *optional*):
+                The number of workers to use for processing; if None, it defaults to the value set during
+                initialization or zero.
+            batch_size (`int | None`, *optional*):
+                The batch size to use for processing; if None, it defaults to the value set during initialization or
+                one.
+
+        Returns:
+            `Any`: A single output, a list of outputs, or an iterator depending on the type of the input.
+        """
         if args:
             logger.warning(f"Ignoring args : {args}")
 

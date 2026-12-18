@@ -43,6 +43,35 @@ class OnnxRuntimeStaticConfig(QuantizationConfigMixin):
     Arguments of `onnxruntime.quantization.quantize_static`: int8 activations and weights (QDQ by default), calibrated
     on the quantizer's `calibration_dataset`. A field left to `None` keeps ONNX Runtime's default. See
     [`quantize_static`](https://onnxruntime.ai/docs/performance/model-optimizations/quantization.html) for each one.
+
+    Args:
+        quant_format (`Any`, *optional*):
+            Specifies the output format of the quantized model; if set to `None`, ONNX Runtime's default is used.
+        op_types_to_quantize (`list[str]`, *optional*):
+            A list of operation types that should be quantized during the static quantization process.
+        per_channel (`bool`, *optional*):
+            Determines whether quantization is applied per-channel or globally; if `None`, ONNX Runtime's default
+            behavior is applied.
+        reduce_range (`bool`, *optional*):
+            Indicates whether to use reduced precision (e.g., 7-bit) instead of standard 8-bit quantization; if `None`,
+            ONNX Runtime's default is used.
+        activation_type (`Any`, *optional*):
+            Defines the data type for activation tensors in the quantized model; if `None`, ONNX Runtime's default is
+            used.
+        weight_type (`Any`, *optional*):
+            Defines the data type for weight tensors in the quantized model; if `None`, ONNX Runtime's default is used.
+        nodes_to_quantize (`list[str]`, *optional*):
+            A list of specific node names that should be included in the quantization process.
+        nodes_to_exclude (`list[str]`, *optional*):
+            A list of specific node names that should be excluded from the quantization process.
+        calibrate_method (`Any`, *optional*):
+            Specifies the method used to calibrate the quantizer on the provided dataset; if `None`, ONNX Runtime's
+            default is used.
+        calibration_providers (`list[str]`, *optional*):
+            A list of providers used during the calibration phase to generate statistics for quantization.
+        extra_options (`dict[str, Any]`, *optional*):
+            A dictionary containing additional keyword arguments passed directly to the underlying ONNX Runtime
+            quantization function.
     """
 
     quant_format: Any = None
@@ -64,6 +93,25 @@ class OnnxRuntimeDynamicConfig(QuantizationConfigMixin):
     Arguments of `onnxruntime.quantization.quantize_dynamic`: int8 weights, activations quantized at runtime, no
     calibration. A field left to `None` keeps ONNX Runtime's default. See
     [`quantize_dynamic`](https://onnxruntime.ai/docs/performance/model-optimizations/quantization.html) for each one.
+
+    Args:
+        op_types_to_quantize (`list[str]`, *optional*):
+            A list of operation types that should be quantized during the dynamic quantization process.
+        per_channel (`bool`, *optional*):
+            A boolean flag indicating whether per-channel quantization should be applied instead of default per-tensor
+            quantization.
+        reduce_range (`bool`, *optional*):
+            A boolean flag that, when set to true, reduces the range of weights used in quantization to improve
+            performance on certain hardware.
+        weight_type (`Any`, *optional*):
+            The data type to use for the quantized weights, such as int8 or uint8, depending on the desired precision.
+        nodes_to_quantize (`list[str]`, *optional*):
+            A list of specific node names within the model graph that should be targeted for quantization.
+        nodes_to_exclude (`list[str]`, *optional*):
+            A list of specific node names within the model graph that should be excluded from the quantization process.
+        extra_options (`dict[str, Any]`, *optional*):
+            A dictionary containing additional keyword arguments passed directly to the underlying ONNX Runtime
+            quantization function.
     """
 
     op_types_to_quantize: list[str] | None = None
@@ -79,6 +127,11 @@ class OnnxRuntimeQuantizer(ExportQuantizer):
     """
     Quantize the converted ONNX model with ONNX Runtime's own tools (`onnxruntime.quantization`): `quantize_static`
     with an [`OnnxRuntimeStaticConfig`] (the default), or `quantize_dynamic` with an [`OnnxRuntimeDynamicConfig`].
+
+    Args:
+        config (`OnnxRuntimeStaticConfig | OnnxRuntimeDynamicConfig`, *optional*):
+            An optional configuration object that determines the quantization strategy; if not provided, it defaults to
+            `OnnxRuntimeStaticConfig()`.
 
     Example:
 

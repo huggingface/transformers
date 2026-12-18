@@ -1200,6 +1200,14 @@ class Qwen2VLModel(Qwen2VLPreTrainedModel):
 
 
 class Qwen2VLForConditionalGeneration(Qwen2VLPreTrainedModel, GenerationMixin):
+    """
+    A model for conditional generation using the Qwen2VL architecture.
+
+    Args:
+        config (`Qwen2VLConfig`):
+            An instance of Qwen2VLConfig containing the model configuration.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 

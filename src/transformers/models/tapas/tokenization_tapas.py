@@ -227,6 +227,12 @@ class TapasTokenizer(PreTrainedTokenizer):
         clean_up_tokenization_spaces (`bool`, *optional*, defaults to `True`):
             Whether or not to cleanup spaces after decoding, cleanup consists in removing potential artifacts like
             extra spaces.
+        model_max_length (`int`, *optional*, defaults to 512):
+            The maximum length of the input sequence in terms of tokens, used to determine default values for
+            `max_column_id` and `max_row_id` if they are not explicitly provided.
+        additional_special_tokens (`list[str]`, *optional*):
+            A list of additional special tokens to add to the tokenizer's vocabulary, which must include the
+            `empty_token` unless it is already present.
     """
 
     model_input_names = ["input_ids", "attention_mask", "token_type_ids"]
@@ -384,6 +390,18 @@ class TapasTokenizer(PreTrainedTokenizer):
         return out_string
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Saves the vocabulary to a directory or file specified by `save_directory`.
+
+        Args:
+            save_directory (`str`):
+                The directory where the vocabulary will be saved, or the path to the file if it is not a directory.
+            filename_prefix (`str`, *optional*):
+                An optional prefix to add before the vocabulary filename.
+
+        Returns:
+            `tuple[str]`: A tuple containing the path to the saved vocabulary file.
+        """
         index = 0
         if os.path.isdir(save_directory):
             vocab_file = os.path.join(
@@ -568,6 +586,22 @@ class TapasTokenizer(PreTrainedTokenizer):
                 answer text of a corresponding answer coordinate. In case a batch of table-question pairs is provided,
                 then the answer_coordinates must be a list of lists of strings (each list corresponding to a single
                 table-question pair).
+            padding_side (`str`, *optional*):
+                Specifies which side of the sequence should be padded when padding is enabled.
+            return_token_type_ids (`bool`, *optional*):
+                Determines whether to return the `token_type_ids` in the output.
+            return_attention_mask (`bool`, *optional*):
+                Determines whether to return the `attention_mask` in the output.
+            return_overflowing_tokens (`bool`, *optional*, defaults to `False`):
+                Indicates whether to return overflowing tokens when truncation is applied.
+            return_special_tokens_mask (`bool`, *optional*, defaults to `False`):
+                Indicates whether to return the special tokens mask in the output.
+            return_offsets_mapping (`bool`, *optional*, defaults to `False`):
+                Indicates whether to return the offsets mapping for each token in the output.
+            return_length (`bool`, *optional*, defaults to `False`):
+                Indicates whether to return the length of the encoded input in the output.
+            verbose (`bool`, *optional*, defaults to `True`):
+                Controls whether verbose information is printed during the encoding process.
         """
         if not isinstance(table, pd.DataFrame):
             if queries is not None:

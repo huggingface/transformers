@@ -817,6 +817,15 @@ class Glm4vMoeVisionBlock(GradientCheckpointingLayer):
 
 @auto_docstring
 class Glm4vMoeVisionModel(Glm4vMoePreTrainedModel):
+    """
+    Glm4vMoeVisionModel is a model class for processing vision inputs.
+
+    Args:
+        config (`Glm4vMoeVisionConfig`):
+            A configuration object of type `Glm4vMoeVisionConfig` that defines the model's architecture and
+            hyperparameters.
+    """
+
     config: Glm4vMoeVisionConfig
     input_modalities = ("image", "video")
     _no_split_modules = ["Glm4vMoeVisionBlock"]
@@ -1459,9 +1468,19 @@ def load_balancing_loss_func(
 
 
 class Glm4vMoeForConditionalGeneration(Glm4vMoePreTrainedModel, GenerationMixin):
+    """
+    Glm4vMoeForConditionalGeneration is a multimodal model for conditional generation that combines text, images, and
+    videos.
+
+    Args:
+        config (`Glm4vMoeConfig`):
+            A `Glm4vMoeConfig` instance containing the configuration parameters for the model, including settings for
+            the language model, number of experts, and expert tokens per token.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     def __init__(self, config: Glm4vMoeConfig):

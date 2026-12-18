@@ -140,7 +140,13 @@ class Glm5NextImageProcessorPil(PilBackend):
     min_image_tokens = 16
     max_image_tokens = 8000
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them with bicubic interpolation so the longest edge is 1 pixel by default,
+        rescales pixel values by `1/255`, and normalizes with `image_mean` and `image_std`, returning the result as a
+        `BatchFeature` of tensors.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Glm5NextImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

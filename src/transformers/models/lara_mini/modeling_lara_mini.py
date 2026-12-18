@@ -999,6 +999,14 @@ class LaraMiniPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class LaraMiniModel(LaraMiniPreTrainedModel):
+    """
+    The LaraMiniModel class is the main model architecture for the LaraMini language model.
+
+    Args:
+        config (`LaraMiniConfig`):
+            A configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     def __init__(self, config: LaraMiniConfig):
         super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)

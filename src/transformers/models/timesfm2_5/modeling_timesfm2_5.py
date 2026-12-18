@@ -453,6 +453,15 @@ class TimesFm2_5PreTrainedModel(PreTrainedModel):
 
 
 class TimesFm2_5Model(TimesFm2_5PreTrainedModel):
+    """
+    The TimesFm2_5Model class is the main model architecture for the TimesFm2_5 time series forecasting task.
+
+    Args:
+        config (`TimesFm2_5Config`):
+            A configuration object containing all necessary hyperparameters and settings to initialize the model
+            components.
+    """
+
     def __init__(self, config: TimesFm2_5Config):
         super().__init__(config)
         self.config = config

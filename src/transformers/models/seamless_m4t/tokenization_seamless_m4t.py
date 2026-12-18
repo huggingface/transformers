@@ -97,6 +97,12 @@ class SeamlessM4TTokenizer(TokenizersBackend):
             The language to use as target language for translation.
         additional_special_tokens (tuple or list of `str` or `tokenizers.AddedToken`, *optional*):
             A tuple or a list of additional special tokens.
+        keep_accents (`bool | None`, *optional*):
+            A parameter passed to the parent class initializer, though its specific effect is not detailed in the
+            provided code snippet.
+        vocab_file (`str | None`, *optional*):
+            A parameter passed to the parent class initializer, though its specific effect is not detailed in the
+            provided code snippet.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -372,6 +378,8 @@ class SeamlessM4TTokenizer(TokenizersBackend):
         **kwargs,
     ):
         """
+        Call the tokenizer to encode input texts, optionally specifying source and target languages for translation.
+
         Args:
             text (`str`, `list[str]`, `list[list[str]]`, *optional*):
                 The sequence or batch of sequences to be encoded. Each sequence can be a string or a list of strings
@@ -412,6 +420,9 @@ class SeamlessM4TTokenizer(TokenizersBackend):
                 during initialization or when calling this tokenizer) will be used.
             kwargs (*optional*):
                 Remaining dictionary of keyword arguments that will be passed to [`TokenizersBackend.__call__`].
+
+        Returns:
+            `dict`: The tokenized output containing encoded sequences.
         """
         if src_lang is not None:
             self.src_lang = src_lang

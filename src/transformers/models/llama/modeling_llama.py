@@ -483,14 +483,41 @@ class LlamaForCausalLM(LlamaPreTrainedModel, GenerationMixin):
         )
 
 
-class LlamaForSequenceClassification(GenericForSequenceClassification, LlamaPreTrainedModel): ...
+class LlamaForSequenceClassification(GenericForSequenceClassification, LlamaPreTrainedModel):
+    """
+    A model for sequence classification tasks using a Llama pre-trained transformer.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use for initializing the model.
+    """
+
+    ...
 
 
 class LlamaForQuestionAnswering(GenericForQuestionAnswering, LlamaPreTrainedModel):
+    """
+    LlamaForQuestionAnswering is a model class for performing question answering tasks using the Llama architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     base_model_prefix = "transformer"  # For BC, where `transformer` was used instead of `model`
 
 
-class LlamaForTokenClassification(GenericForTokenClassification, LlamaPreTrainedModel): ...
+class LlamaForTokenClassification(GenericForTokenClassification, LlamaPreTrainedModel):
+    """
+    A Llama-based model for token classification tasks.
+
+    Args:
+        config (`LlamaConfig`):
+            The model configuration object, typically an instance of LlamaConfig, which defines the model's
+            architecture and parameters.
+    """
+
+    ...
 
 
 __all__ = [

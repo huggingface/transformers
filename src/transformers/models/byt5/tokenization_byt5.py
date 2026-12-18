@@ -213,7 +213,15 @@ class ByT5Tokenizer(PreTrainedTokenizer):
         return token
 
     def convert_tokens_to_string(self, tokens):
-        """Converts a sequence of tokens (string) in a single string."""
+        """Converts a sequence of tokens (string) in a single string.
+
+        Args:
+            tokens (`list[str]`):
+                A sequence of tokens (strings) to convert into a single string.
+
+        Returns:
+            `str`: A single string decoded from the UTF-8 encoded bytes.
+        """
         bstring = b""
         for token in tokens:
             if token in self._added_tokens_decoder:

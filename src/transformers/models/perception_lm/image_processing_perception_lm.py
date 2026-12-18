@@ -66,7 +66,13 @@ class PerceptionLMImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[PerceptionLMImageProcessorKwargs]) -> None:
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, then by default resizes each with bicubic interpolation onto a grid of up to 36 tiles
+        of `tile_size` 448 matching its aspect ratio, and prepends a single-tile thumbnail. Rescales by `1/255`,
+        normalizes with mean and std `0.5`, and returns them as `pixel_values`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[PerceptionLMImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

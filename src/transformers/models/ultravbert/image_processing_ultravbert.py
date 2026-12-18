@@ -233,7 +233,13 @@ class UltraVBertImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[UltraVBertImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes the longest edge to at most 3072 (lowered in 512 steps until it fits at most 27
+        tiles), splits each image larger than 512 into 512x512 tiles plus a 512x512 global view. Rescales by `1/255`,
+        normalizes with mean and std 0.5, and pads the batch to a common tile count.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[UltraVBertImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

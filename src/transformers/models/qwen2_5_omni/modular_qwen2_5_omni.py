@@ -733,6 +733,15 @@ class Qwen2_5OmniPreTrainedModel(Qwen2_5_VLPreTrainedModel):
 
 
 class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedModel):
+    """
+    Qwen2_5OmniPreTrainedModelForConditionalGeneration is a pre-trained model for conditional generation supporting
+    image, video, audio, and text modalities.
+
+    Args:
+        config (`PreTrainedConfig`):
+            The configuration object containing all necessary parameters to instantiate the model.
+    """
+
     input_modalities = ("image", "video", "audio", "text")
 
     def get_llm_pos_ids_for_vision(
@@ -773,6 +782,9 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
                                 token index values.
             t_ntoken_per_chunk (`int`): Number of tokens per chunk (used as the chunk size threshold).
             remove_index (`int`) An index id to subtract from `token_indices` before chunking
+            tokens_per_chunk (`int`):
+                An integer representing the number of tokens per chunk, which serves as the threshold for determining
+                chunk boundaries.
 
         Returns:
             `list[tuple[int, int]]`: A list of tuples, each representing the start (inclusive)
@@ -1892,6 +1904,15 @@ class Qwen2_5OmniThinkerModel(Qwen2_5OmniPreTrainedModelForConditionalGeneration
 
 
 class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForConditionalGeneration, GenerationMixin):
+    """
+    Qwen2_5OmniThinkerForConditionalGeneration is a model class for conditional generation using the Qwen2.5 Omni
+    Thinker architecture.
+
+    Args:
+        config (`Qwen2_5OmniThinkerConfig`):
+            The configuration object that defines the model's parameters and structure.
+    """
+
     config: Qwen2_5OmniThinkerConfig
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
@@ -2130,6 +2151,16 @@ class Qwen2_5OmniTalkerModel(Qwen2_5_VLTextModel):
 
 
 class Qwen2_5OmniTalkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForConditionalGeneration, GenerationMixin):
+    """
+    Qwen2_5OmniTalkerForConditionalGeneration is a model class for conditional generation in the Qwen2.5 Omni Talker
+    architecture.
+
+    Args:
+        config (`Qwen2_5OmniTalkerConfig`):
+            The configuration object of type `Qwen2_5OmniTalkerConfig` that defines the model's hyperparameters and
+            token IDs.
+    """
+
     config: Qwen2_5OmniTalkerConfig
     base_model_prefix = "talker"
     output_modalities = ("audio",)
@@ -3521,7 +3552,28 @@ class Qwen2_5OmniToken2WavModel(Qwen2_5OmniPreTrainedModel):
         sway_coefficient=-1.0,
         **kwargs,
     ):
-        """Generates a waveform from input code and conditioning parameters."""
+        """Generates a waveform from input code and conditioning parameters.
+
+        Args:
+            code (`Tensor`):
+                The input code tokens used by the DiT model for generating the mel spectrogram.
+            conditioning (`Tensor`):
+                Conditioning inputs provided to the DiT model to guide the generation process.
+            reference_mel (`Tensor`):
+                Reference mel spectrograms passed to the DiT model, likely for guidance or comparison during
+                generation.
+            num_steps (`int`, *optional*, defaults to 10):
+                The number of steps to use in the sampling process for generating the mel spectrogram, defaulting to
+                10.
+            guidance_scale (`float`, *optional*, defaults to 0.5):
+                A scalar value controlling the strength of the guidance applied during the sampling process, defaulting
+                to 0.5.
+            sway_coefficient (`float`, *optional*, defaults to -1.0):
+                A coefficient influencing the sway behavior during generation, defaulting to -1.0.
+
+        Returns:
+            `Tensor`: The generated audio waveform derived from the input code and conditioning parameters.
+        """
 
         mel_spectrogram = self.code2wav_dit_model.sample(
             conditioning,

@@ -127,6 +127,8 @@ class Wav2Vec2CTCTokenizer(PreTrainedTokenizer):
 
         **kwargs
             Additional keyword arguments passed along to [`PreTrainedTokenizer`]
+        replace_word_delimiter_char (`str`, *optional*, defaults to `" "`):
+            The character used to replace the word delimiter token during decoding, defaulting to a space.
     """
 
     vocab_files_names = VOCAB_FILES_NAMES
@@ -184,6 +186,10 @@ class Wav2Vec2CTCTokenizer(PreTrainedTokenizer):
     def set_target_lang(self, target_lang: str):
         """
         Set the target language of a nested multi-lingual dictionary
+
+        Args:
+            target_lang (`str`):
+                The string identifier of the target language to set from the available vocabularies.
         """
         if self.vocab == self.encoder:
             raise ValueError(f"{self.vocab} is not a multi-lingual, nested tokenizer. Cannot set target language.")
@@ -641,6 +647,19 @@ class Wav2Vec2CTCTokenizer(PreTrainedTokenizer):
         )
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Saves the tokenizer's vocabulary to a directory as a JSON file.
+
+        Args:
+            save_directory (`str`):
+                The path to the directory where the vocabulary will be saved.
+            filename_prefix (`str`, *optional*):
+                An optional prefix for the filename of the vocabulary file.
+
+        Returns:
+            `tuple[str]`: A tuple containing the path to the saved vocabulary file, or nothing if the save directory is
+            not valid.
+        """
         if not os.path.isdir(save_directory):
             logger.error(f"Vocabulary path ({save_directory}) should be a directory")
             return

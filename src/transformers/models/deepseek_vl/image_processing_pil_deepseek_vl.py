@@ -68,7 +68,12 @@ class DeepseekVLImageProcessorPil(PilBackend):
             background_color = tuple(int(x * 255) for x in image_mean)
         self.background_color = tuple(background_color)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes each image to 384x384 with bicubic resampling, rescales pixel values by `1/255`, normalizes with the
+        processor's image mean and std, and pads the images, all by default, returning a `BatchFeature`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[DeepseekVLImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

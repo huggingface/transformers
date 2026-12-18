@@ -908,6 +908,12 @@ def pipeline(
         kwargs (`dict[str, Any]`, *optional*):
             Additional keyword arguments passed along to the specific pipeline init (see the documentation for the
             corresponding pipeline class for possible values).
+        video_processor (`str | BaseVideoProcessor`, *optional*):
+            The video processor that will be used by the pipeline to preprocess videos for the model. This can be a
+            model identifier or an actual video processor inheriting from `BaseVideoProcessor`.
+        pipeline_class (`Any`, *optional*):
+            The class of the pipeline to return, allowing customization of the pipeline type beyond the default task-
+            based selection.
 
     Returns:
         [`Pipeline`]: A suitable pipeline for the task.
@@ -924,7 +930,8 @@ def pipeline(
     >>> model = AutoModelForTokenClassification.from_pretrained("dbmdz/bert-large-cased-finetuned-conll03-english")
     >>> tokenizer = AutoTokenizer.from_pretrained("google-bert/bert-base-cased")
     >>> recognizer = pipeline("ner", model=model, tokenizer=tokenizer)
-    ```"""
+    ```
+    """
     if model_kwargs is None:
         model_kwargs = {}
 

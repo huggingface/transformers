@@ -142,7 +142,13 @@ class Glm5NextImageProcessor(TorchvisionBackend):
     min_image_tokens = 16
     max_image_tokens = 8000
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them bicubically so dimensions are multiples of `patch_size * merge_size` with
+        pixel count between `min_image_tokens` (16) and `max_image_tokens` (8000), rescales by `1/255`, normalizes, and
+        patchifies into 14x14 patches, returning `pixel_values` and `image_grid_thw`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Glm5NextImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

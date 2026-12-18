@@ -173,6 +173,13 @@ class ClvpFeatureExtractor(SequenceFeatureExtractor):
                 The value that is used to fill the padding values / vectors.
             max_length (`int`, *optional*):
                 The maximum input length of the inputs.
+            padding (`str | None`, *optional*, defaults to `"max_length"`):
+                The padding strategy to use when padding sequences. The default value is `max_length` which pads
+                sequences to the maximum length.
+
+        Returns:
+            `BatchFeature`: A `BatchFeature` object containing the extracted log-mel spectrogram features and
+            optionally an attention mask.
         """
 
         if sampling_rate is not None:

@@ -82,6 +82,10 @@ class HfQuantizer(ABC):
             The quantization config that defines the quantization parameters of your model that you want to quantize.
         requires_calibration (`bool`):
             Whether the quantization method requires to calibrate the model before using it.
+
+    Args:
+        quantization_config (`QuantizationConfigMixin`):
+            The configuration object defining the quantization parameters for the model.
     """
 
     requires_calibration = False
@@ -106,6 +110,9 @@ class HfQuantizer(ABC):
         Args:
             dtype (`torch.dtype`):
                 The input dtype that is passed in `from_pretrained`
+
+        Returns:
+            `torch.dtype`: The input `dtype` value.
         """
         return dtype
 
@@ -118,6 +125,9 @@ class HfQuantizer(ABC):
         Args:
             device_map (`Union[dict, str]`, *optional*):
                 The device_map that is passed through the `from_pretrained` method.
+
+        Returns:
+            `dict[str, Any] | None`: The device map that was passed in as input.
         """
         return device_map
 
@@ -140,6 +150,22 @@ class HfQuantizer(ABC):
         If that param is not quantized (float type) we use the input `dtype` that comes from the initialized `nn.Module`.
 
         If the quantization method has a `Deserializer` or `Dequantizer` (load function) we return None so it's handled by them.
+
+        Args:
+            converter (`object`):
+                The converter object containing operations that may include deserializers or dequantizers.
+            param (`torch.Tensor`):
+                The tensor parameter being loaded, which may have a custom dtype method or standard floating-point
+                attribute.
+            dtype (`torch.dtype | None`):
+                The input data type provided by the initialized module to cast the checkpoint tensor into.
+            source_key (`str`, *optional*):
+                The checkpoint key of `param`. Unused here; subclasses such as the FP8 quantizer use it to tell
+                unquantized weights apart from scales.
+
+        Returns:
+            `torch.dtype | None`: The input `dtype` if the parameter is floating-point and no deserialization operation
+            is present, otherwise `None`.
         """
         is_float = (
             param.get_dtype().startswith(("F", "BF")) if hasattr(param, "get_dtype") else param.is_floating_point()
@@ -148,12 +174,32 @@ class HfQuantizer(ABC):
         return dtype if is_float and not is_load_input else None
 
     def adjust_max_memory(self, max_memory: dict[str, int | str]) -> dict[str, int | str]:
-        """adjust max_memory argument for infer_auto_device_map() if extra memory is needed for quantization"""
+        """adjust max_memory argument for infer_auto_device_map() if extra memory is needed for quantization
+
+        Args:
+            max_memory (`dict[str, int | str]`):
+                A dictionary mapping device names to their maximum available memory, where values can be integers or
+                strings.
+
+        Returns:
+            `dict[str, int | str]`: The adjusted `max_memory` dictionary that includes any extra memory needed for
+            quantization operations.
+        """
         return max_memory
 
     def param_needs_quantization(self, model: "PreTrainedModel", param_name: str, **kwargs) -> bool:
         """
         Check whether a given param needs to be quantized.
+
+        Args:
+            model (`PreTrainedModel`):
+                The `PreTrainedModel` instance containing the parameters to check.
+            param_name (`str`):
+                The string name of the parameter within the model.
+
+        Returns:
+            `bool`: A boolean value indicating whether the specified parameter needs to be quantized, which is always
+            False in this base implementation.
         """
         return False
 
@@ -168,7 +214,16 @@ class HfQuantizer(ABC):
     def update_parallel_plan(self, model, plan: dict[str, str]):
         """
         Updates in place `model.tp_plan` or `model.ep_plan` (the full plans, merged from the config and all
-        sub-configs) to take into account the quantizer's custom keys like 'inv_scale'"""
+        sub-configs) to take into account the quantizer's custom keys like 'inv_scale'
+
+        Args:
+            model (`Any`):
+                The model instance whose parallel plan is being updated, typically containing `tp_plan` or `ep_plan`
+                attributes.
+            plan (`dict[str, str]`):
+                A dictionary representing the full parallel plan (merged from config and sub-configs) that will be
+                modified in place.
+        """
         from ..distributed.parallel_utils import replace_layer_number_by_wildcard
 
         params = {replace_layer_number_by_wildcard(name) for name, _ in model.named_parameters()}
@@ -177,7 +232,16 @@ class HfQuantizer(ABC):
         plan.update({key: style for key, style in extra.items() if key in params and key not in plan})
 
     def update_attn_implementation(self, config):
-        """Sees the requested `attn_implementation` before the model is built, so a quantizer can default it."""
+        """Sees the requested `attn_implementation` before the model is built, so a quantizer can default it.
+
+        Args:
+            config (`object`):
+                The configuration object containing the requested `attn_implementation` that can be modified by the
+                quantizer.
+
+        Returns:
+            `object`: The potentially modified configuration object.
+        """
         return config
 
     def _process_model_before_weight_loading(self, model, **kwargs):
@@ -194,6 +258,9 @@ class HfQuantizer(ABC):
                 The model to quantize
             kwargs (`dict`, *optional*):
                 The keyword arguments that are passed along `_process_model_before_weight_loading`.
+            dtype (`torch.dtype | None`, *optional*):
+                The target data type for the model parameters, which is used during the conversion process if the model
+                is pre-quantized.
         """
         setattr(model, "is_quantized", True)
         setattr(model, "quantization_method", self.quantization_config.quant_method)
@@ -216,6 +283,10 @@ class HfQuantizer(ABC):
                 The model to quantize
             kwargs (`dict`, *optional*):
                 The keyword arguments that are passed along `_process_model_after_weight_loading`.
+
+        Returns:
+            `Any`: The result returned by calling `_process_model_after_weight_loading` on the model with the provided
+            kwargs.
         """
         model.config.quantization_config = self.quantization_config
 
@@ -229,6 +300,10 @@ class HfQuantizer(ABC):
     def remove_quantization_config(self, model):
         """
         Remove the quantization config from the model.
+
+        Args:
+            model (`PreTrainedModel`):
+                The model instance from which the quantization configuration and related attributes will be removed.
         """
         if hasattr(model, "hf_quantizer"):
             del model.hf_quantizer
@@ -244,6 +319,16 @@ class HfQuantizer(ABC):
         """
         Potentially dequantize the model to retrieve the original model, with some loss in accuracy / performance.
         Note not all quantization schemes support this.
+
+        Args:
+            model (`PreTrainedModel`):
+                The quantized model that will be dequantized.
+            dtype (`torch.dtype | None`, *optional*):
+                The dtype to use for the dequantized model; if None, it defaults to the dtype stored in the model's
+                config.
+
+        Returns:
+            `PreTrainedModel`: The dequantized model with the quantization configuration removed.
         """
         if dtype is None:
             # using the same dtype we used to load the model. If we don't do that, we might have issues with modules we didn't quantize.
@@ -292,7 +377,15 @@ class HfQuantizer(ABC):
         return False
 
     def get_state_dict_and_metadata(self, model):
-        """Get state dict and metadata. Useful when we need to modify a bit the state dict due to quantization"""
+        """Get state dict and metadata. Useful when we need to modify a bit the state dict due to quantization
+
+        Args:
+            model (`PreTrainedModel`):
+                The model instance for which the state dictionary and metadata are being retrieved.
+
+        Returns:
+            `tuple[dict, dict]`: A tuple containing the state dictionary and an empty metadata dictionary.
+        """
         return None, {}
 
     @abstractmethod
@@ -329,6 +422,10 @@ class HfQuantizer(ABC):
         Op classes loading the serialized tensors, e.g. `{"deserialize": Mxfp4Deserialize, "dequantize": Mxfp4Dequantize}`.
         A deserialization builds the params of one module, so it only runs on the general converters. A dequantization
         also runs before the ops of the model's converters, e.g. before a per-expert merge.
+
+        Returns:
+            `dict`: A dictionary mapping operation names to their corresponding class instances, such as
+            deserialization and dequantization operations.
         """
         return {}
 
@@ -348,6 +445,18 @@ class HfQuantizer(ABC):
         decide, e.g. for a merge of `experts.*.gate_proj.weight` into `experts.gate_up_proj`:
         - `experts.gate_up_proj_scale_inv` is a param: a copy merges `experts.*.gate_proj.weight_scale_inv` into it
         - otherwise the converter also collects `experts.*.gate_proj.weight_scale_inv`, the dequantize op runs first
+
+        Args:
+            weight_conversions (`list`):
+                A list of converter objects that define how weights are loaded from the checkpoint, which will be
+                modified to include necessary dequantization steps or additional source patterns.
+            model (`PreTrainedModel`):
+                The pre-trained model instance whose parameters are inspected to determine if companion parameters need
+                to be merged into existing converters or handled separately.
+
+        Returns:
+            `list`: An updated list of converter objects that includes modifications for serialized name handling and
+            dequantization logic.
         """
         from ..core_model_loading import WeightConverter
 

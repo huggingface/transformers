@@ -232,6 +232,14 @@ class GlmOcrVisionPatchMerger(Glm4vVisionPatchMerger):
 
 
 class GlmOcrVisionModel(Glm4vVisionModel):
+    """
+    GlmOcrVisionModel is a model class for the GLM-Ocr vision architecture.
+
+    Args:
+        config (`GlmOcrVisionConfig`):
+            The configuration object that defines the model's hyperparameters and dimensions.
+    """
+
     def __init__(self, config: GlmOcrVisionConfig) -> None:
         super().__init__(config)
         del self.embeddings
@@ -298,6 +306,15 @@ class GlmOcrModel(Glm4vModel):
 
 
 class GlmOcrForConditionalGeneration(Glm4vForConditionalGeneration):
+    """
+    GlmOcrForConditionalGeneration is a model for conditional generation using the GLM OCR architecture.
+
+    Args:
+        config (`GlmOcrConfig`):
+            A `GlmOcrConfig` instance that provides the configuration parameters for the model, including hidden size
+            and vocabulary size.
+    """
+
     pass
 
 

@@ -268,6 +268,14 @@ class UltrabertForTokenClassification(ModernBertForTokenClassification):
 
 
 class UltrabertForQuestionAnswering(GenericForQuestionAnswering, UltrabertPreTrainedModel):
+    """
+    UltrabertForQuestionAnswering is a model class for question answering tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use in combination with the model.
+    """
+
     pass
 
 

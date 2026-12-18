@@ -94,6 +94,15 @@ class Cosmos3OmniPreTrainedModel(Qwen3VLPreTrainedModel):
 
 
 class Cosmos3OmniForConditionalGeneration(Qwen3VLForConditionalGeneration):
+    """
+    Cosmos3OmniForConditionalGeneration is a model for conditional generation that supports multimodal inputs including
+    images and videos.
+
+    Args:
+        config (`Cosmos3OmniConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     pass
 
 

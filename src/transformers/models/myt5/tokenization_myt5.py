@@ -364,6 +364,18 @@ class MyT5Tokenizer(PreTrainedTokenizer):
         return string
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
+        """
+        Save the tokenizer's vocabulary to a directory or file path.
+
+        Args:
+            save_directory (`str`):
+                The directory where the vocabulary will be saved, or the filename if it is not a directory.
+            filename_prefix (`str`, *optional*):
+                An optional prefix to add before the vocabulary filename.
+
+        Returns:
+            `tuple[str]`: A tuple containing the path to the saved vocabulary file.
+        """
         if os.path.isdir(save_directory):
             vocab_file = os.path.join(
                 save_directory, (filename_prefix + "-" if filename_prefix else "") + VOCAB_FILES_NAMES["vocab_file"]

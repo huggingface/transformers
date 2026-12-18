@@ -734,6 +734,10 @@ class AutoTokenizer:
                 `bos_token`, `eos_token`, `unk_token`, `sep_token`, `pad_token`, `cls_token`, `mask_token`,
                 `additional_special_tokens`. See parameters in the `__init__()` for more details.
 
+        Returns:
+            `TokenizersBackend | SentencePieceBackend`: An instantiated tokenizer class (either TokenizersBackend or
+            SentencePieceBackend) loaded from the specified pretrained model vocabulary.
+
         Examples:
 
         ```python
@@ -750,7 +754,8 @@ class AutoTokenizer:
 
         >>> # Download vocabulary from huggingface.co and define model-specific arguments
         >>> tokenizer = AutoTokenizer.from_pretrained("FacebookAI/roberta-base", add_prefix_space=True)
-        ```"""
+        ```
+        """
         config = kwargs.pop("config", None)
         kwargs["_from_auto"] = True
 
@@ -1057,6 +1062,9 @@ class AutoTokenizer:
             tokenizer_class: The tokenizer class to register (V5 - preferred parameter).
             slow_tokenizer_class: (Deprecated) The slow tokenizer to register.
             fast_tokenizer_class: (Deprecated) The fast tokenizer to register.
+            exist_ok (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to allow overwriting an existing registration if the config class is
+                already mapped.
         """
         if tokenizer_class is None:
             # Legacy: prefer fast over slow

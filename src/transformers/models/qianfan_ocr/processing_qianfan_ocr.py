@@ -69,7 +69,12 @@ class QianfanOCRProcessor(ProcessorMixin):
     def image_token_ids(self) -> list[int]:
         return [self.image_token_id, self.start_image_token_id, self.end_image_token_id]
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes `images` with the image processor into `pixel_values`, inserts the resulting image placeholders into
+        `text`, tokenizes it into `input_ids` and `attention_mask`, and returns everything in a `BatchFeature`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

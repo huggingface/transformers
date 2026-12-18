@@ -524,6 +524,14 @@ class Exaone4_5_PreTrainedModel(PreTrainedModel):
 
 
 class Exaone4_5_VisionModel(Exaone4_5_PreTrainedModel):
+    """
+    Exaone4_5_VisionModel is a model class for the Exaone 4.5 Vision architecture.
+
+    Args:
+        config (`Exaone4_5_VisionConfig`):
+            The configuration object that defines the model's parameters.
+    """
+
     config: Exaone4_5_VisionConfig
     _no_split_modules = ["Exaone4_5_VisionBlock"]
     _input_embed_layer = "patch_embed"
@@ -568,6 +576,10 @@ class Exaone4_5_VisionModel(Exaone4_5_PreTrainedModel):
         self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
     ) -> tuple | BaseModelOutputWithPooling:
         """
+        Call this function to process vision inputs through the Qwen2.5 Vision Transformer model, applying patch
+        embedding, rotary embeddings, and transformer blocks with windowed attention before returning a
+        BaseModelOutputWithPooling object containing the final hidden states and pooled output.
+
         Args:
             hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
                 The final hidden states of the model.
@@ -804,7 +816,7 @@ class Exaone4_5_ForConditionalGeneration(Exaone4_5_PreTrainedModel, GenerationMi
 
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
 
     input_modalities = ("image", "video", "text")

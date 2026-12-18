@@ -83,7 +83,13 @@ class MobileViTImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[MobileVitImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images and any segmentation maps to a shortest edge of 224 with bicubic interpolation, center crops
+        them to 256x256, rescales image pixels by `1/255`, and flips the channel order to BGR, returning a
+        `BatchFeature` of pixel values and segmentation maps.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

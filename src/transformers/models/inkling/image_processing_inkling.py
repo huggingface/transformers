@@ -130,7 +130,12 @@ class InklingImageProcessor(TorchvisionBackend):
             resample=resample,
         )
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, rescales pixel values by `1/255`, and normalizes them with the default image mean and
+        standard deviation, returning a `BatchFeature` of the processed images.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

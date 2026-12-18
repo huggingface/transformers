@@ -73,7 +73,12 @@ class Kosmos2_5ImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[Kosmos2_5ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB and normalizes them, skipping rescaling by default, and returns the resulting pixel
+        values in a `BatchFeature`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Kosmos2_5ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

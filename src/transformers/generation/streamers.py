@@ -80,6 +80,11 @@ class TextStreamer(BaseStreamer):
     def put(self, value):
         """
         Receives tokens, decodes them, and prints them to stdout as soon as they are decoded.
+
+        Args:
+            value (`torch.Tensor`):
+                A tensor containing the new token IDs to be decoded and printed. If the batch size is greater than 1, a
+                ValueError is raised; otherwise, only the first sequence in the batch is processed.
         """
         if len(value.shape) > 1 and value.shape[0] > 1:
             raise ValueError("TextStreamer only supports batch size 1")
@@ -133,7 +138,15 @@ class TextStreamer(BaseStreamer):
         self.on_finalized_text(printable_text, stream_end=True)
 
     def on_finalized_text(self, text: str, stream_end: bool = False):
-        """Prints the new text to stdout. If the stream is ending, also prints a newline."""
+        """Prints the new text to stdout. If the stream is ending, also prints a newline.
+
+        Args:
+            text (`str`):
+                The string of text to be printed to stdout.
+            stream_end (`bool`, *optional*, defaults to `False`):
+                A boolean indicating whether the current stream is ending; if true, a newline is appended after
+                printing the text.
+        """
         print(text, flush=True, end="" if not stream_end else None)
 
     def _is_chinese_char(self, cp):
@@ -214,7 +227,15 @@ class TextIteratorStreamer(TextStreamer):
         self.timeout = timeout
 
     def on_finalized_text(self, text: str, stream_end: bool = False):
-        """Put the new text in the queue. If the stream is ending, also put a stop signal in the queue."""
+        """Put the new text in the queue. If the stream is ending, also put a stop signal in the queue.
+
+        Args:
+            text (`str`):
+                The string of text that has been finalized and is ready to be added to the queue.
+            stream_end (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether the stream is ending; if true, a stop signal is also placed in the
+                queue.
+        """
         self.text_queue.put(text, timeout=self.timeout)
         if stream_end:
             self.text_queue.put(self.stop_signal, timeout=self.timeout)
@@ -291,7 +312,15 @@ class AsyncTextIteratorStreamer(TextStreamer):
         self.loop = asyncio.get_running_loop()
 
     def on_finalized_text(self, text: str, stream_end: bool = False):
-        """Put the new text in the queue. If the stream is ending, also put a stop signal in the queue."""
+        """Put the new text in the queue. If the stream is ending, also put a stop signal in the queue.
+
+        Args:
+            text (`str`):
+                The string of text that has been finalized and is ready to be added to the queue.
+            stream_end (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether the current stream generation is complete, which triggers the
+                addition of a stop signal to the queue.
+        """
         self.loop.call_soon_threadsafe(self.text_queue.put_nowait, text)
         if stream_end:
             self.loop.call_soon_threadsafe(self.text_queue.put_nowait, self.stop_signal)
@@ -374,6 +403,10 @@ class TextDiffusionStreamer(TextStreamer):
         """
         Receives the full sequence of draft tokens, decodes them, and prints them in yellow.
         Overwrites previous draft.
+
+        Args:
+            value (`Any`):
+                The full sequence of draft tokens to be decoded and printed as an intermediate output.
         """
         self._clear_draft()
 
@@ -393,7 +426,12 @@ class TextDiffusionStreamer(TextStreamer):
             time.sleep(self.sleep_time)
 
     def put(self, value):
-        """Receives confirmed tokens, clears draft, and prints them permanently."""
+        """Receives confirmed tokens, clears draft, and prints them permanently.
+
+        Args:
+            value (`Tensor`):
+                The confirmed token values to be printed as the final output after clearing any previous drafts.
+        """
         self._clear_draft()
         super().put(value)
 

@@ -32,6 +32,37 @@ logger = logging.get_logger(__name__)
 
 
 class Phi4MultimodalFeatureExtractor(SequenceFeatureExtractor):
+    """
+    Phi4MultimodalFeatureExtractor is a feature extractor class for processing audio inputs into mel-scaled spectrogram
+    features.
+
+    Args:
+        feature_size (`int`, *optional*, defaults to 80):
+            The number of Mel frequency bins to use for the feature extraction.
+        sampling_rate (`int`, *optional*, defaults to 16000):
+            The sampling rate at which the input audio was recorded, used to configure the STFT parameters.
+        hop_length (`int`, *optional*, defaults to 160):
+            The number of samples between adjacent analysis frames in the Short-Time Fourier Transform.
+        n_fft (`int`, *optional*, defaults to 512):
+            The size of the FFT window used for computing the spectrogram.
+        win_length (`int`, *optional*, defaults to 400):
+            The length of the window applied to each frame before performing the FFT.
+        preemphasis (`float`, *optional*, defaults to 0.97):
+            The coefficient for the first-order pre-emphasis filter applied to the waveform to boost high frequencies.
+        padding_value (`float`, *optional*, defaults to 0.0):
+            The value used to pad audio sequences when they are shorter than the maximum length.
+        audio_compression_rate (`int`, *optional*, defaults to 8):
+            A factor used to downsample the number of output frames based on the original audio length.
+        audio_downsample_rate (`int`, *optional*, defaults to 1):
+            A parameter controlling the downsampling rate of the audio features.
+        audio_feat_stride (`int`, *optional*, defaults to 1):
+            The stride used when calculating the effective length of the extracted audio features.
+        mel_min_frequency (`float`, *optional*, defaults to 0):
+            The minimum frequency (in Hz) for the lower bound of the Mel filter bank.
+        mel_max_frequency (`float`, *optional*, defaults to 7690):
+            The maximum frequency (in Hz) for the upper bound of the Mel filter bank.
+    """
+
     model_input_names = ["audio_input_features", "audio_embed_sizes", "audio_attention_mask"]
 
     def __init__(

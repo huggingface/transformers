@@ -738,6 +738,16 @@ class DiffusionGemmaPreTrainedModel(T5Gemma2PreTrainedModel):
 
 
 class DiffusionGemmaEncoderTextModel(DiffusionGemmaPreTrainedModel):
+    """
+    DiffusionGemmaEncoderTextModel is a model class that implements the encoder-only text processing component of the
+    DiffusionGemma architecture.
+
+    Args:
+        config (`DiffusionGemmaTextConfig`):
+            The configuration object containing all necessary parameters to initialize the model, such as vocabulary
+            size and hidden dimensions.
+    """
+
     config: DiffusionGemmaTextConfig
     input_modalities = ("text",)
     _can_record_outputs = {

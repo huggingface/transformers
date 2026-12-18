@@ -1138,6 +1138,14 @@ class Cosmos3EdgeModel(Cosmos3EdgePreTrainedModel):
 
 @auto_docstring
 class Cosmos3EdgeForConditionalGeneration(Cosmos3EdgePreTrainedModel, GenerationMixin):
+    """
+    A model for conditional generation using the Cosmos3Edge architecture.
+
+    Args:
+        config (`Cosmos3EdgeConfig`):
+            An instance of Cosmos3EdgeConfig containing the model configuration.
+    """
+
     _tied_weights_keys = {}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     config: Cosmos3EdgeConfig

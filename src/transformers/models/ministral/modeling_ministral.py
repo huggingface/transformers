@@ -485,14 +485,35 @@ class MinistralForCausalLM(MinistralPreTrainedModel, GenerationMixin):
 
 
 class MinistralForSequenceClassification(GenericForSequenceClassification, MinistralPreTrainedModel):
-    pass
+    """
+    MinistralForSequenceClassification is a model class for sequence classification tasks using the Ministral
+    architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's parameters and architecture details.
+    """
 
 
 class MinistralForTokenClassification(GenericForTokenClassification, MinistralPreTrainedModel):
-    pass
+    """
+    MinistralForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object to use in combination with the model.
+    """
 
 
 class MinistralForQuestionAnswering(GenericForQuestionAnswering, MinistralPreTrainedModel):
+    """
+    A model for question answering using the Ministral architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object that defines the model's parameters and behavior.
+    """
+
     base_model_prefix = "transformer"  # For BC, where `transformer` was used instead of `model`
 
 

@@ -429,6 +429,15 @@ class PPFormulaNetVisionNeck(nn.Module):
 
 
 class PPFormulaNetVisionModel(PPFormulaNetPreTrainedModel):
+    """
+    PPFormulaNetVisionModel is a model class for processing image inputs using the PPFormulaNet architecture.
+
+    Args:
+        config (`PPFormulaNetVisionConfig`):
+            A configuration object of type `PPFormulaNetVisionConfig` that defines the model's hyperparameters and
+            structure.
+    """
+
     config: PPFormulaNetVisionConfig
     _can_record_outputs = {"hidden_states": PPFormulaNetVisionLayer, "attentions": PPFormulaNetVisionAttention}
     input_modalities = ("image",)
@@ -962,6 +971,14 @@ def shift_tokens_right(input_ids: torch.Tensor, pad_token_id: int):
 
 
 class PPFormulaNetModel(PPFormulaNetPreTrainedModel):
+    """
+    PPFormulaNetModel is the model class for PPFormulaNet.
+
+    Args:
+        config (`PPFormulaNetConfig`):
+            The configuration object that defines the model architecture and hyperparameters.
+    """
+
     def __init__(self, config: PPFormulaNetConfig):
         super().__init__(config)
 

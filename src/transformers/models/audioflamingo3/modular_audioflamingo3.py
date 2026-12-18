@@ -89,6 +89,9 @@ class AudioFlamingo3Encoder(Qwen2AudioEncoder):
         **kwargs,
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
+        Call this function to run the AudioFlamingo3 encoder on input audio features, applying convolutional layers, a
+        transformer stack, and average pooling to produce pooled hidden states.
+
         Args:
             input_features (`torch.Tensor` of shape `(batch_size, feature_size, sequence_length)`):
                 Log-Mel features extracted from raw audio. Use the processor/feature extractor to compute and pad
@@ -98,6 +101,10 @@ class AudioFlamingo3Encoder(Qwen2AudioEncoder):
 
                 - 1 for tokens that are **not masked**,
                 - 0 for tokens that are **masked**.
+
+        Returns:
+            `tuple | BaseModelOutputWithPooling`: A `BaseModelOutputWithPooling` object containing the final pooled
+            hidden states.
         """
 
         seq_len = (input_features.shape[-1] - 1) // 2 + 1  # After conv2 downsampling
@@ -261,6 +268,18 @@ class AudioFlamingo3ForConditionalGeneration(VoxtralForConditionalGeneration):
         self.post_init()
 
     def get_audio_features(self, input_features, input_features_mask, **kwargs):
+        """
+        Get the audio features from the Whisper encoder.
+
+        Args:
+            input_features (`torch.Tensor`):
+                The input audio features to process.
+            input_features_mask (`torch.Tensor`):
+                A mask to avoid performing attention on padding feature indices.
+
+        Returns:
+            `torch.Tensor`: The extracted audio features.
+        """
         return self.model.get_audio_features(input_features, input_features_mask, **kwargs)
 
     @can_return_tuple

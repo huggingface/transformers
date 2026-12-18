@@ -311,6 +311,15 @@ class PPFormulaNetMultiModalProjector(nn.Module):
 
 
 class PPFormulaNetVisionModel(SLANeXtVisionEncoder):
+    """
+    PPFormulaNetVisionModel is a model class for processing image inputs using the PPFormulaNet architecture.
+
+    Args:
+        config (`PPFormulaNetVisionConfig`):
+            A configuration object of type `PPFormulaNetVisionConfig` that defines the model's hyperparameters and
+            structure.
+    """
+
     config: PPFormulaNetVisionConfig
 
     def __init__(self, config: PPFormulaNetVisionConfig):
@@ -348,6 +357,14 @@ class PPFormulaNetTextModel(MBartDecoder):
 
 
 class PPFormulaNetModel(PPFormulaNetPreTrainedModel):
+    """
+    PPFormulaNetModel is the model class for PPFormulaNet.
+
+    Args:
+        config (`PPFormulaNetConfig`):
+            The configuration object that defines the model architecture and hyperparameters.
+    """
+
     def __init__(self, config: PPFormulaNetConfig):
         super().__init__(config)
 

@@ -646,6 +646,29 @@ class MiniMaxModel(MiniMaxPreTrainedModel):
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MoeModelOutputWithPast:
+        """
+        Call this function to run the MiniMax model forward pass on input data.
+
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                The sequence of token IDs to be processed, which must be provided if inputs_embeds is not specified.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional tensor indicating which tokens are valid for attention calculations.
+            position_ids (`torch.LongTensor`, *optional*):
+                An optional tensor specifying the position indices for each token in the sequence.
+            cache (`MiniMaxCache`, *optional*):
+                An optional cache object used to store key and value states for efficient inference with past
+                sequences.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Optional pre-computed embeddings for the input tokens; exactly one of input_ids or inputs_embeds must
+                be provided.
+            use_cache (`bool`, *optional*):
+                A boolean flag indicating whether to use the cache mechanism during the forward pass.
+
+        Returns:
+            `tuple | MoeModelOutputWithPast`: A MoeModelOutputWithPast object containing the final hidden states and
+            the cache object.
+        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -868,15 +891,33 @@ class MiniMaxForCausalLM(MiniMaxPreTrainedModel, GenerationMixin):
 
 
 class MiniMaxForSequenceClassification(GenericForSequenceClassification, MiniMaxPreTrainedModel):
-    pass
+    """
+    MiniMaxForSequenceClassification is a model class for sequence classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing the model parameters and settings.
+    """
 
 
 class MiniMaxForTokenClassification(GenericForTokenClassification, MiniMaxPreTrainedModel):
-    pass
+    """
+    MiniMaxForTokenClassification is a model class for token classification tasks.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 class MiniMaxForQuestionAnswering(GenericForQuestionAnswering, MiniMaxPreTrainedModel):
-    pass
+    """
+    A model class for question answering using the MiniMax architecture.
+
+    Args:
+        config (`MiniMaxConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
 
 
 __all__ = [

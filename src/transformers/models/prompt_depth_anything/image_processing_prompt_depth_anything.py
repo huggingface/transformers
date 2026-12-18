@@ -122,7 +122,13 @@ class PromptDepthAnythingImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[PromptDepthAnythingImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes images to 384x384 with bicubic interpolation, rescales by `1/255`, and normalizes with mean and
+        standard deviation 0.5, returning them as `pixel_values`; any `prompt_depth` is left at its original size,
+        scaled to meters by `0.001`, and returned as `prompt_depth`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

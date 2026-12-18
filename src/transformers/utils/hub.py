@@ -862,6 +862,9 @@ class PushToHubMixin:
             tags (`list[str]`, *optional*):
                 List of tags to push on the Hub.
 
+        Returns:
+            `str`: The ID of the repository where the object was pushed.
+
         Examples:
 
         ```python

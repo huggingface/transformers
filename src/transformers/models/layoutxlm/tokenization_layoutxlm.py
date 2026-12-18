@@ -453,6 +453,8 @@ class LayoutXLMTokenizer(TokenizersBackend):
                 Word-level bounding boxes. Each bounding box should be normalized to be on a 0-1000 scale.
             word_labels (`list[int]`, `list[list[int]]`, *optional*):
                 Word-level integer labels (for token classification tasks such as FUNSD, CORD).
+            padding_side (`str`, *optional*):
+                The side on which to pad. If set to `None`, it defaults to the tokenizer's configured padding side.
         """
 
         # Input type checking for clearer error

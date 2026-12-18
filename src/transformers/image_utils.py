@@ -669,6 +669,10 @@ class ImageFeatureExtractionMixin:
             rescale (`bool`, *optional*):
                 Whether or not to apply the scaling factor (to make pixel values integers between 0 and 255). Will
                 default to `True` if the image type is a floating type, `False` otherwise.
+
+        Returns:
+            `PIL.Image.Image`: A `PIL.Image.Image` object if the input was converted from a numpy array or tensor, or
+            the original input if it was already a `PIL.Image.Image`.
         """
         self._ensure_format_supported(image)
 
@@ -695,6 +699,10 @@ class ImageFeatureExtractionMixin:
         Args:
             image (`PIL.Image.Image`):
                 The image to convert.
+
+        Returns:
+            `PIL.Image.Image`: The converted image in RGB format if the input was a PIL Image, otherwise the original
+            input unchanged.
         """
         self._ensure_format_supported(image)
         if not isinstance(image, PIL.Image.Image):
@@ -705,6 +713,15 @@ class ImageFeatureExtractionMixin:
     def rescale(self, image: np.ndarray, scale: float | int) -> np.ndarray:
         """
         Rescale a numpy image by scale amount
+
+        Args:
+            image (`np.ndarray`):
+                The input numpy array representing the image to be rescaled.
+            scale (`float | int`):
+                A float or integer value used as the multiplication factor for rescaling the image.
+
+        Returns:
+            `np.ndarray`: A numpy array containing the rescaled image values.
         """
         self._ensure_format_supported(image)
         return image * scale
@@ -722,6 +739,9 @@ class ImageFeatureExtractionMixin:
                 default to `True` if the image is a PIL Image or an array/tensor of integers, `False` otherwise.
             channel_first (`bool`, *optional*, defaults to `True`):
                 Whether or not to permute the dimensions of the image to put the channel dimension first.
+
+        Returns:
+            `np.ndarray`: A NumPy array containing the converted image data.
         """
         self._ensure_format_supported(image)
 
@@ -748,6 +768,10 @@ class ImageFeatureExtractionMixin:
         Args:
             image (`PIL.Image.Image` or `np.ndarray` or `torch.Tensor`):
                 The image to expand.
+
+        Returns:
+            `PIL.Image.Image` or `np.ndarray` or `torch.Tensor`: The expanded image with an additional leading
+            dimension.
         """
         self._ensure_format_supported(image)
 
@@ -776,6 +800,10 @@ class ImageFeatureExtractionMixin:
             rescale (`bool`, *optional*, defaults to `False`):
                 Whether or not to rescale the image to be between 0 and 1. If a PIL image is provided, scaling will
                 happen automatically.
+
+        Returns:
+            `np.ndarray or torch.Tensor`: The normalized image as a NumPy array or PyTorch tensor, depending on the
+            input type.
         """
         self._ensure_format_supported(image)
 
@@ -964,6 +992,9 @@ class ImageFeatureExtractionMixin:
             image (`PIL.Image.Image` or `np.ndarray` or `torch.Tensor`):
                 The image whose color channels to flip. If `np.ndarray` or `torch.Tensor`, the channel dimension should
                 be first.
+
+        Returns:
+            `PIL.Image.Image` or `np.ndarray` or `torch.Tensor`: The image with its channel order flipped.
         """
         self._ensure_format_supported(image)
 
@@ -981,6 +1012,19 @@ class ImageFeatureExtractionMixin:
             image (`PIL.Image.Image` or `np.ndarray` or `torch.Tensor`):
                 The image to rotate. If `np.ndarray` or `torch.Tensor`, will be converted to `PIL.Image.Image` before
                 rotating.
+            angle (`float`):
+                The number of degrees to rotate the image counter-clockwise.
+            resample (`int`, *optional*):
+                The filter to use for resampling during rotation, defaulting to `PIL.Image.NEAREST` if not provided.
+            expand (`bool | int`, *optional*, defaults to 0):
+                A boolean or integer indicating whether to expand the canvas to fit the rotated image and how much
+                padding to add.
+            center (`tuple[int, int]`, *optional*):
+                The coordinates (x, y) of the center point around which to rotate the image.
+            translate (`tuple[int, int]`, *optional*):
+                Optional translation values (dx, dy) to apply after rotation.
+            fillcolor (`int`, *optional*):
+                The color used to fill the expanded area if `expand` is enabled.
 
         Returns:
             image: A rotated `PIL.Image.Image`.

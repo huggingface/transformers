@@ -28,7 +28,13 @@ class TrOCRProcessor(ProcessorMixin):
     def __init__(self, image_processor=None, tokenizer=None, **kwargs):
         super().__init__(image_processor, tokenizer)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Runs the images through the image processor and the text through the tokenizer; when both are given, the
+        tokenized `input_ids` are stored under `labels` in the image features, otherwise only the output for the
+        provided modality is returned.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

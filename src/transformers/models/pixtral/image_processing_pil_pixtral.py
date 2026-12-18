@@ -123,7 +123,13 @@ class PixtralImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[PixtralImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them so the longest edge is 1024 using bicubic interpolation, rescales pixel
+        values by `1/255`, normalizes with the given `image_mean` and `image_std`, and pads each image so its height
+        and width are multiples of the 16x16 `patch_size`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[PixtralImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

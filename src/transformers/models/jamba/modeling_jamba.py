@@ -1194,6 +1194,14 @@ class JambaForCausalLM(JambaPreTrainedModel, GenerationMixin):
 
 
 class JambaForSequenceClassification(GenericForSequenceClassification, JambaPreTrainedModel):
+    """
+    A model for sequence classification tasks using the Jamba architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

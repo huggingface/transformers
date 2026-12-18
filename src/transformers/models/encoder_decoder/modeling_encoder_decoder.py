@@ -223,6 +223,9 @@ class EncoderDecoderModel(PreTrainedModel, GenerationMixin):
 
                 Behaves differently depending on whether a `config` is provided or automatically loaded.
 
+        Returns:
+            `PreTrainedModel`: An instance of PreTrainedModel with the initialized encoder and decoder.
+
         Example:
 
         ```python
@@ -234,7 +237,8 @@ class EncoderDecoderModel(PreTrainedModel, GenerationMixin):
         >>> model.save_pretrained("./bert2bert")
         >>> # load fine-tuned model
         >>> model = EncoderDecoderModel.from_pretrained("./bert2bert")
-        ```"""
+        ```
+        """
 
         kwargs_encoder = {
             argument[len("encoder_") :]: value for argument, value in kwargs.items() if argument.startswith("encoder_")

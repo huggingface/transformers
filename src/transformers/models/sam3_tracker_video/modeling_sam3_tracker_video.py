@@ -181,7 +181,15 @@ class Sam3TrackerVideoInferenceSession:
 
     # Object management
     def obj_id_to_idx(self, obj_id: int) -> int:
-        """Map object ID to index, creating new entry if needed."""
+        """Map object ID to index, creating new entry if needed.
+
+        Args:
+            obj_id (`int`):
+                The unique identifier for an object in the video session.
+
+        Returns:
+            `int`: The integer index corresponding to the provided object ID.
+        """
         obj_idx = self._obj_id_to_idx.get(obj_id, None)
         if obj_idx is not None:
             return obj_idx
@@ -203,16 +211,39 @@ class Sam3TrackerVideoInferenceSession:
 
     # Video Inference specific functions
     def obj_idx_to_id(self, obj_idx: int) -> int:
-        """Map model-side object index to client-side object id."""
+        """Map model-side object index to client-side object id.
+
+        Args:
+            obj_idx (`int`):
+                The model-side index of the object to look up.
+
+        Returns:
+            `int`: The client-side object ID associated with the provided index, or raises a KeyError if the index is
+            not found.
+        """
         return self._obj_idx_to_id[obj_idx]
 
     def get_obj_num(self) -> int:
-        """Get the total number of unique object ids received so far in this session."""
+        """Get the total number of unique object ids received so far in this session.
+
+        Returns:
+            `int`: The total number of unique object IDs received so far in this session.
+        """
         return len(self._obj_idx_to_id)
 
     # Input management with device handling
     def add_point_inputs(self, obj_idx: int, frame_idx: int, inputs: dict):
-        """Add point inputs with automatic device placement."""
+        """Add point inputs with automatic device placement.
+
+        Args:
+            obj_idx (`int`):
+                The index of the object to add inputs for.
+            frame_idx (`int`):
+                The index of the frame to add inputs for.
+            inputs (`dict`):
+                A dictionary containing the point inputs, where tensor values are automatically moved to the inference
+                device.
+        """
         device_inputs = {}
         for key, value in inputs.items():
             if isinstance(value, torch.Tensor):
@@ -222,17 +253,40 @@ class Sam3TrackerVideoInferenceSession:
         self.point_inputs_per_obj[obj_idx][frame_idx] = device_inputs
 
     def remove_point_inputs(self, obj_idx: int, frame_idx: int):
-        """Remove point inputs."""
+        """Remove point inputs.
+
+        Args:
+            obj_idx (`int`):
+                The index of the object whose point inputs should be removed.
+            frame_idx (`int`):
+                The frame index of the point inputs to remove.
+        """
         self.point_inputs_per_obj[obj_idx].pop(frame_idx, None)
 
     def add_mask_inputs(self, obj_idx: int, frame_idx: int, inputs: torch.Tensor):
-        """Add mask inputs with automatic device placement."""
+        """Add mask inputs with automatic device placement.
+
+        Args:
+            obj_idx (`int`):
+                The index of the object to add the mask inputs for.
+            frame_idx (`int`):
+                The index of the frame to add the mask inputs for.
+            inputs (`torch.Tensor`):
+                The tensor containing the mask inputs to be added.
+        """
         self.mask_inputs_per_obj[obj_idx][frame_idx] = inputs.to(
             self.inference_device, dtype=self.dtype, non_blocking=True
         )
 
     def remove_mask_inputs(self, obj_idx: int, frame_idx: int):
-        """Remove mask inputs."""
+        """Remove mask inputs.
+
+        Args:
+            obj_idx (`int`):
+                The index of the object whose mask inputs are to be removed.
+            frame_idx (`int`):
+                The index of the frame from which the mask inputs are to be removed.
+        """
         self.mask_inputs_per_obj[obj_idx].pop(frame_idx, None)
 
     # Output management with smart device placement
@@ -288,6 +342,10 @@ class Sam3TrackerVideoInferenceSession:
             frame_idx (int): The index of the frame.
             output_key (str): The key of the output.
             is_conditioning_frame (bool): Whether the output is for a conditioning frame.
+
+        Returns:
+            `Optional[Union[torch.Tensor, Any]]`: The requested output value, which is either `None` if not found or a
+            tensor moved to the inference device.
         """
         storage_key = "cond_frame_outputs" if is_conditioning_frame else "non_cond_frame_outputs"
         out = self.output_dict_per_obj[obj_idx][storage_key].get(frame_idx, None)
@@ -301,7 +359,19 @@ class Sam3TrackerVideoInferenceSession:
 
     # Video frame management
     def add_new_frame(self, pixel_values: torch.Tensor, frame_idx: int | None = None) -> int:
-        """Add new frame with automatic device placement."""
+        """Add new frame with automatic device placement.
+
+        Args:
+            pixel_values (`torch.Tensor`):
+                The pixel values of the new frame as a tensor, which are moved to the video storage device and
+                converted to the specified dtype before being stored.
+            frame_idx (`int`, *optional*):
+                The index of the frame to add; if not provided, it defaults to the current number of processed frames
+                or zero if no frames exist yet.
+
+        Returns:
+            `int`: The integer index of the added frame.
+        """
         pixel_values = pixel_values.to(self.video_storage_device, dtype=self.dtype, non_blocking=True)
         if pixel_values.dim() == 4:
             pixel_values = pixel_values.squeeze(0)

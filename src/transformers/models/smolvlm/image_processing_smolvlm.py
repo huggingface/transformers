@@ -207,7 +207,13 @@ class SmolVLMImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[SmolVLMImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them so the longest edge is 1456, splits each into 364x364 patches plus the
+        whole image resized to 364x364, rescales by `1/255`, normalizes with mean and std 0.5, and pads the batch to a
+        common size and patch count, all by default.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[SmolVLMImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

@@ -97,7 +97,13 @@ class SamImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[SamImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images and any segmentation maps to RGB, resizes so the longest edge is 1024 using bilinear
+        interpolation, rescales by `1/255`, normalizes with ImageNet mean and standard deviation, and pads to
+        1024x1024.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

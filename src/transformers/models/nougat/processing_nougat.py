@@ -31,6 +31,12 @@ class NougatProcessor(ProcessorMixin):
 
     @auto_docstring
     def __call__(self, images=None, text=None, **kwargs):
+        r"""
+        images (`Any`, *optional*):
+            An optional list of image tensors or paths to be processed by the underlying image processor.
+        text (`Any`, *optional*):
+            An optional string containing the text input to be tokenized.
+        """
         model_inputs = super().__call__(images=images, text=text, **kwargs)
         if text is not None and images is not None:
             model_inputs["labels"] = model_inputs.pop("input_ids")
@@ -41,6 +47,9 @@ class NougatProcessor(ProcessorMixin):
         """
         This method forwards all its arguments to NougatTokenizer's [`~PreTrainedTokenizer.post_process_generation`].
         Please refer to the docstring of this method for more information.
+
+        Returns:
+            `Any`: The value returned by the underlying tokenizer's `post_process_generation` method.
         """
         return self.tokenizer.post_process_generation(*args, **kwargs)
 

@@ -36,6 +36,15 @@ def get_docstring_indentation_level(func):
 
 
 def add_start_docstrings(*docstr):
+    """
+    Use this function to create a decorator that prepends provided documentation strings to the docstring of a target
+    function.
+
+    Returns:
+        `function`: A decorator function that modifies the docstring of the decorated function by adding the provided
+        text at the beginning.
+    """
+
     def docstring_decorator(fn):
         fn.__doc__ = "".join(docstr) + (fn.__doc__ if fn.__doc__ is not None else "")
         return fn
@@ -44,6 +53,14 @@ def add_start_docstrings(*docstr):
 
 
 def add_start_docstrings_to_model_forward(*docstr):
+    """
+    Apply a docstring decorator to a function that adds standard documentation for model forward methods.
+
+    Returns:
+        `function`: A decorator function that modifies the target function's docstring by prepending an introduction
+        and processing provided documentation strings.
+    """
+
     def docstring_decorator(fn):
         class_name = f"[`{fn.__qualname__.split('.')[0]}`]"
         intro = rf"""    The {class_name} forward method, overrides the `__call__` special method.
@@ -80,6 +97,13 @@ def add_start_docstrings_to_model_forward(*docstr):
 
 
 def add_end_docstrings(*docstr):
+    """
+    Use this decorator to append documentation strings to the end of a function's docstring.
+
+    Returns:
+        `a callable`: A decorator that appends the provided documentation strings to the target function's docstring.
+    """
+
     def docstring_decorator(fn):
         fn.__doc__ = (fn.__doc__ if fn.__doc__ is not None else "") + "".join(docstr)
         return fn
@@ -982,6 +1006,43 @@ def add_code_sample_docstrings(
     real_checkpoint=None,
     revision=None,
 ):
+    """
+    Decorates a function with code sample docstrings tailored to the model class and modality.
+
+    Args:
+        processor_class (`str or None`, *optional*):
+            The processor class used in the code sample, which is inserted into the documentation template.
+        checkpoint (`str or None`, *optional*):
+            The checkpoint name used in the code sample, which is inserted into the documentation template.
+        output_type (`str or None`, *optional*):
+            The output type for the model, used to generate additional output documentation if provided.
+        config_class (`type or None`, *optional*):
+            The configuration class associated with the model, passed when generating output documentation.
+        mask (`str`, *optional*, defaults to `"[MASK]"`):
+            The token string used as the mask in the code sample, defaulting to '[MASK]' if not specified.
+        qa_target_start_index (`int`, *optional*, defaults to 14):
+            The starting index for the target answer in question-answering tasks within the code sample.
+        qa_target_end_index (`int`, *optional*, defaults to 15):
+            The ending index for the target answer in question-answering tasks within the code sample.
+        model_cls (`str or None`, *optional*):
+            The model class name used to select the appropriate code sample template, defaulting to the decorated
+            function's class if not specified.
+        modality (`str or None`, *optional*):
+            The modality of the model (e.g., 'audio', 'vision') used to select the correct code sample template.
+        expected_output (`list or None`, *optional*):
+            The expected output values used to filter the code sample based on specific examples.
+        expected_loss (`list or None`, *optional*):
+            The expected loss values used to filter the code sample based on specific examples.
+        real_checkpoint (`str or None`, *optional*):
+            A real checkpoint name that triggers the addition of a fake model disclaimer to the documentation.
+        revision (`str or None`, *optional*):
+            The revision identifier added to the from_pretrained call in the generated code sample.
+
+    Returns:
+        `function`: A decorator function that modifies the docstring of the decorated function by appending a formatted
+        code sample.
+    """
+
     def docstring_decorator(fn):
         # model_class defaults to function's class if not specified otherwise
         model_class = fn.__qualname__.split(".")[0] if model_cls is None else model_cls
@@ -1061,6 +1122,22 @@ def add_code_sample_docstrings(
 
 
 def replace_return_docstrings(output_type=None, config_class=None):
+    """
+    Returns a decorator that replaces the 'Returns' section of a function's docstring with generated documentation
+    based on the provided output type and configuration class.
+
+    Args:
+        output_type (`any`, *optional*):
+            The type of the output to be documented, which is used to generate the appropriate return description.
+        config_class (`any`, *optional*):
+            The configuration class associated with the model or task, used to generate specific details for the return
+            documentation.
+
+    Returns:
+        `function`: A decorator function that modifies the docstring of any function it wraps by inserting generated
+        return documentation.
+    """
+
     def docstring_decorator(fn):
         func_doc = fn.__doc__
         lines = func_doc.split("\n")

@@ -50,7 +50,13 @@ class VideoMAEImageProcessor(TorchvisionBackend):
     def _prepare_images_structure(self, images: ImageInput, expected_ndims: int = 3) -> ImageInput:
         return make_nested_list_of_images(images, expected_ndims=expected_ndims)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Resizes the shortest edge of each video frame to 224 with bilinear resampling, center crops it to 224x224,
+        rescales pixel values by `1/255`, and normalizes them with mean and standard deviation 0.5, all by default,
+        returning a `BatchFeature`.
+        """
+    )
     def preprocess(self, videos: ImageInput, **kwargs: Unpack[ImagesKwargs]) -> BatchFeature:
         r"""
         videos (`ImageInput`):

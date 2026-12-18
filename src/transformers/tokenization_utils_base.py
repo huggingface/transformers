@@ -687,6 +687,9 @@ class BatchEncoding(UserDict, Generic[_V]):
                 `None`, no modification is done.
             prepend_batch_axis (`bool`, *optional*, defaults to `False`):
                 Whether or not to add the batch dimension during the conversion.
+
+        Returns:
+            `BatchEncoding`: The same `BatchEncoding` instance with its internal data converted to tensors.
         """
         if tensor_type is None:
             return self
@@ -1589,6 +1592,10 @@ class PreTrainedTokenizerBase(PushToHubMixin):
 
         </Tip>
 
+        Returns:
+            `PreTrainedTokenizerBase`: An instance of the tokenizer class initialized with the loaded vocabulary and
+            configuration.
+
         Examples:
 
         ```python
@@ -1610,7 +1617,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         # You should be sure '<unk>' is in the vocabulary when doing that.
         # Otherwise use tokenizer.add_special_tokens({'unk_token': '<unk>'}) instead)
         assert tokenizer.unk_token == "<unk>"
-        ```"""
+        ```
+        """
         proxies = kwargs.pop("proxies", None)
         subfolder = kwargs.pop("subfolder", None)
         from_pipeline = kwargs.pop("_from_pipeline", None)
@@ -2219,6 +2227,15 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         Clean up tokenization spaces in a given text.
         This method is mostly for remote code support.
 
+
+        Args:
+            text (`str`):
+                The input string containing tokenized text with potential extra spaces around punctuation marks or
+                contractions.
+
+        Returns:
+            `str`: A cleaned string where spaces immediately preceding periods, question marks, exclamation marks,
+            commas, apostrophes, and specific contractions have been removed.
         """
 
         text = (
@@ -2684,6 +2701,10 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 - `'np'`: Return Numpy `np.ndarray` objects.
             verbose (`bool`, *optional*, defaults to `True`):
                 Whether or not to print more information and warnings.
+
+        Returns:
+            `BatchEncoding`: A `BatchEncoding` object containing the padded input sequences and optionally an attention
+            mask, with tensor types determined by the `return_tensors` argument.
         """
 
         # If we have a list of dicts, let's convert it in a dict of lists
@@ -3410,6 +3431,22 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         Writes chat templates out to the save directory if we're using the new format, and removes them from
         the tokenizer config if present. If we're using the legacy format, it doesn't write any files, and instead
         writes the templates to the tokenizer config in the correct format.
+
+        Args:
+            save_directory (`str | os.PathLike`):
+                The directory where the chat template files will be saved if using the new format.
+            tokenizer_config (`dict`):
+                A dictionary that is updated with the chat template information if the legacy format is used, or
+                modified by removing existing chat template entries if the new format is used.
+            filename_prefix (`str | None`):
+                An optional prefix to add to the names of the saved chat template files.
+            save_jinja_files (`bool`):
+                A boolean flag indicating whether to save the chat templates as Jinja2 template files instead of
+                storing them only in the configuration.
+
+        Returns:
+            `tuple`: A tuple containing the modified tokenizer configuration dictionary and a list of paths to the
+            saved raw chat template files.
         """
         chat_template_file = os.path.join(
             save_directory, (filename_prefix + "-" if filename_prefix else "") + CHAT_TEMPLATE_FILE
@@ -3577,6 +3614,24 @@ class PreTrainedTokenizerBase(PushToHubMixin):
 
         `token_ids` (`bool`, *optional*, defaults to `False`): feed the parser generated token ids instead of
         text (fast tokenizers only), with the prompt's token ids as `prefix`. See `parse_response`.
+
+        Args:
+            response_template (`dict`, *optional*):
+                A dictionary defining the chat template to use; if not provided, the method uses the tokenizer's
+                `response_template` attribute or raises an error if none exists.
+            prefix (`str | list[int] | np.ndarray | torch.Tensor`, *optional*):
+                The initial context for the stream, which can be a string, a list of token IDs, or a 1D tensor; if it
+                is not a string, it is decoded using the tokenizer before being passed to the parser.
+            tools (`list[dict | Callable]`, *optional*):
+                An optional list of tools available to the model, where each tool is either a dictionary or a callable,
+                used to cast arguments as regions close during streaming.
+            token_ids (`bool`, *optional*, defaults to `False`):
+                A boolean flag indicating whether to feed the parser generated token IDs instead of text; this option
+                is only supported by fast tokenizers.
+
+        Returns:
+            `ResponseParser`: A `ResponseParser` instance configured with the specified template, prefix, and tools for
+            parsing streamed responses.
         """
         template = response_template if response_template is not None else getattr(self, "response_template", None)
         if template is None:

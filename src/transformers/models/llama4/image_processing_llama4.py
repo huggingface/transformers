@@ -309,7 +309,12 @@ class Llama4ImageProcessor(TorchvisionBackend):
     def __init__(self, **kwargs: Unpack[Llama4ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them to 336x336 with bilinear resampling, rescales pixel values by `1/255`, and
+        normalizes with mean and standard deviation 0.5, all by default.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Llama4ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

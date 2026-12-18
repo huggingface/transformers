@@ -327,6 +327,10 @@ class AutoFeatureExtractor:
 
         </Tip>
 
+        Returns:
+            `FeatureExtractor`: An instantiated feature extractor object corresponding to the specified pretrained
+            model vocabulary.
+
         Examples:
 
         ```python
@@ -337,7 +341,8 @@ class AutoFeatureExtractor:
 
         >>> # If feature extractor files are in a directory (e.g. feature extractor was saved using *save_pretrained('./test/saved_model/')*)
         >>> # feature_extractor = AutoFeatureExtractor.from_pretrained("./test/saved_model/")
-        ```"""
+        ```
+        """
         config_dict = kwargs.pop("processor_config", None)
         trust_remote_code = kwargs.pop("trust_remote_code", None)
 
@@ -432,6 +437,9 @@ class AutoFeatureExtractor:
             config_class ([`PreTrainedConfig`]):
                 The configuration corresponding to the model to register.
             feature_extractor_class ([`FeatureExtractorMixin`]): The feature extractor to register.
+            exist_ok (`bool`, *optional*, defaults to `False`):
+                If set to `True`, allows overwriting an existing registration without raising an error; otherwise, it
+                raises an exception if the configuration is already registered.
         """
         FEATURE_EXTRACTOR_MAPPING.register(config_class, feature_extractor_class, exist_ok=exist_ok)
 

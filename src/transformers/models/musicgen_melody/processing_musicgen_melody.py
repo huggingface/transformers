@@ -95,6 +95,11 @@ class MusicgenMelodyProcessor(ProcessorMixin):
         Args:
             num_samples (int, *optional*):
                 Number of audio samples to unconditionally generate.
+            return_tensors (`str`, *optional*, defaults to `"pt"`):
+                The type of tensors to return, such as 'pt' for PyTorch tensors or 'np' for NumPy arrays.
+
+        Returns:
+            `dict`: A dictionary containing the generated input ids and an attention mask with all values set to zero.
 
         Example:
         ```python
@@ -107,7 +112,8 @@ class MusicgenMelodyProcessor(ProcessorMixin):
         >>> unconditional_inputs = processor.get_unconditional_inputs(num_samples=1)
 
         >>> audio_samples = model.generate(**unconditional_inputs, max_new_tokens=256)
-        ```"""
+        ```
+        """
         inputs = self.tokenizer([""] * num_samples, return_tensors=return_tensors, return_attention_mask=True)
         inputs["attention_mask"][:] = 0
 

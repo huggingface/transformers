@@ -101,10 +101,26 @@ class GlmForCausalLM(LlamaForCausalLM):
 
 
 class GlmForSequenceClassification(LlamaForSequenceClassification):
+    """
+    GlmForSequenceClassification is a model class for sequence classification tasks using the GLM architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 
 class GlmForTokenClassification(LlamaForTokenClassification):
+    """
+    GlmForTokenClassification is a model class for token classification tasks using the GLM architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     pass
 
 

@@ -56,7 +56,30 @@ def _package_versions(packages: Iterable[str]) -> dict[str, str]:
 
 @dataclass
 class ExportMetadata:
-    """What the exporter recorded about one graph ([`~exporters.metadata.build_export_metadata`])."""
+    """What the exporter recorded about one graph ([`~exporters.metadata.build_export_metadata`]).
+
+    Args:
+        architecture (`str`, *optional*):
+            The name of the model architecture, or None if not specified.
+        packages (`dict[str, str]`, *optional*, defaults to `<factory>`):
+            A dictionary mapping package names to their versions.
+        export_config (`dict[str, Any]`, *optional*, defaults to `<factory>`):
+            A dictionary containing configuration details used during export.
+        export_dtype (`str`, *optional*):
+            The data type used for the exported model, or None if not specified.
+        export_device (`str`, *optional*):
+            The device on which the model was exported, or None if not specified.
+        kwargs (`dict[str, dict]`, *optional*, defaults to `<factory>`):
+            A nested dictionary of keyword arguments passed during export.
+        in_spec (`str`, *optional*):
+            A string representation of the input pytree specification.
+        out_spec (`str`, *optional*):
+            A string representation of the output pytree specification.
+        in_constants (`dict[str, Any]`, *optional*, defaults to `<factory>`):
+            A dictionary of scalar keyword arguments traced as constants during input processing.
+        out_constants (`list`, *optional*, defaults to `<factory>`):
+            A list of non-tensor output leaves represented as pairs of leaf index and value.
+    """
 
     architecture: str | None = None
     packages: dict[str, str] = field(default_factory=dict)
@@ -74,7 +97,17 @@ class ExportMetadata:
 
     @classmethod
     def from_dict(cls, values: Mapping[str, Any]) -> ExportMetadata:
-        """Build the metadata from its saved dict, skipping fields this class doesn't have (added by a newer version)."""
+        """Build the metadata from its saved dict, skipping fields this class doesn't have (added by a newer version).
+
+        Args:
+            values (`Mapping[str, Any]`):
+                A mapping containing key-value pairs where each key represents a potential field name and the
+                corresponding value is the data to assign to that field.
+
+        Returns:
+            `ExportMetadata`: An instance of the class with only the fields present in the input dictionary populated,
+            excluding any unknown keys.
+        """
         known = {f.name for f in fields(cls)}
         return cls(**{name: value for name, value in values.items() if name in known})
 

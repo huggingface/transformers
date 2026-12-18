@@ -1515,6 +1515,14 @@ class MvpDecoderWrapper(MvpPreTrainedModel):
 
 
 class MvpForCausalLM(MvpPreTrainedModel, GenerationMixin):
+    """
+    MvpForCausalLM is a model class for causal language modeling.
+
+    Args:
+        config (`MvpConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.decoder.embed_tokens.weight"}
 
     def __init__(self, config: MvpConfig):

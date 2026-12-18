@@ -311,7 +311,12 @@ class QianfanOCRProcessor(InternVLProcessor):
         self.video_token = None
         self.video_processor = None
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes `images` with the image processor into `pixel_values`, inserts the resulting image placeholders into
+        `text`, tokenizes it into `input_ids` and `attention_mask`, and returns everything in a `BatchFeature`.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,

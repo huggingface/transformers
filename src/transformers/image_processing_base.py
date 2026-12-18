@@ -142,6 +142,9 @@ class ImageProcessingMixin(PushToHubMixin):
                 The values in kwargs of any keys which are image processor attributes will be used to override the
                 loaded values. Behavior concerning key/value pairs whose keys are *not* image processor attributes is
                 controlled by the `return_unused_kwargs` keyword parameter.
+            local_files_only (`bool`, *optional*, defaults to `False`):
+                If `True`, the method will not try to download any files and will only use local cached versions of the
+                image processor files.
 
         Returns:
             A image processor of type [`~image_processing_utils.ImageProcessingMixin`].
@@ -167,7 +170,8 @@ class ImageProcessingMixin(PushToHubMixin):
         )
         assert image_processor.do_normalize is False
         assert unused_kwargs == {"foo": False}
-        ```"""
+        ```
+        """
         kwargs["cache_dir"] = cache_dir
         kwargs["force_download"] = force_download
         kwargs["local_files_only"] = local_files_only
@@ -201,6 +205,9 @@ class ImageProcessingMixin(PushToHubMixin):
                 namespace).
             kwargs (`dict[str, Any]`, *optional*):
                 Additional key word arguments passed along to the [`~utils.PushToHubMixin.push_to_hub`] method.
+
+        Returns:
+            `List[str]`: A list containing the path to the saved image processor JSON file.
         """
         if os.path.isfile(save_directory):
             raise AssertionError(f"Provided path ({save_directory}) should be a directory, not a file")
@@ -493,6 +500,15 @@ class ImageProcessingMixin(PushToHubMixin):
 
         If a single url is passed, the return value will be a single object. If a list is passed a list of objects is
         returned.
+
+        Args:
+            image_url_or_urls (`str | list[str] | list[list[str]]`):
+                The input can be a single string representing a URL, a list of strings representing multiple URLs, or a
+                nested list of strings. If the input is already a valid image object, it is returned as-is.
+
+        Returns:
+            `PIL.Image | list[PIL.Image]`: A single PIL Image object if a single URL is provided, or a list of PIL
+            Image objects if a list of URLs is provided.
         """
         if isinstance(image_url_or_urls, (list, tuple)):
             return [self.fetch_images(x) for x in image_url_or_urls]

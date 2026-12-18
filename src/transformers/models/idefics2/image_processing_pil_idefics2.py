@@ -111,7 +111,13 @@ class Idefics2ImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[Idefics2ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, resizes them so the shortest edge is 378 and the longest edge at most 980 (bilinear by
+        default), rescales by `1/255`, normalizes with mean and standard deviation 0.5, and pads the images; splitting
+        into tiles is off by default.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Idefics2ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

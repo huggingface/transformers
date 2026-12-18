@@ -164,7 +164,13 @@ class Gemma4ImageProcessorPil(PilBackend):
         kwargs["do_resize"] = False
         super()._validate_preprocess_kwargs(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, bicubically resizes each preserving aspect ratio to fit within `max_soft_tokens *
+        pooling_kernel_size^2` patches, rescales by `1/255`, and splits it into `patch_size` patches (16 by default),
+        returning patches with grid positions and per-image soft-token counts.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

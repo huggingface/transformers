@@ -328,7 +328,12 @@ class Pix2StructImageProcessor(TorchvisionBackend):
 
         return result
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts images to RGB, normalizes them, and splits each into up to `2048` patches of `patch_size` (height and
+        width 16 by default), rendering `header_text` above the image when `is_vqa` is `True`.
+        """
+    )
     def preprocess(
         self,
         images: ImageInput,

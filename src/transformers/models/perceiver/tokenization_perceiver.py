@@ -48,6 +48,9 @@ class PerceiverTokenizer(PreTrainedTokenizer):
             The CLS token (reserved in the vocab, but not actually used).
         sep_token (`str`, *optional*, defaults to `"[SEP]"`):
             The separator token, which is used when building a sequence from two sequences.
+        model_max_length (`int`, *optional*, defaults to 2048):
+            The maximum length of a sequence that can be encoded with this tokenizer, used to truncate sequences longer
+            than the specified value.
 
     """
 

@@ -130,6 +130,14 @@ class InstructBlipVideoPreTrainedModel(InstructBlipPreTrainedModel):
 
 
 class InstructBlipVideoVisionModel(InstructBlipVisionModel):
+    """
+    InstructBlipVideoVisionModel is a model class that implements the vision encoder for InstructBLIP video processing.
+
+    Args:
+        config (`InstructBlipVideoVisionConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     input_modalities = "video"
 
 

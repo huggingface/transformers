@@ -430,6 +430,14 @@ class HGNetV2Encoder(nn.Module):
 
 
 class HGNetV2Backbone(BackboneMixin, HGNetV2PreTrainedModel):
+    """
+    HGNetV2Backbone is a backbone model for the HGNetV2 architecture.
+
+    Args:
+        config (`HGNetV2Config`):
+            The configuration object that defines the model's architecture and parameters.
+    """
+
     has_attentions = False
 
     def __init__(self, config: HGNetV2Config):

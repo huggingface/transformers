@@ -1225,6 +1225,14 @@ class Qwen4TextRotaryEmbedding(nn.Module):
 
 @auto_docstring
 class Qwen4TextModel(Qwen4PreTrainedModel):
+    """
+    Qwen4TextModel is a model class for the Qwen3.5 MoE text architecture.
+
+    Args:
+        config (`Qwen4TextConfig`):
+            The configuration object that defines the model's architecture and hyperparameters.
+    """
+
     config: Qwen4TextConfig
     _no_split_modules = ["Qwen4TextDecoderLayer"]
     _can_record_outputs = {"attentions": Qwen4TextAttention, "hidden_states": Qwen4TextDecoderLayer}
@@ -1543,6 +1551,14 @@ class Qwen4VisionBlock(GradientCheckpointingLayer):
 
 @auto_docstring
 class Qwen4VisionModel(Qwen4PreTrainedModel):
+    """
+    The Qwen4VisionModel class is the main model architecture for processing visual inputs.
+
+    Args:
+        config (`Qwen4VisionConfig`):
+            A configuration object of type `Qwen4VisionConfig` that defines the model's hyperparameters.
+    """
+
     config: Qwen4VisionConfig
     input_modalities = ("image", "video")
     _can_record_outputs = {
@@ -1583,6 +1599,9 @@ class Qwen4VisionModel(Qwen4PreTrainedModel):
     @capture_outputs
     def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs) -> torch.Tensor:
         """
+        Call this function to process visual inputs by embedding patches, adding positional embeddings, applying rotary
+        embeddings, and passing the sequence through transformer blocks before merging features.
+
         Args:
             hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
                 The final hidden states of the model.
@@ -2066,10 +2085,19 @@ class Qwen4ForCausalLM(Qwen4PreTrainedModel, GenerationMixin):
 
 @auto_docstring
 class Qwen4ForConditionalGeneration(Qwen4PreTrainedModel, GenerationMixin):
+    """
+    Qwen4ForConditionalGeneration is a model class for conditional generation using the Qwen3.5 architecture.
+
+    Args:
+        config (`Qwen4Config`):
+            The configuration object that defines the model's hyperparameters and architecture details.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    # Reference: fix gemma3 grad acc #37208
+
     accepts_loss_kwargs = False
+
     input_modalities = ("image", "video", "text")
     config: Qwen4Config
 
@@ -2225,11 +2253,27 @@ class Qwen4ForConditionalGeneration(Qwen4PreTrainedModel, GenerationMixin):
 
 
 class Qwen4TextForSequenceClassification(GenericForSequenceClassification, Qwen4PreTrainedModel):
+    """
+    Qwen4TextForSequenceClassification is a model class for sequence classification using Qwen4Text.
+
+    Args:
+        config (`Qwen4TextConfig`):
+            The configuration object that defines the model architecture and parameters.
+    """
+
     config: Qwen4TextConfig
     input_modalities = ("text",)
 
 
 class Qwen4ForSequenceClassification(GenericForSequenceClassification, Qwen4PreTrainedModel):
+    """
+    Qwen4ForSequenceClassification is a model class for sequence classification tasks using the Qwen4 architecture.
+
+    Args:
+        config (`PretrainedConfig`):
+            The configuration object containing all parameters required to initialize the model.
+    """
+
     input_modalities = ("image", "video", "text")
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -2247,6 +2291,36 @@ class Qwen4ForSequenceClassification(GenericForSequenceClassification, Qwen4PreT
         mm_token_type_ids: torch.IntTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> SequenceClassifierOutputWithPast:
+        """
+        Call this function to run the Qwen3.5 model forward pass for sequence classification with the provided inputs.
+
+        Args:
+            input_ids (`torch.LongTensor`, *optional*):
+                The tokenized input sequence as a long tensor of token indices, or `None` if using pre-embedded inputs.
+            attention_mask (`torch.Tensor`, *optional*):
+                An optional boolean or long tensor indicating which tokens in the input are attended to.
+            position_ids (`torch.LongTensor`, *optional*):
+                An optional long tensor specifying the position index for each token in the input sequence.
+            cache (`Cache`, *optional*):
+                An optional cache object containing past key values to avoid re-computation during autoregressive
+                generation.
+            inputs_embeds (`torch.Tensor`, *optional*):
+                Optional alternative to `input_ids`, providing pre-computed embeddings for the input sequence.
+            pixel_values (`torch.Tensor`, *optional*):
+                Optional pixel values representing image inputs for multimodal processing.
+            pixel_values_videos (`torch.Tensor`, *optional*):
+                Optional pixel values representing video inputs for multimodal processing.
+            image_grid_thw (`torch.LongTensor`, *optional*):
+                Optional tensor defining the grid configuration (time, height, width) for image inputs.
+            video_grid_thw (`torch.LongTensor`, *optional*):
+                Optional tensor defining the grid configuration (time, height, width) for video inputs.
+            mm_token_type_ids (`torch.IntTensor`, *optional*):
+                Optional integer tensor specifying token types for multimodal inputs.
+
+        Returns:
+            `SequenceClassifierOutputWithPast`: A SequenceClassifierOutputWithPast object containing logits and other
+            outputs from the sequence classification task.
+        """
         return super().forward(
             input_ids=input_ids,
             attention_mask=attention_mask,

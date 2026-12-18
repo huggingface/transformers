@@ -80,7 +80,13 @@ class Kosmos2_5ImageProcessorPil(PilBackend):
     def __init__(self, **kwargs: Unpack[Kosmos2_5ImageProcessorKwargs]):
         super().__init__(**kwargs)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Converts each image to RGB and normalizes it by default, then splits it into patches of size `{'height': 16,
+        'width': 16}`, keeping at most `4096` patches per image, and returns the patches as PIL images in a
+        `BatchFeature`.
+        """
+    )
     def preprocess(self, images: ImageInput, **kwargs: Unpack[Kosmos2_5ImageProcessorKwargs]) -> BatchFeature:
         return super().preprocess(images, **kwargs)
 

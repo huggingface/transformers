@@ -145,6 +145,11 @@ def captureWarnings(capture):
 
     Careful: this method also adds a handler to this logger if it does not already have one, and updates the logging
     level of that logger to the library's root logger.
+
+    Args:
+        capture (`bool`):
+            A boolean value indicating whether to enable (`True`) or disable (`False`) the capture and logging of
+            warnings.
     """
     logger = get_logger("py.warnings")
 
@@ -161,6 +166,14 @@ def get_logger(name: str | None = None) -> TransformersLogger:
     Return a logger with the specified name.
 
     This function is not supposed to be directly accessed unless you are writing a custom transformers module.
+
+    Args:
+        name (`str`, *optional*):
+            The name of the logger to retrieve; if not provided, the function automatically determines the library's
+            root name.
+
+    Returns:
+        `TransformersLogger`: A `TransformersLogger` instance configured with the specified or default name.
     """
 
     if name is None:
@@ -213,22 +226,38 @@ def set_verbosity(verbosity: int) -> None:
 
 
 def set_verbosity_info():
-    """Set the verbosity to the `INFO` level."""
+    """Set the verbosity to the `INFO` level.
+
+    Returns:
+        `None`: The function returns `None`.
+    """
     return set_verbosity(INFO)
 
 
 def set_verbosity_warning():
-    """Set the verbosity to the `WARNING` level."""
+    """Set the verbosity to the `WARNING` level.
+
+    Returns:
+        `None`: Returns `None` after setting the verbosity level.
+    """
     return set_verbosity(WARNING)
 
 
 def set_verbosity_debug():
-    """Set the verbosity to the `DEBUG` level."""
+    """Set the verbosity to the `DEBUG` level.
+
+    Returns:
+        `None`: Returns `None` after setting the verbosity level.
+    """
     return set_verbosity(DEBUG)
 
 
 def set_verbosity_error():
-    """Set the verbosity to the `ERROR` level."""
+    """Set the verbosity to the `ERROR` level.
+
+    Returns:
+        `None`: The function returns `None`.
+    """
     return set_verbosity(ERROR)
 
 

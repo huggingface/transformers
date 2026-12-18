@@ -635,6 +635,15 @@ class VoxtralRealtimeModel(VoxtralRealtimePreTrainedModel):
 
 
 class VoxtralRealtimeForConditionalGeneration(VoxtralRealtimePreTrainedModel, GenerationMixin):
+    """
+    VoxtralRealtimeForConditionalGeneration is a model for conditional generation that processes audio inputs and
+    generates text.
+
+    Args:
+        config (`VoxtralRealtimeConfig`):
+            The configuration object to use for initializing the model.
+    """
+
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 
@@ -645,6 +654,12 @@ class VoxtralRealtimeForConditionalGeneration(VoxtralRealtimePreTrainedModel, Ge
         self.post_init()
 
     def get_audio_features(self, *args, **kwargs):
+        """
+        Call this function to extract audio features from the underlying model.
+
+        Returns:
+            `Any`: The return value is whatever `self.model.get_audio_features` returns.
+        """
         return self.model.get_audio_features(*args, **kwargs)
 
     @can_return_tuple

@@ -164,7 +164,13 @@ class CsmProcessor(ProcessorMixin):
                 audio_value = audio_value.cpu().float().numpy()
             sf.write(p, audio_value, sampling_rate)
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Expands each audio token in the text to as many tokens as the corresponding audio encodes to, tokenizes the
+        text, and runs the per-sample concatenated audios through the feature extractor, returning `input_ids`,
+        `input_values`, `input_values_cutoffs`, and optionally `labels`.
+        """
+    )
     def __call__(
         self,
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] | None,

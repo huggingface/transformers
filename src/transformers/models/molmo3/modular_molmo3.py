@@ -1722,7 +1722,13 @@ class Molmo3Processor(ProcessorMixin):
             + ["image_position_ids", "mm_token_type_ids", "grounding_indices"]
         )
 
-    @auto_docstring
+    @auto_docstring(
+        custom_intro="""
+        Processes images, text and videos into `input_ids` and `pixel_values`, packing video frames as images in the
+        order of the placeholders, and turns `grounding` into `grounding_indices`: the patch each point or mask token
+        selects, at the position after it, -1 elsewhere.
+        """
+    )
     def __call__(
         self,
         images: ImageInput | None = None,
