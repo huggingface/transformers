@@ -426,7 +426,7 @@ model = Llama4ForConditionalGeneration.from_pretrained(
 
 [[autodoc]] Llama4ForConditionalGeneration
     - forward
-    - get_image_features
+    - get_image_embeds
 
 ## Llama4ForCausalLM
 

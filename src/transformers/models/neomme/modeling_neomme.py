@@ -29,7 +29,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...masking_utils import create_bidirectional_mask, create_bidirectional_sliding_window_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, MaskedLMOutput
+from ...modeling_outputs import BaseModelOutput, MaskedLMOutput, MultimodalEmbeddingOutput
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -488,6 +488,8 @@ class NeoMMEPreTrainedModel(PreTrainedModel):
     """
 )
 class NeoMMEModel(NeoMMEPreTrainedModel):
+    _deprecated_image_features_layout = "flat"  # `pooler_output` of `get_image_features`
+
     def __init__(self, config: NeoMMEConfig):
         super().__init__(config)
         self.embed_tokens = NeoMMEEmbeddings(config)
@@ -507,16 +509,20 @@ class NeoMMEModel(NeoMMEPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects flattened image patches into the model hidden space.")
-    def get_image_features(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> BaseModelOutputWithPooling:
+    ) -> MultimodalEmbeddingOutput:
         if pixel_values.shape[-1] != self.config.patch_dim:  # trf-ignore: TRF041
             raise ValueError(
                 f"pixel_values has patch width {pixel_values.shape[-1]} but the model expects "
                 f"{self.config.patch_dim} (= 3 * patch_size ** 2 with patch_size={self.config.patch_size})"
             )
         image_features = self.patch_embeddings(pixel_values.to(self.patch_embeddings.norm.weight.dtype))
-        return BaseModelOutputWithPooling(last_hidden_state=image_features, pooler_output=image_features)
+        # A single item: position ids place every image's patches
+        split_sizes = torch.full((1,), image_features.shape[0], device=image_features.device)
+        return MultimodalEmbeddingOutput(
+            last_hidden_state=image_features, embeds=image_features, num_tokens=split_sizes
+        )
 
     def get_placeholder_mask(self, input_ids: torch.LongTensor, image_features: torch.Tensor) -> torch.BoolTensor:
         """Find patch placeholders and validate that every image feature has a destination."""
@@ -550,9 +556,9 @@ class NeoMMEModel(NeoMMEPreTrainedModel):
         """
         hidden_states = self.embed_tokens(input_ids)
         if pixel_values is not None:
-            image_outputs = self.get_image_features(pixel_values, return_dict=True)
-            image_mask = self.get_placeholder_mask(input_ids, image_outputs.pooler_output)
-            hidden_states = hidden_states.masked_scatter(image_mask, image_outputs.pooler_output)
+            image_outputs = self.get_image_embeds(pixel_values, return_dict=True)
+            image_mask = self.get_placeholder_mask(input_ids, image_outputs.embeds)
+            hidden_states = hidden_states.masked_scatter(image_mask, image_outputs.embeds)
 
         batch_size, seq_len = hidden_states.shape[:2]
         # create 2D positions - text uses the token index for both M-RoPE axes

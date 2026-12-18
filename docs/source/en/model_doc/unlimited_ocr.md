@@ -257,6 +257,7 @@ processor.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=T
 
 [[autodoc]] UnlimitedOcrModel
     - forward
+    - get_image_embeds
 
 ## UnlimitedOcrForConditionalGeneration
 

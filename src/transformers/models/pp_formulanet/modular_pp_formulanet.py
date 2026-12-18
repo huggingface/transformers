@@ -28,6 +28,7 @@ from ...image_utils import (
 )
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
+    MultimodalEmbeddingOutput,
     Seq2SeqLMOutput,
     Seq2SeqModelOutput,
 )
@@ -357,6 +358,22 @@ class PPFormulaNetModel(PPFormulaNetPreTrainedModel):
         self.post_init()
 
     @can_return_tuple
+    @auto_docstring(custom_intro="Encodes images into the features the decoder cross-attends to.")
+    def get_image_embeds(
+        self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
+    ) -> tuple | MultimodalEmbeddingOutput:
+        image_outputs = self.encoder(pixel_values=pixel_values, **kwargs)
+        features = image_outputs.pooler_output
+        split_sizes = torch.full(features.shape[:1], features.shape[1], device=features.device)
+        return MultimodalEmbeddingOutput(
+            embeds=features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
+
+    @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -514,9 +531,6 @@ class PPFormulaNetForConditionalGeneration(Florence2ForConditionalGeneration):
 
     def get_placeholder_mask(self):
         raise AttributeError("The PPFormulaNet does not need placeholder mask.")
-
-    def get_image_features(self):
-        raise AttributeError("The PPFormulaNet does not need `get_image_features`.")
 
     def _maybe_prepare_encoder_kwargs_for_generation(self):
         raise AttributeError("The PPFormulaNet use default implementation.")

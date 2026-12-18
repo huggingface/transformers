@@ -30,6 +30,7 @@ from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPastAndCrossAttentions,
     BaseModelOutputWithPooling,
+    MultimodalEmbeddingOutput,
     Seq2SeqLMOutput,
     Seq2SeqModelOutput,
     SequenceClassifierOutput,
@@ -607,6 +608,7 @@ class T5Gemma2TextEncoder(T5Gemma2PreTrainedModel):
 
 class T5Gemma2Encoder(T5Gemma2PreTrainedModel):
     config: T5Gemma2EncoderConfig
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(
         self,
@@ -630,17 +632,22 @@ class T5Gemma2Encoder(T5Gemma2PreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    def get_image_features(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         # pixel_values: (batch_size, channels, height, width)
         # image_features: Image feature tensor of shape (num_images, image_length, embed_dim).
         vision_outputs = self.vision_tower(pixel_values=pixel_values, return_dict=True, **kwargs)
         last_hidden_state = vision_outputs.last_hidden_state
         image_features = self.multi_modal_projector(last_hidden_state)
-        vision_outputs.pooler_output = image_features
-
-        return vision_outputs
+        split_sizes = torch.full(image_features.shape[:1], image_features.shape[1], device=image_features.device)
+        return MultimodalEmbeddingOutput(
+            embeds=image_features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=vision_outputs.last_hidden_state,
+            hidden_states=vision_outputs.hidden_states,
+            attentions=vision_outputs.attentions,
+        )
 
     def get_image_placeholder_mask(
         self,
@@ -692,7 +699,7 @@ class T5Gemma2Encoder(T5Gemma2PreTrainedModel):
             inputs_embeds = self.text_model.embed_tokens(input_ids)
 
         if pixel_values is not None:
-            image_features = self.get_image_features(pixel_values, return_dict=True).pooler_output
+            image_features = self.get_image_embeds(pixel_values, return_dict=True).embeds
             image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask = self.get_image_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
@@ -938,6 +945,7 @@ class T5Gemma2ForConditionalGeneration(T5Gemma2PreTrainedModel, GenerationMixin)
     }
     _tp_plan = {"lm_head.out_proj": "colwise_gather_output"}
     _pp_plan = {"lm_head.out_proj": (["hidden_states"], ["logits"])}
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: T5Gemma2Config):
         super().__init__(config)
@@ -969,10 +977,10 @@ class T5Gemma2ForConditionalGeneration(T5Gemma2PreTrainedModel, GenerationMixin)
 
     @can_return_tuple
     @auto_docstring
-    def get_image_features(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithPooling:
-        return self.get_encoder().get_image_features(pixel_values, **kwargs)
+    ) -> tuple | MultimodalEmbeddingOutput:
+        return self.get_encoder().get_image_embeds(pixel_values, return_dict=True, **kwargs)
 
     @property
     def vision_tower(self):

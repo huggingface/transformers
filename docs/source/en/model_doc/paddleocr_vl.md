@@ -211,7 +211,6 @@ model = AutoModelForImageTextToText.from_pretrained("PaddlePaddle/PaddleOCR-VL",
 
 [[autodoc]] PaddleOCRVLForConditionalGeneration
     - forward
-    - get_image_features
 
 ## PaddleOCRVLConfig
 
@@ -246,6 +245,11 @@ model = AutoModelForImageTextToText.from_pretrained("PaddlePaddle/PaddleOCR-VL",
 ## PaddleOCRVLModel
 
 [[autodoc]] PaddleOCRVLModel
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
+    - get_rope_index
+    - get_vision_position_ids
 
 ## PaddleOCRVLProcessor
 

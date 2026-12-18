@@ -179,6 +179,8 @@ print(generated_text)
 
 [[autodoc]] Molmo2Model
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## Molmo2TextModel
 

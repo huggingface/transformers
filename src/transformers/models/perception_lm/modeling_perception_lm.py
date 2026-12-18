@@ -26,10 +26,12 @@ from torch import nn
 
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -115,7 +117,7 @@ class PerceptionLMModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -123,7 +125,7 @@ class PerceptionLMModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def video_hidden_states(self):
         logger.warning_once(
             "`video_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.video_outputs.embeds` to obtain the embeddings."
         )
         return self.video_outputs.pooler_output
 
@@ -135,7 +137,7 @@ class PerceptionLMCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -143,13 +145,15 @@ class PerceptionLMCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def video_hidden_states(self):
         logger.warning_once(
             "`video_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.video_outputs.embeds` to obtain the embeddings."
         )
         return self.video_outputs.pooler_output
 
 
 @auto_docstring
 class PerceptionLMModel(PerceptionLMPreTrainedModel):
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
+
     def __init__(self, config: PerceptionLMConfig):
         super().__init__(config)
         self.vision_tower = AutoModel.from_config(config.vision_config)
@@ -161,19 +165,24 @@ class PerceptionLMModel(PerceptionLMPreTrainedModel):
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         image_outputs = self.vision_tower(pixel_values.flatten(0, 1), return_dict=True, **kwargs)
         last_hidden_state = image_outputs.last_hidden_state
         if self.config.vision_use_cls_token:
             last_hidden_state = last_hidden_state[:, 1:, :]
         image_features = self.multi_modal_projector(last_hidden_state)
-        image_outputs.pooler_output = image_features
-
-        return image_outputs
+        split_sizes = torch.full(image_features.shape[:1], image_features.shape[1], device=image_features.device)
+        return MultimodalEmbeddingOutput(
+            embeds=image_features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self,
@@ -219,6 +228,7 @@ class PerceptionLMModel(PerceptionLMPreTrainedModel):
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @merge_mm_encoder_outputs
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -241,12 +251,11 @@ class PerceptionLMModel(PerceptionLMPreTrainedModel):
         image_features = None
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(pixel_values=pixel_values, return_dict=True)
+            mm_encoder_outputs["image"] = self.get_image_embeds(pixel_values=pixel_values, return_dict=True)
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output.to(
-                inputs_embeds.device, dtype=inputs_embeds.dtype
-            )
+            image_features = mm_encoder_outputs["image"].embeds
+            image_features = image_features.to(inputs_embeds.device, dtype=inputs_embeds.dtype)
             special_image_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )
@@ -254,12 +263,11 @@ class PerceptionLMModel(PerceptionLMPreTrainedModel):
 
         video_features = None
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_image_features(pixel_values=pixel_values_videos, return_dict=True)
+            mm_encoder_outputs["video"] = self.get_video_embeds(pixel_values_videos, return_dict=True)
 
         if mm_encoder_outputs.get("video") is not None:
-            video_features = mm_encoder_outputs["video"].pooler_output.to(
-                inputs_embeds.device, dtype=inputs_embeds.dtype
-            )
+            video_features = mm_encoder_outputs["video"].embeds
+            video_features = video_features.to(inputs_embeds.device, dtype=inputs_embeds.dtype)
             _, special_video_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_features
             )
@@ -277,6 +285,19 @@ class PerceptionLMModel(PerceptionLMPreTrainedModel):
         return PerceptionLMModelOutputWithPast(
             **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
         )
+
+    @can_return_tuple
+    @auto_docstring
+    def get_video_embeds(
+        self,
+        pixel_values_videos: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | MultimodalEmbeddingOutput:
+        r"""
+        pixel_values_videos (`torch.Tensor` of shape `(batch_size, num_frames, channels, height, width)`):
+            The tensors corresponding to the input videos.
+        """
+        return self.get_image_embeds(pixel_values_videos, return_dict=True, **kwargs)
 
 
 @auto_docstring

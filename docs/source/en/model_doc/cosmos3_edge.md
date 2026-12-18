@@ -99,8 +99,8 @@ print(processor.batch_decode(generated_ids, skip_special_tokens=True))
 
 [[autodoc]] Cosmos3EdgeModel
     - forward
-    - get_image_features
-    - get_video_features
+    - get_image_embeds
+    - get_video_embeds
 
 ## Cosmos3EdgeTextModel
 
@@ -116,5 +116,3 @@ print(processor.batch_decode(generated_ids, skip_special_tokens=True))
 
 [[autodoc]] Cosmos3EdgeForConditionalGeneration
     - forward
-    - get_image_features
-    - get_video_features

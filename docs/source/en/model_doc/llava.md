@@ -263,9 +263,11 @@ A list of official Hugging Face and community (indicated by 🌎) resources to h
 ## LlavaModel
 
 [[autodoc]] LlavaModel
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
 
 ## LlavaForConditionalGeneration
 
 [[autodoc]] LlavaForConditionalGeneration
     - forward
-    - get_image_features

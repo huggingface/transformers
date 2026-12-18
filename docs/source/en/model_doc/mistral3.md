@@ -241,9 +241,11 @@ decoded_outputs
 ## Mistral3Model
 
 [[autodoc]] Mistral3Model
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
 
 ## Mistral3ForConditionalGeneration
 
 [[autodoc]] Mistral3ForConditionalGeneration
     - forward
-    - get_image_features

@@ -276,9 +276,11 @@ alt="drawing" width="600"/>
 ## GotOcr2Model
 
 [[autodoc]] GotOcr2Model
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
 
 ## GotOcr2ForConditionalGeneration
 
 [[autodoc]] GotOcr2ForConditionalGeneration
     - forward
-    - get_image_features

@@ -34,6 +34,7 @@ from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
+    MultimodalEmbeddingOutput,
     MultimodalMoeBaseModelOutputWithPast,
     MultimodalMoeCausalLMOutputWithPast,
 )
@@ -70,7 +71,7 @@ class Nemotron3_5TranscribeModelOutputWithPast(MultimodalMoeBaseModelOutputWithP
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -82,7 +83,7 @@ class Nemotron3_5TranscribeCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWit
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -93,7 +94,22 @@ class Nemotron3_5TranscribeAudioModelOutput(BaseModelOutputWithPooling):
     r"""
     pooler_output (`torch.Tensor` of shape `(num_audio_tokens, text_config.hidden_size)`, *optional*):
         Projected audio embeddings of the valid encoder frames of every recording, in batch order: the embeddings that
-        replace the audio tokens of the prompt. Returned by `get_audio_features`.
+        replace the audio tokens of the prompt, which `get_audio_embeds` returns as `embeds`.
+    asr_last_hidden_state (`torch.Tensor` of shape `(batch_size, num_frames, audio_config.hidden_size)`):
+        Output of the speech recognition encoder, before its normalization and the speaker embeddings: the input of
+        [`~Nemotron3_5TranscribeForConditionalGeneration.get_word_timestamp_logits`].
+    speaker_logits (`torch.Tensor` of shape `(batch_size, feature_sequence_length, audio_config.num_speakers)`):
+        Logits of the diarization model, one frame per spectrogram frame.
+    """
+
+    asr_last_hidden_state: torch.Tensor | None = None
+    speaker_logits: torch.Tensor | None = None
+
+
+@auto_docstring
+@dataclass
+class Nemotron3_5TranscribeAudioEmbedsOutput(MultimodalEmbeddingOutput):
+    r"""
     asr_last_hidden_state (`torch.Tensor` of shape `(batch_size, num_frames, audio_config.hidden_size)`):
         Output of the speech recognition encoder, before its normalization and the speaker embeddings: the input of
         [`~Nemotron3_5TranscribeForConditionalGeneration.get_word_timestamp_logits`].
@@ -635,6 +651,7 @@ class Nemotron3_5TranscribeAudioModel(Nemotron3_5TranscribePreTrainedModel):
     """
 )
 class Nemotron3_5TranscribeModel(Nemotron3_5TranscribePreTrainedModel):
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
     _tp_plan = None
     _pp_plan = None
     _keep_in_fp32_modules_strict = ["audio_tower", "multi_modal_projector"]
@@ -653,31 +670,36 @@ class Nemotron3_5TranscribeModel(Nemotron3_5TranscribePreTrainedModel):
     @auto_docstring(
         custom_intro="This method is used to get the audio embeddings from input features (a log mel spectrogram), meaning inferring the audio encoder and the multi-modal projector."
     )
-    def get_audio_features(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         input_features_mask: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | Nemotron3_5TranscribeAudioEmbedsOutput:
         r"""
         input_features (`torch.Tensor`):
             Float values of mel features extracted from the raw speech waveform.
         input_features_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`):
             Mask to avoid performing attention on padded feature indices.
         """
-
         audio_output = self.audio_tower(
             input_features, input_features_mask=input_features_mask, return_dict=True, **kwargs
         )
         audio_embeds = self.multi_modal_projector(audio_output.last_hidden_state)
 
-        # Mask according to the audio tower output lengths, accounting for both conv downsampling and final avg pooling
         input_lengths = input_features_mask.sum(-1).to(torch.long)
         _, post_lengths = self.audio_tower._get_feat_extract_output_lengths(input_lengths)
         valid_mask = torch.arange(audio_embeds.shape[1], device=post_lengths.device)[None, :] < post_lengths[:, None]
-        audio_output.pooler_output = audio_embeds[valid_mask.to(audio_embeds.device)]
 
-        return audio_output
+        return Nemotron3_5TranscribeAudioEmbedsOutput(
+            embeds=audio_embeds[valid_mask.to(audio_embeds.device)],
+            num_tokens=post_lengths,
+            last_hidden_state=audio_output.last_hidden_state,
+            hidden_states=audio_output.hidden_states,
+            attentions=audio_output.attentions,
+            asr_last_hidden_state=audio_output.asr_last_hidden_state,
+            speaker_logits=audio_output.speaker_logits,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor
@@ -729,8 +751,8 @@ class Nemotron3_5TranscribeModel(Nemotron3_5TranscribePreTrainedModel):
 
         audio_outputs = None
         if input_features is not None:
-            audio_outputs = self.get_audio_features(input_features, input_features_mask, return_dict=True)
-            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            audio_outputs = self.get_audio_embeds(input_features, input_features_mask, return_dict=True)
+            audio_embeds = audio_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
@@ -768,7 +790,7 @@ class Nemotron3_5TranscribeModel(Nemotron3_5TranscribePreTrainedModel):
         r"""
         asr_last_hidden_state (`torch.Tensor` of shape `(batch_size, num_frames, audio_config.hidden_size)`):
             Output of the speech recognition encoder before its normalization and the speaker embeddings, as returned
-            by [`~Nemotron3_5TranscribeModel.get_audio_features`] for `input_features_mask`.
+            by [`~Nemotron3_5TranscribeModel.get_audio_embeds`] for `input_features_mask`.
         input_features_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`):
             Mask of the valid spectrogram frames. Padding must be on the right.
 
@@ -808,14 +830,6 @@ class Nemotron3_5TranscribeForConditionalGeneration(Nemotron3_5TranscribePreTrai
             config.word_timestamp_config.hidden_size, config.word_timestamp_config.vocab_size, kernel_size=1
         )
         self.post_init()
-
-    @auto_docstring
-    def get_audio_features(self, input_features, input_features_mask, **kwargs):
-        r"""
-        input_features_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`):
-            Mask of the valid spectrogram frames. Padding must be on the right.
-        """
-        return self.model.get_audio_features(input_features, input_features_mask, **kwargs)
 
     @can_return_tuple
     @auto_docstring
@@ -893,7 +907,7 @@ class Nemotron3_5TranscribeForConditionalGeneration(Nemotron3_5TranscribePreTrai
         r"""
         asr_last_hidden_state (`torch.Tensor` of shape `(batch_size, num_frames, audio_config.hidden_size)`):
             Output of the speech recognition encoder before its normalization and the speaker embeddings, as returned
-            by [`~Nemotron3_5TranscribeForConditionalGeneration.get_audio_features`] for `input_features_mask`.
+            by [`~Nemotron3_5TranscribeModel.get_audio_embeds`] for `input_features_mask`.
         input_features_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`):
             Mask of the valid spectrogram frames. Padding must be on the right.
 
@@ -927,9 +941,9 @@ class Nemotron3_5TranscribeForConditionalGeneration(Nemotron3_5TranscribePreTrai
             raise ValueError("`return_word_timestamp_logits=True` needs the cache and one sequence per recording.")
 
         # the audio model runs once: its embeddings fill the prompt, its states feed the word timestamp head
-        audio_outputs = self.get_audio_features(input_features, input_features_mask)
+        audio_outputs = self.get_audio_embeds(input_features, input_features_mask)
         inputs_embeds = self.model._embed_input_ids(input_ids)
-        audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+        audio_embeds = audio_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
         special_audio_mask = self.model.get_placeholder_mask(input_ids, inputs_embeds, audio_embeds)
         inputs_embeds = inputs_embeds.masked_scatter(special_audio_mask, audio_embeds)
 

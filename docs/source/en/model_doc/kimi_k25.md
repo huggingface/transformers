@@ -115,6 +115,8 @@ print(generated_text)
 
 [[autodoc]] Kimi_K25Model
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## Kimi_K25ForConditionalGeneration
 

@@ -283,6 +283,7 @@ loss.backward()
 
 [[autodoc]] GlmAsrModel
     - forward
+    - get_audio_embeds
 
 ## GlmAsrForConditionalGeneration
 

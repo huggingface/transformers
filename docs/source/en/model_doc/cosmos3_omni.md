@@ -72,12 +72,10 @@ print(output[0])
 
 [[autodoc]] Cosmos3OmniModel
     - forward
-    - get_video_features
-    - get_image_features
+    - get_video_embeds
+    - get_image_embeds
 
 ## Cosmos3OmniForConditionalGeneration
 
 [[autodoc]] Cosmos3OmniForConditionalGeneration
     - forward
-    - get_video_features
-    - get_image_features

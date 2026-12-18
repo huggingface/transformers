@@ -146,6 +146,7 @@ print(processor.decode(output[0, inputs["input_ids"].shape[1] :], skip_special_t
 
 [[autodoc]] MistralLarge4Model
     - forward
+    - get_image_embeds
 
 ## MistralLarge4ForConditionalGeneration
 

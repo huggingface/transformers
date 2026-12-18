@@ -31,6 +31,7 @@ from ...integrations import use_kernel_forward_from_hub
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
+    MultimodalEmbeddingOutput,
     MultimodalModelOutput,
     SequenceClassifierOutput,
     TokenClassifierOutput,
@@ -183,6 +184,8 @@ class UltraVBertPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class UltraVBertModel(UltraVBertPreTrainedModel):
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
+
     def __init__(self, config: UltraVBertConfig):
         super().__init__(config)
         self.padding_idx = self.config.text_config.pad_token_id
@@ -211,12 +214,12 @@ class UltraVBertModel(UltraVBertPreTrainedModel):
     @auto_docstring(
         custom_intro="Encodes images into continuous embeddings that can be forwarded to the language model."
     )
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         pixel_attention_mask: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
             The tensors corresponding to the input images.
@@ -230,10 +233,10 @@ class UltraVBertModel(UltraVBertPreTrainedModel):
         # Remove padding images - padding images are full 0.
         nb_values_per_image = pixel_values.shape[1:].numel()
         real_images_inds = (pixel_values == 0.0).sum(dim=(-1, -2, -3)) != nb_values_per_image
+        num_real_images_per_batch = real_images_inds.view(batch_size, num_images).sum(dim=1)
 
         # If no images, leave one empty image.
         real_images_inds[0] |= ~torch.any(real_images_inds)
-        num_real_images_per_batch = real_images_inds.view(batch_size, num_images).sum(dim=1)
 
         pixel_values = pixel_values[real_images_inds].contiguous()
         # Handle the vision attention mask
@@ -260,11 +263,15 @@ class UltraVBertModel(UltraVBertPreTrainedModel):
 
         # Modality projection & resampling
         image_features = self.connector(image_hidden_states)
-        image_outputs.pooler_output = [
-            f.reshape(-1, f.shape[-1]) for f in image_features.split(num_real_images_per_batch.tolist())
-        ]
-
-        return image_outputs
+        # One item per sample: its images' rows
+        split_sizes = num_real_images_per_batch * image_features.shape[1]
+        return MultimodalEmbeddingOutput(
+            embeds=image_features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring(checkpoint="athrael-soju/UltraVBERT")
@@ -292,14 +299,13 @@ class UltraVBertModel(UltraVBertPreTrainedModel):
         # Images processing
         image_outputs = None
         if pixel_values is not None:
-            image_outputs = self.get_image_features(
+            image_outputs = self.get_image_embeds(
                 pixel_values=pixel_values, pixel_attention_mask=pixel_attention_mask, return_dict=True
             )
-            image_hidden_states = image_outputs.pooler_output
+            image_hidden_states = image_outputs.embeds
 
         # Merge image and text embeddings
         if image_hidden_states is not None:
-            image_hidden_states = torch.cat(image_hidden_states, dim=0)
             image_hidden_states = image_hidden_states.to(dtype=inputs_embeds.dtype, device=inputs_embeds.device)
             special_image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_hidden_states

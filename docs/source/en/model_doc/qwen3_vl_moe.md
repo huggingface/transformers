@@ -105,12 +105,10 @@ print(output_text)
 
 [[autodoc]] Qwen3VLMoeModel
     - forward
-    - get_video_features
-    - get_image_features
+    - get_video_embeds
+    - get_image_embeds
 
 ## Qwen3VLMoeForConditionalGeneration
 
 [[autodoc]] Qwen3VLMoeForConditionalGeneration
     - forward
-    - get_video_features
-    - get_image_features

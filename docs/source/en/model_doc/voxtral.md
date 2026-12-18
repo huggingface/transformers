@@ -356,9 +356,9 @@ This model was contributed by [Eustache Le Bihan](https://huggingface.co/eustlb)
 
 [[autodoc]] VoxtralModel
     - forward
+    - get_audio_embeds
 
 ## VoxtralForConditionalGeneration
 
 [[autodoc]] VoxtralForConditionalGeneration
     - forward
-    - get_audio_features

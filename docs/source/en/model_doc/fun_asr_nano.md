@@ -202,6 +202,7 @@ print(processor.decode(generated_ids, skip_special_tokens=True)[0])
 
 [[autodoc]] FunAsrNanoModel
     - forward
+    - get_audio_embeds
 
 ## FunAsrNanoForConditionalGeneration
 

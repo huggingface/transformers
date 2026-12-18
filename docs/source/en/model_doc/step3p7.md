@@ -97,6 +97,7 @@ print(processor.batch_decode(generated_ids, skip_special_tokens=True)[0])
 
 [[autodoc]] Step3p7Model
     - forward
+    - get_image_embeds
 
 ## Step3p7ForConditionalGeneration
 

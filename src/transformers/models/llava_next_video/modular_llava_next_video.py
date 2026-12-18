@@ -22,10 +22,12 @@ from torch import nn
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -136,7 +138,7 @@ class LlavaNextVideoModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def video_hidden_states(self):
         logger.warning_once(
             "`video_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.video_outputs.embeds` to obtain the embeddings."
         )
         return self.video_outputs.pooler_output
 
@@ -146,7 +148,7 @@ class LlavaNextVideoCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def video_hidden_states(self):
         logger.warning_once(
             "`video_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.video_outputs.embeds` to obtain the embeddings."
         )
         return self.video_outputs.pooler_output
 
@@ -198,6 +200,9 @@ class LlavaNextVideoPreTrainedModel(LlavaNextPreTrainedModel):
 
 
 class LlavaNextVideoModel(LlavaNextModel):
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
+    _deprecated_video_features_layout = "stacked"  # `pooler_output` of `get_video_features`
+
     def __init__(self, config: LlavaNextVideoConfig, **super_kwargs):
         super().__init__(config, **super_kwargs)
         self.vision_resampler = LlavaNextVideoPooler(config)
@@ -209,14 +214,14 @@ class LlavaNextVideoModel(LlavaNextModel):
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_sizes: torch.Tensor,
         vision_feature_layer: int | list[int] | list[int] | None = None,
         vision_feature_select_strategy: str | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(batch_size, num_patches, channels, height, width)`)
             The tensors corresponding to the input images.
@@ -271,9 +276,13 @@ class LlavaNextVideoModel(LlavaNextModel):
             vision_feature_select_strategy,
             image_newline=self.image_newline,
         )
-        image_outputs.pooler_output = image_features
-
-        return image_outputs
+        return MultimodalEmbeddingOutput(
+            embeds=torch.cat(image_features, dim=0),
+            num_tokens=feature_lens,
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+        )
 
     @merge_with_config_defaults
     @can_return_tuple
@@ -281,13 +290,13 @@ class LlavaNextVideoModel(LlavaNextModel):
     @auto_docstring(
         custom_intro="Obtains video last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_video_features(
+    def get_video_embeds(
         self,
         pixel_values_videos: torch.Tensor,
         vision_feature_layer: int | list[int] | list[int] | None = None,
         vision_feature_select_strategy: str | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values_videos (`torch.Tensor]` of shape `(batch_size, num_frames, channels, height, width)`)
             The tensors corresponding to the input video.
@@ -322,8 +331,15 @@ class LlavaNextVideoModel(LlavaNextModel):
         # Same as image features except that video has pooling layer
         video_features = self.vision_resampler(selected_video_features)
         video_features = self.multi_modal_projector(video_features)
-        video_outputs.pooler_output = video_features.unflatten(0, (batch_size, frames)).flatten(1, 2)
-        return video_outputs
+        features = video_features.unflatten(0, (batch_size, frames)).flatten(1, 2)
+        split_sizes = torch.full(features.shape[:1], features.shape[1], device=features.device)
+        return MultimodalEmbeddingOutput(
+            embeds=features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=video_outputs.last_hidden_state,
+            hidden_states=video_outputs.hidden_states,
+            attentions=video_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self,
@@ -370,6 +386,7 @@ class LlavaNextVideoModel(LlavaNextModel):
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @merge_mm_encoder_outputs
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -399,7 +416,7 @@ class LlavaNextVideoModel(LlavaNextModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values,
                 image_sizes,
                 vision_feature_layer=vision_feature_layer,
@@ -408,16 +425,14 @@ class LlavaNextVideoModel(LlavaNextModel):
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = torch.cat(mm_encoder_outputs["image"].pooler_output, dim=0).to(
-                inputs_embeds.device, inputs_embeds.dtype
-            )
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
 
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_features(
+            mm_encoder_outputs["video"] = self.get_video_embeds(
                 pixel_values_videos,
                 vision_feature_layer=vision_feature_layer,
                 vision_feature_select_strategy=vision_feature_select_strategy,
@@ -425,10 +440,7 @@ class LlavaNextVideoModel(LlavaNextModel):
             )
 
         if mm_encoder_outputs.get("video") is not None:
-            video_features = [feature.flatten(0, 1) for feature in mm_encoder_outputs["video"].pooler_output]
-            video_feature_lens = [feature.size(0) for feature in video_features]
-            video_features = torch.cat(video_features, dim=0)
-            video_feature_lens = torch.tensor(video_feature_lens, dtype=torch.long, device=video_features.device)
+            video_features = mm_encoder_outputs["video"].embeds
             video_features = video_features.to(inputs_embeds.device, inputs_embeds.dtype)
 
             _, special_video_mask = self.get_placeholder_mask(
@@ -451,34 +463,6 @@ class LlavaNextVideoModel(LlavaNextModel):
 
 
 class LlavaNextVideoForConditionalGeneration(LlavaNextForConditionalGeneration):
-    @merge_with_config_defaults
-    @can_return_tuple
-    @auto_docstring
-    def get_video_features(
-        self,
-        pixel_values_videos: torch.Tensor,
-        vision_feature_layer: int | list[int] | list[int] | None = None,
-        vision_feature_select_strategy: str | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
-        r"""
-        pixel_values_videos (`torch.Tensor]` of shape `(batch_size, num_frames, channels, height, width)`)
-            The tensors corresponding to the input video.
-        vision_feature_layer (`Union[int, list[int]]`, *optional*):
-            The index of the layer to select the vision feature. If multiple indices are provided,
-            the vision feature of the corresponding indices will be concatenated to form the
-            vision features.
-        vision_feature_select_strategy (`str`, *optional*):
-            The feature selection strategy used to select the vision feature from the vision backbone.
-            Can be one of `"default"` or `"full"`
-        """
-        return self.model.get_video_features(
-            pixel_values_videos=pixel_values_videos,
-            vision_feature_layer=vision_feature_layer,
-            vision_feature_select_strategy=vision_feature_select_strategy,
-            **kwargs,
-        )
-
     @merge_with_config_defaults
     @can_return_tuple
     @auto_docstring

@@ -108,6 +108,9 @@ language-model head and generation interface. `Dots3NoteForCausalLM` is the text
 
 [[autodoc]] Dots3NoteModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
+    - get_audio_embeds
 
 ## Dots3NoteForConditionalGeneration
 

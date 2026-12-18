@@ -21,7 +21,8 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
+from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, MultimodalEmbeddingOutput
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
@@ -53,6 +54,17 @@ class BaseModelOutputWithVisualIndicatorFeatures(BaseModelOutputWithPooling):
     r"""
     visual_indicator_features (`torch.Tensor` of shape `(batch_size, visual_indicator_size)`):
         Visual indicator features extracted from the model, which can be used for auxiliary tasks or further processing.
+    """
+
+    visual_indicator_features: torch.Tensor | None = None
+
+
+@auto_docstring
+@dataclass
+class Ovis2ImageEmbedsOutput(MultimodalEmbeddingOutput):
+    r"""
+    visual_indicator_features (`torch.Tensor` of shape `(visual_indicator_size, hidden_size)`):
+        Embeddings of the visual indicator tokens, which mark the image boundaries in the text.
     """
 
     visual_indicator_features: torch.Tensor | None = None
@@ -246,6 +258,8 @@ class Ovis2VisionModel(Ovis2PreTrainedModel):
 
 
 class Ovis2Model(LlavaModel):
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
+
     def __init__(self, config: Ovis2Config):
         super().__init__(config)
         self.vision_tower = Ovis2VisionModel(config.vision_config)
@@ -261,11 +275,11 @@ class Ovis2Model(LlavaModel):
     @auto_docstring(
         custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
     )
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithVisualIndicatorFeatures:
+    ) -> tuple | Ovis2ImageEmbedsOutput:
         image_outputs = self.vision_tower(pixel_values, return_dict=True, **kwargs)
         image_features = image_outputs.pooler_output
         batch_size, img_seq_len, _ = image_features.shape
@@ -284,14 +298,19 @@ class Ovis2Model(LlavaModel):
             self.visual_vocab_size,
             dtype=torch.long,
         ).to(image_features.device)
-        image_outputs.pooler_output = image_features
-        image_outputs.visual_indicator_features = self.visual_embeddings_table(visual_indicator)
-
-        return image_outputs
+        return Ovis2ImageEmbedsOutput(
+            embeds=image_features.flatten(0, 1),
+            num_tokens=torch.full(image_features.shape[:1], image_features.shape[1], device=image_features.device),
+            last_hidden_state=image_outputs.last_hidden_state,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+            visual_indicator_features=self.visual_embeddings_table(visual_indicator),
+        )
 
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @merge_mm_encoder_outputs
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -316,10 +335,10 @@ class Ovis2Model(LlavaModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(pixel_values=pixel_values, return_dict=True)
+            mm_encoder_outputs["image"] = self.get_image_embeds(pixel_values=pixel_values, return_dict=True)
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output
+            image_features = mm_encoder_outputs["image"].embeds
             visual_indicator_features = mm_encoder_outputs["image"].visual_indicator_features
 
             special_image_mask = self.get_placeholder_mask(
@@ -359,12 +378,6 @@ class Ovis2ForConditionalGeneration(LlavaForConditionalGeneration, GenerationMix
     def __init__(self, config: Ovis2Config):
         super().__init__(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-
-    @auto_docstring
-    def get_image_features(
-        self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithVisualIndicatorFeatures:
-        return self.model.get_image_features(pixel_values=pixel_values, **kwargs)
 
     @can_return_tuple
     @auto_docstring

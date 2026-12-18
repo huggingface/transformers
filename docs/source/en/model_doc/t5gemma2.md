@@ -105,7 +105,7 @@ print(processor.decode(generation[0]))
 
 [[autodoc]] T5Gemma2ForConditionalGeneration
     - forward
-    - get_image_features
+    - get_image_embeds
 
 ## T5Gemma2ForSequenceClassification
 

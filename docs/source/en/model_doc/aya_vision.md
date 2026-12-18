@@ -263,9 +263,11 @@ print(processor.tokenizer.decode(generated[0], skip_special_tokens=True))
 ## AyaVisionModel
 
 [[autodoc]] AyaVisionModel
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
 
 ## AyaVisionForConditionalGeneration
 
 [[autodoc]] AyaVisionForConditionalGeneration
     - forward
-    - get_image_features

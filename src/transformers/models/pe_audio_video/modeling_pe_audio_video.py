@@ -743,6 +743,8 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
         r"audio_video_encoder\.embedder\.audio_encoder\.(?!rotary_emb)": r"audio_model\.audio_encoder\.(?!rotary_emb)",
         r"audio_video_encoder\.embedder\.video_encoder\.(?!rotary_emb|.*\.rope\.(?:pos_embed|bands))": r"video_model\.video_encoder\.(?!rotary_emb|.*\.rope\.(?:pos_embed|bands))",
     }
+    _deprecated_audio_features_layout = None  # contrastive: no alias
+    _deprecated_video_features_layout = None  # contrastive: no alias
 
     def __init__(self, config: PeAudioVideoConfig):
         super().__init__(config)

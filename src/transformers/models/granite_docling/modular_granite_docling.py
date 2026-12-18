@@ -37,7 +37,12 @@ from ...image_utils import (
     make_nested_list_of_images,
 )
 from ...masking_utils import create_causal_mask
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
+from ...modeling_outputs import (
+    BaseModelOutputWithPast,
+    BaseModelOutputWithPooling,
+    MultimodalEmbeddingOutputWithDeepstackFeatures,
+)
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
 from ...utils import TensorType, TransformersKwargs, auto_docstring, can_return_tuple, logging
@@ -747,13 +752,12 @@ class GraniteDoclingCausalLMOutputWithPast(AriaCausalLMOutputWithPast): ...
 @dataclass
 class GraniteDoclingImageFeaturesOutput(BaseModelOutputWithPooling):
     r"""
-    pooler_output (`tuple[torch.FloatTensor]` of length `batch_size`):
-        Image tokens of each sample, in tile order, projected to the text hidden size. Each tensor has shape
-        `(num_image_tokens, hidden_size)`. A tile yields `image_seq_len` tokens on the coarse connector path and four
-        times as many on the fine path. Generation repeats these per-sample tensors across beams.
-    deepstack_features (`list[tuple[torch.FloatTensor]]`, *optional*):
-        One projected intermediate vision encoder hidden state per entry of `config.deepstack_visual_indexes`. Each
-        entry is split per sample, with the same layout as `pooler_output`.
+    pooler_output (`torch.FloatTensor` of shape `(num_image_tokens, hidden_size)`, *optional*):
+        Image tokens of every tile, in tile order, projected to the text hidden size. A tile yields `image_seq_len`
+        tokens on the coarse connector path and four times as many on the fine path.
+    deepstack_features (`list[torch.FloatTensor]`, *optional*):
+        One projected intermediate vision encoder hidden state per entry of `config.deepstack_visual_indexes`, with
+        the same layout as `pooler_output`.
     router_logits (`torch.FloatTensor` of shape `(batch_size,)`, *optional*):
         Logits of the density router, one per sample. Returned when the model has a router.
     fine_route_mask (`torch.BoolTensor` of shape `(batch_size,)`, *optional*):
@@ -761,6 +765,27 @@ class GraniteDoclingImageFeaturesOutput(BaseModelOutputWithPooling):
     """
 
     deepstack_features: list[torch.FloatTensor] | None = None
+    router_logits: torch.FloatTensor | None = None
+    fine_route_mask: torch.BoolTensor | None = None
+
+
+@auto_docstring(
+    custom_intro="""
+    Output of `GraniteDoclingModel.get_image_embeds`.
+    """
+)
+@dataclass
+class GraniteDoclingImageEmbedsOutput(MultimodalEmbeddingOutputWithDeepstackFeatures):
+    r"""
+    deepstack_features (`list[torch.FloatTensor]`, *optional*):
+        One projected intermediate vision encoder hidden state per entry of `config.deepstack_visual_indexes`, with
+        the same rows as `embeds`.
+    router_logits (`torch.FloatTensor` of shape `(batch_size,)`, *optional*):
+        Logits of the density router, one per sample. Returned when the model has a router.
+    fine_route_mask (`torch.BoolTensor` of shape `(batch_size,)`, *optional*):
+        The connector path of each sample, `True` for the fine path.
+    """
+
     router_logits: torch.FloatTensor | None = None
     fine_route_mask: torch.BoolTensor | None = None
 
@@ -1057,6 +1082,8 @@ class GraniteDoclingVisionModel(Idefics3VisionTransformer):
     """
 )
 class GraniteDoclingModel(Idefics3Model):
+    _deprecated_image_features_layout = "tuple"  # `pooler_output` of `get_image_features`
+
     def __init__(self, config: GraniteDoclingConfig):
         GraniteDoclingPreTrainedModel.__init__(self, config)
         self.padding_idx = self.config.text_config.pad_token_id
@@ -1105,13 +1132,13 @@ class GraniteDoclingModel(Idefics3Model):
 
     @can_return_tuple
     @auto_docstring
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.FloatTensor,
         pixel_attention_mask: torch.BoolTensor,
         fine_route: bool | str = False,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | GraniteDoclingImageFeaturesOutput:
+    ) -> tuple | GraniteDoclingImageEmbedsOutput:
         r"""
         pixel_values (`torch.FloatTensor` of shape `(batch_size, num_tiles, num_channels, image_size, image_size)`):
             The tensors corresponding to the input image tiles.
@@ -1173,10 +1200,17 @@ class GraniteDoclingModel(Idefics3Model):
             for per_sample_layer_features, route_layer_features in zip(deepstack_features, route_deepstack_features):
                 for sample_idx, sample_features in zip(route_sample_ids, route_layer_features.split(split_sizes)):
                     per_sample_layer_features[sample_idx] = sample_features
-        image_outputs.pooler_output = tuple(image_features)
-        image_outputs.deepstack_features = [tuple(layer_features) for layer_features in deepstack_features]
-        image_outputs.fine_route_mask = fine_route_mask
-        return image_outputs
+        tokens_per_tile = torch.where(fine_route_mask, self.image_seq_len * 4, self.image_seq_len)
+        return GraniteDoclingImageEmbedsOutput(
+            last_hidden_state=last_hidden_state,
+            embeds=torch.cat(image_features),
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+            num_tokens=tiles_per_sample * tokens_per_tile,
+            deepstack_features=[torch.cat(layer_features) for layer_features in deepstack_features],
+            router_logits=image_outputs.router_logits,
+            fine_route_mask=fine_route_mask,
+        )
 
     def predict_fine_route(
         self, pixel_values: torch.FloatTensor, pixel_attention_mask: torch.BoolTensor
@@ -1220,7 +1254,7 @@ class GraniteDoclingModel(Idefics3Model):
         """
         mm_encoder_outputs = {} if mm_encoder_outputs is None else mm_encoder_outputs
         if mm_encoder_outputs.get("image") is None:
-            mm_encoder_outputs["image"] = self.get_image_features(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, pixel_attention_mask, fine_route="auto", return_dict=True
             )
         if attention_mask is None:
@@ -1255,6 +1289,7 @@ class GraniteDoclingModel(Idefics3Model):
         """
     )
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @merge_mm_encoder_outputs
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -1302,18 +1337,15 @@ class GraniteDoclingModel(Idefics3Model):
         mm_encoder_outputs = {} if mm_encoder_outputs is None else mm_encoder_outputs
         if mm_encoder_outputs.get("image") is not None or pixel_values is not None:
             if mm_encoder_outputs.get("image") is None:
-                mm_encoder_outputs["image"] = self.get_image_features(
+                mm_encoder_outputs["image"] = self.get_image_embeds(
                     pixel_values, pixel_attention_mask, fine_route=fine_route, return_dict=True
                 )
             image_outputs = mm_encoder_outputs["image"]
-            image_hidden_states = torch.cat(image_outputs.pooler_output, dim=0).to(
-                inputs_embeds.device, inputs_embeds.dtype
-            )
+            image_hidden_states = image_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             deepstack_visual_embeds = image_outputs.deepstack_features
             if deepstack_visual_embeds is not None:
                 deepstack_visual_embeds = [
-                    torch.cat(features, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
-                    for features in deepstack_visual_embeds
+                    features.to(inputs_embeds.device, inputs_embeds.dtype) for features in deepstack_visual_embeds
                 ]
             special_image_mask = self.get_placeholder_mask(input_ids, inputs_embeds, image_hidden_states)
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask.unsqueeze(-1), image_hidden_states)

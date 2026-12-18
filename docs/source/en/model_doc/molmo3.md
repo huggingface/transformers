@@ -335,6 +335,8 @@ a 3D box in every frame, pass each frame as an image.
 
 [[autodoc]] Molmo3Model
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## Molmo3TextModel
 

@@ -255,6 +255,9 @@ visualizer("<img>What is shown in this image?")
 ## Gemma3Model
 
 [[autodoc]] Gemma3Model
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
 
 ## Gemma3ForCausalLM
 
@@ -265,7 +268,6 @@ visualizer("<img>What is shown in this image?")
 
 [[autodoc]] Gemma3ForConditionalGeneration
     - forward
-    - get_image_features
 
 ## Gemma3ForSequenceClassification
 

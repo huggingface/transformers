@@ -32,12 +32,14 @@ from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...generation import GenerationMixin
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
     CausalLMOutputWithPast,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -82,7 +84,7 @@ class Gemma3nModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -90,7 +92,7 @@ class Gemma3nModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -102,7 +104,7 @@ class Gemma3nCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -110,7 +112,7 @@ class Gemma3nCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -1916,6 +1918,8 @@ class Gemma3nModel(Gemma3nPreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
     _supports_flash_attn = True  # no bidirectional mask over image tokens, unlike PaliGemma
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
+    _deprecated_audio_features_layout = "padded"  # `pooler_output` of `get_audio_features`
 
     def __init__(self, config: Gemma3nConfig):
         super().__init__(config)
@@ -1930,11 +1934,11 @@ class Gemma3nModel(Gemma3nPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the vision model into language model space.")
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         vision_outputs = self.vision_tower(pixel_values=pixel_values, do_pooling=False, return_dict=True, **kwargs)
         last_hidden_state = vision_outputs.last_hidden_state
         # Convert from (batch, channels, height, width) to (batch, height * width, channels) where:
@@ -1946,9 +1950,15 @@ class Gemma3nModel(Gemma3nPreTrainedModel):
         ).permute(0, 2, 1)
         # Normalize and embed the soft tokens into language model space.
         last_hidden_state *= self.config.vision_config.hidden_size**0.5
-        vision_outputs.pooler_output = self.embed_vision(inputs_embeds=last_hidden_state)
-
-        return vision_outputs
+        features = self.embed_vision(inputs_embeds=last_hidden_state)
+        split_sizes = torch.full(features.shape[:1], features.shape[1], device=features.device)
+        return MultimodalEmbeddingOutput(
+            embeds=features.flatten(0, 1),
+            num_tokens=split_sizes,
+            last_hidden_state=vision_outputs.last_hidden_state,
+            hidden_states=vision_outputs.hidden_states,
+            attentions=vision_outputs.attentions,
+        )
 
     def get_placeholder_mask(
         self,
@@ -1996,6 +2006,7 @@ class Gemma3nModel(Gemma3nPreTrainedModel):
 
     @can_return_tuple
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @merge_mm_encoder_outputs
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,  # text inputs
@@ -2084,10 +2095,10 @@ class Gemma3nModel(Gemma3nPreTrainedModel):
         # Merge text and images
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(pixel_values, return_dict=True)
+            mm_encoder_outputs["image"] = self.get_image_embeds(pixel_values, return_dict=True)
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )
@@ -2096,25 +2107,8 @@ class Gemma3nModel(Gemma3nPreTrainedModel):
         # Merge text and audio
         audio_outputs = None
         if input_features is not None and input_features_mask is not None:
-            audio_outputs = self.get_audio_features(input_features, ~input_features_mask, return_dict=True)
-            audio_features = audio_outputs.pooler_output
-            audio_mask = audio_outputs.audio_mel_mask
-
-            # The Gemma3nProcessor expects all audio will be 30s in length and inserts 188 audio soft tokens into the
-            # text to account for this. However, the audio preprocessing and encoder do not gurarantee they will
-            # produce 188 soft tokens; they will produce at most that many tokens, but they may produce fewer tokens
-            # depending on the length of the longest audio input in the batch. When we encounter this situation, we pad
-            # the audio feature out to 188 soft tokens with the embedding of the last token in the embed_audio vocab.
-            audio_padding_toks = torch.tensor([[self.vocab_size - 1]], dtype=torch.long, device=audio_features.device)
-            audio_padding_embs = self.embed_audio(input_ids=audio_padding_toks)
-            audio_features = torch.where(audio_mask.unsqueeze(-1), audio_padding_embs, audio_features)
-
-            audio_batch_size, audio_seq_len, audio_embed_dim = audio_features.shape
-            extra_padding_tokens = self.config.audio_soft_tokens_per_image - audio_seq_len
-            extra_padding_features = audio_padding_embs.expand(audio_batch_size, extra_padding_tokens, audio_embed_dim)
-
-            audio_features = torch.cat((audio_features, extra_padding_features), dim=1)
-            audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
+            audio_outputs = self.get_audio_embeds(input_features, ~input_features_mask, return_dict=True)
+            audio_features = audio_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             _, special_audio_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, audio_features=audio_features
             )
@@ -2144,25 +2138,40 @@ class Gemma3nModel(Gemma3nPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the audio encoder into language model space.")
-    def get_audio_features(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         input_features_mask: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | Gemma3nAudioEncoderModelOutput:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
-        input_features (`torch.Tensor` of shape `(num_images, seq_length, num_features)`):
+        input_features (`torch.Tensor` of shape `(num_audios, seq_length, num_features)`):
             The tensors corresponding to the input audio.
-        input_features_mask (`torch.Tensor` of shape `(num_images, seq_length)`):
-            The attention mask for the input audio.
+        input_features_mask (`torch.Tensor` of shape `(num_audios, seq_length)`):
+            The mask of the padding frames of the input audio.
         """
         audio_outputs: Gemma3nAudioEncoderModelOutput = self.audio_tower(
             input_features, input_features_mask, return_dict=True, **kwargs
         )
         audio_embeds = self.embed_audio(inputs_embeds=audio_outputs.last_hidden_state)
-        audio_outputs.pooler_output = audio_embeds
 
-        return audio_outputs
+        # Pad to the processor's `audio_soft_tokens_per_image` rows with the last audio-vocab token
+        padding_ids = torch.full((1, 1), self.vocab_size - 1, dtype=torch.long, device=audio_embeds.device)
+        padding_embeds = self.embed_audio(input_ids=padding_ids)
+        audio_embeds = torch.where(audio_outputs.audio_mel_mask.unsqueeze(-1), padding_embeds, audio_embeds)
+        num_audios, num_soft_tokens, embed_dim = audio_embeds.shape
+        missing_embeds = padding_embeds.expand(
+            num_audios, self.config.audio_soft_tokens_per_image - num_soft_tokens, embed_dim
+        )
+        audio_embeds = torch.cat((audio_embeds, missing_embeds), dim=1)
+
+        return MultimodalEmbeddingOutput(
+            embeds=audio_embeds.flatten(0, 1),
+            num_tokens=torch.full((num_audios,), self.config.audio_soft_tokens_per_image, device=audio_embeds.device),
+            last_hidden_state=audio_outputs.last_hidden_state,
+            hidden_states=audio_outputs.hidden_states,
+            attentions=audio_outputs.attentions,
+        )
 
 
 @auto_docstring(
@@ -2183,10 +2192,6 @@ class Gemma3nForConditionalGeneration(Gemma3nPreTrainedModel, GenerationMixin):
         self.model = Gemma3nModel(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.post_init()
-
-    @auto_docstring
-    def get_image_features(self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]):
-        return self.model.get_image_features(pixel_values, **kwargs)
 
     @can_return_tuple
     @auto_docstring

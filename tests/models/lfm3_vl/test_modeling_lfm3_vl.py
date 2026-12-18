@@ -156,11 +156,11 @@ class Lfm3VlModelTest(VLMModelTest, unittest.TestCase):
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
             )
-        self.assertEqual(outputs.video_pooler_output.shape, (num_video_tokens, config.text_config.hidden_size))
+        self.assertEqual(outputs.video_outputs.embeds.shape, (num_video_tokens, config.text_config.hidden_size))
         with torch.no_grad():
             embeds = model.get_input_embeddings()(input_ids)
-            embeds[input_ids == config.image_token_id] = outputs.image_pooler_output
-            embeds[input_ids == config.video_token_id] = outputs.video_pooler_output
+            embeds[input_ids == config.image_token_id] = outputs.image_outputs.embeds
+            embeds[input_ids == config.video_token_id] = outputs.video_outputs.embeds
             expected = model.lm_head(model.model.language_model(inputs_embeds=embeds).last_hidden_state)
         torch.testing.assert_close(outputs.logits, expected)
 

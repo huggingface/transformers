@@ -178,15 +178,13 @@ print(decoded_output)
 
 [[autodoc]] MiniCPMV4_7Model
     - forward
-    - get_image_features
-    - get_video_features
+    - get_image_embeds
+    - get_video_embeds
 
 ## MiniCPMV4_7ForConditionalGeneration
 
 [[autodoc]] MiniCPMV4_7ForConditionalGeneration
     - forward
-    - get_image_features
-    - get_video_features
 
 ## MiniCPMV4_7Processor
 

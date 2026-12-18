@@ -85,12 +85,14 @@ with torch.inference_mode():
 ## Ovis2Model
 
 [[autodoc]] Ovis2Model
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
 
 ## Ovis2ForConditionalGeneration
 
 [[autodoc]] Ovis2ForConditionalGeneration
     - forward
-    - get_image_features
 
 ## Ovis2ImageProcessor
 

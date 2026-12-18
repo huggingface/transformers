@@ -303,15 +303,13 @@ and the processor pads on the left so that `generate` keeps producing from the e
 
 [[autodoc]] MiniCPMOcrModel
     - forward
-    - get_image_features
-    - get_video_features
+    - get_image_embeds
+    - get_video_embeds
 
 ## MiniCPMOcrForConditionalGeneration
 
 [[autodoc]] MiniCPMOcrForConditionalGeneration
     - forward
-    - get_image_features
-    - get_video_features
 
 ## MiniCPMOcrProcessor
 

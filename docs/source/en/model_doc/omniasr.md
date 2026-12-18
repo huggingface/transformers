@@ -299,6 +299,7 @@ print(processor.decode(generated_ids, skip_special_tokens=True)[0])
 
 [[autodoc]] OmniASRModel
     - forward
+    - get_audio_embeds
 
 ## OmniASRForConditionalGeneration
 

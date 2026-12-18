@@ -180,9 +180,11 @@ visualizer("<img> What is in this image?")
 ## PaliGemmaModel
 
 [[autodoc]] PaliGemmaModel
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
 
 ## PaliGemmaForConditionalGeneration
 
 [[autodoc]] PaliGemmaForConditionalGeneration
     - forward
-    - get_image_features

@@ -3693,10 +3693,33 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
 
             check_attentions_output(inputs_dict, config, model_class)
 
+    def _has_multimodal_getter(self, model_class, name):
+        """Whether `model_class` has the getter `name`, which only instances can tell (descriptors)."""
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        with torch.device("meta"):
+            return hasattr(model_class(config), name)
+
+    def test_placeholder_modalities_have_embeds_getters(self):
+        """Models with placeholder tokens have a `get_<modality>_embeds` returning flat `embeds`."""
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        # Some base models (InstructBlip) have no getter, only their heads
+        for model_class in self.all_generative_model_classes:
+            # No placeholders, e.g. dual encoders (CLIP) and RNN-T speech models
+            if not hasattr(model_class, "get_placeholder_mask"):
+                continue
+            model = model_class(copy.deepcopy(config))
+            for modality in set(model_class.input_modalities) & {"image", "video", "audio"}:
+                self.assertTrue(
+                    hasattr(model, f"get_{modality}_embeds"),
+                    f"{model_class.__name__} takes {modality} inputs into placeholders but has no `get_{modality}_embeds`",
+                )
+
     @parameterized.expand([True, False, None])
     def test_get_image_features_output(self, return_dict: bool | None):
         for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_image_features"):
+            if "image" not in model_class.input_modalities or not self._has_multimodal_getter(
+                model_class, "get_image_features"
+            ):
                 continue
 
             config, inputs_dict = self._image_features_prepare_config_and_inputs()
@@ -3775,35 +3798,6 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             else:
                 self.assertIsInstance(outputs, tuple, "get_image_features() must return a tuple if return_dict=False")
 
-    def test_get_image_features_pooler_output(self):
-        """
-        Generation assumes that encoded images always follow certain layout. This test is IMPORTANT
-        and should NEVER be skipped unless your model override beam-search expansion on `generate()`
-        """
-        for model_class in self.all_model_classes:
-            if model_class.__name__ not in get_values(MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES):
-                continue
-            if not hasattr(model_class, "get_image_features"):
-                continue
-
-            config, inputs_dict = self._image_features_prepare_config_and_inputs()
-            model = model_class(config).eval().to(torch_device)
-            with torch.no_grad():
-                pooler_output = model.get_image_features(**inputs_dict, return_dict=True).pooler_output
-            if pooler_output is None:
-                continue
-
-            self.assertEqual(
-                len(pooler_output),
-                self.model_tester.batch_size,
-                f"`pooler_output` should have one entry per image: {len(pooler_output)} != {self.model_tester.batch_size}",
-            )
-            self.assertEqual(
-                pooler_output[0].ndim,
-                2,
-                f"each sample in `pooler_output` should be a 2D array but got {pooler_output[0].ndim}",
-            )
-
     def test_get_image_features_hidden_states(self):
         def check_hidden_states_output(inputs_dict, config, model_class):
             model = model_class(copy.deepcopy(config))
@@ -3824,7 +3818,9 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             self.assertEqual(len(hidden_states), expected_num_hidden_states, "Number of hidden states layers mismatch")
 
         for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_image_features"):
+            if "image" not in model_class.input_modalities or not self._has_multimodal_getter(
+                model_class, "get_image_features"
+            ):
                 continue
 
             config, inputs_dict = self._image_features_prepare_config_and_inputs()
@@ -3916,7 +3912,9 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             return
 
         for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_image_features"):
+            if "image" not in model_class.input_modalities or not self._has_multimodal_getter(
+                model_class, "get_image_features"
+            ):
                 continue
 
             config, inputs_dict = self._image_features_prepare_config_and_inputs()
@@ -3936,10 +3934,56 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             set_value_subconfigs(config, "output_attentions", True)
             check_attentions_output(inputs_dict, config, model_class)
 
+    def test_get_modality_embeds_one_row_per_placeholder_token(self):
+        """`embeds` has one row per placeholder token, and no item in `num_tokens` spans two samples."""
+        from transformers.modeling_multimodal_utils import placeholder_features
+
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        input_ids = inputs_dict.get("input_ids")
+        if input_ids is None or input_ids.ndim != 2:
+            self.skipTest(reason="Placeholders are counted on `input_ids`")
+        for model_class in self.all_model_classes:
+            model = model_class(copy.deepcopy(config)).to(torch_device).eval()
+            for modality in set(model_class.input_modalities) & {"image", "video", "audio"}:
+                getter_name = f"get_{modality}_embeds"
+                if not hasattr(model, "get_placeholder_mask") or not hasattr(model, getter_name):
+                    continue
+                parameters = inspect.signature(getattr(model, getter_name)).parameters
+                getter_inputs = {key: value for key, value in inputs_dict.items() if key in parameters}
+                # Models whose videos reuse the image token say so through `_modality_token_id`
+                token_id = (
+                    model._modality_token_id(modality)
+                    if hasattr(model, "_modality_token_id")
+                    else getattr(model.config, f"{modality}_token_id", None)
+                )
+                tokens_per_sample = (input_ids == token_id).sum(-1).cpu() if token_id is not None else None
+                if not getter_inputs or tokens_per_sample is None or tokens_per_sample.sum() == 0:
+                    continue
+                with torch.no_grad():
+                    outputs = getattr(model, getter_name)(**getter_inputs, return_dict=True)
+                num_tokens = outputs.num_tokens.cpu()
+                # Granite 4 Vision only returns deepstack features
+                self.assertEqual(
+                    placeholder_features(outputs).shape[0],
+                    tokens_per_sample.sum().item(),
+                    f"{model_class.__name__}.{getter_name} should return one row per {modality} token",
+                )
+                self.assertEqual(num_tokens.sum().item(), tokens_per_sample.sum().item())
+                # Each sample's rows end where one of its items' rows end
+                sample_ends = set(tokens_per_sample.cumsum(0)[tokens_per_sample > 0].tolist())
+                item_ends = set(num_tokens.cumsum(0).tolist())
+                self.assertTrue(
+                    sample_ends <= item_ends,
+                    f"{model_class.__name__}.{getter_name}'s `num_tokens` {num_tokens.tolist()} do not split at the "
+                    f"samples' {modality} tokens {tokens_per_sample.tolist()}",
+                )
+
     @parameterized.expand([True, False, None])
     def test_get_audio_features_output(self, return_dict: bool | None):
         for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_audio_features"):
+            if "audio" not in model_class.input_modalities or not self._has_multimodal_getter(
+                model_class, "get_audio_features"
+            ):
                 continue
 
             config, inputs_dict = self._audio_features_prepare_config_and_inputs()
@@ -4022,7 +4066,9 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             self.assertEqual(len(hidden_states), expected_num_hidden_states, "Number of hidden states layers mismatch")
 
         for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_audio_features"):
+            if "audio" not in model_class.input_modalities or not self._has_multimodal_getter(
+                model_class, "get_audio_features"
+            ):
                 continue
 
             config, inputs_dict = self._audio_features_prepare_config_and_inputs()
@@ -4064,7 +4110,9 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             return
 
         for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_audio_features"):
+            if "audio" not in model_class.input_modalities or not self._has_multimodal_getter(
+                model_class, "get_audio_features"
+            ):
                 continue
 
             config, inputs_dict = self._audio_features_prepare_config_and_inputs()
@@ -4084,7 +4132,9 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
     @parameterized.expand([True, False, None])
     def test_get_video_features_output(self, return_dict: bool | None):
         for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_video_features"):
+            if "video" not in model_class.input_modalities or not self._has_multimodal_getter(
+                model_class, "get_video_features"
+            ):
                 continue
 
             config, inputs_dict = self._video_features_prepare_config_and_inputs()
@@ -4154,35 +4204,6 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             else:
                 self.assertIsInstance(outputs, tuple, "get_video_features() must return a tuple if return_dict=False")
 
-    def test_get_video_features_pooler_output(self):
-        """
-        Generation assumes that encoded images always follow certain layout. This test is IMPORTANT
-        and should NEVER be skipped unless your model override beam-search expansion on `generate()`
-        """
-        for model_class in self.all_model_classes:
-            if model_class.__name__ not in get_values(MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES):
-                continue
-            if not hasattr(model_class, "get_video_features"):
-                continue
-
-            config, inputs_dict = self._video_features_prepare_config_and_inputs()
-            model = model_class(config).eval().to(torch_device)
-            with torch.no_grad():
-                pooler_output = model.get_video_features(**inputs_dict, return_dict=True).pooler_output
-            if pooler_output is None:
-                continue
-
-            self.assertEqual(
-                len(pooler_output),
-                self.model_tester.batch_size,
-                f"batch_size mismatch for `pooler_output`: {len(pooler_output)} != {self.model_tester.batch_size}",
-            )
-            self.assertEqual(
-                pooler_output[0].ndim,
-                2,
-                f"each sample in `pooler_output` should be a 2D array but got {pooler_output[0].ndim}",
-            )
-
     def test_get_video_features_hidden_states(self):
         def check_hidden_states_output(inputs_dict, config, model_class):
             model = model_class(copy.deepcopy(config))
@@ -4203,7 +4224,9 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             self.assertEqual(len(hidden_states), expected_num_hidden_states, "Number of hidden states layers mismatch")
 
         for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_video_features"):
+            if "video" not in model_class.input_modalities or not self._has_multimodal_getter(
+                model_class, "get_video_features"
+            ):
                 continue
 
             config, inputs_dict = self._video_features_prepare_config_and_inputs()
@@ -4245,7 +4268,9 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             return
 
         for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_video_features"):
+            if "video" not in model_class.input_modalities or not self._has_multimodal_getter(
+                model_class, "get_video_features"
+            ):
                 continue
 
             config, inputs_dict = self._video_features_prepare_config_and_inputs()

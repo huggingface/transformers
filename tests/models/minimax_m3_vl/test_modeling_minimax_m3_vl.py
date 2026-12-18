@@ -259,7 +259,7 @@ class MiniMaxM3VLModelTest(VLMModelTest, unittest.TestCase):
 
             self.assertIsNotNone(outputs.video_outputs)
             self.assertEqual(
-                torch.cat(outputs.video_outputs.pooler_output, dim=0).shape[0],
+                outputs.video_outputs.embeds.shape[0],
                 2 * self.model_tester.batch_size * self.model_tester.num_image_tokens,
             )
 

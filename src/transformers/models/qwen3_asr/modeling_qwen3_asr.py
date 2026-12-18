@@ -36,6 +36,7 @@ from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -469,7 +470,7 @@ class Qwen3ASRModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -481,6 +482,7 @@ class Qwen3ASRModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class Qwen3ASRModel(Qwen3ASRPreTrainedModel):
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
     _tp_plan = None
     _pp_plan = None
     _keep_in_fp32_modules_strict = None
@@ -496,12 +498,12 @@ class Qwen3ASRModel(Qwen3ASRPreTrainedModel):
     @auto_docstring(
         custom_intro="This method is used to get the audio embeddings from input features (a log mel spectrogram)."
     )
-    def get_audio_features(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         input_features_mask: torch.LongTensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_features_mask (`torch.LongTensor` of shape `(batch_size, padded_feature_length)`):
             1 for valid mel frames and 0 for padding.
@@ -511,8 +513,14 @@ class Qwen3ASRModel(Qwen3ASRPreTrainedModel):
             input_features_mask=input_features_mask,
             **kwargs,
         )
-        audio_output.pooler_output = self.multi_modal_projector(audio_output.last_hidden_state)
-        return audio_output
+        split_sizes = _get_feat_extract_output_lengths(input_features_mask.sum(-1), self.audio_tower.n_window)
+        return MultimodalEmbeddingOutput(
+            embeds=self.multi_modal_projector(audio_output.last_hidden_state),
+            num_tokens=split_sizes,
+            last_hidden_state=audio_output.last_hidden_state,
+            hidden_states=audio_output.hidden_states,
+            attentions=audio_output.attentions,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor
@@ -562,8 +570,8 @@ class Qwen3ASRModel(Qwen3ASRPreTrainedModel):
 
         audio_outputs = None
         if input_features is not None:
-            audio_outputs = self.get_audio_features(input_features, input_features_mask, return_dict=True)
-            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            audio_outputs = self.get_audio_embeds(input_features, input_features_mask, return_dict=True)
+            audio_embeds = audio_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
@@ -590,7 +598,7 @@ class Qwen3ASRCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -609,9 +617,6 @@ class Qwen3ASRForConditionalGeneration(Qwen3ASRPreTrainedModel, GenerationMixin)
         self.model = Qwen3ASRModel(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.post_init()
-
-    def get_audio_features(self, input_features, input_features_mask, **kwargs):
-        return self.model.get_audio_features(input_features, input_features_mask, **kwargs)
 
     @can_return_tuple
     @auto_docstring

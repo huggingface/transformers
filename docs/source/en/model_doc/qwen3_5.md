@@ -118,6 +118,8 @@ print(tokenizer.decode(generated_ids[0], skip_special_tokens=True))
 
 [[autodoc]] Qwen3_5Model
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## Qwen3_5ForCausalLM
 

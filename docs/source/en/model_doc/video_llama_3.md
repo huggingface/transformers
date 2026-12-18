@@ -216,8 +216,8 @@ model = VideoLlama3ForConditionalGeneration.from_pretrained(
 
 [[autodoc]] VideoLlama3Model
     - forward
-    - get_video_features
-    - get_image_features
+    - get_video_embeds
+    - get_image_embeds
 
 ## VideoLlama3VisionModel
 
@@ -228,5 +228,3 @@ model = VideoLlama3ForConditionalGeneration.from_pretrained(
 
 [[autodoc]] VideoLlama3ForConditionalGeneration
     - forward
-    - get_video_features
-    - get_image_features

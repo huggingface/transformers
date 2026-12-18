@@ -65,10 +65,9 @@ print(output_text)
 
 [[autodoc]] LightOnOcrModel
     - forward
-    - get_image_features
+    - get_image_embeds
 
 ## LightOnOcrForConditionalGeneration
 
 [[autodoc]] LightOnOcrForConditionalGeneration
     - forward
-    - get_image_features

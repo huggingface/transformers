@@ -447,6 +447,9 @@ model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
 
 [[autodoc]] Qwen2_5OmniThinkerModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
+    - get_audio_embeds
 
 ## Qwen2_5OmniThinkerForConditionalGeneration
 

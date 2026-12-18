@@ -113,6 +113,8 @@ print(generated_text)
 
 [[autodoc]] Exaone4_5_Model
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## Exaone4_5_ForConditionalGeneration
 

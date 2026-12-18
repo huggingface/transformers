@@ -26,7 +26,7 @@ from ...audio_utils import (
 )
 from ...feature_extraction_utils import BatchFeature
 from ...masking_utils import create_bidirectional_mask
-from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
+from ...modeling_outputs import BaseModelOutput, MultimodalEmbeddingOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import ProcessingKwargs, Unpack, prepare_keyword_inputs, prepare_prompt_input
 from ...tokenization_utils_base import TextInput
@@ -499,16 +499,18 @@ class FunAsrNanoMultiModalProjector(nn.Module):
     """
 )
 class FunAsrNanoModel(AudioFlamingo3Model):
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
+
     @can_return_tuple
     @auto_docstring(
         custom_intro="This method is used to get the audio embeddings from input features, meaning inferring the audio encoder and the adaptor."
     )
-    def get_audio_features(
+    def get_audio_embeds(
         self,
         input_features: torch.Tensor,
         input_features_mask: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPooling:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         input_features (`torch.Tensor`):
             Audio features `(batch, time, feature_dim)` produced by the feature extractor (after LFR stacking).
@@ -516,8 +518,8 @@ class FunAsrNanoModel(AudioFlamingo3Model):
             Padding mask for the audio feature sequence, as returned by the processor.
 
         Returns:
-            [`~modeling_outputs.BaseModelOutputWithPooling`]: `last_hidden_state` holds the audio encoder output,
-            `pooler_output` holds the projected audio embeddings (flattened over valid positions), and
+            [`~modeling_outputs.MultimodalEmbeddingOutput`]: `last_hidden_state` holds the audio encoder output,
+            `embeds` holds the projected audio embeddings (flattened over valid positions), and
             `hidden_states`/`attentions` hold the per-layer encoder states and attention weights.
         """
         encoder_outputs = self.audio_tower(
@@ -531,11 +533,13 @@ class FunAsrNanoModel(AudioFlamingo3Model):
         audio_embeds = self.multi_modal_projector(encoder_out, input_features_mask, **kwargs)
         pooler_output = audio_embeds[input_features_mask.to(device=audio_embeds.device, dtype=torch.bool)]
 
-        return BaseModelOutputWithPooling(
+        split_sizes = input_features_mask.sum(-1)
+        return MultimodalEmbeddingOutput(
             last_hidden_state=encoder_out,
-            pooler_output=pooler_output,
+            embeds=pooler_output,
             hidden_states=encoder_outputs.hidden_states,
             attentions=encoder_outputs.attentions,
+            num_tokens=split_sizes,
         )
 
 

@@ -229,13 +229,11 @@ processor = AutoProcessor.from_pretrained("naver-hyperclovax/HyperCLOVAX-SEED-Th
 
 [[autodoc]] HyperCLOVAXVisionV2Model
     - forward
-    - get_image_features
-    - get_video_features
+    - get_image_embeds
+    - get_video_embeds
 
 ## HyperCLOVAXVisionV2ForConditionalGeneration
 
 [[autodoc]] HyperCLOVAXVisionV2ForConditionalGeneration
     - forward
-    - get_image_features
-    - get_video_features
 

@@ -104,9 +104,11 @@ A chat between a curious human and an artificial intelligence assistant. The ass
 ## VipLlavaModel
 
 [[autodoc]] VipLlavaModel
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
 
 ## VipLlavaForConditionalGeneration
 
 [[autodoc]] VipLlavaForConditionalGeneration
     - forward
-    - get_image_features

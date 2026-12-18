@@ -139,10 +139,9 @@ backbone.
 
 [[autodoc]] HunYuanVLModel
     - forward
-    - get_image_features
+    - get_image_embeds
 
 ## HunYuanVLForConditionalGeneration
 
 [[autodoc]] HunYuanVLForConditionalGeneration
     - forward
-    - get_image_features

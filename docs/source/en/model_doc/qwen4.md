@@ -97,6 +97,8 @@ For a video, replace the image entry with `{"type": "video", "path": "/path/to/v
 
 [[autodoc]] Qwen4Model
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## Qwen4ForCausalLM
 

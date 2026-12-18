@@ -219,9 +219,12 @@ model = VideoLlavaForConditionalGeneration.from_pretrained(
 ## VideoLlavaModel
 
 [[autodoc]] VideoLlavaModel
+    - forward
+    - get_image_embeds
+    - get_video_embeds
+    - get_placeholder_mask
 
 ## VideoLlavaForConditionalGeneration
 
 [[autodoc]] VideoLlavaForConditionalGeneration
     - forward
-    - get_image_features

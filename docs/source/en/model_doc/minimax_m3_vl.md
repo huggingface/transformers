@@ -243,6 +243,8 @@ everything, so the processor is kept on its own.
 
 [[autodoc]] MiniMaxM3VLModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## MiniMaxM3VLForCausalLM
 

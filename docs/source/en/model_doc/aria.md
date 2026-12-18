@@ -173,6 +173,9 @@ print(response)
 ## AriaModel
 
 [[autodoc]] AriaModel
+    - forward
+    - get_image_embeds
+    - get_placeholder_mask
 
 ## AriaTextForCausalLM
 
@@ -182,4 +185,3 @@ print(response)
 
 [[autodoc]] AriaForConditionalGeneration
     - forward
-    - get_image_features

@@ -29,9 +29,9 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub
 from ...modeling_outputs import (
-    BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -267,7 +267,7 @@ class VibeVoiceAsrModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -279,7 +279,7 @@ class VibeVoiceAsrCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -291,6 +291,8 @@ class VibeVoiceAsrCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     """
 )
 class VibeVoiceAsrModel(VibeVoiceAsrPreTrainedModel):
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
+
     def __init__(self, config: VibeVoiceAsrConfig):
         super().__init__(config)
         self.acoustic_tokenizer_encoder = AutoModel.from_config(config.acoustic_tokenizer_encoder_config)
@@ -307,7 +309,7 @@ class VibeVoiceAsrModel(VibeVoiceAsrPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Encode audio into embeddings that can be used by the language model.")
-    def get_audio_features(
+    def get_audio_embeds(
         self,
         input_values: torch.Tensor,
         padding_mask: torch.BoolTensor | None = None,
@@ -361,9 +363,15 @@ class VibeVoiceAsrModel(VibeVoiceAsrPreTrainedModel):
             positions = torch.arange(combined_features.shape[1], device=num_audio_tokens.device)
             # Keeps a mask already on the CPU from syncing with the accelerator
             padding_mask = (positions < num_audio_tokens[:, None]).cpu()
-            combined_features = combined_features[padding_mask]
-
-        return BaseModelOutputWithPooling(last_hidden_state=acoustic_latents, pooler_output=combined_features)
+            combined_features, split_sizes = combined_features[padding_mask], num_audio_tokens
+        else:
+            split_sizes = torch.full(
+                combined_features.shape[:1], combined_features.shape[1], device=combined_features.device
+            )
+            combined_features = combined_features.flatten(0, 1)
+        return MultimodalEmbeddingOutput(
+            last_hidden_state=acoustic_latents, embeds=combined_features, num_tokens=split_sizes
+        )
 
     @can_return_tuple
     @auto_docstring
@@ -392,10 +400,8 @@ class VibeVoiceAsrModel(VibeVoiceAsrPreTrainedModel):
 
         audio_outputs = None
         if input_values is not None and input_ids is not None:
-            audio_outputs = self.get_audio_features(
-                input_values=input_values, padding_mask=padding_mask, sample=sample
-            )
-            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            audio_outputs = self.get_audio_embeds(input_values=input_values, padding_mask=padding_mask, sample=sample)
+            audio_embeds = audio_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             audio_token_mask = (input_ids == self.config.audio_token_id).unsqueeze(-1)
             inputs_embeds = inputs_embeds.masked_scatter(audio_token_mask.to(inputs_embeds.device), audio_embeds)
@@ -427,9 +433,6 @@ class VibeVoiceAsrForConditionalGeneration(VibeVoiceAsrPreTrainedModel, Generati
         self.model = VibeVoiceAsrModel(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.post_init()
-
-    def get_audio_features(self, *args, **kwargs):
-        return self.model.get_audio_features(*args, **kwargs)
 
     @can_return_tuple
     @auto_docstring

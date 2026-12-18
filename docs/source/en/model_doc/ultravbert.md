@@ -82,6 +82,7 @@ print(fill_mask("Plants create <|mask|> through a process known as photosynthesi
 
 [[autodoc]] UltraVBertModel
     - forward
+    - get_image_embeds
 
 ## UltraVBertForMaskedLM
 

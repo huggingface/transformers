@@ -24,10 +24,12 @@ import torch.nn.functional as F
 from ... import initialization as init
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -956,9 +958,9 @@ class Emu3Model(Emu3PreTrainedModel):
     @auto_docstring(
         custom_intro="Tokenizes images into discrete tokens with VQGAN module and embeds them with text embeddings layer"
     )
-    def get_image_features(
+    def get_image_embeds(
         self, pixel_values: torch.Tensor, image_sizes: torch.LongTensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | Emu3VQVAEModelOutput:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)):
             The tensors corresponding to the input images.
@@ -966,17 +968,20 @@ class Emu3Model(Emu3PreTrainedModel):
         vqmodel_outputs: Emu3VQVAEModelOutput = self.vqmodel.encode(
             pixel_values, image_sizes, return_dict=True, **kwargs
         )
-        split_sizes = [
-            (height // self.vqmodel.vision_spatial_factor) * (width // self.vqmodel.vision_spatial_factor + 1)
-            for height, width in image_sizes
-        ]
+        heights, widths = torch.as_tensor(image_sizes, device=pixel_values.device).unbind(-1)
+        factor = self.vqmodel.vision_spatial_factor
         bpe_tokens_list = [
             self.vocabulary_mapping.convert_img2bpe(tokens).flatten() for tokens in vqmodel_outputs.image_tokens
         ]
         bpe_tokens = torch.cat(bpe_tokens_list)
         image_embeddings = self.get_input_embeddings()(bpe_tokens)
-        vqmodel_outputs.pooler_output = torch.split(image_embeddings, split_sizes)
-        return vqmodel_outputs
+        return MultimodalEmbeddingOutput(
+            embeds=image_embeddings,
+            num_tokens=(heights // factor) * (widths // factor + 1),
+            last_hidden_state=vqmodel_outputs.last_hidden_state,
+            hidden_states=vqmodel_outputs.hidden_states,
+            attentions=vqmodel_outputs.attentions,
+        )
 
     @torch.no_grad()
     def decode_image_tokens(self, image_tokens: torch.LongTensor, height: int, width: int):
@@ -1024,6 +1029,7 @@ class Emu3Model(Emu3PreTrainedModel):
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @merge_mm_encoder_outputs
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -1056,10 +1062,10 @@ class Emu3Model(Emu3PreTrainedModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(pixel_values, image_sizes)
+            mm_encoder_outputs["image"] = self.get_image_embeds(pixel_values, image_sizes)
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = torch.cat(mm_encoder_outputs["image"].pooler_output, dim=0)
+            image_features = mm_encoder_outputs["image"].embeds
             special_image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )

@@ -90,6 +90,7 @@ from .modeling_flash_attention_utils import (
     FLASH_ATTN_KERNEL_FALLBACK,
     lazy_import_flash_attention,
 )
+from .modeling_multimodal_utils import MultimodalMixin
 from .modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from .monkey_patching import apply_patches, patch_output_recorders
 from .pytorch_utils import id_tensor_storage
@@ -1069,7 +1070,13 @@ class EmbeddingAccessMixin:
 
 
 class PreTrainedModel(
-    nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToHubMixin, PeftAdapterMixin, DistributedMixin
+    nn.Module,
+    EmbeddingAccessMixin,
+    MultimodalMixin,
+    ModuleUtilsMixin,
+    PushToHubMixin,
+    PeftAdapterMixin,
+    DistributedMixin,
 ):
     r"""
     Base class for all models.

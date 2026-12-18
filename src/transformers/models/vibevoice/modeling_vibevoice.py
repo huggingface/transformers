@@ -30,9 +30,9 @@ from ...activations import ACT2FN
 from ...integrations import use_kernel_forward_from_hub
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
-    BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -245,6 +245,8 @@ class VibeVoicePreTrainedModel(PreTrainedModel):
     """
 )
 class VibeVoiceModel(VibeVoicePreTrainedModel):
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
+
     def __init__(self, config: VibeVoiceConfig):
         super().__init__(config)
         self.audio_tower = AutoModel.from_config(config.audio_config)
@@ -266,13 +268,13 @@ class VibeVoiceModel(VibeVoicePreTrainedModel):
         custom_intro="This method is used to get the audio embeddings (that replace placeholder audio tokens in the "
         "input sequence) and the acoustic features (used as diffusion target) from the input audio waveform."
     )
-    def get_audio_features(
+    def get_audio_embeds(
         self,
         input_values: torch.Tensor,
         padding_mask: torch.Tensor,
         sample: bool = True,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_values (`torch.Tensor`):
             Float values of (normalized) audio waveform.
@@ -298,9 +300,11 @@ class VibeVoiceModel(VibeVoicePreTrainedModel):
         padding_mask = (positions < num_audio_tokens[:, None]).cpu()
 
         pooler_output = self.multi_modal_projector(acoustic_features)
-        return BaseModelOutputWithPooling(
+        pooler_output = pooler_output[padding_mask]
+        return MultimodalEmbeddingOutput(
             last_hidden_state=acoustic_features[padding_mask],
-            pooler_output=pooler_output[padding_mask],
+            embeds=pooler_output,
+            num_tokens=num_audio_tokens,
         )
 
     def get_placeholder_mask(
@@ -352,8 +356,8 @@ class VibeVoiceModel(VibeVoicePreTrainedModel):
 
         audio_outputs = None
         if input_values is not None:
-            audio_outputs = self.get_audio_features(input_values, padding_mask, sample=sample)
-            audio_embeds = audio_outputs.pooler_output
+            audio_outputs = self.get_audio_embeds(input_values, padding_mask, sample=sample)
+            audio_embeds = audio_outputs.embeds
 
             # Replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(

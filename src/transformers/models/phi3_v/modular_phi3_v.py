@@ -28,7 +28,7 @@ from ...image_processing_backends import TorchvisionBackend
 from ...image_processing_utils import BatchFeature
 from ...image_transforms import group_images_by_shape, reorder_images
 from ...image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, ImageInput, PILImageResampling, SizeDict
-from ...modeling_outputs import BaseModelOutputWithPooling
+from ...modeling_outputs import MultimodalEmbeddingOutput
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import ImagesKwargs, MultiModalData, ProcessorMixin, Unpack
 from ...utils import TensorType, TransformersKwargs, auto_docstring
@@ -180,14 +180,14 @@ class Phi3VModel(LlavaNextModel):
     def pack_image_features(self, **super_kwargs):
         raise AttributeError("Not needed for Phi3V")
 
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_sizes: torch.Tensor,
         vision_feature_layer: int | list[int] | None = None,
         vision_feature_select_strategy: str | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(total_crops, channels, height, width)`)
             For each image, its global image followed by its crops, concatenated over all images.
@@ -221,9 +221,13 @@ class Phi3VModel(LlavaNextModel):
             sub_image = torch.cat([sub_image, newline.expand(rows * side, -1, -1)], dim=1)
             global_image = torch.cat([features[0], newline.expand(side, -1, -1)], dim=1)
             packed_features.append(torch.cat([sub_image.flatten(0, 1), separator, global_image.flatten(0, 1)]))
-        image_outputs.pooler_output = packed_features
-
-        return image_outputs
+        return MultimodalEmbeddingOutput(
+            last_hidden_state=image_outputs.last_hidden_state,
+            embeds=torch.cat(packed_features),
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+            num_tokens=torch.tensor([len(features) for features in packed_features], device=image_features.device),
+        )
 
     def forward(self, **super_kwargs):
         r"""
@@ -244,19 +248,8 @@ class Phi3VModel(LlavaNextModel):
     """
 )
 class Phi3VForConditionalGeneration(LlavaNextForConditionalGeneration):
-    def get_image_features(self, **super_kwargs):
-        r"""
-        pixel_values (`torch.Tensor` of shape `(total_crops, channels, height, width)`)
-            For each image, its global image followed by its crops, concatenated over all images.
-        image_sizes (`torch.LongTensor` of shape `(num_images, 2)`)
-            Number of rows and columns of crops of each image.
-        vision_feature_layer (`int`, *optional*):
-            The index of the layer to select the vision feature.
-        vision_feature_select_strategy (`str`, *optional*):
-            The feature selection strategy used to select the vision feature from the vision backbone.
-            `"default"` removes the CLS token.
-        """
-        return super().get_image_features(**super_kwargs)
+    # The prefill reruns with the long RoPE factors
+    _reuses_mm_encoder_outputs = True
 
     def pack_image_features(self, **super_kwargs):
         raise AttributeError("Not needed for Phi3V")

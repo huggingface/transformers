@@ -125,13 +125,12 @@ print(outputs)
 
 [[autodoc]] Cohere2VisionForConditionalGeneration
     - forward
-    - get_image_features
 
 ## Cohere2VisionModel
 
 [[autodoc]] Cohere2VisionModel
     - forward
-    - get_image_features
+    - get_image_embeds
 
 ## Cohere2VisionImageProcessor
 

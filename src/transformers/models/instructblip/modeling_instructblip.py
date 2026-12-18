@@ -26,12 +26,14 @@ from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPastAndCrossAttentions,
     BaseModelOutputWithPooling,
     BaseModelOutputWithPoolingAndCrossAttentions,
     CausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
     Seq2SeqLMOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -49,7 +51,7 @@ logger = logging.get_logger(__name__)
 
 @auto_docstring
 @dataclass
-class BaseModelOutputWithVisionQformerOutputs(BaseModelOutputWithPooling):
+class BaseModelOutputWithVisionQformerOutputs(MultimodalEmbeddingOutput):
     r"""
     vision_outputs (`BaseModelOutputWithPooling`):
         Outputs of the vision encoder.
@@ -1030,6 +1032,7 @@ class InstructBlipForConditionalGeneration(InstructBlipPreTrainedModel, Generati
 
     _can_compile_fullgraph = True
     _keep_in_fp32_modules = ["query_tokens"]  # TODO @ArthurZucker I don't know why this is required for FP8
+    _deprecated_image_features_layout = "stacked"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: InstructBlipConfig):
         super().__init__(config)
@@ -1089,7 +1092,7 @@ class InstructBlipForConditionalGeneration(InstructBlipPreTrainedModel, Generati
 
     @can_return_tuple
     @auto_docstring
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         qformer_input_ids: torch.LongTensor,
@@ -1124,7 +1127,12 @@ class InstructBlipForConditionalGeneration(InstructBlipPreTrainedModel, Generati
             return_dict=True,
             **kwargs,
         )
-        vision_outputs = BaseModelOutputWithVisionQformerOutputs(**vision_outputs, vision_outputs=vision_outputs)
+        vision_outputs = BaseModelOutputWithVisionQformerOutputs(
+            last_hidden_state=vision_outputs.last_hidden_state,
+            hidden_states=vision_outputs.hidden_states,
+            attentions=vision_outputs.attentions,
+            vision_outputs=vision_outputs,
+        )
         image_embeds = vision_outputs[0]
 
         # step 2: forward the query tokens through the QFormer, using the image embeddings for cross-attention
@@ -1151,8 +1159,10 @@ class InstructBlipForConditionalGeneration(InstructBlipPreTrainedModel, Generati
 
         # step 3: use the language model, conditioned on the query outputs and the prompt
         image_features = self.language_projection(query_output)
-        vision_outputs.pooler_output = image_features
-
+        vision_outputs.num_tokens = torch.full(
+            image_features.shape[:1], image_features.shape[1], device=image_features.device
+        )
+        vision_outputs.embeds = image_features.flatten(0, 1)
         return vision_outputs
 
     def get_placeholder_mask(self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor):
@@ -1172,6 +1182,7 @@ class InstructBlipForConditionalGeneration(InstructBlipPreTrainedModel, Generati
 
     @can_return_tuple
     @auto_docstring
+    @merge_mm_encoder_outputs
     def forward(
         self,
         pixel_values: torch.Tensor,
@@ -1254,14 +1265,14 @@ class InstructBlipForConditionalGeneration(InstructBlipPreTrainedModel, Generati
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None:
-            mm_encoder_outputs["image"]: BaseModelOutputWithVisionQformerOutputs = self.get_image_features(
+            mm_encoder_outputs["image"]: BaseModelOutputWithVisionQformerOutputs = self.get_image_embeds(
                 pixel_values,
                 qformer_input_ids=qformer_input_ids,
                 qformer_attention_mask=qformer_attention_mask,
                 interpolate_pos_encoding=interpolate_pos_encoding,
                 return_dict=True,
             )
-        language_model_inputs = mm_encoder_outputs["image"].pooler_output
+        language_model_inputs = mm_encoder_outputs["image"].embeds
         qformer_outputs = mm_encoder_outputs["image"].qformer_outputs
         vision_outputs = mm_encoder_outputs["image"].vision_outputs
 
@@ -1348,14 +1359,14 @@ class InstructBlipForConditionalGeneration(InstructBlipPreTrainedModel, Generati
             self._preprocess_accelerate()
 
         batch_size = pixel_values.shape[0]
-        image_features: BaseModelOutputWithVisionQformerOutputs = self.get_image_features(
+        image_features: BaseModelOutputWithVisionQformerOutputs = self.get_image_embeds(
             pixel_values,
             qformer_input_ids=qformer_input_ids,
             qformer_attention_mask=qformer_attention_mask,
             interpolate_pos_encoding=interpolate_pos_encoding,
             return_dict=True,
         )
-        language_model_inputs = image_features.pooler_output
+        language_model_inputs = image_features.embeds
 
         if inputs_embeds is None:
             if input_ids is None:

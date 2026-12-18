@@ -28,7 +28,11 @@ from ...image_utils import ImageInput, make_nested_list_of_images
 from ...integrations import use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_bidirectional_sliding_window_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, MultimodalBaseModelOutputWithPast
+from ...modeling_outputs import (
+    BaseModelOutput,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalEmbeddingOutput,
+)
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import (
     AudioKwargs,
@@ -543,7 +547,7 @@ class EmbeddingGemma2ModelOutput(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain the embeddings."
         )
         return self.image_outputs.pooler_output
 
@@ -551,7 +555,7 @@ class EmbeddingGemma2ModelOutput(MultimodalBaseModelOutputWithPast):
     def audio_hidden_states(self):
         logger.warning_once(
             "`audio_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.audio_outputs.embeds` to obtain the embeddings."
         )
         return self.audio_outputs.pooler_output
 
@@ -585,12 +589,12 @@ class EmbeddingGemma2Model(Gemma4Model):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the vision model into language model space.")
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_position_ids: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPooling:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         image_position_ids (`torch.LongTensor` of shape `(batch_size, max_patches, 2)`, *optional*):
             The patch positions as (x, y) coordinates in the image. Padding patches are indicated by (-1, -1).
@@ -600,17 +604,17 @@ class EmbeddingGemma2Model(Gemma4Model):
                 "Image features were requested, but the model was initialized without a vision_config. "
                 "Cannot process images without a vision tower and vision embedder."
             )
-        return super().get_image_features(pixel_values=pixel_values, image_position_ids=image_position_ids, **kwargs)
+        return super().get_image_embeds(pixel_values=pixel_values, image_position_ids=image_position_ids, **kwargs)
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the vision encoder into language model space.")
-    def get_video_features(
+    def get_video_embeds(
         self,
         pixel_values_videos: torch.Tensor,
         video_position_ids: torch.LongTensor | None = None,
         num_frames_per_video: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPooling:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         pixel_values_videos (`torch.Tensor` of shape `(total_num_frames, max_patches, patch_pixels)`):
             The frames of every video in the batch, concatenated along the frame axis rather than stacked
@@ -626,7 +630,7 @@ class EmbeddingGemma2Model(Gemma4Model):
                 "Video features were requested, but the model was initialized without a vision_config. "
                 "Cannot process video without a vision tower and vision embedder."
             )
-        return super().get_video_features(
+        return super().get_video_embeds(
             pixel_values_videos=pixel_values_videos,
             video_position_ids=video_position_ids,
             num_frames_per_video=num_frames_per_video,
@@ -681,11 +685,9 @@ class EmbeddingGemma2Model(Gemma4Model):
 
         # Merge text and images
         if pixel_values is not None:
-            image_outputs = self.get_image_features(pixel_values, image_position_ids, return_dict=True)
+            image_outputs = self.get_image_embeds(pixel_values, image_position_ids, return_dict=True)
             mm_encoder_outputs["image"] = image_outputs
-            image_features = torch.cat(image_outputs.pooler_output, dim=0).to(
-                inputs_embeds.device, inputs_embeds.dtype
-            )
+            image_features = image_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # Confirm the number of soft tokens from the vision tower matches the number of slots in the embeddings.
             n_image_tokens = image_mask.sum()
@@ -701,13 +703,11 @@ class EmbeddingGemma2Model(Gemma4Model):
             )
 
         if pixel_values_videos is not None:
-            video_outputs = self.get_video_features(
+            video_outputs = self.get_video_embeds(
                 pixel_values_videos, video_position_ids, num_frames_per_video, return_dict=True
             )
             mm_encoder_outputs["video"] = video_outputs
-            video_features = torch.cat(video_outputs.pooler_output, dim=0).to(
-                inputs_embeds.device, inputs_embeds.dtype
-            )
+            video_features = video_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # Confirm the number of soft tokens from the vision tower matches the number of slots in the embeddings.
             n_video_tokens = video_mask.sum()
@@ -724,13 +724,9 @@ class EmbeddingGemma2Model(Gemma4Model):
 
         # Merge text and audio
         if input_features is not None and input_features_mask is not None:
-            audio_output = self.get_audio_features(input_features, input_features_mask, return_dict=True)
+            audio_output = self.get_audio_embeds(input_features, input_features_mask, return_dict=True)
             mm_encoder_outputs["audio"] = audio_output
-            audio_features = audio_output.pooler_output
-            audio_mask_from_encoder = audio_output.attention_mask  # True = valid
-
-            # Keep only real audio soft tokens, mirroring the vision encoder's padding stripping.
-            audio_features = audio_features[audio_mask_from_encoder.to(audio_features.device)]
+            audio_features = audio_output.embeds
 
             n_audio_tokens = audio_mask.sum()
             audio_mask = audio_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)

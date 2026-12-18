@@ -346,13 +346,13 @@ decoded_outputs
 
 [[autodoc]] InternVLModel
     - forward
-    - get_image_features
+    - get_image_embeds
+    - get_video_embeds
 
 ## InternVLForConditionalGeneration
 
 [[autodoc]] InternVLForConditionalGeneration
     - forward
-    - get_image_features
 
 ## InternVLProcessor
 

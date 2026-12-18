@@ -70,6 +70,8 @@ GLM-5.3-Flash starts from a newly trained base model, with its architecture and 
 
 [[autodoc]] Glm5NextModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
 
 ## Glm5NextForConditionalGeneration
 

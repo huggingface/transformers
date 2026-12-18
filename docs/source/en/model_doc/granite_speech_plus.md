@@ -147,9 +147,9 @@ for k in range(NUM_SEGMENTS):
 
 [[autodoc]] GraniteSpeechPlusModel
     - forward
+    - get_audio_embeds
 
 ## GraniteSpeechPlusForConditionalGeneration
 
 [[autodoc]] GraniteSpeechPlusForConditionalGeneration
     - forward
-    - get_audio_features

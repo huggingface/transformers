@@ -34,12 +34,14 @@ from ...image_utils import (
     make_flat_list_of_images,
 )
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_masks_for_generate
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import slice_logits_to_keep
@@ -333,10 +335,8 @@ class Molmo3TextModelOutputWithPast(BaseModelOutputWithPast):
     """
 )
 @dataclass
-class Molmo3ImageFeaturesOutput(BaseModelOutputWithPooling):
+class Molmo3ImageFeaturesOutput(MultimodalEmbeddingOutput):
     r"""
-    pooler_output (`tuple[torch.FloatTensor]`):
-        One `(num_image_tokens, hidden_size)` tensor per image (or video): the adapter output of its pooled patches.
     patch_features (`torch.FloatTensor` of shape `(num_crops, num_patches, hidden_size * len(vision_feature_layer))`):
         The concatenated ViT features of `vision_feature_layer` of every crop, with their patch position embeddings.
     token_pooling (`torch.LongTensor` of shape `(num_image_tokens, num_subpatches)`):
@@ -1156,11 +1156,8 @@ class Molmo3Model(Molmo2Model):
     @select_hidden_states(
         lambda self: [layer + 1 if layer >= 0 else layer for layer in self.config.adapter_config.vision_feature_layer]
     )
-    @auto_docstring(
-        custom_intro="Obtains pooled image features from the vision tower and the adapter: the `pooler_output` is a "
-        "tuple with one `(num_image_tokens, hidden_size)` tensor per image."
-    )
-    def get_image_features(
+    @auto_docstring(custom_intro="Obtains the image embeddings from the vision tower and the adapter.")
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         image_token_pooling: torch.Tensor,
@@ -1204,19 +1201,17 @@ class Molmo3Model(Molmo2Model):
         pooled_features = self.multi_modal_projector(patch_features, image_token_pooling).last_hidden_state
         return Molmo3ImageFeaturesOutput(
             last_hidden_state=image_outputs.last_hidden_state,
-            pooler_output=torch.split(pooled_features, split_sizes.tolist()),
+            embeds=pooled_features,
             hidden_states=image_outputs.hidden_states,
             attentions=image_outputs.attentions,
+            num_tokens=split_sizes,
             patch_features=patch_features,
             token_pooling=image_token_pooling,
         )
 
     @can_return_tuple
-    @auto_docstring(
-        custom_intro="Obtains pooled video features from the vision tower and the adapter: the `pooler_output` is a "
-        "tuple with one `(num_video_tokens, hidden_size)` tensor per video."
-    )
-    def get_video_features(
+    @auto_docstring(custom_intro="Obtains the video embeddings from the vision tower and the adapter.")
+    def get_video_embeds(
         self,
         pixel_values_videos: torch.Tensor,
         video_token_pooling: torch.Tensor,
@@ -1231,8 +1226,14 @@ class Molmo3Model(Molmo2Model):
         # Video frames only go through the low-res path: `num_frames` frames of `rows x cols` tokens, no high-res crops.
         num_frames, rows, cols = video_grids.unbind(-1)
         image_grids = torch.stack([num_frames * rows, cols, torch.zeros_like(cols), torch.zeros_like(cols)], dim=-1)
-        return self.get_image_features(
-            pixel_values_videos, video_token_pooling, image_grids, video_position_ids, num_frames, **kwargs
+        return self.get_image_embeds(
+            pixel_values_videos,
+            video_token_pooling,
+            image_grids,
+            video_position_ids,
+            num_frames,
+            return_dict=True,
+            **kwargs,
         )
 
     def get_placeholder_mask(
@@ -1266,6 +1267,7 @@ class Molmo3Model(Molmo2Model):
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @merge_mm_encoder_outputs
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -1311,7 +1313,7 @@ class Molmo3Model(Molmo2Model):
         # The processor packs image crops and video frames in prompt order.
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values=pixel_values,
                 image_token_pooling=image_token_pooling,
                 image_grids=image_grids,
@@ -1323,8 +1325,7 @@ class Molmo3Model(Molmo2Model):
 
         image_features = patch_features = token_pooling = subpatch_features = pooled_patch_offsets = None
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output
-            image_features = torch.cat(image_features, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(input_ids, inputs_embeds, image_features)
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
 
@@ -1393,41 +1394,6 @@ class Molmo3Model(Molmo2Model):
     """
 )
 class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditionalGeneration):
-    @auto_docstring
-    def get_image_features(
-        self,
-        pixel_values: torch.Tensor,
-        image_token_pooling: torch.Tensor,
-        image_grids: torch.Tensor,
-        image_position_ids: torch.Tensor,
-        image_num_crops: torch.Tensor | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
-        r"""
-        image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`):
-            The (time, row, column) position of each ViT patch.
-        """
-        return self.model.get_image_features(
-            pixel_values, image_token_pooling, image_grids, image_position_ids, image_num_crops, **kwargs
-        )
-
-    @auto_docstring
-    def get_video_features(
-        self,
-        pixel_values_videos: torch.Tensor,
-        video_token_pooling: torch.Tensor,
-        video_grids: torch.Tensor,
-        video_position_ids: torch.Tensor,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
-        r"""
-        video_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`):
-            The (time, row, column) position of each ViT patch.
-        """
-        return self.model.get_video_features(
-            pixel_values_videos, video_token_pooling, video_grids, video_position_ids, **kwargs
-        )
-
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")

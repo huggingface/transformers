@@ -35,6 +35,7 @@ from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -446,6 +447,7 @@ class OmniASRBaseModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     """
 )
 class OmniASRModel(OmniASRPreTrainedModel):
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
     config: OmniASRConfig
     main_input_name = "input_ids"
     input_modalities = ("audio", "text")
@@ -459,12 +461,12 @@ class OmniASRModel(OmniASRPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring(custom_intro="Encode audio into embeddings that can be used by the language model.")
-    def get_audio_features(
+    def get_audio_embeds(
         self,
         input_values: torch.FloatTensor,
         padding_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_values (`torch.FloatTensor` of shape `(batch_size, 1, num_samples)`):
             Float values of the raw audio waveform, as produced by [`OmniASRFeatureExtractor`].
@@ -476,11 +478,18 @@ class OmniASRModel(OmniASRPreTrainedModel):
         audio_embeds = self.multi_modal_projector(audio_output.last_hidden_state)
         frames_mask = audio_output.attention_mask
         if frames_mask is None:
+            split_sizes = torch.full(audio_embeds.shape[:1], audio_embeds.shape[1], device=audio_embeds.device)
             audio_embeds = audio_embeds.flatten(0, 1)
         else:
-            audio_embeds = audio_embeds[frames_mask.to(audio_embeds.device).bool()]
-        audio_output.pooler_output = audio_embeds
-        return audio_output
+            frames_mask = frames_mask.to(audio_embeds.device).bool()
+            audio_embeds, split_sizes = audio_embeds[frames_mask], frames_mask.sum(-1)
+        return MultimodalEmbeddingOutput(
+            embeds=audio_embeds,
+            num_tokens=split_sizes,
+            last_hidden_state=audio_output.last_hidden_state,
+            hidden_states=audio_output.hidden_states,
+            attentions=audio_output.attentions,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor
@@ -525,8 +534,8 @@ class OmniASRModel(OmniASRPreTrainedModel):
 
         audio_outputs = None
         if input_values is not None:
-            audio_outputs = self.get_audio_features(input_values, padding_mask)
-            audio_embeds = audio_outputs.pooler_output
+            audio_outputs = self.get_audio_embeds(input_values, padding_mask)
+            audio_embeds = audio_outputs.embeds
 
             # Replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
@@ -555,9 +564,6 @@ class OmniASRForConditionalGeneration(OmniASRPreTrainedModel, GenerationMixin):
         self.model = OmniASRModel(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.post_init()
-
-    def get_audio_features(self, *args, **kwargs):
-        return self.model.get_audio_features(*args, **kwargs)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     @can_return_tuple

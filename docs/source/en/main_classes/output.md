@@ -75,6 +75,10 @@ documented on their corresponding model page.
 
 [[autodoc]] modeling_outputs.BaseModelOutputWithPooling
 
+## MultimodalEmbeddingOutput
+
+[[autodoc]] modeling_outputs.MultimodalEmbeddingOutput
+
 ## BaseModelOutputWithCrossAttentions
 
 [[autodoc]] modeling_outputs.BaseModelOutputWithCrossAttentions

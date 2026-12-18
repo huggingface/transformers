@@ -25,10 +25,12 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_experts_implementation
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import ProcessorMixin, Unpack
@@ -742,6 +744,8 @@ class MuseSparkAudioModel(MuseSparkPreTrainedModel):
 
 
 class MuseSparkModel(MuseGlimmerModel):
+    _deprecated_audio_features_layout = "flat"  # `pooler_output` of `get_audio_features`
+
     def __init__(self, config: MuseSparkConfig):
         super().__init__(config)
         self.vision_tower = AutoModel.from_config(config.vision_config)
@@ -749,12 +753,12 @@ class MuseSparkModel(MuseGlimmerModel):
 
     @can_return_tuple
     @auto_docstring
-    def get_audio_features(
+    def get_audio_embeds(
         self,
         input_values: torch.Tensor,
         input_values_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPooling:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         input_values_mask (`torch.Tensor` of shape `(batch_size, num_samples)`, *optional*):
             Which entries of `input_values` are real audio rather than padding, as produced by
@@ -771,15 +775,16 @@ class MuseSparkModel(MuseGlimmerModel):
             num_tokens = (lengths + samples_per_token - 1) // samples_per_token
             positions = torch.arange(audio_features.shape[1], device=audio_features.device)
             token_mask = positions[None, :] < num_tokens[:, None]
-            audio_features = audio_features[token_mask]
+            audio_features, split_sizes = audio_features[token_mask], num_tokens
         else:
-            audio_features = audio_features.reshape(-1, audio_features.shape[-1])
-
+            split_sizes = torch.full(audio_features.shape[:1], audio_features.shape[1], device=audio_features.device)
+            audio_features = audio_features.flatten(0, 1)
         audio_features = self.get_input_embeddings().embed_norm(audio_features)
-        return BaseModelOutputWithPooling(
+        return MultimodalEmbeddingOutput(
             last_hidden_state=last_hidden_state,
-            pooler_output=audio_features,
+            embeds=audio_features,
             hidden_states=audio_outputs.hidden_states,
+            num_tokens=split_sizes,
         )
 
     def get_audio_placeholder_mask(self, input_ids, inputs_embeds, audio_features):
@@ -803,6 +808,7 @@ class MuseSparkModel(MuseGlimmerModel):
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    @merge_mm_encoder_outputs
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -884,35 +890,31 @@ class MuseSparkModel(MuseGlimmerModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, image_grid_thw, return_dict=True, **kwargs
             )
 
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_features(
+            mm_encoder_outputs["video"] = self.get_video_embeds(
                 pixel_values_videos, video_grid_thw, return_dict=True, **kwargs
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_embeds = torch.cat(mm_encoder_outputs["image"].pooler_output, dim=0).to(
-                inputs_embeds.device, inputs_embeds.dtype
-            )
+            image_embeds = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
         if mm_encoder_outputs.get("video") is not None:
-            video_embeds = torch.cat(mm_encoder_outputs["video"].pooler_output, dim=0).to(
-                inputs_embeds.device, inputs_embeds.dtype
-            )
+            video_embeds = mm_encoder_outputs["video"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             _, video_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
 
         if input_values is not None:
-            audio_embeds = self.get_audio_features(input_values, input_values_mask).pooler_output
+            audio_embeds = self.get_audio_embeds(input_values, input_values_mask).embeds
             audio_embeds = audio_embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
             audio_mask = self.get_audio_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, audio_features=audio_embeds

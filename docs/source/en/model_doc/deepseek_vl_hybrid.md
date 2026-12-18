@@ -217,7 +217,7 @@ model = DeepseekVLHybridForConditionalGeneration.from_pretrained(
 
 [[autodoc]] DeepseekVLHybridModel
     - forward
-    - get_image_features
+    - get_image_embeds
 
 ## DeepseekVLHybridForConditionalGeneration
 

@@ -28,8 +28,9 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
+from ...modeling_multimodal_utils import merge_mm_encoder_outputs
 from ...modeling_outputs import (
-    BaseModelOutputWithPooling,
+    MultimodalEmbeddingOutput,
     MultimodalMoeBaseModelOutputWithPast,
     MultimodalMoeCausalLMOutputWithPast,
 )
@@ -76,7 +77,7 @@ class DeepseekVLV2PreTrainedModel(PreTrainedModel):
 
     _supports_flash_attn = True
     _supports_sdpa = True
-    # The tile grid of each image sets its token count, so `get_image_features` reads it on the host.
+    # Token counts depend on each image's tile grid, read on the host
     _can_compile_fullgraph = False
     _supports_flex_attn = True
     _supports_attention_backend = True
@@ -92,6 +93,7 @@ class DeepseekVLV2PreTrainedModel(PreTrainedModel):
 @auto_docstring
 class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
     base_model_prefix = "model"
+    _deprecated_image_features_layout = "list"  # `pooler_output` of `get_image_features`
 
     def __init__(self, config: DeepseekVLV2Config):
         super().__init__(config)
@@ -108,13 +110,13 @@ class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    def get_image_features(
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         pixel_values_local: torch.Tensor,
         image_spatial_crop: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPooling:
+    ) -> MultimodalEmbeddingOutput:
         r"""
         pixel_values (`torch.Tensor` of shape `(num_images, 3, image_size, image_size)`):
             The global (whole-image, padded) view of every image.
@@ -157,11 +159,12 @@ class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
             local_tokens = torch.cat([local_tiles, newline.expand(local_tiles.shape[0], 1, -1)], dim=1).flatten(0, 1)
             image_features.append(torch.cat([global_tokens, separator.unsqueeze(0), local_tokens]))
 
-        return BaseModelOutputWithPooling(
+        return MultimodalEmbeddingOutput(
             last_hidden_state=global_outputs.last_hidden_state,
-            pooler_output=image_features,
+            embeds=torch.cat(image_features),
             hidden_states=global_outputs.hidden_states,
             attentions=global_outputs.attentions,
+            num_tokens=torch.tensor([len(features) for features in image_features], device=global_features.device),
         )
 
     def get_placeholder_mask(
@@ -189,6 +192,7 @@ class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
+    @merge_mm_encoder_outputs
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -200,7 +204,7 @@ class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
-        mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        mm_encoder_outputs: dict[str, MultimodalEmbeddingOutput] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
         r"""
@@ -219,13 +223,12 @@ class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values, pixel_values_local, image_spatial_crop, return_dict=True
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output
-            image_features = torch.cat(image_features, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(input_ids, inputs_embeds, image_features)
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
 
@@ -255,24 +258,6 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekVLV2PreTrainedModel, Generati
     def get_output_embeddings(self) -> nn.Module:
         return self.lm_head
 
-    @auto_docstring
-    def get_image_features(
-        self,
-        pixel_values: torch.Tensor,
-        pixel_values_local: torch.Tensor,
-        image_spatial_crop: torch.Tensor | list[list[int]],
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
-        r"""
-        pixel_values (`torch.Tensor` of shape `(num_images, 3, image_size, image_size)`):
-            The global (whole-image, padded) view of every image.
-        pixel_values_local (`torch.Tensor` of shape `(total_tiles, 3, image_size, image_size)`):
-            The local tiles of every image, row by row, concatenated across images.
-        image_spatial_crop (`torch.Tensor` or `list[list[int]]` of shape `(num_images, 2)`):
-            `[width_tiles, height_tiles]` of the local grid of each image.
-        """
-        return self.model.get_image_features(pixel_values, pixel_values_local, image_spatial_crop, **kwargs)
-
     @can_return_tuple
     @auto_docstring
     def forward(
@@ -288,7 +273,7 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekVLV2PreTrainedModel, Generati
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
-        mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        mm_encoder_outputs: dict[str, MultimodalEmbeddingOutput] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MultimodalMoeCausalLMOutputWithPast:
         r"""

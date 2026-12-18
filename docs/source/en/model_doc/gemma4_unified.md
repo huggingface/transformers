@@ -246,6 +246,9 @@ print(processor.decode(outputs[0][input_len:], skip_special_tokens=False))
 
 [[autodoc]] Gemma4UnifiedModel
     - forward
+    - get_image_embeds
+    - get_video_embeds
+    - get_audio_embeds
 
 ## Gemma4UnifiedTextModel
 
