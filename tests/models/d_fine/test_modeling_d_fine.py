@@ -671,20 +671,78 @@ class DFineModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin)
         num_denoising_queries = outputs.denoising_meta_values["dn_num_split"][0]
         torch.testing.assert_close(
             outputs.auxiliary_outputs[0]["pred_boxes"],
-            outputs.intermediate_reference_points[:, 1, num_denoising_queries:].clamp(0, 1),
+            outputs.intermediate_reference_points[:, 1, num_denoising_queries:],
         )
         for suffix in (f"aux_{config.decoder_layers - 1}", f"dn_{config.decoder_layers}"):
             self.assertIn(f"loss_vfl_{suffix}", outputs.loss_dict)
             self.assertIn(f"loss_bbox_{suffix}", outputs.loss_dict)
             self.assertNotIn(f"loss_fgl_{suffix}", outputs.loss_dict)
 
-    def test_main_loss_excludes_denoising_queries(self):
+    def test_localization_uses_matches_across_layers(self):
+        config = self.model_tester.get_config()
+        criterion = DFineLoss(config).to(torch_device)
+        target = [0.5, 0.5, 0.25, 0.25]
+        labels = [
+            {
+                "class_labels": torch.tensor([0], device=torch_device),
+                "boxes": torch.tensor([target], device=torch_device),
+            }
+        ]
+        logits = torch.zeros(1, 2, config.num_labels, device=torch_device)
+        # Each layer matches a different query, so both queries contribute to both box losses.
+        outputs = {
+            "logits": logits,
+            "pred_boxes": torch.tensor([[target, [1.25, 0.5, -0.5, 0.25]]], device=torch_device),
+            "auxiliary_outputs": [
+                {"logits": logits, "pred_boxes": torch.tensor([[[0.5, 0.5, 1.25, 0.25], target]], device=torch_device)}
+            ],
+        }
+        losses = criterion(outputs, labels)
+        self.assertAlmostEqual(losses["loss_bbox"].item(), config.weight_loss_bbox * 1.5 / 2, places=5)
+        self.assertAlmostEqual(losses["loss_bbox_aux_0"].item(), config.weight_loss_bbox / 2, places=5)
+        # For GIoU the second prediction has zero width and its center stays at 1.25.
+        self.assertAlmostEqual(losses["loss_giou"].item(), config.weight_loss_giou * (1 + 0.625 / 0.875) / 2, places=5)
+
+    def test_denoising_distillation_uses_normal_query_weights(self):
+        config = self.model_tester.get_config()
+        criterion = DFineLoss(config).to(torch_device)
+        boxes = torch.full((1, 5, 4), 0.5, device=torch_device)
+        logits = torch.zeros(1, 5, config.num_labels, device=torch_device)
+        labels = [{"class_labels": torch.tensor([0], device=torch_device), "boxes": boxes[0, :1]}]
+        corners = torch.zeros(1, 2, 4 * (config.max_num_bins + 1), device=torch_device)
+        teacher_corners = corners.clone()
+        teacher_corners[0, 0, 0] = 10
+        denoising = {
+            "logits": logits[:, :2],
+            "pred_boxes": boxes[:, :2],
+            "pred_corners": corners,
+            "ref_points": boxes[:, :2],
+            "teacher_corners": teacher_corners,
+            "teacher_logits": logits[:, :2],
+        }
+        denoising_meta_values = {"dn_num_group": 1, "dn_positive_idx": [torch.tensor([0], device=torch_device)]}
+        losses = []
+        for num_queries in (2, 5):
+            outputs = {
+                "logits": logits[:, :num_queries],
+                "pred_boxes": boxes[:, :num_queries],
+                "dn_auxiliary_outputs": [denoising],
+                "denoising_meta_values": denoising_meta_values,
+            }
+            losses.append(criterion(outputs, labels)["loss_ddf_dn_0"])
+
+        # Only the positive query differs from the teacher. Its weight falls from 1/2 to 1/3.
+        self.assertGreater(losses[0].item(), 0)
+        torch.testing.assert_close(losses[1], losses[0] * 2 / 3)
+
+    @parameterized.expand([True, False])
+    def test_main_loss_excludes_denoising_queries(self, auxiliary_loss):
         """The main loss must only see the normal queries, not the denoising ones.
         See https://github.com/huggingface/transformers/pull/48528
         """
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         config.num_denoising = 10
-        config.auxiliary_loss = True
+        config.auxiliary_loss = auxiliary_loss
         inputs_dict = self._prepare_for_class(inputs_dict, DFineForObjectDetection, return_labels=True)
 
         model = DFineForObjectDetection(config)
@@ -709,6 +767,7 @@ class DFineModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin)
                 "pred_boxes": outputs.pred_boxes[:, num_denoising_queries:],
                 "pred_corners": outputs.intermediate_predicted_corners[:, -1, num_denoising_queries:],
                 "ref_points": outputs.initial_reference_points[:, -1, num_denoising_queries:],
+                "auxiliary_outputs": outputs.auxiliary_outputs or [],
             },
             inputs_dict["labels"],
         )

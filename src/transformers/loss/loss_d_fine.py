@@ -19,15 +19,11 @@ import torch.nn.functional as F
 
 from ..utils import is_vision_available
 from .loss_for_object_detection import box_iou
-from .loss_rt_detr import RTDetrHungarianMatcher, RTDetrLoss
+from .loss_rt_detr import RTDetrLoss, _predicted_box_corners, _set_aux_loss
 
 
 if is_vision_available():
     from transformers.image_transforms import center_to_corners_format
-
-
-def _set_aux_loss(outputs_class, outputs_coord):
-    return [{"logits": a, "pred_boxes": b} for a, b in zip(outputs_class, outputs_coord)]
 
 
 def _build_auxiliary_outputs_with_corners(
@@ -38,7 +34,9 @@ def _build_auxiliary_outputs_with_corners(
     teacher_corners: torch.Tensor | None = None,
     teacher_logits: torch.Tensor | None = None,
 ) -> list[dict[str, torch.Tensor | None]]:
-    return [
+    # The initial box prediction precedes the decoder layers and has no corner distribution.
+    first_layer = 1 if logits.shape[0] == predicted_corners.shape[0] + 1 else 0
+    auxiliary_outputs = [
         {
             "logits": layer_logits,
             "pred_boxes": layer_boxes,
@@ -48,9 +46,45 @@ def _build_auxiliary_outputs_with_corners(
             "teacher_logits": teacher_logits,
         }
         for layer_logits, layer_boxes, layer_corners, layer_reference_points in zip(
-            logits, boxes, predicted_corners, reference_points
+            logits[first_layer:], boxes[first_layer:], predicted_corners, reference_points, strict=True
         )
     ]
+    auxiliary_outputs.extend(_set_aux_loss(logits[:first_layer], boxes[:first_layer]))
+    return auxiliary_outputs
+
+
+def _build_auxiliary_loss_inputs(
+    logits, boxes, predicted_corners, reference_points, encoder_logits, encoder_boxes, denoising_meta_values
+):
+    inputs = {}
+    if denoising_meta_values is not None:
+        split_sizes = denoising_meta_values["dn_num_split"]
+        denoising_logits, logits = logits.split(split_sizes, dim=2)
+        denoising_boxes, boxes = boxes.split(split_sizes, dim=2)
+        denoising_corners, predicted_corners = predicted_corners.split(split_sizes, dim=2)
+        denoising_references, reference_points = reference_points.split(split_sizes, dim=2)
+        inputs["denoising_auxiliary_outputs"] = _build_auxiliary_outputs_with_corners(
+            denoising_logits.transpose(0, 1),
+            denoising_boxes.transpose(0, 1),
+            denoising_corners.transpose(0, 1),
+            denoising_references.transpose(0, 1),
+            denoising_corners[:, -1],
+            denoising_logits[:, -1],
+        )
+        inputs["denoising_meta_values"] = denoising_meta_values
+
+    # The final normal prediction already contributes to the main loss.
+    auxiliary_outputs = _build_auxiliary_outputs_with_corners(
+        logits[:, :-1].transpose(0, 1),
+        boxes[:, :-1].transpose(0, 1),
+        predicted_corners[:, :-1].transpose(0, 1),
+        reference_points[:, :-1].transpose(0, 1),
+        predicted_corners[:, -1],
+        logits[:, -1],
+    )
+    auxiliary_outputs.append({"logits": encoder_logits, "pred_boxes": encoder_boxes})
+    inputs["auxiliary_outputs"] = auxiliary_outputs
+    return inputs
 
 
 def weighting_function(max_num_bins: int, up: torch.Tensor, reg_scale: int) -> torch.Tensor:
@@ -183,16 +217,12 @@ class DFineLoss(RTDetrLoss):
     def __init__(self, config):
         super().__init__(config)
 
-        self.matcher = RTDetrHungarianMatcher(config)
         self.max_num_bins = config.max_num_bins
-        self.weight_dict = {
-            "loss_vfl": config.weight_loss_vfl,
-            "loss_bbox": config.weight_loss_bbox,
-            "loss_giou": config.weight_loss_giou,
-            "loss_fgl": config.weight_loss_fgl,
-            "loss_ddf": config.weight_loss_ddf,
-        }
-        self.losses = ["vfl", "boxes", "local"]
+        self.weight_dict["loss_fgl"] = config.weight_loss_fgl
+        self.weight_dict["loss_ddf"] = config.weight_loss_ddf
+        self.losses.append("local")
+        self.use_dense_one_to_one = True
+        self.share_distillation_weights = True
         self.reg_scale = config.reg_scale
         self.up = nn.Parameter(torch.tensor([config.up]), requires_grad=False)
 
@@ -219,7 +249,7 @@ class DFineLoss(RTDetrLoss):
 
         return loss
 
-    def loss_local(self, outputs, targets, indices, num_boxes, T=5):
+    def loss_local(self, outputs, targets, indices, num_boxes, T=5, distillation_weights=None):
         """Compute Fine-Grained Localization (FGL) Loss
         and Decoupled Distillation Focal (DDF) Loss."""
 
@@ -231,7 +261,7 @@ class DFineLoss(RTDetrLoss):
             pred_corners = outputs["pred_corners"][idx].reshape(-1, (self.max_num_bins + 1))
             ref_points = outputs["ref_points"][idx].detach()
             with torch.no_grad():
-                self.fgl_targets = bbox2distance(
+                target_corners, weight_right, weight_left = bbox2distance(
                     ref_points,
                     center_to_corners_format(target_boxes),
                     self.max_num_bins,
@@ -239,12 +269,8 @@ class DFineLoss(RTDetrLoss):
                     self.up,
                 )
 
-            target_corners, weight_right, weight_left = self.fgl_targets
-
             ious = torch.diag(
-                box_iou(center_to_corners_format(outputs["pred_boxes"][idx]), center_to_corners_format(target_boxes))[
-                    0
-                ]
+                box_iou(_predicted_box_corners(outputs["pred_boxes"][idx]), center_to_corners_format(target_boxes))[0]
             )
             weight_targets = ious.unsqueeze(-1).repeat(1, 1, 4).reshape(-1).detach()
 
@@ -257,13 +283,12 @@ class DFineLoss(RTDetrLoss):
                 avg_factor=num_boxes,
             )
 
-            if "teacher_corners" not in outputs:
+            if outputs.get("teacher_corners") is None:
                 return losses
 
             pred_corners = outputs["pred_corners"].reshape(-1, (self.max_num_bins + 1))
             target_corners = outputs["teacher_corners"].reshape(-1, (self.max_num_bins + 1))
             if torch.equal(pred_corners, target_corners):
-                # Summing the logits in float16 can overflow before multiplying by zero.
                 losses["loss_ddf"] = pred_corners.sum(dtype=torch.float32) * 0
             else:
                 weight_targets_local = outputs["teacher_logits"].sigmoid().max(dim=-1)[0]
@@ -285,30 +310,103 @@ class DFineLoss(RTDetrLoss):
                     ).sum(-1)
                 )
 
-                batch_scale = 1 / outputs["pred_boxes"].shape[0]  # it should be refined
-                self.num_pos, self.num_neg = (
-                    (mask.sum() * batch_scale) ** 0.5,
-                    ((~mask).sum() * batch_scale) ** 0.5,
-                )
-                loss_match_local1 = loss_match_local[mask].mean() if mask.any() else 0
-                loss_match_local2 = loss_match_local[~mask].mean() if (~mask).any() else 0
-                losses["loss_ddf"] = (loss_match_local1 * self.num_pos + loss_match_local2 * self.num_neg) / (
-                    self.num_pos + self.num_neg
+                if distillation_weights is None:
+                    batch_scale = 1 / outputs["pred_boxes"].shape[0]
+                    positive_weight = (mask.sum() * batch_scale).sqrt()
+                    negative_weight = ((~mask).sum() * batch_scale).sqrt()
+                else:
+                    positive_weight, negative_weight = distillation_weights
+
+                positive_loss = loss_match_local[mask].mean() if mask.any() else 0
+                negative_loss = loss_match_local[~mask].mean() if (~mask).any() else 0
+                losses["loss_ddf"] = (positive_loss * positive_weight + negative_loss * negative_weight) / (
+                    positive_weight + negative_weight
                 )
 
         return losses
 
-    def get_loss(self, loss, outputs, targets, indices, num_boxes):
-        loss_map = {
-            "cardinality": self.loss_cardinality,
-            "local": self.loss_local,
-            "boxes": self.loss_boxes,
-            "focal": self.loss_labels_focal,
-            "vfl": self.loss_labels_vfl,
-        }
-        if loss not in loss_map:
-            raise ValueError(f"Loss {loss} not supported")
-        return loss_map[loss](outputs, targets, indices, num_boxes)
+    def get_loss(self, loss, outputs, targets, indices, num_boxes, **kwargs):
+        if loss == "local":
+            return self.loss_local(outputs, targets, indices, num_boxes, **kwargs)
+        return super().get_loss(loss, outputs, targets, indices, num_boxes)
+
+    @staticmethod
+    def _get_dense_o2o_indices(layer_indices):
+        """For each query matched in any layer, keep its most frequently matched target."""
+        results = []
+        for image_indices in zip(*layer_indices):
+            pairs = torch.cat([torch.stack(indices, dim=1) for indices in image_indices])
+            unique_pairs, counts = torch.unique(pairs, return_counts=True, dim=0)
+            targets_by_query = {}
+            for query, target in unique_pairs[counts.argsort(descending=True, stable=True)].tolist():
+                targets_by_query.setdefault(query, target)
+            results.append(
+                (pairs.new_tensor(list(targets_by_query)), pairs.new_tensor(list(targets_by_query.values())))
+            )
+        return results
+
+    def forward(self, outputs, targets):
+        if not self.use_dense_one_to_one:
+            return super().forward(outputs, targets)
+
+        layers = [outputs, *outputs.get("auxiliary_outputs", [])]
+        layer_indices = [self.matcher(layer, targets) for layer in layers]
+        localization_indices = self._get_dense_o2o_indices(layer_indices)
+        num_matches = sum(len(queries) for queries, _ in localization_indices)
+        num_boxes = max(sum(len(target["class_labels"]) for target in targets), 1)
+
+        distillation_weights = None
+        if self.share_distillation_weights:
+            # Denoising uses the positive/negative balance of the normal queries.
+            batch_size, num_queries = outputs["logits"].shape[:2]
+            distillation_weights = (num_matches**0.5, (batch_size * num_queries - num_matches) ** 0.5)
+
+        losses = {}
+        for i, (layer, indices) in enumerate(zip(layers, layer_indices)):
+            suffix = f"_aux_{i - 1}" if i else ""
+            for loss in self.losses:
+                use_union = loss in ("boxes", "local")
+                layer_losses = self.get_loss(
+                    loss,
+                    layer,
+                    targets,
+                    localization_indices if use_union else indices,
+                    max(num_matches, 1) if use_union else num_boxes,
+                    distillation_weights=distillation_weights,
+                )
+                losses.update(
+                    {
+                        key + suffix: value * self.weight_dict[key]
+                        for key, value in layer_losses.items()
+                        if key in self.weight_dict
+                    }
+                )
+
+        denoising_outputs = outputs.get("denoising_auxiliary_outputs", outputs.get("dn_auxiliary_outputs"))
+        if denoising_outputs is not None:
+            if "denoising_meta_values" not in outputs:
+                raise ValueError("Denoising outputs require denoising_meta_values.")
+            denoising_meta_values = outputs["denoising_meta_values"]
+            denoising_indices = self.get_cdn_matched_indices(denoising_meta_values, targets)
+            denoising_num_boxes = num_boxes * denoising_meta_values["dn_num_group"]
+            for i, layer in enumerate(denoising_outputs):
+                for loss in self.losses:
+                    layer_losses = self.get_loss(
+                        loss,
+                        layer,
+                        targets,
+                        denoising_indices,
+                        denoising_num_boxes,
+                        distillation_weights=distillation_weights,
+                    )
+                    losses.update(
+                        {
+                            f"{key}_dn_{i}": value * self.weight_dict[key]
+                            for key, value in layer_losses.items()
+                            if key in self.weight_dict
+                        }
+                    )
+        return losses
 
 
 def DFineForObjectDetectionLoss(
@@ -328,65 +426,27 @@ def DFineForObjectDetectionLoss(
 ):
     criterion = DFineLoss(config)
     criterion.to(device)
-    if denoising_meta_values is not None:
-        query_split_sizes = denoising_meta_values["dn_num_split"]
-        _, logits = torch.split(logits, query_split_sizes, dim=1)
-        _, pred_boxes = torch.split(pred_boxes, query_split_sizes, dim=1)
-        denoising_predicted_corners, predicted_corners = torch.split(predicted_corners, query_split_sizes, dim=2)
-        denoising_reference_points, initial_reference_points = torch.split(
-            initial_reference_points, query_split_sizes, dim=2
-        )
-
+    num_denoising = denoising_meta_values["dn_num_split"][0] if denoising_meta_values is not None else 0
     outputs_loss = {
-        "logits": logits,
-        "pred_boxes": pred_boxes.clamp(min=0, max=1),
-        "pred_corners": predicted_corners[:, -1],
-        "ref_points": initial_reference_points[:, -1],
+        "logits": logits[:, num_denoising:],
+        "pred_boxes": pred_boxes[:, num_denoising:],
+        "pred_corners": predicted_corners[:, -1, num_denoising:],
+        "ref_points": initial_reference_points[:, -1, num_denoising:],
     }
-    auxiliary_outputs = None
     if config.auxiliary_loss:
-        outputs_coord = outputs_coord.clamp(min=0, max=1)
-        if denoising_meta_values is not None:
-            denoising_logits, outputs_class = torch.split(outputs_class, query_split_sizes, dim=2)
-            denoising_boxes, outputs_coord = torch.split(outputs_coord, query_split_sizes, dim=2)
-
-        # The decoder can prepend an initial box prediction without a corner distribution.
-        num_layers = predicted_corners.shape[1]
-        layer_split_sizes = [outputs_class.shape[1] - num_layers, num_layers]
-        initial_logits, outputs_class = torch.split(outputs_class, layer_split_sizes, dim=1)
-        initial_boxes, outputs_coord = torch.split(outputs_coord, layer_split_sizes, dim=1)
-
-        auxiliary_outputs = _build_auxiliary_outputs_with_corners(
-            outputs_class[:, :-1].transpose(0, 1),
-            outputs_coord[:, :-1].transpose(0, 1),
-            predicted_corners[:, :-1].transpose(0, 1),
-            initial_reference_points[:, :-1].transpose(0, 1),
-            predicted_corners[:, -1],
-            outputs_class[:, -1],
+        outputs_loss.update(
+            _build_auxiliary_loss_inputs(
+                outputs_class,
+                outputs_coord,
+                predicted_corners,
+                initial_reference_points,
+                enc_topk_logits,
+                enc_topk_bboxes,
+                denoising_meta_values,
+            )
         )
-        auxiliary_outputs.extend(_set_aux_loss(initial_logits.transpose(0, 1), initial_boxes.transpose(0, 1)))
-        auxiliary_outputs.extend(_set_aux_loss([enc_topk_logits], [enc_topk_bboxes.clamp(min=0, max=1)]))
-        outputs_loss["auxiliary_outputs"] = auxiliary_outputs
-
-        if denoising_meta_values is not None:
-            denoising_initial_logits, denoising_logits = torch.split(denoising_logits, layer_split_sizes, dim=1)
-            denoising_initial_boxes, denoising_boxes = torch.split(denoising_boxes, layer_split_sizes, dim=1)
-
-            denoising_auxiliary_outputs = _build_auxiliary_outputs_with_corners(
-                denoising_logits.transpose(0, 1),
-                denoising_boxes.transpose(0, 1),
-                denoising_predicted_corners.transpose(0, 1),
-                denoising_reference_points.transpose(0, 1),
-                denoising_predicted_corners[:, -1],
-                denoising_logits[:, -1],
-            )
-            denoising_auxiliary_outputs.extend(
-                _set_aux_loss(denoising_initial_logits.transpose(0, 1), denoising_initial_boxes.transpose(0, 1))
-            )
-            outputs_loss["dn_auxiliary_outputs"] = denoising_auxiliary_outputs
-            outputs_loss["denoising_meta_values"] = denoising_meta_values
 
     loss_dict = criterion(outputs_loss, labels)
 
     loss = sum(loss_dict.values())
-    return loss, loss_dict, auxiliary_outputs
+    return loss, loss_dict, outputs_loss.get("auxiliary_outputs")
