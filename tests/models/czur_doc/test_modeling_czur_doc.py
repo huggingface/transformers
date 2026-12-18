@@ -1,14 +1,20 @@
 import unittest
 
-from transformers.testing_utils import is_cv2_available, require_cv2, require_torch, slow
-
-
-if is_cv2_available():
-    from transformers import CZURDocModel
+from transformers.testing_utils import (
+    is_cv2_available,
+    is_timm_available,
+    is_torch_available,
+    is_torchvision_available,
+    slow,
+)
 
 from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
+
+CZURDOC_AVAILABLE = all((is_torch_available(), is_torchvision_available(), is_timm_available(), is_cv2_available()))
+if CZURDOC_AVAILABLE:
+    from transformers import CZURDocModel
 
 class CZURDocModelTester:
     batch_size = 2
@@ -43,12 +49,11 @@ class CZURDocModelTester:
         )
 
 
-@require_cv2
-@require_torch
+@unittest.skipUnless(CZURDOC_AVAILABLE, "CZUR Doc dependencies are unavailable")
 class CZURDocModelTest(ModelTesterMixin, unittest.TestCase):
     """Standard model-test entry point; end-to-end Hub coverage is below."""
 
-    all_model_classes = (CZURDocModel,)
+    all_model_classes = (CZURDocModel,) if CZURDOC_AVAILABLE else ()
     has_attentions = False
     test_resize_embeddings = False
 
@@ -70,6 +75,7 @@ class CZURDocModelTest(ModelTesterMixin, unittest.TestCase):
 
 class CZURDocHubIntegrationTest(unittest.TestCase):
     @slow
+    @unittest.skipUnless(CZURDOC_AVAILABLE, "CZUR Doc dependencies are unavailable")
     def test_auto_model_predict_runs_detector(self):
         from transformers import AutoModel
         from transformers.image_utils import load_image

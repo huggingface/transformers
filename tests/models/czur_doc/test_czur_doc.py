@@ -13,14 +13,20 @@ import numpy as np
 import torch
 from PIL import Image
 
-from transformers.testing_utils import is_cv2_available, require_cv2
+from transformers.testing_utils import (
+    is_cv2_available,
+    is_timm_available,
+    is_torch_available,
+    is_torchvision_available,
+)
 
 
-if is_cv2_available():
+CZURDOC_AVAILABLE = all((is_torch_available(), is_torchvision_available(), is_timm_available(), is_cv2_available()))
+if CZURDOC_AVAILABLE:
     from transformers.models.czur_doc import CZURDocConfig, CZURDocImageProcessor, CZURDocModel
 
 
-@require_cv2
+@unittest.skipUnless(CZURDOC_AVAILABLE, "CZUR Doc dependencies are unavailable")
 class CZURDocGeometryTest(unittest.TestCase):
     def test_config_round_trip(self):
         config = CZURDocConfig(crop_config={"input_size": 64}, uv_config={"uv_size": 16}, blur_uv=False)
