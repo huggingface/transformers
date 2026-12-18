@@ -86,8 +86,9 @@ def add_to_mapping_local(layer_name, device, repo_name, mode, compatible_mapping
 
     if device not in KERNELS_SUPPORTED_DEVICE_TYPES:
         raise ValueError(f"Only devices in {KERNELS_SUPPORTED_DEVICE_TYPES} are supported, got: {device}")
-    repo_layer_name = repo_name.split(":")[1]
-    repo_path = repo_name.split(":")[0]
+    repo_path, _, repo_layer_name = repo_name.rpartition(":")
+    if not repo_path or not repo_layer_name or "/" in repo_layer_name or "\\" in repo_layer_name:
+        raise ValueError(f"Expected a local kernel in the format 'path:layer_name', got {repo_name!r}")
     compatible_mapping[layer_name] = {
         device: {
             mode: LocalLayerRepository(
@@ -257,6 +258,8 @@ class KernelConfig(PushToHubMixin):
                                 f"to be passed when passed as tuple, but got {revision= } and {version= }"
                             )
 
+                    if self.use_local_kernel and isinstance(repo_name, str):
+                        repo_name = repo_name.replace("\\", "/")
                     if not isinstance(repo_name, str) or "/" not in repo_name or ":" not in repo_name:
                         raise ValueError(
                             f"Kernel mapping for '{layer_name}' must be a valid repo name with a layer name (e.g., 'org/repo:layer_name' or '/abs/path:layer_name'), got: {repo_name}"
