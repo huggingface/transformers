@@ -118,7 +118,9 @@ class ZacEncoderConfig(PreTrainedConfig):
     base_config_key = "encoder_config"
     sub_configs_defaults = {
         "semantic_model_config": SubConfigSpec(
-            config_class=AutoConfig, model_type="wav2vec2-bert", init_kwargs={"num_hidden_layers": 16}
+            config_class=AutoConfig,
+            model_type="wav2vec2-bert",
+            init_kwargs={"num_hidden_layers": 16, "apply_spec_augment": False},
         ),
     }
 
