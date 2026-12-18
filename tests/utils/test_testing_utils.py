@@ -75,25 +75,23 @@ class GetCiCpuMemoryBudgetTest(unittest.TestCase):
             self.assertIsNone(get_ci_cpu_memory_budget_gib())
 
 
-class BackendAddressableDeviceCountTest(unittest.TestCase):
+@require_torch
+class RequireTorchMultiAcceleratorTest(unittest.TestCase):
     """torch_tpu counts every visible chip, but a process can use only one of them."""
 
-    def test_is_the_device_count_off_tpu(self):
-        with patch.object(testing_utils, "backend_device_count", return_value=4):
-            self.assertEqual(testing_utils.backend_addressable_device_count("cuda"), 4)
-
-    def test_is_one_chip_on_tpu(self):
-        with patch.object(testing_utils, "backend_device_count", return_value=4):
-            self.assertEqual(testing_utils.backend_addressable_device_count("tpu"), 1)
-
-    @require_torch
-    def test_multi_accelerator_tests_are_skipped_on_tpu(self):
+    def is_skipped(self, device):
         with (
-            patch.object(testing_utils, "torch_device", "tpu"),
+            patch.object(testing_utils, "torch_device", device),
             patch.object(testing_utils, "backend_device_count", return_value=4),
         ):
             test = testing_utils.require_torch_multi_accelerator(lambda: None)
-        self.assertTrue(getattr(test, "__unittest_skip__", False))
+        return getattr(test, "__unittest_skip__", False)
+
+    def test_runs_with_several_accelerators(self):
+        self.assertFalse(self.is_skipped("cuda"))
+
+    def test_is_skipped_on_tpu(self):
+        self.assertTrue(self.is_skipped("tpu"))
 
 
 class GetCpuRamTotalTest(unittest.TestCase):

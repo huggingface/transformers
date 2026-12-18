@@ -968,14 +968,15 @@ def require_torch_multi_accelerator(test_case):
     without multiple accelerators. To run *only* the multi_accelerator tests, assuming all test names contain
     multi_accelerator: $ pytest -sv ./tests -k "multi_accelerator"
 
-    The accelerators have to be usable from the test process itself, so these tests are always skipped on TPU, where
-    a process can use only one chip.
+    The test process has to use the accelerators itself, so these tests are skipped on devices in
+    `SINGLE_PROCESS_DEVICES`, where a process can use only one of them.
     """
     if not is_torch_available():
         return unittest.skip(reason="test requires PyTorch")(test_case)
 
     return unittest.skipUnless(
-        backend_addressable_device_count(torch_device) > 1, "test requires multiple accelerators"
+        backend_device_count(torch_device) > 1 and torch_device not in SINGLE_PROCESS_DEVICES,
+        "test requires multiple accelerators",
     )(test_case)
 
 
@@ -3526,18 +3527,6 @@ def backend_empty_cache(device: str):
 
 def backend_device_count(device: str):
     return _device_agnostic_dispatch(device, BACKEND_DEVICE_COUNT)
-
-
-def backend_addressable_device_count(device: str) -> int:
-    """
-    Number of accelerators that this process can place tensors on.
-
-    It is `backend_device_count(device)` everywhere except on TPU: torch_tpu counts every visible chip, but a
-    process can use only one of them, and an op on any other raises. The other chips serve other processes, such
-    as `torchrun` workers.
-    """
-    count = backend_device_count(device)
-    return min(count, 1) if device == "tpu" else count
 
 
 def backend_reset_max_memory_allocated(device: str):

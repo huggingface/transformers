@@ -36,7 +36,7 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
 )
 from transformers.testing_utils import (
     Expectations,
-    backend_addressable_device_count,
+    backend_device_count,
     get_cpu_ram_total_gib,
     is_librosa_available,
     require_flash_attn,
@@ -708,7 +708,7 @@ class Qwen3OmniModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def get_max_memory():
         # A 70% per-GPU max_memory cap reserves headroom for the MergeModulelist temporary
         # buffer used when stacking MoE expert weights during from_pretrained.
-        n = backend_addressable_device_count(torch_device)
+        n = backend_device_count(torch_device)
         if n > 0 and torch_device != "cpu":
             torch_accel = getattr(torch, torch_device)
             per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)

@@ -22,7 +22,7 @@ from parameterized import parameterized
 from transformers import PhimoeConfig, StaticCache, is_torch_available, logging
 from transformers.testing_utils import (
     CaptureLogger,
-    backend_addressable_device_count,
+    backend_device_count,
     get_cpu_ram_total_gib,
     require_torch,
     slow,
@@ -144,7 +144,7 @@ class PhimoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             # `device_map="auto"` budgets each device to its full capacity when more
             # than one is visible, leaving nothing for the ~1.6 GiB temporary the
             # expert gate/up merge allocates while loading.
-            n = backend_addressable_device_count(torch_device)
+            n = backend_device_count(torch_device)
             if n > 0 and torch_device != "cpu":
                 torch_accel = getattr(torch, torch_device)
                 per_device = int(
