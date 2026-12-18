@@ -151,6 +151,8 @@ class Zonos3MiniConfig(PreTrainedConfig):
     audio_token_id (`int`, *optional*, defaults to 8196):
         The id of the audio token of `input_ids`, the id past the tokenizer's vocabulary: each one stands for a frame
         of `audio_input_ids`.
+    speaker_token_id (`int`, *optional*, defaults to 8197):
+        The id of the speaker token of `input_ids`: each one stands for a speaker embedding.
 
     Example:
 
@@ -165,7 +167,7 @@ class Zonos3MiniConfig(PreTrainedConfig):
     model_type = "zonos3_mini"
     sub_configs_defaults = {"speaker_encoder_config": SubConfigSpec(config_class=Zonos3MiniSpeakerEncoderConfig)}
 
-    vocab_size: int = 8250
+    vocab_size: int = 8251
     hidden_size: int = 1024
     intermediate_size: int = 2048
     num_hidden_layers: int = 11
@@ -205,6 +207,7 @@ class Zonos3MiniConfig(PreTrainedConfig):
     final_logit_softcapping: float = interval(min=0.0, exclude_min=True)(default=15.0)
     speaker_encoder_config: dict | PreTrainedConfig | None = None
     audio_token_id: int = interval(min=0)(default=8196)
+    speaker_token_id: int = interval(min=0)(default=8197)
 
     def __post_init__(self, **kwargs):
         if self.rope_parameters is None:

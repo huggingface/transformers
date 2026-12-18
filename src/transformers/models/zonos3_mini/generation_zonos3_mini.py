@@ -291,9 +291,10 @@ class Zonos3MiniGenerationMixin(HiggsAudioV2GenerationMixin):
         model_kwargs["audio_input_ids_mask"] = nn.functional.pad(audio_input_ids_mask, (0, num_frames), value=True)
 
         input_ids = nn.functional.pad(input_ids, (0, num_frames), value=self.config.audio_token_id)
-        for key, pad_value in (("attention_mask", 1), ("speaker_token_mask", False)):
-            if model_kwargs.get(key) is not None:
-                model_kwargs[key] = nn.functional.pad(model_kwargs[key], (0, num_frames), value=pad_value)
+        if model_kwargs.get("attention_mask") is not None:
+            model_kwargs["attention_mask"] = nn.functional.pad(
+                model_kwargs["attention_mask"], (0, num_frames), value=1
+            )
         return input_ids, model_kwargs
 
     def _append_unconditional_prompts(self, input_ids: torch.LongTensor, model_kwargs: dict):
@@ -324,9 +325,6 @@ class Zonos3MiniGenerationMixin(HiggsAudioV2GenerationMixin):
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
         model_kwargs["attention_mask"] = torch.cat([attention_mask, attention_mask.masked_fill(is_voice, 0)])
-        if model_kwargs.get("speaker_token_mask") is not None:
-            speaker_token_mask = model_kwargs["speaker_token_mask"]
-            model_kwargs["speaker_token_mask"] = torch.cat([speaker_token_mask, torch.zeros_like(speaker_token_mask)])
         return torch.cat([input_ids, unconditional_input_ids]), model_kwargs
 
     def _prepare_model_inputs(self, *args, **kwargs):
@@ -428,13 +426,8 @@ class Zonos3MiniGenerationMixin(HiggsAudioV2GenerationMixin):
             outputs, model_kwargs, is_encoder_decoder=is_encoder_decoder, num_new_tokens=num_new_tokens
         )
         if model_kwargs.get("use_cache", True):
-            # the speaker inputs only describe prompt tokens, which are now in the cache
-            for key in ("speaker_embeddings", "speaker_token_mask"):
-                model_kwargs.pop(key, None)
-        else:
-            # without a cache every step re-embeds the prompt: the speaker token mask grows over the generated tokens
-            if (speaker_token_mask := model_kwargs.get("speaker_token_mask")) is not None:
-                model_kwargs["speaker_token_mask"] = nn.functional.pad(speaker_token_mask, (0, num_new_tokens))
+            # the speaker embeddings only describe prompt tokens, which are now in the cache
+            model_kwargs.pop("speaker_embeddings", None)
         return model_kwargs
 
     def prepare_inputs_for_generation(

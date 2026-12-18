@@ -1543,28 +1543,46 @@ class Zonos3MiniModel(Zonos3MiniPreTrainedModel):
         )
 
     def get_placeholder_mask(
-        self, input_ids: torch.LongTensor | None, inputs_embeds: torch.FloatTensor, audio_embeds: torch.FloatTensor
-    ) -> torch.BoolTensor:
+        self,
+        input_ids: torch.LongTensor | None,
+        inputs_embeds: torch.FloatTensor,
+        audio_embeds: torch.FloatTensor | None = None,
+        speaker_embeddings: torch.FloatTensor | None = None,
+    ) -> tuple[torch.BoolTensor, torch.BoolTensor]:
         """
-        Mask of the audio tokens, from `input_ids` or `inputs_embeds`, checked to count as many as `audio_embeds` has
-        frames.
+        Masks of the audio tokens and of the speaker tokens, from `input_ids` or `inputs_embeds`, checked to count as
+        many as `audio_embeds` has frames and as there are `speaker_embeddings`.
         """
         if input_ids is None:
             audio_token_mask = inputs_embeds == self.embed_tokens(
                 torch.full((), self.config.audio_token_id, dtype=torch.long, device=inputs_embeds.device)
             )
             audio_token_mask = audio_token_mask.all(-1)
+            speaker_token_mask = inputs_embeds == self.embed_tokens(
+                torch.full((), self.config.speaker_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            speaker_token_mask = speaker_token_mask.all(-1)
         else:
             audio_token_mask = input_ids == self.config.audio_token_id
+            speaker_token_mask = input_ids == self.config.speaker_token_id
 
-        if not is_tracing():
+        if audio_embeds is not None and not is_tracing():
             num_audio_tokens = audio_token_mask.sum()
             num_audio_frames = audio_embeds.numel() // audio_embeds.shape[-1]
             torch_compilable_check(
                 num_audio_tokens == num_audio_frames,
                 f"Audio tokens and audio frames do not match, tokens: {num_audio_tokens}, frames: {num_audio_frames}",
             )
-        return audio_token_mask[..., None].to(inputs_embeds.device)
+        if speaker_embeddings is not None and not is_tracing():
+            num_speaker_tokens = speaker_token_mask.sum()
+            torch_compilable_check(
+                num_speaker_tokens == speaker_embeddings.shape[0],
+                f"Speaker tokens and speaker embeddings do not match, tokens: {num_speaker_tokens}, embeddings: "
+                f"{speaker_embeddings.shape[0]}",
+            )
+        audio_token_mask = audio_token_mask[..., None].to(inputs_embeds.device)
+        speaker_token_mask = speaker_token_mask[..., None].to(inputs_embeds.device)
+        return audio_token_mask, speaker_token_mask
 
     @merge_with_config_defaults
     @capture_outputs
@@ -1583,7 +1601,6 @@ class Zonos3MiniModel(Zonos3MiniPreTrainedModel):
         speaker_embeddings: torch.FloatTensor | None = None,
         speaker_input_features: torch.FloatTensor | None = None,
         speaker_input_features_mask: torch.LongTensor | None = None,
-        speaker_token_mask: torch.BoolTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeModelOutputWithPast:
         r"""
@@ -1593,14 +1610,13 @@ class Zonos3MiniModel(Zonos3MiniPreTrainedModel):
         audio_input_ids_mask (`torch.BoolTensor` of shape `(batch_size, num_audio_frames)`, *optional*):
             Mask of the valid frames of `audio_input_ids` (they are left-padded). All frames are valid if not given.
         speaker_embeddings (`torch.FloatTensor` of shape `(batch_size, speaker_encoder_config.embedding_size)`, *optional*):
-            Precomputed speaker embeddings, projected into the tokens flagged by `speaker_token_mask`.
+            Precomputed speaker embeddings, one per speaker token (`config.speaker_token_id`), in order: each is
+            projected into its token.
         speaker_input_features (`torch.FloatTensor` of shape `(batch_size, num_frames, num_mel_bins)`, *optional*):
             Filterbank features of voice clips, embedded by the speaker encoder. Mutually exclusive with
             `speaker_embeddings`.
         speaker_input_features_mask (`torch.LongTensor` of shape `(batch_size, num_frames)`, *optional*):
             Mask of the valid frames of `speaker_input_features`.
-        speaker_token_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            The speaker tokens, one per item that has a speaker embedding.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -1619,18 +1635,19 @@ class Zonos3MiniModel(Zonos3MiniPreTrainedModel):
             audio_embeds = self.embed_audio_tokens(audio_input_ids)
             if audio_input_ids_mask is not None:
                 audio_embeds = audio_embeds[audio_input_ids_mask.to(audio_embeds.device)]
-            audio_token_mask = self.get_placeholder_mask(input_ids, inputs_embeds, audio_embeds)
+            audio_token_mask, _ = self.get_placeholder_mask(input_ids, inputs_embeds, audio_embeds=audio_embeds)
             inputs_embeds = inputs_embeds.masked_scatter(audio_token_mask, audio_embeds.to(inputs_embeds.device))
 
         if speaker_embeddings is not None:
             # the speaker encoder runs in float32 (and released voices store float32 embeddings): they join the
             # sequence in the dtype of the language model
             speaker_embeddings = self.speaker_proj(speaker_embeddings.to(self.speaker_proj.weight.dtype))
-            torch_compilable_check(
-                speaker_token_mask.sum() == speaker_embeddings.shape[0],
-                f"Speaker tokens do not match the {speaker_embeddings.shape[0]} speaker embeddings.",
+            _, speaker_token_mask = self.get_placeholder_mask(
+                input_ids, inputs_embeds, speaker_embeddings=speaker_embeddings
             )
-            inputs_embeds = inputs_embeds.masked_scatter(speaker_token_mask[..., None].bool(), speaker_embeddings)
+            inputs_embeds = inputs_embeds.masked_scatter(
+                speaker_token_mask, speaker_embeddings.to(inputs_embeds.device)
+            )
 
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
@@ -1708,7 +1725,6 @@ class Zonos3MiniForConditionalGeneration(Zonos3MiniPreTrainedModel, Zonos3MiniGe
         speaker_embeddings: torch.FloatTensor | None = None,
         speaker_input_features: torch.FloatTensor | None = None,
         speaker_input_features_mask: torch.LongTensor | None = None,
-        speaker_token_mask: torch.BoolTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
@@ -1721,14 +1737,13 @@ class Zonos3MiniForConditionalGeneration(Zonos3MiniPreTrainedModel, Zonos3MiniGe
         audio_input_ids_mask (`torch.BoolTensor` of shape `(batch_size, num_audio_frames)`, *optional*):
             Mask of the valid frames of `audio_input_ids` (they are left-padded). All frames are valid if not given.
         speaker_embeddings (`torch.FloatTensor` of shape `(batch_size, speaker_encoder_config.embedding_size)`, *optional*):
-            Precomputed speaker embeddings, projected into the tokens flagged by `speaker_token_mask`.
+            Precomputed speaker embeddings, one per speaker token (`config.speaker_token_id`), in order: each is
+            projected into its token.
         speaker_input_features (`torch.FloatTensor` of shape `(batch_size, num_frames, num_mel_bins)`, *optional*):
             Filterbank features of voice clips, embedded by the speaker encoder. Mutually exclusive with
             `speaker_embeddings`.
         speaker_input_features_mask (`torch.LongTensor` of shape `(batch_size, num_frames)`, *optional*):
             Mask of the valid frames of `speaker_input_features`.
-        speaker_token_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            The speaker tokens, one per item that has a speaker embedding.
         labels (`torch.LongTensor` of shape `(batch_size, sequence_length, num_codebooks)`, *optional*):
             The delayed codec codes of the audio frame at each position (each position predicts the frame of the next
             one); `-100` entries are ignored.
@@ -1763,7 +1778,6 @@ class Zonos3MiniForConditionalGeneration(Zonos3MiniPreTrainedModel, Zonos3MiniGe
             speaker_embeddings=speaker_embeddings,
             speaker_input_features=speaker_input_features,
             speaker_input_features_mask=speaker_input_features_mask,
-            speaker_token_mask=speaker_token_mask,
             **kwargs,
         )
 

@@ -82,8 +82,8 @@ class Zonos3MiniModelTester:
 
     def get_config(self):
         return Zonos3MiniConfig(
-            # the text tokens and the audio token, then the 10 condition tokens
-            vocab_size=self.vocab_size + 10,
+            # the text tokens and the audio token, the speaker token, then the 10 condition tokens
+            vocab_size=self.vocab_size + 11,
             hidden_size=self.hidden_size,
             intermediate_size=96,
             num_hidden_layers=self.num_hidden_layers,
@@ -105,6 +105,7 @@ class Zonos3MiniModelTester:
             audio_stream_eos_id=16,
             audio_stream_bos_id=17,
             audio_token_id=31,
+            speaker_token_id=32,
             condition_bucket_counts=[2, 2, 3],
             max_position_embeddings=64,
             pad_token_id=0,
@@ -137,9 +138,8 @@ class Zonos3MiniModelTester:
     def prepare_config_and_inputs_for_common(self):
         config, input_ids, audio_input_ids, audio_input_ids_mask, attention_mask = self.prepare_config_and_inputs()
         # token 0: speaker token, tokens 1-3: condition tokens
-        speaker_token_mask = torch.zeros(input_ids.shape, dtype=torch.bool, device=torch_device)
-        speaker_token_mask[:, 0] = True
-        input_ids[:, 1:4] = torch.tensor([32, 35, 38], device=torch_device)
+        input_ids[:, 0] = config.speaker_token_id
+        input_ids[:, 1:4] = torch.tensor([33, 36, 39], device=torch_device)
         inputs_dict = {
             "input_ids": input_ids,
             "audio_input_ids": audio_input_ids,
@@ -147,7 +147,6 @@ class Zonos3MiniModelTester:
             "attention_mask": attention_mask,
             # a voice clip, so the speaker encoder runs in the common tests
             "speaker_input_features": floats_tensor([self.batch_size, 40, config.speaker_encoder_config.num_mel_bins]),
-            "speaker_token_mask": speaker_token_mask,
         }
         return config, inputs_dict
 
@@ -237,15 +236,15 @@ class Zonos3MiniForConditionalGenerationTest(ModelTesterMixin, GenerationTesterM
         model = Zonos3MiniForConditionalGeneration(config).to(torch_device).eval()
         audio_input_ids_mask = inputs_dict["audio_input_ids_mask"].clone()
         audio_input_ids_mask[:, -1] = False
-        speaker_token_mask = inputs_dict["speaker_token_mask"].clone()
-        speaker_token_mask[1:] = False
+        input_ids = inputs_dict["input_ids"].clone()
+        input_ids[1:, 0] = 1
         speaker_embeddings = floats_tensor(
             [self.model_tester.batch_size, config.speaker_encoder_config.embedding_size]
         )
 
         for bad_inputs in (
             {"audio_input_ids_mask": audio_input_ids_mask},
-            {"speaker_token_mask": speaker_token_mask},
+            {"input_ids": input_ids},
             {"speaker_embeddings": speaker_embeddings},
         ):
             with self.subTest(next(iter(bad_inputs))), self.assertRaises(ValueError):
@@ -347,8 +346,7 @@ class Zonos3MiniForConditionalGenerationTest(ModelTesterMixin, GenerationTesterM
         # unconditional prompts: no speaker token (first token), unknown conditions
         input_ids, model_kwargs = model._append_unconditional_prompts(input_ids, model_kwargs)
         self.assertEqual(model_kwargs["attention_mask"][batch_size:, 0].tolist(), [0] * batch_size)
-        self.assertFalse(model_kwargs["speaker_token_mask"][batch_size:].any())
-        self.assertEqual(input_ids[batch_size:, :4].tolist(), [[config.pad_token_id, 34, 37, 41]] * batch_size)
+        self.assertEqual(input_ids[batch_size:, :4].tolist(), [[config.pad_token_id, 35, 38, 42]] * batch_size)
         torch.testing.assert_close(
             model_kwargs["attention_mask"][batch_size:, 1:], model_kwargs["attention_mask"][:batch_size, 1:]
         )
@@ -422,12 +420,6 @@ class Zonos3MiniForConditionalGenerationTest(ModelTesterMixin, GenerationTesterM
     @unittest.skip(reason="same-name q/k permutation: mapped keys look unconverted")
     def test_from_pretrained_no_checkpoint(self):
         pass
-
-    def test_left_padding_compatibility(self):
-        # `speaker_token_mask` is per token: left-padded with the prompt
-        _, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        speaker_token_mask = torch.nn.functional.pad(inputs_dict["speaker_token_mask"], (32, 0), value=False)
-        super().test_left_padding_compatibility(padded_custom_inputs={"speaker_token_mask": speaker_token_mask})
 
     def test_attention_outputs(self):
         """Overridden: only `full_attention` layers return attentions (others are gated DeltaNet)."""
@@ -655,8 +647,6 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         is_audio = input_ids == processor.audio_token_id
         # the original pads the text column of the audio, speaker and condition rows with the audio token's id
         is_text = input_ids < processor.audio_token_id
-        if "speaker_token_mask" in inputs:
-            is_text &= ~inputs["speaker_token_mask"][index, -num_tokens:].cpu()
         rows = torch.full((num_tokens, processor.num_codebooks + 1), processor.audio_stream_bos_id)
         rows[:, -1] = torch.where(is_text, input_ids, processor.audio_token_id)
         rows[is_audio, :-1] = inputs["audio_input_ids"][index][inputs["audio_input_ids_mask"][index]].cpu()
@@ -882,7 +872,8 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             logits = model(**self._with_silence_prefill(model, inputs)).logits[0, -1].cpu()
 
         self.assertEqual(self._rows(inputs), expected["input_ids"])
-        self.assertEqual(inputs["speaker_token_mask"][0].nonzero().flatten().tolist(), [expected["speaker_row"]])
+        is_speaker_token = inputs["input_ids"][0] == model.config.speaker_token_id
+        self.assertEqual(is_speaker_token.nonzero().flatten().tolist(), [expected["speaker_row"]])
         self._check_logits(logits, expected)
 
     @slow
@@ -917,11 +908,13 @@ class Zonos3MiniIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             logits = model(**self._with_silence_prefill(model, inputs)).logits[0, -1].cpu()
 
         self.assertEqual(self._rows(inputs), expected["input_ids"])
-        # the original's bucket of the i-th condition row: the condition tokens follow the audio token, for each
-        # condition its buckets then unknown
+        # the original's bucket of the i-th condition row: the condition tokens are the last ids of the vocabulary, for
+        # each condition its buckets then unknown
+        bucket_counts = self.processor.condition_bucket_counts
+        first_condition_id = model.config.vocab_size - sum(count + 1 for count in bucket_counts)
         for i, (row, bucket) in enumerate(sorted((int(r), b) for r, b in expected["condition_rows"].items())):
-            offset = sum(count + 1 for count in self.processor.condition_bucket_counts[:i])
-            self.assertEqual(inputs["input_ids"][0, row].item(), self.processor.audio_token_id + 1 + offset + bucket)
+            offset = sum(count + 1 for count in bucket_counts[:i])
+            self.assertEqual(inputs["input_ids"][0, row].item(), first_condition_id + offset + bucket)
         self._check_logits(logits, expected)
 
     @slow

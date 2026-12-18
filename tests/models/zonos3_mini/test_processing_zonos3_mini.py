@@ -48,9 +48,9 @@ if is_torch_available():
 FIXTURES_PATH = Path(__file__).parent.parent.parent / "fixtures/zonos3_mini/expected_results.json"
 
 NUM_CODEBOOKS = 10
-AUDIO_PAD, AUDIO_EOS, AUDIO_TOKEN, TEXT_PAD = 4097, 4096, 8196, 0
-# the condition tokens follow the audio token: 10 + 1 for the loudness, 10 + 1 for fmax, 30 + 1 for the speaking rate
-LOUDNESS, FMAX, SPEAKING_RATE = 8197, 8208, 8219
+AUDIO_PAD, AUDIO_EOS, AUDIO_TOKEN, SPEAKER_TOKEN, TEXT_PAD = 4097, 4096, 8196, 8197, 0
+# the condition tokens are the last ids: 10 + 1 for the loudness, 10 + 1 for fmax, 30 + 1 for the speaking rate
+LOUDNESS, FMAX, SPEAKING_RATE = 8198, 8209, 8220
 UNKNOWN_CONDITIONS = [LOUDNESS + 10, FMAX + 10, SPEAKING_RATE + 30]
 CONDITION_TOKENS = "<|loudness_unknown|><|fmax_unknown|><|speaking_rate_unknown|>"
 # the checkpoint's `config.silence_frame`
@@ -214,7 +214,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     def test_embedding_prompt_layout(self):
         """
-        Speaker embedding -> one speaker token first (pad id), embedding passed through.
+        Speaker embedding -> one speaker token first, embedding passed through.
         Common tests never pass speaker embeddings.
         """
         processor = self.get_processor()
@@ -222,8 +222,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
         inputs = processor(text=prompt("hello", voice=True), speaker_embeddings=embedding, return_tensors="pt")
 
-        self.assertEqual(inputs["speaker_token_mask"][0].nonzero().flatten().tolist(), [0])
-        self.assertEqual(inputs["input_ids"][0, :4].tolist(), [TEXT_PAD, *UNKNOWN_CONDITIONS])
+        self.assertEqual(inputs["input_ids"][0, :4].tolist(), [SPEAKER_TOKEN, *UNKNOWN_CONDITIONS])
         torch.testing.assert_close(inputs["speaker_embeddings"], embedding)
 
     def test_condition_values_are_bucketed(self):
@@ -460,6 +459,7 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             self.assertEqual(getattr(processor, name), getattr(config, name), name)
         self.assertEqual(list(processor.condition_bucket_counts), list(config.condition_bucket_counts))
         self.assertEqual(processor.tokenizer.pad_token_id, config.pad_token_id)
+        self.assertEqual(processor.tokenizer.convert_tokens_to_ids(processor.speaker_token), config.speaker_token_id)
 
     def _rows(self, processor, inputs):
         """The original's rows of the processor's `inputs` (one item)."""
@@ -467,8 +467,6 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         is_audio = input_ids == processor.audio_token_id
         # the original pads the text column of the audio, speaker and condition rows with the audio token's id
         is_text = input_ids < AUDIO_TOKEN
-        if "speaker_token_mask" in inputs:
-            is_text &= ~inputs["speaker_token_mask"][0]
         rows = torch.full((len(input_ids), NUM_CODEBOOKS + 1), AUDIO_PAD)
         rows[:, -1] = torch.where(is_text, input_ids, AUDIO_TOKEN)
         rows[is_audio, :-1] = inputs["audio_input_ids"][0]
@@ -509,4 +507,4 @@ class Zonos3MiniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
         self.assertEqual(self._rows(processor, reference), expected["reference"]["input_ids"])
         self.assertEqual(self._rows(processor, embedding), expected["embedding"]["input_ids"])
-        self.assertEqual(embedding["speaker_token_mask"][0].nonzero().flatten().tolist(), [0])
+        self.assertEqual(embedding["input_ids"][0, 0].item(), SPEAKER_TOKEN)

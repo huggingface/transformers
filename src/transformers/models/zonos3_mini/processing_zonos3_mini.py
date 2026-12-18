@@ -65,7 +65,8 @@ class Zonos3MiniProcessorKwargs(ProcessingKwargs, total=False):
         Target loudness (LUFS), fmax (Hz) and speaking rate (UTF-8 bytes per second), bucketed with the checkpoint's
         edges. Conditions that are missing or `None` are unknown.
     speaker_embeddings (`torch.Tensor` of shape `(batch_size, 192)`, *optional*):
-        Speaker embeddings, one per item: each takes the place of a speaker token of the prompt.
+        Speaker embeddings, one per item: the audio token of the voice becomes a speaker token, which the embedding
+        replaces in the model.
     speaker_audio_codes (`list[torch.Tensor]`, *optional*):
         Precomputed codes of a voice, one `(num_frames, num_codebooks)` tensor per item, e.g. the `codes` of a
         `voices/<Name>.safetensors` file of the checkpoint, loaded with `safetensors`.
@@ -106,6 +107,7 @@ class Zonos3MiniProcessor(ProcessorMixin):
         headroom_db: float = 3.0,
         output_limit_dbfs: float = -1.0,
         audio_token: str = "<|audio|>",
+        speaker_token: str = "<|speaker|>",
     ):
         r"""
         codec_feature_extractor ([`ZacFeatureExtractor`]):
@@ -138,6 +140,9 @@ class Zonos3MiniProcessor(ProcessorMixin):
         audio_token (`str`, *optional*, defaults to `"<|audio|>"`):
             The audio token, one per frame of `audio_input_ids`. In a prompt of the chat template it is a placeholder:
             the voice before the text, the silence the speech continues after it.
+        speaker_token (`str`, *optional*, defaults to `"<|speaker|>"`):
+            The speaker token, which stands for a speaker embedding: it takes the place of the voice's audio token
+            when `speaker_embeddings` are passed.
         """
         self.audio_token = tokenizer.audio_token if hasattr(tokenizer, "audio_token") else audio_token
         self.condition_names = list(condition_names)
@@ -147,6 +152,7 @@ class Zonos3MiniProcessor(ProcessorMixin):
         self.audio_stream_eos_id = audio_stream_eos_id
         self.audio_stream_bos_id = audio_stream_bos_id
         self.audio_token_id = tokenizer.convert_tokens_to_ids(self.audio_token)
+        self.speaker_token = speaker_token
         self.reference_max_frames = reference_max_frames
         self.overlap_frames = overlap_frames
         self.decode_context_frames = decode_context_frames
@@ -167,7 +173,6 @@ class Zonos3MiniProcessor(ProcessorMixin):
             "attention_mask",
             "audio_input_ids",
             "audio_input_ids_mask",
-            "speaker_token_mask",
             "speaker_embeddings",
         ]
 
@@ -273,7 +278,7 @@ class Zonos3MiniProcessor(ProcessorMixin):
 
         Returns:
             [`BatchFeature`] with `input_ids`, `attention_mask`, `audio_input_ids` and `audio_input_ids_mask`, plus
-            `speaker_token_mask` and `speaker_embeddings` when `speaker_embeddings` is passed.
+            `speaker_embeddings` when they are passed.
         """
         _, text, _, audio = self.prepare_inputs_layout(text=text, audio=audio, **kwargs)
         self.validate_inputs(text=text, audio=audio, **kwargs)
@@ -302,7 +307,7 @@ class Zonos3MiniProcessor(ProcessorMixin):
 
         # expand audio tokens in text: one audio token per frame of the voice, or one speaker token
         if speaker_embeddings is not None:
-            audio_replacements = [self.tokenizer.pad_token] * len(speaker_embeddings)
+            audio_replacements = [self.speaker_token] * len(speaker_embeddings)
         else:
             audio_replacements = [self.audio_token * len(frames) for frames in voice_frames]
         num_voices = [prompt.count(self.audio_token) for prompt in text]
@@ -329,10 +334,6 @@ class Zonos3MiniProcessor(ProcessorMixin):
         data["audio_input_ids_mask"] = pad_sequence(audio_input_ids_mask, batch_first=True, padding_side="left")
 
         if speaker_embeddings is not None:
-            # the speaker tokens are the padding tokens of the prompts
-            data["speaker_token_mask"] = (data["input_ids"] == self.tokenizer.pad_token_id) & data[
-                "attention_mask"
-            ].bool()
             data["speaker_embeddings"] = torch.as_tensor(speaker_embeddings, dtype=torch.float32)
 
         return BatchFeature(data, tensor_type="pt")

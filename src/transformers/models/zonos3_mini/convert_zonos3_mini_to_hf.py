@@ -135,8 +135,8 @@ def build_config(release: dict) -> Zonos3MiniConfig:
     if lm["text_rows"] != lm["text_vocab"] + 1:
         raise ValueError("The text embedding rows are expected to be the vocabulary plus the padding row.")
     return Zonos3MiniConfig(
-        # the text tokens and the audio token, then the condition tokens
-        vocab_size=lm["text_rows"] + sum(count + 1 for count in lm["condition_bucket_counts"]),
+        # the text tokens and the audio token, the speaker token, then the condition tokens
+        vocab_size=lm["text_rows"] + 1 + sum(count + 1 for count in lm["condition_bucket_counts"]),
         hidden_size=lm["dim"],
         intermediate_size=lm["ffn_hidden"],
         num_hidden_layers=lm["n_layers"],
@@ -165,6 +165,8 @@ def build_config(release: dict) -> Zonos3MiniConfig:
         audio_stream_bos_id=lm["audio_pad_id"],
         # the release's text padding id, the id past the vocabulary, marks the rows that hold audio
         audio_token_id=lm["text_vocab"],
+        # the release writes the speaker embedding over a row of the sequence: the speaker token marks that row
+        speaker_token_id=lm["text_rows"],
         condition_bucket_counts=lm["condition_bucket_counts"],
         silence_frame=release["generation"]["silence_frame"],
         final_logit_softcapping=lm["loss_softcap"],
@@ -203,14 +205,16 @@ def convert_state_dict(state: dict[str, torch.Tensor], config: Zonos3MiniConfig)
     """
     state = dict(state)
     num_codebooks = config.num_codebooks
+    text_embeddings = state.pop(f"lm.multi_embedder.embedders.{num_codebooks}.weight")
     converted = {
         "model.embed_audio_tokens.embed_audio_tokens.weight": torch.cat(
             [state.pop(f"lm.multi_embedder.embedders.{i}.weight") for i in range(num_codebooks)]
         ),
-        # the condition embeddings (for each condition, its buckets then unknown) follow the text embeddings: the
-        # condition tokens are the last ids of the vocabulary
+        # the text embeddings, the row of the speaker token (never read: the speaker embedding takes its place), then
+        # the condition embeddings (for each condition, its buckets then unknown): the condition tokens are the last
+        # ids of the vocabulary
         "model.embed_tokens.weight": torch.cat(
-            [state.pop(f"lm.multi_embedder.embedders.{num_codebooks}.weight")]
+            [text_embeddings, torch.zeros_like(text_embeddings[:1])]
             + [state.pop(f"lm.condition_embeddings.{i}.weight") for i in range(len(config.condition_bucket_counts))]
         ),
     }
@@ -313,6 +317,8 @@ def convert_tokenizer(
     # the chat template's audio placeholder, the id past the text vocabulary (the model config's `audio_token_id`,
     # checked by the processor)
     tokenizer.add_tokens([AddedToken("<|audio|>", special=True, normalized=False)], special_tokens=True)
+    # the placeholder of a speaker embedding (the model config's `speaker_token_id`)
+    tokenizer.add_tokens([AddedToken("<|speaker|>", special=True, normalized=False)], special_tokens=True)
     # the condition tokens, the last ids of the vocabulary: for each condition, one per bucket, then one for unknown
     condition_tokens = [
         f"<|{name}_{bucket}|>"
