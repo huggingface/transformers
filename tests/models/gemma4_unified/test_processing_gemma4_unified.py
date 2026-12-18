@@ -112,7 +112,7 @@ class Gemma4UnifiedProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     # Override as Gemma4Unified needs images to be an explicitly nested batch
     def prepare_images_inputs(self, *args, nested: bool = True, **kwargs):
-        return super().prepare_images_inputs(*args, **kwargs, nested=True)
+        return super().prepare_images_inputs(*args, **kwargs, nested=nested)
 
     def test_text_with_image_tokens(self):
         feature_extractor = self.get_component("feature_extractor")

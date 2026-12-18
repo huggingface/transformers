@@ -94,7 +94,7 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     # Override as SmolVLM needs images/video to be an explicitly nested batch
     def prepare_images_inputs(self, *args, nested: bool = True, **kwargs):
-        return super().prepare_images_inputs(*args, **kwargs, nested=True)
+        return super().prepare_images_inputs(*args, **kwargs, nested=nested)
 
     def prepare_videos_inputs(self, *args, num_frames: int = 8, **kwargs):
         # 2 frames instead of 8: with 8 frames the expanded video token sequence exceeds the max_length

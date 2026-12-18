@@ -45,7 +45,7 @@ class LlavaNextVideoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "vision_feature_select_strategy": "default",
         }
 
-    def prepare_videos_inputs(self, *args, num_frames: int = 8, size: list[int] | None = None, **kwargs):
+    def prepare_videos_inputs(self, *args, num_frames: int = 8, size: dict[str, int] | None = None, **kwargs):
         # 2 frames instead of 8 and much smaller video to make tests faster
         return super().prepare_videos_inputs(*args, **kwargs, num_frames=2, size=[8, 8])
 

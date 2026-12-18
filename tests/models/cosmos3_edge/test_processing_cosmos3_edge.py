@@ -29,16 +29,9 @@ from transformers.testing_utils import (
     require_torchvision,
     require_vision,
 )
-from transformers.utils import (
-    is_vision_available,
-)
 from transformers.video_utils import VideoMetadata
 
 from ...test_processing_common import ProcessorTesterMixin
-
-
-if is_vision_available():
-    pass
 
 
 @require_torch
@@ -58,9 +51,9 @@ class Cosmos3EdgeProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"expected_dim": 0, "output_length": 176},
         ]
 
-    def prepare_images_inputs(self, *args, size: list[int] | None = None, **kwargs):
+    def prepare_images_inputs(self, *args, size: dict[str, int] | None = None, **kwargs):
         # Create small inputs aligned to patch_size * merge_size (32)
-        return super().prepare_images_inputs(*args, **kwargs, size=size or [32, 64])
+        return super().prepare_images_inputs(*args, **kwargs, size=size or {"height": 32, "width": 64})
 
     def test_image_processor_uses_projector_block_major_patch_order(self):
         """Protect the checkpoint's block-major patches and HWC values within each patch."""

@@ -61,13 +61,13 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"expected_dim": 0, "output_length": 640},
         ]
 
-    def prepare_images_inputs(self, *args, size: list[int] | None = None, **kwargs):
+    def prepare_images_inputs(self, *args, size: dict[str, int] | None = None, **kwargs):
         # force small size of (56, 56) for all images
-        return super().prepare_images_inputs(*args, **kwargs, size=size or [56, 56])
+        return super().prepare_images_inputs(*args, **kwargs, size=size or {"height": 56, "width": 56})
 
-    def prepare_videos_inputs(self, *args, size: list[int] | None = None, **kwargs):
+    def prepare_videos_inputs(self, *args, size: dict[str, int] | None = None, **kwargs):
         # force small size of (56, 56) for all videos
-        return super().prepare_videos_inputs(*args, **kwargs, size=size or [56, 56])
+        return super().prepare_videos_inputs(*args, **kwargs, size=size or {"height": 56, "width": 56})
 
     def test_image_placeholder_expansion(self):
         processor = self.get_processor()
@@ -83,7 +83,7 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_multiple_images_preserve_grid_order(self):
         processor = self.get_processor()
         output = processor(
-            images=[self.prepare_images_inputs(size=size) for size in [[56, 56], [112, 56]]],
+            images=[self.prepare_images_inputs(size={"height": h, "width": w}) for h, w in [[56, 56], [112, 56]]],
             text=(
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> "
                 "<|VISION_START|><|IMAGE_PAD|><|VISION_END|> describe this image"

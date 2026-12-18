@@ -92,7 +92,7 @@ class InklingProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     # Override as Inkling needs images to be an explicitly nested batch
     def prepare_images_inputs(self, *args, nested: bool = True, **kwargs):
-        return super().prepare_images_inputs(*args, **kwargs, nested=True)
+        return super().prepare_images_inputs(*args, **kwargs, nested=nested)
 
     def test_special_mm_token_truncation(self):
         """Tests that special vision tokens do not get truncated when `truncation=True` is set."""

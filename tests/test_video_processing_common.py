@@ -84,7 +84,7 @@ def prepare_video_inputs(
     video_inputs = []
     for i in range(batch_size):
         if size is not None:
-            height, width = size
+            height, width = size["height"], size["width"]
         elif equal_resolution:
             width = height = max_resolution
         else:

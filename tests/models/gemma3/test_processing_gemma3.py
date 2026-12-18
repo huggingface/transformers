@@ -59,7 +59,7 @@ class Gemma3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     # Override as Gemma3 needs images to be an explicitly nested batch
     def prepare_images_inputs(self, *args, nested: bool = True, **kwargs):
-        return super().prepare_images_inputs(*args, **kwargs, nested=True)
+        return super().prepare_images_inputs(*args, **kwargs, nested=nested)
 
     def test_text_with_image_tokens(self):
         image_processor = self.get_component("image_processor")

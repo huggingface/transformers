@@ -45,8 +45,12 @@ class LightOnOcrProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor = self.get_processor()
         self.image_token = processor.image_token
 
-    def prepare_images_inputs(self, *args, size: list[int] | None = None, **kwargs):
-        return super().prepare_images_inputs(*args, **kwargs, size=size or [112, 112])
+    def prepare_images_inputs(self, *args, size: dict[str, int] | None = None, **kwargs):
+        return super().prepare_images_inputs(
+            *args,
+            **kwargs,
+            size=size or {"height": 112, "width": 112},
+        )
 
     def test_processor_creation(self):
         """Test that processor can be created and loaded."""
