@@ -45,13 +45,30 @@ from ..liquid_codec.modeling_liquid_codec import (
     LiquidCodecOutput,
 )
 from ..mimi.modeling_mimi import (
-    MimiAttention,
     MimiLayerScale,
-    MimiMLP,
     MimiPreTrainedModel,
     MimiRotaryEmbedding,
     MimiTransformerLayer,
 )
+
+
+def per_stage_to_per_layer_config(config: "ZacEncoderConfig | ZacDecoderConfig") -> dict[int, dict]:
+    """
+    `per_layer_config` of the transformer layers: each layer takes the width, head count, MLP size and sliding window of
+    its stage.
+    """
+    stage_configs = [
+        {
+            "hidden_size": hidden_size,
+            "num_attention_heads": hidden_size // config.head_dim,
+            "num_key_value_heads": hidden_size // config.head_dim,
+            "intermediate_size": hidden_size * config.mlp_ratio,
+            "sliding_window": window,
+        }
+        for hidden_size, window in zip(config.hidden_sizes, config.sliding_windows)
+    ]
+    layer_configs = [stage_config for stage_config, depth in zip(stage_configs, config.depths) for _ in range(depth)]
+    return {layer_idx: dict(layer_config) for layer_idx, layer_config in enumerate(layer_configs)}
 
 
 @auto_docstring(checkpoint="Zyphra/ZAC-1")
@@ -135,7 +152,14 @@ class ZacEncoderConfig(PreTrainedConfig):
     def __post_init__(self, **kwargs):
         if self.rope_parameters is None:
             self.rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
+        # always derived from the per-stage lists, so a saved copy never overrides them
+        kwargs["per_layer_config"] = per_stage_to_per_layer_config(self)
         super().__post_init__(**kwargs)
+
+    @property
+    def num_hidden_layers(self) -> int:
+        """Number of transformer layers over all the stages."""
+        return sum(self.depths)
 
     def validate_architecture(self):
         num_stages = len(self.hidden_sizes)
@@ -239,12 +263,8 @@ class ZacDecoderConfig(PreTrainedConfig):
     def __post_init__(self, **kwargs):
         if self.rope_parameters is None:
             self.rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
-        # the sliding window of each layer's stage, read by `DynamicCache(config=...)`; always derived from
-        # `sliding_windows`, so a saved copy never overrides it
-        layer_windows = [window for window, depth in zip(self.sliding_windows, self.depths) for _ in range(depth)]
-        kwargs["per_layer_config"] = {
-            layer_idx: {"sliding_window": window} for layer_idx, window in enumerate(layer_windows)
-        }
+        # always derived from the per-stage lists, so a saved copy never overrides them
+        kwargs["per_layer_config"] = per_stage_to_per_layer_config(self)
         super().__post_init__(**kwargs)
 
     @property
@@ -535,51 +555,21 @@ class ZacRotaryEmbedding(MimiRotaryEmbedding):
     pass
 
 
-# Differs from the parent: hidden size, head count and sliding window are per stage
-class ZacAttention(MimiAttention):
-    """Causal sliding-window attention of one encoder or decoder transformer stage."""
-
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int, layer_idx: int):
-        super().__init__(config, layer_idx)
-        self.hidden_size = config.hidden_sizes[stage_idx]
-        self.num_heads = self.hidden_size // config.head_dim
-        self.num_key_value_heads = self.num_heads
-        self.sliding_window = config.sliding_windows[stage_idx]
-
-
-# Differs from the parent: per-stage width, intermediate size `mlp_ratio * hidden_size`
-class ZacMLP(MimiMLP):
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int):
-        super().__init__(config)
-        self.fc1 = nn.Linear(
-            config.hidden_sizes[stage_idx], config.hidden_sizes[stage_idx] * config.mlp_ratio, bias=False
-        )
-        self.fc2 = nn.Linear(
-            config.hidden_sizes[stage_idx] * config.mlp_ratio, config.hidden_sizes[stage_idx], bias=False
-        )
-
-
-# Differs from the parent: per-stage width, initial scale kept on the module for `_init_weights`
+# Differs from the parent: initial scale kept on the module for `_init_weights`
 class ZacLayerScale(MimiLayerScale):
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int):
+    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig):
         super().__init__(config)
-        del channels  # noqa: F821
-        del initial_scale  # noqa: F821
-        self.scale = nn.Parameter(torch.full((config.hidden_sizes[stage_idx],), config.layer_scale_initial_scale))
         self.initial_scale = config.layer_scale_initial_scale
 
 
-# Differs from the parent: per-stage width
+# Differs from the parent: built from the config of its layer (width, heads, MLP size and window of its stage)
 class ZacTransformerLayer(MimiTransformerLayer):
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int, layer_idx: int):
+    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, layer_idx: int):
+        model_config = config
+        config = config.per_layer_config[layer_idx]
         super().__init__(config, layer_idx)
-        self.hidden_size = config.hidden_sizes[stage_idx]
-        self.self_attn = ZacAttention(config, stage_idx, layer_idx)
-        self.mlp = ZacMLP(config, stage_idx)
-        self.input_layernorm = nn.LayerNorm(self.hidden_size, eps=config.norm_eps)
-        self.post_attention_layernorm = nn.LayerNorm(self.hidden_size, eps=config.norm_eps)
-        self.self_attn_layer_scale = ZacLayerScale(config, stage_idx)
-        self.mlp_layer_scale = ZacLayerScale(config, stage_idx)
+        # the attention reads its implementation from the model's config, which `set_attn_implementation` updates
+        self.self_attn.config = model_config
 
 
 class ZacEncoderStage(nn.Module):
@@ -598,10 +588,7 @@ class ZacEncoderStage(nn.Module):
 
         first_layer_idx = sum(config.depths[:stage_idx])
         self.layers = nn.ModuleList(
-            [
-                ZacTransformerLayer(config, stage_idx, first_layer_idx + layer_idx)
-                for layer_idx in range(config.depths[stage_idx])
-            ]
+            [ZacTransformerLayer(config, first_layer_idx + layer_idx) for layer_idx in range(config.depths[stage_idx])]
         )
 
         self.output_proj = nn.Linear(config.hidden_sizes[stage_idx], config.output_sizes[stage_idx], bias=False)
@@ -650,7 +637,7 @@ class ZacDecoderStage(nn.Module):
         self.first_layer_idx = sum(config.depths[:stage_idx])
         self.layers = nn.ModuleList(
             [
-                ZacTransformerLayer(config, stage_idx, self.first_layer_idx + layer_idx)
+                ZacTransformerLayer(config, self.first_layer_idx + layer_idx)
                 for layer_idx in range(config.depths[stage_idx])
             ]
         )

@@ -293,6 +293,37 @@ class ZacRotaryEmbedding(nn.Module):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
+class ZacLayerScale(nn.Module):
+    """Layer scale from [Touvron et al 2021] (https://huggingface.co/papers/2103.17239).
+    This rescales diagonally the residual outputs close to 0, with a learnt scale.
+    """
+
+    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig):
+        super().__init__()
+        channels = config.hidden_size
+        initial_scale = config.layer_scale_initial_scale
+        self.scale = nn.Parameter(torch.full((channels,), initial_scale, requires_grad=True))
+        self.initial_scale = config.layer_scale_initial_scale
+
+    def forward(self, x: torch.Tensor):
+        return self.scale * x
+
+
+class ZacMLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.activation_fn = ACT2FN[config.hidden_act]
+        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.fc1(hidden_states)
+        hidden_states = self.activation_fn(hidden_states)
+        hidden_states = self.fc2(hidden_states)
+        return hidden_states
+
+
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
     x1 = x[..., : x.shape[-1] // 2]
@@ -363,18 +394,18 @@ def eager_attention_forward(
 
 
 class ZacAttention(nn.Module):
-    """Causal sliding-window attention of one encoder or decoder transformer stage."""
+    """Multi-headed attention from 'Attention Is All You Need' paper"""
 
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int, layer_idx: int):
+    def __init__(self, config: ZacConfig, layer_idx: int | None = None):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
 
         self.attention_dropout = config.attention_dropout
-        self.hidden_size = config.hidden_sizes[stage_idx]
-        self.num_heads = self.hidden_size // config.head_dim
+        self.hidden_size = config.hidden_size
+        self.num_heads = config.num_attention_heads
         self.head_dim = config.head_dim
-        self.num_key_value_heads = self.num_heads
+        self.num_key_value_heads = config.num_key_value_heads
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         self.max_position_embeddings = config.max_position_embeddings
         self.is_causal = True
@@ -390,7 +421,7 @@ class ZacAttention(nn.Module):
         self.k_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias)
         self.v_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias)
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=config.attention_bias)
-        self.sliding_window = config.sliding_windows[stage_idx]
+        self.sliding_window = config.sliding_window
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -435,49 +466,22 @@ class ZacAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class ZacMLP(nn.Module):
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int):
-        super().__init__()
-        self.config = config
-        self.activation_fn = ACT2FN[config.hidden_act]
-        self.fc1 = nn.Linear(
-            config.hidden_sizes[stage_idx], config.hidden_sizes[stage_idx] * config.mlp_ratio, bias=False
-        )
-        self.fc2 = nn.Linear(
-            config.hidden_sizes[stage_idx] * config.mlp_ratio, config.hidden_sizes[stage_idx], bias=False
-        )
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.fc1(hidden_states)
-        hidden_states = self.activation_fn(hidden_states)
-        hidden_states = self.fc2(hidden_states)
-        return hidden_states
-
-
-class ZacLayerScale(nn.Module):
-    """Layer scale from [Touvron et al 2021] (https://huggingface.co/papers/2103.17239).
-    This rescales diagonally the residual outputs close to 0, with a learnt scale.
-    """
-
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int):
-        super().__init__()
-        self.scale = nn.Parameter(torch.full((config.hidden_sizes[stage_idx],), config.layer_scale_initial_scale))
-        self.initial_scale = config.layer_scale_initial_scale
-
-    def forward(self, x: torch.Tensor):
-        return self.scale * x
-
-
 class ZacTransformerLayer(GradientCheckpointingLayer):
-    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, stage_idx: int, layer_idx: int):
+    def __init__(self, config: ZacEncoderConfig | ZacDecoderConfig, layer_idx: int):
         super().__init__()
-        self.hidden_size = config.hidden_sizes[stage_idx]
-        self.self_attn = ZacAttention(config, stage_idx, layer_idx)
-        self.mlp = ZacMLP(config, stage_idx)
-        self.input_layernorm = nn.LayerNorm(self.hidden_size, eps=config.norm_eps)
-        self.post_attention_layernorm = nn.LayerNorm(self.hidden_size, eps=config.norm_eps)
-        self.self_attn_layer_scale = ZacLayerScale(config, stage_idx)
-        self.mlp_layer_scale = ZacLayerScale(config, stage_idx)
+        model_config = config
+        config = config.per_layer_config[layer_idx]
+        self.hidden_size = config.hidden_size
+
+        self.self_attn = ZacAttention(config=config, layer_idx=layer_idx)
+
+        self.mlp = ZacMLP(config)
+        self.input_layernorm = nn.LayerNorm(config.hidden_size, eps=config.norm_eps)
+        self.post_attention_layernorm = nn.LayerNorm(config.hidden_size, eps=config.norm_eps)
+        self.self_attn_layer_scale = ZacLayerScale(config)
+        self.mlp_layer_scale = ZacLayerScale(config)
+        # the attention reads its implementation from the model's config, which `set_attn_implementation` updates
+        self.self_attn.config = model_config
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -526,10 +530,7 @@ class ZacEncoderStage(nn.Module):
 
         first_layer_idx = sum(config.depths[:stage_idx])
         self.layers = nn.ModuleList(
-            [
-                ZacTransformerLayer(config, stage_idx, first_layer_idx + layer_idx)
-                for layer_idx in range(config.depths[stage_idx])
-            ]
+            [ZacTransformerLayer(config, first_layer_idx + layer_idx) for layer_idx in range(config.depths[stage_idx])]
         )
 
         self.output_proj = nn.Linear(config.hidden_sizes[stage_idx], config.output_sizes[stage_idx], bias=False)
@@ -578,7 +579,7 @@ class ZacDecoderStage(nn.Module):
         self.first_layer_idx = sum(config.depths[:stage_idx])
         self.layers = nn.ModuleList(
             [
-                ZacTransformerLayer(config, stage_idx, self.first_layer_idx + layer_idx)
+                ZacTransformerLayer(config, self.first_layer_idx + layer_idx)
                 for layer_idx in range(config.depths[stage_idx])
             ]
         )
