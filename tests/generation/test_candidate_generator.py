@@ -15,6 +15,13 @@ from transformers import (
     LlamaForCausalLM,
     pipeline,
 )
+from transformers.generation import (
+    LogitNormalization,
+    LogitsProcessorList,
+    TemperatureLogitsWarper,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
+)
 from transformers.generation.candidate_generator import (
     AssistantToTargetTranslator,
     AssistantVocabTranslatorCache,
@@ -512,3 +519,49 @@ class TestCandidateGeneratorStaticCacheMaxLength(unittest.TestCase):
                     cache_implementation="static",
                 )
                 self.assertEqual(out_sample_static.shape, (1, input_ids.shape[1] + 5))
+
+
+@require_torch
+class TestAssistedCandidateGeneratorWarpers(unittest.TestCase):
+    def test_assistant_applies_each_sampling_warper_once(self):
+        """With `do_sample=True`, the assistant's `generate` rebuilds the sampling warpers from its config, so the
+        processors handed over by the main model must not contain them too (see #52027)."""
+        config = LlamaConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            max_position_embeddings=64,
+            bos_token_id=0,
+            eos_token_id=None,
+            pad_token_id=None,
+        )
+        torch.manual_seed(0)
+        model = LlamaForCausalLM(config).to(torch_device).eval()
+        assistant = LlamaForCausalLM(config).to(torch_device).eval()
+        input_ids = torch.randint(1, 32, (1, 5), device=torch_device)
+
+        seen = []
+        original_call = LogitsProcessorList.__call__
+
+        def spy(self, input_ids, scores, **kwargs):
+            seen.append([type(processor) for processor in self])
+            return original_call(self, input_ids, scores, **kwargs)
+
+        with patch.object(LogitsProcessorList, "__call__", spy):
+            model.generate(
+                input_ids,
+                attention_mask=torch.ones_like(input_ids),
+                assistant_model=assistant,
+                do_sample=True,
+                temperature=0.5,
+                top_k=10,
+                top_p=0.9,
+                renormalize_logits=True,
+                max_new_tokens=6,
+            )
+        self.assertTrue(seen)
+        for processor in (TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper, LogitNormalization):
+            self.assertEqual(max(types.count(processor) for types in seen), 1, processor.__name__)

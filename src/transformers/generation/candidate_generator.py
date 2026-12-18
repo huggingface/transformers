@@ -23,7 +23,22 @@ import torch.nn as nn
 from ..pytorch_utils import prune_linear_layer
 from ..utils import ModelOutput, is_sklearn_available
 from .configuration_utils import GenerationConfig
-from .logits_process import LogitsProcessorList, MinLengthLogitsProcessor, SuppressTokensLogitsProcessor
+from .logits_process import (
+    EpsilonLogitsWarper,
+    EtaLogitsWarper,
+    LogitNormalization,
+    LogitsProcessorList,
+    MinLengthLogitsProcessor,
+    MinPLogitsWarper,
+    SuppressTokensLogitsProcessor,
+    SynthIDTextWatermarkLogitsProcessor,
+    TemperatureLogitsWarper,
+    TopHLogitsWarper,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
+    TypicalLogitsWarper,
+    WatermarkLogitsProcessor,
+)
 
 
 if TYPE_CHECKING:
@@ -68,6 +83,29 @@ class CandidateGenerator:
                 The number of matches between the candidate sequences and the model predictions.
         """
         pass
+
+
+def _processors_rebuilt_from(generation_config: "GenerationConfig") -> tuple[type, ...]:
+    """Processor types that `GenerationMixin._get_logits_processor` appends after merging custom processors."""
+    config = generation_config
+    rebuilt: list[type] = []
+    if config.do_sample:
+        checks = (
+            (TemperatureLogitsWarper, config.temperature is not None and config.temperature != 1.0),
+            (TopHLogitsWarper, config.top_h is not None),
+            (TopKLogitsWarper, config.top_k is not None and config.top_k != 0),
+            (TopPLogitsWarper, config.top_p is not None and config.top_p < 1.0),
+            (MinPLogitsWarper, config.min_p is not None),
+            (TypicalLogitsWarper, config.typical_p is not None and config.typical_p < 1.0),
+            (EpsilonLogitsWarper, config.epsilon_cutoff is not None and 0.0 < config.epsilon_cutoff < 1.0),
+            (EtaLogitsWarper, config.eta_cutoff is not None and 0.0 < config.eta_cutoff < 1.0),
+        )
+        rebuilt.extend(cls for cls, applies in checks if applies)
+    if config.watermarking_config is not None:
+        rebuilt.extend((WatermarkLogitsProcessor, SynthIDTextWatermarkLogitsProcessor))
+    if config.renormalize_logits is True:
+        rebuilt.append(LogitNormalization)
+    return tuple(rebuilt)
 
 
 class AssistedCandidateGenerator(CandidateGenerator):
@@ -188,8 +226,14 @@ class AssistedCandidateGenerator(CandidateGenerator):
         # Compiling the assistant is not worth it either: it is small and its draft length varies between rounds.
         self.generation_config.cache_implementation = None
         self.generation_config.compile_config = None
+        # `assistant_model.generate` rebuilds, from `self.generation_config`, the processors that `_get_logits_processor`
+        # appends after merging the custom ones (sampling warpers, watermarking, `LogitNormalization`). Drop our copies
+        # of those, so the assistant applies each of them once.
+        rebuilt = _processors_rebuilt_from(self.generation_config)
         self.logits_processor = [
-            processor for processor in self.logits_processor if not isinstance(processor, MinLengthLogitsProcessor)
+            processor
+            for processor in self.logits_processor
+            if not isinstance(processor, (MinLengthLogitsProcessor, *rebuilt))
         ]
 
         if (
