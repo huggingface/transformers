@@ -267,9 +267,8 @@ lowered for. Exports with several components (generation) don't run yet.
 
 ## Dynamic shapes
 
-Passing `dynamic=True` marks every tensor
-dimension as dynamic so the exported graph accepts inputs of any size at runtime without
-retracing.
+Passing `dynamic=True` asks `torch.export` to infer which input dimensions can vary. The exported program
+accepts shapes that satisfy the captured constraints and fit the target runtime's memory plan.
 
 For fine-grained control over which dimensions are dynamic, pass explicit `dynamic_shapes`
 instead, which is forwarded directly to [torch.export.export](https://pytorch.org/docs/stable/export.html).
@@ -385,6 +384,49 @@ exported = exporter.export(model, inputs, config=config)
 
 </hfoption>
 </hfoptions>
+
+### Block-aligned prefill with ExecuTorch
+
+During cache-free MiniMax-M3-VL text prefill, the lightning indexer groups physical KV slots into blocks of
+`index_block_size`. Set the block count's upper bound from your deployment capacity and express
+the sequence length as `index_block_size * blocks` in `ExecutorchConfig.dynamic_shapes`.
+
+This example exports a small, random-weight text backbone with one indexed-attention layer. Its
+deployment accepts up to 512 physical slots. With 128 slots per block and a top-k of two, one program
+covers 256, 384 and 512 slots. The example uses XNNPACK on CPU with PyTorch 2.13.0 and ExecuTorch 1.4.1.
+
+```python
+import torch
+from transformers import MiniMaxM3VLTextConfig, MiniMaxM3VLTextModel
+from transformers.exporters import ExecutorchConfig, ExecutorchExporter
+
+config = MiniMaxM3VLTextConfig(
+    vocab_size=64, bos_token_id=1, eos_token_id=2,
+    hidden_size=32, dense_intermediate_size=64, num_hidden_layers=1,
+    layer_types=["indexed_attention"], mlp_layer_types=["dense"],
+    num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+    rotary_dim=8, rope_parameters={"rope_type": "default", "partial_rotary_factor": 0.5},
+    index_n_heads=1, index_head_dim=8, index_block_size=128, index_topk_blocks=2,
+    attn_implementation="eager", use_cache=False,
+)
+model = MiniMaxM3VLTextModel(config).eval()
+
+max_kv_slots = 512
+blocks = torch.export.Dim("blocks", min=config.index_topk_blocks, max=max_kv_slots // config.index_block_size)
+seq = config.index_block_size * blocks
+input_ids = torch.randint(config.vocab_size, (1, 384))
+inputs = {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
+profile = ExecutorchConfig(dynamic_shapes={"input_ids": {1: seq}, "attention_mask": {1: seq}})
+exported = ExecutorchExporter().export(model, inputs, config=profile)
+exported.save_pretrained("minimax-text-prefill")
+```
+
+Choose the block range for your checkpoint and deployment. Starting at `index_topk_blocks` keeps
+`min(index_topk_blocks, num_blocks)` constant throughout this profile. For a shorter or unaligned
+prompt, right-pad to the smallest supported bucket that fits it. Pass a 2D attention mask with ones
+for real tokens and zeros for padding, and read only the real tokens' outputs. The text model builds
+the indexer's cumulative mask internally. A wrapper that accepts that cumulative mask directly needs
+a length of `seq + 1` for its leading zero.
 
 ## Generative models
 
