@@ -40,6 +40,7 @@ from transformers import (
     DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
+    LlavaForConditionalGeneration,
     LogitsProcessorList,
     StaticCache,
     TemperatureLogitsWarper,
@@ -104,6 +105,7 @@ from transformers.utils.generic import is_flash_attention_requested
 
 from ..distributed_testing_utils import run_distributed
 from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
+from ..models.llava.test_modeling_llava import LlavaVisionText2TextModelTester
 
 
 # Constants for tests
@@ -926,6 +928,37 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(len(outputs["req_0"].generated_tokens), 5)
         self.assertEqual(outputs["req_0"].generated_tokens, expected["req_0"].generated_tokens)
 
+    def test_iterating_after_stop_yields_the_flushed_results(self) -> None:
+        """`stop` waits for the queued requests to finish: iterating afterwards must still yield their results."""
+        tokenizer, model = get_tokenizer_and_model(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", "sdpa", torch_device, dtype=torch.float32
+        )
+        input_ids = get_generation_inputs(["Where is Paris?"], tokenizer, for_continuous_batching=True)[0]
+        manager = model.init_continuous_batching(
+            generation_config=GenerationConfig(do_sample=False, max_new_tokens=5, eos_token_id=-1),
+            continuous_batching_config=ContinuousBatchingConfig(
+                use_cuda_graph=False,
+                use_async_batching=False,
+                auto_switch_to_flash=False,
+                num_blocks=16,
+                max_batch_tokens=256,
+            ),
+        )
+        manager.start()
+        try:
+            manager.add_request(input_ids=input_ids, request_id="req_0")
+            manager.add_request(input_ids=input_ids, request_id="req_1", streaming=True)
+            manager.stop(block=True)
+
+            chunks = list(manager.request_id_iter("req_1"))
+            self.assertEqual(len(chunks), 5)
+            self.assertTrue(chunks[-1].is_finished())
+            # Only `req_0`'s result is left: iterating over `req_1` again must terminate instead of requeueing forever
+            self.assertEqual(list(manager.request_id_iter("req_1")), [])
+            self.assertEqual([output.request_id for output in manager], ["req_0"])
+        finally:
+            manager.destroy()
+
     def test_generate_batch_requests_too_big_for_the_cache(self) -> None:
         """A request whose prompt fits in the cache but not with all its new tokens fails once it fills the cache, and
         one whose prompt doesn't fit is denied, both along with their return sequences, instead of crashing the
@@ -1060,6 +1093,26 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             generated = torch.tensor(output.generated_tokens, device=torch_device)
             expected = logprobs[len(output.prompt_ids) - 1 : -1].gather(-1, generated[:, None])[:, 0]
             torch.testing.assert_close(torch.tensor(output.logprobs, device=torch_device), expected, rtol=0, atol=1e-4)
+
+    def test_switch_to_cb_friendly_attn_multimodal(self) -> None:
+        """Checks that continuous batching switches the attention implementation of the text model of a multimodal
+        model, and restores only that one when it stops. The vision tower stays on sdpa all along. Restoring the whole
+        model instead would move it to eager, the original implementation of the text model."""
+        config = LlavaVisionText2TextModelTester(self).get_config()
+        model = LlavaForConditionalGeneration(config).to(torch_device).eval()
+        model.set_attn_implementation({"text_config": "eager", "vision_config": "sdpa"})
+
+        # Without flash, the text model goes from eager to paged|eager, the only eager implementation CB supports
+        cb_config = ContinuousBatchingConfig(auto_switch_to_flash=False, num_blocks=_TEST_NUM_BLOCKS)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        self.assertEqual(model.config.text_config._attn_implementation, "paged|eager")
+        self.assertEqual(model.config.vision_config._attn_implementation, "sdpa")
+
+        # The restore only happens when stopping a started manager
+        manager.start()
+        manager.stop(block=True)
+        self.assertEqual(model.config.text_config._attn_implementation, "eager")
+        self.assertEqual(model.config.vision_config._attn_implementation, "sdpa")
 
     def test_output_router_deliver_to_queue(self):
         """Test that OutputRouter.deliver places outputs on the queue when no handler is registered."""

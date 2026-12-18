@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 import numpy as np
+from parameterized import parameterized
 
 from transformers import (
     AutoTokenizer,
@@ -115,6 +116,21 @@ class TokenizerUtilsTest(unittest.TestCase):
         encoded = tokenizer([["hello", "world"], ["want", "x"]])
         self.assertEqual(encoded["input_ids"][0], tokenizer("hello", "world")["input_ids"])
         self.assertEqual(encoded["input_ids"][1], tokenizer("want", "x")["input_ids"])
+
+    def test_batch_overflowing_tokens_when_only_some_sequences_overflow(self):
+        tokenizer = ProphetNetTokenizer.from_pretrained("microsoft/prophetnet-large-uncased")
+        kwargs = {"max_length": 4, "truncation": True, "stride": 1, "return_overflowing_tokens": True}
+        encoded = tokenizer(["want hello want hello want hello", "want"], **kwargs)
+
+        overflowing = tokenizer("want hello want hello want hello", **kwargs)
+        self.assertEqual(encoded["input_ids"][0], overflowing["input_ids"])
+        self.assertEqual(encoded["overflowing_tokens"][0], overflowing["overflowing_tokens"])
+        self.assertEqual(encoded["num_truncated_tokens"][0], overflowing["num_truncated_tokens"])
+
+        fitting = tokenizer("want", **kwargs)
+        self.assertEqual(encoded["input_ids"][1], fitting["input_ids"])
+        self.assertEqual(encoded["overflowing_tokens"][1], fitting["overflowing_tokens"])
+        self.assertEqual(encoded["num_truncated_tokens"][1], fitting["num_truncated_tokens"])
 
     def test_batch_encoding_with_labels(self):
         batch = BatchEncoding({"inputs": [[1, 2, 3], [4, 5, 6]], "labels": [0, 1]})
@@ -360,6 +376,62 @@ class TokenizerUtilsTest(unittest.TestCase):
             # The repository's own vocab must win; the injected out-of-repo file must not be read.
             self.assertIn("benign_repo_token", vocab)
             self.assertNotIn("secret_leaked_token", vocab)
+
+    @require_tokenizers
+    @parameterized.expand(
+        [
+            # `TemplateProcessing` post-processor that adds BOS only
+            ("hf-internal-testing/llama-tokenizer",),
+            ("unsloth/gemma-2-2b",),
+            ("unsloth/gemma-3-1b-it",),
+            ("mistralai/Mistral-7B-v0.3",),
+            # `Sequence` (`ByteLevel` + `TemplateProcessing`) post-processor that adds BOS only
+            ("unsloth/Llama-3.2-1B",),
+            # Same, and its tokenizer_config.json also sets `add_eos_token: true`, which is ignored: when tokenizer.json
+            # exists, it decides what is added
+            ("hf-internal-testing/tiny-random-Idefics3ForConditionalGeneration",),
+        ]
+    )
+    def test_add_eos_token_keeps_bos_from_post_processor(self, repo):
+        # tokenizer.json sets add_bos_token in post-processor, setting add_eos_token must keep it
+        tokenizer = AutoTokenizer.from_pretrained(repo)
+        bos, eos = tokenizer.bos_token_id, tokenizer.eos_token_id
+
+        self.assertTrue(tokenizer.add_bos_token)
+        self.assertFalse(tokenizer.add_eos_token)
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertNotEqual(input_ids[-1], eos)
+
+        tokenizer.add_eos_token = True
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertEqual(input_ids[-1], eos)
+
+        tokenizer.add_eos_token = False
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertNotEqual(input_ids[-1], eos)
+
+        tokenizer = AutoTokenizer.from_pretrained(repo, add_eos_token=False)
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertNotEqual(input_ids[-1], eos)
+
+        tokenizer = AutoTokenizer.from_pretrained(repo, add_eos_token=True)
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertEqual(input_ids[-1], eos)
+
+        # the saved post-processor adds BOS and EOS, so both flags are inferred from it on reload
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tokenizer.save_pretrained(tmp_dir)
+            tokenizer = AutoTokenizer.from_pretrained(tmp_dir)
+        self.assertTrue(tokenizer.add_bos_token)
+        self.assertTrue(tokenizer.add_eos_token)
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertEqual(input_ids[-1], eos)
 
     def test_additional_special_tokens_are_preserved_when_extra_tokens_are_configured(self):
         for empty_container in [{}, []]:
