@@ -490,6 +490,7 @@ class Zonos3SmallIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         from transformers import AutoModel, AutoProcessor
 
         with open(FIXTURES_PATH, encoding="utf-8") as f:
