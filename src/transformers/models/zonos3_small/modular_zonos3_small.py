@@ -834,6 +834,7 @@ class Zonos3SmallForConditionalGeneration(Zonos3SmallPreTrainedModel, Zonos3Smal
         hidden_states = hidden_states[:, slice_indices, :]
         softcap = self.config.final_logit_softcapping
         logits = softcap * torch.tanh(self.lm_head(hidden_states) / softcap)
+
         audio_logits = self.audio_lm_head(hidden_states)
         audio_logits = audio_logits.view(*audio_logits.shape[:2], self.config.num_codebooks, -1)
         audio_logits = softcap * torch.tanh(audio_logits / softcap)
