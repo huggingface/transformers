@@ -107,6 +107,14 @@ def head_is_descendant(root):
 
 
 FLEET_LOCKS = {}
+NETWORK_REQUIRED = (
+    "make run-mic needs network access to resolve the fleet (huggingface-mic/transformers-fleet on the Hub)"
+)
+
+
+def is_network_error(error):
+    """Offline mode, an unreachable host or a timeout, from huggingface_hub's HTTP client (httpx or httpx2)."""
+    return isinstance(error, OSError) or any(cls.__name__ == "TransportError" for cls in type(error).__mro__)
 
 
 def fleet_lock(root, fleet_name):
@@ -117,12 +125,23 @@ def fleet_lock(root, fleet_name):
     branch meets the values CI gives it. Resolved once per run, then passed to the runner as a lock.
     """
     if fleet_name not in FLEET_LOCKS:
+        from huggingface_hub.constants import HF_HUB_OFFLINE
         from transformers_mic import fleet
 
-        revision = fleet.resolve(os.environ.get("FLEET_REVISION") or "main")
-        path, revision, _ = fleet.download_for_run(
-            fleet_name, revision, code_revision=git(root, "rev-parse", "HEAD"), is_ancestor=head_is_descendant(root)
-        )
+        if HF_HUB_OFFLINE:
+            raise SystemExit(f"{NETWORK_REQUIRED}; unset HF_HUB_OFFLINE.")
+        try:
+            revision = fleet.resolve(os.environ.get("FLEET_REVISION") or "main")
+            path, revision, _ = fleet.download_for_run(
+                fleet_name,
+                revision,
+                code_revision=git(root, "rev-parse", "HEAD"),
+                is_ancestor=head_is_descendant(root),
+            )
+        except Exception as error:
+            if not is_network_error(error):
+                raise
+            raise SystemExit(f"{NETWORK_REQUIRED}: {error}") from None
         FLEET_LOCKS[fleet_name] = (Path(path), revision)
     return FLEET_LOCKS[fleet_name]
 

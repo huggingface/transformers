@@ -581,11 +581,49 @@ sys.exit(1)
             with (
                 patch.dict(sys.modules, {"transformers_mic": module, "transformers_mic.fleet": Fleet}),
                 patch.dict(os.environ, {"FLEET_REVISION": "", **env}),
+                patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
             ):
                 lock = check_mic.fleet_lock(check_mic.ROOT, "prototypes")
                 self.assertEqual(check_mic.fleet_lock(check_mic.ROOT, "prototypes"), lock)
             self.assertEqual(lock, (Path("/cache/x.prototype-fleet.lock"), "a" * 40))
             self.assertEqual(calls, [("resolve", expected), ("download", "prototypes", "a" * 40, head)])
+
+    def test_fleet_lock_without_network_fails_with_a_clear_message(self):
+        class TransportError(Exception):  # the class name huggingface_hub's httpx / httpx2 errors derive from
+            pass
+
+        class ConnectError(TransportError):
+            pass
+
+        class Fleet:
+            error = None
+
+            @classmethod
+            def resolve(cls, revision):
+                raise cls.error
+
+        module = type(sys)("transformers_mic")
+        module.fleet = Fleet
+        self.addCleanup(check_mic.FLEET_LOCKS.clear)
+        with patch.dict(sys.modules, {"transformers_mic": module, "transformers_mic.fleet": Fleet}):
+            check_mic.FLEET_LOCKS.clear()
+            with patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+                with self.assertRaises(SystemExit) as raised:
+                    check_mic.fleet_lock(check_mic.ROOT, "prototypes")
+            self.assertIn("needs network access", str(raised.exception))
+            self.assertIn("HF_HUB_OFFLINE", str(raised.exception))
+            for error in (ConnectError("Connection refused"), ConnectionError("Name or service not known")):
+                Fleet.error = error
+                with patch("huggingface_hub.constants.HF_HUB_OFFLINE", False):
+                    with self.assertRaises(SystemExit) as raised:
+                        check_mic.fleet_lock(check_mic.ROOT, "prototypes")
+                self.assertIn("needs network access", str(raised.exception))
+                self.assertIn(str(error), str(raised.exception))
+            # Anything else is a bug, not a network problem: keep its traceback.
+            Fleet.error = KeyError("contracts")
+            with patch("huggingface_hub.constants.HF_HUB_OFFLINE", False):
+                with self.assertRaises(KeyError):
+                    check_mic.fleet_lock(check_mic.ROOT, "prototypes")
 
     def test_resolved_fleet_is_announced_before_results(self):
         # A runner given --lock reports no fleet: the checker announces the one it resolved.

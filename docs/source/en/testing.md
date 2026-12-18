@@ -68,6 +68,7 @@ make run-mic MODEL=bert FLEET_REVISION=<sha>  # a past fleet revision, e.g. the 
 ```
 
 The command uses this checkout's source and the expected values CI uses for it: the latest fleet, with each contract at the values your `HEAD` contains (values re-recorded by a later commit on `main` don't apply until you rebase). `FLEET_REVISION=<sha>` checks against a past fleet revision instead.
+It always needs network access, even with `FLEET_REVISION`: the fleet's history and the merged re-recordings are read from the Hub on every run, so it fails with `HF_HUB_OFFLINE=1`.
 It runs the prototypes fleet by default; `FLEET=control` selects the smaller control fleet.
 Like CI, it checks the prototypes fleet in `bfloat16` and the control fleet in both `default` and `bfloat16`.
 It downloads the pinned contracts, fixtures and baselines as needed, executes them locally,
