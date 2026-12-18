@@ -28,7 +28,9 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
+from concurrent import futures
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -2390,6 +2392,93 @@ class TrainerIntegrationWithHubTester(unittest.TestCase):
             self.assertEqual(commits[0].commit_id, push_commit.oid)
 
 
+class FakeBucketApi:
+    """Stands in for `hf_api()`: records bucket syncs and hub uploads without any network call."""
+
+    def __init__(self, sync_seconds=0.0, failing_sync=False):
+        self.sync_seconds = sync_seconds
+        self.failing_sync = failing_sync
+        self.synced_checkpoints = []  # local checkpoints seen by each sync, in order
+        self.hub_uploads = 0
+        self.executor = futures.ThreadPoolExecutor(max_workers=1)
+
+    def create_bucket(self, bucket_id, **kwargs):
+        return Mock(bucket_id=bucket_id)
+
+    def sync_bucket(self, source, dest, **kwargs):
+        if self.failing_sync:
+            raise RuntimeError("bucket is unreachable")
+        # Like the real sync, list the local files first, then spend time uploading them.
+        checkpoints = {p for p in os.listdir(source) if p.startswith("checkpoint-")}
+        time.sleep(self.sync_seconds)
+        self.synced_checkpoints.append(checkpoints)
+
+    def upload_folder(self, **kwargs):
+        self.hub_uploads += 1
+        return self.executor.submit(time.sleep, 0)
+
+    def run_as_future(self, fn, *args, **kwargs):
+        return self.executor.submit(fn, *args, **kwargs)
+
+
+@require_torch
+class TrainerBucketSyncTester(unittest.TestCase):
+    """Bucket sync edge cases, with the Hub replaced by `FakeBucketApi`."""
+
+    def _bucket_trainer(self, output_dir, **kwargs):
+        return get_regression_trainer(
+            output_dir=output_dir,
+            push_to_bucket=True,
+            bucket_id="user/bucket",
+            save_strategy="steps",
+            save_steps=5,
+            **kwargs,
+        )
+
+    def test_rotated_checkpoints_reach_the_bucket(self):
+        # The sync is slow and `save_total_limit=1` deletes each checkpoint at the next save: every
+        # checkpoint must still be uploaded before it is removed from disk.
+        api = FakeBucketApi(sync_seconds=0.2)
+        with tempfile.TemporaryDirectory() as tmp_dir, patch("transformers.trainer.hf_api", return_value=api):
+            trainer = self._bucket_trainer(tmp_dir, save_total_limit=1)
+            trainer.train()
+            final_step = trainer.state.global_step
+
+        uploaded = set().union(*api.synced_checkpoints)
+        saved_steps = [*range(5, final_step, 5), final_step]
+        self.assertEqual(uploaded, {f"checkpoint-{step}" for step in saved_steps})
+
+    def test_last_checkpoint_reaches_the_bucket(self):
+        # Saves are skipped while a slow sync is running: the end of training must still upload the last one.
+        api = FakeBucketApi(sync_seconds=0.5)
+        with tempfile.TemporaryDirectory() as tmp_dir, patch("transformers.trainer.hf_api", return_value=api):
+            trainer = self._bucket_trainer(tmp_dir)
+            trainer.train()
+            final_step = trainer.state.global_step
+
+        self.assertIn(f"checkpoint-{final_step}", api.synced_checkpoints[-1])
+
+    def test_failed_bucket_sync_is_reported(self):
+        api = FakeBucketApi(failing_sync=True)
+        with tempfile.TemporaryDirectory() as tmp_dir, patch("transformers.trainer.hf_api", return_value=api):
+            trainer = self._bucket_trainer(tmp_dir)
+            with self.assertLogs("transformers.trainer", level="WARNING") as logs:
+                trainer.train()
+
+        self.assertTrue(any("Syncing checkpoints to the bucket failed" in line for line in logs.output))
+
+    def test_hub_strategy_end_without_bucket_does_not_push(self):
+        api = FakeBucketApi()
+        with tempfile.TemporaryDirectory() as tmp_dir, patch("transformers.trainer.hf_api", return_value=api):
+            with patch.object(Trainer, "init_hf_repo"):
+                trainer = get_regression_trainer(
+                    output_dir=tmp_dir, push_to_hub=True, hub_strategy="end", save_strategy="steps", save_steps=5
+                )
+                trainer.train()
+
+        self.assertEqual(api.hub_uploads, 0)
+
+
 @require_torch
 @is_staging_test
 class TrainerIntegrationWithHubBucketTester(unittest.TestCase):
@@ -2506,7 +2595,9 @@ class TrainerIntegrationWithHubBucketTester(unittest.TestCase):
                     # cross the prefix boundary and pick it up.
                     decoy = os.path.join(tmp_dir, "decoy")
                     os.makedirs(os.path.join(decoy, f"checkpoint-{final_step + 999}"))
-                    Path(decoy, f"checkpoint-{final_step + 999}", "dummy.txt").write_text("not a checkpoint")
+                    Path(decoy, f"checkpoint-{final_step + 999}", "dummy.txt").write_text(
+                        "not a checkpoint", encoding="utf-8"
+                    )
                     sync_bucket(decoy, f"hf://buckets/{bucket_id}/expt-10", token=self._token, quiet=True)
 
                 files = {

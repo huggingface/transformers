@@ -328,7 +328,7 @@ trainer.train()
 
 Several runs can share one bucket: extra path components in `bucket_id` become a prefix inside the bucket. With `bucket_id="my-org/my-runs/expt-1"`, checkpoints sync under `expt-1/` in the `my-org/my-runs` bucket, so each experiment keeps its own subfolder.
 
-[`Trainer`] uploads each checkpoint to the bucket under its own `checkpoint-<step>/` prefix and keeps it there even after [`~TrainingArguments.save_total_limit`] rotates it off local disk. The bucket accumulates every checkpoint. Uploads run asynchronously, so they don't block training.
+[`Trainer`] uploads each checkpoint to the bucket under its own `checkpoint-<step>/` prefix and keeps it there even after [`~TrainingArguments.save_total_limit`] rotates it off local disk. The bucket accumulates every checkpoint. Uploads run asynchronously, so they don't block training. The exception is `save_total_limit`: before it deletes a local checkpoint, [`Trainer`] waits for the running upload to finish. [`Trainer`] also runs one last sync at the end of training.
 
 `push_to_bucket` is independent of `push_to_hub`. Use it on its own to store checkpoints without creating a model repository, or together with `push_to_hub` to also publish the model.
 
