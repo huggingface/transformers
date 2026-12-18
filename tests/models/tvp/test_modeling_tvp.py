@@ -21,13 +21,10 @@ from transformers import ResNetConfig, TimmBackboneConfig, TvpConfig
 from transformers.testing_utils import require_timm, require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available, is_vision_available
 
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -38,7 +35,7 @@ if is_torch_available():
 if is_vision_available():
     from PIL import Image
 
-    from transformers import TvpImageProcessor
+    from transformers import TvpImageProcessorPil
 
 
 # Copied from test.models.videomae.test_modeling_videomae.VideoMAEModelTester with VideoMAE->TVP
@@ -163,7 +160,7 @@ class TVPModelTester:
 
 
 @require_torch
-class TVPModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class TVPModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as TVP does not use, inputs_embeds.
     The seq_length in TVP contain textual and visual inputs, and prompt.
@@ -218,7 +215,7 @@ class TVPModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
 
         # Load a timm backbone
         # We hack adding hidden_sizes to the config to test the backbone loading
-        backbone_config = TimmBackboneConfig("resnet18", out_indices=[-2, -1], hidden_sizes=[64, 128])
+        backbone_config = TimmBackboneConfig(backbone="resnet18", out_indices=[-2, -1], hidden_sizes=[64, 128])
         config_dict["backbone_config"] = backbone_config
         config = config.__class__(**config_dict)
         _validate_backbone_init()
@@ -242,7 +239,7 @@ def prepare_img():
 class TvpModelIntegrationTests(unittest.TestCase):
     @cached_property
     def default_image_processor(self):
-        return TvpImageProcessor.from_pretrained("Jiqing/tiny-random-tvp", revision="refs/pr/1")
+        return TvpImageProcessorPil.from_pretrained("Jiqing/tiny-random-tvp", revision="refs/pr/1")
 
     def test_inference_no_head(self):
         model = TvpModel.from_pretrained("Jiqing/tiny-random-tvp", revision="refs/pr/1").to(torch_device)

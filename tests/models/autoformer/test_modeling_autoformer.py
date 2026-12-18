@@ -24,9 +24,11 @@ from transformers import is_torch_available
 from transformers.testing_utils import is_flaky, require_torch, slow, torch_device
 from transformers.utils import check_torch_load_is_safe
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 TOLERANCE = 1e-4
@@ -204,13 +206,13 @@ class AutoformerModelTester:
 
 
 @require_torch
-class AutoformerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class AutoformerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (AutoformerModel, AutoformerForPrediction) if is_torch_available() else ()
     pipeline_model_mapping = {"feature-extraction": AutoformerModel} if is_torch_available() else {}
 
     test_missing_keys = False
     test_inputs_embeds = False
-    test_torch_exportable = False  # not worth to fix
+    test_torch_exportable = False  # FFT-based autocorrelation attention reshape contract breaks under dynamic shapes
 
     def setUp(self):
         self.model_tester = AutoformerModelTester(self)
@@ -283,19 +285,20 @@ class AutoformerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCa
             ]
 
             if model.__class__.__name__ == "AutoformerForPrediction":
-                expected_arg_names.append("future_observed_mask")
+                expected_arg_names.extend(["future_observed_mask"])
 
             expected_arg_names.extend(
                 [
                     "decoder_attention_mask",
                     "encoder_outputs",
-                    "past_key_values",
-                    "output_hidden_states",
-                    "output_attentions",
+                    "cache",
                     "use_cache",
-                    "return_dict",
                 ]
             )
+            if model.__class__.__name__ == "AutoformerModel":
+                expected_arg_names.extend(["kwargs"])
+            elif model.__class__.__name__ == "AutoformerForPrediction":
+                expected_arg_names.extend(["kwargs"])
 
             self.assertListEqual(arg_names[: len(expected_arg_names)], expected_arg_names)
 
@@ -348,8 +351,8 @@ class AutoformerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCa
             if "trend" in outputs:
                 correct_outlen += 1
 
-            if "past_key_values" in outputs:
-                correct_outlen += 1  # past_key_values have been returned
+            if "cache" in outputs:
+                correct_outlen += 1  # cache have been returned
 
             if "loss" in outputs:
                 correct_outlen += 1

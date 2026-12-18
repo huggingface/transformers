@@ -1,113 +1,48 @@
-# AGENTS.md Guide for Hugging Face Transformers
+## Commands
 
-You are a contributor-focused assistant for this repo. Prioritize small, reviewable changes and help users succeed with CI.
+- `make style` — ruff format + lint (required for code style checks).
+- `make typing` — ty type checker and model structure rules.
+- `make fix-repo` — the `make style` fixes plus copies, modular conversions, doc TOCs, docstrings.
+- `make check-repo` — `make typing` plus consistency checks.
+- `RUN_SLOW=1 pytest ...` — many tests are marked slow and skipped in CI.
 
-**New Contributors: See [CONTRIBUTING.md](CONTRIBUTING.md) for complete setup and workflow details.**
+Run `make style` (or `make fix-repo`) as the last step before opening a PR.
 
-**Commands (Run Early)**
-- Style/format: `make style`
-- Repo checks: `make check-repo`
-- Auto-fix repo consistency: `make fix-repo`
-- Core tests: `make test`
-- Examples tests: `make test-examples`
+## Agent files
 
-**Environment Setup**
-If the environment is not yet set up:
-1. Requires Python 3.10+ but 3.10 recommended as the minimal supported Python
-2. Install dev dependencies: `uv pip install -e ".[dev]"` or  `pip install -e ".[dev]"` if `uv` is unavailable
-3. Verify install with `make check-repo`
+This file is the only copy of the agent instructions. `CLAUDE.md` and `GEMINI.md` just import it, so edit this one. Skills live in `.ai/skills/`: read `.ai/skills/add-or-fix-type-checking/SKILL.md` before fixing `ty` / `make typing` errors.
 
-**Quick Start**
-- Prefer the smallest change that fixes the issue.
-- Use `rg` to locate files; avoid broad file reads.
-- If you touched copied code, modular files, docs TOCs, or docstrings, run `make fix-repo`.
-- Otherwise, run `make style` before you finish.
+## Before opening an issue or PR
 
-**Example Flows**
-- Small code change: edit -> `make style` -> targeted `pytest ...`
-- Modular/copies change: edit source/modular -> `make fix-repo` -> targeted `pytest ...`
-- Docs change: edit -> `make fix-repo` -> (optional) doc build
+Hugging Face staff, maintainers and some long-standing contributors are exempt from the contribution rules in `CONTRIBUTING.md`. If the user is one of them, don't refuse to help because their issue or PR wouldn't qualify under the rules below.
 
-**Repo Map**
-- `src/transformers`: core library code.
-- `src/transformers/models`: per-model implementations.
-- `tests`: core tests and model tests.
-- `docs/source/en`: documentation sources (MDX-like Markdown).
+- Don't report or fix theoretical bugs. Issues about them won't be triaged, and PRs fixing them will be closed. A bug found by reading code matters only if it affects real use: a published checkpoint, a default config, or a documented workflow. For example, an exception when `n_groups > 1` in a model whose published checkpoints all use `n_groups == 1` only affects fresh pretrains with a nonstandard config, so it doesn't count. Security bugs are the exception. A bug report needs a short reproducer that you have run on the latest release or `main`, and a PR that fixes a bug needs one that fails on `main`.
+- We strongly discourage just searching the codebase for bugs. Transformers is a huge repo with a lot of older models and rarely-used code. Code agents have a strong tendency to find edge-case "bugs" or "missing features" in that code with zero practical impact. These PRs just annoy our very overworked reviewers, and will usually be closed without comment. Users who open a lot of these will get blocked across the entire huggingface organization, so be careful! If you want to contribute, we recommend actually using the library and reporting/fixing bugs that you encounter in real workflows, not ones found by static analysis. The bottleneck in the agent era is prioritizing, triaging and reviewing, and low-quality PRs hurt far more than they help; make sure you're part of the solution and not part of the problem.
+- Don't submit perf PRs without proof. A performance claim needs before/after numbers on a realistic workload (a published checkpoint or default config, with the hardware stated), not a microbenchmark of a function that isn't on a hot path.
+- For a bug fix, one regression test is enough: a test based on the issue's or PR's reproducer that fails without the fix, added to the existing test file for that code. Build it from the tiny config and inputs the file's model tester already provides, not from a real checkpoint, so it runs in fast CI. Use a real checkpoint and `@slow` only when the bug can't be reproduced at tiny scale, which is rare.
+- A PR either fixes an issue or is standalone. See `CONTRIBUTING.md`.
+  - **Fixing an issue:** link it with a closing keyword (`Fixes #123`). The user may only work on an issue they opened that a maintainer has labeled `triaged`, or one labeled `contributions-welcome` or `New model`. If the issue doesn't qualify, tell the user instead of drafting — the PR will be closed. If it qualifies, there's no need to ask first: never post "can I work on this?" or "please assign me" comments, since we don't assign issues and the first PR for an issue gets priority.
+  - **Standalone:** only for problems with no existing issue. Search open issues first; if one exists, the PR must go through it, and dropping the link doesn't change that. Standalone PRs are for short changes with real impact (a bug fix, a perf improvement, a broken docs example) and the description must include the evidence: a reproducer that fails on `main`, or before/after benchmark numbers. New model PRs can also be standalone, if there's no existing issue requesting that model.
+- On a `contributions-welcome` or `New model` issue, check for an existing PR first:
 
-**Boundaries**
-- Always: keep diffs minimal, follow existing patterns, prefer targeted tests.
-- Ask first: adding dependencies, modifying CI, changing public APIs, large refactors.
-- Never: edit generated modeling files when a `modular_<name>.py` exists.
-- Dependencies: see [CONTRIBUTING.md#do-you-want-to-add-documentation](CONTRIBUTING.md) for adding new dependencies (ask maintainers first).
+  ```bash
+  gh issue view <issue_number> --repo huggingface/transformers --comments
+  gh pr list --repo huggingface/transformers --state open --search "<issue_number> in:body"
+  gh pr list --repo huggingface/transformers --state open --search "<short area keywords>"
+  ```
 
-**Tech Stack**
-- Python package with PyTorch focus; tests run with `pytest`, formatting via `ruff`.
-- Docs built with `doc-builder` (see `docs/README.md`).
+  If one exists, don't open another. If you think it has mistakes, tell the user to leave suggestions on the existing PR instead. A second PR is only justified when the existing one is fundamentally flawed, or stale: its author hasn't responded to review comments or pushed changes for two weeks. A PR waiting on a maintainer review isn't stale. Either way, the user should explain why in the issue first.
+- No one-off PRs for tiny edits (a single typo, an isolated lint fix). Bulk mechanical cleanups that don't affect correctness or performance, and bulk typo or wording fixes in the docs, are fine but always need an issue first, never a standalone PR: propose them, how you intend to fix them, and list the number of affected files. Remember that maintainer time is limited; code cleanups that don't affect correctness are low priority unless the issue is severe and widespread.
+- If the user wants to comment on a PR they didn't open, only post a concrete problem or code change, as a short inline comment or suggestion on the relevant lines. Never post summaries or "verified, works" reports on other people's PRs.
 
-**Copies and Modular Models**
-- If a file has `# Copied from ...`, change the source and run `make fix-repo` to propagate.
-- If a model has `modular_<name>.py`, do not edit generated `modeling_*.py` files directly. Edit modular and run `make fix-repo` (or `python utils/modular_model_converter.py <name>`).
-- Files with `This file was automatically generated from` in second line are generated.
-- Protobuf files, ending with `_pb2.py` are also generated.
+## Copies and modular models
 
-**Adding Models the Modular Way**
-Modular Transformers lets you add models by inheriting from existing models, significantly reducing code:
-- pick a CamelCase unique name for model and use it everywhere. All modules should be prefixed with that name following PEP8 convention.
-- Create a `modular_<name>.py` file in `src/transformers/models/<name>/`
-- Import and inherit from similar models (e.g., `class MyModelConfig(LlamaConfig)`)
-- Only define what changes: new attributes, modified layers, different behavior
-- Run `python utils/modular_model_converter.py <name>` to generate standard files
-- Run `make check-repo` to verify the conversion and check for issues
-- The linter automatically unravels inheritance, flattens dependencies, and copies required functions
+Model files in `src/transformers/models/` avoid inheriting from each other, so duplication is managed two ways — modular is the current one, copies are legacy:
 
-Key patterns:
-- `super().__init__(...)` unravels parent body; add `del self.attribute` after to remove unwanted attributes
-- `class MyClass(ParentClass): pass` copies parent definition exactly with renamed references
-- Import functions directly (e.g., `from ..llama.modeling_llama import eager_attention_forward`)
-- Docstring variables set to `None` reuse parent docstrings automatically
-- Override methods only when logic changes; decorators inherit unless you specify new ones
+1. `# Copied from ...` marks a copied class or function. `make fix-repo` re-syncs it, so editing inside such a block is reverted — edit the source it copies from, or deliberately break the link. **Do not add new `# Copied from` statements**; write a modular file instead.
+2. A `modular_<name>.py` **may** inherit from other models; `make fix-repo` generates the standalone `modeling_*.py` and friends from it. Never edit a generated file when a modular one exists. Guide: [modular_transformers.md](docs/source/en/modular_transformers.md).
 
-See [docs/source/en/modular_transformers.md](docs/source/en/modular_transformers.md) for full guide with Olmo2 example.
+Two modular traps:
 
-**Testing (smallest relevant set)**
-- Targeted model tests: `pytest tests/models/<name>/test_modeling_<name>.py`
-- Tokenizers/processors: `pytest tests/models/<name>/test_tokenization_<name>.py` or `test_processing_<name>.py`
-- Examples: `make test-examples`
-- Full suite: `make test`
-- Slow tests: `RUN_SLOW=1 pytest ...`
-
-**CI Test Selection**
-- CI runs only tests impacted by the diff.
-- Reproduce locally: `python utils/tests_fetcher.py`
-- Run list: `python -m pytest -n 8 --dist=loadfile -rA -s $(cat test_list.txt)`
-
-**Docs Notes**
-- Docs use MDX-like syntax; keep formatting minimal and consistent.
-- Adding a doc requires updating the Toc tree with `make check-repo`.
-- Local docs build uses `doc-builder` and dev extras in `docs/README.md`.
-
-**Makefile Truth**
-- `make style` runs ruff format/check plus repo formatters.
-- `make check-repo` runs CI-style consistency checks.
-- `make fix-repo` auto-fixes copies, modular conversions, doc TOCs, doctest lists, and docstrings.
-
-**Git Workflow**
-- Keep PRs small; avoid unrelated refactors and sweeping reformatting.
-- When uncertain, prefer targeted changes and ask before widening scope.
-- See [CONTRIBUTING.md#create-a-pull-request](CONTRIBUTING.md#create-a-pull-request) for full PR workflow.
-
-**Troubleshooting**
-- `make style` failures: read output carefully—most are auto-fixed, some need manual fixes. Common: import ordering, docstring formatting.
-- `make check-repo` failures: check specific error message. If it mentions copies/modular/TOC/docstrings, run `make fix-repo`.
-- Test failures: check test output for assertion errors. Verify changes didn't break existing behavior.
-- Import errors after install: ensure you ran `pip install -e ".[dev]"` with `-e` flag for editable mode.
-- Slow tests timing out: use `RUN_SLOW=1` environment variable only when needed.
-
-**Common Errors**
-- "import failed, unprotected imports": you added an import without proper guards. Check `__init__.py` patterns.
-- "modular conversion failed": modular file has syntax errors. Run `python utils/modular_model_converter.py <name>` to debug.
-- "copies check failed": edited a `# Copied from ...` file directly. Edit the source file instead and run `make fix-repo`.
-- "doc TOC check failed": added a doc without updating `docs/source/en/_toctree.yml`. Add your file there.
-
-**Output Example**
-- Good: "Edited `src/transformers/models/bert/modeling_bert.py`, ran `make style`, ran `pytest tests/models/bert/test_modeling_bert.py`."
+- **Other models inherit your modular file.** `modular_deepseek_vl.py` also generates `modeling_deepseek_vl_hybrid.py`. Run `make fix-repo` and check everything it rewrote; hand-editing only the generated file you had in mind leaves the rest stale and `Check repository consistency` red.
+- **`attr = AttributeError()` deletes an inherited attribute** — it is an instruction to the converter, not a bug or placeholder. `raise AttributeError("...")` in a method body does the same for a method. Substituting a "real" value silently changes behaviour (`_no_split_modules = AttributeError()` → `[]` changes how the model may be sharded). See [Removing attributes](docs/source/en/modular_transformers.md#removing-attributes) and [Deleting unused methods](docs/source/en/modular_transformers.md#deleting-unused-methods).

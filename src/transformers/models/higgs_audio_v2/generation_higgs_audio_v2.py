@@ -26,7 +26,13 @@ from ...generation import (
     LogitsProcessorList,
     StoppingCriteriaList,
 )
-from ...generation.logits_process import LogitsProcessor
+from ...generation.logits_process import (
+    InfNanRemoveLogitsProcessor,
+    LogitsProcessor,
+    TemperatureLogitsWarper,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
+)
 from ...generation.streamers import BaseStreamer
 from ...generation.utils import GenerateNonBeamOutput
 from ...utils import add_start_docstrings, logging
@@ -39,12 +45,12 @@ LOGITS_PROCESSOR_INPUTS_DOCSTRING = r"""
     Args:
         input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
             Indices of input sequence tokens in the vocabulary. [What are input IDs?](../glossary#input-ids)
-        scores (`torch.FloatTensor` of shape `(batch_size, config.vocab_size)`):
+        scores (`torch.Tensor` of shape `(batch_size, config.vocab_size)`):
             Prediction scores of a language modeling head. These can be logits for each vocabulary when not using beam
             search or log softmax for each vocabulary token when using beam search
 
     Return:
-        `torch.FloatTensor` of shape `(batch_size, config.vocab_size)`: The processed prediction scores.
+        `torch.Tensor` of shape `(batch_size, config.vocab_size)`: The processed prediction scores.
 
 """
 
@@ -100,8 +106,8 @@ class HiggsAudioV2DelayPatternLogitsProcessor(LogitsProcessor):
         self.vocab_mask_eos = torch.arange(codebook_size) != audio_stream_eos_id
 
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
-    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
-        scores = scores.reshape(-1, self.num_codebooks, self.codebook_size)
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
+        scores = scores.clone().reshape(-1, self.num_codebooks, self.codebook_size)
         batch_size = scores.shape[0]
 
         # we only look at the n-th last tokens to initialize the bos and eos delay patterns, where n is the delay pattern size
@@ -163,25 +169,25 @@ class HiggsAudioV2GenerationOutput(GenerateDecoderOnlyOutput):
         sequences (`torch.LongTensor` of shape `(batch_size, audio_sequence_length, num_codebooks)`):
             The generated text sequences. The second dimension (sequence_length) is either equal to `max_length` or shorter
             if all batches finished early due to the `eos_token_id`.
-        scores (`tuple(torch.FloatTensor)` *optional*, returned when `output_scores=True`):
+        scores (`tuple(torch.Tensor)` *optional*, returned when `output_scores=True`):
             Processed prediction scores of the language modeling head (scores for each vocabulary token before SoftMax)
-            at each generation step. Tuple of `torch.FloatTensor` with up to `max_new_tokens` elements (one element for
+            at each generation step. Tuple of `torch.Tensor` with up to `max_new_tokens` elements (one element for
             each generated token).
             If the generated token is a text token, the tensor will have shape `(batch_size, config.vocab_size)`.
             If the generated token is an audio token, the tensor will have shape `(config.num_codebooks, self.model.codebook_size)`
-        logits (`tuple(torch.FloatTensor)` *optional*, returned when `output_logits=True`):
+        logits (`tuple(torch.Tensor)` *optional*, returned when `output_logits=True`):
             Unprocessed prediction scores of the language modeling head or the audio head (scores for each vocabulary token before SoftMax)
-            at each generation step. Tuple of `torch.FloatTensor` with up to `max_new_tokens` elements (one element for
+            at each generation step. Tuple of `torch.Tensor` with up to `max_new_tokens` elements (one element for
             each generated token).
             If the generated token is a text token, the tensor will have shape `(batch_size, config.vocab_size)`.
             If the generated token is an audio token, the tensor will have shape `(config.num_codebooks, self.model.codebook_size)`
-        attentions (`tuple(tuple(torch.FloatTensor))`, *optional*, returned when `output_attentions=True`):
+        attentions (`tuple(tuple(torch.Tensor))`, *optional*, returned when `output_attentions=True`):
             Tuple (one element for each generated token) of tuples (one element for each layer of the decoder) of
-            `torch.FloatTensor` of shape `(batch_size, num_heads, generated_length, sequence_length)`.
-        hidden_states (`tuple(tuple(torch.FloatTensor))`, *optional*):
+            `torch.Tensor` of shape `(batch_size, num_heads, generated_length, sequence_length)`.
+        hidden_states (`tuple(tuple(torch.Tensor))`, *optional*):
             Tuple (one element for each generated token) of tuples (one element for each layer of the decoder) of
-            `torch.FloatTensor` of shape `(batch_size, generated_length, hidden_size)`.
-        past_key_values (`tuple(tuple(torch.FloatTensor)))`, *optional*, returned when `use_cache=True`):
+            `torch.Tensor` of shape `(batch_size, generated_length, hidden_size)`.
+        cache (`tuple(tuple(torch.Tensor)))`, *optional*, returned when `use_cache=True`):
             Returns the model cache, used to speed up decoding. Different models have a different cache format, check
             the model's documentation. Usually, a [`~cache_utils.Cache`] instance.
         audio_sequences (`tuple(torch.LongTensor)` *optional*):
@@ -192,23 +198,47 @@ class HiggsAudioV2GenerationOutput(GenerateDecoderOnlyOutput):
 
 
 class HiggsAudioV2GenerationMixin(GenerationMixin):
-    def _get_logits_processor(self, *args, **kwargs):
-        if kwargs.get("logits_processor") is None:
-            logits_processor = LogitsProcessorList()
-        else:
-            logits_processor = kwargs.get("logits_processor")
+    # Logits processors that only operate on scores and are safe to apply per-codebook.
+    # Other processors (e.g. RepetitionPenaltyLogitsProcessor) use input_ids to index into
+    # scores and are incompatible with audio codebook logits.
+    _supported_logits_processor_types = (
+        TemperatureLogitsWarper,
+        TopKLogitsWarper,
+        TopPLogitsWarper,
+        InfNanRemoveLogitsProcessor,
+    )
 
-        logits_processor.append(
-            HiggsAudioV2DelayPatternLogitsProcessor(
-                delay_pattern=[el + 1 for el in range(self.config.num_codebooks)],
-                audio_bos_token_id=self.config.audio_bos_token_id,
-                audio_eos_token_id=self.config.audio_delay_token_id,
-                audio_stream_bos_id=self.config.audio_stream_bos_id,
-                audio_stream_eos_id=self.config.audio_stream_eos_id,
-                num_codebooks=self.config.num_codebooks,
-                codebook_size=self.config.codebook_size,
+    def _get_logits_processor(self, *args, **kwargs):
+        parent_processors = super()._get_logits_processor(*args, **kwargs)
+
+        unsupported = [p for p in parent_processors if not isinstance(p, self._supported_logits_processor_types)]
+        if unsupported:
+            unsupported_names = [type(p).__name__ for p in unsupported]
+            raise ValueError(
+                f"HiggsAudioV2 generates audio codebook logits, not text logits. "
+                f"The following logits processors are not compatible: {unsupported_names}. "
+                f"Only the following processors are supported: "
+                f"{[t.__name__ for t in self._supported_logits_processor_types]}."
             )
+
+        delay_pattern_processor = HiggsAudioV2DelayPatternLogitsProcessor(
+            delay_pattern=[el + 1 for el in range(self.config.num_codebooks)],
+            audio_bos_token_id=self.config.audio_bos_token_id,
+            audio_eos_token_id=self.config.audio_delay_token_id,
+            audio_stream_bos_id=self.config.audio_stream_bos_id,
+            audio_stream_eos_id=self.config.audio_stream_eos_id,
+            num_codebooks=self.config.num_codebooks,
+            codebook_size=self.config.codebook_size,
         )
+
+        # The delay pattern processor must run first: it reshapes scores from flat
+        # (batch_size, num_codebooks * codebook_size) to per-codebook (batch_size * num_codebooks, codebook_size).
+        # The sampling warpers (temperature, top_k, top_p) then correctly apply per-codebook.
+        # Without this ordering, top_k/top_p would filter across all codebooks combined,
+        # zeroing out entire codebooks and producing NaN after softmax.
+        logits_processor = LogitsProcessorList()
+        logits_processor.append(delay_pattern_processor)
+        logits_processor.extend(parent_processors)
         return logits_processor
 
     def _prepare_generation_config(
@@ -265,20 +295,21 @@ class HiggsAudioV2GenerationMixin(GenerationMixin):
             else self.__call__
         )
 
-        # Assisted generation completes the prefill stage in candidate generator so that
-        # we don't have several `prefill` calls in one generation loop. Skip `_prefill` for assistants
-        if not generation_config.is_assistant:
-            outputs = self._prefill(input_ids, generation_config, model_kwargs)
-            prefill_consumed = False
-        else:
-            model_kwargs = self._get_initial_cache_position(input_ids.shape[1], input_ids.device, model_kwargs)
-            prefill_consumed = True
+        prefill_consumed = False
+        outputs = self._prefill(
+            input_ids,
+            generation_config,
+            model_kwargs,
+            is_first_iteration=not generation_config.is_assistant,
+        )
 
         while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
             if prefill_consumed:
-                model_inputs = self.prepare_inputs_for_generation(input_ids, **model_kwargs)
-                with self._optimize_model_for_decode():
-                    outputs = model_forward(**model_inputs, return_dict=True)
+                next_sequence_length = 1 if model_kwargs["use_cache"] else None
+                model_inputs = self.prepare_inputs_for_generation(
+                    input_ids, next_sequence_length=next_sequence_length, **model_kwargs
+                )
+                outputs = model_forward(**model_inputs, return_dict=True)
             prefill_consumed = True
             model_kwargs = self._update_model_kwargs_for_generation(
                 outputs,
@@ -292,7 +323,7 @@ class HiggsAudioV2GenerationMixin(GenerationMixin):
             # (the clone itself is always small)
             next_token_logits = outputs.logits[:, -1, :].to(copy=True, dtype=torch.float32, device=input_ids.device)
 
-            # pre-process distribution
+            # pre-process distribution (delay pattern reshapes to per-codebook, then warpers apply per-codebook)
             next_token_scores = logits_processor(input_ids, next_token_logits)
 
             # ===========================
@@ -378,8 +409,16 @@ class HiggsAudioV2GenerationMixin(GenerationMixin):
             next_tokens_flat[has_audio_stream_eos | (input_ids[:, -1] == self.config.audio_delay_token_id)] = (
                 self.config.audio_delay_token_id
             )
-            if self.config.eos_token_id is not None:
-                next_tokens_flat[has_all_audio_stream_eos] = self.config.eos_token_id
+            # Rows whose audio stream has fully ended get a 0 in audio_input_ids_mask above, so their
+            # next text token must NOT be an audio placeholder (audio_token_id / audio_delay_token_id).
+            # Otherwise the placeholder count in input_ids desyncs from audio_input_ids_mask and the
+            # model's masked_scatter underflows (surfaces with use_cache=False, where the full sequence
+            # is rescanned every step). Fall back to pad_token_id when eos_token_id is unset.
+            finished_token_id = self.config.eos_token_id
+            if finished_token_id is None:
+                finished_token_id = self.config.pad_token_id
+            if finished_token_id is not None:
+                next_tokens_flat[has_all_audio_stream_eos] = finished_token_id
             next_tokens = next_tokens_flat
             # ============================
 
@@ -406,7 +445,7 @@ class HiggsAudioV2GenerationMixin(GenerationMixin):
                 logits=raw_logits,
                 attentions=decoder_attentions,
                 hidden_states=decoder_hidden_states,
-                past_key_values=model_kwargs.get("past_key_values"),
+                cache=model_kwargs.get("cache"),
                 audio_sequences=model_kwargs.get("audio_input_ids"),
             )
         else:

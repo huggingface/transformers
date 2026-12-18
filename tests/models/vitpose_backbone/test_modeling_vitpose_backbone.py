@@ -20,9 +20,10 @@ from transformers import VitPoseBackboneConfig
 from transformers.testing_utils import require_torch
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -126,7 +127,7 @@ class VitPoseBackboneModelTest(ModelTesterMixin, unittest.TestCase):
     def setUp(self):
         self.model_tester = VitPoseBackboneModelTester(self)
         self.config_tester = ConfigTester(
-            self, config_class=VitPoseBackboneConfig, has_text_modality=False, hidden_size=37
+            self, config_class=VitPoseBackboneConfig, has_text_modality=False, hidden_size=32
         )
 
     def test_config(self):

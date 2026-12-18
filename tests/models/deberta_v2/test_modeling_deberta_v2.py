@@ -16,9 +16,11 @@ import unittest
 from transformers import DebertaV2Config, is_torch_available
 from transformers.testing_utils import require_sentencepiece, require_tokenizers, require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -225,7 +227,7 @@ class DebertaV2ModelTester:
 
 
 @require_torch
-class DebertaV2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class DebertaV2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             DebertaV2Model,
@@ -242,7 +244,6 @@ class DebertaV2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCas
         {
             "feature-extraction": DebertaV2Model,
             "fill-mask": DebertaV2ForMaskedLM,
-            "question-answering": DebertaV2ForQuestionAnswering,
             "text-classification": DebertaV2ForSequenceClassification,
             "token-classification": DebertaV2ForTokenClassification,
             "zero-shot": DebertaV2ForSequenceClassification,
@@ -255,7 +256,7 @@ class DebertaV2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCas
 
     def setUp(self):
         self.model_tester = DebertaV2ModelTester(self)
-        self.config_tester = ConfigTester(self, config_class=DebertaV2Config, hidden_size=37)
+        self.config_tester = ConfigTester(self, config_class=DebertaV2Config, hidden_size=32)
 
     def test_config(self):
         self.config_tester.run_common_tests()

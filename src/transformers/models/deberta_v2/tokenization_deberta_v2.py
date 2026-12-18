@@ -13,7 +13,7 @@
 # limitations under the License.
 """Tokenization class for model DeBERTa-v2."""
 
-from tokenizers import Regex, Tokenizer, decoders, normalizers, pre_tokenizers
+from tokenizers import Regex, Tokenizer, decoders, normalizers, pre_tokenizers, processors
 from tokenizers.models import Unigram
 
 from ...tokenization_utils_tokenizers import TokenizersBackend
@@ -87,6 +87,7 @@ class DebertaV2Tokenizer(TokenizersBackend):
         mask_token="[MASK]",
         add_prefix_space=True,
         unk_id=1,
+        _spm_precompiled_charsmap: bytes | None = None,
         **kwargs,
     ):
         self.do_lower_case = do_lower_case
@@ -119,14 +120,22 @@ class DebertaV2Tokenizer(TokenizersBackend):
         list_normalizers = []
         if do_lower_case:
             list_normalizers.append(normalizers.Lowercase())
-
-        list_normalizers.extend(
-            [
-                normalizers.Replace(Regex(r"\s{2,}|[\n\r\t]"), " "),
-                normalizers.NFC(),
-                normalizers.Strip(left=False, right=True),
-            ]
-        )
+        if _spm_precompiled_charsmap is not None:
+            list_normalizers.extend(
+                [
+                    normalizers.Precompiled(_spm_precompiled_charsmap),
+                    normalizers.Strip(left=False, right=True),
+                    normalizers.Replace(Regex(r" {2,}"), " "),
+                ]
+            )
+        else:
+            list_normalizers.extend(
+                [
+                    normalizers.Replace(Regex(r"\s{2,}|[\n\r\t]"), " "),
+                    normalizers.NFC(),
+                    normalizers.Strip(left=False, right=True),
+                ]
+            )
         self._tokenizer.normalizer = normalizers.Sequence(list_normalizers)
 
         list_pretokenizers = []
@@ -151,6 +160,18 @@ class DebertaV2Tokenizer(TokenizersBackend):
             split_by_punct=split_by_punct,
             add_prefix_space=add_prefix_space,
             **kwargs,
+        )
+
+        cls_token_id = self.cls_token_id if self.cls_token_id is not None else 0
+        sep_token_id = self.sep_token_id if self.sep_token_id is not None else 0
+
+        self._tokenizer.post_processor = processors.TemplateProcessing(
+            single=f"{str(self.cls_token)}:0 $A:0 {str(self.sep_token)}:0",
+            pair=f"{str(self.cls_token)}:0 $A:0 {str(self.sep_token)}:0 $B:1 {str(self.sep_token)}:1",
+            special_tokens=[
+                (str(self.cls_token), cls_token_id),
+                (str(self.sep_token), sep_token_id),
+            ],
         )
 
 

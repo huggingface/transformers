@@ -18,27 +18,26 @@ import unittest
 from transformers import AutoTokenizer, Mamba2Config, is_torch_available
 from transformers.testing_utils import (
     Expectations,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
     slow,
     torch_device,
 )
-from transformers.utils.import_utils import is_causal_conv1d_available, is_mamba_2_ssm_available
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
 if is_torch_available():
     import torch
 
-    from transformers import (
-        Mamba2ForCausalLM,
-        Mamba2Model,
-    )
-    from transformers.models.mamba2.modeling_mamba2 import Mamba2Cache, Mamba2Mixer
+    from transformers import DynamicCache, Mamba2ForCausalLM, Mamba2Model
+    from transformers.models.mamba2.modeling_mamba2 import Mamba2Mixer
 
 
 class Mamba2ConfigTester(ConfigTester):
@@ -90,6 +89,7 @@ class Mamba2ModelTester:
         num_choices=4,
         scope=None,
         tie_word_embeddings=False,
+        time_step_limit=(0.0, float("inf")),
     ):
         self.parent = parent
         self.num_heads = num_heads
@@ -117,6 +117,7 @@ class Mamba2ModelTester:
         self.eos_token_id = vocab_size - 1
         self.pad_token_id = vocab_size - 1
         self.tie_word_embeddings = tie_word_embeddings
+        self.time_step_limit = time_step_limit
 
     def prepare_config_and_inputs(
         self, gradient_checkpointing=False, scale_attn_by_inverse_layer_idx=False, reorder_and_upcast_attn=False
@@ -168,6 +169,7 @@ class Mamba2ModelTester:
             pad_token_id=self.pad_token_id,
             gradient_checkpointing=gradient_checkpointing,
             tie_word_embeddings=self.tie_word_embeddings,
+            time_step_limit=self.time_step_limit,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -193,7 +195,6 @@ class Mamba2ModelTester:
             input_ids[:, :-1],
             attention_mask=attention_mask[:, :-1],
             use_cache=True,
-            cache_position=torch.arange(0, config.conv_kernel, device=input_ids.device),
         )
         output_one = outputs.last_hidden_state
 
@@ -202,8 +203,7 @@ class Mamba2ModelTester:
             input_ids[:, -1:],
             attention_mask=attention_mask[:, -1:],
             use_cache=True,
-            cache_params=outputs.cache_params,
-            cache_position=torch.arange(config.conv_kernel, config.conv_kernel + 1, device=input_ids.device),
+            cache=outputs.cache,
         )
         output_two = outputs.last_hidden_state
 
@@ -211,26 +211,90 @@ class Mamba2ModelTester:
             torch.allclose(torch.cat([output_one, output_two], dim=1), output_whole, atol=1e-3, rtol=1e-3)
         )
 
-    def create_and_check_mamba2_slow_vs_fast_forward(self, config, input_ids, *args, gradient_checkpointing=False):
-        model = Mamba2Model(config)
+    def create_and_check_mamba2_chunked_prefill(self, config, input_ids, *args, device="cpu"):
+        """
+        Adapted from `test_linear_attention_multi_token_cached_forward_matches_single_token`
+        to check whether multi-token cached input is properly handled.
+
+        Can either be run on GPU (fast path) or CPU (slow path), see `test_mamba2_chunked_prefill_*`
+        """
+        model = Mamba2Model(config=config)
+        model.to(device)
         model.eval()
 
-        if not (is_mamba_2_ssm_available() and is_causal_conv1d_available()):
-            self.parent.skipTest(
-                "This test needs the Mamba2 fast path. Skipping as the necessary packages have not been found."
-            )
-        if torch_device != "cuda":
-            self.parent.skipTest("This test needs the Mamba2 fast path. Skipping as we need a cuda capable device.")
+        # Enable kernels path
+        if device != "cpu":
+            model.use_kernels = True
 
+        input_ids = input_ids[:1].to(device)
+        prefill_len = input_ids.shape[1] // 2 + 1
+        prompt = input_ids[:, :prefill_len]
+        next_token = input_ids[:, prefill_len : prefill_len + 1]
+        distractors = input_ids[:, prefill_len + 1 :]
+        multi_input = torch.cat([next_token, distractors], dim=1)
+
+        cache_single = DynamicCache(config=config)
+        with torch.no_grad():
+            model(input_ids=prompt, cache=cache_single, use_cache=True)
+            single_out = model(input_ids=next_token, cache=cache_single, use_cache=True)
+        ref_first = single_out.last_hidden_state[:, 0, :]
+
+        cache_multi = DynamicCache(config=config)
+        with torch.no_grad():
+            model(input_ids=prompt, cache=cache_multi, use_cache=True)
+            multi_out = model(input_ids=multi_input, cache=cache_multi, use_cache=True)
+        under_test_first = multi_out.last_hidden_state[:, 0, :]
+
+        self.parent.assertTrue(
+            torch.allclose(ref_first, under_test_first, atol=1e-4, rtol=1e-4),
+            msg=f"Max diff: {(ref_first - under_test_first).abs().max().item():.6f}",
+        )
+
+    def create_and_check_mamba2_slow_vs_fast_forward(self, config, input_ids, *args, gradient_checkpointing=False):
+        """Slow vs fast path check guarded by require kernels to enable fast path"""
+        model = Mamba2Model(config)
+        model.eval()
         model.to(torch_device)
         if gradient_checkpointing:
-            model.gradient_checkpointing_enable()
+            model.activation_checkpointing_enable()
 
         token_emb = model.embeddings(input_ids)
-        outputs_fast = model.layers[0].mixer.cuda_kernels_forward(token_emb)
-        outputs_slow = model.layers[0].mixer.torch_forward(token_emb)
+        outputs_slow = model.layers[0].mixer(token_emb)
+        model.use_kernels = True
+        outputs_fast = model.layers[0].mixer(token_emb)
 
         self.parent.assertTrue(torch.allclose(outputs_fast, outputs_slow, atol=1e-3, rtol=1e-3))
+
+    def create_and_check_kwargs_reach_mamba2_mixer(self, config, input_ids, *args):
+        """
+        Kernel kwargs given to the model must reach the Mamba2 mixer, which splats them into
+        the fused conv1d+scan, the conv and the chunk scan. This is how `seq_idx` reaches the
+        kernels for packed / variable-length batches.
+        """
+        model = Mamba2Model(config)
+        model.to(torch_device)
+        model.eval()
+
+        mixer = model.layers[0].mixer
+        original_forward = mixer.forward
+        seen = []
+
+        def recording_forward(*fwd_args, **fwd_kwargs):
+            seen.append(set(fwd_kwargs))
+            return original_forward(*fwd_args, **fwd_kwargs)
+
+        mixer.forward = recording_forward
+
+        input_ids = input_ids.to(torch_device)
+        seq_idx = torch.zeros(input_ids.shape, dtype=torch.int32, device=torch_device)
+        with torch.no_grad():
+            try:
+                model(input_ids, seq_idx=seq_idx)
+            except ValueError as error:  # without the kernels, the reference path refuses packing boundaries
+                self.parent.assertIn("packed sequences", str(error))
+
+        self.parent.assertTrue(seen, "the Mamba2 mixer was never called")
+        self.parent.assertIn("seq_idx", seen[0])
 
 
 @require_torch
@@ -249,25 +313,100 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
             self, config_class=Mamba2Config, n_embd=37, common_properties=["hidden_size", "num_hidden_layers"]
         )
 
-    def _check_past_key_values_for_generate(self, batch_size, past_key_values, seq_length, config):
-        self.assertIsInstance(past_key_values, Mamba2Cache)
-
+    def _get_conv_state_shape(self, batch_size: int, config):
         intermediate_size = config.expand * config.hidden_size
         conv_shape = (
-            config.num_hidden_layers,
             batch_size,
             intermediate_size + 2 * config.n_groups * config.state_size,
             config.conv_kernel,
         )
-        ssm_shape = (config.num_hidden_layers, batch_size, config.num_heads, config.head_dim, config.state_size)
+        return conv_shape
 
-        self.assertEqual(past_key_values.conv_states.shape, conv_shape)
-        self.assertEqual(past_key_values.ssm_states.shape, ssm_shape)
+    def _get_recurrent_state_shape(self, batch_size: int, config):
+        return (batch_size, config.num_heads, config.head_dim, config.state_size)
 
     def test_mamba2_caching(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_mamba2_caching(*config_and_inputs)
 
+    def test_mamba2_caching_with_time_step_limit(self):
+        """Both recurrent update paths must respect the same time-step bounds as the full scan.
+
+        The default caching test uses unbounded time steps, so it cannot detect a missing clamp. This test forces
+        both bounds and covers intermediate-state recording followed by single-token decoding on the same cache.
+        """
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        config.time_step_limit = (0.5, 1.0)
+        input_ids = input_ids[:2].to(torch_device)
+        with torch.no_grad():
+            model = Mamba2Model(config).to(torch_device).eval()
+            mixer = model.layers[0].mixer
+            # Force time steps across both bounds.
+            mixer.in_proj.weight[-config.num_heads :].zero_()
+            mixer.dt_bias.copy_(torch.linspace(-2.0, 2.0, config.num_heads, device=torch_device))
+
+            full = model(input_ids, use_cache=True)
+            cache = model(input_ids[:, :-4], use_cache=True).cache
+            cache.activate_past_recording(recurrent_states_to_keep=2)
+            for start, end in ((-4, -1), (-1, None)):
+                decoded = model(input_ids[:, start:end], cache=cache, use_cache=True)
+
+                torch.testing.assert_close(
+                    decoded.last_hidden_state, full.last_hidden_state[:, start:end], atol=1e-3, rtol=1e-3
+                )
+            torch.testing.assert_close(
+                cache.get_recurrent_state(0), full.cache.get_recurrent_state(0), atol=1e-3, rtol=1e-3
+            )
+
+    def test_init_weights_can_init_buffers(self):
+        # Enable the non-persistent zero-bias buffer so the common test checks its initialization from meta.
+        self.model_tester.time_step_limit = (0.5, 1.0)
+        super().test_init_weights_can_init_buffers()
+
+    def test_mamba2_grouped_rmsnorm(self):
+        config = self.model_tester.get_config()
+        for n_groups in (1, 2, 8):
+            with self.subTest(n_groups=n_groups):
+                config.n_groups = n_groups
+                norm = Mamba2Mixer(config, layer_idx=0).norm
+                hidden_size = config.expand * config.hidden_size
+                norm.weight = torch.nn.Parameter(torch.linspace(0.5, 1.5, hidden_size))
+                hidden_states = torch.arange(1.0, hidden_size + 1).reshape(1, 1, -1).requires_grad_()
+                gate = torch.linspace(-1.0, 1.0, hidden_size).reshape_as(hidden_states).requires_grad_()
+                gated_states = hidden_states * torch.nn.functional.silu(gate)
+                expected = torch.cat(
+                    [
+                        torch.nn.functional.rms_norm(group, (group.shape[-1],), eps=norm.variance_epsilon)
+                        for group in gated_states.chunk(n_groups, dim=-1)
+                    ],
+                    dim=-1,
+                )
+                expected = expected * norm.weight
+                actual = norm(hidden_states, gate)
+                torch.testing.assert_close(actual, expected)
+                inputs = (hidden_states, gate, norm.weight)
+                torch.testing.assert_close(
+                    torch.autograd.grad(actual.sum(), inputs), torch.autograd.grad(expected.sum(), inputs)
+                )
+                for empty_states in (hidden_states[:0], hidden_states[:, :0]):
+                    torch.testing.assert_close(norm(empty_states), empty_states)
+
+    def test_kwargs_reach_mamba2_mixer(self):
+        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        self.model_tester.create_and_check_kwargs_reach_mamba2_mixer(*config_and_inputs)
+
+    def test_mamba2_chunked_prefill_cpu(self):
+        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        self.model_tester.create_and_check_mamba2_chunked_prefill(*config_and_inputs, device="cpu")
+
+    @require_torch_accelerator
+    @require_kernels
+    def test_mamba2_chunked_prefill_torch_device(self):
+        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        self.model_tester.create_and_check_mamba2_chunked_prefill(*config_and_inputs, device=torch_device)
+
+    @require_torch_accelerator
+    @require_kernels
     def test_mamba2_slow_vs_fast_forward(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_mamba2_slow_vs_fast_forward(*config_and_inputs)
@@ -275,14 +414,12 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
     # This test adjusts n_groups to half the original setting and effectively
     # creates a grouped SSD configuration in the mamba2 layers
     # See https://github.com/huggingface/transformers/pull/37533/
+    @require_torch_accelerator
+    @require_kernels
     def test_mamba2_slow_vs_fast_forward_grouped(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         config_and_inputs[0].n_groups //= 2
         self.model_tester.create_and_check_mamba2_slow_vs_fast_forward(*config_and_inputs)
-
-    @unittest.skip(reason="A large mamba2 would be necessary (and costly) for that")
-    def test_multi_gpu_data_parallel_forward(self):
-        pass
 
     def test_model_outputs_equivalence(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -293,9 +430,15 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
                 dict_output = model(**dict_inputs, return_dict=True, **additional_kwargs).to_tuple()
 
                 def recursive_check(tuple_object, dict_object):
-                    if isinstance(tuple_object, Mamba2Cache):  # MODIFIED PART START
-                        recursive_check(tuple_object.conv_states, dict_object.conv_states)
-                        recursive_check(tuple_object.ssm_states, dict_object.ssm_states)
+                    if isinstance(tuple_object, DynamicCache):  # MODIFIED PART START
+                        for idx in range(len(tuple_object)):
+                            recursive_check(
+                                tuple_object.layers[idx].conv_states[0], dict_object.layers[idx].conv_states[0]
+                            )
+                            recursive_check(
+                                tuple_object.layers[idx].recurrent_states[0],
+                                dict_object.layers[idx].recurrent_states[0],
+                            )
                     elif isinstance(tuple_object, (list, tuple)):  # MODIFIED PART END
                         for tuple_iterable_value, dict_iterable_value in zip(tuple_object, dict_object):
                             recursive_check(tuple_iterable_value, dict_iterable_value)
@@ -307,14 +450,12 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
                     elif tuple_object is None:
                         return
                     else:
-                        self.assertTrue(
-                            torch.allclose(tuple_object, dict_object, atol=1e-5),
-                            msg=(
-                                "Tuple and dict output are not equal. Difference:"
-                                f" {torch.max(torch.abs(tuple_object - dict_object))}. Tuple has `nan`:"
-                                f" {torch.isnan(tuple_object).any()} and `inf`: {torch.isinf(tuple_object)}. Dict has"
-                                f" `nan`: {torch.isnan(dict_object).any()} and `inf`: {torch.isinf(dict_object)}."
-                            ),
+                        torch.testing.assert_close(
+                            tuple_object,
+                            dict_object,
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=lambda m: f"Tuple and dict output are not equal.\n{m}",
                         )
 
                 recursive_check(tuple_output, dict_output)
@@ -363,8 +504,9 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
 
 @require_torch
 @slow
-class Mamba2IntegrationTest(unittest.TestCase):
+class Mamba2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def setUp(self):
+        super().setUp()
         self.model_id = "mistralai/Mamba-Codestral-7B-v0.1"
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_id, from_slow=True, legacy=False)
         self.prompt = ("[INST]Write a hello world program in C++.",)
@@ -383,11 +525,9 @@ class Mamba2IntegrationTest(unittest.TestCase):
 
         model = Mamba2ForCausalLM.from_pretrained(self.model_id, dtype=torch.bfloat16)
         model.to(torch_device)
-        input_ids = tokenizer("[INST]Write a hello world program in C++.[/INST]", return_tensors="pt")["input_ids"].to(
-            torch_device
-        )
+        inputs = tokenizer("[INST]Write a hello world program in C++.[/INST]", return_tensors="pt").to(torch_device)
 
-        out = model.generate(input_ids, do_sample=False, use_cache=True, max_new_tokens=30)
+        out = model.generate(**inputs, do_sample=False, use_cache=True, max_new_tokens=30)
         output_sentence = tokenizer.decode(out[0])
         ground_truth_sentences = Expectations(
             {

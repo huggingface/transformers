@@ -11,33 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from io import BytesIO
 from typing import Any, overload
 
-import httpx
-
-from ..utils import (
-    add_end_docstrings,
-    is_av_available,
-    is_torch_available,
-    logging,
-    requires_backends,
-)
+from ..utils import add_end_docstrings, is_torch_available
 from .base import Pipeline, build_pipeline_init_args
-
-
-if is_av_available():
-    import av
-    import numpy as np
 
 
 if is_torch_available():
     from ..models.auto.modeling_auto import MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING_NAMES
 
-logger = logging.get_logger(__name__)
 
-
-@add_end_docstrings(build_pipeline_init_args(has_image_processor=True))
+@add_end_docstrings(build_pipeline_init_args(has_video_processor=True))
 class VideoClassificationPipeline(Pipeline):
     """
     Video classification pipeline using any `AutoModelForVideoClassification`. This pipeline predicts the class of a
@@ -51,14 +35,19 @@ class VideoClassificationPipeline(Pipeline):
     """
 
     _load_processor = False
-    _load_image_processor = True
+    _load_image_processor = False
+    _load_video_processor = True
     _load_feature_extractor = False
     _load_tokenizer = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        requires_backends(self, "av")
         self.check_model_type(MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING_NAMES)
+        if self.video_processor is None:
+            raise ValueError(
+                "The video-classification pipeline requires a `video_processor`. "
+                "Using `image_processor` for video classification is no longer supported."
+            )
 
     def _sanitize_parameters(self, top_k=None, num_frames=None, frame_sampling_rate=None, function_to_apply=None):
         preprocess_params = {}
@@ -77,8 +66,6 @@ class VideoClassificationPipeline(Pipeline):
                     "Valid options are ['softmax', 'sigmoid', 'none']"
                 )
             postprocess_params["function_to_apply"] = function_to_apply
-        else:
-            postprocess_params["function_to_apply"] = "softmax"
         return preprocess_params, {}, postprocess_params
 
     @overload
@@ -109,11 +96,11 @@ class VideoClassificationPipeline(Pipeline):
             frame_sampling_rate (`int`, *optional*, defaults to 1):
                 The sampling rate used to select frames from the video. If not provided, will default to 1, i.e. every
                 frame will be used.
-            function_to_apply(`str`, *optional*, defaults to "softmax"):
-                The function to apply to the model output. By default, the pipeline will apply the softmax function to
-                the output of the model. Valid options: ["softmax", "sigmoid", "none"]. Note that passing Python's
-                built-in `None` will default to "softmax", so you need to pass the string "none" to disable any
-                post-processing.
+            function_to_apply (`str`, *optional*):
+                The function to apply to the model output. Defaults to "none" for regression, "sigmoid" for
+                multi-label classification, and "softmax" otherwise. Valid options: ["softmax", "sigmoid", "none"].
+                Explicit values supplied at initialization or call time override these defaults.
+                Pass the string "none" to disable post-processing.
 
         Return:
             A list of dictionaries or a list of list of dictionaries containing result. If the input is a single video,
@@ -133,27 +120,23 @@ class VideoClassificationPipeline(Pipeline):
         if num_frames is None:
             num_frames = self.model.config.num_frames
 
-        if video.startswith("http://") or video.startswith("https://"):
-            video = BytesIO(httpx.get(video, follow_redirects=True).content)
-
-        container = av.open(video)
-
-        start_idx = 0
-        end_idx = num_frames * frame_sampling_rate - 1
-        indices = np.linspace(start_idx, end_idx, num=num_frames, dtype=np.int64)
-
-        video = read_video_pyav(container, indices)
-        video = list(video)
-
-        model_inputs = self.image_processor(video, return_tensors="pt")
-        model_inputs = model_inputs.to(self.dtype)
+        processing_kwargs = {"num_frames": num_frames, "do_sample_frames": True}
+        model_inputs = self.video_processor(video, **processing_kwargs, return_tensors="pt").to(self.dtype)
         return model_inputs
 
     def _forward(self, model_inputs):
         model_outputs = self.model(**model_inputs)
         return model_outputs
 
-    def postprocess(self, model_outputs, top_k=5, function_to_apply="softmax"):
+    def postprocess(self, model_outputs, top_k=5, function_to_apply=None):
+        if function_to_apply is None:
+            if self.model.config.problem_type == "regression":
+                function_to_apply = "none"
+            elif self.model.config.problem_type == "multi_label_classification":
+                function_to_apply = "sigmoid"
+            else:
+                function_to_apply = "softmax"
+
         if top_k > self.model.config.num_labels:
             top_k = self.model.config.num_labels
 
@@ -168,16 +151,3 @@ class VideoClassificationPipeline(Pipeline):
         scores = scores.tolist()
         ids = ids.tolist()
         return [{"score": score, "label": self.model.config.id2label[_id]} for score, _id in zip(scores, ids)]
-
-
-def read_video_pyav(container, indices):
-    frames = []
-    container.seek(0)
-    start_index = indices[0]
-    end_index = indices[-1]
-    for i, frame in enumerate(container.decode(video=0)):
-        if i > end_index:
-            break
-        if i >= start_index and i in indices:
-            frames.append(frame)
-    return np.stack([x.to_ndarray(format="rgb24") for x in frames])

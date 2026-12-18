@@ -11,237 +11,326 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import importlib.metadata
+import functools
+import importlib
+import inspect
 import os
 import re
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Sequence
+from contextlib import contextmanager
+from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING
 
-from packaging import version as pkg_version
+from ..utils import logging
+from ..utils.generic import suppress_kernels_logging
+from ..utils.import_utils import (
+    KERNELS_MAX_VERSION,
+    KERNELS_MIN_VERSION,
+    get_device_type,
+    is_env_variable_true,
+    is_kernels_available,
+    is_torch_available,
+    is_torchdynamo_compiling,
+    is_torchdynamo_exporting,
+    resolve_internal_import,
+)
 
-from ..utils import ENV_VARS_TRUE_VALUES, logging
-from ..utils.import_utils import is_kernels_available
-from .flash_attention import flash_attention_forward
+
+if TYPE_CHECKING:
+    from ..configuration_utils import PretrainedConfig
+    from ..modeling_utils import PreTrainedModel
+    from ..utils.kernel_config import KernelConfig
+
+if is_torch_available():
+    import torch
+    import torch.nn as nn
+
+    from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
+    from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
+    from ..monkey_patching import register_patch_mapping
+    from .accelerate import keep_accelerate_hooks
+    from .flash_attention import flash_attention_forward
 
 
 logger = logging.get_logger(__name__)
 
-try:
+
+_MISSING_KERNELS_MESSAGE = (
+    "`kernels` is either not installed or uses an incompatible version. Please install a compatible version "
+    f"({KERNELS_MIN_VERSION} <= version < {KERNELS_MAX_VERSION}), e.g. `pip install kernels=={KERNELS_MIN_VERSION}`"
+)
+
+
+def _kernels_enabled() -> bool:
+    return is_env_variable_true("USE_HUB_KERNELS", default="YES")
+
+
+def _ensure_kernels_enabled() -> None:
+    if not _kernels_enabled():
+        value = os.environ.get("USE_HUB_KERNELS", "YES")
+        raise ValueError(
+            "Hub kernels are disabled through the environment variable "
+            f"`USE_HUB_KERNELS={value}`. Set `USE_HUB_KERNELS=YES` to enable them."
+        )
+
+
+# Maps from func name to the internal module path
+_KERNELS_INTERNAL_PATH_MAPPINGS = {
+    "chunk_kda": "ops.kda",
+    "fused_recurrent_kda": "ops.kda",
+    "chunk_gated_delta_rule": "ops.gated_delta_rule",
+    "fused_recurrent_gated_delta_rule": "ops.gated_delta_rule",
+    "mamba_split_conv1d_scan_combined": "ops.triton.ssd_combined",
+    "selective_state_update": "ops.triton.selective_state_update",
+    "mamba_chunk_scan_combined": "ops.triton.ssd_combined",
+    "mamba_inner_fn": "ops.selective_scan_interface",
+    "selective_scan_fn": "ops.selective_scan_interface",
+}
+
+# Maps from import name to the distribution that ships it, where the two differ
+_PACKAGE_TO_DISTRIBUTION = {"fla": "flash-linear-attention"}
+
+# Maps from import name to the device types the package's kernels run on (ROCm tensors report `cuda`). Inputs on other
+# devices, e.g. CPU, use the torch implementation. Packages that aren't listed get inputs on every device.
+_PACKAGE_SUPPORTED_DEVICES = {
+    "causal_conv1d": ("cuda",),
+    "fla": ("cuda", "xpu", "mlu", "npu"),
+    "mamba_ssm": ("cuda",),
+}
+
+# Kwargs not supported by the original function but the hub kernels only
+_PACKAGE_NOT_SUPPORTED_KWARGS = {
+    # package: ((kwarg, default), ...)
+    "causal_conv1d": (("dilation", 1),),
+}
+
+
+if is_kernels_available():
     from kernels import (
+        CUDAProperties,
         Device,
+        KernelizeFallback,
         LayerRepository,
+        LocalLayerRepository,
         Mode,
+        ROCMProperties,
         register_kernel_mapping,
         replace_kernel_forward_from_hub,
+        use_kernel_forward_from_hub,
+        use_kernel_mapping,
     )
-    from kernels import (
-        get_kernel as get_kernel_hub,
-    )
-    from kernels import (
-        use_kernel_forward_from_hub as _kernels_use_kernel_forward_from_hub,
-    )
+    from kernels import get_kernel as get_kernel_hub
+    from kernels import kernelize as _kernels_kernelize
+    from kernels import use_kernelized_func as _kernels_use_kernelized_func
 
-    # Try to import FuncRepository, fallback if not available
-    try:
-        from kernels import FuncRepository
-    except ImportError:
-        FuncRepository = None
+    def use_kernelized_func(module_names: list[Callable] | Callable):
+        if not isinstance(module_names, Sequence):
+            module_names = [module_names]
+        return _kernels_use_kernelized_func(*module_names)
 
-    # Try to import use_kernel_func_from_hub, fallback if not available
-    try:
-        from kernels import use_kernel_func_from_hub as _kernels_use_kernel_func_from_hub
+    # lazy build the mapping to avoid loading everything at once when kernels is not used
+    _KERNEL_MAPPING_CACHE: dict | None = None
 
-        _has_use_kernel_func_from_hub = True
-    except ImportError:
-        _has_use_kernel_func_from_hub = False
+    def _build_kernel_mapping() -> dict:
+        def build_kernels_community_layer(repo_id: str, **kwargs):
+            return LayerRepository(repo_id=f"kernels-community/{repo_id}", **kwargs)
 
-    _TRANSFORMERS_USE_HUB_KERNELS = os.environ.get("USE_HUB_KERNELS", "YES").upper()
-    _kernels_available = True
-    _kernels_enabled = _TRANSFORMERS_USE_HUB_KERNELS in ENV_VARS_TRUE_VALUES
+        def for_devices_and_modes(devices, modes, repo):
+            return {device: dict.fromkeys(modes, repo) for device in devices}
 
-    def use_kernel_forward_from_hub(layer_name: str):
-        if _kernels_enabled:
-            return _kernels_use_kernel_forward_from_hub(layer_name)
-        else:
-            logger.warning_once(
-                f"kernels hub usage is disabled through the environment USE_HUB_KERNELS={_TRANSFORMERS_USE_HUB_KERNELS}"
-            )
-            return lambda cls: cls
-
-    def use_kernel_func_from_hub(func_name: str):
-        if _kernels_enabled and _has_use_kernel_func_from_hub:
-            return _kernels_use_kernel_func_from_hub(func_name)
-        else:
-            if not _has_use_kernel_func_from_hub:
-                logger.warning_once(
-                    "use_kernel_func_from_hub is not available in the installed kernels version. "
-                    "Please upgrade kernels to use this feature."
+        def add_kernels_community_layers(repo_id: str, version: int, entries):
+            for name, layer_name, devices, modes in entries:
+                _KERNEL_MAPPING[name] = for_devices_and_modes(
+                    devices,
+                    modes,
+                    build_kernels_community_layer(repo_id, layer_name=layer_name, version=version),
                 )
-            else:
-                logger.warning_once(
-                    f"kernels hub usage is disabled through the environment USE_HUB_KERNELS={_TRANSFORMERS_USE_HUB_KERNELS}"
-                )
-            return lambda func: func
 
-    _KERNEL_MAPPING: dict[str, dict[Device | str, LayerRepository | dict[Mode, LayerRepository]]] = {
-        "MultiScaleDeformableAttention": {
-            "cuda": LayerRepository(
-                repo_id="kernels-community/deformable-detr",
-                layer_name="MultiScaleDeformableAttention",
-            )
-        },
-        "Llama4TextMoe": {
-            "cuda": LayerRepository(
-                repo_id="kernels-community/moe",
-                layer_name="Llama4TextMoe",
-            )
-        },
-        "RMSNorm": {
-            "cuda": {
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="kernels-community/liger_kernels",
-                    layer_name="LigerRMSNorm",
-                    # revision="pure-layer-test",
+        # NOTE:   Every entry here has to be compatible with torch compile otherwise it is not added to the list
+        # REASON: We cannot just swap kernels implementations during runtime (e.g. a simple forward)
+        _KERNEL_MAPPING: dict[str, dict[Device | str, LayerRepository | dict[Mode, LayerRepository]]] = {
+            # TODO: No raise on bwd attempts  # noqa: NC001, NC002
+            # "EsmFold2TriangleMultiplication": {
+            #    "cuda": {
+            #        Mode.INFERENCE: LayerRepository(
+            #            repo_id="biohub/esmfold2-trimul",
+            #            layer_name="EsmFold2TriangleMultiplication",
+            #            revision="ab10a577bf38f385871eb9fc7c916ceadf3089a5",
+            #            trust_remote_code=True,
+            #        ),
+            #    },
+            # },
+            # GB10/SM121 GDN fast path
+            "Qwen3_5GatedDeltaNet": {
+                Device(
+                    type="cuda",
+                    properties=CUDAProperties(min_capability=121, max_capability=121),
+                ): LayerRepository(
+                    repo_id="Atlas-Inference/gdn",
+                    layer_name="Qwen3_5GatedDeltaNet",
+                    revision="7f064fcd95d78738918f1f52894699e6566249c3",
+                    trust_remote_code=True,  # TODO: remove when publisher is trusted
                 ),
-            },
-            "rocm": {
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="kernels-community/liger_kernels",
-                    layer_name="LigerRMSNorm",
-                )
-            },
-            "xpu": {
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="kernels-community/rmsnorm",
-                    layer_name="RMSNorm",
-                )
-            },
-            "mps": {
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="kernels-community/mlx_rmsnorm",
-                    layer_name="RMSNorm",
-                )
-            },
-            "npu": {
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="kernels-community/liger_kernels",
-                    layer_name="LigerRMSNorm",
-                )
-            },
-        },
-        "MLP": {
-            "cuda": LayerRepository(
-                repo_id="medmekk/triton-llama-mlp",
-                layer_name="TritonLlamaMLP",
-            )
-        },
-        "MegaBlocksMoeMLP": {
-            "cuda": {
-                Mode.TRAINING: LayerRepository(
-                    repo_id="kernels-community/megablocks",
-                    layer_name="MegaBlocksMoeMLP",
+                # AMD Strix Halo (gfx1151 / capability 11.5)
+                Device(
+                    type="rocm",
+                    properties=ROCMProperties(min_capability=115, max_capability=115),
+                ): LayerRepository(
+                    repo_id="Atlas-Inference/gdn",
+                    layer_name="Qwen3_5GatedDeltaNet",
+                    revision="296e5199b15ea4f61458223ab3c38d85c5e68241",
+                    trust_remote_code=True,  # TODO: remove when publisher is trusted
                 ),
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="kernels-community/megablocks",
-                    layer_name="MegaBlocksMoeMLP",
-                ),
-            },
-            "rocm": {
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="ahadnagy/megablocks",
-                    layer_name="MegaBlocksMoeMLP",
-                )
-            },
-            "xpu": {
-                Mode.INFERENCE: LayerRepository(
-                    repo_id="kernels-community/megablocks",
-                    layer_name="MegaBlocksMoeMLP",
-                )
-            },
-        },
-        "FastGELU": {
-            "cuda": {
-                Mode.INFERENCE | Mode.TORCH_COMPILE: LayerRepository(
-                    repo_id="kernels-community/activation",
-                    layer_name="FastGELU",
-                    version=1,
-                )
-            }
-        },
-        "QuickGELU": {
-            "cuda": {
-                Mode.INFERENCE | Mode.TORCH_COMPILE: LayerRepository(
-                    repo_id="kernels-community/activation",
-                    layer_name="QuickGELU",
-                    version=1,
-                )
-            }
-        },
-        "NewGELU": {
-            "cuda": {
-                Mode.INFERENCE | Mode.TORCH_COMPILE: LayerRepository(
-                    repo_id="kernels-community/activation",
-                    layer_name="NewGELU",
-                    version=1,
-                )
-            }
-        },
-        "SiLU": {
-            "cuda": {
-                Mode.INFERENCE | Mode.TORCH_COMPILE: LayerRepository(
-                    repo_id="kernels-community/activation", layer_name="Silu", version=1
-                )
-            }
-        },
-        "GeLU": {
-            "cuda": {
-                Mode.INFERENCE | Mode.TORCH_COMPILE: LayerRepository(
-                    repo_id="kernels-community/activation", layer_name="Gelu", version=1
-                )
-            }
-        },
-        "GeluTanh": {
-            "cuda": {
-                Mode.INFERENCE | Mode.TORCH_COMPILE: LayerRepository(
-                    repo_id="kernels-community/activation", layer_name="GeluTanh", version=1
-                )
-            }
-        },
-    }
-
-    # Add function kernel mappings if FuncRepository is available
-    if FuncRepository is not None:
-        _KERNEL_MAPPING["rotary_pos_emb"] = {
-            "xpu": {
-                Mode.INFERENCE: FuncRepository(
-                    repo_id="kernels-community/rotary", func_name="apply_rotary_transformers"
-                )
-            },
-            "cuda": {
-                Mode.INFERENCE: FuncRepository(
-                    repo_id="kernels-community/rotary", func_name="apply_rotary_transformers"
-                )
             },
         }
 
-    def has_key(d, key):
-        return key in d or any(isinstance(v, dict) and has_key(v, key) for v in d.values())
+        # FLA: linear attn modules
+        add_kernels_community_layers(
+            "fla",
+            version=3,
+            entries=[
+                (
+                    "chunk_gated_delta_rule",
+                    "chunk_gated_delta_rule",
+                    ("cuda", "rocm", "xpu"),
+                    (Mode.TRAINING, Mode.INFERENCE),
+                ),
+                (
+                    "fused_recurrent_gated_delta_rule",
+                    "recurrent_gated_delta_rule",
+                    ("cuda", "rocm", "xpu"),
+                    (Mode.INFERENCE,),
+                ),
+                ("fused_recurrent_kda", "recurrent_kimi_delta_attention", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
+                ("RMSNormGated", "FusedRMSNormGated", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+            ],
+        )
+
+        # XPU `chunk_kda` bwd relies on unsupported Intel 2D block-read intrinsics
+        kda = build_kernels_community_layer("fla", layer_name="chunk_kimi_delta_attention", version=3)
+        _KERNEL_MAPPING["chunk_kda"] = {
+            **for_devices_and_modes(("cuda", "rocm"), (Mode.TRAINING, Mode.INFERENCE), kda),
+            **for_devices_and_modes(("xpu",), (Mode.INFERENCE,), kda),
+        }
+
+        # Inkling 2: dynamic short conv, the update layer is decode-only
+        add_kernels_community_layers(
+            "dynamic-conv1d",
+            version=2,
+            entries=[
+                (
+                    "dynamic_causal_conv1d_fn",
+                    "dynamic_causal_conv1d_fn",
+                    ("cuda", "rocm", "xpu"),
+                    (Mode.TRAINING, Mode.INFERENCE),
+                ),
+                (
+                    "dynamic_causal_conv1d_update",
+                    "dynamic_causal_conv1d_update",
+                    ("cuda", "rocm", "xpu"),
+                    (Mode.INFERENCE,),
+                ),
+            ],
+        )
+
+        # Mamba: linear attn mamba modules
+        add_kernels_community_layers(
+            "mamba-ssm",
+            version=7,
+            entries=[
+                (name, name, ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE))
+                for name in (
+                    "causal_conv1d_fn",
+                    "causal_conv1d_update",
+                    "mamba_chunk_scan_combined",
+                    "mamba_split_conv1d_scan_combined",
+                    "mamba_inner_fn",
+                    "selective_scan_fn",
+                    "selective_state_update",
+                )
+            ],
+        )
+
+        # RMS Norm
+        add_kernels_community_layers(
+            "liger-kernels",
+            version=4,
+            entries=[
+                ("RMSNorm", "LigerRMSNorm", ("cuda", "rocm"), (Mode.TRAINING, Mode.INFERENCE)),
+            ],
+        )
+
+        # Activation functions
+        add_kernels_community_layers(
+            "activation",
+            version=2,
+            entries=[
+                ("FastGELU", "FastGELU", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("QuickGELU", "QuickGELU", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("NewGELU", "NewGELU", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("SiLU", "Silu", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("GeLU", "Gelu", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("GeluTanh", "GeluTanh", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+            ],
+        )
+
+        # RoPE
+        rope = build_kernels_community_layer("rotary", layer_name="apply_rotary_transformers", version=2)
+        aiter_rope = build_kernels_community_layer("aiter-rope", layer_name="apply_rotary_transformers", version=3)
+        _KERNEL_MAPPING["rotary_pos_emb"] = {
+            **for_devices_and_modes(("cuda", "xpu"), (Mode.TRAINING, Mode.INFERENCE), rope),
+            **for_devices_and_modes(("rocm",), (Mode.TRAINING, Mode.INFERENCE), aiter_rope),
+        }
+
+        # Deformable Attention
+        deformable_attn = build_kernels_community_layer(
+            "deformable-detr", layer_name="MultiScaleDeformableAttention", version=2
+        )
+        _KERNEL_MAPPING["MultiScaleDeformableAttention"] = {"cuda": deformable_attn, "rocm": deformable_attn}
+
+        add_kernels_community_layers(
+            "weathernext2-banded-attention",
+            version=4,
+            entries=[
+                (name, name, ("cuda", "rocm", "xpu"), (Mode.INFERENCE,))
+                for name in (
+                    "WeatherNext2Attention",
+                    "WeatherNext2MeshEncoder",
+                    "WeatherNext2ConditionedMlp",
+                    "WeatherNext2GridToMesh",
+                    "WeatherNext2MeshToGrid",
+                    "WeatherNext2ForecastHead",
+                )
+            ],
+        )
+
+        # Update every kernel for compile compatibility
+        for devices in _KERNEL_MAPPING.values():
+            for device, kernels in devices.items():
+                if isinstance(
+                    kernels, dict
+                ):  # some don't have any explicit kernels flags (e.g. `MultiScaleDeformableAttention`)
+                    devices[device] = {mode | Mode.TORCH_COMPILE: repo for mode, repo in kernels.items()}
+
+        return _KERNEL_MAPPING
+
+    def get_kernel_mapping_transformers() -> dict:
+        """Return the default transformers kernel mapping, building it lazily on first use."""
+        global _KERNEL_MAPPING_CACHE
+        if _KERNEL_MAPPING_CACHE is None:
+            _KERNEL_MAPPING_CACHE = _build_kernel_mapping()
+        return _KERNEL_MAPPING_CACHE
 
     def register_kernel_mapping_transformers(mapping=None):
+        _ensure_kernels_enabled()
         if mapping is None:
-            mapping = _KERNEL_MAPPING
-        if has_key(mapping, "xpu") and not is_kernels_available(MIN_VERSION="0.10.2"):
-            raise ImportError(
-                "kernels uses an incompatible version. Please install the latest version with `pip install -U kernels`."
-            )
+            mapping = get_kernel_mapping_transformers()
         register_kernel_mapping(mapping)
 
-
-except ImportError:
-    _kernels_available = False
-    _kernels_enabled = False
-
-    # Stub to make decorators int transformers work when `kernels`
+else:
+    # Stub to make decorators in transformers work when `kernels`
     # is not installed.
     def use_kernel_forward_from_hub(*args, **kwargs):
         def decorator(cls):
@@ -249,15 +338,27 @@ except ImportError:
 
         return decorator
 
-    def use_kernel_func_from_hub(*args, **kwargs):
-        def decorator(func):
-            return func
+    def use_kernelized_func(*args, **kwargs):
+        def decorator(cls):
+            return cls
 
         return decorator
 
     class LayerRepository:
         def __init__(self, *args, **kwargs):
             raise RuntimeError("LayerRepository requires `kernels` to be installed. Run `pip install kernels`.")
+
+        def load(self):
+            raise NotImplementedError("LayerRepository requires `kernels` to be installed. Run `pip install kernels.")
+
+    class LocalLayerRepository:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("LocalLayerRepository requires `kernels` to be installed. Run `pip install kernels`.")
+
+        def load(self):
+            raise NotImplementedError(
+                "LocalLayerRepository requires `kernels` to be installed. Run `pip install kernels."
+            )
 
     def replace_kernel_forward_from_hub(*args, **kwargs):
         raise RuntimeError(
@@ -274,9 +375,12 @@ except ImportError:
 
 
 _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
-    "causal-conv1d": {"repo_id": "kernels-community/causal-conv1d", "version": 1},
-    "mamba-ssm": {"repo_id": "kernels-community/mamba-ssm", "version": 1},
-    "falcon_mamba-ssm": {"repo_id": "kernels-community/mamba-ssm", "version": 1},
+    "finegrained-fp8": {"repo_id": "kernels-community/finegrained-fp8", "version": 4},
+    "deep-gemm": {"repo_id": "kernels-community/deep-gemm", "version": 2},
+    "sonic-moe": {"repo_id": "kernels-community/sonic-moe", "version": 4},
+    "nvfp4": {"repo_id": "kernels-community/nvfp4-gemm", "version": 1},
+    "megablocks": {"repo_id": "kernels-community/megablocks", "version": 1},
+    "mlx-quantization": {"repo_id": "kernels-community/mlx-quantization-metal-kernels", "version": 2},
 }
 
 _KERNEL_MODULE_MAPPING: dict[str, ModuleType | None] = {}
@@ -290,18 +394,26 @@ def is_kernel(attn_implementation: str | None) -> bool:
     )
 
 
+def get_attn_kernel_version(repo_id: str) -> int:
+    """Return the major version of the hub kernel repo `repo_id` to load, e.g. `4` for `kernels-community/flash-attn2`."""
+    return FLASH_ATTN_KERNEL_VERSIONS.get(repo_id, 1)
+
+
 def load_and_register_attn_kernel(
-    attn_implementation: str, attention_wrapper: Callable | None = None
+    attn_implementation: str, attention_wrapper: Callable | None = None, allow_all_kernels: bool = False
 ) -> ModuleType | None:
     """
     Load and register the kernel associated to `attn_implementation`.
 
     Args:
         attn_implementation: A string, usually a kernel repo like "kernels-community/flash-mla".
-        attn_wrapper: a callable for the wrapper around the attention implementation. In `transformers` we
+        attention_wrapper: a callable for the wrapper around the attention implementation. In `transformers` we
             have a wrapper around the `flash_attn_var_len` call, and the same goes for `sdpa` and `eager`.
-            They just prepare the arguments properly. This is mostly used for continious batching, where we
+            They just prepare the arguments properly. This is mostly used for continuous batching, where we
             want the `paged` wrapper, which calls the paged cache.
+        allow_all_kernels (`bool`, optional):
+            Whether to load kernels from unverified hub repos, if it is a custom kernel outside of the `kernels-community`
+            hub repository.
     """
     from ..masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
     from ..modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -309,11 +421,8 @@ def load_and_register_attn_kernel(
     actual_attn_name = attn_implementation.split("|")[1] if "|" in attn_implementation else attn_implementation
     if not is_kernel(actual_attn_name):
         return None
-    if not _kernels_available:
-        raise ImportError(
-            "`kernels` is either not installed or uses an incompatible version. "
-            "Please install the latest version with `pip install -U kernels`."
-        )
+    if not is_kernels_available():
+        raise ImportError(_MISSING_KERNELS_MESSAGE)
 
     # Extract repo_id and kernel_name from the string
     if ":" in actual_attn_name:
@@ -326,24 +435,43 @@ def load_and_register_attn_kernel(
     # extract the rev after the @ if it exists
     repo_id, _, rev = repo_id.partition("@")
     repo_id = repo_id.strip()
+
+    # create revision xor version
     rev = rev.strip() if rev else None
+    version = get_attn_kernel_version(repo_id) if rev is None else None
 
     # Load the kernel from hub
     try:
-        kernel = get_kernel(repo_id, revision=rev)
+        kernel = get_kernel(repo_id, revision=rev, version=version, allow_all_kernels=allow_all_kernels)
+    except ValueError:
+        raise
     except Exception as e:
         raise ValueError(f"An error occurred while trying to load from '{repo_id}': {e}.")
+
     # correctly wrap the kernel
+    mask_implementation = "flash_attention_2"
     if hasattr(kernel, "flash_attn_varlen_func"):
         if attention_wrapper is None:
             attention_wrapper = flash_attention_forward
         kernel_function = attention_wrapper
+    elif hasattr(kernel, "sparse_atten_func"):
+        # Block-sparse kernels (e.g. `kernels-community/msa`) expose `sparse_atten_func` instead of
+        # `flash_attn_varlen_func`; their call contract differs from the attention interface, so we
+        # bind the dedicated transformers-side wrapper that adapts the arguments and hides the
+        # prefill-kernel / decode-fallback dispatch.
+        from .msa_attention import msa_attention_forward
+
+        kernel_function = attention_wrapper if attention_wrapper is not None else msa_attention_forward
+        mask_implementation = "sdpa"
+    elif hasattr(kernel, "flash_attn_forward") and hasattr(kernel, "supports_flash_attn"):
+        kernel_function = attention_wrapper if attention_wrapper is not None else kernel.flash_attn_forward
+        mask_implementation = "sdpa"
     elif kernel_name is not None:
         kernel_function = getattr(kernel, kernel_name)
 
     # Register the kernel as a valid attention
     ALL_ATTENTION_FUNCTIONS.register(attn_implementation, kernel_function)
-    ALL_MASK_ATTENTION_FUNCTIONS.register(attn_implementation, ALL_MASK_ATTENTION_FUNCTIONS["flash_attention_2"])
+    ALL_MASK_ATTENTION_FUNCTIONS.register(attn_implementation, ALL_MASK_ATTENTION_FUNCTIONS[mask_implementation])
 
     return kernel
 
@@ -355,23 +483,26 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
         logger.warning_once(f"Kernel {kernel_name} not found in _HUB_KERNEL_MAPPING")
         mapping[kernel_name] = None
         return None
-    if _kernels_available:
+    if is_kernels_available() and _kernels_enabled():
         try:
             repo_id = _HUB_KERNEL_MAPPING[kernel_name]["repo_id"]
             revision = _HUB_KERNEL_MAPPING[kernel_name].get("revision", None)
             version = _HUB_KERNEL_MAPPING[kernel_name].get("version", None)
-            kernel = get_kernel(repo_id, revision=revision, version=version)
+            # Default version as it's mandatory
+            if version is None and revision is None:
+                version = 1
+
+            kernel = get_kernel(repo_id, revision=revision, version=version, allow_all_kernels=ALLOW_ALL_KERNELS)
             mapping[kernel_name] = kernel
-        except FileNotFoundError:
+        except FileNotFoundError as e:
             mapping[kernel_name] = None
+            logger.warning_once(f"Failed to load kernel {kernel_name}: {e}")
         except AssertionError:
             # Happens when torch is built without an accelerator backend; fall back to slow path.
             mapping[kernel_name] = None
 
     else:
         # Try to import is_{kernel_name}_available from ..utils
-        import importlib
-
         new_kernel_name = kernel_name.replace("-", "_")
         func_name = f"is_{new_kernel_name}_available"
 
@@ -395,54 +526,365 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
     return mapping[kernel_name]
 
 
-def get_kernel(kernel_name: str, revision: str | None = None, version: int | str | None = None) -> ModuleType:
+# NOTE: Add suppressed layers here if they are dynamically added like gguf kernel layers or handled by other engines like vLLM
+@suppress_kernels_logging(
+    layers={
+        # gguf
+        "RMSNormZeroCentered",
+        "SoftmaxTopKRouter",
+        "Qwen3_5GatedDeltaNet",
+        # vLLM
+        "causal_conv1d_forward",
+        "mamba_scan_forward",
+        "mamba2_scan_forward",
+        "dynamic_causal_conv1d_forward",
+        "inkling2_relative_distance",
+        "inkling2_loop_relative_distance",
+    }
+)
+def kernelize(
+    model: "PreTrainedModel",
+    mode: "Mode | None" = None,
+    kernel_config: "KernelConfig | None" = None,
+    device_map: dict | None = None,
+):
+    """Temporarily register hidden kernel wrappers so `kernelize` can discover and replace them."""
+    if not is_kernels_available():
+        raise ImportError(_MISSING_KERNELS_MESSAGE)
+    _ensure_kernels_enabled()
+
+    used_mode = model.kernels_mode if mode is None else mode
+    used_kernel_config = model.kernel_config if kernel_config is None else kernel_config
+    # Offloaded parameters may be on "meta", so infer the execution device from the device map.
+    device = None
+    device_map = device_map or getattr(model, "hf_device_map", None)
+    if device_map is not None:
+        device = torch.device(next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu"))
+    used_device = get_device_type(device or model.device)
+
+    with keep_accelerate_hooks(model):
+        if used_kernel_config is not None:
+            inherit_mapping = not used_kernel_config.use_local_kernel and used_kernel_config.inherit_mapping
+            with use_kernel_mapping(used_kernel_config.kernel_mapping, inherit_mapping=inherit_mapping):
+                _kernels_kernelize(model, device=used_device, mode=used_mode, use_fallback=KernelizeFallback.ALL)
+        else:
+            _kernels_kernelize(model, device=used_device, mode=used_mode, use_fallback=KernelizeFallback.ALL)
+
+    model._use_kernels = True
+
+
+def get_kernel(
+    kernel_name: str,
+    revision: str | None = None,
+    version: int | str | None = None,
+    allow_all_kernels: bool = False,
+) -> ModuleType:
     from .. import __version__
 
+    if not is_kernels_available():
+        raise ImportError(_MISSING_KERNELS_MESSAGE)
+
     user_agent = {"framework": "transformers", "version": __version__, "repo_id": kernel_name}
-    if _kernels_available:
-        kernels_version = importlib.metadata.version("kernels")
-        if pkg_version.parse(kernels_version) >= pkg_version.parse("0.10.4"):
-            return get_kernel_hub(kernel_name, revision=revision, version=version, user_agent=user_agent)
-        else:
-            return get_kernel_hub(kernel_name, revision=revision, version=version)
-    else:
-        raise ImportError("kernels is not installed, please install it with `pip install kernels`")
+    return get_kernel_hub(
+        kernel_name, revision=revision, version=version, user_agent=user_agent, trust_remote_code=allow_all_kernels
+    )
 
 
-def use_kernelized_func(module_names: list[Callable] | Callable):
+def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, internal_path: str | None = None):
     """
-    This decorator attaches the target function as an attribute of the module.
-    The function must already be decorated with @use_kernel_func_from_hub
-    this decorator then wraps it as an nn.Module internally.
-    When kernelize is later applied to the full model, the function can be accessed as a regular module attribute and kernelized just like any other layer.
-    The kernelization is performed in place, modifying the module directly.
+    The same as `use_kernel_forward_from_hub` but with the optional fallback to an original package if it exists, e.g.,
+    FLA for Gated Delta Rule, mamba-ssm for mamba2, etc.
+
+    This combines all options with kernels, enabling kernels on top of the original package if requested as well.
+    The order of priority is
+        1. Hf kernels (if requested)
+        2. Original package (if it runs on the device of the inputs)
+        3. Torch only path
     """
-    if isinstance(module_names, Callable):
-        module_names = [module_names]
+    kernel_wrapper_decorator = use_kernel_forward_from_hub(func_name)
 
-    def decorator(cls):
-        orig_init = cls.__init__
+    # Allow internal path prefix if given to resolve non __init__ imports
+    internal_path = _KERNELS_INTERNAL_PATH_MAPPINGS.get(func_name, internal_path)  # defaults
+    full_func_path = func_name if internal_path is None else f"{internal_path}.{func_name}"
+    full_module_path = package if internal_path is None else f"{package}.{internal_path}"
 
-        def new_init(self, *args, **kwargs):
-            orig_init(self, *args, **kwargs)
-            for fn in module_names:
-                # we hardcode the name of the function to "rotary_fn" for now
-                setattr(self, "rotary_fn", fn)
+    def get_input_device_type(args: tuple, kwargs: dict) -> str | None:
+        """Device type of the first tensor in the arguments, `None` if there is none."""
+        for arg in (*args, *kwargs.values()):
+            if isinstance(arg, torch.Tensor):
+                return arg.device.type
+        return None
 
-        cls.__init__ = new_init
-        return cls
+    def decorator(torch_function: Callable) -> Callable:
+        implementation = None
+        try:
+            module = importlib.import_module(package)
+            implementation = resolve_internal_import(module, full_func_path)
+            # Some packages, such as FLA, do not expose nested modules from their package root.
+            if implementation is None and full_module_path != package:
+                module = importlib.import_module(full_module_path)
+                implementation = getattr(module, func_name, None)
+        except Exception:
+            implementation = torch_function
+        finally:
+            implementation = torch_function if implementation is None else implementation
+
+        # Make it "frozen" like to let dynamo not try to look into any ordering
+        applicable_params = tuple(inspect.signature(implementation).parameters)
+        # A boolean to track if the implementation is new, i.e. not the original torch function
+        is_new_implementation = implementation is not torch_function
+        supported_devices = _PACKAGE_SUPPORTED_DEVICES.get(package) if is_new_implementation else None
+        unsupported_kwargs = _PACKAGE_NOT_SUPPORTED_KWARGS.get(package, ()) if is_new_implementation else ()
+
+        @functools.wraps(torch_function)
+        def wrapped(*args, **kwargs):
+            # Some original packages are incompatible with torch.export, so we always use the torch path when exporting
+            if is_new_implementation and is_torchdynamo_exporting():
+                return torch_function(*args, **kwargs)
+
+            # Original packages only run on some devices, so inputs on any other device (e.g. CPU) use the torch path
+            device_type = get_input_device_type(args, kwargs) if supported_devices is not None else None
+            unsupported_device = device_type is not None and device_type not in supported_devices
+            # Fall back to the torch implementation if the original package does not support the requested arguments
+            unsupported_args = any(kwargs.get(name, default) != default for name, default in unsupported_kwargs)
+            unsupported_new_implementation = unsupported_device or unsupported_args
+
+            if (not is_new_implementation or unsupported_new_implementation) and (
+                kwargs.get("cu_seqlens") is not None or kwargs.get("seq_idx") is not None
+            ):
+                distribution = _PACKAGE_TO_DISTRIBUTION.get(package, package)
+                raise ValueError(
+                    f"`{func_name}` can't keep packed sequences apart without `{distribution}`, which is either not "
+                    "installed or doesn't support the device or the arguments of the inputs."
+                )
+
+            if (not is_new_implementation or unsupported_new_implementation) and not is_torchdynamo_compiling():
+                distribution = _PACKAGE_TO_DISTRIBUTION.get(package, package)
+                logger.warning_once(
+                    f"`{func_name}` is falling back to its reference PyTorch implementation because "
+                    f"`{distribution}` is either not installed or doesn't support the device or the arguments of the "
+                    "inputs. This is correct but much slower."
+                )
+
+            if unsupported_new_implementation:
+                return torch_function(*args, **kwargs)
+
+            kwargs = {k: v for k, v in kwargs.items() if k in applicable_params}
+            return implementation(*args, **kwargs)
+
+        return kernel_wrapper_decorator(wrapped)
 
     return decorator
 
 
+# Whether to allow hub kernels coming from untrusted repos, i.e. repos outside `kernels-community`
+ALLOW_ALL_KERNELS = False
+
+
+@contextmanager
+def allow_all_hub_kernels():
+    """
+    Context manager used to adjust the value of the global `ALLOW_HUB_KERNELS`. This is needed, as this argument
+    cannot be forwarded directly to the `__init__` of the models, where we set the attention implementation.
+    """
+    global ALLOW_ALL_KERNELS
+
+    try:
+        ALLOW_ALL_KERNELS = True
+
+        yield
+    finally:
+        # Set back the original
+        ALLOW_ALL_KERNELS = False
+
+
+def make_parent_class_for_kernel_fusion(
+    parent_cls: type,
+    child_names: list[str],
+    kernel_cls: type,
+) -> type:
+    """
+    Create a new class that inherits from `parent_cls` and fuses the child modules specified in `child_names
+    with the provided `kernel_cls`.
+    The first child in `child_names` will be replaced with the `kernel_cls`, and the rest will be replaced with
+    `nn.Identity()` to keep the same interface.
+    """
+    original_init = parent_cls.__init__
+
+    def patched_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        children = [getattr(self, name) for name in child_names]
+        kernel_instance = kernel_cls(*children)
+        setattr(self, child_names[0], kernel_instance)
+        for name in child_names[1:]:
+            setattr(self, name, nn.Identity())
+
+    patched_cls = type(f"Fused{parent_cls.__name__}", (parent_cls,), {"__init__": patched_init})
+    patched_cls.__qualname__ = f"Fused{parent_cls.__qualname__}"
+    return patched_cls
+
+
+def register_kernel_replacements_and_fusions(
+    cls: "type[PreTrainedModel]",
+    config: "PretrainedConfig",
+    kernel_config: "KernelConfig",
+) -> None:
+    if not hasattr(cls, "config_class") or not hasattr(cls.config_class, "model_type"):
+        raise ValueError(f"Model {cls.__name__} has no config_class or model_type.")
+    model_type = cls.config_class.model_type
+
+    patch_mapping: dict[str, type] = {}
+    new_mapping: dict = {}
+
+    # We might need to instantiate the model on meta device.
+    # We do it lazily, only if we encounter a fused kernel.
+    meta_model = None
+
+    for layer_name, hub_repo in kernel_config.kernel_mapping.items():
+        if isinstance(hub_repo, (str, tuple)):
+            hub_repo = {None: hub_repo}
+
+        if isinstance(hub_repo, dict):
+            if len(hub_repo.values()) != 1:
+                raise ValueError(
+                    f"Expected exactly one kernel repo regardless of device/mode specificity, got {hub_repo}"
+                )
+        else:
+            raise ValueError(f"Invalid hub repo {hub_repo!r} for layer {layer_name!r}")
+
+        hub_repo = next(iter(hub_repo.values()))
+
+        # Infer metadata (revision/version/trust_remote_code)
+        if isinstance(hub_repo, tuple):
+            repo_str, metadata = hub_repo
+
+            revision = metadata.get("revision", None)
+            version = metadata.get("version", None)
+            trust_remote_code = metadata.get("trust_remote_code", False) or ALLOW_ALL_KERNELS
+            metadata = {"version": version} if version is not None else {"revision": revision}
+            metadata |= {"trust_remote_code": trust_remote_code}
+
+            final_repo = (repo_str, metadata)
+        else:
+            repo_str = hub_repo
+            metadata = {"version": 1, "trust_remote_code": ALLOW_ALL_KERNELS}
+            final_repo = (repo_str, metadata)
+
+        repo_id, _, layer_name_in_repo = repo_str.partition(":")
+        if not repo_id or not layer_name_in_repo:
+            raise ValueError(f"Invalid kernel repo string {repo_str!r} for layer {layer_name!r}")
+
+        if kernel_config.use_local_kernel:
+            repo = LocalLayerRepository(
+                repo_path=Path(repo_id),
+                layer_name=layer_name_in_repo,
+            )
+        else:
+            repo = LayerRepository(
+                repo_id=repo_id,
+                layer_name=layer_name_in_repo,
+                **metadata,
+            )
+
+        kernel_cls = repo.load()
+
+        if kernel_cls is None:
+            raise ValueError(f"Could not load kernel class from hub_repo={hub_repo!r}")
+
+        kernel_mod = sys.modules.get(kernel_cls.__module__)
+        layout_cls = getattr(kernel_mod, f"{kernel_cls.__name__}Layout", None) if kernel_mod else None
+
+        if layout_cls is not None and "forward" not in layout_cls.__dict__:
+
+            @functools.wraps(kernel_cls.forward)
+            def _noop_forward(self, *args, **kwargs):
+                pass
+
+            layout_cls.forward = _noop_forward
+
+        # Case 1: no fusion.
+        if isinstance(layer_name, str):
+            # No layout class: stateless kernel, leave for kernels.kernelize.
+            if layout_cls is None:
+                new_mapping[layer_name] = final_repo
+                continue
+
+            # Register the layout class as a monkey patch for the parent module containing the target layer.
+            layout_cls.kernel_layer_name = kernel_cls.__name__
+            patch_mapping[layer_name] = layout_cls
+
+            # Keep the original repo string so kernelize can replace the layout's forward.
+            new_mapping[kernel_cls.__name__] = final_repo
+
+        # Case 2: fusion.
+        elif isinstance(layer_name, tuple):
+            if layout_cls is None:
+                raise ValueError(
+                    f"Fused kernel {kernel_cls.__name__!r} requires a companion layout class "
+                    f"named '{kernel_cls.__name__}Layout' in the same module."
+                )
+
+            layout_cls.kernel_layer_name = kernel_cls.__name__
+
+            glob_patterns = [item[1] for item in layer_name]
+            parent_patterns = [p.rsplit(".", 1)[0] for p in glob_patterns]
+
+            if len(set(parent_patterns)) != 1:
+                raise ValueError(
+                    f"All patterns for a fused kernel must share the same parent module, got {glob_patterns}"
+                )
+
+            parent_pattern = parent_patterns[0].replace("*", r"\w+")
+            child_names = [p.rsplit(".", 1)[1] for p in glob_patterns]
+
+            if meta_model is None:
+                with torch.device("meta"):
+                    meta_model = cls(config)
+
+            matched_any = False
+            for name, module in meta_model.named_modules():
+                if not re.fullmatch(parent_pattern, name):
+                    continue
+                if not all(hasattr(module, child) for child in child_names):
+                    raise ValueError(
+                        f"Module {name!r} does not have the expected child modules {child_names} required for "
+                        f"the fused kernel {kernel_cls.__name__!r}"
+                    )
+                matched_any = True
+                module_cls = type(module)
+                patch_mapping[module_cls.__name__] = make_parent_class_for_kernel_fusion(
+                    module_cls, child_names, layout_cls
+                )
+
+            if not matched_any:
+                raise ValueError(
+                    f"No module matched pattern {parent_pattern!r} for fused kernel {kernel_cls.__name__!r}. "
+                    f"Provide the full dotted path from the model root."
+                )
+
+        register_patch_mapping(patch_mapping, overwrite=True)
+
+        if hasattr(layout_cls, "conversion_mapping"):
+            existing = get_checkpoint_conversion_mapping(model_type)
+            transforms = list(layout_cls.conversion_mapping)
+            if existing is not None:
+                transforms = existing + transforms
+            register_checkpoint_conversion_mapping(model_type, transforms, overwrite=True)
+
+        new_mapping[kernel_cls.__name__] = final_repo
+
+    kernel_config.kernel_mapping = new_mapping
+
+
 __all__ = [
     "LayerRepository",
-    "use_kernel_forward_from_hub",
-    "use_kernel_func_from_hub",
+    "get_kernel",
+    "kernelize",
+    "lazy_load_kernel",
     "register_kernel_mapping",
     "register_kernel_mapping_transformers",
+    "register_kernel_replacements_and_fusions",
     "replace_kernel_forward_from_hub",
-    "lazy_load_kernel",
-    "get_kernel",
+    "use_kernel_forward_from_hub",
     "use_kernelized_func",
 ]  # type: ignore

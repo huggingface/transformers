@@ -11,49 +11,42 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import collections
 import copy
 import inspect
 import math
-import os
 import os.path
-import random
-import re
 import tempfile
 import unittest.mock
 import warnings
 from collections import defaultdict
-from contextlib import contextmanager
 from copy import deepcopy
+from typing import get_args
 from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 from parameterized import parameterized
 from pytest import mark
-from safetensors.torch import load_file
 
 from transformers import (
     AutoModel,
     AutoModelForSequenceClassification,
     BitsAndBytesConfig,
-    PreTrainedConfig,
     PreTrainedModel,
     is_torch_available,
     logging,
     set_seed,
 )
-from transformers.conversion_mapping import get_model_conversion_mapping
-from transformers.core_model_loading import WeightRenaming, process_target_pattern
-from transformers.integrations import HfDeepSpeedConfig
-from transformers.integrations.deepspeed import (
-    is_deepspeed_available,
-    is_deepspeed_zero3_enabled,
-    unset_hf_deepspeed_config,
+from transformers.integrations.deepgemm import is_deepgemm_loadable
+from transformers.integrations.deepspeed import is_deepspeed_available, is_deepspeed_zero3_enabled
+from transformers.integrations.moe import (
+    batched_mm_experts_forward,
+    deepgemm_bf16_experts_forward,
+    grouped_mm_experts_forward,
+    sonicmoe_experts_forward,
 )
-from transformers.integrations.moe import batched_mm_experts_forward, grouped_mm_experts_forward
+from transformers.integrations.sonicmoe import is_sonicmoe_loadable
 from transformers.modeling_layers import GradientCheckpointingLayer
-from transformers.modeling_utils import FLASH_ATTN_KERNEL_FALLBACK, _get_tied_weight_keys
 from transformers.models.auto import get_values
 from transformers.models.auto.modeling_auto import (
     MODEL_FOR_AUDIO_CLASSIFICATION_MAPPING_NAMES,
@@ -67,6 +60,7 @@ from transformers.models.auto.modeling_auto import (
     MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES,
     MODEL_FOR_MASKED_IMAGE_MODELING_MAPPING_NAMES,
     MODEL_FOR_MASKED_LM_MAPPING_NAMES,
+    MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES,
     MODEL_FOR_MULTIPLE_CHOICE_MAPPING_NAMES,
     MODEL_FOR_NEXT_SENTENCE_PREDICTION_MAPPING_NAMES,
     MODEL_FOR_PRETRAINING_MAPPING_NAMES,
@@ -74,6 +68,7 @@ from transformers.models.auto.modeling_auto import (
     MODEL_FOR_SEMANTIC_SEGMENTATION_MAPPING_NAMES,
     MODEL_FOR_SEQ_TO_SEQ_CAUSAL_LM_MAPPING_NAMES,
     MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES,
+    MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING_NAMES,
     MODEL_FOR_TOKEN_CLASSIFICATION_MAPPING_NAMES,
     MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING_NAMES,
     MODEL_MAPPING_NAMES,
@@ -89,6 +84,8 @@ from transformers.testing_utils import (
     require_deepspeed,
     require_flash_attn,
     require_flash_attn_3,
+    require_flash_attn_4,
+    require_flex_attention,
     require_kernels,
     require_non_hpu,
     require_torch,
@@ -96,9 +93,7 @@ from transformers.testing_utils import (
     require_torch_gpu,
     require_torch_mps,
     require_torch_multi_accelerator,
-    require_torch_multi_gpu,
-    run_first,
-    run_test_using_subprocess,
+    rocm_has_sdpa_flash_backend,
     set_config_for_less_flaky_test,
     set_model_for_less_flaky_test,
     slow,
@@ -107,31 +102,62 @@ from transformers.testing_utils import (
 from transformers.utils import (
     CONFIG_NAME,
     GENERATION_CONFIG_NAME,
-    SAFE_WEIGHTS_NAME,
     ModelOutput,
+    is_flash_attn_3_available,
+    is_flash_attn_4_available,
+    is_rocm_platform,
     is_torch_bf16_available_on_device,
     is_torch_fp16_available_on_device,
 )
 from transformers.utils.output_capturing import CompileableContextVar
 
-from .generation.test_utils import GenerationTesterMixin
+from ._helpers import (
+    _deepspeed_zero3,
+    _get_output_tensors,
+    _logits_scored_by_loss,
+    ids_tensor,
+    prepare_config_headdim,
+    sdpa_kernel,
+)
+from .exporters.test_export import ExportTesterMixin
+from .generation.test_utils import GenerationTesterMixin as GenerationTesterMixin
+from .test_inputs_agnostic_mixin import InputAgnosticTesterMixin, SetupSanityTesterMixin
 
 
 if is_torch_available():
     import torch
-    from safetensors import safe_open
-    from safetensors.torch import load_file as safe_load_file
-    from safetensors.torch import save_file as safe_save_file
     from torch import nn
 
-    from transformers import MODEL_MAPPING
     from transformers.integrations.accelerate import compute_module_sizes
-    from transformers.integrations.tensor_parallel import _get_parameter_tp_plan
-    from transformers.modeling_utils import load_state_dict
-    from transformers.pytorch_utils import id_tensor_storage
+
 
 if is_deepspeed_available():
     import deepspeed
+
+
+# Language modeling heads that score every position against its own target instead of shifting `labels` by one:
+# the standalone decoders of encoder-decoder models (driven with already right-shifted `decoder_input_ids`), the
+# permutation/masked LM heads, and the per-codebook audio LMs. `shift_labels` -- pre-shifted targets, see
+# `test_causal_lm_loss_honors_shift_labels` -- carries no meaning for them, so that test does not apply.
+UNSHIFTED_LM_HEADS = {
+    "BartForCausalLM",
+    "BigBirdPegasusForCausalLM",
+    "BlenderbotForCausalLM",
+    "BlenderbotSmallForCausalLM",
+    "CpmAntForCausalLM",
+    "MBartForCausalLM",
+    "MarianForCausalLM",
+    "MusicgenForCausalLM",
+    "MusicgenMelodyForCausalLM",
+    "MvpForCausalLM",
+    "PLBartForCausalLM",
+    "PegasusForCausalLM",
+    "ProphetNetForCausalLM",
+    "TrOCRForCausalLM",
+    "WhisperForCausalLM",
+    "XLMWithLMHeadModel",
+    "XLNetLMHeadModel",
+}
 
 
 # used in other test files e.g. when overwriting the test
@@ -149,6 +175,17 @@ TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION = [
     for enable_kernels in (True, False)
     # Extra test case: `output_attentions=True` has special attention mask handling and sdpa reverts to eager
 ] + [("fp32_pad_left_output_attentions", "fp32", "left", True, True, False)]
+
+
+TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION = [
+    (
+        # test name for the test runner
+        f"{dtype}",
+        # parameterization
+        *(dtype,),
+    )
+    for dtype in ("fp16", "fp32", "bf16")
+]
 
 
 def _test_eager_matches_sdpa_inference(
@@ -327,6 +364,13 @@ def _test_eager_matches_sdpa_inference(
                         seqlen = inputs_dict.get("decoder_input_ids", processed_inputs[model.main_input_name]).shape[
                             -1
                         ]
+                    elif model.main_input_name in ("pixel_values", "input_values") and hasattr(
+                        self.model_tester, "seq_length"
+                    ):
+                        # For models where the main input's last dimension is not the token sequence length
+                        # (e.g. pixel_values.shape[-1] is image width, input_values.shape[-1] is num_mel_bins).
+                        # Use model_tester.seq_length (num_patches + 1/2 for ViT/DeiT/AST) instead.
+                        seqlen = self.model_tester.seq_length
                     else:
                         seqlen = processed_inputs[model.main_input_name].shape[-1]
                     dummy_attention_mask = torch.ones(batch_size, seqlen).to(torch.int64).to(torch_device)
@@ -433,6 +477,10 @@ def _test_eager_matches_sdpa_inference(
                 outputs_eager = outputs_eager["language_model_outputs"]
                 outputs_sdpa = outputs_sdpa["language_model_outputs"]
                 key = "hidden_states" if "hidden_states" in outputs_eager else "decoder_hidden_states"
+            elif "decoder_output" in outputs_eager and "clipseg" in model_class.__name__.lower():
+                outputs_eager = outputs_eager["decoder_output"]
+                outputs_sdpa = outputs_sdpa["decoder_output"]
+                key = "hidden_states" if "hidden_states" in outputs_eager else "decoder_hidden_states"
             else:
                 key = "hidden_states"
 
@@ -452,7 +500,7 @@ def _test_eager_matches_sdpa_inference(
             if torch_device in ["cpu", "cuda"]:
                 atol = atols[torch_device, enable_kernels, dtype]
                 rtol = rtols[torch_device, enable_kernels, dtype]
-            elif torch_device in ["hpu", "npu"]:
+            elif torch_device in ["hpu", "npu", "tpu"]:
                 atol = atols["cuda", enable_kernels, dtype]
                 rtol = rtols["cuda", enable_kernels, dtype]
             elif torch_device == "xpu":
@@ -505,37 +553,14 @@ def _test_eager_matches_sdpa_inference(
 
             # If 80% batch elements have matched results, it's fine
             if np.mean(results) < 0.8:
-                mean_relative_diff = ((logits_sdpa - logits_eager).abs() / (logits_eager.abs() + 1e-12)).mean()
+                # Keep in float to avoid any under/overflows in e.g. fp16
+                mean_relative_diff = (
+                    (logits_sdpa.float() - logits_eager.float()).abs() / (logits_eager.float().abs() + 1e-12)
+                ).mean()
                 raise ValueError(
                     f"mean relative difference for {key}: {mean_relative_diff:.3e}, torch atol = {atol}, torch rtol = "
                     f"{rtol}"
                 )
-
-
-TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION = [
-    (
-        # test name for the test runner
-        f"{dtype}",
-        # parameterization
-        *(dtype,),
-    )
-    for dtype in ("fp16", "fp32", "bf16")
-]
-
-
-def _get_output_tensors(outputs):
-    output_tensors = []
-
-    if hasattr(outputs, "logits"):
-        output_tensors.append(outputs.logits)
-    if hasattr(outputs, "last_hidden_state"):
-        output_tensors.append(outputs.last_hidden_state)
-    if hasattr(outputs, "start_logits"):
-        output_tensors.append(outputs.start_logits)
-    if hasattr(outputs, "end_logits"):
-        output_tensors.append(outputs.end_logits)
-
-    return output_tensors
 
 
 def _test_eager_matches_batched_and_grouped_inference(self, name, dtype):
@@ -571,115 +596,63 @@ def _test_eager_matches_batched_and_grouped_inference(self, name, dtype):
             model.save_pretrained(tmpdirname)
             model = model_class.from_pretrained(tmpdirname).eval().to(torch_device).to(dtype)
 
-        with torch.no_grad():
-            inputs_dict = {k: v.to(dtype) if torch.is_floating_point(v) else v for k, v in inputs_dict.items()}
-            prepared_inputs = self._prepare_for_class(inputs_dict, model_class)
+        inputs_dict = {k: v.to(dtype) if torch.is_floating_point(v) else v for k, v in inputs_dict.items()}
+        prepared_inputs = self._prepare_for_class(inputs_dict, model_class)
 
-            mock_batched_mm_forward = Mock(wraps=batched_mm_experts_forward)
-            mock_grouped_mm_forward = Mock(wraps=grouped_mm_experts_forward)
-            with (
-                # This is needed because we call the functions through the interface's global mapping
-                patch.dict(
-                    "transformers.integrations.moe.ALL_EXPERTS_FUNCTIONS._global_mapping",
-                    {"batched_mm": mock_batched_mm_forward, "grouped_mm": mock_grouped_mm_forward},
-                ),
-            ):
-                model.set_experts_implementation("eager")
-                self.assertEqual(model.config._experts_implementation, "eager")
-                outputs_eager = model(**prepared_inputs)
-                mock_batched_mm_forward.assert_not_called()
-                mock_grouped_mm_forward.assert_not_called()
+        implementations = ["eager", "batched_mm", "grouped_mm"]
+        mocks = {
+            "batched_mm": Mock(wraps=batched_mm_experts_forward),
+            "grouped_mm": Mock(wraps=grouped_mm_experts_forward),
+        }
 
-                mock_batched_mm_forward.reset_mock()
-                mock_grouped_mm_forward.reset_mock()
+        # sonicmoe and deepgemm do not yet support post-expert norms
+        has_post_expert_norm_attribute = any(
+            getattr(module, "has_post_expert_norm", False) for module in model.modules()
+        )
 
-                model.set_experts_implementation("batched_mm")
-                self.assertEqual(model.config._experts_implementation, "batched_mm")
-                outputs_batched_mm = model(**prepared_inputs)
-                mock_grouped_mm_forward.assert_not_called()
-                mock_batched_mm_forward.assert_called()
+        # `is_sonicmoe_loadable` checks for `kernels`, a Hopper+ GPU and the `nvidia-cutlass-dsl` / `apache-tvm-ffi`
+        # build dependencies, so the kernel is only exercised where it can actually be loaded
+        if dtype != torch.float32 and is_sonicmoe_loadable() and not has_post_expert_norm_attribute:
+            # we also need nvidia-cutlass-dsl and apache-tvm-ffi
+            mocks["sonicmoe"] = Mock(wraps=sonicmoe_experts_forward)
+            implementations.append("sonicmoe")
 
-                mock_batched_mm_forward.reset_mock()
-                mock_grouped_mm_forward.reset_mock()
+        # `is_deepgemm_loadable` checks for kernels availibility and NVCC version
+        if dtype == torch.bfloat16 and is_deepgemm_loadable() and not has_post_expert_norm_attribute:
+            # DeepGEMM BF16 grouped forward requires Hopper+, a new-enough nvcc toolkit, and bf16 hidden states
+            mocks["deepgemm"] = Mock(wraps=deepgemm_bf16_experts_forward)
+            implementations.append("deepgemm")
 
-                model.set_experts_implementation("grouped_mm")
-                self.assertEqual(model.config._experts_implementation, "grouped_mm")
-                outputs_grouped_mm = model(**prepared_inputs)
-                mock_batched_mm_forward.assert_not_called()
-                mock_grouped_mm_forward.assert_called()
+        outputs = {}
+        # This is needed because we call the functions through the interface's global mapping
+        with patch.dict("transformers.integrations.moe.ALL_EXPERTS_FUNCTIONS._global_mapping", mocks):
+            for impl in implementations:
+                model.set_experts_implementation(impl)
+                self.assertEqual(model.config._experts_implementation, impl)
 
-                mock_batched_mm_forward.reset_mock()
-                mock_grouped_mm_forward.reset_mock()
+                with torch.no_grad():
+                    outputs[impl] = _get_output_tensors(model(**prepared_inputs))
 
-        # extract output tensors for comparison
-        outputs_eager = _get_output_tensors(outputs_eager)
-        outputs_batched_mm = _get_output_tensors(outputs_batched_mm)
-        outputs_grouped_mm = _get_output_tensors(outputs_grouped_mm)
+                self.assertTrue(outputs[impl], f"No outputs from {impl} implementation")
 
-        # make sure we have collected some tensors from the outputs
-        self.assertTrue(outputs_eager, "No outputs from eager implementation")
-        self.assertTrue(outputs_batched_mm, "No outputs from batched_mm implementation")
-        self.assertTrue(outputs_grouped_mm, "No outputs from grouped_mm implementation")
+                for name, mock in mocks.items():
+                    if name == impl:
+                        mock.assert_called()
+                    else:
+                        mock.assert_not_called()
 
-        # make sure all implementations give numerically close outputs
-        torch.testing.assert_close(outputs_eager, outputs_batched_mm, rtol=1e-4, atol=1e-4)
-        torch.testing.assert_close(outputs_eager, outputs_grouped_mm, rtol=1e-4, atol=1e-4)
+                    mock.reset_mock()
 
-
-def _config_zero_init(config):
-    configs_no_init = copy.deepcopy(config)
-    for key in configs_no_init.__dict__:
-        if "_range" in key or "_std" in key or "initializer_factor" in key or "layer_scale" in key:
-            setattr(configs_no_init, key, 1e-10)
-        if isinstance(getattr(configs_no_init, key, None), PreTrainedConfig):
-            no_init_subconfig = _config_zero_init(getattr(configs_no_init, key))
-            setattr(configs_no_init, key, no_init_subconfig)
-    return configs_no_init
-
-
-def _mock_init_weights(self, module):
-    for name, param in module.named_parameters(recurse=False):
-        # Use the first letter of the name to get a value and go from a <> -13 to z <> 12
-        value = ord(name[0].lower()) - 110
-        param.data.fill_(value)
-
-
-def _mock_all_init_weights(self):
-    import transformers.modeling_utils
-
-    if transformers.modeling_utils._init_weights:
-        for module in self.modules():
-            module._is_hf_initialized = False
-        # Initialize weights
-        self.apply(self._initialize_weights)
-
-        # Tie weights should be skipped when not initializing all weights
-        # since from_pretrained(...) calls tie weights anyways
-        self.tie_weights()
-
-
-@contextmanager
-def _deepspeed_zero3(ds_config):
-    dschf = HfDeepSpeedConfig(ds_config)
-    try:
-        yield dschf
-    finally:
-        unset_hf_deepspeed_config()
-
-
-def sdpa_kernel(enable_flash, enable_math, enable_mem_efficient):
-    backends = []
-    if enable_flash:
-        backends += [torch.nn.attention.SDPBackend.FLASH_ATTENTION]
-    if enable_math:
-        backends += [torch.nn.attention.SDPBackend.MATH]
-    if enable_mem_efficient:
-        backends += [torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION]
-    return torch.nn.attention.sdpa_kernel(backends)
+        # all non-eager implementations must numerically match eager. The experts are computed in a different order,
+        # so half precision outputs can differ by a few rounding steps (1 step is ~1.2e-4 around 0.2 in fp16)
+        tol = {torch.float32: 1e-4, torch.float16: 1e-3, torch.bfloat16: 5e-3}[dtype]
+        eager_outputs = outputs.pop("eager")
+        for impl, impl_outputs in outputs.items():
+            torch.testing.assert_close(eager_outputs, impl_outputs, rtol=tol, atol=tol)
 
 
 @require_torch
-class ModelTesterMixin:
+class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityTesterMixin):
     model_tester = None
     all_model_classes = ()
     test_resize_embeddings = True
@@ -689,7 +662,11 @@ class ModelTesterMixin:
     test_torch_exportable = True
     # Used in `check_training_gradient_checkpointing` to NOT check all params having gradient (e.g. for some MOE models)
     test_all_params_have_gradient = True
+    # Models added before 2023 skip `test_can_init_all_missing_weights` unless they set this once their `_init_weights` is fixed
+    test_can_init_all_missing_weights_before_2023 = False
     is_encoder_decoder = False
+    # DSA or compressed variations of it
+    is_compression_based = False
     has_attentions = True
     _is_composite = False
     model_split_percents = [0.5, 0.7, 0.9]
@@ -776,48 +753,6 @@ class ModelTesterMixin:
 
         return inputs_dict
 
-    def test_num_layers_is_small(self):
-        # TODO (if possible): Avoid exceptional cases, especially for `OwlViT`.
-        # ⛔ DO NOT edit this list (unless there is really nothing to tweak in the model tester class and approved by the reviewer) ⛔!
-        exceptional_num_hidden_layers = {
-            # TODO: There might be some way to fix
-            "FunnelModelTest": 5,
-            "FunnelBaseModelTest": 4,
-            "GroupViTVisionModelTest": 12,
-            "OwlViTModelTest": 12,
-            "OwlViTTextModelTest": 12,
-            "OwlViTForObjectDetectionTest": 12,
-            "Owlv2ModelTest": 12,
-            "Owlv2TextModelTest": 12,
-            "Owlv2ForObjectDetectionTest": 12,
-            "Qwen2_5OmniThinkerForConditionalGenerationModelTest": 4,
-            "Qwen3OmniMoeThinkerForConditionalGenerationModelTest": 4,
-            "SamHQModelTest": 12,
-            "Swin2SRModelTest": 3,
-            "XLNetModelTest": 3,
-            "DPTModelTest": 4,  # `test_modeling_dpt_hybrid.py`: not able to get it work after change `num_hidden_layers` and `neck_hidden_sizes`
-            # Nothing we can't do
-            "Gemma3nTextModelTest": 4,  # need to test KV shared layer for both types: `full_attention` and `sliding_attention`
-            "Gemma3nVision2TextModelTest": 4,  # need to test KV shared layer for both types: `full_attention` and `sliding_attention`
-            "BeitModelTest": 4,  # BeitForSemanticSegmentation requires config.out_indices to be a list of 4 integers
-            "ZambaModelTest": 5,  # The minimum number to test beyond the initial ["mamba", "mamba", "hybrid"] in `ZambaConfig._layers_block_type`
-        }
-        target_num_hidden_layers = exceptional_num_hidden_layers.get(type(self).__name__, 2)
-
-        if hasattr(self.model_tester, "num_hidden_layers") and isinstance(self.model_tester.num_hidden_layers, int):
-            assert self.model_tester.num_hidden_layers <= target_num_hidden_layers
-
-        if hasattr(self.model_tester, "vision_config") and "num_hidden_layers" in self.model_tester.vision_config:
-            if isinstance(self.model_tester.vision_config, dict):
-                assert self.model_tester.vision_config["num_hidden_layers"] <= target_num_hidden_layers
-            else:
-                assert self.model_tester.vision_config.num_hidden_layers <= target_num_hidden_layers
-        if hasattr(self.model_tester, "text_config") and "num_hidden_layers" in self.model_tester.text_config:
-            if isinstance(self.model_tester.text_config, dict):
-                assert self.model_tester.text_config["num_hidden_layers"] <= target_num_hidden_layers
-            else:
-                assert self.model_tester.text_config.num_hidden_layers <= target_num_hidden_layers
-
     def test_save_load(self):
         for model_class in self.all_model_classes:
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -856,251 +791,26 @@ class ModelTesterMixin:
             else:
                 torch.testing.assert_close(first, second, msg="Running save/load and forward yields different results")
 
-    def test_from_pretrained_no_checkpoint(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            model = model_class(copy.deepcopy(config))
-            state_dict = model.state_dict()
+    def test_gradient_checkpointing_with_cache_warns(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
-            new_model = model_class.from_pretrained(
-                pretrained_model_name_or_path=None, config=config, state_dict=state_dict
+        for model_class in self.all_generative_model_classes:
+            if not model_class.supports_gradient_checkpointing:
+                continue
+
+            model = model_class(copy.deepcopy(config)).to(torch_device)
+            model.activation_checkpointing_enable()
+
+            logger = logging.get_logger("transformers")
+            logger.warning_once.cache_clear()
+            inputs_dict["use_cache"] = True
+
+            with CaptureLogger(logger) as cl:
+                model(**inputs_dict)
+            self.assertIn(
+                "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`", cl.out
             )
-            new_state_dict = new_model.state_dict()
-            assert state_dict.keys() == new_state_dict.keys()
-            keys = state_dict.keys()
-            for k in keys:
-                p1, p2 = new_state_dict[k], state_dict[k]
-                with self.subTest(k):
-                    torch.testing.assert_close(p1, p2, msg=f"failed on {k}")
-
-            new_params = dict(new_model.named_parameters())
-            for k, v in list(model.named_parameters()):
-                with self.subTest(k):
-                    torch.testing.assert_close(v, new_params[k], msg=f"failed on {k}")
-
-    def test_keep_in_fp32_modules_exist(self):
-        """Test that both the `_keep_in_fp32` and `_keep_in_fp32_strict` targets match some layers, to avoid any typo"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            with self.subTest(model_class.__name__):
-                model = model_class(copy.deepcopy(config))
-                # Make sure the modules correctly exist if the flag is active
-                if len(model._keep_in_fp32_modules) == 0 and len(model._keep_in_fp32_modules_strict) == 0:
-                    self.skipTest(
-                        reason=f"{model_class.__name__} has no _keep_in_fp32_modules nor _keep_in_fp32_modules_strict attribute defined"
-                    )
-
-                state_dict_names = {k for k, v in model.state_dict().items()}
-                # Check that every module in the keep_in_fp32 list is part of the module graph
-                if len(model._keep_in_fp32_modules) > 0:
-                    non_existent = []
-                    for module in model._keep_in_fp32_modules:
-                        if not any(re.search(rf"(?:^|\.){module}(?:\.|$)", name) for name in state_dict_names):
-                            non_existent.append(module)
-                    self.assertTrue(
-                        len(non_existent) == 0,
-                        f"{non_existent} were specified in the `_keep_in_fp32_modules` list, but are not part of the modules in"
-                        f" {model_class.__name__}",
-                    )
-
-                if len(model._keep_in_fp32_modules_strict) > 0:
-                    non_existent = []
-                    for module in model._keep_in_fp32_modules_strict:
-                        if not any(re.search(rf"(?:^|\.){module}(?:\.|$)", name) for name in state_dict_names):
-                            non_existent.append(module)
-                    self.assertTrue(
-                        len(non_existent) == 0,
-                        f"{non_existent} were specified in the `_keep_in_fp32_modules_strict` list, but are not part of the "
-                        f"modules in {model_class.__name__}",
-                    )
-
-    def test_keep_in_fp32_modules(self):
-        """Test that the flag `_keep_in_fp32_modules` and `_keep_in_fp32_modules_strict`  is correctly respected."""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            with self.subTest(model_class.__name__):
-                model = model_class(copy.deepcopy(config))
-                if len(model._keep_in_fp32_modules) == 0 and len(model._keep_in_fp32_modules_strict) == 0:
-                    self.skipTest(
-                        reason=f"{model_class.__name__} class has no _keep_in_fp32_modules or _keep_in_fp32_modules_strict attribute defined"
-                    )
-
-                with tempfile.TemporaryDirectory() as tmpdirname:
-                    model.save_pretrained(tmpdirname)
-
-                    model = model_class.from_pretrained(tmpdirname, dtype=torch.float16)
-                    self.assertFalse(
-                        model._keep_in_fp32_modules & model._keep_in_fp32_modules_strict,
-                        "We found a layer in both the `_keep_in_fp32_modules` and `_keep_in_fp32_modules_strict` lists. Please remove it from one of the two lists.",
-                    )
-                    # When reloading in fp16, keep_in_fp32_modules AND keep_in_fp32_modules_strict should be upcasted
-                    all_fp32_modules = model._keep_in_fp32_modules | model._keep_in_fp32_modules_strict
-                    for name, param in model.state_dict().items():
-                        if any(re.search(rf"(?:^|\.){k}(?:\.|$)", name) for k in all_fp32_modules):
-                            self.assertTrue(param.dtype == torch.float32, f"{name} not upcasted to fp32")
-                        else:
-                            self.assertTrue(param.dtype == torch.float16, f"{name} was upcasted but it should NOT be")
-
-                    # When reloading in bf16, only keep_in_fp32_modules_strict should be upcasted
-                    model = model_class.from_pretrained(tmpdirname, dtype=torch.bfloat16)
-                    for name, param in model.state_dict().items():
-                        if any(re.search(rf"(?:^|\.){k}(?:\.|$)", name) for k in model._keep_in_fp32_modules_strict):
-                            self.assertTrue(param.dtype == torch.float32, f"{name} not upcasted to fp32")
-                        else:
-                            self.assertTrue(param.dtype == torch.bfloat16, f"{name} was upcasted but it should NOT be")
-
-    def test_save_load_keys_to_ignore_on_save(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        for model_class in self.all_model_classes:
-            model = model_class(copy.deepcopy(config))
-            _keys_to_ignore_on_save = getattr(model, "_keys_to_ignore_on_save", None)
-            if _keys_to_ignore_on_save is None:
-                continue
-
-            # check the keys are in the original state_dict
-            for k in _keys_to_ignore_on_save:
-                self.assertIn(k, model.state_dict().keys(), "\n".join(model.state_dict().keys()))
-
-            # check that certain keys didn't get saved with the model
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-                output_model_file = os.path.join(tmpdirname, SAFE_WEIGHTS_NAME)
-                state_dict_saved = safe_load_file(output_model_file)
-
-                for k in _keys_to_ignore_on_save:
-                    self.assertNotIn(k, state_dict_saved.keys(), "\n".join(state_dict_saved.keys()))
-
-                # Test we can load the state dict in the model, necessary for the checkpointing API in Trainer.
-                load_result = model.load_state_dict(state_dict_saved, strict=False)
-                keys_to_ignore = set(model._keys_to_ignore_on_save)
-
-                if getattr(model, "_tied_weights_keys", None):
-                    keys_to_ignore.update(set(model._tied_weights_keys))
-                with self.subTest(model=model_class.__name__):
-                    self.assertTrue(
-                        len(load_result.missing_keys) == 0 or set(load_result.missing_keys) == keys_to_ignore,
-                        msg=f"Missing keys: {load_result.missing_keys}\nKeys to ignore: {keys_to_ignore}",
-                    )
-                    self.assertTrue(len(load_result.unexpected_keys) == 0)
-
-    def test_load_contiguous_weights(self):
-        """
-        Checks whether the loaded weights are contiguous or not; inherently checking whether a conversion
-        operation from `core_model_loading` may have affected the original weights.
-        """
-        for model_class in self.all_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-
-            model = model_class(config)
-            self.assertTrue(all(param.is_contiguous() for param in list(model.parameters())))
-
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-
-                model = model_class.from_pretrained(tmpdirname)
-                self.assertTrue(all(param.is_contiguous() for param in list(model.parameters())))
-
-    def test_gradient_checkpointing_backward_compatibility(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        for model_class in self.all_model_classes:
-            if not model_class.supports_gradient_checkpointing:
-                continue
-
-            config.gradient_checkpointing = True
-            model = model_class(copy.deepcopy(config))
-            self.assertTrue(model.is_gradient_checkpointing)
-
-    def test_gradient_checkpointing_enable_disable(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        for model_class in self.all_model_classes:
-            if not model_class.supports_gradient_checkpointing:
-                continue
-
-            # at init model should have gradient checkpointing disabled
-            model = model_class(copy.deepcopy(config))
-            self.assertFalse(model.is_gradient_checkpointing)
-
-            # Gradient checkpointing is implemented via GradientCheckpointingLayer, if none is present this is likely
-            # an implementation issue. Note we exclude clvp for now since they are still not using
-            # GradientCheckpointingLayer.
-            if config.model_type not in ["clvp", "clvp_decoder"]:
-                self.assertTrue([m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)])
-
-            # check enable works
-            model.gradient_checkpointing_enable()
-            self.assertTrue(model.is_gradient_checkpointing)
-
-            # Loop over all modules and check that relevant modules have gradient_checkpointing set to True
-            for n, m in model.named_modules():
-                if hasattr(m, "gradient_checkpointing"):
-                    self.assertTrue(
-                        m.gradient_checkpointing, f"Module {n} does not have gradient_checkpointing set to True"
-                    )
-
-            # check disable works
-            model.gradient_checkpointing_disable()
-            self.assertFalse(model.is_gradient_checkpointing)
-
-            # Loop over all modules and check that relevant modules have gradient_checkpointing set to False
-            for n, m in model.named_modules():
-                if hasattr(m, "gradient_checkpointing"):
-                    self.assertFalse(
-                        m.gradient_checkpointing, f"Module {n} does not have gradient_checkpointing set to False"
-                    )
-
-    def test_peft_gradient_checkpointing_enable_disable(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        for model_class in self.all_model_classes:
-            if not model_class.supports_gradient_checkpointing:
-                continue
-
-            # at init model should have gradient checkpointing disabled
-            model = model_class(copy.deepcopy(config))
-            self.assertFalse(model.is_gradient_checkpointing)
-
-            # check enable works
-            model._hf_peft_config_loaded = True
-            try:
-                model.gradient_checkpointing_enable()
-            except NotImplementedError:
-                continue
-
-            self.assertTrue(model.is_gradient_checkpointing)
-
-            # Loop over all modules and check that relevant modules have gradient_checkpointing set to True
-            for n, m in model.named_modules():
-                if hasattr(m, "gradient_checkpointing"):
-                    self.assertTrue(
-                        m.gradient_checkpointing, f"Module {n} does not have gradient_checkpointing set to True"
-                    )
-
-            # check disable works
-            model.gradient_checkpointing_disable()
-            self.assertFalse(model.is_gradient_checkpointing)
-
-            # Loop over all modules and check that relevant modules have gradient_checkpointing set to False
-            for n, m in model.named_modules():
-                if hasattr(m, "gradient_checkpointing"):
-                    self.assertFalse(
-                        m.gradient_checkpointing, f"Module {n} does not have gradient_checkpointing set to False"
-                    )
-
-    def test_enable_input_require_grads(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            model = model_class(copy.deepcopy(config))
-            if not hasattr(model, "get_input_embeddings"):
-                continue
-            try:
-                model.enable_input_require_grads()
-            except NotImplementedError as error:
-                self.fail(f"enable_input_require_grads raised NotImplementedError for {model_class.__name__}: {error}")
-            finally:
-                model.disable_input_require_grads()
+            logger.warning_once.cache_clear()
 
     def test_enable_input_require_grads_with_gradient_checkpointing(self):
         if not getattr(self.model_tester, "is_training", False):
@@ -1159,7 +869,7 @@ class ModelTesterMixin:
                 continue
 
             model.zero_grad(set_to_none=True)
-            model.gradient_checkpointing_enable()
+            model.activation_checkpointing_enable()
             model.enable_input_require_grads()
 
             set_seed(42)
@@ -1194,155 +904,6 @@ class ModelTesterMixin:
         if not has_verified_model:
             self.skipTest(
                 reason="No model with a differentiable loss was available to verify enable_input_require_grads with gradient checkpointing."
-            )
-
-    def test_can_init_all_missing_weights(self):
-        """Ensure that all weights are correctly taken into account in `_init_weights`"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-
-        # This is used to get the addition year of the model
-        filename = inspect.getfile(config.__class__)
-        # No easy way to get model addition date -> check copyright year on top of file
-        with open(filename) as file:
-            source_code = file.read()
-        addition_year = 0  # if we cannot find it, set it to 0 (i.e. oldest)
-        if match_object := re.search(r"^# Copyright (\d{4})", source_code, re.MULTILINE | re.IGNORECASE):
-            addition_year = int(match_object.group(1))
-        # For now, skip everything older than 2023 and "important models" (too many models to patch otherwise)
-        # TODO: relax this as we patch more and more models
-        if addition_year < 2023:
-            self.skipTest(reason="Not a prioritized model for now.")
-
-        for model_class in self.all_model_classes:
-            # This context manager makes sure that we get the same results deterministically for random new weights
-            with seeded_weight_init():
-                # First, initialize the model from __init__ -> this ensure everything is correctly initialized, even if
-                # _init_weights() does not take all weights into account correctly
-                model_from_init = model_class(copy.deepcopy(config))
-                # Here, passing an empty state dict will force all weights to be moved from meta to cpu, then be initialized
-                # by _init_weights()
-                model_from_pretrained = model_class.from_pretrained(None, config=copy.deepcopy(config), state_dict={})
-
-            # First, check if any parameters/buffers are still on meta -> this is usually an issue with tied weights
-            params_on_meta = []
-            for k, v in model_from_pretrained.named_parameters():
-                if v.device.type == "meta":
-                    params_on_meta.append(k)
-            for k, v in model_from_pretrained.named_buffers():
-                if v.device.type == "meta":
-                    params_on_meta.append(k)
-
-            self.assertTrue(
-                len(params_on_meta) == 0,
-                f"The following keys are still on the meta device, it probably comes from an issue in the tied weights or buffers:\n{params_on_meta}",
-            )
-
-            from_pretrained_state_dict = model_from_pretrained.state_dict()
-            from_init_state_dict = model_from_init.state_dict()
-            self.assertEqual(
-                sorted(from_pretrained_state_dict.keys()),
-                sorted(from_init_state_dict.keys()),
-                "The keys from each model should be the exact same",
-            )
-
-            # Everything must be exactly the same as we set the same seed for each init
-            different_weights = set()
-            for k1, v1 in from_init_state_dict.items():
-                # In case using torch.nn.utils.parametrizations on a module, we should skip the resulting keys
-                if re.search(r"\.parametrizations\..*?\.original[01]", k1):
-                    continue
-                v2 = from_pretrained_state_dict[k1]
-                # Since we added the seed, they should be exactly the same (i.e. using allclose maybe be wrong due
-                # to very low std in init function)
-                if not (v1 == v2).all():
-                    different_weights.add(k1)
-
-            # Find the parent structure of the weights/buffers that are different for explicit error messages
-            unique_bad_module_traceback = set()
-            for weight in different_weights.copy():
-                weight_name, immediate_parent_class, pretrained_parent_class = find_parent_traceback(
-                    weight, model_from_init
-                )
-
-                # We cannot control timm model weights initialization, so skip in this case
-                if (pretrained_parent_class == "TimmWrapperPreTrainedModel" and "timm_model." in weight) or (
-                    pretrained_parent_class == "TimmBackbone" and "_backbone." in weight
-                ):
-                    different_weights.discard(weight)
-                    continue
-
-                # Add it to the traceback
-                traceback = (
-                    f"`{weight_name}` in module `{immediate_parent_class}` called from `{pretrained_parent_class}`\n"
-                )
-                unique_bad_module_traceback.add(traceback)
-
-            self.assertTrue(
-                len(different_weights) == 0,
-                f"The following weights are not properly handled in `_init_weights()` (the model should be able to reinitialize "
-                f"them correctly if the model is on meta device)::\n{unique_bad_module_traceback}",
-            )
-
-    def test_init_weights_can_init_buffers(self):
-        """Ensure that all buffers (persistent and non-persistent) are correctly taken into account in `_init_weights`"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-
-        # Usually, buffers are not initialized randomly (it's kind of the point of having a Buffer instead of a Parameter...)
-        # However, some PositionalEmbedding modules have a `positional_embedding` buffer, initialized randomly with normal
-        # distribution and std `config.scale` - set it at 0 here to avoid randomness
-        if hasattr(config, "scale"):
-            config.scale = 0
-        for sub_key in config.sub_configs:
-            subconfig = getattr(config, sub_key)
-            if hasattr(subconfig, "scale"):
-                subconfig.scale = 0
-
-        for model_class in self.all_model_classes:
-            # First, initialize the model directly with `__init__`, with the context manager making sure that we do
-            # not run `initialiaze_weights()`, i.e. buffers are the same as in the modules's `__init__` initial definition
-            with skip_weight_init():
-                model_from_init = model_class(copy.deepcopy(config))
-            # Second, initialize the model fully on meta device, then move everything to cpu and run `init_weights`
-            with torch.device("meta"):
-                model_from_meta_init = model_class(copy.deepcopy(config))
-            # move everything randomly to cpu
-            model_from_meta_init.to_empty(device="cpu")
-            # Now, run all the inits
-            model_from_meta_init.init_weights()
-
-            buffers_from_init = dict(model_from_init.named_buffers())
-            buffers_from_meta_init = dict(model_from_meta_init.named_buffers())
-
-            self.assertEqual(
-                sorted(buffers_from_init.keys()),
-                sorted(buffers_from_meta_init.keys()),
-                "The name of the buffers from each model should be the exact same",
-            )
-
-            # Buffers are not random usually, so everything must match exactly
-            different_buffers = set()
-            for k1, v1 in buffers_from_init.items():
-                v2 = buffers_from_meta_init[k1]
-                if not (v1 == v2).all():
-                    different_buffers.add(k1)
-
-            # Find the parent structure of the buffers that are different for explicit error messages
-            unique_bad_module_traceback = set()
-            for buffer in different_buffers.copy():
-                buf_name, immediate_parent_class, pretrained_parent_class = find_parent_traceback(
-                    buffer, model_from_init
-                )
-                # Add it to the traceback
-                traceback = (
-                    f"`{buf_name}` in module `{immediate_parent_class}` called from `{pretrained_parent_class}`\n"
-                )
-                unique_bad_module_traceback.add(traceback)
-
-            unique_bad_module_traceback = "".join(unique_bad_module_traceback)
-            self.assertTrue(
-                len(different_buffers) == 0,
-                f"The following buffers are not properly handled in `_init_weights()` (the model should be able to reinitialize "
-                f"them correctly if the model is on meta device):\n{unique_bad_module_traceback}",
             )
 
     def test_all_tensors_are_parameter_or_buffer(self) -> None:
@@ -1385,55 +946,6 @@ class ModelTesterMixin:
                     ) from e
                 else:
                     raise e
-
-    def test_torch_save_load(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        if config.__class__ not in MODEL_MAPPING:
-            self.skipTest(reason=f"{config.__class__.__name__} not in MODEL_MAPPING")
-
-        base_class = MODEL_MAPPING[config.__class__]
-
-        if isinstance(base_class, tuple):
-            base_class = base_class[0]
-
-        for model_class in self.all_model_classes:
-            if model_class == base_class:
-                continue
-
-            # make a copy of model class to not break future tests
-            # from https://stackoverflow.com/questions/9541025/how-to-copy-a-python-class
-            class CopyClass(base_class):
-                pass
-
-            base_class_copy = CopyClass
-
-            # make sure that all keys are expected for test
-            base_class_copy._keys_to_ignore_on_load_missing = []
-
-            # make init deterministic, but make sure that
-            # non-initialized weights throw errors nevertheless
-            base_class_copy._init_weights = _mock_init_weights
-            base_class_copy.init_weights = _mock_all_init_weights
-
-            model = model_class(copy.deepcopy(config))
-            state_dict = model.state_dict()
-
-            def check_equal(loaded):
-                for key in state_dict:
-                    max_diff = torch.max(
-                        state_dict()[key] ^ loaded[key]
-                        if isinstance(state_dict[key], torch.BoolTensor)
-                        else torch.abs(state_dict[key] - loaded[key])
-                    ).item()
-                    self.assertLessEqual(max_diff, 1e-6, msg=f"{key} not identical")
-
-            # check that certain keys didn't get saved with the model
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                pt_checkpoint_path = os.path.join(tmpdirname, "pytorch_model.bin")
-                torch.save(state_dict, pt_checkpoint_path, _use_new_zipfile_serialization=True)
-                check_equal(load_state_dict(pt_checkpoint_path))
-                torch.save(state_dict, pt_checkpoint_path, _use_new_zipfile_serialization=False)
-                check_equal(load_state_dict(pt_checkpoint_path))
 
     def test_determinism(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -1574,7 +1086,6 @@ class ModelTesterMixin:
             "tie_word_embeddings",
         ]
         config, batched_input = self.model_tester.prepare_config_and_inputs_for_common()
-        batch_size = self.model_tester.batch_size
 
         config_dict = config.to_diff_dict()
         for common_config_property in common_config_properties:
@@ -1601,17 +1112,8 @@ class ModelTesterMixin:
                 continue
 
             model = model_class(copy.deepcopy(config)).to(torch_device).eval()
-            single_batch_input = {}
-            for key, value in batched_input.items():
-                if isinstance(value, torch.Tensor) and value.shape[0] % batch_size == 0:
-                    # e.g. musicgen has inputs of size (bs*codebooks). in most cases value.shape[0] == batch_size
-                    single_batch_shape = value.shape[0] // batch_size
-                    single_batch_input[key] = value[:single_batch_shape]
-                else:
-                    single_batch_input[key] = value
-
             with torch.no_grad():
-                model(**single_batch_input)
+                model(**batched_input)
 
     def check_training_gradient_checkpointing(self, gradient_checkpointing_kwargs=None):
         if not self.model_tester.is_training:
@@ -1652,7 +1154,8 @@ class ModelTesterMixin:
                 model.to(torch_device)
                 model.train()
 
-                # unfreeze additional layers
+                # unfreeze additional layers, except those the model freezes on purpose
+                intentionally_frozen = {n for n, p in model.named_parameters() if not p.requires_grad}
                 for p in model.parameters():
                     p.requires_grad_(True)
 
@@ -1664,20 +1167,34 @@ class ModelTesterMixin:
                 loss = model(**inputs).loss
                 loss.backward()
                 grad_expected_params = [(n, p) for n, p in model.named_parameters() if p.grad is not None]
-                non_zero_grads_normal = {n for n, p in grad_expected_params if p.grad.abs().sum() > 0}
+                normal_grad_sums = {n: p.grad.abs().sum().item() for n, p in grad_expected_params}
+                non_zero_grads_normal = {n for n, s in normal_grad_sums.items() if s > 0}
 
                 # reset all gradients to zero for the comparison with the gradient checkpointing run
                 optimizer.zero_grad()
 
                 # now enable gradient checkpointing and compare the gradients
-                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gradient_checkpointing_kwargs)
+                model.activation_checkpointing_enable(activation_checkpointing_kwargs=gradient_checkpointing_kwargs)
 
                 checkpointing_layer = next(m for m in model.modules() if isinstance(m, GradientCheckpointingLayer))
+                # record whether gradients are on at each call of the layer: only those calls are checkpointed (HrmText
+                # runs some of its layers under `torch.no_grad()`)
+                grad_enabled_calls = []
+                checkpointing_layer.register_forward_pre_hook(
+                    lambda *_: grad_enabled_calls.append(torch.is_grad_enabled())
+                )
+                # count the runs of the forward that the layer hands to the checkpoint function
+                checkpoint_func = checkpointing_layer._gradient_checkpointing_func
+                forward_mock = unittest.mock.Mock()
+
+                def checkpoint_with_forward_mock(forward, *args):
+                    forward_mock.side_effect = forward
+                    return checkpoint_func(forward_mock, *args)
 
                 optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
                 with unittest.mock.patch.object(
-                    checkpointing_layer, "forward", wraps=checkpointing_layer.forward
-                ) as forward_mock:
+                    checkpointing_layer, "_gradient_checkpointing_func", side_effect=checkpoint_with_forward_mock
+                ) as checkpoint_mock:
                     set_seed(42)
                     loss = model(**inputs).loss
                     loss.backward()
@@ -1686,14 +1203,42 @@ class ModelTesterMixin:
                     # test that gradient checkpointing is active as it would call the gradient checkpointing layer's
                     # forward more than once.
                     self.assertGreater(forward_mock.call_count, 1)
+                    self.assertEqual(sum(grad_enabled_calls), checkpoint_mock.call_count)
 
                 # check that all the parameters that had non-zero gradients before, have non-zero grads with gradient
                 # checkpointing. divergence indicates a different forward-pass environment that needs special handling.
-                non_zero_grads_gradcp = {n for n, p in grad_expected_params if p.grad.abs().sum() > 0}
-                self.assertEqual(non_zero_grads_gradcp, non_zero_grads_normal)
+                gradcp_grad_sums = {n: p.grad.abs().sum().item() for n, p in grad_expected_params}
+                non_zero_grads_gradcp = {n for n, s in gradcp_grad_sums.items() if s > 0}
+
+                if non_zero_grads_gradcp != non_zero_grads_normal:
+                    only_in_normal = non_zero_grads_normal - non_zero_grads_gradcp
+                    only_in_gradcp = non_zero_grads_gradcp - non_zero_grads_normal
+
+                    # Observed flakiness (see #48332): a parameter's gradient is exactly 0.0 in one
+                    # run and a tiny value (≤1e-6, orders of magnitude below real gradients) in the
+                    # other. Either side can be the near-zero one. Treat such pairs as not a mismatch.
+                    _fp_noise = 1e-6
+                    only_in_normal = {
+                        n
+                        for n in only_in_normal
+                        if not (gradcp_grad_sums[n] == 0.0 and normal_grad_sums[n] <= _fp_noise)
+                    }
+                    only_in_gradcp = {
+                        n
+                        for n in only_in_gradcp
+                        if not (normal_grad_sums[n] == 0.0 and gradcp_grad_sums[n] <= _fp_noise)
+                    }
+                    self.assertEqual(
+                        # set union
+                        only_in_gradcp | only_in_normal,
+                        set(),
+                        f"non_zero_grads mismatch after filtering fp noise: only_in_normal={only_in_normal}, only_in_gradcp={only_in_gradcp}",
+                    )
 
                 if self.test_all_params_have_gradient:
                     for k, v in model.named_parameters():
+                        if k in intentionally_frozen:
+                            continue
                         if v.requires_grad and v.grad is None:
                             if "expert" in k:
                                 print(
@@ -1704,6 +1249,229 @@ class ModelTesterMixin:
                                     self.assertTrue(
                                         v.grad is not None, f"{k} in {model_class.__name__} has no gradient!"
                                     )
+
+    def test_encoder_decoder_loss_no_double_shift(self):
+        """
+        Encoder-decoder LM heads are fed right-shifted ``decoder_input_ids``, so their logits are already
+        position-aligned with the targets: the training loss must be the cross-entropy against ``labels``
+        directly. If it shifts a second time (e.g. by routing through ``ForCausalLMLoss`` without passing
+        ``shift_labels``) the model trains against ``labels[..., 1:]`` -- an off-by-one in the loss.
+
+        The right-shifted ``decoder_input_ids`` are built and supplied here, so every model is driven the same
+        way regardless of how its own ``forward`` would have derived them.
+
+        The oracle compares the *gradient* of the reported loss w.r.t. ``output.logits`` against the gradients
+        of the aligned and of the shifted cross-entropy. Gradients carry the target positions, so they stay
+        decisive even where the two loss values coincide numerically -- which happens whenever a tester's
+        initialization makes the logits near-uniform (the T5-family testers set ``initializer_factor=0.002``).
+
+        Scope: encoder-decoder models built on ``ModelTesterMixin`` whose ``forward`` owns the loss. The
+        ``EncoderDecoderModel`` / ``VisionEncoderDecoderModel`` / ``SpeechEncoderDecoderModel`` wrappers are
+        covered by separate ``EncoderDecoderMixin`` test suites; those wrapper models' ``forward`` already
+        computes an aligned cross-entropy independently of the decoder, so they cannot hit this path.
+        """
+        # Class-based applicability gate first: this oracle needs a sequence-to-sequence LM head with one logit
+        # vector per label token. Decide from `all_model_classes` alone -- some testers have no `get_config`, so
+        # the config is not touched until after this gate.
+        seq2seq_lm_names = [
+            *get_values(MODEL_FOR_SEQ_TO_SEQ_CAUSAL_LM_MAPPING_NAMES),
+            *get_values(MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING_NAMES),
+            *get_values(MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES),
+        ]
+        seq2seq_lm_classes = [c for c in self.all_model_classes if c.__name__ in seq2seq_lm_names]
+        if not seq2seq_lm_classes:
+            self.skipTest(reason="No sequence-to-sequence language modeling head to check")
+
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        if not config.is_encoder_decoder:
+            self.skipTest(reason="Model is not an encoder-decoder")
+
+        vocab_size = config.get_text_config(decoder=True).vocab_size
+        # Targets are >= 2 tokens long so that `labels[..., 1:]` is non-empty and the two oracles differ.
+        tester_decoder_input_ids = inputs_dict.get("decoder_input_ids")
+        seq_len = (
+            tester_decoder_input_ids.shape[-1]
+            if isinstance(tester_decoder_input_ids, torch.Tensor)
+            else getattr(self.model_tester, "decoder_seq_length", getattr(self.model_tester, "seq_length", 2)) or 2
+        )
+        seq_len = max(2, seq_len)
+        set_seed(42)
+        labels = torch.randint(3, vocab_size, (self.model_tester.batch_size, seq_len), device=torch_device)
+
+        for model_class in seq2seq_lm_classes:
+            with self.subTest(model_class.__name__):
+                # Deep-copy per class so nothing below mutates the shared config across iterations.
+                model_config = copy.deepcopy(config)
+                model_config.use_cache = False
+                model_config.return_dict = True
+                text_config = model_config.get_text_config(decoder=True)
+                pad_fallback = getattr(self.model_tester, "pad_token_id", None) or 0
+                for cfg in (model_config, text_config):
+                    if getattr(cfg, "pad_token_id", None) is None:
+                        # A pad id is still read while building decoder masks, and some models take it from the
+                        # top config while others take it from the decoder text config.
+                        cfg.pad_token_id = pad_fallback
+
+                # The first decoder token moves the logits but cannot change which cross-entropy the reported
+                # loss matches, so any in-vocabulary id will do. Use the model's own start id when the tester
+                # sets one and 0 otherwise, since several testers leave `decoder_start_token_id` unset. The
+                # range check is defensive: it keeps an id past the tester's vocabulary from failing in an
+                # embedding lookup before the alignment assertions run.
+                start_token_id = getattr(model_config, "decoder_start_token_id", None)
+                if not isinstance(start_token_id, int) or not 0 <= start_token_id < vocab_size:
+                    start_token_id = 0
+                decoder_input_ids = labels.roll(shifts=1, dims=1)
+                decoder_input_ids[:, 0] = start_token_id
+
+                inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=False)
+                # Replace the tester's decoder inputs with targets the model cannot have derived differently:
+                # `decoder_input_ids` is `labels` right-shifted, so the logits are aligned with `labels`.
+                inputs.pop("decoder_attention_mask", None)
+                inputs["decoder_input_ids"] = decoder_input_ids
+                inputs["labels"] = labels
+
+                model = model_class(model_config).to(torch_device).eval()
+                # No `torch.no_grad()`: the oracle below differentiates the reported loss w.r.t. the logits.
+                output = model(**inputs)
+
+                logits = output.logits
+                vocab = logits.shape[-1]
+                float_logits = logits.float()
+                aligned = nn.functional.cross_entropy(float_logits.reshape(-1, vocab), labels.reshape(-1))
+                double_shifted = nn.functional.cross_entropy(
+                    float_logits[:, :-1, :].reshape(-1, vocab), labels[:, 1:].reshape(-1)
+                )
+                # The three gradients are taken from graphs that share nodes, so keep the graph alive until the
+                # last one. `allow_unused` turns "the loss does not depend on `output.logits`" into a readable
+                # failure instead of an autograd error.
+                grad_reported = torch.autograd.grad(output.loss, logits, retain_graph=True, allow_unused=True)[0]
+                self.assertIsNotNone(
+                    grad_reported,
+                    msg=f"{model_class.__name__}: the reported loss is not a function of `output.logits`",
+                )
+                grad_aligned = torch.autograd.grad(aligned, logits, retain_graph=True)[0]
+                grad_shifted = torch.autograd.grad(double_shifted, logits)[0]
+                # Guard the oracle: if both targets produce the same gradient the assertions below are vacuous.
+                self.assertFalse(
+                    torch.allclose(grad_aligned, grad_shifted),
+                    msg=(
+                        f"{model_class.__name__}: the aligned and shifted gradients are indistinguishable "
+                        f"(vacuous oracle)"
+                    ),
+                )
+                self.assertTrue(
+                    torch.allclose(grad_reported, grad_aligned),
+                    msg=f"{model_class.__name__}: training loss is not the cross-entropy against `labels`",
+                )
+                self.assertFalse(
+                    torch.allclose(grad_reported, grad_shifted),
+                    msg=(
+                        f"{model_class.__name__}: training loss is the cross-entropy against `labels[..., 1:]`. "
+                        f"`decoder_input_ids` are already right-shifted, so the loss must not shift `labels` again."
+                    ),
+                )
+
+    def _logits_scored_by_loss(self, model, logits):
+        return _logits_scored_by_loss(model, logits)
+
+    def test_causal_lm_loss_honors_shift_labels(self):
+        """
+        Decoder-only LM heads shift ``labels`` by one internally to align them with the logits. Sequence and
+        context parallel training (accelerate CP, Ulysses SP, DeepSpeed ALST) cannot rely on that: the shift has
+        to happen on the full sequence, before it is sharded, so the trainer hands the model the already-aligned
+        targets as ``shift_labels`` and the model must train against those. A model that drops ``shift_labels`` --
+        by not forwarding ``**kwargs`` to ``self.loss_function``, or by shifting ``labels`` by hand -- silently
+        trains every shard against the wrong targets, and the last token of each shard gets no target at all.
+
+        The oracle is differential, so it assumes nothing about how a given head builds its loss: with
+        ``shift_labels`` supplied, the reported loss has to move when ``shift_labels`` changes and has to stay put
+        when only ``labels`` changes.
+        """
+        decoder_lm_names = [
+            *get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES),
+            *get_values(MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES),
+        ]
+        decoder_lm_classes = [
+            c
+            for c in self.all_model_classes
+            if c.__name__ in decoder_lm_names
+            and c.__name__ not in UNSHIFTED_LM_HEADS
+            and "labels" in inspect.signature(c.forward).parameters
+        ]
+        if not decoder_lm_classes:
+            self.skipTest(reason="No decoder-only language modeling head to check")
+
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        if config.is_encoder_decoder:
+            self.skipTest(reason="Encoder-decoder logits are already aligned with the targets, nothing to shift")
+
+        for model_class in decoder_lm_classes:
+            with self.subTest(model_class.__name__):
+                model_config = copy.deepcopy(config)
+                model_config.use_cache = False
+                model_config.return_dict = True
+                # Heads that damp their logits (Cohere scales them by `logit_scale`) report a loss that moves by
+                # a few 1e-5 when the targets change, so seed the init to keep that margin the same on every run.
+                set_seed(42)
+                model = model_class(model_config).to(torch_device).eval()
+
+                set_seed(42)
+                with torch.no_grad():
+                    probe_logits = getattr(model(**self._prepare_for_class(inputs_dict, model_class)), "logits", None)
+
+                # `_prepare_for_class` builds targets only for the heads it knows about; read the shape off the
+                # logits for the others.
+                target_shape = self._prepare_for_class(inputs_dict, model_class, return_labels=True).get("labels")
+                if isinstance(target_shape, torch.Tensor):
+                    target_shape = target_shape.shape
+                else:
+                    if not isinstance(probe_logits, torch.Tensor) or probe_logits.ndim != 3:
+                        self.skipTest(reason="Tester does not build targets for this head")
+                    target_shape = probe_logits.shape[:2]
+
+                def targets(seed):
+                    # Vary the target id from one position to the next, so that changing the targets moves the
+                    # reported loss. Ids 0 and 1 are in range for every vocabulary.
+                    generator = torch.Generator().manual_seed(seed)
+                    return torch.randint(2, target_shape, generator=generator, dtype=torch.long).to(torch_device)
+
+                def reported_loss(labels, shift_labels, model_class=model_class, model=model):
+                    inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
+                    inputs["labels"] = labels
+                    inputs["shift_labels"] = shift_labels
+                    # Some heads run a stochastic front end (audio tokenizers sample); reseed so that the three
+                    # forward passes below differ only in the targets they are given.
+                    set_seed(42)
+                    with torch.no_grad():
+                        return model(**inputs).loss
+
+                labels = targets(0)
+                # Two random `shift_labels` can leave the loss bit-identical: on nearly flat logits, the per-token
+                # changes cancel out in the mean (see #50533). The least likely tokens raise every per-token loss
+                # above the most likely ones, so the mean has to move.
+                scored_logits = self._logits_scored_by_loss(model, probe_logits)
+                most_likely, least_likely = scored_logits.argmax(dim=-1), scored_logits.argmin(dim=-1)
+
+                baseline = reported_loss(labels, most_likely)
+                self.assertIsNotNone(
+                    baseline, msg=f"{model_class.__name__}: no loss is returned when targets are passed"
+                )
+                self.assertFalse(
+                    torch.equal(baseline, reported_loss(labels, least_likely)),
+                    msg=(
+                        f"{model_class.__name__}: the training loss does not depend on `shift_labels`. Pre-shifted "
+                        f"targets are the only correct ones under sequence/context parallelism, so the loss must "
+                        f"be taken against them."
+                    ),
+                )
+                self.assertTrue(
+                    torch.equal(baseline, reported_loss(targets(1), most_likely)),
+                    msg=(
+                        f"{model_class.__name__}: the training loss still depends on `labels` although "
+                        f"`shift_labels` was passed. `shift_labels` holds the targets already aligned with the "
+                        f"logits and must fully replace `labels` in the loss."
+                    ),
+                )
 
     def test_training(self):
         if not self.model_tester.is_training:
@@ -1723,6 +1491,7 @@ class ModelTesterMixin:
             model.to(torch_device)
             model.train()
             inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
+            inputs = {k: v.to(torch_device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
             loss = model(**inputs).loss
             loss.backward()
 
@@ -1738,6 +1507,20 @@ class ModelTesterMixin:
     def test_training_gradient_checkpointing_use_reentrant_true(self):
         # Scenario - 3 with `use_reentrant=True` (old default behaviour, not recommended)
         self.check_training_gradient_checkpointing(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    def _set_subconfig_attributes(self, config, attribute_name, value):
+        """Helper function to recursively set a config attr to a given value"""
+        for k in config.sub_configs:
+            if (
+                self._is_composite
+                and attribute_name == "output_attentions"
+                and k == "vision_config"
+                and "Timm" in getattr(config, k).__class__.__name__
+            ):  # skip because it's not needed and causes errors e.g with Timm
+                continue
+            if getattr(config, k) is not None:
+                setattr(getattr(config, k), attribute_name, value)
+                self._set_subconfig_attributes(getattr(config, k), attribute_name, value)
 
     def test_attention_outputs(self):
         if not self.has_attentions:
@@ -1773,14 +1556,7 @@ class ModelTesterMixin:
             # check that output_attentions also work using config
             del inputs_dict["output_attentions"]
             config.output_attentions = True
-            for k in config.sub_configs:
-                if (
-                    self._is_composite and k == "vision_config"
-                ):  # skip because it's not needed and causes errors e.g with Timm
-                    continue
-                if getattr(config, k) is not None:
-                    getattr(config, k).output_attentions = True
-
+            self._set_subconfig_attributes(config, "output_attentions", True)
             model = model_class(config)
             model.to(torch_device)
             model.eval()
@@ -1813,8 +1589,8 @@ class ModelTesterMixin:
                     *get_values(MODEL_FOR_DOCUMENT_QUESTION_ANSWERING_MAPPING_NAMES),
                 ]:
                     correct_outlen += 1  # start_logits and end_logits instead of only 1 output
-                if "past_key_values" in outputs:
-                    correct_outlen += 1  # past_key_values have been returned
+                if "cache" in outputs:
+                    correct_outlen += 1  # cache have been returned
 
                 self.assertEqual(out_len, correct_outlen)
 
@@ -1921,28 +1697,67 @@ class ModelTesterMixin:
             # check that output_hidden_states also work using config
             del inputs_dict["output_hidden_states"]
             config.output_hidden_states = True
-            for k in config.sub_configs:
-                if getattr(config, k) is not None:
-                    getattr(config, k).output_hidden_states = True
-
+            self._set_subconfig_attributes(config, "output_hidden_states", True)
             check_hidden_states_output(inputs_dict, config, model_class)
+
+    def test_multimodal_outputs_are_returned(self):
+        """
+        Tests that we can return multimodal encoded outputs from a VLM.
+        """
+
+        def check_multimodal_output(inputs_dict, config, model_class):
+            # force eager attention to support output attentions
+            model = model_class(copy.deepcopy(config))
+            model.set_attn_implementation("eager")
+            model.to(torch_device)
+            model.eval()
+
+            with torch.no_grad():
+                outputs = model(**self._prepare_for_class(inputs_dict, model_class))
+
+            for modality in model.input_modalities:
+                # FIXME: if input dict has no value for given modality, the `modality_outputs`
+                # will be `None`. Checking the dataclass has such field is enough for now
+                if modality not in ["text"] and hasattr(model, f"get_{modality}_features"):
+                    self.assertTrue(hasattr(outputs, f"{modality}_outputs"))
+
+        if not self.has_attentions:
+            self.skipTest(reason="Model does not output attentions")
+
+        for model_class in self.all_generative_model_classes:
+            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            config.return_dict = True
+
+            # DO NOT modify this list and fix your model or override if needed!
+            if any(
+                config.model_type == old_model
+                for old_model in ["blip-2", "instructblip", "instructblipvideo", "imagegpt", "phi4_multimodal", "git"]
+            ):
+                self.skipTest(reason="Model is too old to fix")
+
+            # Skip if model is not generative multimodal
+            if not config.sub_configs_defaults:
+                self.skipTest(reason="Model is not multimodal")
+
+            # No standard model output for seq2seq VLMs yet as they aren't popular
+            if config.is_encoder_decoder or config.get_text_config(decoder=True).is_encoder_decoder:
+                self.skipTest(reason="Model is encoder-decoder for which we don't have standards enforced")
+
+            inputs_dict["output_hidden_states"] = True
+            inputs_dict["output_attentions"] = True
+            check_multimodal_output(inputs_dict, config, model_class)
+
+            self._set_subconfig_attributes(config, "output_hidden_states", True)
+            self._set_subconfig_attributes(config, "output_attentions", True)
+            check_multimodal_output(inputs_dict, config, model_class)
 
     def test_retain_grad_hidden_states_attentions(self):
         config, inputs_dict = self._prepare_config_and_inputs_for_retain_grad_hidden_states_attentions()
-        for k in config.sub_configs:
-            if getattr(config, k) is not None:
-                getattr(config, k).output_hidden_states = True
+        self._set_subconfig_attributes(config, "output_hidden_states", True)
 
         config.output_hidden_states = True
         config.output_attentions = self.has_attentions
-
-        for k in config.sub_configs:
-            if (
-                self._is_composite and k == "vision_config"
-            ):  # skip because it's not needed and causes errors e.g with Timm
-                continue
-            if getattr(config, k) is not None:
-                getattr(config, k).output_attentions = self.has_attentions
+        self._set_subconfig_attributes(config, "output_attentions", self.has_attentions)
 
         # force eager attention to support output attentions
         if self.has_attentions:
@@ -2118,8 +1933,9 @@ class ModelTesterMixin:
         for model_class in self.all_model_classes:
             config = copy.deepcopy(original_config)
             if is_deepspeed_zero3_enabled():
-                with deepspeed.zero.Init():
-                    model = model_class(config)
+                # `_from_config` properly handles the ZeRO-3 init, i.e. it defers the weight initialization until
+                # the params can be gathered (they are empty shards during `__init__`)
+                model = model_class._from_config(config)
             else:
                 model = model_class(config)
                 model.to(torch_device)
@@ -2156,7 +1972,10 @@ class ModelTesterMixin:
 
             # Check that the model can still do a forward pass successfully (every parameter should be resized)
             if not is_deepspeed_zero3_enabled():
-                # A distriputed launcher is needed for the forward pass when deepspeed is enabled
+                # Input ids should be expanded to the new maximum size of the vocabulary
+                inputs_dict["input_ids"][:, -2] = new_model_vocab_size - 1
+
+                # A distributed launcher is needed for the forward pass when deepspeed is enabled
                 model_inputs = self._prepare_for_class(inputs_dict, model_class)
                 model(**model_inputs)
 
@@ -2171,11 +1990,11 @@ class ModelTesterMixin:
             # Input ids should be clamped to the maximum size of the vocabulary
             inputs_dict["input_ids"].clamp_(max=model_vocab_size - 15 - 1)
 
-            # make sure that decoder_input_ids are resized as well
+            # adapt other vocab-based inputs accordingly
             if not is_deepspeed_zero3_enabled():
-                # A distriputed launcher is needed for the forward pass when deepspeed is enabled
-                if "decoder_input_ids" in inputs_dict:
-                    inputs_dict["decoder_input_ids"].clamp_(max=model_vocab_size - 15 - 1)
+                for key in ["decoder_input_ids"]:
+                    if key in inputs_dict:
+                        inputs_dict[key].clamp_(max=model_vocab_size - 15 - 1)
                 model_inputs = self._prepare_for_class(inputs_dict, model_class)
                 model(**model_inputs)
 
@@ -2192,8 +2011,7 @@ class ModelTesterMixin:
             # Copy again. config changed with embedding resizing (`vocab_size` changed)
             config = copy.deepcopy(original_config)
             if is_deepspeed_zero3_enabled():
-                with deepspeed.zero.Init():
-                    model = model_class(config)
+                model = model_class._from_config(config)
             else:
                 model = model_class(config)
                 model.to(torch_device)
@@ -2232,8 +2050,7 @@ class ModelTesterMixin:
             config.vocab_size = 4
             config.pad_token_id = 3
             if is_deepspeed_zero3_enabled():
-                with deepspeed.zero.Init():
-                    model = model_class(config)
+                model = model_class._from_config(config)
             else:
                 model = model_class(config)
                 model.to(torch_device)
@@ -2266,6 +2083,7 @@ class ModelTesterMixin:
     @require_torch_accelerator
     def test_resize_tokens_embeddings_with_deepspeed(self):
         ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
             "zero_optimization": {
                 "stage": 3,
                 "offload_param": {"device": "cpu", "pin_memory": True},
@@ -2278,6 +2096,7 @@ class ModelTesterMixin:
     @require_torch_multi_accelerator
     def test_resize_tokens_embeddings_with_deepspeed_multi_gpu(self):
         ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
             "zero_optimization": {
                 "stage": 3,
             },
@@ -2307,8 +2126,7 @@ class ModelTesterMixin:
             with self.subTest(model_class):
                 config = copy.deepcopy(original_config)
                 if is_deepspeed_zero3_enabled():
-                    with deepspeed.zero.Init():
-                        model = model_class(config)
+                    model = model_class._from_config(config)
                 else:
                     model = model_class(config).to(torch_device)
                 model.eval()
@@ -2380,6 +2198,7 @@ class ModelTesterMixin:
     @require_torch_accelerator
     def test_resize_embeddings_untied_with_deepspeed(self):
         ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
             "zero_optimization": {
                 "stage": 3,
                 "offload_param": {"device": "cpu", "pin_memory": True},
@@ -2392,248 +2211,13 @@ class ModelTesterMixin:
     @require_torch_multi_accelerator
     def test_resize_embeddings_untied_with_deepspeed_multi_gpu(self):
         ds_config = {
+            "train_micro_batch_size_per_gpu": 1,
             "zero_optimization": {
                 "stage": 3,
             },
         }
         with _deepspeed_zero3(ds_config):
             self.test_resize_embeddings_untied()
-
-    def test_model_get_set_embeddings(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        for model_class in self.all_model_classes:
-            model = model_class(copy.deepcopy(config))
-            self.assertIsInstance(model.get_input_embeddings(), nn.Embedding)
-
-            new_input_embedding_layer = nn.Embedding(10, 10)
-            model.set_input_embeddings(new_input_embedding_layer)
-            self.assertEqual(model.get_input_embeddings(), new_input_embedding_layer)
-
-            x = model.get_output_embeddings()
-            self.assertTrue(x is None or isinstance(x, nn.Linear))
-
-    def test_model_main_input_name(self):
-        for model_class in self.all_model_classes:
-            model_signature = inspect.signature(getattr(model_class, "forward"))
-            # The main input is the name of the argument after `self`
-            observed_main_input_name = list(model_signature.parameters.keys())[1]
-            self.assertEqual(model_class.main_input_name, observed_main_input_name)
-
-    def test_model_base_model_prefix(self):
-        """
-        Normally a generative model is a base model + lm_head on top. If this test
-        fails for new model, probably the model has incorrect `base_model_prefix` or
-        the you are re-defining base blocks for a generative model.
-        There are some models which might not fit this assumption, if the model
-        has a special architecture. Feel free to skip the test in that case with
-        a reason in description.
-        """
-        for model_class in self.all_generative_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-            model = model_class(config)
-            self.assertTrue(model.base_model is not model)
-
-    def test_correct_missing_keys(self):
-        if not self.test_missing_keys:
-            self.skipTest(reason="test_missing_keys is set to `False`")
-
-        for model_class in self.all_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-            model = model_class(config)
-            base_model_prefix = model.base_model_prefix
-
-            if hasattr(model, base_model_prefix):
-                extra_params = {k: v for k, v in model.named_parameters() if not k.startswith(base_model_prefix)}
-                extra_params.update({k: v for k, v in model.named_buffers() if not k.startswith(base_model_prefix)})
-                # Some models define this as None
-                if model._keys_to_ignore_on_load_missing:
-                    for key in model._keys_to_ignore_on_load_missing:
-                        extra_params.pop(key, None)
-
-                if not extra_params:
-                    # In that case, we *are* on a head model, but every single key is not actual parameters
-                    continue
-
-                with tempfile.TemporaryDirectory() as temp_dir_name:
-                    model.base_model.save_pretrained(temp_dir_name)
-                    model, loading_info = model_class.from_pretrained(temp_dir_name, output_loading_info=True)
-                    self.assertGreater(len(loading_info["missing_keys"]), 0, model.__class__.__name__)
-
-    def test_can_use_safetensors(self):
-        for model_class in self.all_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-            model_tied = model_class(config)
-            with tempfile.TemporaryDirectory() as d:
-                try:
-                    model_tied.save_pretrained(d)
-                except Exception as e:
-                    raise Exception(f"Class {model_class.__name__} cannot be saved using safetensors: {e}")
-                with self.subTest(model_class):
-                    model_reloaded, infos = model_class.from_pretrained(d, output_loading_info=True)
-                    # Checking the state dicts are correct
-                    reloaded_state = model_reloaded.state_dict()
-                    for k, v in model_tied.state_dict().items():
-                        with self.subTest(f"{model_class.__name__}.{k}"):
-                            torch.testing.assert_close(
-                                v,
-                                reloaded_state[k],
-                                msg=lambda x: f"{model_class.__name__}: Tensor {k}: {x}.\n{v}\nvs\n{reloaded_state[k]}\n"
-                                "This probably means that it was not set with the correct value when tying.",
-                            )
-
-                    # Checking the tensor sharing are correct on the new model (weights are properly tied in both cases)
-                    ptrs = defaultdict(list)
-                    for k, v in model_tied.state_dict().items():
-                        ptrs[v.data_ptr()].append(k)
-
-                    shared_ptrs = {k: v for k, v in ptrs.items() if len(v) > 1}
-
-                    for shared_names in shared_ptrs.values():
-                        reloaded_ptrs = {reloaded_state[k].data_ptr() for k in shared_names}
-                        self.assertEqual(
-                            len(reloaded_ptrs),
-                            1,
-                            f"The shared pointers are incorrect, found different pointers for keys {shared_names}. `__init__` and `from_pretrained` end up not tying the weights the same way.",
-                        )
-
-                    # Checking there was no complain of missing weights
-                    self.assertEqual(
-                        infos["missing_keys"],
-                        set(),
-                        "These keys were removed when serializing, and were not properly loaded by `from_pretrained`.",
-                    )
-
-    def test_load_save_without_tied_weights(self):
-        for model_class in self.all_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-            config.tie_word_embeddings = False
-
-            model = model_class(config)  # we init the model without tie
-            # if this test fails later on, it means init tied the weights
-            with tempfile.TemporaryDirectory() as d:
-                model.save_pretrained(d)
-                with safe_open(f"{d}/model.safetensors", framework="pt") as f:
-                    serialized_keys = f.keys()
-
-                    model_reloaded, infos = model_class.from_pretrained(d, output_loading_info=True)
-                    # Checking the state dicts are correct
-
-                    reloaded_state = model_reloaded.state_dict()
-                    for k, v in model.state_dict().items():
-                        with self.subTest(k):
-                            torch.testing.assert_close(
-                                v,
-                                reloaded_state[k],
-                                msg=lambda x: f"{model_class.__name__}: Tensor {k}: {x}. Key {k} was serialized: {k in serialized_keys}. If `False`, this means it was probably aliased and safetensors removed it. If `True` it means `_init_weights` overwrote that key",
-                            )
-
-                # Checking there was no complain of missing weights
-                self.assertEqual(
-                    infos["missing_keys"],
-                    set(),
-                    "Given that the loaded weights are the same, the issue is in `tie_weights`: it tied these keys and removed them from serialization. But because of tiying (hardcoded or not) the previous check is fine.\
-                        This can happen if `save_pretrained` remove the targets and not the keys from serialiazation, or you hardcoded `self.xxx = yyy` thus forcing to always tie -> they are removed from serialization.",
-                )
-
-    def test_tied_weights_keys(self):
-        original_config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            copied_config = copy.deepcopy(original_config)
-            copied_config.get_text_config().tie_word_embeddings = True
-            copied_config.tie_word_embeddings = True
-            model_tied = model_class(copied_config)
-
-            tied_weight_keys = _get_tied_weight_keys(model_tied)
-            # If we don't find any tied weights keys, and by default we don't tie the embeddings, it's because the model
-            # does not tie them or does not have embedding layer (non-text model)
-            if len(tied_weight_keys) == 0 and not getattr(original_config, "tie_word_embeddings", None):
-                continue
-
-            ptrs = collections.defaultdict(list)
-            for name, tensor in model_tied.state_dict().items():
-                ptrs[id_tensor_storage(tensor)].append(name)
-
-            # These are all the pointers of shared tensors.
-            tied_params = [names for _, names in ptrs.items() if len(names) > 1]
-
-            # Detect we get a hit for each key
-            for key in tied_weight_keys:
-                is_tied_key = any(re.search(key, p) for group in tied_params for p in group)
-                self.assertTrue(
-                    is_tied_key,
-                    f"{key} is not a tied weight key pattern for {model_class}: {is_tied_key}. With same params: {tied_params}",
-                )
-
-            # Removed tied weights found from tied params -> there should only be one left after
-            for key in tied_weight_keys:
-                for i in range(len(tied_params)):
-                    tied_params[i] = [p for p in tied_params[i] if re.search(key, p) is None]
-
-            tied_params = [group for group in tied_params if len(group) > 1]
-            self.assertListEqual(
-                tied_params,
-                [],
-                f"Missing `_tied_weights_keys` for {model_class}: add all of {tied_params} except one.",
-            )
-
-    def test_model_weights_reload_no_missing_tied_weights(self):
-        for model_class in self.all_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-            model = model_class(config)
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                model.save_pretrained(tmp_dir)
-
-                # We are nuking ALL weights on file, so every parameter should
-                # yell on load. We're going to detect if we yell too much, or too little.
-                placeholder_dict = {"tensor": torch.tensor([1, 2])}
-                safe_save_file(placeholder_dict, os.path.join(tmp_dir, "model.safetensors"), metadata={"format": "pt"})
-                model_reloaded, infos = model_class.from_pretrained(tmp_dir, output_loading_info=True)
-
-                params = dict(model_reloaded.named_parameters())
-                params.update(dict(model_reloaded.named_buffers()))
-                param_names = set(params.keys())
-
-                missing_keys = set(infos["missing_keys"])
-
-                extra_missing = missing_keys - param_names
-                # IMPORTANT Remove tied weights from extra missing: they are normally not warned as missing if their tied
-                # counterpart is present but here there are no weights at all so we do get the warning.
-                ptrs = collections.defaultdict(list)
-                for name, tensor in model_reloaded.state_dict().items():
-                    ptrs[id_tensor_storage(tensor)].append(name)
-                tied_params = [names for _, names in ptrs.items() if len(names) > 1]
-                for group in tied_params:
-                    # We remove the group from extra_missing if not all weights from group are in it
-                    if len(set(group) - extra_missing) > 0:
-                        extra_missing = extra_missing - set(group)
-
-                self.assertEqual(
-                    extra_missing,
-                    set(),
-                    f"This model {model_class.__name__} might be missing some `keys_to_ignore`: {extra_missing}. "
-                    f"For debugging, tied parameters are {tied_params}",
-                )
-
-                missed_missing = param_names - missing_keys
-                # Remove nonpersistent buffers from missed_missing
-                buffers = [n for n, _ in model_reloaded.named_buffers()]
-                nonpersistent_buffers = {n for n in buffers if n not in model_reloaded.state_dict()}
-                missed_missing = missed_missing - nonpersistent_buffers
-
-                if model_reloaded._keys_to_ignore_on_load_missing is None:
-                    expected_missing = set()
-                else:
-                    expected_missing = set()
-                    for pattern in model_reloaded._keys_to_ignore_on_load_missing:
-                        expected_missing.update({k for k in param_names if re.search(pattern, k) is not None})
-                self.assertEqual(
-                    missed_missing,
-                    expected_missing,
-                    f"This model {model_class.__name__} ignores keys {missed_missing} but they look like real"
-                    " parameters. If they are non persistent buffers make sure to instantiate them with"
-                    " `persistent=False`",
-                )
 
     def test_model_outputs_equivalence(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -2660,16 +2244,12 @@ class ModelTesterMixin:
                         return
                     # model might return non-tensors objects (e.g. Cache class)
                     elif isinstance(tuple_object, torch.Tensor):
-                        self.assertTrue(
-                            torch.allclose(
-                                set_nan_tensor_to_zero(tuple_object), set_nan_tensor_to_zero(dict_object), atol=1e-5
-                            ),
-                            msg=(
-                                "Tuple and dict output are not equal. Difference:"
-                                f" {torch.max(torch.abs(tuple_object - dict_object))}. Tuple has `nan`:"
-                                f" {torch.isnan(tuple_object).any()} and `inf`: {torch.isinf(tuple_object)}. Dict has"
-                                f" `nan`: {torch.isnan(dict_object).any()} and `inf`: {torch.isinf(dict_object)}."
-                            ),
+                        torch.testing.assert_close(
+                            set_nan_tensor_to_zero(tuple_object),
+                            set_nan_tensor_to_zero(dict_object),
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=lambda m: f"Tuple and dict output are not equal.\n{m}",
                         )
 
                 recursive_check(tuple_output, dict_output)
@@ -2743,7 +2323,12 @@ class ModelTesterMixin:
             with torch.no_grad():
                 model(**inputs)[0]
 
-    def test_inputs_embeds_matches_input_ids(self):
+    def test_inputs_embeds_matches_input_ids(self, **model_specific_kwargs):
+        """
+        Specific model testing classes can override and pass custom kwargs, these
+        are forwarded to model as is. For example: some models prepare position ids
+        differently with input IDs or embeds, so passing prepared positions is needed.
+        """
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
         for model_class in self.all_model_classes:
@@ -2758,17 +2343,16 @@ class ModelTesterMixin:
                 self.skipTest(reason="This model doesn't use `inputs_embeds`")
 
             inputs = copy.deepcopy(self._prepare_for_class(inputs_dict, model_class))
-            pad_token_id = (
-                config.get_text_config().pad_token_id if config.get_text_config().pad_token_id is not None else 1
-            )
+            inputs.update(**model_specific_kwargs)
+
+            # Some models prepare position IDs based on input IDs, and skip if embeddings
+            # are used. Precompute in that case to force matching
+            if hasattr(model.base_model, "get_rope_index"):
+                inputs["position_ids"] = model.base_model.get_rope_index(**inputs)[0]
 
             wte = model.get_input_embeddings()
             if not self.is_encoder_decoder:
                 input_ids = inputs["input_ids"]
-                # some models infer position ids/attn mask differently when input ids
-                # by check if pad_token let's make sure no padding is in input ids
-                not_pad_token_id = pad_token_id + 1 if max(0, pad_token_id - 1) == 0 else pad_token_id - 1
-                input_ids[input_ids == pad_token_id] = not_pad_token_id
                 del inputs["input_ids"]
                 inputs_embeds = wte(input_ids)
                 with torch.no_grad():
@@ -2777,8 +2361,6 @@ class ModelTesterMixin:
             else:
                 encoder_input_ids = inputs["input_ids"]
                 decoder_input_ids = inputs.get("decoder_input_ids", encoder_input_ids)
-                encoder_input_ids[encoder_input_ids == pad_token_id] = max(0, pad_token_id + 1)
-                decoder_input_ids[decoder_input_ids == pad_token_id] = max(0, pad_token_id + 1)
                 del inputs["input_ids"]
                 inputs.pop("decoder_input_ids", None)
                 inputs_embeds = wte(encoder_input_ids)
@@ -2789,32 +2371,6 @@ class ModelTesterMixin:
                         inputs_embeds=inputs_embeds, decoder_inputs_embeds=decoder_inputs_embeds, **inputs
                     )[0]
             torch.testing.assert_close(out_embeds, out_ids)
-
-    @require_torch_gpu
-    @require_torch_multi_gpu
-    def test_multi_gpu_data_parallel_forward(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        # move input tensors to accelerator O
-        for k, v in inputs_dict.items():
-            if torch.is_tensor(v):
-                inputs_dict[k] = v.to(0)
-
-        for model_class in self.all_model_classes:
-            model = model_class(config=config)
-            model.to(0)
-            model.eval()
-
-            if model.config._experts_implementation == "grouped_mm":
-                # DataParallel does not respect buffer alignment when replicating the model on
-                # multiple GPUs, which can cause errors in grouped_mm experts implementation.
-                model.set_experts_implementation("eager")
-
-            # Wrap model in nn.DataParallel
-            model = nn.DataParallel(model)
-            torch.cuda.synchronize()  # otherwise the transfer might not be complete
-            with torch.no_grad():
-                _ = model(**self._prepare_for_class(inputs_dict, model_class))
 
     def check_device_map_is_respected(self, model, device_map):
         for param_name, param in model.named_parameters():
@@ -2844,18 +2400,18 @@ class ModelTesterMixin:
                 continue
 
             inputs_dict_class = self._prepare_for_class(inputs_dict, model_class)
-            model = model_class(copy.deepcopy(config)).eval()
-            model = model.to(torch_device)
-            set_seed(42)
-            base_output = model(**inputs_dict_class)
-
-            model_size = compute_module_sizes(model)[0][""]
             with tempfile.TemporaryDirectory() as tmp_dir:
+                model = model_class(copy.deepcopy(config))
                 # Since we don't support saving with bins files anymore, but still support loading we use this context
                 # to easily create the bins files and try to load them
                 with force_serialization_as_bin_files():
-                    model.cpu().save_pretrained(tmp_dir)
+                    model.save_pretrained(tmp_dir)
 
+                model = model.from_pretrained(tmp_dir, device_map=torch_device)
+                set_seed(42)
+                base_output = model(**inputs_dict_class)
+
+                model_size = compute_module_sizes(model)[0][""]
                 with self.assertRaises(ValueError):
                     max_size = int(self.model_split_percents[0] * model_size)
                     max_memory = {0: max_size, "cpu": max_size}
@@ -2893,15 +2449,15 @@ class ModelTesterMixin:
                 continue
 
             inputs_dict_class = self._prepare_for_class(inputs_dict, model_class)
-            model = model_class(copy.deepcopy(config)).eval()
-            model = model.to(torch_device)
-            set_seed(42)
-            base_output = model(**inputs_dict_class)
-
-            model_size = compute_module_sizes(model)[0][""]
             with tempfile.TemporaryDirectory() as tmp_dir:
-                model.cpu().save_pretrained(tmp_dir)
+                model = model_class(copy.deepcopy(config))
+                model.save_pretrained(tmp_dir)
 
+                model = model.from_pretrained(tmp_dir, device_map=torch_device)
+                set_seed(42)
+                base_output = model(**inputs_dict_class)
+
+                model_size = compute_module_sizes(model)[0][""]
                 max_size = int(self.model_split_percents[1] * model_size)
                 max_memory = {0: max_size, "cpu": max_size}
 
@@ -2933,17 +2489,17 @@ class ModelTesterMixin:
                 continue
 
             inputs_dict_class = self._prepare_for_class(inputs_dict, model_class)
-            model = model_class(copy.deepcopy(config)).eval()
-            model = model.to(torch_device)
-
-            set_seed(42)
-            base_output = model(**inputs_dict_class)
-
-            model_size = compute_module_sizes(model)[0][""]
-            # We test several splits of sizes to make sure it works.
-            max_gpu_sizes = [int(p * model_size) for p in self.model_split_percents[1:]]
             with tempfile.TemporaryDirectory() as tmp_dir:
-                model.cpu().save_pretrained(tmp_dir)
+                model = model_class(copy.deepcopy(config))
+                model.save_pretrained(tmp_dir)
+
+                model = model.from_pretrained(tmp_dir, device_map=torch_device)
+                set_seed(42)
+                base_output = model(**inputs_dict_class)
+
+                model_size = compute_module_sizes(model)[0][""]
+                # We test several splits of sizes to make sure it works.
+                max_gpu_sizes = [int(p * model_size) for p in self.model_split_percents[1:]]
 
                 for max_size in max_gpu_sizes:
                     max_memory = {0: max_size, "cpu": model_size * 2}
@@ -2976,17 +2532,17 @@ class ModelTesterMixin:
                 continue
 
             inputs_dict_class = self._prepare_for_class(inputs_dict, model_class)
-            model = model_class(config).eval()
-            model = model.to(torch_device)
-
-            set_seed(42)
-            base_output = model(**inputs_dict_class)
-
-            model_size = compute_module_sizes(model)[0][""]
-            # We test several splits of sizes to make sure it works.
-            max_gpu_sizes = [int(p * model_size) for p in self.model_split_percents[1:]]
             with tempfile.TemporaryDirectory() as tmp_dir:
-                model.cpu().save_pretrained(tmp_dir)
+                model = model_class(copy.deepcopy(config))
+                model.save_pretrained(tmp_dir)
+
+                model = model.from_pretrained(tmp_dir, device_map=torch_device)
+                set_seed(42)
+                base_output = model(**inputs_dict_class)
+
+                model_size = compute_module_sizes(model)[0][""]
+                # We test several splits of sizes to make sure it works.
+                max_gpu_sizes = [int(p * model_size) for p in self.model_split_percents[1:]]
 
                 for max_size in max_gpu_sizes:
                     max_memory = {0: max_size, 1: model_size * 2, "cpu": model_size * 2}
@@ -3065,11 +2621,12 @@ class ModelTesterMixin:
                 with tempfile.TemporaryDirectory() as tmp_dir:
                     model = model_class(config)
                     model.save_pretrained(tmp_dir)
+                    config.get_text_config().vocab_size = 10
                     # Fails when we don't set ignore_mismatched_sizes=True
                     with self.assertRaises(RuntimeError):
                         new_model = AutoModelForSequenceClassification.from_pretrained(tmp_dir, num_labels=42)
                     with self.assertRaises(RuntimeError):
-                        new_model_without_prefix = AutoModel.from_pretrained(tmp_dir, vocab_size=10)
+                        new_model_without_prefix = AutoModel.from_pretrained(tmp_dir, config=config)
 
                     logger = logging.get_logger("transformers.modeling_utils")
 
@@ -3085,7 +2642,7 @@ class ModelTesterMixin:
 
                     with CaptureLogger(logger) as cl:
                         new_model_without_prefix = AutoModel.from_pretrained(
-                            tmp_dir, vocab_size=10, ignore_mismatched_sizes=True
+                            tmp_dir, config=config, ignore_mismatched_sizes=True
                         )
                     self.assertIn("Reinit due to size mismatch", cl.out)
                     input_ids = ids_tensor((2, 8), 10)
@@ -3094,108 +2651,6 @@ class ModelTesterMixin:
                         new_model_without_prefix(input_ids, decoder_input_ids=input_ids)
                     else:
                         new_model_without_prefix(input_ids)
-
-    def test_can_load_ignoring_mismatched_shapes(self):
-        if not self.test_mismatched_shapes:
-            self.skipTest(reason="test_mismatched_shapes is set to False")
-
-        # Set seed for deterministic weight initialization
-        set_seed(42)
-
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        configs_no_init = _config_zero_init(config)
-        configs_no_init.num_labels = 3
-
-        for model_class in self.all_model_classes:
-            mappings = [
-                MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES,
-                MODEL_FOR_IMAGE_CLASSIFICATION_MAPPING_NAMES,
-                MODEL_FOR_AUDIO_CLASSIFICATION_MAPPING_NAMES,
-                MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING_NAMES,
-            ]
-            is_classication_model = any(model_class.__name__ in get_values(mapping) for mapping in mappings)
-
-            if not is_classication_model:
-                continue
-
-            with self.subTest(msg=f"Testing {model_class}"):
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    model = model_class(configs_no_init)
-                    model.save_pretrained(tmp_dir)
-
-                    # Fails when we don't set ignore_mismatched_sizes=True
-                    with self.assertRaises(RuntimeError):
-                        new_model = model_class.from_pretrained(tmp_dir, num_labels=42)
-
-                    logger = logging.get_logger("transformers.modeling_utils")
-
-                    with CaptureLogger(logger) as cl:
-                        new_model = model_class.from_pretrained(tmp_dir, num_labels=42, ignore_mismatched_sizes=True)
-                    self.assertIn("Reinit due to size mismatch", cl.out)
-
-                    # Find the name of the module with the mismatched size
-                    top_linear_modules = [
-                        (name, module) for name, module in new_model.named_children() if isinstance(module, nn.Linear)
-                    ]
-                    # Some old model have the Linear classification layer inside a ClassificationHead module or nn.Sequential
-                    if len(top_linear_modules) == 0:
-                        # ClassificationHead case
-                        if any(
-                            module.__class__.__name__.endswith("ClassificationHead") for module in new_model.children()
-                        ):
-                            head_name, head_module = next(
-                                (name, module)
-                                for name, module in new_model.named_children()
-                                if module.__class__.__name__.endswith("ClassificationHead")
-                            )
-                        # nn.Sequential case
-                        elif any(isinstance(module, nn.Sequential) for module in new_model.children()):
-                            head_name, head_module = next(
-                                (name, module)
-                                for name, module in new_model.named_children()
-                                if isinstance(module, nn.Sequential)
-                            )
-                        # Unknown at this point -> skip (only xlm, perceiver, levit, flaubert, audio_spectrogram_transformer as of 23/09/2025)
-                        else:
-                            self.skipTest("Could not locate the classification Linear layer.")
-                        top_linear_modules = [
-                            (f"{head_name}.{name}", module)
-                            for name, module in head_module.named_children()
-                            if isinstance(module, nn.Linear)
-                        ]
-                    # Usually we have only 1, but swiftformer and deit have 2 Linear layers using `num_labels`
-                    mismatched_modules = [name for name, module in top_linear_modules if module.out_features == 42]
-                    old = dict(model.named_parameters())
-                    new = dict(new_model.named_parameters())
-                    assert not set(old.keys()) - set(new.keys())
-                    for k1 in new.keys():
-                        k2 = k1
-                        v1 = old[k1]
-                        v2 = new[k2]
-                        # Each param except the mismatched ones must be exactly similar
-                        if not any(k1.startswith(mismatched_module) for mismatched_module in mismatched_modules):
-                            torch.testing.assert_close(v1, v2, msg=f"{k1} and  {k2} do not match: {v1} != {v2}")
-                        # Check that the dims are indeed mismatched between old and new models
-                        else:
-                            # The old model should have `num_labels=3` (here it's the first dim of shape, as Linear layers
-                            # are transposed)
-                            self.assertEqual(v2.shape[0], 42)
-                            # Make sure the mean of the new Linear layer is correctly centered around 0 (we cannot use
-                            # a lower value for the check as some models hardcode a std of 0.02 instead of using the
-                            # config, which we set very small with `config_no_init`)
-                            self.assertLessEqual(v1.data.mean().item(), 1e-1, f"Issue with {k1}")
-
-    def test_model_is_small(self):
-        # Just a consistency check to make sure we are not running tests on 1M parameter models.
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-
-        for model_class in self.all_model_classes:
-            model = model_class(copy.deepcopy(config))
-            num_params = model.num_parameters()
-            assert num_params < 1000000, (
-                f"{model_class} is too big for the common tests ({num_params})! It should have 1M max."
-            )
 
     def flash_attn_inference_equivalence(
         self, attn_implementation: str, padding_side: str, atol: float = 4e-2, rtol: float = 4e-2
@@ -3206,6 +2661,8 @@ class ModelTesterMixin:
         """
         if not self.has_attentions:
             self.skipTest(reason="Model architecture does not support attentions")
+
+        dtype = torch.bfloat16
 
         # This flag is used to know if the test was skipped for all `self.all_model_classes` or not
         _has_run_at_least_one_model = False
@@ -3219,6 +2676,9 @@ class ModelTesterMixin:
             set_seed(42)
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
+            # disable flakiness via norms as much as possible
+            set_config_for_less_flaky_test(config)
+
             # flash attention variants does not always support arbitrary headim
             config = self._prepare_config_headdim(config, 16)
 
@@ -3230,6 +2690,11 @@ class ModelTesterMixin:
             if not all(
                 submodel._supports_flash_attn for submodel in model.modules() if isinstance(submodel, PreTrainedModel)
             ):
+                continue
+
+            # Some models only support a sub set of all FA implementations
+            valid_fa_implementations = model._compatible_flash_implementations
+            if valid_fa_implementations is not None and attn_implementation not in valid_fa_implementations:
                 continue
 
             # If we end up here, at least one model class was not skipped
@@ -3245,7 +2710,7 @@ class ModelTesterMixin:
                     main_input = main_input[:1]
                     # Fix the dtype
                     if torch.is_floating_point(main_input):
-                        main_input = main_input.to(torch.bfloat16)
+                        main_input = main_input.to(dtype)
                 first_inputs = {model.main_input_name: main_input, "output_hidden_states": True}
                 # Some models have main input name which is different from input_ids, but require input_ids... e.g. BarkFine
                 if model.main_input_name != "input_ids" and "input_ids" in inputs_dict:
@@ -3255,10 +2720,18 @@ class ModelTesterMixin:
                     # NOTE: this fixes qwen2_5_vl/omni because test break w/ pixel values
                     if "image_grid_thw" in inputs_dict:
                         continue
-                    first_inputs["pixel_values"] = inputs_dict["pixel_values"][:1].to(torch.bfloat16)
+                    first_inputs["pixel_values"] = inputs_dict["pixel_values"][:1].to(dtype)
                 # Some VLMs require image_sizes alongside pixel_values, e.g. lighton_ocr, llava_onevision
                 if "image_sizes" in inputs_dict:
                     first_inputs["image_sizes"] = inputs_dict["image_sizes"][:1]
+
+                # Add additional model inputs if there is any
+                for key in getattr(self, "additional_model_inputs", []):
+                    if key in inputs_dict:
+                        first_inputs[key] = inputs_dict[key][:1]
+                        if torch.is_tensor(first_inputs[key]) and torch.is_floating_point(first_inputs[key]):
+                            first_inputs[key] = first_inputs[key].to(dtype)
+
                 if model.config.is_encoder_decoder:
                     decoder_input_ids = inputs_dict.get("decoder_input_ids", first_inputs.get("input_ids"))
                     if decoder_input_ids is not None:
@@ -3293,57 +2766,52 @@ class ModelTesterMixin:
                 }
 
                 model = model_class.from_pretrained(
-                    tmpdirname, dtype=torch.bfloat16, attn_implementation="eager", device_map=torch_device
+                    tmpdirname, dtype=dtype, attn_implementation="eager", device_map=torch_device
                 )
+                # disable flakiness via norms as much as possible
+                set_model_for_less_flaky_test(model)
+
+                def _get_output_logits(outputs):
+                    if "hidden_states" in outputs:
+                        return outputs.hidden_states[-1]
+                    elif model.config.is_encoder_decoder:
+                        return outputs.decoder_hidden_states[-1]
+                    elif "logits_per_image" in outputs:
+                        return outputs.logits_per_image
+                    elif "logits_per_video" in outputs:
+                        return outputs.logits_per_video
+                    else:
+                        return outputs.logits
 
                 # First run without attention mask
                 outputs = model(**first_inputs)
-                logits_1_eager = (
-                    outputs.hidden_states[-1]
-                    if "hidden_states" in outputs
-                    else outputs.logits_per_image
-                    if not model.config.is_encoder_decoder
-                    else outputs.decoder_hidden_states[-1]
-                )
+                logits_1_eager = _get_output_logits(outputs)
                 # Second run with attention mask and padding
                 outputs = model(**second_inputs)
-                logits_2_eager = (
-                    outputs.hidden_states[-1]
-                    if "hidden_states" in outputs
-                    else outputs.logits_per_image
-                    if not model.config.is_encoder_decoder
-                    else outputs.decoder_hidden_states[-1]
-                )
+                logits_2_eager = _get_output_logits(outputs)
 
                 # Switch to FA
                 del model
                 model = model_class.from_pretrained(
-                    tmpdirname, dtype=torch.bfloat16, attn_implementation=attn_implementation, device_map=torch_device
+                    tmpdirname, dtype=dtype, attn_implementation=attn_implementation, device_map=torch_device
                 )
+                set_model_for_less_flaky_test(model)
+
                 outputs = model(**first_inputs)
-                logits_1_fa = (
-                    outputs.hidden_states[-1]
-                    if "hidden_states" in outputs
-                    else outputs.logits_per_image
-                    if not model.config.is_encoder_decoder
-                    else outputs.decoder_hidden_states[-1]
-                )
-                # Second run with attention mask and padding
+                logits_1_fa = _get_output_logits(outputs)
                 outputs = model(**second_inputs)
-                logits_2_fa = (
-                    outputs.hidden_states[-1]
-                    if "hidden_states" in outputs
-                    else outputs.logits_per_image
-                    if not model.config.is_encoder_decoder
-                    else outputs.decoder_hidden_states[-1]
-                )
+                logits_2_fa = _get_output_logits(outputs)
 
                 # Check the results
+                # No mask
                 torch.testing.assert_close(logits_1_eager, logits_1_fa, atol=atol, rtol=rtol)
-                if padding_side == "left":
-                    torch.testing.assert_close(logits_2_eager[1:], logits_2_fa[1:], atol=atol, rtol=rtol)
-                else:
-                    torch.testing.assert_close(logits_2_eager[:-1], logits_2_fa[:-1], atol=atol, rtol=rtol)
+
+                # With mask
+                if dummy_attention_mask is not None:
+                    attention_mask = slice(1, None) if padding_side == "left" else slice(None, -1)
+                    logits_2_fa = logits_2_fa[:, attention_mask]
+                    logits_2_eager = logits_2_eager[:, attention_mask]
+                torch.testing.assert_close(logits_2_eager, logits_2_fa, atol=atol, rtol=rtol)
 
         # In this case, the test should appear as skipped, not successful
         if not _has_run_at_least_one_model:
@@ -3357,7 +2825,11 @@ class ModelTesterMixin:
     @slow
     @is_flaky()
     def test_flash_attn_kernels_inference_equivalence(self):
-        self.flash_attn_inference_equivalence(attn_implementation="kernels-community/flash-attn3", padding_side="left")
+        # flash-attn3 is CUDA-only; on ROCm use aiter-flash-attn, which serves FA3 there.
+        attn_implementation = (
+            "kernels-community/aiter-flash-attn" if is_rocm_platform() else "kernels-community/flash-attn3"
+        )
+        self.flash_attn_inference_equivalence(attn_implementation=attn_implementation, padding_side="left")
 
     @require_torch_mps
     @require_kernels
@@ -3401,162 +2873,21 @@ class ModelTesterMixin:
     def test_flash_attn_3_inference_equivalence_right_padding(self):
         self.flash_attn_inference_equivalence(attn_implementation="flash_attention_3", padding_side="right")
 
-    def test_attn_implementation_composite_models(self):
-        """
-        Tests if composite models can receive a dict object as attn_implementation, where each key should be
-        one of the sub-configs from the model's config.
-        """
-        if not self.has_attentions:
-            self.skipTest(reason="Model architecture does not support attentions")
+    @require_flash_attn_4
+    @require_torch_gpu
+    @mark.flash_attn_4_test
+    @slow
+    @is_flaky()
+    def test_flash_attn_4_inference_equivalence(self):
+        self.flash_attn_inference_equivalence(attn_implementation="flash_attention_4", padding_side="left")
 
-        for model_class in self.all_model_classes:
-            if not self._is_composite:
-                self.skipTest("Model is not a composite model.")
-
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-            # set eager as it will be the one supported in all models
-            # we just need to test if passing 'attn_implementation' as a dict fails or not
-            attn_implementation_per_subconfig = {"": "eager"}
-            for key in config.sub_configs:
-                if getattr(config, key) is not None:
-                    attn_implementation_per_subconfig[key] = "eager"
-
-            config._attn_implementation = attn_implementation_per_subconfig
-            model = model_class(config)
-            for key in config.sub_configs:
-                if getattr(config, key) is not None:
-                    sub_config = getattr(model.config, key)
-                    self.assertTrue(sub_config._attn_implementation == "eager")
-
-            for name, submodule in model.named_modules():
-                class_name = submodule.__class__.__name__
-                if (
-                    class_name.endswith("Attention")
-                    and getattr(submodule, "config", None)
-                    and submodule.config._attn_implementation != "eager"
-                ):
-                    raise ValueError(
-                        f"The eager model should not have SDPA/FA2 attention layers but got `{class_name}.config._attn_implementation={submodule.config._attn_implementation}`"
-                    )
-
-            # Set the attention to default `None` but the text config to `eager`
-            # The model should load encoders in SDPA but not the text attention
-            config._attn_implementation = None
-            config.get_text_config(decoder=True)._attn_implementation = "eager"
-            model = model_class(config)
-            self.assertTrue(model.config.get_text_config(decoder=True)._attn_implementation == "eager")
-
-            # Test that using `dict` attention implementation works with `from_pretrained`
-            #  Set all backbones to "eager" because "eager" attention is always available
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-                new_model = model.from_pretrained(tmpdirname, attn_implementation=attn_implementation_per_subconfig)
-                self.assertTrue(new_model.config._attn_implementation == "eager")
-                for submodule in new_model.modules():
-                    if (
-                        submodule is not new_model
-                        and isinstance(submodule, PreTrainedModel)
-                        and submodule.config.__class__ != new_model.config.__class__
-                    ):
-                        self.assertTrue(submodule.config._attn_implementation == "eager")
-
-    def test_sdpa_can_dispatch_non_composite_models(self):
-        """
-        Tests if non-composite models dispatch correctly on SDPA/eager when requested so when loading the model.
-        This tests only by looking at layer names, as usually SDPA layers are called "SDPAAttention".
-        """
-        if not self.has_attentions:
-            self.skipTest(reason="Model architecture does not support attentions")
-
-        if not self.all_model_classes[0]._supports_sdpa or self._is_composite:
-            self.skipTest(f"{self.all_model_classes[0].__name__} does not support SDPA")
-
-        for model_class in self.all_model_classes:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            model = model_class(config)
-
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-                model_sdpa = model_class.from_pretrained(tmpdirname)
-                model_sdpa = model_sdpa.eval().to(torch_device)
-
-                self.assertTrue(model_sdpa.config._attn_implementation == "sdpa")
-
-                model_eager = model_class.from_pretrained(tmpdirname, attn_implementation="eager")
-                model_eager = model_eager.eval().to(torch_device)
-                self.assertTrue(model_eager.config._attn_implementation == "eager")
-
-                for name, submodule in model_eager.named_modules():
-                    class_name = submodule.__class__.__name__
-                    if (
-                        class_name.endswith("Attention")
-                        and getattr(submodule, "config", None)
-                        and submodule.config._attn_implementation == "sdpa"
-                    ):
-                        raise ValueError(
-                            f"The eager model should not have SDPA attention layers but got `{class_name}.config._attn_implementation={submodule.config._attn_implementation}`"
-                        )
-
-    def test_sdpa_can_dispatch_composite_models(self):
-        """
-        Tests if composite models dispatch correctly on SDPA/eager when requested so when loading the model.
-        This tests only by looking at layer names, as usually SDPA layers are called "SDPAAttention".
-        In contrast to the above test, this one checks if the "config._attn_implementation" is a dict after the model
-        is loaded, because we manually replicate requested attn implementation on each sub-config when loading.
-        See https://github.com/huggingface/transformers/pull/32238 for more info
-
-        The test tries to cover most general cases of composite models, VLMs with vision and text configs. Any model
-        that has a different set of sub-configs has to overwrite this test.
-        """
-        if not self.has_attentions:
-            self.skipTest(reason="Model architecture does not support attentions")
-
-        if not self._is_composite:
-            self.skipTest(f"{self.all_model_classes[0].__name__} does not support SDPA")
-
-        for model_class in self.all_model_classes:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            model = model_class(config)
-
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-                model_sdpa = model_class.from_pretrained(tmpdirname)
-                model_sdpa = model_sdpa.base_model
-
-                vision_model_names = {"visual", "image_tower", "vision_tower", "vision_model"}
-                language_model_names = {"language_model", "model", "text_model"}
-                vision_model_name = [name for name in vision_model_names if hasattr(model_sdpa, name)]
-                vision_model_name = vision_model_name[0] if len(vision_model_name) > 0 else None
-                language_model_name = [name for name in language_model_names if hasattr(model_sdpa, name)]
-                language_model_name = language_model_name[0] if len(language_model_name) > 0 else None
-                if language_model_name is None or vision_model_name is None:
-                    self.skipTest(
-                        reason="Model does not have both vision and language sub-models, cannot test composite SDPA dispatch"
-                    )
-                vision_model_sdpa = getattr(model_sdpa, vision_model_name)
-                language_model_sdpa = getattr(model_sdpa, language_model_name)
-                text_attn = "sdpa" if language_model_sdpa._supports_sdpa else "eager"
-                vision_attn = "sdpa" if vision_model_sdpa._supports_sdpa else "eager"
-
-                # `None` as it is the requested one which will be assigned to each sub-config
-                # Sub-model will dispatch to SDPA if it can (checked below that `SDPA` layers are present)
-                self.assertTrue(language_model_sdpa.config._attn_implementation == text_attn)
-                self.assertTrue(vision_model_sdpa.config._attn_implementation == vision_attn)
-
-                model_eager = model_class.from_pretrained(tmpdirname, attn_implementation="eager")
-                model_eager = model_eager.base_model
-                self.assertTrue(getattr(model_eager, language_model_name).config._attn_implementation == "eager")
-                self.assertTrue(getattr(model_eager, vision_model_name).config._attn_implementation == "eager")
-
-                for name, submodule in model_eager.named_modules():
-                    class_name = submodule.__class__.__name__
-                    if (
-                        class_name.endswith("Attention")
-                        and getattr(submodule, "config", None)
-                        and submodule.config._attn_implementation == "sdpa"
-                    ):
-                        raise ValueError("The eager model should not have SDPA attention layers")
+    @require_flash_attn_4
+    @require_torch_gpu
+    @mark.flash_attn_4_test
+    @slow
+    @is_flaky()
+    def test_flash_attn_4_inference_equivalence_right_padding(self):
+        self.flash_attn_inference_equivalence(attn_implementation="flash_attention_4", padding_side="right")
 
     @parameterized.expand(TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION)
     def test_eager_matches_sdpa_inference(
@@ -3573,14 +2904,17 @@ class ModelTesterMixin:
     @require_torch_accelerator
     @slow
     def test_sdpa_can_dispatch_on_flash(self):
+        if self.is_compression_based:
+            self.skipTest(reason="Model architecture (indexer) cannot support FA backend via SDPA")
+
         if not self.has_attentions:
             self.skipTest(reason="Model architecture does not support attentions")
 
         device_type, major, minor = get_device_properties()
         if device_type == "cuda" and major < 8:
             self.skipTest(reason="This test requires an NVIDIA GPU with compute capability >= 8.0")
-        elif device_type == "rocm" and major < 9:
-            self.skipTest(reason="This test requires an AMD GPU with compute capability >= 9.0")
+        elif device_type == "rocm" and not rocm_has_sdpa_flash_backend(major):
+            self.skipTest(reason="This AMD GPU has no SDPA flash backend available")
         elif device_type not in ["cuda", "rocm", "xpu"]:
             self.skipTest(reason="This test requires a Nvidia or AMD GPU, or an Intel XPU")
 
@@ -3597,8 +2931,13 @@ class ModelTesterMixin:
                     "PaliGemma-like models currently (transformers==4.41.0) requires an attention_mask input"
                 )
             if config.model_type in [
+                "evolla",
                 "modernbert",
                 "gemma3",
+                # gemma4: the block-overlay mask in create_masks_for_vision_model forces mask
+                # materialization unconditionally, so SDPA can never use the FA backend when the
+                # vision portion is involved. This is by design and not fixable on the modeling side.
+                "gemma4",
                 "t5gemma",
                 "diffllama",
                 "dpr",
@@ -3607,6 +2946,11 @@ class ModelTesterMixin:
                 "jamba",
                 "kosmos-2",
                 "mllama",
+                "lighton_ocr",
+                "parakeet_encoder",
+                "parakeet_ctc",
+                "pi0",
+                "pi05",
                 "pixtral",
                 "sam",
                 "sam_hq",
@@ -3716,94 +3060,6 @@ class ModelTesterMixin:
                 with torch.no_grad():
                     _ = model(**inputs_dict)
 
-    def flash_attn_can_dispatch_composite_models(self, attn_implementation: str):
-        """
-        Tests if composite models can dispatch on flash attention if the sub-models support it.
-        The tests is needed as we handle differently composite models and we cannot check them
-        with above tests. If any of the sub-models does not support flash attention, we'll raise an error when dispatching
-        that particular sub-model. Otherwise we dispatch safely in all sub-models, where "sub-models" are specific
-        backbone models (LM/vision/audio/etc)
-        """
-        if not self.has_attentions:
-            self.skipTest(reason="Model architecture does not support attentions")
-
-        if not is_torch_bf16_available_on_device(torch_device):
-            self.skipTest(f"bfloat16 not supported on {torch_device} (on the specific device currently used)")
-
-        dtype = torch.bfloat16
-
-        def _expected_attn_implementations(attention_implementation: str) -> set[str]:
-            # Allow kernels fallbacks for flash attention tests.
-            requested = attention_implementation
-            base = requested.removeprefix("paged|")
-            prefix = "paged|" if requested.startswith("paged|") else ""
-
-            expected = {requested}
-            if base in FLASH_ATTN_KERNEL_FALLBACK:
-                expected.add(f"{prefix}{FLASH_ATTN_KERNEL_FALLBACK[base]}")
-            return expected
-
-        expected_attn_implementations = _expected_attn_implementations(attn_implementation)
-
-        for model_class in self.all_model_classes:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            model = model_class(config)
-            if not self._is_composite:
-                self.skipTest("This model is not a composite model!")
-
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-                model = model_class.from_pretrained(tmpdirname, dtype=dtype)
-
-                sub_models_supporting_fa = [
-                    module._supports_flash_attn
-                    for name, module in model.named_modules()
-                    if isinstance(module, PreTrainedModel) and name != ""
-                ]
-                supports_fa_all_modules = (
-                    all(sub_models_supporting_fa) if len(sub_models_supporting_fa) > 0 else model._supports_flash_attn
-                )
-                if not supports_fa_all_modules:
-                    with self.assertRaises(ValueError):
-                        model_fa = model_class.from_pretrained(
-                            tmpdirname,
-                            dtype=dtype,
-                            attn_implementation=attn_implementation,
-                        )
-                else:
-                    model_fa = model_class.from_pretrained(
-                        tmpdirname, dtype=dtype, attn_implementation=attn_implementation
-                    )
-                    for key in model_fa.config:
-                        if isinstance(getattr(model_fa.config, key), PreTrainedConfig):
-                            sub_config = getattr(model_fa.config, key)
-                            self.assertIn(sub_config._attn_implementation, expected_attn_implementations)
-
-                    has_fa = False
-                    for name, submodule in model_fa.named_modules():
-                        class_name = submodule.__class__.__name__
-                        if (
-                            "Attention" in class_name
-                            and getattr(submodule, "config", None)
-                            and submodule.config._attn_implementation in expected_attn_implementations
-                        ):
-                            has_fa = True
-                            break
-                    if not has_fa:
-                        raise ValueError(f"The {attn_implementation} model should have {attn_implementation} layers")
-
-    @require_flash_attn
-    @require_torch_accelerator
-    @mark.flash_attn_test
-    def test_flash_attn_2_can_dispatch_composite_models(self):
-        self.flash_attn_can_dispatch_composite_models(attn_implementation="flash_attention_2")
-
-    @require_flash_attn_3
-    @require_torch_gpu
-    @mark.flash_attn_3_test
-    def test_flash_attn_3_can_dispatch_composite_models(self):
-        self.flash_attn_can_dispatch_composite_models(attn_implementation="flash_attention_3")
-
     @require_flash_attn
     @require_torch_accelerator
     @require_bitsandbytes
@@ -3816,6 +3072,10 @@ class ModelTesterMixin:
         for model_class in self.all_generative_model_classes:  # TODO: this test should run on all classes instead
             if not model_class._supports_flash_attn:
                 self.skipTest(f"{model_class.__name__} does not support Flash Attention 2")
+            # This test is about the `flash_attn` package: skip models that can't use it
+            valid_fa_implementations = model_class._compatible_flash_implementations
+            if valid_fa_implementations is not None and "flash_attention_2" not in valid_fa_implementations:
+                self.skipTest(f"{model_class.__name__} only supports {valid_fa_implementations}")
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             model = model_class(config)
             if not all(
@@ -3828,6 +3088,12 @@ class ModelTesterMixin:
 
                 dummy_input = inputs_dict[model.main_input_name]
                 dummy_attention_mask = inputs_dict.get("attention_mask", torch.ones_like(dummy_input))
+                # Some models need other inputs along the main one (e.g. audio codes for Moshi)
+                extra_inputs = {
+                    key: inputs_dict[key]
+                    for key in getattr(self, "additional_model_inputs", [])
+                    if key in inputs_dict and key != "attention_mask"
+                }
                 batch_size = dummy_attention_mask.shape[0]
 
                 is_padding_right = dummy_attention_mask[:, -1].sum().item() != batch_size
@@ -3861,9 +3127,9 @@ class ModelTesterMixin:
                         decoder_attention_mask=dummy_decoder_attention_mask,
                     )
                 else:
-                    _ = model(dummy_input)
+                    _ = model(dummy_input, **extra_inputs)
                     # with attention mask
-                    _ = model(dummy_input, attention_mask=dummy_attention_mask)
+                    _ = model(dummy_input, attention_mask=dummy_attention_mask, **extra_inputs)
 
     @require_flash_attn
     @require_torch_accelerator
@@ -3879,9 +3145,6 @@ class ModelTesterMixin:
 
         if not is_torch_fp16_available_on_device(torch_device):
             self.skipTest(f"float16 not supported on {torch_device} (on the specific device currently used)")
-
-        if torch_device == "xpu":
-            self.skipTest("XPU FA2 currently does not support backward.")
 
         torch.compiler.reset()
         dtype = torch.float16
@@ -3917,6 +3180,11 @@ class ModelTesterMixin:
         for model_class in self.all_generative_model_classes:  # TODO: this test should run on all classes instead
             if not model_class._supports_flash_attn:
                 self.skipTest(f"{model_class.__name__} does not support {attn_implementation}")
+
+            # Some models only support a sub set of all FA implementations
+            valid_fa_implementations = model_class._compatible_flash_implementations
+            if valid_fa_implementations is not None and attn_implementation not in valid_fa_implementations:
+                self.skipTest(f"{model_class.__name__} only supports {valid_fa_implementations}")
 
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             model = model_class(config)  # let's construct it here to see if any submodels can't support flash attn
@@ -3973,6 +3241,13 @@ class ModelTesterMixin:
     @slow
     def test_flash_attn_3_from_config(self):
         self.flash_attn_from_config(attn_implementation="flash_attention_3")
+
+    @require_flash_attn_4
+    @require_torch_gpu
+    @mark.flash_attn_4_test
+    @slow
+    def test_flash_attn_4_from_config(self):
+        self.flash_attn_from_config(attn_implementation="flash_attention_4")
 
     def test_sliding_window_mask(self):
         """Tests that we can control the sliding window attention behavior of a model."""
@@ -4036,6 +3311,15 @@ class ModelTesterMixin:
             self.skipTest(f"{self.__class__.__name__} doesn't have the attribute `_torch_compile_train_cls`.")
 
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+
+        # Disable dropout to avoid randomized outcomes
+        if hasattr(config, "attention_dropout"):
+            config.attention_dropout = 0.0
+        if hasattr(config, "attention_probs_dropout_prob"):
+            config.attention_probs_dropout_prob = 0.0
+        if hasattr(config, "dropout_rate"):
+            config.dropout_rate = 0.0
+
         cls = self._torch_compile_train_cls
         attn_implementation = getattr(self, "_torch_compile_train_attn_implementation", None)
         if attn_implementation is not None:
@@ -4075,219 +3359,11 @@ class ModelTesterMixin:
         for name, param in model._orig_mod.named_parameters():
             torch.testing.assert_close(param.grad.detach().cpu(), params[name], rtol=1e-4, atol=1e-4)
 
-    @slow
-    @pytest.mark.torch_export_test
-    def test_torch_export(self, atol=1e-4, rtol=1e-4):
-        """
-        Test if model can be exported with torch.export.export()
-
-        Args:
-            atol (`float`, *optional*, defaults to 1e-4): absolute tolerance for output comparison
-            rtol (`float`, *optional*, defaults to 1e-4): relative tolerance for output comparison
-        """
-
-        if not self.test_torch_exportable:
-            self.skipTest(reason="Model architecture is not torch exportable")
-
-        with open(inspect.getfile(self.all_model_classes[0]), "r") as f:
-            source_code = f.read()
-            # Skip model if it uses a chunked attention implementation which is not torch exportable
-            if "for q, k, v in zip(*splits)" in source_code:
-                self.skipTest(reason="Model architecture uses chunked attention which is not torch exportable")
-            # Skip MoEs that don't support batched_mm experts implementation
-            if "for expert" in source_code and "use_experts_implementation" not in source_code:
-                self.skipTest(reason="Model architecture uses eager MoE implementation which is not torch exportable")
-            # Skip models that use get_rope_index which is not torch exportable
-            if "get_rope_index" in source_code:
-                self.skipTest(reason="Model architecture uses get_rope_index which is not torch exportable")
-
-        def _is_pure_python_object(obj) -> bool:
-            if isinstance(obj, (int, float, bool, str)) or obj is None:
-                return True
-            elif isinstance(obj, (list, tuple, set)):
-                return all(_is_pure_python_object(o) for o in obj)
-            elif isinstance(obj, dict):
-                return all(_is_pure_python_object(o) for o in obj.values())
-            else:
-                return False
-
-        def _get_leaf_tensors(obj) -> dict[str, torch.Tensor]:
-            if _is_pure_python_object(obj):
-                return {}
-            elif isinstance(obj, torch.Tensor):
-                return {"": obj}
-            elif isinstance(obj, (list, tuple, set)):
-                return _get_leaf_tensors(dict(enumerate(obj)))
-            elif isinstance(obj, dict):
-                leaf_tensors = {}
-                for key, value in obj.items():
-                    for sub_key, tensor in _get_leaf_tensors(value).items():
-                        full_key = f"{key}.{sub_key}" if sub_key else str(key)
-                        leaf_tensors[full_key] = tensor
-                return leaf_tensors
-            else:
-                raise ValueError(f"Unexpected object type: {type(obj)}")
-
-        def _prepare_for_export(model, inputs_dict):
-            # we don't test outputing a cache class for now
-            inputs_dict.pop("use_cache", None)
-            # we don't test loss computation for now
-            inputs_dict.pop("return_loss", None)
-            # we don't test loss computation for now
-            inputs_dict.pop("future_values", None)
-
-            # set experts implementation to batched_mm for export
-            if model._can_set_experts_implementation():
-                model.set_experts_implementation("batched_mm")
-
-            # set attention implementation to sdpa for export
-            if model._can_set_attn_implementation() and model.config.model_type != "videomae":
-                try:
-                    model.set_attn_implementation("sdpa")
-                except Exception as e:
-                    print(
-                        f"Could not set attention implementation to sdpa for {model} of type {model.config.model_type} : {e}"
-                    )
-
-            for module in model.modules():
-                if hasattr(module, "config"):
-                    # disable cache usage for every submodel
-                    if hasattr(module.config, "use_cache"):
-                        module.config.use_cache = False
-                    # disable returning loss for every submodel
-                    if hasattr(module.config, "return_loss"):
-                        module.config.return_loss = False
-                    # disable mamba kernels for every submodel (mamba, jamba)
-                    if hasattr(module.config, "use_mamba_kernels"):
-                        module.config.use_mamba_kernels = False
-                # disable classifier cast for nllb-moe
-                if hasattr(module, "_cast_classifier"):
-                    module._cast_classifier = lambda *args, **kwargs: None
-                # disable mamba mask update for ssms
-                if hasattr(module, "_update_mamba_mask"):
-                    module._update_mamba_mask = lambda attention_mask, *args, **kwargs: attention_mask
-                if hasattr(module, "_update_linear_attn_mask"):
-                    module._update_linear_attn_mask = lambda attention_mask, *args, **kwargs: attention_mask
-
-            return model, inputs_dict
-
-        for model_class in self.all_model_classes:
-            with self.subTest(model_class.__name__):
-                if hasattr(self.model_tester, "prepare_config_and_inputs_for_model_class"):
-                    config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_model_class(model_class)
-                else:
-                    config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-                inputs_dict = self._prepare_for_class(inputs_dict, model_class)
-                set_config_for_less_flaky_test(config)
-                model = model_class(config).eval().to(torch_device)
-                set_model_for_less_flaky_test(model)
-
-                # Prepare model and inputs for export
-                model, inputs_dict = _prepare_for_export(model, inputs_dict)
-
-                with torch.no_grad():
-                    # Running the eager inference before the export to catch model/inputs comatibility issues, also sometimes after
-                    # the export, the model used for export will return FakeTensors instead of real ones (torch compiler issue).
-                    # This happens on cuda for example with (codegen, clvp, esm, gptj, levit, wav2vec2_bert and wav2vec2_conformer)
-                    set_seed(1234)
-                    eager_outputs = model(**copy.deepcopy(inputs_dict))
-                    eager_outputs = _get_leaf_tensors(eager_outputs)
-                    self.assertTrue(eager_outputs, "Eager outputs is empty.")
-
-                try:
-                    exported_program = torch.export.export(model, args=(), kwargs=copy.deepcopy(inputs_dict))
-                except Exception as e:
-                    raise e
-
-                with torch.no_grad():
-                    set_seed(1234)
-                    exported_outputs = exported_program.module()(**copy.deepcopy(inputs_dict))
-                    exported_outputs = _get_leaf_tensors(exported_outputs)
-                    self.assertTrue(exported_outputs, "Exported outputs is empty.")
-
-                # Check outputs closeness:
-                torch.testing.assert_close(exported_outputs, eager_outputs, atol=atol, rtol=rtol)
-
     @staticmethod
     def _prepare_config_headdim(config, requested_dim):
-        """
-        This method allows to update the head dim for all model types including
-        composite models and models that do not support head dim by themselves.
+        return prepare_config_headdim(config, requested_dim)
 
-        Why? A lot of kernels including flex attention rely on triton for compilation.
-        However, triton cannot handle hidden dimensions of less than 16 for example.
-        (There are many more examples especially now that the `kernels` library is
-        supported)
-        """
-        config = copy.deepcopy(config)
-
-        def update_config_headdim(config, requested_dim):
-            # Flex Attention cannot use dropout
-            if hasattr(config, "attention_dropout"):
-                config.attention_dropout = 0
-            if hasattr(config, "attention_probs_dropout_prob"):
-                config.attention_probs_dropout_prob = 0
-
-            # Update the head dim and try to update hidden size as well if present in config
-            # NOTE: some models may have none if the values in sub-config, thus we check for `Noneness`
-            head_dim = None
-            if hasattr(config, "head_dim") and config.head_dim is not None:
-                head_dim = config.head_dim
-                config.head_dim = max(requested_dim, config.head_dim)
-
-            cross_head_dim = None
-            if hasattr(config, "cross_head_dim") and config.cross_head_dim is not None:
-                cross_head_dim = config.cross_head_dim
-                config.cross_head_dim = max(requested_dim, config.cross_head_dim)
-
-            if (
-                getattr(config, "hidden_size", None) is not None
-                and getattr(config, "num_attention_heads", None) is not None
-            ):
-                # For some models, num_attention_heads is a list of ints: we take the max to maximize the multiplier
-                num_attn_heads = getattr(config, "num_attention_heads")
-                num_attn_heads = num_attn_heads if isinstance(num_attn_heads, int) else max(num_attn_heads)
-                head_dim = head_dim if head_dim is not None else config.hidden_size // num_attn_heads
-                config.hidden_size *= max(requested_dim // head_dim, 1)
-
-            if (
-                getattr(config, "decoder_hidden_size", None) is not None
-                and getattr(config, "decoder_num_attention_heads", None) is not None
-            ):
-                decoder_head_dim = config.decoder_hidden_size // config.decoder_num_attention_heads
-                config.decoder_hidden_size *= max(requested_dim // decoder_head_dim, 1)
-
-            if (
-                getattr(config, "cross_hidden_size", None) is not None
-                and getattr(config, "cross_num_attention_heads", None) is not None
-            ):
-                cross_head_dim = (
-                    cross_head_dim
-                    if cross_head_dim is not None
-                    else config.cross_hidden_size // config.cross_num_attention_heads
-                )
-                config.cross_hidden_size *= max(requested_dim // cross_head_dim, 1)
-
-            # 3d rope also depends on the head dim
-            # (we assume easy shapes here where we get to the requested head dim at least)
-            if (
-                getattr(config, "rope_parameters", None) is not None
-                and len(config.rope_parameters.get("mrope_section", [])) > 0
-            ):
-                scaling_factor = max(requested_dim // (sum(config.rope_parameters["mrope_section"]) * 2), 1)
-                config.rope_parameters["mrope_section"] = [
-                    section * scaling_factor for section in config.rope_parameters["mrope_section"]
-                ]
-
-        # Update config values
-        update_config_headdim(config, requested_dim)
-        for key in config.sub_configs:
-            if getattr(config, key) is not None:
-                sub_config = getattr(config, key)
-                update_config_headdim(sub_config, requested_dim)
-
-        return config
-
+    @require_flex_attention
     @require_torch_accelerator
     def test_flex_attention_with_grads(self):
         for model_class in self.all_model_classes:
@@ -4326,439 +3402,6 @@ class ModelTesterMixin:
 
             # If this does not raise an error, the test passes (see https://github.com/huggingface/transformers/pull/35605)
             _ = model(**dummy_inputs)
-
-    def test_generation_tester_mixin_inheritance(self):
-        """
-        Ensures that we have the generation tester mixin if the model can generate. The test will fail otherwise,
-        forcing the mixin to be added -- and ensuring proper test coverage
-        """
-        if len(self.all_generative_model_classes) > 0:
-            self.assertTrue(
-                issubclass(self.__class__, GenerationTesterMixin),
-                msg=(
-                    "This model can call `generate` from `GenerationMixin`, so one of two things must happen: 1) the "
-                    "tester must inherit from `GenerationTesterMixin` to run `generate` tests, or 2) if the model "
-                    "doesn't fully support the original `generate` or has a custom `generate` with partial feature "
-                    "support, the tester must overwrite `all_generative_model_classes` to skip the failing classes "
-                    "(make sure to comment why). If `all_generative_model_classes` is overwritten as `()`, then we "
-                    "need to remove the `GenerationTesterMixin` inheritance -- no `generate` tests are being run."
-                ),
-            )
-        else:
-            self.assertFalse(
-                issubclass(self.__class__, GenerationTesterMixin),
-                msg=(
-                    "This model can't call `generate`, so its tester can't inherit `GenerationTesterMixin`. (If you "
-                    "think the model should be able to `generate`, the model may be missing the `GenerationMixin` "
-                    "inheritance)"
-                ),
-            )
-
-    def test_can_be_initialized_on_meta(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            # If it does not raise here, the test passes
-            with torch.device("meta"):
-                _ = model_class(copy.deepcopy(config))
-
-    @require_torch_accelerator
-    def test_can_load_with_device_context_manager(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        # Need to specify index 0 here, as `torch_device` is simply the str of the type, e.g. "cuda"
-        device = torch.device(torch_device, index=0)
-        for model_class in self.all_model_classes:
-            # Need to deepcopy here as it is modified in-place in save_pretrained (it sets sdpa for default attn, which
-            # is not supported for e.g. dpt_hybrid)
-            model = model_class(copy.deepcopy(config))
-
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-
-                with device:
-                    new_model = model_class.from_pretrained(tmpdirname)
-                unique_devices = {param.device for param in new_model.parameters()} | {
-                    buffer.device for buffer in new_model.buffers()
-                }
-
-            self.assertEqual(
-                unique_devices, {device}, f"All parameters should be on {device}, but found {unique_devices}."
-            )
-
-    # Here we need to run with a subprocess as otherwise setting back the default device to the default value ("cpu")
-    # may bring unwanted consequences on other tests. See PR #37553
-    @run_first
-    @run_test_using_subprocess
-    @require_torch_accelerator
-    def test_can_load_with_global_device_set(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        # Need to specify index 0 here, as `torch_device` is simply the str of the type, e.g. "cuda"
-        device = torch.device(torch_device, index=0)
-        default_device = torch.get_default_device()
-        for model_class in self.all_model_classes:
-            # Need to deepcopy here as it is modified in-place in save_pretrained (it sets sdpa for default attn, which
-            # is not supported for e.g. dpt_hybrid)
-            model = model_class(copy.deepcopy(config))
-
-            # set a global gpu device
-            torch.set_default_device(device)
-
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-
-                new_model = model_class.from_pretrained(tmpdirname)
-                unique_devices = {param.device for param in new_model.parameters()} | {
-                    buffer.device for buffer in new_model.buffers()
-                }
-
-            # set back the correct device
-            torch.set_default_device(default_device)
-
-            self.assertEqual(
-                unique_devices, {device}, f"All parameters should be on {device}, but found {unique_devices}."
-            )
-
-    def test_cannot_load_with_meta_device_context_manager(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            # Need to deepcopy here as it is modified in-place in save_pretrained (it sets sdpa for default attn, which
-            # is not supported for e.g. dpt_hybrid)
-            model = model_class(copy.deepcopy(config))
-
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-                with torch.device("meta"):
-                    with self.assertRaisesRegex(
-                        RuntimeError, "You are using `from_pretrained` with a meta device context manager"
-                    ):
-                        _ = model_class.from_pretrained(tmpdirname)
-
-    def test_config_attn_implementation_setter(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-
-        def check_attn_implementation_setter(config: PreTrainedConfig, attn_implementation: str):
-            if not config._attn_implementation == attn_implementation:
-                raise ValueError(
-                    f"Unexpected attn_implementation for config {config.__class__.__name__}: "
-                    f"{config._attn_implementation} != {attn_implementation}"
-                )
-            for attribute_value in config.__dict__.values():
-                if isinstance(attribute_value, PreTrainedConfig):
-                    check_attn_implementation_setter(attribute_value, attn_implementation)
-
-        # Check that attention implementation can be passed with init args
-        config_dict = config.to_diff_dict()
-        config_dict.pop("_attn_implementation_internal", None)
-        config_dict.pop("_attn_implementation", None)
-        config_dict["attn_implementation"] = "eager"
-        config = type(config)(**config_dict)
-        check_attn_implementation_setter(config, "eager")
-
-        # Check that attention implementation can be set to different value
-        config._attn_implementation = "sdpa"
-        check_attn_implementation_setter(config, "sdpa")
-
-        config._attn_implementation = "eager"
-        check_attn_implementation_setter(config, "eager")
-
-    def test_internal_model_config_and_subconfig_are_same(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        subconfig_keys = list(config.sub_configs.keys())
-        for model_class in self.all_model_classes:
-            if len(config.sub_configs) == 0:
-                self.skipTest(reason="No subconfigs so the test does not make sense")
-            # Need to deepcopy here to avoid changing the _attn_implementation in-place
-            model = model_class(copy.deepcopy(config))
-
-            for submodule in model.modules():
-                # This is a submodel
-                if isinstance(submodule, PreTrainedModel) and submodule.config.__class__ != model.config.__class__:
-                    subconfig_from_model_internal = submodule.config
-                    matching_sub_configs = []
-                    for subconfig_key in subconfig_keys:
-                        # Get the subconfig from the model config
-                        subconfig_from_model_config = getattr(model.config, subconfig_key)
-                        if (
-                            subconfig_from_model_config is not None
-                            and subconfig_from_model_config.__class__ == subconfig_from_model_internal.__class__
-                        ):
-                            # Since some composite models have different submodels parameterized by 2 of the same config
-                            # class instances, we need to check against a list of matching classes, and check that at least
-                            # 1 is the exact object (instead of checking immediately for similar object)
-                            matching_sub_configs.append(subconfig_from_model_config)
-
-                    # Both should be exactly the same object, that is when instantiating the submodel when should
-                    # absolutely not copy the subconfig
-                    if len(matching_sub_configs) > 0:
-                        self.assertTrue(
-                            any(
-                                subconfig_from_model_config is subconfig_from_model_internal
-                                for subconfig_from_model_config in matching_sub_configs
-                            )
-                        )
-
-    def test_can_set_attention_dynamically(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            if not model_class._can_set_attn_implementation():
-                self.skipTest(reason="This model does not support setting its attention dynamically")
-
-            # Need to deepcopy here to avoid changing the _attn_implementation in-place
-            model_config = copy.deepcopy(config)
-            # Set eager everywhere (it sets it recursively on subconfigs)
-            model_config._attn_implementation = "eager"
-            model = model_class(model_config)
-
-            # sanity check to make sure everything is correctly eager
-            self.assertTrue(model.config._attn_implementation == "eager")
-            for subconfig_key in model.config.sub_configs:
-                if getattr(config, subconfig_key) is not None:
-                    self.assertTrue(getattr(model.config, subconfig_key)._attn_implementation == "eager")
-
-            if not all(
-                submodule._can_set_attn_implementation()
-                for submodule in model.modules()
-                if isinstance(submodule, PreTrainedModel)
-            ):
-                self.skipTest(reason="Parts of this model cannot set attention dynamically")
-            # Some old models technically should support switching, but don't have the flags active...
-            if not all(
-                submodule._supports_sdpa for submodule in model.modules() if isinstance(submodule, PreTrainedModel)
-            ):
-                self.skipTest(reason="Parts of this model don't support sdpa")
-
-            # Now, set it to sdpa
-            model.set_attn_implementation("sdpa")
-
-            # Check everything was correctly changed
-            self.assertTrue(model.config._attn_implementation == "sdpa")
-            for subconfig_key in model.config.sub_configs:
-                if getattr(config, subconfig_key) is not None:
-                    self.assertTrue(getattr(model.config, subconfig_key)._attn_implementation == "sdpa")
-
-            # Check we cannot set it to random values, and it raises an error
-            with self.assertRaisesRegex(ValueError, 'Specified `attn_implementation="foo"` is not supported'):
-                model.set_attn_implementation("foo")
-
-            # Should still be sdpa everywhere
-            self.assertTrue(model.config._attn_implementation == "sdpa")
-            for subconfig_key in model.config.sub_configs:
-                if getattr(config, subconfig_key) is not None:
-                    self.assertTrue(getattr(model.config, subconfig_key)._attn_implementation == "sdpa")
-
-    def test_can_set_attention_dynamically_composite_model(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            if not model_class._can_set_attn_implementation():
-                self.skipTest(reason="This model does not support setting its attention dynamically")
-            if not self._is_composite:
-                self.skipTest(reason="This model is not composite")
-
-            # Need to deepcopy here to avoid changing the _attn_implementation in-place
-            model_config = copy.deepcopy(config)
-            # Set eager everywhere (it sets it recursively on subconfigs)
-            model_config._attn_implementation = "eager"
-            model = model_class(model_config)
-
-            # sanity check to make sure everything is correctly eager
-            self.assertTrue(model.config._attn_implementation == "eager")
-            for subconfig_key in model.config.sub_configs:
-                if getattr(config, subconfig_key) is not None:
-                    self.assertTrue(getattr(model.config, subconfig_key)._attn_implementation == "eager")
-
-            if not all(
-                submodule._can_set_attn_implementation()
-                for submodule in model.modules()
-                if isinstance(submodule, PreTrainedModel)
-            ):
-                self.skipTest(reason="Parts of this model cannot set attention dynamically")
-
-            # Now, set only top-most to sdpa (should support it if it supports the dynamic switch)
-            model.set_attn_implementation({"": "sdpa"})
-
-            # Check only top-most was correctly changed
-            self.assertTrue(model.config._attn_implementation == "sdpa")
-            for subconfig_key in model.config.sub_configs:
-                if getattr(config, subconfig_key) is not None:
-                    self.assertTrue(getattr(model.config, subconfig_key)._attn_implementation == "eager")
-
-    @require_torch
-    def test_bc_torch_dtype(self):
-        """
-        Test that we can still use `torch_dtype` argument correctly, for BC.
-        """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            if "TimmBackbone" in model_class.__name__:
-                self.skipTest("TimmBackbone should not run this test")
-            # First check that it works correctly
-            model = model_class(copy.deepcopy(config))
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-
-                # Check that it works for all dtypes
-                for dtype in ["float16", "bfloat16", "float32", "auto", torch.float16, torch.bfloat16, torch.float32]:
-                    model_torch_dtype = model_class.from_pretrained(tmpdirname, torch_dtype=dtype)
-                    model_dtype = model_class.from_pretrained(tmpdirname, dtype=dtype)
-
-                    for (k1, v1), (k2, v2) in zip(
-                        model_torch_dtype.named_parameters(), model_dtype.named_parameters()
-                    ):
-                        with self.subTest(f"{dtype} for {model_class.__name__}.{k1}"):
-                            self.assertEqual(k1, k2)
-                            self.assertEqual(v1.dtype, v2.dtype)
-                            torch.testing.assert_close(v1, v2, msg=f"{k1} and  {k2} do not match: {v1} != {v2}")
-
-    def test_tp_plan_matches_params(self):
-        """Make sure that each entry of the tp plan matches at least one param (this avoid typos and/or edge cases
-        with regexes)"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        # If none of the config and subconfigs have a tp_plan, then skip (otherwise we should make sure to respect the plan)
-        if config.base_model_tp_plan is None and all(
-            getattr(getattr(config, key), "base_model_tp_plan", None) is None for key in config.sub_configs
-        ):
-            self.skipTest("Model does not have a TP plan.")
-
-        # Some MoE models alternate between a classic MLP and a MoE layer, in which case we want to have each one
-        # in order to test the whole tp plan
-        config_to_set = config.get_text_config()
-        config_to_set.first_k_dense_replace = 1  # means that the first layer (idx 0) will be MLP, then MoE
-        config_to_set.moe_layer_start_index = 1  # same as above but for Ernie 4.5...
-        config_to_set.mlp_only_layers = [0]  # same but for qwens
-
-        for model_class in self.all_model_classes:
-            model = model_class(copy.deepcopy(config))
-            param_names = {name for name, _ in model.named_parameters()} | {name for name, _ in model.named_buffers()}
-            module_names = {name for name, _ in model.named_modules()}
-            tp_plan = model.tp_plan
-            # Make sure the plan is not empty
-            self.assertTrue(
-                len(tp_plan) > 0,
-                f"No TP-plan found for class {model_class.__name__} even though the associated config has one",
-            )
-            pattern_usage = {}
-            for pattern in tp_plan:
-                # Check if this given pattern matches any param or module (the value attributed to the pattern does not matter)
-                pattern_usage[pattern] = any(
-                    _get_parameter_tp_plan(param, {pattern: ""}, is_weight=True) is not None for param in param_names
-                ) or any(
-                    _get_parameter_tp_plan(module, {pattern: ""}, is_weight=False) is not None
-                    for module in module_names
-                )
-
-            unused_entries = {k for k, v in pattern_usage.items() if not v}
-            self.assertTrue(
-                len(unused_entries) == 0, f"The following entries of the TP-plan are not valid: {unused_entries}"
-            )
-
-    def test_reverse_loading_mapping(self, check_keys_were_modified=True):
-        """Make sure we can load and save correctly the models having any weight renaming mapping or weight conversion
-        mapping.
-        Note that this test would be better if we could start from the serialized keys, and check that the model
-        keys correspond to the weight converions. However, when instantiating a model, it already has the "target"
-        keys (or modified keys after mapping) of the conversion mapping, so we have to do it the other way, i.e.
-        reverse the conversion and then check that those converted keys match correctly the conversions.
-
-        However, all the checks performed here should ensure everything is going as it should.
-
-        Args:
-            check_keys_were_modified (`bool`, *optional*, defaults to `True`):
-                Whether to expect keys being modified or not. In some cases, models do not change keys but
-                their weights, e.g. via transpose, memory alignment, etc.
-        """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-
-        #  Some MoE models alternate between a classic MLP and a MoE layer, in which case we want to have at
-        # lest one MoE layer here to check the mapping
-        config_to_set = config.get_text_config(decoder=True)
-        config_to_set.first_k_dense_replace = 1  # means that the first layer (idx 0) will be MLP, then MoE
-        config_to_set.moe_layer_start_index = 1  # same as above but for Ernie 4.5...
-        config_to_set.mlp_only_layers = [0]  # same but for qwens
-        config_to_set.num_dense_layers = 1  # lfm2_moe
-
-        for model_class in self.all_model_classes:
-            # Each individual model is a subtest
-            with self.subTest(model_class.__name__):
-                model = model_class(copy.deepcopy(config))
-                # Skip if no conversions
-                conversions = get_model_conversion_mapping(model, add_legacy=False)
-                if len(conversions) == 0:
-                    self.skipTest("No conversion found for this model")
-
-                # Find the model keys, so the targets according to the conversions
-                model_keys = list(model.state_dict().keys())
-
-                with tempfile.TemporaryDirectory() as tmpdirname:
-                    # Serialize with reverse mapping
-                    model.save_pretrained(tmpdirname)
-                    state_dict = load_file(os.path.join(tmpdirname, "model.safetensors"))
-                    # Get all the serialized keys that we just saved according to the reverse mapping
-                    serialized_keys = list(state_dict.keys())
-
-                if check_keys_were_modified:
-                    # They should be different, otherwise we did not perform any mapping
-                    self.assertNotEqual(sorted(serialized_keys), sorted(model_keys), "No key mapping was performed!")
-
-                # Check that for each conversion entry, we at least map to one key
-                for conversion in conversions:
-                    for source_pattern in conversion.source_patterns:
-                        # Sometimes the mappings specify keys that are tied, so absent from the saved state dict
-                        if isinstance(conversion, WeightRenaming):
-                            # We need to revert the target pattern to make it compatible with regex search
-                            target_pattern_reversed = conversion.target_patterns[0]
-                            captured_group = process_target_pattern(source_pattern)[1]
-                            if captured_group:
-                                target_pattern_reversed = target_pattern_reversed.replace(r"\1", captured_group)
-                            if any(re.search(target_pattern_reversed, k) for k in model.all_tied_weights_keys.keys()):
-                                continue
-                        num_matches = sum(re.search(source_pattern, key) is not None for key in serialized_keys)
-                        self.assertTrue(
-                            num_matches > 0,
-                            f"`{source_pattern}` in `{conversion}` did not match any of the source keys. "
-                            "This indicates whether that the pattern is not properly written, ot that it could not be reversed correctly",
-                        )
-
-                # If everything is still good at this point, let's test that we perform the same operations both when
-                # reverting ops from `from_pretrained` and from `__init__`
-                with tempfile.TemporaryDirectory() as tmpdirname:
-                    # The model was instantiated from __init__ before being saved
-                    model.save_pretrained(tmpdirname)
-                    state_dict_saved_from_init = load_file(os.path.join(tmpdirname, "model.safetensors"))
-
-                    # Now reload it
-                    model_reloaded = model_class.from_pretrained(tmpdirname)
-
-                    # Make sure both loaded state_dict are identical
-                    self.assertTrue(compare_state_dicts(model_reloaded.state_dict(), model.state_dict()))
-
-                    # The model was instantiated from `from_pretrained` before being saved
-                    model_reloaded.save_pretrained(tmpdirname)
-                    state_dict_saved_from_pretrained = load_file(os.path.join(tmpdirname, "model.safetensors"))
-
-                    # Make sure both saved state_dict are identical
-                    self.assertTrue(compare_state_dicts(state_dict_saved_from_init, state_dict_saved_from_pretrained))
-
-    def test_can_load_from_already_mapped_keys(self):
-        """Test that we can correctly reload a model if we chose `save_original_format=False` in `save_pretrained`,
-        i.e. we do not reapply weight conversions when reloading if it was saved correctly already.
-        """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-
-        for model_class in self.all_model_classes:
-            # Each individual model is a subtest
-            with self.subTest(model_class.__name__):
-                model = model_class(copy.deepcopy(config))
-
-                # Skip if no conversions
-                conversions = get_model_conversion_mapping(model, add_legacy=False)
-                if len(conversions) == 0:
-                    self.skipTest("No conversion found for this model")
-
-                with tempfile.TemporaryDirectory() as tmpdirname:
-                    # Serialize without reverting the mapping
-                    model.save_pretrained(tmpdirname, save_original_format=False)
-                    model_reloaded = model_class.from_pretrained(tmpdirname)
-                    # Make sure both saved state_dict are identical
-                    self.assertTrue(compare_state_dicts(model.state_dict(), model_reloaded.state_dict()))
 
     def _text_features_prepare_config_and_inputs(self):
         """
@@ -4817,6 +3460,7 @@ class ModelTesterMixin:
                 or "input_values" in key
                 or "input_features" in key
                 or key in ["padding_mask", "is_longer", "feature_attention_mask"]
+                or (config.model_type == "musicflamingo" and key == "input_ids")
             }
         return config, inputs_dict
 
@@ -4957,15 +3601,6 @@ class ModelTesterMixin:
                     hasattr(outputs, "pooler_output"),
                     "get_text_features() must return a BaseModelOutput with pooler_output",
                 )
-                self.assertTrue(
-                    hasattr(outputs, "hidden_states"),
-                    "get_text_features() must return a BaseModelOutput with hidden_states",
-                )
-                if self.has_attentions:
-                    self.assertTrue(
-                        hasattr(outputs, "attentions"),
-                        "get_text_features() must return a BaseModelOutput with attentions",
-                    )
 
                 # Test against (batch_size, seq_len, hidden_size)
                 last_hidden_state = outputs.last_hidden_state
@@ -4988,6 +3623,11 @@ class ModelTesterMixin:
 
             with torch.no_grad():
                 outputs = model.get_text_features(**inputs_dict)
+            self.assertTrue(
+                hasattr(outputs, "hidden_states"),
+                "get_text_features() must return a BaseModelOutput with hidden_states",
+            )
+
             # hidden_states = outputs.encoder_hidden_states if config.is_encoder_decoder else outputs.hidden_states
             hidden_states = outputs.hidden_states
             expected_num_hidden_states = self._text_features_get_expected_num_hidden_states()
@@ -5021,6 +3661,11 @@ class ModelTesterMixin:
 
             with torch.no_grad():
                 outputs = model.get_text_features(**inputs_dict)
+            self.assertTrue(
+                hasattr(outputs, "attentions"),
+                "get_text_features() must return a BaseModelOutput with attentions",
+            )
+
             attentions = outputs.attentions
             # model.text_model(**inputs_dict) also no attentions for aimv2
             expected_num_attentions = self._text_features_get_expected_num_attentions()
@@ -5075,24 +3720,14 @@ class ModelTesterMixin:
                     hasattr(outputs, "pooler_output"),
                     "get_image_features() must return a BaseModelOutput with pooler_output",
                 )
-                self.assertTrue(
-                    hasattr(outputs, "hidden_states"),
-                    "get_image_features() must return a BaseModelOutput with hidden_states",
-                )
-                if self.has_attentions:
-                    self.assertTrue(
-                        hasattr(outputs, "attentions"),
-                        "get_image_features() must return a BaseModelOutput with attentions",
-                    )
-
                 if getattr(self, "skip_test_image_features_output_shape", False):
                     return
 
                 last_hidden_state_shape = outputs.last_hidden_state.shape
-                batch_size = (
-                    inputs_dict["pixel_values"].shape[0]
-                    if "pixel_values" in inputs_dict
-                    else inputs_dict["pixel_values_images"].shape[0]
+                batch_size = next(
+                    inputs_dict[key].shape[0]
+                    for key in ("pixel_values", "pixel_values_images", "flattened_patches")
+                    if key in inputs_dict
                 )
                 self.assertEqual(
                     last_hidden_state_shape[0],
@@ -5113,27 +3748,61 @@ class ModelTesterMixin:
                     "out_hidden_size",
                     "hidden_size",
                     "hidden_dim",
+                    "mm_embed_dim",  # gemma4-only
                 ]
-                hidden_size = None
-                for attr in attribute_candidates:
-                    if hasattr(vision_config, attr):
-                        hidden_size = getattr(vision_config, attr)
-                        break
-                    elif isinstance(vision_config, dict) and attr in vision_config:
-                        hidden_size = vision_config[attr]
-                        break
+                if "Fuyu" in model_class.__name__:
+                    # very old model without an encoder - simple MLP as vision backbone
+                    # add a knob here to not overwrite the whole test
+                    hidden_size = config.get_text_config().hidden_size
                 else:
-                    raise ValueError("Cannot find the hidden size attribute in vision_config")
-                if isinstance(hidden_size, (list, tuple)):
-                    hidden_size = hidden_size[-1]
+                    hidden_size = None
+                    for attr in attribute_candidates:
+                        if hasattr(vision_config, attr):
+                            hidden_size = getattr(vision_config, attr)
+                            break
+                        elif isinstance(vision_config, dict) and attr in vision_config:
+                            hidden_size = vision_config[attr]
+                            break
+                    else:
+                        raise ValueError("Cannot find the hidden size attribute in vision_config")
+                    if isinstance(hidden_size, (list, tuple)):
+                        hidden_size = hidden_size[-1]
                 self.assertEqual(
                     last_hidden_state_shape[-1],
                     hidden_size,
                     f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
                 )
-
             else:
                 self.assertIsInstance(outputs, tuple, "get_image_features() must return a tuple if return_dict=False")
+
+    def test_get_image_features_pooler_output(self):
+        """
+        Generation assumes that encoded images always follow certain layout. This test is IMPORTANT
+        and should NEVER be skipped unless your model override beam-search expansion on `generate()`
+        """
+        for model_class in self.all_model_classes:
+            if model_class.__name__ not in get_values(MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES):
+                continue
+            if not hasattr(model_class, "get_image_features"):
+                continue
+
+            config, inputs_dict = self._image_features_prepare_config_and_inputs()
+            model = model_class(config).eval().to(torch_device)
+            with torch.no_grad():
+                pooler_output = model.get_image_features(**inputs_dict, return_dict=True).pooler_output
+            if pooler_output is None:
+                continue
+
+            self.assertEqual(
+                len(pooler_output),
+                self.model_tester.batch_size,
+                f"`pooler_output` should have one entry per image: {len(pooler_output)} != {self.model_tester.batch_size}",
+            )
+            self.assertEqual(
+                pooler_output[0].ndim,
+                2,
+                f"each sample in `pooler_output` should be a 2D array but got {pooler_output[0].ndim}",
+            )
 
     def test_get_image_features_hidden_states(self):
         def check_hidden_states_output(inputs_dict, config, model_class):
@@ -5144,6 +3813,11 @@ class ModelTesterMixin:
             with torch.no_grad():
                 outputs = model.get_image_features(**inputs_dict)
             # hidden_states = outputs.encoder_hidden_states if config.is_encoder_decoder else outputs.hidden_states
+            self.assertTrue(
+                hasattr(outputs, "hidden_states"),
+                "get_image_features() must return a BaseModelOutput with hidden_states",
+            )
+
             hidden_states = outputs.hidden_states
             expected_num_hidden_states = self._image_features_get_expected_num_hidden_states()
             self.assertIsNotNone(hidden_states, "hidden_states should not be None")
@@ -5154,6 +3828,7 @@ class ModelTesterMixin:
                 continue
 
             config, inputs_dict = self._image_features_prepare_config_and_inputs()
+            self._check_features_ignore_output_hidden_states(model_class, config, inputs_dict, "get_image_features")
 
             inputs_dict["output_hidden_states"] = True
             check_hidden_states_output(inputs_dict, config, model_class)
@@ -5170,6 +3845,53 @@ class ModelTesterMixin:
             set_value_subconfigs(config, "output_hidden_states", True)
             check_hidden_states_output(inputs_dict, config, model_class)
 
+    def _check_features_ignore_output_hidden_states(self, model_class, config, inputs_dict, method_name):
+        """
+        The features are the same whether or not all hidden states are requested. Models that build their features
+        from `vision_feature_layer(s)` only capture those hidden states by default, matching a full capture.
+        """
+        inputs_dict = {k: v for k, v in inputs_dict.items() if k != "output_hidden_states"}
+        model = model_class(copy.deepcopy(config)).to(torch_device).eval()
+        with torch.no_grad():
+            outputs = getattr(model, method_name)(**inputs_dict, return_dict=True)
+            outputs_all = getattr(model, method_name)(**inputs_dict, output_hidden_states=True, return_dict=True)
+            # Selecting other hidden states must not drop the ones the features use
+            outputs_first = getattr(model, method_name)(**inputs_dict, output_hidden_states=[0], return_dict=True)
+
+        def features(output):
+            return {
+                k: features(v) if isinstance(v, dict) else v
+                for k, v in output.items()
+                if not k.endswith(("hidden_states", "attentions")) and isinstance(v, (torch.Tensor, dict, tuple, list))
+            }
+
+        torch.testing.assert_close(features(outputs), features(outputs_all))
+        torch.testing.assert_close(features(outputs_first), features(outputs_all))
+        self.assertIsNotNone(outputs_first.hidden_states[0], "The selected hidden state should be captured")
+
+        # Most models only capture hidden states when requested, so there is nothing to compare
+        hidden_states = outputs.hidden_states
+        if hidden_states is None:
+            return
+
+        hidden_states_all = outputs_all.hidden_states
+        self.assertIsNotNone(hidden_states_all, "`output_hidden_states=True` should capture all hidden states")
+        self.assertEqual(len(hidden_states), len(hidden_states_all))
+        for h, h_all in zip(hidden_states, hidden_states_all):
+            self.assertIsNotNone(h_all, "`output_hidden_states=True` should capture all hidden states")
+            if h is not None:
+                torch.testing.assert_close(h, h_all)
+
+        uses_vision_feature_layer = False
+        for sub_config in [config, *(getattr(config, key, None) for key in config.sub_configs)]:
+            uses_vision_feature_layer |= getattr(sub_config, "vision_feature_layer", None) is not None
+
+        if uses_vision_feature_layer:
+            self.assertTrue(
+                any(h is None for h in hidden_states),
+                "Features built from `vision_feature_layer` should only capture the hidden states they use",
+            )
+
     def test_get_image_features_attentions(self):
         def check_attentions_output(inputs_dict, config, model_class):
             model = model_class(copy.deepcopy(config))
@@ -5179,6 +3901,11 @@ class ModelTesterMixin:
 
             with torch.no_grad():
                 outputs = model.get_image_features(**inputs_dict)
+
+            self.assertTrue(
+                hasattr(outputs, "attentions"),
+                "get_image_features() must return a BaseModelOutput with attentions",
+            )
             attentions = outputs.attentions
             # model.text_model(**inputs_dict) also no attentions for aimv2
             expected_num_attentions = self._image_features_get_expected_num_attentions()
@@ -5227,30 +3954,26 @@ class ModelTesterMixin:
                 outputs = model.get_audio_features(**inputs_dict)
 
             if return_dict in (True, None):
-                self.assertTrue(isinstance(outputs, ModelOutput), "get_audio_features() must return a BaseModelOutput")
+                self.assertTrue(
+                    isinstance(outputs, ModelOutput), "get_audio_features() must return a BaseModelOutputWithPooling"
+                )
                 self.assertTrue(
                     hasattr(outputs, "last_hidden_state"),
-                    "get_audio_features() must return a BaseModelOutput with last_hidden_state",
+                    "get_audio_features() must return a BaseModelOutputWithPooling with last_hidden_state",
                 )
                 self.assertTrue(
                     hasattr(outputs, "pooler_output"),
-                    "get_audio_features() must return a BaseModelOutput with pooler_output",
+                    "get_audio_features() must return a BaseModelOutputWithPooling with pooler_output",
                 )
-                self.assertTrue(
-                    hasattr(outputs, "hidden_states"),
-                    "get_audio_features() must return a BaseModelOutput with hidden_states",
-                )
-                if self.has_attentions:
-                    self.assertTrue(
-                        hasattr(outputs, "attentions"),
-                        "get_audio_features() must return a BaseModelOutput with attentions",
-                    )
-
                 if getattr(self, "skip_test_audio_features_output_shape", False):
                     return
 
                 last_hidden_state_shape = outputs.last_hidden_state.shape
-                batch_size = inputs_dict["input_features"].shape[0]
+
+                if "input_features" in inputs_dict:
+                    batch_size = inputs_dict["input_features"].shape[0]
+                else:
+                    batch_size = inputs_dict["input_values"].shape[0]
                 self.assertEqual(
                     last_hidden_state_shape[0],
                     batch_size,
@@ -5263,9 +3986,14 @@ class ModelTesterMixin:
                 elif hasattr(audio_config, "hidden_size"):
                     hidden_size = audio_config.hidden_size
                 elif hasattr(audio_config, "encoder_config"):
-                    hidden_size = audio_config.encoder_config.hidden_dim
+                    if hasattr(audio_config.encoder_config, "hidden_size"):
+                        hidden_size = audio_config.encoder_config.hidden_size
+                    else:
+                        hidden_size = audio_config.encoder_config.hidden_dim
                 elif hasattr(audio_config, "encoder_ffn_dim"):
                     hidden_size = audio_config.encoder_ffn_dim
+                elif hasattr(audio_config, "out_hidden_size"):
+                    hidden_size = audio_config.out_hidden_size
                 self.assertEqual(
                     last_hidden_state_shape[-1],
                     hidden_size,
@@ -5283,6 +4011,11 @@ class ModelTesterMixin:
 
             with torch.no_grad():
                 outputs = model.get_audio_features(**inputs_dict)
+
+            self.assertTrue(
+                hasattr(outputs, "hidden_states"),
+                "get_audio_features() must return a BaseModelOutputWithPooling with hidden_states",
+            )
             hidden_states = outputs.hidden_states
             expected_num_hidden_states = self._audio_features_get_expected_num_hidden_states()
             self.assertIsNotNone(hidden_states, "hidden_states should not be None")
@@ -5293,6 +4026,7 @@ class ModelTesterMixin:
                 continue
 
             config, inputs_dict = self._audio_features_prepare_config_and_inputs()
+            self._check_features_ignore_output_hidden_states(model_class, config, inputs_dict, "get_audio_features")
 
             inputs_dict["output_hidden_states"] = True
             check_hidden_states_output(inputs_dict, config, model_class)
@@ -5315,6 +4049,12 @@ class ModelTesterMixin:
 
             with torch.no_grad():
                 outputs = model.get_audio_features(**inputs_dict)
+
+            self.assertTrue(
+                hasattr(outputs, "attentions"),
+                "get_audio_features() must return a BaseModelOutputWithPooling with attentions",
+            )
+
             attentions = outputs.attentions
             expected_num_attentions = self._audio_features_get_expected_num_attentions()
             self.assertIsNotNone(attentions, "attentions should not be None")
@@ -5368,16 +4108,6 @@ class ModelTesterMixin:
                     hasattr(outputs, "pooler_output"),
                     "get_video_features() must return a BaseModelOutput with pooler_output",
                 )
-                self.assertTrue(
-                    hasattr(outputs, "hidden_states"),
-                    "get_video_features() must return a BaseModelOutput with hidden_states",
-                )
-                if self.has_attentions:
-                    self.assertTrue(
-                        hasattr(outputs, "attentions"),
-                        "get_video_features() must return a BaseModelOutput with attentions",
-                    )
-
                 if getattr(self, "skip_test_video_features_output_shape", False):
                     return
 
@@ -5406,8 +4136,52 @@ class ModelTesterMixin:
                     f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
                 )
 
+                if (
+                    model_class.__name__ in get_values(MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES)
+                    and outputs.pooler_output is not None
+                ):
+                    self.assertEqual(
+                        len(outputs.pooler_output),
+                        self.model_tester.batch_size,
+                        f"batch_size mismatch for `pooler_output`: {len(outputs.pooler_output)} != {self.model_tester.batch_size}",
+                    )
+                    self.assertEqual(
+                        outputs.pooler_output[0].ndim,
+                        2,
+                        f"each sample in `pooler_output` should be a 2D array but got {outputs.pooler_output[0].ndim}",
+                    )
+
             else:
                 self.assertIsInstance(outputs, tuple, "get_video_features() must return a tuple if return_dict=False")
+
+    def test_get_video_features_pooler_output(self):
+        """
+        Generation assumes that encoded images always follow certain layout. This test is IMPORTANT
+        and should NEVER be skipped unless your model override beam-search expansion on `generate()`
+        """
+        for model_class in self.all_model_classes:
+            if model_class.__name__ not in get_values(MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES):
+                continue
+            if not hasattr(model_class, "get_video_features"):
+                continue
+
+            config, inputs_dict = self._video_features_prepare_config_and_inputs()
+            model = model_class(config).eval().to(torch_device)
+            with torch.no_grad():
+                pooler_output = model.get_video_features(**inputs_dict, return_dict=True).pooler_output
+            if pooler_output is None:
+                continue
+
+            self.assertEqual(
+                len(pooler_output),
+                self.model_tester.batch_size,
+                f"batch_size mismatch for `pooler_output`: {len(pooler_output)} != {self.model_tester.batch_size}",
+            )
+            self.assertEqual(
+                pooler_output[0].ndim,
+                2,
+                f"each sample in `pooler_output` should be a 2D array but got {pooler_output[0].ndim}",
+            )
 
     def test_get_video_features_hidden_states(self):
         def check_hidden_states_output(inputs_dict, config, model_class):
@@ -5417,6 +4191,12 @@ class ModelTesterMixin:
 
             with torch.no_grad():
                 outputs = model.get_video_features(**inputs_dict)
+
+            self.assertTrue(
+                hasattr(outputs, "hidden_states"),
+                "get_video_features() must return a BaseModelOutput with hidden_states",
+            )
+
             hidden_states = outputs.hidden_states
             expected_num_hidden_states = self._video_features_get_expected_num_hidden_states()
             self.assertIsNotNone(hidden_states, "hidden_states should not be None")
@@ -5427,6 +4207,7 @@ class ModelTesterMixin:
                 continue
 
             config, inputs_dict = self._video_features_prepare_config_and_inputs()
+            self._check_features_ignore_output_hidden_states(model_class, config, inputs_dict, "get_video_features")
 
             inputs_dict["output_hidden_states"] = True
             check_hidden_states_output(inputs_dict, config, model_class)
@@ -5449,6 +4230,12 @@ class ModelTesterMixin:
 
             with torch.no_grad():
                 outputs = model.get_video_features(**inputs_dict)
+
+            self.assertTrue(
+                hasattr(outputs, "attentions"),
+                "get_video_features() must return a BaseModelOutput with attentions",
+            )
+
             attentions = outputs.attentions
             expected_num_attentions = self._video_features_get_expected_num_attentions()
             self.assertIsNotNone(attentions, "attentions should not be None")
@@ -5550,118 +4337,267 @@ class ModelTesterMixin:
                         with torch.no_grad():
                             _ = model(**all_inputs)
 
+    def test_output_router_logits_from_config(self):
+        """`config.output_router_logits` turns the router logits on, and an explicit forward argument wins over it.
+        A head that wraps a MoE backbone has to resolve the flag against the config like the backbone does, otherwise
+        the config setting is silently ignored."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        if not hasattr(config.get_text_config(decoder=True), "output_router_logits"):
+            self.skipTest("This model has no `output_router_logits` in its config.")
 
-global_rng = random.Random()
+        for model_class in self.all_model_classes:
+            with self.subTest(model_class.__name__):
+                return_type = model_class.forward.__annotations__.get("return")
+                output_fields = set().union(
+                    *(getattr(t, "__dataclass_fields__", {}).keys() for t in (get_args(return_type) or (return_type,)))
+                )
+                # Only base models and causal/multimodal LMs expose `router_logits`
+                if model_class.__name__ not in [
+                    *get_values(MODEL_MAPPING_NAMES),
+                    *get_values(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES),
+                    *get_values(MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES),
+                ]:
+                    continue
+                self.assertIn(
+                    "router_logits", output_fields, f"{model_class.__name__} output has no `router_logits` field"
+                )
 
+                model = model_class(copy.deepcopy(config)).to(device=torch_device)
+                model.eval()
+                model.config.get_text_config(decoder=True).output_router_logits = False
+                inputs = self._prepare_for_class(inputs_dict, model_class)
+                inputs.pop("output_router_logits", None)
 
-def compare_state_dicts(state_dict1, state_dict2) -> bool:
-    """Make sure 2 state dicts are the exact same"""
-    # Make sure the keys are the exact same
-    if sorted(state_dict1.keys()) != sorted(state_dict2.keys()):
-        raise ValueError("The keys of both state dict are not the same")
+                with torch.no_grad():
+                    explicit = model(**inputs, output_router_logits=True)
+                    self.assertFalse(model(**inputs).router_logits, "router logits returned with the flag off")
 
-    for k, v1 in state_dict1.items():
-        v2 = state_dict2[k]
-        try:
-            torch.testing.assert_close(v1, v2)
-        except Exception as e:
-            raise AssertionError(f"For key {k}: {e}")
+                    model.config.get_text_config(decoder=True).output_router_logits = True
+                    from_config = model(**inputs)
+                    self.assertTrue(from_config.router_logits, "`config.output_router_logits=True` was ignored")
+                    if getattr(explicit, "aux_loss", None) is not None:
+                        self.assertIsNotNone(
+                            from_config.aux_loss, "`config.output_router_logits=True` skipped the aux loss"
+                        )
+                    self.assertFalse(
+                        model(**inputs, output_router_logits=False).router_logits,
+                        "an explicit `output_router_logits=False` did not win over the config",
+                    )
 
-    return True
+    def test_can_capture_specific_layers_hidden_states(self):
+        """
+        Test that we can capture only a subset of the hidden states with `output_hidden_states`.
+        """
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
+        for model_class in self.all_model_classes:
+            # Each individual model is a subtest
+            with self.subTest(model_class.__name__):
+                model = model_class(copy.deepcopy(config)).to(device=torch_device)
+                model.eval()
 
-@contextmanager
-def seeded_weight_init():
-    """Add a seed before weight initialization, to get the same random weights deterministically"""
-    try:
-        # Monkey patch the method to add a seed (we do it on PreTrainedModel._initialize_weights, which wraps
-        # `_init_weights` so that it can add the seed for composite models as well)
-        original_initialize_weights = PreTrainedModel._initialize_weights
+                can_set_hidden_states_layers = any(
+                    "hidden_states" in (module._can_record_outputs or {})
+                    and not isinstance(module._can_record_outputs["hidden_states"], list)
+                    for module in model.modules()
+                    if isinstance(module, PreTrainedModel)
+                )
+                if not can_set_hidden_states_layers:
+                    self.skipTest(
+                        "Cannot capture hidden states, or cannot correctly set layer indices due to several classes capturing at the same time"
+                    )
 
-        def seeded_initialize_weights(*args, **kwargs):
-            set_seed(42)
-            original_initialize_weights(*args, **kwargs)
+                # Prepare inputs
+                inputs = self._prepare_for_class(inputs_dict, model_class)
 
-        PreTrainedModel._initialize_weights = seeded_initialize_weights
+                # Despite the previous skip based on decorators, some models do not propagate the outputs correctly.......
+                torch.manual_seed(0)  # Some models are random in eval (e.g. ViTMAE's masking)
+                out = model(**inputs, output_hidden_states=True)
+                if "hidden_states" in out:
+                    hidden_states = out.hidden_states
+                elif "text_model_output" in out and "hidden_states" in out.text_model_output:
+                    hidden_states = out.text_model_output.hidden_states
+                else:
+                    self.skipTest(
+                        f"{model_class.__name__} does not propagate hidden states correctly or uses another name"
+                    )
 
-        yield
-    finally:
-        # Restore it
-        PreTrainedModel._initialize_weights = original_initialize_weights
+                # Indices select hidden states as they appear in the full output, so negative indices count from the end.
+                # They are resolved from the config, so every capturing model's config must define the number of layers
+                supports_negative_indices = all(
+                    getattr(module.config, getattr(specs, "num_hidden_layers_key", "num_hidden_layers"), None)
+                    is not None
+                    for module in model.modules()
+                    if isinstance(module, PreTrainedModel)
+                    and (specs := (module._can_record_outputs or {}).get("hidden_states")) is not None
+                )
+                num_hidden_states = len(hidden_states)
+                indices_to_capture = [*range(0, num_hidden_states, 2)]
+                if supports_negative_indices:
+                    indices_to_capture.append(-1)
+                torch.manual_seed(0)
+                out = model(**inputs, output_hidden_states=indices_to_capture)
+                captured = out.hidden_states if "hidden_states" in out else out.text_model_output.hidden_states
+                self.assertEqual(len(captured), num_hidden_states)
+                kept = {i % num_hidden_states for i in indices_to_capture}
+                for i in range(num_hidden_states):
+                    if i in kept:
+                        torch.testing.assert_close(captured[i], hidden_states[i])
+                    else:
+                        self.assertIsNone(captured[i])
 
+    @require_torch_accelerator
+    @require_kernels
+    def test_kernels_can_run_without_crashing_inference(self):
+        """
+        Check whether activating kernels and then running through some input leads to an (value) error (inference)
+        """
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
 
-@contextmanager
-def skip_weight_init():
-    """Skip weight initialization by `_init_weights` altogether."""
-    try:
-        original_initialize_weights = PreTrainedModel._initialize_weights
+        for model_class in self.all_model_classes:
+            model = model_class(config).to(torch_device)
+            model.eval()
+            model.use_kernels = True
 
-        # Just do nothing instead
-        def skip_initialize_weights(*args, **kwargs):
-            pass
+            prepared_inputs = self._prepare_for_class(inputs, model_class)
+            prepared_inputs = {
+                k: v.to(torch_device) if isinstance(v, torch.Tensor) else v for k, v in prepared_inputs.items()
+            }
 
-        PreTrainedModel._initialize_weights = skip_initialize_weights
+            model(**prepared_inputs)
 
-        yield
-    finally:
-        # Restore it
-        PreTrainedModel._initialize_weights = original_initialize_weights
+    @require_torch_accelerator
+    @require_kernels
+    def test_kernels_can_run_without_crashing_training(self):
+        """
+        Check whether activating kernels and then running through some input leads to an (value) error (training)
 
+        # NOTE: We run the original `test_training` and modify to trigger kernelization after calling `.train`
+                (otherwise we need to override 100s of models manually).
+        """
+        original_train = PreTrainedModel.train
 
-def find_parent_traceback(full_param_name: str, model: PreTrainedModel) -> tuple[str, str, str]:
-    """From a given parameter or buffer `full_param_name`, find its immediate parent class name and immediate
-    PreTrainedModel parent class name."""
-    parent_name, name = full_param_name.rsplit(".", 1) if "." in full_param_name else ("", full_param_name)
-    parent = model.get_submodule(parent_name)
-    immediate_parent_class = type(parent).__name__
-    # Go back recursively to find the first PreTrainedModel from which we inherit
-    while not isinstance(parent, PreTrainedModel):
-        parent_name = parent_name.rsplit(".", 1)[0] if "." in parent_name else ""
-        parent = model.get_submodule(parent_name)
-    # Get the exact XXXPreTrainedModel
-    pretrained_parent_class = next(x.__name__ for x in type(parent).mro() if "PreTrainedModel" in x.__name__)
-    # Some models directly inherit from `PreTrainedModel` instead of `XXXPreTrainedModel`
-    if pretrained_parent_class == "PreTrainedModel":
-        pretrained_parent_class = type(parent).__name__
+        def train_with_kernels(model, mode=True):
+            result = original_train(model, mode)
 
-    return name, immediate_parent_class, pretrained_parent_class
+            if mode and not model.use_kernels:
+                model.use_kernels = True
 
+            return result
 
-def ids_tensor(shape, vocab_size, rng=None, name=None):
-    #  Creates a random int32 tensor of the shape within the vocab size
-    if rng is None:
-        rng = global_rng
+        with patch.object(PreTrainedModel, "train", train_with_kernels):
+            self.test_training()
 
-    total_dims = 1
-    for dim in shape:
-        total_dims *= dim
+    def test_bc_cache_name_forward(self):
+        """Test that BC is correctly handled in `forward` for the cache name."""
+        from transformers.cache_utils import DynamicCache, EncoderDecoderCache
 
-    values = []
-    for _ in range(total_dims):
-        values.append(rng.randint(0, vocab_size - 1))
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
-    return torch.tensor(data=values, dtype=torch.long, device=torch_device).view(shape).contiguous()
+        for model_class in self.all_model_classes:
+            # Copy to avoid polluting between iterations
+            local_inputs_dict = copy.deepcopy(inputs_dict)
+            with self.subTest(model_class.__name__):
+                model = model_class(config).to(torch_device)
+                model.eval()
 
+                if "cache" not in inspect.signature(model.forward).parameters.keys():
+                    self.skipTest("Do not take a cache as input to forward")
 
-def random_attention_mask(shape, rng=None, name=None):
-    attn_mask = ids_tensor(shape, vocab_size=2, rng=None, name=None)
-    # make sure that at least one token is attended to for each batch
-    # we choose the 1st token so this property of `at least one being non-zero` still holds after applying causal mask
-    attn_mask[:, 0] = 1
-    return attn_mask
+                if "use_cache" in inspect.signature(model.forward).parameters.keys():
+                    local_inputs_dict["use_cache"] = True
+                output = model(**local_inputs_dict)
+                if (
+                    not isinstance(output, ModelOutput)
+                    or "cache" not in output
+                    or type(output.cache) not in (DynamicCache, EncoderDecoderCache)
+                ):
+                    self.skipTest("Not returning cache or non standard Cache")
 
+                old_name = "cache_params" if all(output.cache.is_linear) else "past_key_values"
+                empty_cache = DynamicCache(config=config.get_text_config(decoder=True))
+                if isinstance(output.cache, EncoderDecoderCache):
+                    empty_cache = EncoderDecoderCache(empty_cache, copy.deepcopy(empty_cache))
 
-def floats_tensor(shape, scale=1.0, rng=None, name=None):
-    """Creates a random float32 tensor"""
-    if rng is None:
-        rng = global_rng
+                local_inputs_dict[old_name] = copy.deepcopy(empty_cache)
+                # Make sure we raise the deprecation warning
+                with warnings.catch_warnings(record=True) as warning_list:
+                    output_old_name = model(**local_inputs_dict)
+                self.assertTrue(any(f"`{old_name}` is deprecated" in str(warn.message) for warn in warning_list))
 
-    total_dims = 1
-    for dim in shape:
-        total_dims *= dim
+                local_inputs_dict.pop(old_name)
+                local_inputs_dict["cache"] = copy.deepcopy(empty_cache)
+                output_new_name = model(**local_inputs_dict)
 
-    values = []
-    for _ in range(total_dims):
-        values.append(rng.random() * scale)
+                self.assertTrue(output_old_name.cache is not None)
+                self.assertTrue(output_new_name.cache is not None)
+                # Usually the method to fully check the cache will exist, otherwise perform a very easy check to avoid
+                # duplicating code
+                if hasattr(self, "_check_caches_are_equal"):
+                    self._check_caches_are_equal(output_old_name.cache, output_new_name.cache)
+                else:
+                    self.assertEqual(output_old_name.cache.get_seq_length(), output_new_name.cache.get_seq_length())
+                    self.assertTrue(output_old_name.cache.get_seq_length() > 0)
 
-    return torch.tensor(data=values, dtype=torch.float, device=torch_device).view(shape).contiguous()
+    @slow
+    @require_torch_gpu
+    def test_flash_attention_kv_latents_match_expanded_kv(self):
+        """
+        Tests that when decoding with FA3 or FA4, MLA layers attending to their KV latents (using the `qv` input) match
+        the same layers attending to the expanded KV.
+        """
+        # Only FA3 on Hopper and FA4 on Blackwell take the `qv` input
+        major = torch.cuda.get_device_capability()[0]
+        if major == 9 and is_flash_attn_3_available(kernels_fallback_ok=True):
+            attn_implementation = "flash_attention_3"
+        elif major in (10, 11) and is_flash_attn_4_available(kernels_fallback_ok=True):
+            attn_implementation = "flash_attention_4"
+        else:
+            self.skipTest("Attending to KV latents needs FA3 on Hopper or FA4 on Blackwell")
+
+        # Only generative text models with MLA layers have KV latents in their config
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        if not hasattr(config, "kv_lora_rank") or not self.all_generative_model_classes:
+            self.skipTest("Not a generative text model with KV latents")
+        model_classes = [c for c in self.all_generative_model_classes if c._supports_flash_attn]
+        if not model_classes:
+            self.skipTest("No generative model class supports flash attention")
+
+        # Use the latent dims of the real model (instance, to resolve derived defaults)
+        from transformers.integrations.latent_attention import _attention_supports_latents
+
+        real = type(config)()
+        dims = {k: getattr(real, k) for k in ("kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim")}
+        config, _ = type(self.model_tester)(self, **dims).prepare_config_and_inputs_for_common()
+
+        # Aux function to run the model with or without attention from latents
+        def decode_logits(model, input_ids, use_latents):
+            gate = "transformers.integrations.latent_attention.use_latents_for_attention"
+            cache = model(input_ids[:, :-2], use_cache=True).cache
+            with patch(gate, lambda *args, **kwargs: use_latents):
+                return model(input_ids[:, -2:], cache=cache).logits
+
+        for model_class in model_classes:
+            with self.subTest(model_class.__name__):
+                model = model_class._from_config(config, attn_implementation=attn_implementation, dtype=torch.bfloat16)
+                model = model.to(torch_device).eval()
+                # Some layers with KV latents always expand them, like DSA layers
+                if not any(getattr(module, "is_mla", False) for module in model.modules()):
+                    self.skipTest("No layer attends to its KV latents")
+                # Skip if the kernels don't take the latent dims of the real model. The check uses the implementation
+                # of the loaded model, which is a Hub kernel when the flash attention package is not installed
+                if not _attention_supports_latents(
+                    model.config._attn_implementation,
+                    real.qk_rope_head_dim,
+                    real.kv_lora_rank,
+                    real.num_attention_heads,
+                ):
+                    self.skipTest(f"{attn_implementation} cannot attend to KV latents with the dims of this model")
+
+                # Run the model with and without attention from latents
+                input_ids = ids_tensor([2, 8], config.vocab_size)
+                with torch.no_grad():
+                    expected = decode_logits(model, input_ids, use_latents=False)
+                    result = decode_logits(model, input_ids, use_latents=True)
+                # The two paths round differently in bf16
+                torch.testing.assert_close(result, expected, atol=1e-2, rtol=1e-2)
