@@ -76,6 +76,25 @@ class Zonos3SmallDelayPatternLogitsProcessor(LogitsProcessor):
         self.only_eos = None
         self.span_start = None
 
+    def _init_masks(self, input_ids: torch.LongTensor, scores: torch.FloatTensor):
+        """
+        The ids never sampled per codebook, the rows that only allow padding or end-of-audio, and the number of span
+        frames in the prompt (its trailing audio tokens).
+        """
+        vocab_size = scores.shape[-1]
+        token_ids = torch.arange(vocab_size, device=scores.device)
+        self.invalid = (token_ids == self.audio_stream_bos_id) | (
+            (token_ids >= self.codebook_size) & (token_ids != self.audio_stream_eos_id)
+        )
+        self.invalid = self.invalid.repeat(self.num_codebooks, 1)
+        self.invalid[1:, self.audio_stream_eos_id] = True
+        self.only_pad = torch.full((vocab_size,), -float("inf"), dtype=scores.dtype, device=scores.device)
+        self.only_pad[self.audio_stream_bos_id] = 0.0
+        self.only_eos = torch.full((vocab_size,), -float("inf"), dtype=scores.dtype, device=scores.device)
+        self.only_eos[self.audio_stream_eos_id] = 0.0
+        is_audio = input_ids[:, : self.prompt_length] == self.audio_token_id
+        self.span_start = is_audio.flip(1).long().cumprod(1).sum(1).to(scores.device)
+
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(
         self, input_ids: torch.LongTensor, scores: torch.FloatTensor, audio_input_ids: torch.LongTensor
@@ -84,20 +103,7 @@ class Zonos3SmallDelayPatternLogitsProcessor(LogitsProcessor):
         scores = scores.reshape(batch_size, self.num_codebooks, -1)
         vocab_size = scores.shape[-1]
         if self.span_start is None:
-            # built once: the ids never sampled per codebook, the rows that only allow padding or end-of-audio, and
-            # the number of span frames in the prompt (its trailing audio tokens)
-            token_ids = torch.arange(vocab_size, device=scores.device)
-            self.invalid = (token_ids == self.audio_stream_bos_id) | (
-                (token_ids >= self.codebook_size) & (token_ids != self.audio_stream_eos_id)
-            )
-            self.invalid = self.invalid.repeat(self.num_codebooks, 1)
-            self.invalid[1:, self.audio_stream_eos_id] = True
-            self.only_pad = torch.full((vocab_size,), -float("inf"), dtype=scores.dtype, device=scores.device)
-            self.only_pad[self.audio_stream_bos_id] = 0.0
-            self.only_eos = torch.full((vocab_size,), -float("inf"), dtype=scores.dtype, device=scores.device)
-            self.only_eos[self.audio_stream_eos_id] = 0.0
-            is_audio = input_ids[:, : self.prompt_length] == self.audio_token_id
-            self.span_start = is_audio.flip(1).long().cumprod(1).sum(1).to(scores.device)
+            self._init_masks(input_ids, scores)
         scores = scores.masked_fill(self.invalid, -float("inf"))
 
         num_generated = input_ids.shape[1] - self.prompt_length
