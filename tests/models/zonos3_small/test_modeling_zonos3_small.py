@@ -540,8 +540,8 @@ class Zonos3SmallIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     GREEDY_GAP = 0.4
 
     # TODO: at release, "Zyphra/ZONOS3-Small" without a revision, a public audio repo
-    checkpoint = "eustlb/ZONOS3-Small-0000046200-bf16"
-    revision = "refs/pr/2"
+    checkpoint = "Zyphra-staging/ZONOS3-Small-0000046200-bf16"
+    revision = "refs/pr/1"
     # the goldens' audio inputs (a voice clip and two clips the goldens' run generated)
     audio_repo = "eustlb/zonos3-small-reproducers"
 
