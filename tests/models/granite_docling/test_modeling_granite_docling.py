@@ -13,6 +13,7 @@
 # limitations under the License.
 """Testing suite for the PyTorch GraniteDocling model."""
 
+import re
 import unittest
 from unittest import mock
 
@@ -212,7 +213,10 @@ class GraniteDoclingModelTest(VLMModelTest, unittest.TestCase):
         self.assertEqual(outputs.logits.shape[:2], (batch_size, routed_length))
         self.assertEqual(generated.shape, (batch_size, routed_length + 2))
 
-    def test_beam_search_expands_per_sample_image_features(self):
+    def test_multimodal_beam_expansion(self):
+        """
+        Override the common test as GraniteDocling groups image tiles per sample rather than per image.
+        """
         # Generation repeats each sample's image features once per beam, which needs one feature tensor per sample.
         # The two samples have different tile counts, so the second one carries a padding tile.
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
@@ -295,6 +299,9 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "xpu",
                     5,
                 ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location value="106"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>',
+                ("tpu", None): (
+                    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location value="106"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>'
+                ),
             }
         )
         model = GraniteDoclingForConditionalGeneration.from_pretrained(self.model_id, dtype=torch.bfloat16).to(
@@ -320,6 +327,9 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "xpu",
                     5,
                 ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location value="106"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>',
+                ("tpu", None): (
+                    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location value="106"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>'
+                ),
             }
         )
         model = GraniteDoclingForConditionalGeneration.from_pretrained(self.model_id, dtype=torch.bfloat16).to(
@@ -344,6 +354,10 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("xpu", 5): [
                     '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
                     '<doclang><page_header><layer value="furniture"/><location value="8"/><location value="68"/><location value="15"/><location value="179"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
+                ],
+                ("tpu", None): [
+                    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
+                    '<doclang><page_header><layer value="furniture"/><location value="8"/><location value="70"/><location value="15"/><location value="179"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
                 ],
             }
         )
@@ -381,6 +395,10 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
                     '<doclang><text><location value="14"/><location value="417"/><location value="29"/><location value="495"/>2024</text><picture><label value="logo"/><location value="221"/><location value="151"/><location value="290"/><location value="317"/></picture><heading level="2"><location value="178"/><location value="435"/><location value="334"/><location value="467"/>Docling Technical Report</heading></doclang><|end_of_text|><|pad|><|pad|><|pad|>',
                 ],
+                ("tpu", None): [
+                    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
+                    '<doclang><text><location value="14"/><location value="417"/><location value="29"/><location value="495"/>2024</text><picture><label value="logo"/><location value="221"/><location value="151"/><location value="290"/><location value="317"/></picture><heading level="2"><location value="178"/><location value="435"/><location value="334"/><location value="467"/>Docling Technical Report</heading></doclang><|end_of_text|><|pad|><|pad|><|pad|>',
+                ],
             }
         )
         model = GraniteDoclingForConditionalGeneration.from_pretrained(self.model_id, dtype=torch.bfloat16).to(
@@ -406,4 +424,9 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             single = self.processor(text=self.prompt, images=page, return_tensors="pt").to(model.device)
             alone = model.generate(**single, max_new_tokens=32, do_sample=False)
             alone_text = self.processor.decode(alone[0, single["input_ids"].shape[1] :], skip_special_tokens=False)
-            self.assertEqual(alone_text, generated_text.replace("<|pad|>", ""))
+            batched_text = generated_text.replace("<|pad|>", "")
+            # A box may land one location step apart alone and batched (e.g. on TPU), the rest must match
+            location = re.compile(r'<location value="(\d+)"/>')
+            self.assertEqual(location.sub("<location/>", alone_text), location.sub("<location/>", batched_text))
+            for alone_value, batched_value in zip(location.findall(alone_text), location.findall(batched_text)):
+                self.assertLessEqual(abs(int(alone_value) - int(batched_value)), 1)

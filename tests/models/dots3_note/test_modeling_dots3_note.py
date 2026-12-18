@@ -313,6 +313,9 @@ class Dots3NoteHubIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "\ufffd3\u0229\u0016\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\u001f"
                     "\ufffd1\ufffd(\u007fj\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd"
                 ),
+                ("tpu", None): (
+                    "\ufffd3ȩ\x16\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\x1f\ufffd1\ufffd\x16\ufffd\ufffdG\ufffd\x7fj\ufffd<dots_function_response>H\x1f\ufffd"
+                ),
             }
         )
         self._check_generation("text", None, "Briefly introduce yourself.", expected)
@@ -333,6 +336,9 @@ class Dots3NoteHubIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "\ufffd3\u0229\u0016\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\u001f"
                     "\ufffdG\ufffd\u007fj\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd<do"
                     "ts_function_response>H"
+                ),
+                ("tpu", None): (
+                    "\ufffd3ȩ\x16\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\x1f\ufffd1\ufffd(\x7fj\ufffd<dots_function_response>H\x1f\ufffdG\ufffd\x7fj\ufffd"
                 ),
             }
         )
@@ -364,6 +370,11 @@ class Dots3NoteHubIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "unction_response>H"
                 ),
                 ("xpu", None): (
+                    "\ufffd3\u0229(\u007fj\ufffd<dots_function_response>H\u001f\ufffd1\ufffd\ufffd\ufffd"
+                    "\ufffd<no_think>\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd<dots_f"
+                    "unction_response>H"
+                ),
+                ("tpu", None): (
                     "\ufffd3\u0229(\u007fj\ufffd<dots_function_response>H\u001f\ufffd1\ufffd\ufffd\ufffd"
                     "\ufffd<no_think>\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd<dots_f"
                     "unction_response>H"

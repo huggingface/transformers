@@ -301,6 +301,7 @@ class Idefics3ForConditionalGenerationIntegrationTest(unittest.TestCase):
                 ("cuda", None): " the Statue of Liberty, which is a colossal ne",
                 ("xpu", 5): " the Statue of Liberty, which is green in color",
                 ("rocm", (9, 4)): " the Statue of Liberty, which is a symbol of",
+                ("tpu", None): " the Statue of Liberty, which is green in color",
             }
         ).get_expectation()
         self.assertEqual(generated_texts[0], expected_generated_text)
