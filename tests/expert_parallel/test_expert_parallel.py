@@ -134,6 +134,10 @@ class TestExpertParallelLayer(TestCasePlus):
         with self.assertRaisesRegex(ValueError, "ep_dispatch_experts"):
             model._resolve_parallel_plans(DistributedConfig(tp_size=2, ep_size=2, ep_plan={module: style}))
 
+    def test_single_mlp_all_reduce(self):
+        """A shared-expert MoE block reduces once at inference under TP == EP and keeps training/AXK1 untouched."""
+        run_distributed(world_size=2, backend="gloo")(_single_mlp_all_reduce)()
+
 
 class _DummyExperts(torch.nn.Module):
     """Toy experts: expert `i` multiplies a token by `scales[i]` (1 by default, on 2 experts). The id `num_experts`
@@ -280,3 +284,78 @@ def _megamoe_hands_experts_a_slice_of_the_shared_batch(rank):
     assert torch.distributed.get_process_group_ranks(process_group) == [0, 1]
     for output in outputs:
         torch.testing.assert_close(output, hidden_states * torch.tensor([[1.0], [1.0], [2.0]]))
+
+
+def _single_mlp_all_reduce(rank):
+    import copy
+
+    from transformers import AXK1Config, AXK1ForCausalLM, DeepseekV3Config, DeepseekV3ForCausalLM
+    from transformers.distributed.tensor_parallel import apply_tensor_parallelism
+
+    torch.manual_seed(0)
+    kwargs = {
+        "hidden_size": 16,
+        "intermediate_size": 32,
+        "moe_intermediate_size": 16,
+        "num_hidden_layers": 2,
+        "first_k_dense_replace": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "n_group": 1,
+        "topk_group": 1,
+        "vocab_size": 32,
+    }
+    ref_model = DeepseekV3ForCausalLM(DeepseekV3Config(**kwargs)).eval()
+    with torch.no_grad():
+        ref_model.model.layers[1].mlp.gate.weight.normal_(0, 0.2)
+        ref_model.model.layers[1].mlp.experts.gate_up_proj.normal_(0, 0.1)
+        ref_model.model.layers[1].mlp.experts.down_proj.normal_(0, 0.1)
+
+    mesh = init_device_mesh("cpu", (2,))
+    dist_config = DistributedConfig(tp_size=2, ep_size=2)
+    dist_model = copy.deepcopy(ref_model)
+    dist_model._mesh_manager = None
+    tp_plan, ep_plan, _ = dist_model._resolve_parallel_plans(dist_config)
+    apply_tensor_parallelism(dist_model, mesh, tp_plan)
+    expert_parallel.apply_expert_parallelism(dist_model, ep_mesh=mesh, tp_mesh=mesh, plan=ep_plan, tp_plan=tp_plan)
+
+    hidden_states = torch.randn(2, 3, 16)
+    with torch.no_grad():
+        expected = ref_model.model.layers[1].mlp(hidden_states)
+
+    def count_all_reduces(module, x):
+        calls = 0
+        orig = torch.distributed.all_reduce
+
+        def counting(*args, **kw):
+            nonlocal calls
+            calls += 1
+            return orig(*args, **kw)
+
+        with patch.object(torch.distributed, "all_reduce", side_effect=counting), torch.no_grad():
+            out = module(x)
+        return out, calls
+
+    output, calls = count_all_reduces(dist_model.model.layers[1].mlp, hidden_states)
+    assert calls == 1, f"expected 1 all_reduce, got {calls}"
+    torch.testing.assert_close(output, expected, atol=1e-5, rtol=1e-5)
+
+    # Blocks with extra children (AXK1 post_mlp_layernorm) are not fused and keep 2 all-reduces.
+    axk1 = AXK1ForCausalLM(AXK1Config(**kwargs)).eval()
+    axk1._mesh_manager = None
+    axk1_tp, axk1_ep, _ = axk1._resolve_parallel_plans(dist_config)
+    apply_tensor_parallelism(axk1, mesh, axk1_tp)
+    expert_parallel.apply_expert_parallelism(axk1, ep_mesh=mesh, tp_mesh=mesh, plan=axk1_ep, tp_plan=axk1_tp)
+    _, axk1_calls = count_all_reduces(axk1.model.layers[1].mlp, hidden_states)
+    assert axk1_calls == 2, f"expected 2 all_reduces for AXK1, got {axk1_calls}"
+
+    # Training under default ep_implementation="auto" stays on AllToAllEP + unfused rowwise.
+    x_ref = hidden_states.clone().requires_grad_(True)
+    x_dist = hidden_states.clone().requires_grad_(True)
+    grad_out = torch.randn_like(hidden_states)
+    ref_model.model.layers[1].mlp(x_ref).backward(grad_out)
+    dist_model.model.layers[1].mlp(x_dist).backward(grad_out)
+    torch.testing.assert_close(x_dist.grad, x_ref.grad, atol=1e-5, rtol=1e-5)

@@ -47,7 +47,7 @@ if is_torch_distributed_available():
     from torch.distributed.tensor import DTensor, Partial, Replicate, Shard, distribute_tensor
     from torch.distributed.tensor.placement_types import _StridedShard
 
-    from .parallel_utils import _AllReduceBackward, _AllReduceForward, _ScaleBackward
+    from .parallel_utils import _AllReduceBackward, _AllReduceForward, _is_all_reduce_deferred, _ScaleBackward
 
 
 def verify_tp_plan(expected_keys: list[str], tp_plan: dict[str, str] | None):
@@ -355,6 +355,17 @@ class RowwiseParallel(TensorParallelLayer):
                     module._parameters["bias"] = bias
 
     def transform_output_post_forward(self, module, output, mesh, config=None):
+        process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
+        if (
+            not torch.is_grad_enabled()
+            and not isinstance(output, DTensor)
+            and self.use_local_output
+            and _is_all_reduce_deferred(process_group)
+        ):
+            # Enclosing block all-reduces the summed partials once; add any replicated bias on rank 0 only.
+            if (bias := module._parameters.get("bias")) is not None and mesh.get_local_rank() == 0:
+                output = output + (bias.to_local() if isinstance(bias, DTensor) else bias)
+            return output
         use_local_inference_path = (
             isinstance(module, torch.nn.Linear)
             and not isinstance(output, DTensor)
@@ -362,7 +373,6 @@ class RowwiseParallel(TensorParallelLayer):
             and not output.requires_grad
         )
         if use_local_inference_path:
-            process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
             dist.all_reduce(output, group=process_group)
             if (bias := module._parameters.get("bias")) is not None:
                 output = output + (bias.to_local() if isinstance(bias, DTensor) else bias)
