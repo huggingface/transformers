@@ -123,13 +123,13 @@ class ContinuousBatchingLogitsProcessorList:
         Example: [repetition penalty, temperature, top-k, top-p] becomes [repetition penalty, fused].
 
         Nothing is fused without a top-k, or when the default top-k is above the fused processor's window."""
-        replaced_processors = ContinuousBatchingSamplingLogitsWarper.replaced_processors
+        replaced_processors = ContinuousBatchingFusedSamplingLogitsWarper.replaced_processors
         names = [replaced_processors.get(type(processor)) for processor in self.logits_processor]
         if "top_k" not in names:
             return
         top_k_id = names.index("top_k")
         top_k_processor = self.logits_processor[top_k_id]
-        if top_k_processor.top_k > ContinuousBatchingSamplingLogitsWarper.sampling_window:
+        if top_k_processor.top_k > ContinuousBatchingFusedSamplingLogitsWarper.sampling_window:
             return
 
         kept_before = list(self.logits_processor[:top_k_id])
@@ -141,7 +141,7 @@ class ContinuousBatchingLogitsProcessorList:
         fused["top_k"] = top_k_processor
         if kept_after and names[top_k_id + 1] == "top_p":
             fused["top_p"] = kept_after.pop(0)
-        fused_processor = ContinuousBatchingSamplingLogitsWarper(fused)
+        fused_processor = ContinuousBatchingFusedSamplingLogitsWarper(fused)
         self.logits_processor = LogitsProcessorList([*kept_before, fused_processor, *kept_after])
 
     def _validate_processors(self, drop_unsupported: bool) -> None:
@@ -196,8 +196,8 @@ class ContinuousBatchingLogitsProcessorList:
                         f"logit_processor_kwargs['{key}'] has type {type(value).__name__}, expected {expected_type.__name__}"
                     )
         # The fused processor only looks at the largest logits of a row, so a request's top-k has to fit in them
-        sampling_window = ContinuousBatchingSamplingLogitsWarper.sampling_window
-        is_fused = any(isinstance(p, ContinuousBatchingSamplingLogitsWarper) for p in self.logits_processor)
+        sampling_window = ContinuousBatchingFusedSamplingLogitsWarper.sampling_window
+        is_fused = any(isinstance(p, ContinuousBatchingFusedSamplingLogitsWarper) for p in self.logits_processor)
         if is_fused and kwargs.get("top_k", 0) > sampling_window:
             raise ValueError(f"logit_processor_kwargs['top_k'] is {kwargs['top_k']}, above {sampling_window}.")
         # Stop if there are only supported keys
@@ -366,7 +366,7 @@ class ContinuousBatchingTopPLogitsWarper(ContinuousBatchingLogitsProcessor):
         return scores.masked_fill(indices_to_remove, self.filter_value)
 
 
-class ContinuousBatchingSamplingLogitsWarper(ContinuousBatchingLogitsProcessor):
+class ContinuousBatchingFusedSamplingLogitsWarper(ContinuousBatchingLogitsProcessor):
     """Temperature, top-k and top-p in one pass over the `sampling_window` largest logits of each row, the only ones a
     top-k can keep: the vocabulary is never sorted. Returns the scores of the processors it replaces (`processors`, by
     the name of their setting and in the order they are applied), which are all per request or all for the whole batch.

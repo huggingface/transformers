@@ -59,8 +59,8 @@ from transformers.generation.continuous_batching.cache_allocators import (
     SlidingAttentionCacheAllocator,
 )
 from transformers.generation.continuous_batching.cb_logits_processors import (
+    ContinuousBatchingFusedSamplingLogitsWarper,
     ContinuousBatchingLogitsProcessorList,
-    ContinuousBatchingSamplingLogitsWarper,
 )
 from transformers.generation.continuous_batching.continuous_api import (
     BackgroundThreadStatus,
@@ -1242,7 +1242,7 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         # A vocabulary larger than the logits the fused processor looks at
         scores = 4 * torch.randn(
             len(settings),
-            2 * ContinuousBatchingSamplingLogitsWarper.sampling_window,
+            2 * ContinuousBatchingFusedSamplingLogitsWarper.sampling_window,
             generator=torch.Generator().manual_seed(0),
         )
         expected = torch.cat([warpers(**setting)(None, scores[i : i + 1]) for i, setting in enumerate(settings)])
@@ -1251,7 +1251,7 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         processors = ContinuousBatchingLogitsProcessorList(warpers(**settings[0]), per_request_processors=True)
         self.assertEqual(
             [type(processor) for processor in processors.logits_processor],
-            [ContinuousBatchingSamplingLogitsWarper],
+            [ContinuousBatchingFusedSamplingLogitsWarper],
         )
         requests = [
             SimpleNamespace(has_new_token=True, state=SimpleNamespace(logit_processor_kwargs=setting))
@@ -1265,12 +1265,14 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         processors = ContinuousBatchingLogitsProcessorList(warpers(**settings[0]))
         self.assertEqual(
             [type(processor) for processor in processors.logits_processor],
-            [ContinuousBatchingSamplingLogitsWarper],
+            [ContinuousBatchingFusedSamplingLogitsWarper],
         )
         torch.testing.assert_close(processors(None, scores[:1], args[:0]), expected[:1])
 
     def test_fused_warper_needs_a_top_k_within_its_window(self):
-        top_k = LogitsProcessorList([TopKLogitsWarper(ContinuousBatchingSamplingLogitsWarper.sampling_window + 1)])
+        top_k = LogitsProcessorList(
+            [TopKLogitsWarper(ContinuousBatchingFusedSamplingLogitsWarper.sampling_window + 1)]
+        )
         self.assertEqual(ContinuousBatchingLogitsProcessorList(top_k).logits_processor, top_k)
         top_p = LogitsProcessorList([TopPLogitsWarper(0.9)])
         self.assertEqual(ContinuousBatchingLogitsProcessorList(top_p).logits_processor, top_p)
@@ -1278,9 +1280,9 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         processors = ContinuousBatchingLogitsProcessorList(
             LogitsProcessorList([TopKLogitsWarper(20)]), per_request_processors=True
         )
-        processors.check_kwargs({"top_k": ContinuousBatchingSamplingLogitsWarper.sampling_window})
+        processors.check_kwargs({"top_k": ContinuousBatchingFusedSamplingLogitsWarper.sampling_window})
         with self.assertRaisesRegex(ValueError, "top_k"):
-            processors.check_kwargs({"top_k": ContinuousBatchingSamplingLogitsWarper.sampling_window + 1})
+            processors.check_kwargs({"top_k": ContinuousBatchingFusedSamplingLogitsWarper.sampling_window + 1})
 
 
 class ContinuousBatchingPauseTest(unittest.TestCase):
