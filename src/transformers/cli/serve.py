@@ -201,6 +201,7 @@ class Serve:
         from .serving.model_manager import ModelManager
         from .serving.response import ResponseHandler
         from .serving.server import build_server
+        from .serving.speech import SpeechHandler
         from .serving.systemone import SystemOneHandler
         from .serving.transcription import TranscriptionHandler
         from .serving.utils import freeze_garbage_collector, set_serve_log_level
@@ -232,6 +233,7 @@ class Serve:
         )
 
         transcription_handler = TranscriptionHandler(model_manager)
+        speech_handler = SpeechHandler(model_manager, self.generation_state)
 
         systemone_handler = SystemOneHandler(
             model_manager=model_manager,
@@ -246,6 +248,7 @@ class Serve:
             completion_handler=completion_handler,
             response_handler=response_handler,
             transcription_handler=transcription_handler,
+            speech_handler=speech_handler,
             systemone_handler=systemone_handler,
             enable_cors=self.enable_cors,
             api_key=self.api_key,
@@ -357,6 +360,7 @@ Models will be loaded and unloaded automatically based on usage and a timeout.
 Endpoints:
     POST /v1/chat/completions — Chat completions (streaming + non-streaming).
     POST /v1/completions      — Legacy text completions from a prompt.
+    POST /v1/audio/speech     — Text-to-speech.
     POST /v1/systemone        — System One typed decisions (choice, score, yes/no) with probabilities.
     GET  /v1/models           — Lists available models.
     GET  /health              — Health check.

@@ -19,6 +19,7 @@ import asyncio
 import copy
 import enum
 import gc
+import io
 import itertools
 import json
 import multiprocessing
@@ -26,6 +27,7 @@ import os
 import queue
 import secrets
 import signal
+import struct
 import threading
 import time
 import uuid
@@ -780,6 +782,72 @@ class Detokenizer:
             self.task.cancel()
 
 
+class AudioReceiver:
+    """
+    One request's audio, as it comes from the model's process: its chunks of 16-bit PCM go to `queue`, which ends with
+    ``None`` (see `end`), or a `_StreamError`. `cancel` cancels the request (see `EngineClient.generate_audio_streaming`).
+    """
+
+    def __init__(self, queue: asyncio.Queue):
+        self._queue = queue
+        self.total_tokens = 0
+        self.task: asyncio.Task | None = None
+
+    def put_token(self, chunk: bytes) -> None:
+        """The audio of a token from the model's process, queued."""
+        self.total_tokens += 1
+        self._queue.put_nowait(chunk)
+
+    def end(self) -> None:
+        """The request ended: queues ``None``."""
+        self._queue.put_nowait(None)
+
+    def cancel(self) -> None:
+        """Cancels the request, e.g. when the client left."""
+        if self.task is not None:
+            self.task.cancel()
+
+
+def streaming_wav_header(sampling_rate: int) -> bytes:
+    """A 16-bit mono WAV header for audio streamed as it is generated.
+
+    Its sizes are not known yet, so they are set to the ``0xFFFFFFFF`` placeholder, which players read until the end
+    of the stream.
+    """
+    unknown_size = 0xFFFFFFFF
+    # Chunk size 16, PCM format 1, 1 channel, byte rate and block align for 2-byte samples, 16 bits per sample
+    fmt = struct.pack("<IHHIIHH", 16, 1, 1, sampling_rate, sampling_rate * 2, 2, 16)
+    return b"RIFF" + struct.pack("<I", unknown_size) + b"WAVEfmt " + fmt + b"data" + struct.pack("<I", unknown_size)
+
+
+def convert_waveform_to_pcm16(waveform: "torch.Tensor") -> bytes:
+    """Convert a waveform in [-1, 1] to mono signed 16-bit little-endian PCM."""
+    import torch
+
+    samples = waveform.detach().float().flatten().cpu()
+    if samples.numel() == 0 or not samples.isfinite().all():
+        raise RuntimeError("The model generated empty or nonfinite audio.")
+    # Full scale is 32768, and louder samples are clipped to the 16-bit range
+    pcm16 = (samples * 32768).round().clamp(-32768, 32767).to(torch.int16)
+    return pcm16.numpy().astype("<i2", copy=False).tobytes()
+
+
+def _encode_audio(waveform: "torch.Tensor", response_format: str, sampling_rate: int) -> bytes:
+    """Encode a waveform as ``response_format``: raw 16-bit PCM, or a file written by ``soundfile``."""
+    import numpy as np
+
+    pcm = convert_waveform_to_pcm16(waveform)
+    if response_format == "pcm":
+        return pcm
+    import soundfile
+
+    # `soundfile` writes Opus inside an Ogg container, and the other formats with their default encoding
+    container, subtype = ("ogg", "opus") if response_format == "opus" else (response_format, None)
+    buffer = io.BytesIO()
+    soundfile.write(buffer, np.frombuffer(pcm, dtype="<i2"), sampling_rate, format=container, subtype=subtype)
+    return buffer.getvalue()
+
+
 # In a model's process: running its requests
 # More than the requests an API server ever sends: each has a range of ids of its own
 IDS_PER_API_SERVER = 1 << 40
@@ -816,6 +884,16 @@ class _TokenStreamer:
 
     def end(self) -> None:
         pass
+
+
+class _AudioStreamer(_TokenStreamer):
+    """The `audio_streamer` of a request's `model.generate()`: sends the audio of each new token, as 16-bit PCM."""
+
+    def put(self, audio: "torch.Tensor") -> None:
+        if self.request_id in self.runner.cancelled_request_ids:
+            raise _GenerationCancelled()
+        self.runner.count_tokens(generated=1)
+        self.runner.send_results([self.request_id], [convert_waveform_to_pcm16(audio[0])], [])
 
 
 class GenerateRunner:
@@ -872,11 +950,50 @@ class GenerateRunner:
 
         self.count_tokens(prompt=prompt_length(inputs))
         self.unfinished_request_ids.add(request_id)
-        self.queue.put((request_id, generate_tokens, (), stream))
+        self.queue.put((request_id, generate_tokens, (), _TokenStreamer(request_id, self) if stream else None))
 
     def submit(self, request_id: int, function: Callable, args: tuple, stream: bool) -> None:
         self.unfinished_request_ids.add(request_id)
-        self.queue.put((request_id, function, args, stream))
+        self.queue.put((request_id, function, args, _TokenStreamer(request_id, self) if stream else None))
+
+    def generate_audio(self, request_id: int, inputs: dict, generation_kwargs: dict, stream: bool) -> None:
+        """Generates the speech of `inputs`, with the model's generation config and the request's `generation_kwargs`
+        on top: its waveform, or when it streams, its audio as it's generated (see `_AudioStreamer`)."""
+
+        def generate_waveform(model: "PreTrainedModel", processor: Any, streamer: Any = None) -> "torch.Tensor | None":
+            import torch
+
+            from transformers import BatchFeature
+
+            seed = generation_kwargs.pop("seed", None)
+            if seed is not None:
+                set_torch_seed(seed)
+            # Processors return the audio in float32, so it is cast to the model's dtype, as in the model docs.
+            # TODO: models such as VibeVoice could cast their audio inputs themselves, like CLIP does for `pixel_values`
+            model_inputs = BatchFeature(inputs).to(model.device, model.dtype)
+            kwargs = {name: value for name, value in generation_kwargs.items() if value is not None}
+            if streamer is not None:
+                kwargs["audio_streamer"] = streamer
+            with torch.inference_mode():
+                outputs = model.generate(**model_inputs, **kwargs, return_dict_in_generate=True)
+                if streamer is not None:
+                    return None
+                # Some models return the waveform, others audio latents or codes to decode. Decoded here for now: to
+                # mirror text, where raw tokens cross and the API server decodes them (`Detokenizer`), this decoding
+                # should be in `AudioReceiver`.
+                if getattr(outputs, "audio", None) is not None:
+                    waveform = outputs.audio[0]
+                elif getattr(outputs, "audio_latents", None) is not None:
+                    waveform = processor.decode(outputs.audio_latents, outputs.audio_latents_mask)[0]
+                else:
+                    waveform = processor.batch_decode(outputs.audio_sequences)[0]
+            if waveform is None:
+                raise RuntimeError("The model did not generate audio.")
+            return waveform.float().cpu()
+
+        self.count_tokens(prompt=prompt_length(inputs))
+        self.unfinished_request_ids.add(request_id)
+        self.queue.put((request_id, generate_waveform, (), _AudioStreamer(request_id, self) if stream else None))
 
     def cancel(self, request_id: int) -> None:
         with self.lock:
@@ -918,19 +1035,17 @@ class GenerateRunner:
 
     def _process_requests(self) -> None:
         while True:
-            request_id, function, args, stream = self.queue.get()
+            request_id, function, args, streamer = self.queue.get()
             if request_id in self.cancelled_request_ids:
                 with self.lock:
                     self.unfinished_request_ids.discard(request_id)
                     self.cancelled_request_ids.discard(request_id)
                 continue
-            kwargs = {}
-            if stream:
-                kwargs["streamer"] = _TokenStreamer(request_id, self)
+            kwargs = {} if streamer is None else {"streamer": streamer}
             self.busy = True
             try:
                 result = function(self.model, self.processor, *args, **kwargs)
-                if stream:  # its tokens went out as they came
+                if streamer is not None:  # its tokens went out as they came
                     result = None
                 elif isinstance(result, list):  # generated tokens, counted as they stream otherwise
                     self.count_tokens(generated=len(result))

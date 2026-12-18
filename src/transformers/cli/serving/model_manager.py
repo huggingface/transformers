@@ -33,6 +33,7 @@ from transformers import BitsAndBytesConfig
 
 from ...utils import logging
 from .utils import (
+    AudioReceiver,
     CBGenerateRunner,
     Detokenizer,
     EngineDeadError,
@@ -59,6 +60,8 @@ from .utils import (
 
 
 if TYPE_CHECKING:
+    import torch
+
     from transformers import (
         GenerationConfig,
         PretrainedConfig,
@@ -120,7 +123,7 @@ class EngineClient:
         self.is_dead = False
         self.fatal_error: str | None = None
         # The requests in progress, by id: the future of their result, and the streamer of those that stream
-        self.pending_requests: dict[int, tuple[asyncio.Future, Detokenizer | None]] = {}
+        self.pending_requests: dict[int, tuple[asyncio.Future, Detokenizer | AudioReceiver | None]] = {}
         self._request_counter = itertools.count()
 
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -169,7 +172,17 @@ class EngineClient:
         self, inputs: dict, generation_kwargs: dict, response_parser: "ResponseParser | None" = None
     ) -> tuple[asyncio.Queue, Detokenizer]:
         """Generates for `inputs`, streaming the answer. Returns its output queue and its streamer."""
-        return self._send_streaming_request("generate", (dict(inputs), generation_kwargs), response_parser)
+        streamer = self._detokenizer(response_parser)
+        return self._send_streaming_request("generate", (dict(inputs), generation_kwargs), streamer)
+
+    async def generate_audio_non_streaming(self, inputs: dict, generation_kwargs: dict) -> "torch.Tensor":
+        """Generates the speech of `inputs`. Returns its waveform."""
+        return await self._send_request("generate_audio", args=(dict(inputs), generation_kwargs))
+
+    def generate_audio_streaming(self, inputs: dict, generation_kwargs: dict) -> tuple[asyncio.Queue, AudioReceiver]:
+        """Generates the speech of `inputs`, streaming its audio. Returns its output queue and its streamer."""
+        streamer = AudioReceiver(asyncio.Queue())
+        return self._send_streaming_request("generate_audio", (dict(inputs), generation_kwargs), streamer)
 
     async def submit(self, function: Callable, *args) -> Any:
         """Runs `function(model, processor, *args)` in the model's process, and returns its result."""
@@ -177,7 +190,7 @@ class EngineClient:
 
     def submit_streaming(self, function: Callable, *args) -> tuple[asyncio.Queue, Detokenizer]:
         """Like `submit`, streaming the tokens `function` generates. Returns its output queue and its streamer."""
-        return self._send_streaming_request("submit", (function, args))
+        return self._send_streaming_request("submit", (function, args), self._detokenizer())
 
     def shutdown(self, reason: str = "The model's process stopped.") -> None:
         """Stops the model's process, if this client manages it. Its requests in progress fail with `reason`."""
@@ -211,7 +224,9 @@ class EngineClient:
 
         threading.Thread(target=release_once_exited, daemon=True).start()
 
-    async def _send_request(self, method: str, args: tuple, streamer: Detokenizer | None = None) -> Any:
+    async def _send_request(
+        self, method: str, args: tuple, streamer: Detokenizer | AudioReceiver | None = None
+    ) -> Any:
         """Sends a request to the engine, to call `method(*args)` on its runner, and returns its result. With a
         `streamer`, the request streams: its tokens go to it as they come. Raises the error that failed it."""
         if not self.process_running:
@@ -236,14 +251,17 @@ class EngineClient:
             raise result
         return result
 
-    def _send_streaming_request(
-        self, method: str, args: tuple, response_parser: "ResponseParser | None" = None
-    ) -> tuple[asyncio.Queue, Detokenizer]:
-        """Sends a request that streams: creates its streamer, which receives its tokens (see `_start_reading_results`),
-        and the task that waits for its end. Returns the streamer's output queue and the streamer."""
-        output_queue = asyncio.Queue()
+    def _detokenizer(self, response_parser: "ResponseParser | None" = None) -> Detokenizer:
+        """The streamer of a request that streams text."""
         tokenizer = getattr(self.processor, "tokenizer", self.processor)._tokenizer  # type: ignore[union-attr]
-        streamer = Detokenizer(tokenizer, output_queue, response_parser=response_parser)
+        return Detokenizer(tokenizer, asyncio.Queue(), response_parser=response_parser)
+
+    def _send_streaming_request(
+        self, method: str, args: tuple, streamer: "Detokenizer | AudioReceiver"
+    ) -> tuple[asyncio.Queue, Any]:
+        """Sends a request that streams, to `streamer`, which receives its tokens (see `_start_reading_results`):
+        creates the task that waits for its end. Returns the streamer's output queue and the streamer."""
+        output_queue = streamer._queue
 
         async def wait_for_the_end() -> None:
             try:
@@ -737,7 +755,7 @@ class ModelLoader:
         from transformers import AutoProcessor
 
         repo, revision, gguf_file = parse_model_id(model_id)
-        kwargs = {"revision": revision, "trust_remote_code": self.trust_remote_code}
+        kwargs = {"revision": revision, "trust_remote_code": self.trust_remote_code, "device_map": self.device}
         if gguf_file is not None:  # a GGUF repo ships no tokenizer files: the vocabulary is in the file's metadata
             kwargs["gguf_file"] = gguf_file
         return AutoProcessor.from_pretrained(repo, **kwargs)
