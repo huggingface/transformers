@@ -301,6 +301,7 @@ class HunYuanVLForConditionalGenerationIntegrationTest(unittest.TestCase):
             {
                 ("cuda", (8, 6)): "To determine what is shown in the image, we analyze the visual elements:  \n\n1. **Chart Type**: A radar chart (also called a spider chart) is used to compare multiple datasets.  \n2. **Axes and Categories**: The chart has 12 axes, each representing a dataset: *V",
                 ("xpu", 5): "To determine what is shown in the image, we analyze the visual elements:  \n\n1. **Chart Type**: A radar chart (also called a spider chart) is used to compare multiple datasets.  \n2. **Axes and Data**: The chart has 12 axes, each representing a dataset: *VQ",
+                ("tpu", None): "To determine what is shown in the image, we analyze the visual elements:  \n\n1. **Chart Type**: A radar chart (also called a spider chart) is used to compare multiple datasets.  \n2. **Axes and Categories**: The chart has 12 axes, each representing a dataset: *VQ",
             }
         )  # fmt: skip
         decoded_text = self._generate_trimmed_text(model, inputs, max_new_tokens=self.max_new_tokens)[0]
@@ -324,7 +325,8 @@ class HunYuanVLForConditionalGenerationIntegrationTest(unittest.TestCase):
                 ("xpu", 5): [
                     "To determine what is shown in the image, we analyze the context of the radar chart. A radar chart is a graphical representation of multivariate data, where each axis represents a different variable (here, different models or tasks).  \n\nIn the image, the axes are labeled with model names (e.g., VQAv",
                     "To determine the animal on the candy, observe the image: there are two green candies with black designs. The animal in the green candies is a **turtle** (a type of reptile with a shell and a tail).",
-                ]
+                ],
+                ("tpu", None): ["To determine what is shown in the image, we analyze the visual elements:  \n\n1. **Chart Type**: A radar chart (also called a spider chart) is used to compare multiple datasets.  \n2. **Axes and Categories**: The chart has 12 axes, each labeled with a dataset: *V", "To determine the animal on the candy, observe the image: there are two green candies with black designs. The animal in the green candies is a **turtle** (a type of reptile with a shell and a tail)."],
             }
         )  # fmt: skip
         decoded_texts = self._generate_trimmed_text(model, inputs, max_new_tokens=self.max_new_tokens)
@@ -339,6 +341,7 @@ class HunYuanVLForConditionalGenerationIntegrationTest(unittest.TestCase):
             {
                 ("cuda", (8, 6)): "To determine what is shown in the first image and what animal is on the candy in the second image, we analyze the radar chart:  \n\n1. **First Image**: The first radar chart has a green - colored region. The animal on this green region is a turtle.  \n2. **Second Image**:",
                 ("xpu", 5): "To determine the answers, let’s analyze the radar chart:  \n\n1. **First Image**: The first image shows a radar chart with multiple colored candy beads. The first candy bead is a **green** one. The animal on this green bead is a **turtle** (a small aquatic creature with a",
+                ("tpu", None): "To determine what is shown in the first image and what animal is on the candy in the second image, we analyze the radar chart:  \n\n1. **First Image**: The first radar chart has a blue line (BLIP-2) and a green line (InstructBLIP). The second image shows the",
             }
         )  # fmt: skip
         decoded_text = self._generate_trimmed_text(model, inputs, max_new_tokens=self.max_new_tokens)[0]
@@ -365,7 +368,8 @@ class HunYuanVLForConditionalGenerationIntegrationTest(unittest.TestCase):
                     "It is a software tool that allows you to extract text from a document.",
                     "To determine what is shown in the first image and what animal is on the candy in the second image, we analyze the radar chart:  \n\n1. **First Image**: The first radar chart has a green - colored region. The animal on this green region is a turtle.  \n2. **Second Image**:",
                     "To determine what is shown in the image, we analyze the context of the radar chart. A radar chart is a graphical representation of multivariate data, where each axis represents a different variable (here, different models or tasks).  \n\nIn the image, the axes are labeled with model names (e.g., VQAv",
-                ]
+                ],
+                ("tpu", None): ["It is a software tool that allows you to extract text from a document.", "To determine what is shown in the first image and what animal is on the candy in the second image, we analyze the radar chart:  \n\n1. **First Image**: The first radar chart has a green - colored line (BLIP - 2) and a blue - colored line (InstructBLIP).", "To determine what is shown in the image, we analyze the visual elements:  \n\n1. **Chart Type**: A radar chart (also called a spider chart) is used to compare multiple datasets.  \n2. **Axes and Data**: The chart has 12 axes, each representing a dataset: *VQ"],
             }
         )  # fmt: skip
         decoded_texts = self._generate_trimmed_text(model, inputs, max_new_tokens=self.max_new_tokens)
@@ -390,7 +394,8 @@ class HunYuanVLForConditionalGenerationIntegrationTest(unittest.TestCase):
                 ("xpu", 5): [
                     "STEALTH CAM\n07:59 AM 09/01/15 69 F \nFRONT CBN",
                     "To determine the animal on the candy, observe the image: there are two green candies with black designs. The animal in the green candies is a **turtle** (a type of reptile with a shell and a tail).",
-                ]
+                ],
+                ("tpu", None): ["STEALTH CAM\n07:59 AM 09/01/15 69 F \nFRONT CBN", "To determine the animal on the candy, observe the image: there are two green candies with black designs. The animal in the green candies is a **turtle** (a type of reptile with a shell and a tail)."],
             }
         )  # fmt: skip
         decoded_texts = self._generate_trimmed_text(model, inputs, max_new_tokens=self.max_new_tokens)
@@ -414,13 +419,15 @@ class HunYuanVLForConditionalGenerationIntegrationTest(unittest.TestCase):
                 ("xpu", 5): [
                     "STEALTH CAM\n07:59 AM 09/01/15 69 F \nFRONT CBN",
                     "To determine the animal on the candy, observe the image: there are two green candies with black designs. The animal in the green candies is a **turtle** (a type of reptile with a shell and a tail).",
-                ]
+                ],
+                ("tpu", None): ["STEALTH CAM\n07:59 AM 09/01/15 69 F \nFRONT CBN", "To determine the animal on the candy, observe the image: there are two green candies with black designs. The animal in the green candies is a **turtle** (a type of reptile with a shell and a tail)."],
             }
         )  # fmt: skip
         expected_texts_single = Expectations(
             {
                 ("cuda", None): "STEALTH CAM\n07:59 AM 09/01/15 69 F \nFRONT CBN",
                 ("xpu", 5): "STEALTH CAM\n07:59 AM 09/01/15 69 F \nFRONT CBN",
+                ("tpu", None): "STEALTH CAM\n07:59 AM 09/01/15 69 F \nFRONT CBN",
             }
         )  # fmt: skip
 

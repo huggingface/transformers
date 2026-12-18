@@ -141,6 +141,9 @@ class Exaone4_5_IntegrationTest(unittest.TestCase):
                 ("xpu", 5): torch.tensor(
                     [[45.3240, 45.4474, 71.1335, 36.9607, 44.2124, 21.9089, 28.4014, 62.6306, 46.1001]]
                 ),
+                ("tpu", None): torch.tensor(
+                    [[46.6915, 45.5538, 71.1672, 37.0053, 44.1942, 21.9794, 28.7542, 62.5389, 45.9914]]
+                ),
             }
         )
         EXPECTED_SLICE = Expectations(
@@ -150,6 +153,9 @@ class Exaone4_5_IntegrationTest(unittest.TestCase):
                 ),
                 ("xpu", 5): torch.tensor(
                     [42.7500, 43.5000, 43.0000, 45.5000, 50.0000, 46.5000, 46.7500, 46.7500, 46.0000, 46.5000]
+                ),
+                ("tpu", None): torch.tensor(
+                    [44.2500, 45.0000, 44.5000, 47.0000, 51.5000, 48.0000, 48.2500, 48.2500, 47.5000, 48.0000]
                 ),
             }
         )
@@ -166,6 +172,10 @@ class Exaone4_5_IntegrationTest(unittest.TestCase):
                     " is a term used to describe the rapid economic development and industrialization that South Korea experienced"
                 ),
                 ("xpu", 5): (
+                    '\nTell me about the Miracle on the Han river.\n\n<think>\n\n</think>\n\nThe **"Miracle on the Han River"**'
+                    " is a term used to describe the rapid economic development and industrialization that South Korea experienced"
+                ),
+                ("tpu", None): (
                     '\nTell me about the Miracle on the Han river.\n\n<think>\n\n</think>\n\nThe **"Miracle on the Han River"**'
                     " is a term used to describe the rapid economic development and industrialization that South Korea experienced"
                 ),
@@ -196,6 +206,9 @@ class Exaone4_5_IntegrationTest(unittest.TestCase):
                 ),
                 ("xpu", 5): (
                     "\n\nDescribe the image.\n\n<think>\n\n</think>\n\nThe image captures a young, fluffy wild cat—likely a lynx kitten or bobcat cub"
+                ),
+                ("tpu", None): (
+                    "\n\nDescribe the image.\n\n<think>\n\n</think>\n\nThe image captures a young, fluffy wild cat—likely a lynx kitten—walking through a"
                 ),
             }
         )

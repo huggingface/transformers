@@ -227,6 +227,9 @@ class Lfm2VlForConditionalGenerationIntegrationTest(unittest.TestCase):
                 ("xpu", 5): [
                     "In this image, we see two cats sleeping on a pink blanket. There are also two remote controls on the blanket.\n\n\n\n"
                 ],
+                ("tpu", None): [
+                    "In this image, we see two cats sleeping on a pink blanket. They are both very relaxed and comfortable. They are both grey"
+                ],
             }
         )
         EXPECTED_TEXT_COMPLETION = EXPECTED_TEXT_COMPLETION.get_expectation()[0]
