@@ -262,6 +262,15 @@ if is_kernels_available():
             ],
         )
 
+        # MoE router
+        add_kernels_community_layers(
+            "triton-routers",
+            version=1,
+            entries=[
+                ("SoftmaxTopKRouter", "SoftmaxTopKRouter", ("cuda",), (Mode.TRAINING, Mode.INFERENCE)),
+            ],
+        )
+
         # Activation functions
         add_kernels_community_layers(
             "activation",
@@ -776,7 +785,7 @@ def register_kernel_replacements_and_fusions(
             continue
 
         repo_str, metadata = applicable_repo
-        repo_id, _, layer_name_in_repo = repo_str.partition(":")
+        repo_id, _, layer_name_in_repo = repo_str.rpartition(":")
         if not repo_id or not layer_name_in_repo:
             raise ValueError(f"Invalid kernel repo string {repo_str!r} for layer {layer_name!r}")
 

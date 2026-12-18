@@ -1439,17 +1439,18 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
         """
+        device = inputs_embeds.device if inputs_embeds is not None else input_ids.device
         if input_ids is None:
             special_mm_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.image_token_id, dtype=torch.long, device=device)
             )
             special_mm_mask = special_mm_mask.all(-1)
             video_start_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_start_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.video_start_token_id, dtype=torch.long, device=device)
             )
             video_start_mask = video_start_mask.all(-1)
             video_end_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_end_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.video_end_token_id, dtype=torch.long, device=device)
             )
             video_end_mask = video_end_mask.all(-1)
             in_video_span = video_start_mask.cumsum(-1) > video_end_mask.cumsum(-1)
@@ -1464,7 +1465,7 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
         special_video_mask = special_mm_mask & in_video_span
 
         n_image_tokens = special_image_mask.sum()
-        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_image_mask = special_image_mask.unsqueeze(-1).to(device)
         if image_features is not None:
             torch_compilable_check(
                 n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
@@ -1472,7 +1473,7 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
             )
 
         n_video_tokens = special_video_mask.sum()
-        special_video_mask = special_video_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_video_mask = special_video_mask.unsqueeze(-1).to(device)
         if video_features is not None:
             torch_compilable_check(
                 n_video_tokens * inputs_embeds.shape[-1] == video_features.numel(),
