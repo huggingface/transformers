@@ -1204,7 +1204,7 @@ class Zonos3SmallPreTrainedModel(PreTrainedModel):
     _supports_flash_attn = True
     _supports_sdpa = True
     _can_record_outputs = {
-        "hidden_states": OutputRecorder(Zonos3SmallDecoderLayer, index=0),
+        "hidden_states": Zonos3SmallDecoderLayer,
         "attentions": Zonos3SmallAttention,
         "router_logits": OutputRecorder(Zonos3SmallTopKRouter, index=0),
     }

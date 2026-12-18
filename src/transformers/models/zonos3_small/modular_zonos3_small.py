@@ -506,7 +506,7 @@ class Zonos3SmallPreTrainedModel(Zonos3MiniPreTrainedModel):
     _keep_in_fp32_modules_strict = ["balancing_biases", "A_log", "dt_bias"]
     _keys_to_ignore_on_load_missing = AttributeError()
     _can_record_outputs = {
-        "hidden_states": OutputRecorder(Zonos3SmallDecoderLayer, index=0),
+        "hidden_states": Zonos3SmallDecoderLayer,
         "attentions": Zonos3SmallAttention,
         "router_logits": OutputRecorder(Zonos3SmallTopKRouter, index=0),
     }
