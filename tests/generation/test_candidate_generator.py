@@ -25,6 +25,7 @@ from transformers.generation import (
 from transformers.generation.candidate_generator import (
     AssistantToTargetTranslator,
     AssistantVocabTranslatorCache,
+    PromptLookupCandidateGenerator,
     UniversalSpeculativeDecodingGenerator,
 )
 from transformers.modeling_layers import MtpModel
@@ -519,6 +520,16 @@ class TestCandidateGeneratorStaticCacheMaxLength(unittest.TestCase):
                     cache_implementation="static",
                 )
                 self.assertEqual(out_sample_static.shape, (1, input_ids.shape[1] + 5))
+
+    def test_prompt_lookup_drafts_within_max_length(self):
+        """Regression test: PromptLookupCandidateGenerator must not draft past max_length - 1."""
+        # The trailing [1, 2] matches at the start, so the continuation [3, 1, 2, 3, 1] is available
+        input_ids = torch.tensor([[1, 2, 3, 1, 2, 3, 1, 2]], device=torch_device)
+        for max_length, expected_drafted in ((9, 0), (10, 1), (12, 3), (20, 5)):
+            with self.subTest(max_length=max_length):
+                generator = PromptLookupCandidateGenerator(num_output_tokens=5, max_length=max_length)
+                candidate_ids, _ = generator.get_candidates(input_ids)
+                self.assertEqual(candidate_ids.shape[1] - input_ids.shape[1], expected_drafted)
 
 
 @require_torch
