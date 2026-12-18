@@ -138,7 +138,7 @@ class OpenVINOExporter(DynamoExporter):
             exported_program, metadata = super().export_program(model, sample_inputs, config=config)
             # Converted before the model gets its dtypes back: the program's constants are its own tensors.
             exported_program, graph_module = _fix_exported_program(exported_program)
-            ov_model = _convert_to_openvino(graph_module)
+            ov_model = _convert_to_openvino(graph_module, stateful=config.stateful)
 
         inputs_names = [name for name in inputs_names if name in get_leaf_tensors(sample_inputs)]
         inputs_names, outputs_names = disambiguate_io_names(inputs_names, outputs_names)
@@ -225,7 +225,7 @@ def _move_tensors_to_host(graph_module) -> None:
                 setattr(module, name, value.detach().cpu())
 
 
-def _convert_to_openvino(graph_module) -> openvino.Model:
+def _convert_to_openvino(graph_module, stateful: bool) -> openvino.Model:
     """Hand the repaired FX graph to OV's frontend and fix up the ports it produces."""
     _move_tensors_to_host(graph_module)
     decoder = TorchFXPythonDecoder(graph_module, dynamic_shapes=True)
@@ -234,15 +234,21 @@ def _convert_to_openvino(graph_module) -> openvino.Model:
     decoder._input_signature = [node.name for node in graph_module.graph.nodes if node.op == "placeholder"]
     ov_model = openvino.convert_model(decoder, extension=_OV_CONVERSION_EXTENSIONS)
     _fix_non_tensor_inputs(ov_model, graph_module)
-    _use_numpy_broadcasts(ov_model)
+    _use_numpy_broadcasts(ov_model, keep_kv_cache_broadcasts=stateful)
     return ov_model
 
 
-def _use_numpy_broadcasts(ov_model: openvino.Model) -> None:
+def _use_numpy_broadcasts(ov_model: openvino.Model, keep_kv_cache_broadcasts: bool) -> None:
     """Turn the frontend's bidirectional `Broadcast`s (`aten.expand`, as in `repeat_kv`) into numpy ones to the shape
-    they produce. The CPU plugin runs bidirectional ones in float32 reference code. Rank-adding expands are kept."""
+    they produce. The CPU plugin runs bidirectional ones in float32 reference code. Rank-adding expands are kept.
+
+    With `keep_kv_cache_broadcasts`, `repeat_kv`'s stay bidirectional: in a stateful model the CPU plugin fuses them,
+    with the cache update, into its SDPA kernel, and only matches the bidirectional form.
+    """
     for node in ov_model.get_ordered_ops():
         if node.get_type_name() != "Broadcast" or node.get_attributes().get("mode") != "bidirectional":
+            continue
+        if keep_kv_cache_broadcasts and _is_repeat_kv_broadcast(node):
             continue
         source, target = node.input_value(0), node.input_value(1)
         rank, target_shape = source.get_partial_shape().rank, target.get_partial_shape()
@@ -254,6 +260,21 @@ def _use_numpy_broadcasts(ov_model: openvino.Model) -> None:
         broadcast.set_friendly_name(node.get_friendly_name())
         node.output(0).replace(broadcast.output(0))
     ov_model.validate_nodes_and_infer_types()
+
+
+def _is_repeat_kv_broadcast(node) -> bool:
+    """Whether `node` is `repeat_kv`'s `Unsqueeze -> Broadcast -> Reshape` on a cache `Concat`, feeding only SDPAs."""
+    consumers = node.output(0).get_target_inputs()
+    unsqueeze = node.input_value(0).get_node()
+    if unsqueeze.get_type_name() != "Unsqueeze" or len(consumers) != 1:
+        return False
+    if unsqueeze.input_value(0).get_node().get_type_name() != "Concat":
+        return False
+    reshape = next(iter(consumers)).get_node()
+    return reshape.get_type_name() == "Reshape" and all(
+        target.get_node().get_type_name() == "ScaledDotProductAttention"
+        for target in reshape.output(0).get_target_inputs()
+    )
 
 
 def _lookup_by_port(port, by_name: Mapping[str, Any]):
