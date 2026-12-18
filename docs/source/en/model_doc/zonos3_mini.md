@@ -72,6 +72,131 @@ audio = processor.decode(outputs.audio_sequences, outputs.sequences)
 processor.save_audio(audio, "output.wav")
 ```
 
+### Voice
+
+The checkpoint ships 27 voices (`voices/<Name>.safetensors`, listed in [voices/voices.json](https://huggingface.co/Zyphra/ZONOS3-Mini/blob/main/voices/voices.json)), each holding the codes of a reference clip.
+
+```python
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file
+from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+
+
+model_id = "Zyphra/ZONOS3-Mini"
+revision = "refs/pr/7"  # TODO: drop at release
+codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+
+voice = load_file(hf_hub_download(model_id, "voices/Savannah.safetensors", revision=revision))
+# an empty `audio` item marks the voice
+conversation = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "audio"},
+            {"type": "text", "text": "Hello! This is one of the voices of ZONOS3-Mini."},
+        ],
+    }
+]
+
+inputs = processor.apply_chat_template(
+    conversation,
+    tokenize=True,
+    return_dict=True,
+    processor_kwargs={"language": "en", "speaker_audio_codes": [voice["codes"]]},
+).to(model.device)
+
+outputs = model.generate(**inputs, return_dict_in_generate=True)
+audio = processor.decode(outputs.audio_sequences, outputs.sequences)
+processor.save_audio(audio, "output_voice.wav")
+```
+
+A voice file also holds a speaker `embedding`. Passed as `speaker_embeddings`, the voice takes a single token of the prompt:
+
+```python
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file
+from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+
+
+model_id = "Zyphra/ZONOS3-Mini"
+revision = "refs/pr/7"  # TODO: drop at release
+codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+
+voice = load_file(hf_hub_download(model_id, "voices/Savannah.safetensors", revision=revision))
+# an empty `audio` item marks the voice
+conversation = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "audio"},
+            {"type": "text", "text": "The same voice, from its speaker embedding."},
+        ],
+    }
+]
+
+inputs = processor.apply_chat_template(
+    conversation,
+    tokenize=True,
+    return_dict=True,
+    processor_kwargs={"language": "en", "speaker_embeddings": voice["embedding"][None]},
+).to(model.device)
+
+outputs = model.generate(**inputs, return_dict_in_generate=True)
+audio = processor.decode(outputs.audio_sequences, outputs.sequences)
+processor.save_audio(audio, "output_voice_embedding.wav")
+```
+
+To get the speaker embedding of your own clip, run the speaker encoder on it:
+
+```python
+import torch
+from transformers import AutoModel, AutoProcessor, Zonos3MiniForConditionalGeneration
+from transformers.audio_utils import load_audio
+
+
+model_id = "Zyphra/ZONOS3-Mini"
+revision = "refs/pr/7"  # TODO: drop at release
+codec = AutoModel.from_pretrained("Zyphra/ZAC-1", revision="refs/pr/1", device_map="auto")  # TODO: drop at release
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, audio_tokenizer=codec, device_map="auto")
+model = Zonos3MiniForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+
+sampling_rate = processor.feature_extractor.sampling_rate
+audio = load_audio(
+    "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/en-Carter_man.wav",
+    sampling_rate=sampling_rate,
+)
+features = processor.feature_extractor(audio, sampling_rate=sampling_rate, return_tensors="pt").to(model.device)
+with torch.no_grad():
+    speaker_embeddings = model.get_speaker_embeddings(
+        features.input_features, features.input_features_mask
+    ).speaker_embeddings
+
+conversation = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "audio"},
+            {"type": "text", "text": "This voice comes from the speaker embedding of a clip."},
+        ],
+    }
+]
+
+inputs = processor.apply_chat_template(
+    conversation,
+    tokenize=True,
+    return_dict=True,
+    processor_kwargs={"language": "en", "speaker_embeddings": speaker_embeddings},
+).to(model.device)
+
+outputs = model.generate(**inputs, return_dict_in_generate=True)
+audio = processor.decode(outputs.audio_sequences, outputs.sequences)
+processor.save_audio(audio, "output_speaker_embedding.wav")
+```
+
 ### Voice cloning
 
 ```python
