@@ -2159,6 +2159,8 @@ class PreTrainedModel(
             if torch.is_grad_enabled() and not output.requires_grad:
                 output.requires_grad_(True)
 
+        # remove existing hooks before registering new ones to prevent redundant
+        # execution and incomplete cleanup when enable is called multiple times.
         self.disable_input_require_grads()
         hooks = []
         seen_modules = set()
