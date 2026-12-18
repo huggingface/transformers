@@ -1284,10 +1284,12 @@ class Zonos3MiniDecoderLayer(GradientCheckpointingLayer):
         self.layer_type = config.layer_types[layer_idx]
         self.input_layernorm = Zonos3MiniRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = Zonos3MiniRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # CODEPATH: the released checkpoint uses full attention on layers 3 and 7, gated DeltaNet on the others
         if self.layer_type == "linear_attention":
             self.linear_attn = Zonos3MiniGatedDeltaNet(config, layer_idx)
         else:
             self.self_attn = Zonos3MiniAttention(config, layer_idx)
+        # CODEPATH: the released checkpoint uses `"dense"` on layer 0 and `"sparse"` on layers 1-10
         if config.mlp_layer_types[layer_idx] == "sparse":
             self.mlp = Zonos3MiniSparseMoeBlock(config)
         else:
