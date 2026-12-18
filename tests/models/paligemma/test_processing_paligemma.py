@@ -92,7 +92,7 @@ class PaliGemmaProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         text_single_image = "<image>Dummy text!"
         text_no_image = "Dummy text!"
 
-        image = self.prepare_images_inputs()
+        image = self.prepare_images_inputs(nested=False)[0]
 
         out_noimage = processor(text=text_no_image, images=image, return_tensors="pt")
         out_singlimage = processor(text=text_single_image, images=image, return_tensors="pt")
