@@ -175,10 +175,15 @@ def plan_sharded_state_dict(
     max_shard_size: int | str,
     save_original_format: bool,
 ) -> _ShardedSavePlan:
-    """Plan each file on meta tensors, accounting for the output weights of each reverse conversion."""
+    """
+    Plan checkpoint shards using meta tensors. Models can fuse weights for efficient GPU execution.
+    For example, Mixtral combines each expert's `w1` and `w3` weights into `gate_up_proj`. When saving in
+    the original format, we reverse this conversion so the shard plan uses the names and sizes of the
+    separate checkpoint weights.
+    """
     if not _is_torch_distributed_initialized():
         raise ValueError(
-            "Saving a TP- or FSDP-sharded model requires torch.distributed to be initialized. "
+            "Saving a model sharded across ranks requires torch.distributed to be initialized. "
             "Call save_pretrained from every rank after init_process_group."
         )
     world_size = _get_torch_distributed_world_size()

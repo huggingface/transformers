@@ -3468,7 +3468,7 @@ class PreTrainedModel(
             if self.can_generate():
                 model_to_save.generation_config.save_pretrained(save_directory)
 
-        # Every rank selects the adapter weights: the ranks of a TP/FSDP-sharded model save them together.
+        # Every rank selects the adapter weights so all ranks can participate in gathering them.
         if _hf_peft_config_loaded:
             logger.info(
                 "Detected adapters on the model, saving the model in the PEFT format, only adapter weights will be saved."
@@ -3546,7 +3546,7 @@ class PreTrainedModel(
 
         filename_pattern = weights_name.replace(".bin", "{suffix}.bin").replace(".safetensors", "{suffix}.safetensors")
 
-        # If the model was sharded with TP/FSDP, every rank gathers and writes some of the files.
+        # For sharded models, all ranks gather weights and each rank writes its assigned files.
         is_sharded_model = distributed_config is not None and (
             distributed_config.tp_size > 1 or distributed_config.dp_size > 1
         )
