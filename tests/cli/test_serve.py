@@ -521,6 +521,29 @@ class TestBuildGenerationConfig(unittest.TestCase):
             result = self._make_handler()._build_generation_kwargs({"temperature": 0.5}, model_generation_config)
             self.assertTrue(result["do_sample"])
 
+    def test_samples_without_a_temperature(self):
+        """Without a temperature, a request samples with the model's, else with 1.0, whatever its `do_sample`."""
+        from transformers import GenerationConfig
+
+        result = self._make_handler()._build_generation_kwargs({}, GenerationConfig())
+        self.assertTrue(result["do_sample"])
+        self.assertEqual(result["temperature"], 1.0)
+
+        model_generation_config = GenerationConfig(do_sample=False, temperature=0.6)
+        result = self._make_handler()._build_generation_kwargs({}, model_generation_config)
+        self.assertTrue(result["do_sample"])
+        self.assertEqual(result["temperature"], 0.6)
+
+    def test_invalid_temperature_is_rejected(self):
+        from fastapi import HTTPException
+
+        from transformers import GenerationConfig
+
+        for temperature in (-1, float("nan"), float("inf")):
+            with self.assertRaises(HTTPException) as raised:
+                self._make_handler()._build_generation_kwargs({"temperature": temperature}, GenerationConfig())
+            self.assertEqual(raised.exception.status_code, 422)
+
     def test_frequency_penalty(self):
         from transformers import GenerationConfig
 
