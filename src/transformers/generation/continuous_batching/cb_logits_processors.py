@@ -92,8 +92,6 @@ class ContinuousBatchingLogitsProcessorList:
             self._convert_to_per_request_processors()
         # Validate and optionally filter processors based on their CB support
         self._validate_processors(drop_unsupported_processors)
-        # The processor that replaced the temperature, top-k and top-p ones, if any
-        self.fused_processor: ContinuousBatchingSamplingLogitsWarper | None = None
         self._fuse_sampling_processors()
         self._retrieve_processors_kwargs()
         # Static boolean to know if there is any logits processing to do. Helps with torch.compile().
@@ -105,7 +103,6 @@ class ContinuousBatchingLogitsProcessorList:
     def clear(self) -> None:
         self.logits_processor = LogitsProcessorList()
         self.tensors_required = 0
-        self.fused_processor = None
         self.supported_keys = {}
         self.ignored_keys = set()
         self.do_processing = False
@@ -144,8 +141,8 @@ class ContinuousBatchingLogitsProcessorList:
         fused["top_k"] = top_k_processor
         if kept_after and names[top_k_id + 1] == "top_p":
             fused["top_p"] = kept_after.pop(0)
-        self.fused_processor = ContinuousBatchingSamplingLogitsWarper(fused)
-        self.logits_processor = LogitsProcessorList([*kept_before, self.fused_processor, *kept_after])
+        fused_processor = ContinuousBatchingSamplingLogitsWarper(fused)
+        self.logits_processor = LogitsProcessorList([*kept_before, fused_processor, *kept_after])
 
     def _validate_processors(self, drop_unsupported: bool) -> None:
         """Validates the logits processors and optionally removes unsupported ones. When drop_unsupported is True,
@@ -199,10 +196,10 @@ class ContinuousBatchingLogitsProcessorList:
                         f"logit_processor_kwargs['{key}'] has type {type(value).__name__}, expected {expected_type.__name__}"
                     )
         # The fused processor only looks at the largest logits of a row, so a request's top-k has to fit in them
-        if self.fused_processor is not None and kwargs.get("top_k", 0) > self.fused_processor.sampling_window:
-            raise ValueError(
-                f"logit_processor_kwargs['top_k'] is {kwargs['top_k']}, above {self.fused_processor.sampling_window}."
-            )
+        sampling_window = ContinuousBatchingSamplingLogitsWarper.sampling_window
+        is_fused = any(isinstance(p, ContinuousBatchingSamplingLogitsWarper) for p in self.logits_processor)
+        if is_fused and kwargs.get("top_k", 0) > sampling_window:
+            raise ValueError(f"logit_processor_kwargs['top_k'] is {kwargs['top_k']}, above {sampling_window}.")
         # Stop if there are only supported keys
         if not problematic_keys:
             return
