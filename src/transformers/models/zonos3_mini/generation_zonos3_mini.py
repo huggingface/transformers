@@ -251,15 +251,22 @@ class Zonos3MiniGenerationMixin(HiggsAudioV2GenerationMixin):
     )
 
     # set by `_prepare_generation_config` for `_prepare_model_inputs`, which does not get the generation config
-    _silence_prefill_frames = 0
-    _uses_speaker_guidance = False
+    _prompt_preparation_kwargs = ("silence_prefill_frames", "use_speaker_guidance")
+
+    @staticmethod
+    def _uses_speaker_guidance(generation_config: GenerationConfig) -> bool:
+        return generation_config.guidance_scale is not None and generation_config.guidance_scale != 1
 
     def _prepare_generation_config(self, generation_config: GenerationConfig | None, **kwargs):
         generation_config, model_kwargs = super()._prepare_generation_config(generation_config, **kwargs)
-        self._silence_prefill_frames = getattr(generation_config, "silence_prefill_frames", None) or 0
-        guidance_scale = generation_config.guidance_scale
-        self._uses_speaker_guidance = guidance_scale is not None and guidance_scale != 1
+        model_kwargs["silence_prefill_frames"] = getattr(generation_config, "silence_prefill_frames", None) or 0
+        model_kwargs["use_speaker_guidance"] = self._uses_speaker_guidance(generation_config)
         return generation_config, model_kwargs
+
+    def _validate_model_kwargs(self, model_kwargs: dict[str, Any]):
+        for key in self._prompt_preparation_kwargs:
+            model_kwargs.pop(key, None)
+        super()._validate_model_kwargs(model_kwargs)
 
     def _append_silence_prefill(self, input_ids: torch.LongTensor, model_kwargs: dict, num_frames: int):
         """Appends `num_frames` delayed silence frames, and their audio tokens, to the prompt."""
@@ -324,6 +331,8 @@ class Zonos3MiniGenerationMixin(HiggsAudioV2GenerationMixin):
 
     def _prepare_model_inputs(self, *args, **kwargs):
         inputs, input_name, model_kwargs = super()._prepare_model_inputs(*args, **kwargs)
+        silence_prefill_frames = model_kwargs.pop("silence_prefill_frames", 0)
+        use_speaker_guidance = model_kwargs.pop("use_speaker_guidance", False)
         # the speaker clips are embedded once: every step (and, without a cache, each re-embedding of the prompt)
         # reuses their embeddings
         speaker_input_features = model_kwargs.pop("speaker_input_features", None)
@@ -342,10 +351,10 @@ class Zonos3MiniGenerationMixin(HiggsAudioV2GenerationMixin):
         if model_kwargs.get("audio_input_ids_mask") is None:
             model_kwargs["audio_input_ids_mask"] = torch.ones_like(model_kwargs["audio_input_ids"][..., 0]).bool()
         # the prompt ends with the silence prefill, which the speech continues
-        if self.config.silence_frame is not None and self._silence_prefill_frames > 0:
-            inputs, model_kwargs = self._append_silence_prefill(inputs, model_kwargs, self._silence_prefill_frames)
+        if self.config.silence_frame is not None and silence_prefill_frames > 0:
+            inputs, model_kwargs = self._append_silence_prefill(inputs, model_kwargs, silence_prefill_frames)
         # speaker guidance also runs each prompt without its voice and conditions
-        if self._uses_speaker_guidance:
+        if use_speaker_guidance:
             inputs, model_kwargs = self._append_unconditional_prompts(inputs, model_kwargs)
         return inputs, input_name, model_kwargs
 
@@ -506,7 +515,7 @@ class Zonos3MiniGenerationMixin(HiggsAudioV2GenerationMixin):
         **model_kwargs,
     ) -> HiggsAudioV2GenerationOutput | torch.LongTensor:
         outputs = super()._sample(input_ids, logits_processor, stopping_criteria, generation_config, **model_kwargs)
-        if not self._uses_speaker_guidance:
+        if not self._uses_speaker_guidance(generation_config):
             return outputs
         # with speaker guidance, the second half of the batch is the unconditional prompts
         batch_size = input_ids.shape[0] // 2
