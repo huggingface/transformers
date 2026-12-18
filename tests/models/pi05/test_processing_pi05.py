@@ -55,8 +55,6 @@ class PI05ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def prepare_processor_dict():
         return {"state_q01": [-1.0] * 8, "state_q99": [1.0] * 8, "chunk_size": 10}
 
-    # Override as PI0.5 needs images to be an explicitly nested batch
-
     def test_subprocessor_defaults_1_images(self):
         image_processor = self.get_component("image_processor")
         processor = self.get_processor()
