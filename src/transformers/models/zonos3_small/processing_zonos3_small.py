@@ -145,6 +145,20 @@ class Zonos3SmallProcessor(ProcessorMixin):
         return f"⟨{'backchannel' if match['backchannel'] else 'speaker'}:{speaker}⟩"
 
     def build_delay_pattern(self, codes: "torch.Tensor", length: int | None = None) -> "torch.Tensor":
+        """
+        Lays out `codes` `(num_frames, num_codebooks)` as delayed frames: codebook `j` starts `j` frames late and the
+        free slots hold `audio_stream_bos_id` (`B`). Three frames `a`, `b`, `c` of three codebooks give:
+
+        ```
+        a0  B   B
+        b0  a1  B
+        c0  b1  a2
+        B   c1  b2
+        B   B   c2
+        ```
+
+        `length` (defaults to `num_frames + num_codebooks - 1`, all of them) keeps the first `length` delayed frames.
+        """
         num_frames, num_codebooks = codes.shape
         if length is None:
             length = num_frames + num_codebooks - 1
@@ -158,6 +172,10 @@ class Zonos3SmallProcessor(ProcessorMixin):
         return rows.masked_fill(~valid, self.audio_stream_bos_id)
 
     def revert_delay_pattern(self, audio_input_ids: "torch.Tensor") -> "torch.Tensor":
+        """
+        Inverse of [`~Zonos3SmallProcessor.build_delay_pattern`]: codebook `j` is read from the `j`-th delayed frame on.
+        `(..., num_delayed_frames, num_codebooks)` -> `(..., num_delayed_frames - num_codebooks + 1, num_codebooks)`.
+        """
         num_frames = max(audio_input_ids.shape[-2] - self.num_codebooks + 1, 0)
         codebooks = [audio_input_ids[..., idx : idx + num_frames, idx] for idx in range(self.num_codebooks)]
         return torch.stack(codebooks, dim=-1)
