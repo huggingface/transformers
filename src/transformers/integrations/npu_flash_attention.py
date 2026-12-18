@@ -25,8 +25,11 @@ if is_torch_npu_available():
 
 # FlashAttention2 is supported on Ascend NPU with down-right aligned causal mask by default.
 # Set environment variable `NPU_FA2_SPARSE_MODE` to 2 when using top-left aligned causal mask.
+ALL_MASK_MODE = 1
 TOP_LEFT_ALIGNED_CAUSAL_MASK_MODE = 2
 DOWN_RIGHT_ALIGNED_CAUSAL_MASK_MODE = 3
+BAND_MODE = 4
+MAX_TOKENS = 2**31 - 1
 
 SPARSE_MODE = int(os.getenv("NPU_FA2_SPARSE_MODE", default=DOWN_RIGHT_ALIGNED_CAUSAL_MASK_MODE))
 if SPARSE_MODE not in [TOP_LEFT_ALIGNED_CAUSAL_MASK_MODE, DOWN_RIGHT_ALIGNED_CAUSAL_MASK_MODE]:
@@ -65,13 +68,13 @@ def _npu_mask_kwargs(device, causal, window_size, q_ends, k_ends):
             mask = k_idx > q_idx
             if left >= 0:
                 mask |= k_idx < q_idx - left
-            return {"atten_mask": mask, "sparse_mode": 1}
+            return {"atten_mask": mask, "sparse_mode": ALL_MASK_MODE}
 
     return {
         "atten_mask": get_attn_mask_npu(device),
-        "sparse_mode": 4,
-        "pre_tockens": left if left >= 0 else 2**31 - 1,
-        "next_tockens": right if right >= 0 else 2**31 - 1,
+        "sparse_mode": BAND_MODE,
+        "pre_tockens": left if left >= 0 else MAX_TOKENS,
+        "next_tockens": right if right >= 0 else MAX_TOKENS,
     }
 
 
