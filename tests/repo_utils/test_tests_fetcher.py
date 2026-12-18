@@ -31,6 +31,7 @@ sys.path.append(os.path.join(REPO_PATH, "utils"))
 
 import tests_fetcher  # noqa: E402
 from tests_fetcher import (  # noqa: E402
+    _file_exists_case_sensitive,
     checkout_commit,
     clean_code,
     create_reverse_dependency_map,
@@ -39,6 +40,7 @@ from tests_fetcher import (  # noqa: E402
     diff_is_docstring_only,
     extract_imports,
     get_all_tests,
+    get_auto_mapping_entries,
     get_conftest_tests,
     get_diff,
     get_module_dependencies,
@@ -575,6 +577,60 @@ class TestFetcherTester(unittest.TestCase):
             assert "src/transformers/utils/hub.py" in deps, "cached_file (first .utils import) was dropped"
             assert "src/transformers/utils/imports.py" in deps, "is_torch_available (second .utils import) was dropped"
 
+    def test_file_exists_case_sensitive(self):
+        """_file_exists_case_sensitive must reject wrong-cased names on all platforms."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            p = Path(tmp_dir) / "lower_name.py"
+            p.touch()
+            self.assertTrue(_file_exists_case_sensitive(p))
+            # Simulate case-insensitive is_file() (Windows/macOS HFS+): is_file returns True
+            # even for a wrong-cased name. The listdir() check must still reject it.
+            with patch.object(Path, "is_file", return_value=True):
+                self.assertFalse(_file_exists_case_sensitive(p.parent / "LOWER_NAME.py"))
+            self.assertFalse(_file_exists_case_sensitive(p.parent / "nosuchfile.py"))
+
+    def test_get_module_dependencies_constant_not_mistaken_for_submodule(self):
+        """A constant named UPPER_CASE must not be treated as a submodule file lower_case.py.
+
+        On case-insensitive filesystems (Windows, macOS), bare ``is_file()`` would match
+        ``UPPER_CASE.py`` against ``lower_case.py``, wrongly recording an UPPER_CASE.py dep
+        and silently dropping the ``__init__.py`` dep.  This test pins the correct behaviour
+        on every platform by patching ``Path.is_file`` to simulate a case-insensitive
+        filesystem, so the regression is caught in Linux CI as well.
+        """
+        with tempfile.TemporaryDirectory() as tmp_folder:
+            tmp_folder = Path(tmp_folder)
+            create_tmp_repo(tmp_folder)
+
+            # Add a real submodule file lower_name.py under utils/
+            (tmp_folder / "src/transformers/utils/lower_name.py").write_text("code", encoding="utf-8")
+            # Update utils/__init__.py to export a constant LOWER_NAME (not a submodule import)
+            with open(tmp_folder / "src/transformers/utils/__init__.py", "a", encoding="utf-8") as f:
+                f.write("LOWER_NAME = 'constant'\n")
+            # Import LOWER_NAME (all-caps constant) from ...utils in modeling_bert
+            with open(tmp_folder / BERT_MODELING_FILE, "a", encoding="utf-8") as f:
+                f.write("from ...utils import LOWER_NAME\n")
+
+            # Patch is_file to simulate a case-insensitive filesystem: return True whenever a
+            # file with the same name (ignoring case) exists in the directory.
+            _original_is_file = Path.is_file
+
+            def _case_insensitive_is_file(path):
+                if _original_is_file(path):
+                    return True
+                try:
+                    return path.name.lower() in {f.lower() for f in os.listdir(path.parent)}
+                except OSError:
+                    return False
+
+            with patch_transformer_repo_path(tmp_folder), patch.object(Path, "is_file", _case_insensitive_is_file):
+                deps = get_module_dependencies(BERT_MODELING_FILE)
+
+            # The wrong-cased path must never appear
+            self.assertNotIn("src/transformers/utils/LOWER_NAME.py", deps)
+            # utils/__init__.py must still be a dep (LOWER_NAME is defined there, not in a submodule)
+            self.assertIn("src/transformers/utils/__init__.py", deps)
+
     def test_create_reverse_dependency_tree(self):
         with tempfile.TemporaryDirectory() as tmp_folder:
             tmp_folder = Path(tmp_folder)
@@ -830,6 +886,35 @@ src/transformers/configuration_utils.py
         assert "tests/models/clip/test_processing_clip.py" in triggered, (
             f"{tok_file} must trigger test_processing_clip.py"
         )
+
+    def test_preprocessor_files_trigger_tests_of_models_using_them_via_auto_mappings(self):
+        """
+        Some model types use another model's preprocessor class only through the auto mappings, e.g.
+        `("lfm3_vl", {"torchvision": "Qwen3VLVideoProcessor"})` in video_processing_auto.py: nothing in lfm3_vl
+        imports it. Changing that class must still trigger the processor tests of these model types.
+        """
+        reverse_map = create_reverse_dependency_map()
+        models_dir = "src/transformers/models"
+
+        # VIDEO_PROCESSOR_MAPPING_NAMES
+        triggered = set(reverse_map[f"{models_dir}/qwen3_vl/video_processing_qwen3_vl.py"])
+        assert "tests/models/lfm3_vl/test_processing_lfm3_vl.py" in triggered
+        # IMAGE_PROCESSOR_MAPPING_NAMES (torchvision and PIL backends)
+        for img_proc_file in [
+            f"{models_dir}/qwen2_vl/image_processing_qwen2_vl.py",
+            f"{models_dir}/qwen2_vl/image_processing_pil_qwen2_vl.py",
+        ]:
+            triggered = set(reverse_map[img_proc_file])
+            assert "tests/models/lfm3_vl/test_processing_lfm3_vl.py" in triggered
+            assert "tests/models/qwen2_5_vl/test_processing_qwen2_5_vl.py" in triggered
+
+        entries = get_auto_mapping_entries()
+        # the `MISSING_*` tables merged at import time are read too
+        assert ("test_video_processing", "lfm3_vl", "Qwen3VLVideoProcessor") in entries
+        # only the class names of `{backend: class name}` values, not the backend keys
+        assert ("test_video_processing", "lfm3_vl", "torchvision") not in entries
+        # `"Name" if is_tokenizers_available() else None` values are read whatever the installed backends
+        assert ("test_tokenization", "aimv2", "CLIPTokenizer") in entries
 
     @unittest.skip("Broken for now TODO @ArthurZucker")
     def test_infer_tests_to_run(self):

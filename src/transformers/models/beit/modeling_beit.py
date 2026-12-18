@@ -53,7 +53,7 @@ from .configuration_beit import BeitConfig
 @dataclass
 class BeitModelOutputWithPooling(BaseModelOutputWithPooling):
     r"""
-    pooler_output (`torch.FloatTensor` of shape `(batch_size, hidden_size)`):
+    pooler_output (`torch.Tensor` of shape `(batch_size, hidden_size)`):
         Average of the last layer hidden states of the patch tokens (excluding the *[CLS]* token) if
         *config.use_mean_pooling* is set to True. If set to False, then the final hidden state of the *[CLS]* token
         will be returned.
@@ -451,7 +451,7 @@ class BeitPreTrainedModel(PreTrainedModel):
     main_input_name = "pixel_values"
     input_modalities = ("image",)
     supports_gradient_checkpointing = True
-    _no_split_modules = ["BeitLayer"]
+    _no_split_modules = ["BeitLayer", "BeitUperHead", "BeitFCNHead"]
     _supports_sdpa = True
     _supports_flash_attn = False
     _supports_flex_attn = False
@@ -464,7 +464,6 @@ class BeitPreTrainedModel(PreTrainedModel):
     _input_embed_layer = "patch_embeddings"
     _keys_to_ignore_on_load_unexpected = [r".*relative_position_index.*"]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)

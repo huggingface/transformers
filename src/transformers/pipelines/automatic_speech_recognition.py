@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import sys
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Union
 
@@ -19,7 +20,7 @@ from huggingface_hub.utils import httpx
 
 from ..generation import GenerationConfig
 from ..tokenization_python import PreTrainedTokenizer
-from ..utils import is_torch_available, is_torchaudio_available, is_torchcodec_available, logging
+from ..utils import is_torch_available, is_torchaudio_available, logging
 from .audio_utils import ffmpeg_read
 from .base import ChunkPipeline
 
@@ -180,13 +181,14 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             [PyCTCDecode's
             BeamSearchDecoderCTC](https://github.com/kensho-technologies/pyctcdecode/blob/2fd33dc37c4111417e08d89ccd23d28e9b308d19/pyctcdecode/decoder.py#L180)
             can be passed for language model boosted decoding. See [`Wav2Vec2ProcessorWithLM`] for more information.
+            Deprecated, will be removed in Transformers v6.
         device (Union[`int`, `torch.device`], *optional*):
             Device ordinal for CPU/GPU supports. Setting this to `None` will leverage CPU, a positive will run the
             model on the associated CUDA device id.
     """
 
     _pipeline_calls_generate = True
-    _load_processor = False
+    _load_processor = None
     _load_image_processor = False
     _load_feature_extractor = True
     _load_tokenizer = True
@@ -208,12 +210,19 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
         # set the model type so we can check we have the right pre- and post-processing parameters
         if model.config.model_type == "whisper":
             self.type = "seq2seq_whisper"
+        elif model.config.model_type == "cohere_asr_v2":
+            self.type = "seq2seq_cohere_asr_v2"
         elif model.__class__.__name__ in MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING_NAMES.values():
             self.type = "seq2seq"
         elif model.config.model_type in ("parakeet_tdt", "parakeet_rnnt", "nemotron_asr_streaming", "nemotron3_5_asr"):
             # All these transducers decode the same way (generate -> sequences); "tdt" is the transducer path.
             self.type = "tdt"
         elif decoder is not None:
+            logger.warning_once(
+                "Language model decoding with a pyctcdecode `decoder` is deprecated and will be removed in "
+                "Transformers v6. To keep it, call pyctcdecode directly: "
+                "https://huggingface.co/docs/transformers/model_doc/wav2vec2#migrating-to-pyctcdecode"
+            )
             self.decoder = decoder
             self.type = "ctc_with_lm"
         else:
@@ -224,6 +233,14 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             # The pipeline defaults (e.g. beam search) target seq2seq models, transducers decode with their own
             # generation config
             self._generation_defaults = {}
+        elif self.type == "seq2seq_cohere_asr_v2":
+            if self.processor is None:
+                raise ValueError(
+                    "Cohere ASR v2 needs its processor to build the decoder prompt, but the pipeline didn't get one. "
+                    "You can pass it with `pipeline(..., processor=processor)`."
+                )
+            # Use the model's greedy default, which also supports alignment logits.
+            self._generation_defaults.pop("num_beams", None)
         elif self.model.config.model_type == "kyutai_speech_to_text":
             # Kyutai's `generate()` sets the generation length from the audio length
             self._generation_defaults.pop("max_new_tokens", None)
@@ -249,8 +266,7 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                       treat the first `left` samples and last `right` samples to be ignored in decoding (but used at
                       inference to provide more context to the model). Only use `stride` with CTC models.
             return_timestamps (*optional*, `str` or `bool`):
-                Only available for pure CTC models (Wav2Vec2, HuBERT, etc) and the Whisper model. Not available for
-                other sequence-to-sequence models.
+                Available for pure CTC models (Wav2Vec2, HuBERT, etc), Whisper, and Cohere ASR v2.
 
                 For CTC models, timestamps can take one of two formats:
                     - `"char"`: the pipeline will return timestamps along the text for every character in the text. For
@@ -271,6 +287,8 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                         model predicts that the segment "Hi there!" was spoken after `0.5` and before `1.5` seconds.
                         Note that a segment of text refers to a sequence of one or more words, rather than individual
                         words as with word-level timestamps.
+                For Cohere ASR v2, `"word"` or `True` returns word-level timestamps.
+
             generate_kwargs (`dict`, *optional*):
                 The dictionary of ad-hoc parametrization of `generate_config` to be used for the generation call. For a
                 complete overview of generate, check the [following
@@ -328,6 +346,12 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
         # Default use for kwargs: they are generation-time kwargs
         forward_params.update(generate_kwargs)
 
+        if self.type == "seq2seq_cohere_asr_v2":
+            if "language" in forward_params:
+                preprocess_params["language"] = postprocess_params["language"] = forward_params.pop("language")
+            if "transcript_mode" in forward_params:
+                preprocess_params["transcript_mode"] = forward_params.pop("transcript_mode")
+
         if getattr(self, "assistant_model", None) is not None:
             forward_params["assistant_model"] = self.assistant_model
         if getattr(self, "assistant_tokenizer", None) is not None:
@@ -365,6 +389,8 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                     "Whisper cannot return `char` timestamps, only word level or segment level timestamps. "
                     "Use `return_timestamps='word'` or `return_timestamps=True` respectively."
                 )
+            if self.type == "seq2seq_cohere_asr_v2" and return_timestamps not in (False, True, "word"):
+                raise ValueError("Cohere ASR v2 only supports word-level timestamps. Use `return_timestamps='word'`.")
             forward_params["return_timestamps"] = return_timestamps
             postprocess_params["return_timestamps"] = return_timestamps
 
@@ -384,7 +410,7 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             align_to *= self.feature_extractor.hop_length
         return align_to
 
-    def preprocess(self, inputs, chunk_length_s=0, stride_length_s=None):
+    def preprocess(self, inputs, chunk_length_s=0, stride_length_s=None, language=None, transcript_mode="verbatim"):
         if isinstance(inputs, str):
             if inputs.startswith("http://") or inputs.startswith("https://"):
                 # We need to actually check for a real protocol, otherwise it's impossible to use a local file
@@ -406,9 +432,8 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             if isinstance(inputs, torch.Tensor):
                 inputs = inputs.cpu().numpy()
 
-        if is_torchcodec_available():
-            import torchcodec
-
+        # An `AudioDecoder` input means torchcodec is already imported: no need to check (or load) it otherwise
+        if torchcodec := sys.modules.get("torchcodec"):
             if isinstance(inputs, torchcodec.decoders.AudioDecoder):
                 _audio_samples = inputs.get_all_samples()
 
@@ -472,7 +497,24 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             raise TypeError(f"We expect a numpy ndarray or torch tensor as input, got `{type(inputs)}`")
         inputs = _to_mono(inputs)
 
-        if chunk_length_s:
+        if self.type == "seq2seq_cohere_asr_v2":
+            if stride is not None:
+                raise ValueError("Cohere ASR v2 does not support strided audio inputs.")
+            processed = self.processor.apply_transcription_request(
+                inputs, language=language, transcript_mode=transcript_mode, return_tensors="pt"
+            )
+            if self.dtype is not None:
+                processed = processed.to(dtype=self.dtype)
+            chunk_indices = processed.pop("audio_chunk_index")
+            for i, index in enumerate(chunk_indices):
+                # Yield each row so ChunkPipeline can batch and group the chunks by recording.
+                yield {
+                    **extra,
+                    **{key: value[i : i + 1] for key, value in processed.items()},
+                    "audio_chunk_index": index,
+                    "is_last": i == len(chunk_indices) - 1,
+                }
+        elif chunk_length_s:
             if stride_length_s is None:
                 stride_length_s = chunk_length_s / 6
 
@@ -532,7 +574,7 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
         if stride is not None and num_frames is not None:
             raise ValueError("num_frames must be used only when stride is None")
 
-        if self.type in {"seq2seq", "seq2seq_whisper"}:
+        if self.type in {"seq2seq", "seq2seq_whisper", "seq2seq_cohere_asr_v2"}:
             # Consume values so we can let extra information flow freely through
             # the pipeline (important for `partial` in microphone)
             if "input_features" in model_inputs:
@@ -567,6 +609,11 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             if return_language and self.type == "seq2seq_whisper":
                 generate_kwargs["return_segments"] = True
 
+            if self.type == "seq2seq_cohere_asr_v2":
+                generate_kwargs.setdefault("decoder_input_ids", model_inputs.pop("decoder_input_ids"))
+                if return_timestamps:
+                    generate_kwargs["return_alignment_logits"] = True
+
             tokens = self.model.generate(**generate_kwargs)
 
             # whisper longform generation stores timestamps in "segments"
@@ -583,6 +630,9 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                 out = {"tokens": tokens["sequences"]}
             else:
                 out = {"tokens": tokens}
+            if self.type == "seq2seq_cohere_asr_v2" and return_timestamps:
+                out.update(tokens.alignment_logits)
+                out["attention_mask"] = attention_mask
             if self.type == "seq2seq_whisper":
                 if stride is not None:
                     out["stride"] = stride
@@ -636,9 +686,46 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
         extra = model_inputs
         return {"is_last": is_last, **out, **extra}
 
+    def _postprocess_cohere_asr_v2(self, model_outputs, return_timestamps, language):
+        # The processor can decode token sequences of different lengths directly.
+        token_ids = [output["tokens"][0].tolist() for output in model_outputs]
+        chunk_indices = [output["audio_chunk_index"] for output in model_outputs]
+        if not return_timestamps:
+            text = self.processor.decode(token_ids, skip_special_tokens=True, audio_chunk_index=chunk_indices)[0]
+            return {"text": text}
+
+        from torch.nn.utils.rnn import pad_sequence
+
+        from ..models.cohere_asr_v2.modeling_cohere_asr_v2 import CohereAsrV2AlignmentLogits
+
+        chunk_texts = self.processor.decode(token_ids, skip_special_tokens=True)
+
+        # Alignment takes dense tensors, and chunks can come from forward batches padded to different lengths.
+        alignment_logits = CohereAsrV2AlignmentLogits(
+            word_timestamp_logits=pad_sequence(
+                [output["word_timestamp_logits"][0] for output in model_outputs], batch_first=True
+            ),
+            word_boundary_logits=pad_sequence(
+                [output["word_boundary_logits"][0] for output in model_outputs], batch_first=True
+            ),
+        )
+        attention_mask = pad_sequence([output["attention_mask"][0] for output in model_outputs], batch_first=True)
+        aligned = self.processor.align_word_timestamps(
+            chunk_texts, alignment_logits, attention_mask, language=language, audio_chunk_index=chunk_indices
+        )[0]
+        return {"text": aligned["text"], "chunks": aligned["chunks"]}
+
     def postprocess(
-        self, model_outputs, decoder_kwargs: dict | None = None, return_timestamps=None, return_language=None
+        self,
+        model_outputs,
+        decoder_kwargs: dict | None = None,
+        return_timestamps=None,
+        return_language=None,
+        language=None,
     ):
+        if self.type == "seq2seq_cohere_asr_v2":
+            return self._postprocess_cohere_asr_v2(model_outputs, return_timestamps, language)
+
         # Optional return types
         optional = {}
 

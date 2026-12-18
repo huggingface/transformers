@@ -56,7 +56,7 @@ from . import __version__
 from .configuration_utils import PreTrainedConfig
 from .data.data_collator import DataCollator, DataCollatorWithPadding, default_data_collator
 from .debug_utils import DebugOption, DebugUnderflowOverflow
-from .distributed.fsdp import get_fsdp_ckpt_kwargs, update_fsdp_plugin_peft
+from .distributed.fsdp import get_fsdp_ckpt_kwargs, is_fsdp_managed_module, update_fsdp_plugin_peft
 from .feature_extraction_sequence_utils import SequenceFeatureExtractor
 from .feature_extraction_utils import FeatureExtractionMixin
 from .hyperparameter_search import ALL_HYPERPARAMETER_SEARCH_BACKENDS, default_hp_search_backend
@@ -751,7 +751,7 @@ class Trainer:
         elif isinstance(self.model, PreTrainedModel):
             # find_unused_parameters breaks checkpointing as per
             # https://github.com/huggingface/transformers/pull/4659#issuecomment-643356021
-            find_unused = not (self.model.is_gradient_checkpointing or self.args.gradient_checkpointing)
+            find_unused = not (self.model.is_activation_checkpointing or self.args.activation_checkpointing)
         else:
             find_unused = True
 
@@ -775,26 +775,29 @@ class Trainer:
             args["parallelism_config"] = self.args.parallelism_config
 
         model_tp_size = getattr(self.model, "tp_size", None) or 1
-        model_fsdp_size = getattr(self.model, "fsdp_size", None) or 1
         if model_tp_size > 1:
-            # Sharded at load time (tensor/expert parallelism, optionally with FSDP2 on a second mesh
-            # dimension): accelerate has to know both sizes.
+            # Sharded at load time (tensor/expert parallelism, optionally with FSDP2 or HSDP on more mesh
+            # dimensions): accelerate has to know the TP size and the data parallel size, HSDP replicas included.
+            model_dp_size = self.model.config.distributed_config.dp_size
             if not is_accelerate_available("1.12.0"):
                 raise ValueError("Requires accelerate>1.12.0 to use Tensor Parallelism.")
             if args.get("parallelism_config") is None:
                 from accelerate import ParallelismConfig
 
-                args["parallelism_config"] = ParallelismConfig(tp_size=model_tp_size, dp_shard_size=model_fsdp_size)
+                args["parallelism_config"] = ParallelismConfig(tp_size=model_tp_size, dp_shard_size=model_dp_size)
             else:
                 args["parallelism_config"].tp_size = model_tp_size
-                args["parallelism_config"].dp_shard_size = model_fsdp_size
+                args["parallelism_config"].dp_shard_size = model_dp_size
 
         if is_accelerate_available("1.2.0"):
             # it we don't have the correct version, we will rely on env var instead that were set in TrainingArguments
             from accelerate.utils import TorchDynamoPlugin
 
             dynamo_plugin = TorchDynamoPlugin(
-                backend=self.args.torch_compile_backend, mode=self.args.torch_compile_mode
+                backend=self.args.torch_compile_backend,
+                mode=self.args.torch_compile_mode,
+                # The Neuron backend fails to compile graphs with dynamic shapes
+                dynamic=False if self.args.torch_compile_backend == "neuron" else None,
             )
             args["dynamo_plugin"] = dynamo_plugin
 
@@ -873,11 +876,11 @@ class Trainer:
 
         # post accelerator creation setup
         if self.is_fsdp_enabled:
-            if self.accelerator.state.fsdp_plugin.activation_checkpointing and self.args.gradient_checkpointing:
+            if self.accelerator.state.fsdp_plugin.activation_checkpointing and self.args.activation_checkpointing:
                 raise ValueError(
-                    "The activation_checkpointing in FSDP config and the gradient_checkpointing in training arg "
-                    "can't be set to True simultaneously. Please use FSDP's activation_checkpointing logic "
-                    "when using FSDP."
+                    "`fsdp_config['activation_checkpointing']` (FSDP's own activation checkpointing) and the "
+                    "`activation_checkpointing` training argument can't both be set to True. Use FSDP's activation "
+                    "checkpointing when using FSDP."
                 )
 
         if self.is_deepspeed_enabled and getattr(self.args, "hf_deepspeed_config", None) is None:
@@ -929,6 +932,21 @@ class Trainer:
             sampler_fn=self._get_train_sampler,
             is_training=True,
         )
+
+    def get_resumed_dataloader(self, dataloader: DataLoader, num_batches: int) -> DataLoader:
+        """
+        Returns a dataloader that skips the first `num_batches` batches when resuming from a checkpoint mid-epoch.
+
+        By default uses accelerate's `skip_first_batches`. Subclass and override this method if you want to customize
+        the behavior, e.g. for stateful or streaming dataloaders that cannot be skipped this way.
+
+        Args:
+            dataloader (`torch.utils.data.DataLoader`):
+                The training dataloader to skip batches from.
+            num_batches (`int`):
+                The number of batches to skip.
+        """
+        return skip_first_batches(dataloader, num_batches)
 
     def get_eval_dataloader(self, eval_dataset: str | Dataset | None = None) -> DataLoader:
         """
@@ -1496,19 +1514,33 @@ class Trainer:
         if (args.fp16_full_eval or args.bf16_full_eval) and not self.is_model_parallel and self.model_init is None:
             self._move_model_to_device(self.model, args.device)
 
-        # Activate gradient checkpointing if needed
-        if args.gradient_checkpointing:
+        # Activate activation checkpointing if needed
+        if args.activation_checkpointing:
             # `every_n_layers` selects which layers are checkpointed and `offload` where their saved
             # activations live; the remaining keys are forwarded to `torch.utils.checkpoint.checkpoint`, so both
             # have to come out of the dict before that happens.
-            gc_kwargs = dict(args.gradient_checkpointing_kwargs or {})
+            gc_kwargs = dict(args.activation_checkpointing_kwargs or {})
             every_n_layers = gc_kwargs.pop("every_n_layers", 1)
             offload = gc_kwargs.pop("offload", False)
-            self.model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs=gc_kwargs or None,
-                every_n_layers=every_n_layers,
-                offload=offload,
-            )
+            if hasattr(self.model, "activation_checkpointing_enable"):
+                self.model.activation_checkpointing_enable(
+                    activation_checkpointing_kwargs=gc_kwargs or None,
+                    every_n_layers=every_n_layers,
+                    offload=offload,
+                )
+            else:
+                # Models outside `PreTrainedModel` that only define the deprecated `gradient_checkpointing_enable`
+                # (e.g. sentence-transformers) keep working until v6. Remove the fallback in v6.
+                warnings.warn(
+                    f"`{type(self.model).__name__}` only defines `gradient_checkpointing_enable`, which is deprecated "
+                    "and will no longer be called in v6. Define `activation_checkpointing_enable` instead.",
+                    FutureWarning,
+                )
+                self.model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs=gc_kwargs or None,
+                    every_n_layers=every_n_layers,
+                    offload=offload,
+                )
 
         # If the model uses a tokenizer, it may have a new tokens for fine-tuning purposes.
         if isinstance(self.processing_class, (PreTrainedTokenizerBase, ProcessorMixin)) and hasattr(
@@ -1713,6 +1745,14 @@ class Trainer:
             self.optimizer, self.lr_scheduler = deepspeed_init(self, num_training_steps=max_steps)
 
         if not delay_optimizer_creation:
+            if self.is_fsdp_enabled or self.is_distributed_loading_by_transformers:
+                from torch.distributed.fsdp import FSDPModule
+
+                # A forward before training (e.g. `evaluate`) leaves the FSDP2 modules with `reshard_after_forward=False`
+                # holding their unsharded parameters, and the optimizer must get the sharded ones
+                for module in self.model.modules():
+                    if isinstance(module, FSDPModule):
+                        module.reshard()
             self.create_optimizer()
 
         # Pass `self.model_wrapped` so that `_wrap_model` can detect if the model is already
@@ -1780,6 +1820,28 @@ class Trainer:
         if pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled:
             train_dataloader = self.accelerator.deepspeed_ulysses_dl_adapter(train_dataloader, model)
 
+            # `deepspeed_sp_compute_loss` relies on DeepSpeed scaling gradients over the SP group, which ZeRO-3 does
+            # since deepspeedai/DeepSpeed#8854 (it averaged them before), so the loss rescales for older versions.
+            # But the rescale only covers the average path: with `reduce_scatter: false` and
+            # `contiguous_gradients: true`, parameters in different buckets take different reduction paths
+            # (e.g. the weight and bias of the same layer) and the ones skipping the average are over-scaled.
+            if self.accelerator.state.deepspeed_plugin.zero_stage == 3:
+                import deepspeed
+
+                zero3_config = self.accelerator.state.deepspeed_plugin.hf_ds_config.config["zero_optimization"]
+                reduce_scatter = zero3_config.get("reduce_scatter", True)
+                contiguous_gradients = zero3_config.get("contiguous_gradients", True)
+                if (
+                    not reduce_scatter
+                    and contiguous_gradients
+                    and version.parse(deepspeed.__version__) < version.parse("0.20.2")
+                ):
+                    raise ImportError(
+                        "DeepSpeed sequence parallelism with ZeRO-3 requires `reduce_scatter: true` (the default) "
+                        "on `deepspeed<0.20.2`: with `reduce_scatter: false` and `contiguous_gradients: true`, "
+                        "some gradients are left scaled by sp_size. Alternatively, upgrade to `deepspeed>=0.20.2`."
+                    )
+
         # load checkpoint
         if resume_from_checkpoint is not None:
             if self.is_deepspeed_enabled:
@@ -1824,7 +1886,7 @@ class Trainer:
         num_update_steps_trained = 0
         if epoch == epochs_trained and resume_from_checkpoint is not None:
             if steps_trained_in_current_epoch > 0 and not self.args.ignore_data_skip:
-                train_dataloader = skip_first_batches(train_dataloader, steps_trained_in_current_epoch)
+                train_dataloader = self.get_resumed_dataloader(train_dataloader, steps_trained_in_current_epoch)
                 step = steps_trained_in_current_epoch - 1
                 num_update_steps_trained = steps_trained_in_current_epoch // self.args.gradient_accumulation_steps
                 rng_to_sync = True
@@ -1870,6 +1932,10 @@ class Trainer:
             for i, inputs in enumerate(batch_samples):
                 step += 1
                 do_sync_step = (step + 1) % self.args.gradient_accumulation_steps == 0 or (step + 1) == steps_in_epoch
+                # A dataloader without a length can run out in the middle of an accumulation window. Step on
+                # the last batch of every window so the leftover gradients are not carried over into the next epoch.
+                if i == len(batch_samples) - 1:
+                    do_sync_step = True
                 # Since we perform prefetching, we need to manually set sync_gradients
                 self.accelerator.gradient_state._set_sync_gradients(do_sync_step)
 
@@ -1883,6 +1949,9 @@ class Trainer:
                     or i == len(batch_samples) - 1
                 ):
                     sync_context = contextlib.nullcontext
+                elif self.is_distributed_loading_by_transformers and is_fsdp_managed_module(self.model):
+                    # Accelerate did not wrap a model sharded at load time, so its `no_sync` does not apply
+                    sync_context = self._defer_fsdp_gradient_reduction
                 else:
                     sync_context = functools.partial(self.accelerator.no_sync, model=model)
                 with sync_context():
@@ -2184,7 +2253,7 @@ class Trainer:
             # TP ranks (and the expert-parallel ranks sharing their batch) see replicated batches; `num_processes`
             # over-counts them by `tp_size`. Mirror the divisor used in `_get_num_items_in_batch`.
             loss_scale = self.accelerator.num_processes // self.get_tp_size()
-            loss *= loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu
+            loss = loss * (loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu)
 
         return (loss, outputs) if return_outputs else loss
 
@@ -2586,6 +2655,21 @@ class Trainer:
         # 4. Default fallback
         return 1
 
+    @contextlib.contextmanager
+    def _defer_fsdp_gradient_reduction(self):
+        """
+        `no_sync` for a model sharded at load time with FSDP2. With HSDP, only the all-reduce across replicas waits for
+        the last micro-batch: the reduce-scatter inside each replica keeps the gradients sharded.
+        """
+        if self.model.config.distributed_config.dp_replicate_size > 1:
+            self.model.set_requires_all_reduce(False)
+        else:
+            self.model.set_requires_gradient_sync(False)
+        try:
+            yield
+        finally:
+            self.model.set_requires_gradient_sync(True)
+
     def _sync_replicated_trainable_parameters(self, model: nn.Module) -> None:
         """
         Keep the trainable parameters that FSDP2 does not manage identical across ranks.
@@ -2634,6 +2718,13 @@ class Trainer:
             and not getattr(model, "is_loaded_in_8bit", False)
             and not getattr(model, "is_loaded_in_4bit", False)
         ):
+            # A kernel is bound to the layer it was set on, so the replicas would all run the layers of the first device
+            if getattr(model, "use_kernels", False):
+                logger.warning_once(
+                    "Kernels are not supported with `nn.DataParallel`, disabling them. To use them on several GPUs, "
+                    "launch the training with `torchrun` or `accelerate launch`."
+                )
+                model.use_kernels = False
             model = nn.DataParallel(model)
 
         # Note: in torch.distributed mode, there's no point in wrapping the model
@@ -3189,7 +3280,7 @@ class Trainer:
         inputs = self._prepare_inputs(inputs)
         if ignore_keys is None:
             if hasattr(self.model, "config"):
-                ignore_keys = getattr(self.model.config, "keys_to_ignore_at_inference", ["past_key_values"])
+                ignore_keys = getattr(self.model.config, "keys_to_ignore_at_inference", ["cache"])
             else:
                 ignore_keys = []
 
@@ -3673,6 +3764,10 @@ class Trainer:
                     active_adapter = active_adapters[0]
 
                     if adapter_subdirs:
+                        if os.path.exists(adapter_weights_file) or os.path.exists(adapter_safe_weights_file):
+                            model.load_adapter(
+                                resume_from_checkpoint, "default", is_trainable=(active_adapter == "default")
+                            )
                         for subdir_name in adapter_subdirs:
                             peft_id = os.path.join(resume_from_checkpoint, subdir_name)
                             model.load_adapter(peft_id, subdir_name, is_trainable=(subdir_name == active_adapter))

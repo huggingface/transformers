@@ -45,6 +45,7 @@ class PPDocLayoutV3ImageProcessor(TorchvisionBackend):
     do_resize = True
     do_rescale = True
     do_normalize = True
+    do_convert_rgb = True
 
     # We require `self.resize(..., antialias=False)` to approximate the output of `cv2.resize`
     def _preprocess(
@@ -102,7 +103,7 @@ class PPDocLayoutV3ImageProcessor(TorchvisionBackend):
         and determines the order sequences by ranking the votes derived from the scores.
 
         Args:
-            order_logits (`torch.FloatTensor` of shape `(batch_size, num_queries, num_queries)`):
+            order_logits (`torch.Tensor` of shape `(batch_size, num_queries, num_queries)`):
                 Stacked order logits.
 
         Returns:

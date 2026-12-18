@@ -21,7 +21,7 @@ from transformers.testing_utils import require_torch
 if is_torch_available():
     import torch
 
-    from transformers.activations import gelu_new, gelu_python, get_activation
+    from transformers.activations import ACT2CLS, gelu_new, gelu_python, get_activation
 
 
 @require_torch
@@ -72,3 +72,15 @@ class TestActivations(unittest.TestCase):
         self.assertEqual(act1.a, 1)
         with self.assertRaises(AttributeError):
             _ = act2.a
+
+    def test_softcap(self):
+        x = torch.tensor([-100.0, -4.0, -0.5, 0.0, 0.5, 4.0, 100.0])
+        softcap = ACT2CLS["softcap"](beta=4.0)
+        torch.testing.assert_close(softcap(x), 4.0 * torch.tanh(x / 4.0))
+        self.assertLessEqual(softcap(x).abs().max().item(), 4.0)
+
+    def test_situ(self):
+        x = torch.tensor([-100.0, -4.0, -0.5, 0.0, 0.5, 4.0, 100.0])
+        # The linear factor of SiLU is capped, while the sigmoid reads the uncapped input
+        torch.testing.assert_close(get_activation("situ")(x), 4.0 * torch.tanh(x / 4.0) * torch.sigmoid(x))
+        torch.testing.assert_close(ACT2CLS["situ"](beta=25.0)(x), 25.0 * torch.tanh(x / 25.0) * torch.sigmoid(x))

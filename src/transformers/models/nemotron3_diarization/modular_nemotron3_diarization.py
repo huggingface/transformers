@@ -38,7 +38,8 @@ from ...utils.output_capturing import capture_outputs
 from ...utils.type_validators import interval, positive_int_field
 from ..clip.modeling_clip import CLIPMLP, CLIPEncoderLayer
 from ..glmasr.configuration_glmasr import GlmAsrEncoderConfig
-from ..glmasr.modeling_glmasr import GlmAsrAttention, GlmAsrRotaryEmbedding
+from ..glmasr.modeling_glmasr import GlmAsrAttention
+from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
 from ..pe_audio.modeling_pe_audio import PeAudioPreTrainedModel
 
 
@@ -448,14 +449,14 @@ class Nemotron3DiarizationSpeakerCache:
 @dataclass
 class Nemotron3DiarizationOutput(ModelOutput):
     r"""
-    logits (`torch.FloatTensor` of shape `(batch_size, num_frames, config.head_config.num_speakers)`):
+    logits (`torch.Tensor` of shape `(batch_size, num_frames, config.head_config.num_speakers)`):
         Per-frame speaker activity logits at the spectrogram frame rate. `logits.sigmoid()` gives the probability
         that each speaker is active in each frame; speakers are ordered by their first arrival in the audio.
-    hidden_states (`tuple[torch.FloatTensor, ...]`, *optional*, returned when `output_hidden_states=True`):
+    hidden_states (`tuple[torch.Tensor, ...]`, *optional*, returned when `output_hidden_states=True`):
         Encoder hidden states of every chunk, in chunk order: the encoder runs once per chunk, so the tuple holds
         `config.audio_config.num_hidden_layers + 1` tensors per chunk. Their sequence length is the chunk's, cache
         and look-ahead frames included.
-    attentions (`tuple[torch.FloatTensor, ...]`, *optional*, returned when `output_attentions=True`):
+    attentions (`tuple[torch.Tensor, ...]`, *optional*, returned when `output_attentions=True`):
         Encoder attention weights of every chunk, in chunk order, `config.audio_config.num_hidden_layers` tensors
         per chunk.
     speaker_cache (`Nemotron3DiarizationSpeakerCache`, *optional*, returned in streaming mode):
@@ -487,7 +488,7 @@ class Nemotron3DiarizationFeatureStacking(nn.Module):
         return self.projection(stacked)
 
 
-class Nemotron3DiarizationRotaryEmbedding(GlmAsrRotaryEmbedding): ...
+class Nemotron3DiarizationRotaryEmbedding(GPTNeoXRotaryEmbedding): ...
 
 
 class Nemotron3DiarizationAttention(GlmAsrAttention):
@@ -522,7 +523,6 @@ class Nemotron3DiarizationPreTrainedModel(PeAudioPreTrainedModel):
         "attentions": Nemotron3DiarizationAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
         if isinstance(module, Nemotron3DiarizationForAudioFrameClassification):
