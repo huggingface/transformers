@@ -854,8 +854,9 @@ class Zonos3MiniModel(Zonos3MiniPreTrainedModel):
         speaker_input_features_mask (`torch.LongTensor` of shape `(batch_size, num_frames)`, *optional*):
             Mask of the valid frames of `speaker_input_features`.
         """
+        # the speaker encoder stays in float32 whatever the dtype of the language model (and of inputs cast to it)
         return self.speaker_encoder(
-            speaker_input_features,
+            speaker_input_features.to(self.speaker_encoder.dtype),
             input_features_mask=speaker_input_features_mask,
             return_dict=True,
             **kwargs,
