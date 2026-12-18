@@ -22,7 +22,6 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
-from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeCausalLMOutputWithPast, MoeModelOutputWithPast
@@ -225,16 +224,6 @@ class Zonos3SmallGatedDeltaNet(Zonos3MiniGatedDeltaNet):
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads, dtype=torch.float32))
         A = torch.empty(self.num_v_heads, dtype=torch.float32).uniform_(0.01, 16)
         self.A_log = nn.Parameter(torch.log(A))
-
-    @force_accelerate_hooks("conv1d")
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        cache: Cache | None = None,
-        attention_mask: torch.Tensor | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ):
-        return super().forward(hidden_states, cache, attention_mask, **kwargs)
 
 
 class Zonos3SmallAttention(Zonos3MiniAttention):
