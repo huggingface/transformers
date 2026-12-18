@@ -720,3 +720,29 @@ class FP8ModulesToNotConvertTest(unittest.TestCase):
                 device_map="cpu",
             )
         self.assertEqual(model.model.layers[0].self_attn.conv1d.weight.dtype, torch.float32)
+
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_dequantized_weights_not_named_weight_take_the_requested_dtype(self):
+        # The checkpoint's bf16 `sconv.static_w` and `sconv.weight_proj` load as `sconv.static_weight` and
+        # `sconv.weight_proj.weight`
+        from transformers import Inkling2ForCausalLM, Inkling2TextConfig
+
+        config = Inkling2TextConfig(
+            vocab_size=64, unpadded_vocab_size=64, eos_token_id=2, hidden_size=32, intermediate_size=32,
+            moe_intermediate_size=16, n_routed_experts=8, num_hidden_layers=2, layer_types=["hybrid_sliding", "hybrid"],
+            num_attention_heads=2, num_key_value_heads=2, head_dim=16, swa_num_attention_heads=2,
+            swa_num_key_value_heads=2, swa_head_dim=16,
+        )  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            Inkling2ForCausalLM(config).to(torch.bfloat16).save_pretrained(f"{tmp}/bf16")
+            quantized = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(weight_block_size=(16, 16)), device_map="cpu"
+            )
+            quantized.save_pretrained(f"{tmp}/fp8")
+            model = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/fp8",
+                quantization_config=FineGrainedFP8Config(dequantize=True),
+                dtype=torch.float32,
+                device_map="cpu",
+            )
+        self.assertEqual({param.dtype for param in model.parameters()}, {torch.float32})
