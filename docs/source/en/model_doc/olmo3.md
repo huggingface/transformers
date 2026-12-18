@@ -12,7 +12,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be rendered properly in your Markdown viewer.
+⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be rendered properly in your Markdown viewer.
 
 -->
 *This model was contributed to Hugging Face Transformers on 2025-09-16.*
@@ -26,7 +26,7 @@ limitations under the License.
 
 # OLMo3
 
-Olmo3 is an improvement on [OLMo2](./olmo2). More details will be released on *soon*.
+Olmo3 is an improvement on [OLMo2](./olmo2). More details will be released *soon*.
 
 > [!TIP]
 > Click on the OLMo3 models in the right sidebar for more examples of how to apply OLMo3 to different language tasks.
@@ -81,13 +81,11 @@ The example below uses [torchao](../quantization/torchao) to only quantize the w
 
 ```python
 #pip install torchao
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoModelForCausalLM, AutoTokenizer, TorchAoConfig
 
 
-torchao_config = TorchAoConfig(
-    "int4_weight_only",
-    group_size=128
-)
+torchao_config = TorchAoConfig(Int4WeightOnlyConfig(group_size=128))
 
 tokenizer = AutoTokenizer.from_pretrained(
     "allenai/TBA"

@@ -9,7 +9,7 @@ Unless required by applicable law or agreed to in writing, software distributed 
 an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 
-⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be
+⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be
 rendered properly in your Markdown viewer.
 
 -->
@@ -220,7 +220,9 @@ index) and batch encode each table with its questions. This will make sure that 
 You can then fine-tune [`TapasForQuestionAnswering`] as follows (shown here for the weak supervision for aggregation case):
 
 ```python
-from transformers import AdamW, TapasConfig, TapasForQuestionAnswering
+from torch.optim import AdamW
+
+from transformers import TapasConfig, TapasForQuestionAnswering
 
 
 # this is the default WTQ configuration

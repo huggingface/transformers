@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 
-⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be rendered properly in your Markdown viewer.
+⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be rendered properly in your Markdown viewer.
 
 -->
 *This model was published in HF papers on 2026-04-23 and contributed to Hugging Face Transformers on 2026-06-03.*
@@ -61,7 +61,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModel
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pretrain-0.4b")
 model = AutoModel.from_pretrained("facebook/sapiens2-pretrain-0.4b", device_map="auto")
@@ -86,7 +86,7 @@ import torch
 from transformers import AutoBackbone, AutoImageProcessor
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pretrain-0.4b")
 model = AutoBackbone.from_pretrained("facebook/sapiens2-pretrain-0.4b", device_map="auto")
@@ -114,7 +114,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForNormalEstimation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-normal-0.4b")
 model = AutoModelForNormalEstimation.from_pretrained("facebook/sapiens2-normal-0.4b", device_map="auto")
@@ -160,7 +160,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForPointmapEstimation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pointmap-0.4b")
 model = AutoModelForPointmapEstimation.from_pretrained("facebook/sapiens2-pointmap-0.4b", device_map="auto")
@@ -217,7 +217,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForPoseEstimation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pose-0.4b")
 model = AutoModelForPoseEstimation.from_pretrained("facebook/sapiens2-pose-0.4b", device_map="auto")
@@ -252,7 +252,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForPoseEstimation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pose-0.4b")
 model = AutoModelForPoseEstimation.from_pretrained("facebook/sapiens2-pose-0.4b", device_map="auto")
@@ -274,6 +274,40 @@ scores = results[0]["scores"]
 
 </hfoption>
 
+<hfoption id="Pose estimation training">
+
+The example below shows how to compute the supervised Masked Mean Squared Error (MSE) loss with [`Sapiens2ForPoseEstimation`] by passing `labels` and optional `label_weights`. This is useful for fine-tuning using the `Trainer` API.
+
+```python
+import torch
+from transformers import AutoImageProcessor, AutoModelForPoseEstimation
+from transformers.image_utils import load_image
+
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
+
+image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-pose-0.4b")
+model = AutoModelForPoseEstimation.from_pretrained("facebook/sapiens2-pose-0.4b", device_map="auto")
+
+# Provide bounding boxes in COCO format (x, y, width, height) for each person
+boxes = [[[270.8, 0.6, 294.1, 379.5]]]
+inputs = image_processor(image, boxes=boxes, return_tensors="pt").to(model.device)
+
+# Create dummy labels (heatmaps) and visibility weights to simulate ground truth
+# 1.0 for visible keypoints, 0.0 for occluded/invisible keypoints
+batch_size, num_keypoints = 1, 308
+heatmap_height, heatmap_width = 1024, 768
+labels = torch.randn(batch_size, num_keypoints, heatmap_height, heatmap_width, device=model.device)
+label_weights = torch.ones(batch_size, num_keypoints, 1, 1, device=model.device)
+
+# Forward pass with loss calculation
+outputs = model(**inputs, labels=labels, label_weights=label_weights)
+
+print("Loss:", outputs.loss.item())
+```
+
+</hfoption>
+
+
 <hfoption id="Semantic segmentation">
 
 The example below shows how to perform body-part segmentation with [`Sapiens2ForSemanticSegmentation`].
@@ -283,7 +317,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForSemanticSegmentation
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-seg-0.4b")
 model = AutoModelForSemanticSegmentation.from_pretrained("facebook/sapiens2-seg-0.4b", device_map="auto")
@@ -317,7 +351,7 @@ import torch
 from transformers import AutoImageProcessor, AutoModelForImageMatting
 from transformers.image_utils import load_image
 
-image = load_image("http://images.cocodataset.org/val2017/000000004016.jpg")
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000004016.png")
 
 image_processor = AutoImageProcessor.from_pretrained("facebook/sapiens2-matting-1b")
 model = AutoModelForImageMatting.from_pretrained("facebook/sapiens2-matting-1b", device_map="auto")

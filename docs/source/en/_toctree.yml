@@ -10,18 +10,22 @@
   sections:
   - isExpanded: false
     sections:
-    - local: weightconverter
-      title: Dynamic weight loading
     - local: models
       title: Loading models
+    - local: weightconverter
+      title: Dynamic weight loading
+    - local: backbones
+      title: Backbones
     - local: custom_models
       title: Customizing models
+    - local: heterogeneous_configurations
+      title: Per-layer configurations
+    - local: how_to_hack_models
+      title: Customizing model components
     - local: monkey_patching
       title: Monkey patching
     - local: fusion_mapping
       title: Fusion mapping
-    - local: how_to_hack_models
-      title: Customizing model components
     - local: model_sharing
       title: Sharing
     - local: serialization
@@ -64,8 +68,6 @@
       title: Image processors
     - local: video_processors
       title: Video processors
-    - local: backbones
-      title: Backbones
     - local: feature_extractors
       title: Feature extractors
     - local: processors
@@ -80,8 +82,6 @@
       title: Pipeline
     - local: pipeline_gradio
       title: Machine learning apps
-    - local: pipeline_webserver
-      title: Web server inference
     - local: add_new_pipeline
       title: Adding a new pipeline
     title: Pipeline API
@@ -114,20 +114,28 @@
       title: Paged attention
     - sections:
       - local: kernel_doc/overview
-        title: Kernels
+        title: Overview
       - local: kernel_doc/loading_kernels
         title: Loading kernels
-      title: Kernels
+      - local: kernel_doc/writing_kernels
+        title: Writing kernels
+      title: Kernels for inference
     - local: perf_torch_compile
-      title: torch.compile
+      title: torch.compile for inference
+    - local: exporters
+      title: Exporters
+    - local: exporters_quantization
+      title: Quantizing exports
+    - local: exporters_extend
+      title: Extending the exporters
     - local: perf_infer_gpu_multi
-      title: Tensor parallelism
+      title: Tensor parallelism for inference
     - local: expert_parallelism
       title: Expert parallelism
+    - local: cache_explanation
+      title: How caching works
     - local: kv_cache
       title: Cache strategies
-    - local: cache_explanation
-      title: Caching
     - local: assisted_decoding
       title: Assisted decoding
     - local: llm_tutorial_optimization
@@ -206,104 +214,130 @@
       - local: mixed_precision_training
         title: Mixed precision training
       - local: torch_compile
-        title: torch.compile
+        title: torch.compile for training
       - local: kernels
-        title: Kernels
+        title: Kernels for training
       - local: padding_free
         title: Padding-free training
       title: Speed optimization
     title: Performance
   - isExpanded: false
     sections:
-    - local: accelerator_selection
-      title: Accelerator selection
     - local: accelerate
       title: Accelerate
+    - local: ddp
+      title: DDP
     - local: fsdp
-      title: FullyShardedDataParallel
+      title: FSDP2
     - local: deepspeed
       title: DeepSpeed ZeRO
     - local: deepspeed_alst
       title: Ulysses sequence parallelism
     - local: tensor_parallelism
-      title: Tensor parallelism
+      title: Tensor parallelism for training
     - local: debugging
       title: Debugging
     - local: perf_train_gpu_many
       title: Parallelism methods
     title: Distributed training
-  - isExpanded: false
-    sections:
-    - local: perf_train_cpu
-      title: CPU
-    - local: perf_train_special
-      title: Apple Silicon
-    - local: perf_train_gaudi
-      title: Intel Gaudi
-    - local: perf_hardware
-      title: Building a GPU workstation
-    - local: model_memory_anatomy
-      title: Model training anatomy
-    title: Hardware
   title: Training
+- isExpanded: false
+  sections:
+  - local: hardware
+    title: Overview
+  - local: google_tpu
+    title: Google TPU
+  - local: aws_trainium
+    title: AWS Trainium
+  - local: intel_gaudi
+    title: Intel Gaudi
+  - local: amd_gpu
+    title: AMD GPU
+  - local: nvidia_gpu
+    title: NVIDIA GPU
+  - local: apple_silicon
+    title: Apple Silicon
+  - local: intel_gpu
+    title: Intel GPU
+  - local: cpu
+    title: CPU
+  title: Hardware
 - isExpanded: false
   sections:
   - local: quantization/overview
     title: Overview
-  - local: quantization/selecting
-    title: Selecting a quantization method
   - local: quantization/concept_guide
     title: Quantization concepts
-  - local: quantization/aqlm
-    title: AQLM
-  - local: quantization/auto_round
-    title: AutoRound
-  - local: quantization/awq
-    title: AWQ
-  - local: quantization/bitnet
-    title: BitNet
-  - local: quantization/bitsandbytes
-    title: bitsandbytes
-  - local: quantization/compressed_tensors
-    title: compressed-tensors
-  - local: quantization/eetq
-    title: EETQ
-  - local: quantization/fbgemm_fp8
-    title: FBGEMM
-  - local: quantization/finegrained_fp8
-    title: Fine-grained FP8
-  - local: quantization/fouroversix
-    title: Four Over Six
-  - local: quantization/fp_quant
-    title: FP-Quant
-  - local: gguf
-    title: GGUF
-  - local: quantization/gptq
-    title: GPTQ
-  - local: quantization/higgs
-    title: HIGGS
-  - local: quantization/hqq
-    title: HQQ
-  - local: quantization/metal
-    title: Metal
-  - local: quantization/mxfp4
-    title: MXFP4
+  - local: quantization/selecting
+    title: Choose a method
+  - sections:
+    - local: quantization/save
+      title: Save and share a model
+    - local: quantization/skip_modules
+      title: Keep modules in full precision
+    - local: quantization/dequantize
+      title: Dequantize a model
+    - local: quantization/finetune
+      title: Fine-tune a model
+    - local: quantization/compile
+      title: Compile a model
+    title: Common tasks
+  - sections:
+    - local: quantization/bitsandbytes
+      title: bitsandbytes
+    - local: quantization/eetq
+      title: EETQ
+    - local: quantization/fbgemm_fp8
+      title: FBGEMM FP8
+    - local: quantization/finegrained_fp8
+      title: Fine-grained FP8
+    - local: quantization/fouroversix
+      title: Four Over Six
+    - local: quantization/fp_quant
+      title: FP-Quant
+    - local: quantization/gptq
+      title: GPTQ
+    - local: quantization/higgs
+      title: HIGGS
+    - local: quantization/hqq
+      title: HQQ
+    - local: quantization/metal
+      title: Metal
+    - local: quantization/mxfp4
+      title: MXFP4
+    - local: quantization/nvfp4
+      title: NVFP4
+    - local: quantization/quanto
+      title: Quanto
+    - local: quantization/sinq
+      title: SINQ
+    - local: quantization/torchao
+      title: torchao
+    title: Quantize while loading
+  - sections:
+    - local: quantization/aqlm
+      title: AQLM
+    - local: quantization/auto_round
+      title: AutoRound
+    - local: quantization/awq
+      title: AWQ
+    - local: quantization/bitnet
+      title: BitNet
+    - local: quantization/compressed_tensors
+      title: compressed-tensors
+    - local: quantization/gguf
+      title: GGUF
+    - local: quantization/quark
+      title: Quark
+    - local: quantization/spqr
+      title: SpQR
+    - local: quantization/vptq
+      title: VPTQ
+    title: Load pre-quantized checkpoints
   - local: quantization/optimum
     title: Optimum
-  - local: quantization/quanto
-    title: Quanto
-  - local: quantization/quark
-    title: Quark
-  - local: quantization/torchao
-    title: torchao
-  - local: quantization/spqr
-    title: SpQR
-  - local: quantization/vptq
-    title: VPTQ
-  - local: quantization/sinq
-    title: SINQ
   - local: quantization/contribute
-    title: Contribute
+    title: Contribute a quantization method
   title: Quantization
 - isExpanded: false
   sections:
@@ -322,6 +356,8 @@
       title: Candle
     - local: community_integrations/executorch
       title: ExecuTorch
+    - local: community_integrations/litert
+      title: LiteRT
     - local: community_integrations/llama_cpp
       title: llama.cpp
     - local: community_integrations/mlx
@@ -395,13 +431,13 @@
       - local: tasks/monocular_depth_estimation
         title: Depth estimation
       - local: tasks/image_feature_extraction
-        title: Image Feature Extraction
+        title: Image feature extraction
       - local: tasks/mask_generation
-        title: Mask Generation
+        title: Mask generation
       - local: tasks/keypoint_detection
         title: Keypoint detection
       - local: tasks/knowledge_distillation_for_image_classification
-        title: Knowledge Distillation for Computer Vision
+        title: Knowledge distillation for computer vision
       - local: tasks/keypoint_matching
         title: Keypoint matching
       - local: tasks/training_vision_backbone
@@ -411,11 +447,9 @@
       - local: tasks/image_captioning
         title: Image captioning
       - local: tasks/document_question_answering
-        title: Document Question Answering
+        title: Document question answering
       - local: tasks/visual_question_answering
-        title: Visual Question Answering
-      - local: tasks/idefics
-        title: Image tasks with IDEFICS
+        title: Visual question answering
       - local: tasks/image_text_to_text
         title: Image-text-to-text
       - local: tasks/any_to_any
@@ -423,17 +457,15 @@
       - local: tasks/video_text_to_text
         title: Video-text-to-text
       - local: tasks/visual_document_retrieval
-        title: Visual Document Retrieval
+        title: Visual document retrieval
       title: Multimodal
     title: Task recipes
-  - local: run_scripts
-    title: Training scripts
   - local: glossary
     title: Glossary
   - local: philosophy
     title: Philosophy
   - local: models_timeline
-    title: Models Timeline
+    title: Models timeline
   - local: notebooks
     title: Notebooks with examples
   - local: community
@@ -445,7 +477,7 @@
   sections:
   - sections:
     - local: model_doc/auto
-      title: Auto Classes
+      title: Auto classes
     - local: main_classes/backbones
       title: Backbones
     - local: main_classes/callback
@@ -455,13 +487,13 @@
     - local: main_classes/continuous_batching
       title: Continuous batching
     - local: main_classes/data_collator
-      title: Data Collator
+      title: Data collator
     - local: main_classes/logging
       title: Logging
     - local: main_classes/model
       title: Models
     - local: main_classes/text_generation
-      title: Text Generation
+      title: Text generation
     - local: main_classes/optimizer_schedules
       title: Optimization
     - local: main_classes/output
@@ -472,6 +504,8 @@
       title: Pipelines
     - local: main_classes/processors
       title: Processors
+    - local: main_classes/exporters
+      title: Exporters
     - local: main_classes/quantization
       title: Quantization
     - local: main_classes/tokenizer
@@ -483,16 +517,20 @@
     - local: main_classes/executorch
       title: ExecuTorch
     - local: main_classes/feature_extractor
-      title: Feature Extractor
+      title: Feature extractor
     - local: main_classes/image_processor
-      title: Image Processor
+      title: Image processor
     - local: main_classes/video_processor
-      title: Video Processor
+      title: Video processor
     - local: main_classes/kernels
       title: Kernels
-    title: Main Classes
+    title: Main classes
   - sections:
     - sections:
+      - local: model_doc/axk1
+        title: A.X-K1
+      - local: model_doc/axk2
+        title: A.X-K2
       - local: model_doc/afmoe
         title: AFMoE
       - local: model_doc/albert
@@ -509,6 +547,8 @@
         title: BARThez
       - local: model_doc/bartpho
         title: BARTpho
+      - local: model_doc/beam
+        title: Beam
       - local: model_doc/bert
         title: BERT
       - local: model_doc/bert-generation
@@ -517,6 +557,10 @@
         title: BertJapanese
       - local: model_doc/bertweet
         title: BERTweet
+      - local: model_doc/bienenelfe1
+        title: Bienenelfe1
+      - local: model_doc/bienenelfe1_1
+        title: Bienenelfe1_1
       - local: model_doc/big_bird
         title: BigBird
       - local: model_doc/bigbird_pegasus
@@ -569,16 +613,18 @@
         title: DeepSeek-V2
       - local: model_doc/deepseek_v3
         title: DeepSeek-V3
+      - local: model_doc/deepseek_v32
+        title: DeepSeek-V3.2
       - local: model_doc/deepseek_v4
         title: DeepSeek-V4
-      - local: model_doc/dialogpt
-        title: DialoGPT
       - local: model_doc/diffllama
         title: DiffLlama
       - local: model_doc/distilbert
         title: DistilBERT
       - local: model_doc/doge
         title: Doge
+      - local: model_doc/dory
+        title: Dory
       - local: model_doc/dots1
         title: dots1
       - local: model_doc/dpr
@@ -587,6 +633,8 @@
         title: ELECTRA
       - local: model_doc/encoder-decoder
         title: Encoder Decoder Models
+      - local: model_doc/ergo
+        title: Ergo
       - local: model_doc/ernie
         title: ERNIE
       - local: model_doc/ernie4_5
@@ -595,8 +643,14 @@
         title: Ernie4_5_MoE
       - local: model_doc/esm
         title: ESM
+      - local: model_doc/esmc
+        title: ESMC
+      - local: model_doc/esmfold2
+        title: ESMFold2
       - local: model_doc/eurobert
         title: EuroBERT
+      - local: model_doc/exaone
+        title: EXAONE
       - local: model_doc/exaone4
         title: EXAONE-4.0
       - local: model_doc/exaone4_5
@@ -619,10 +673,14 @@
         title: FlauBERT
       - local: model_doc/flex_olmo
         title: FlexOlmo
+      - local: model_doc/flint
+        title: Flint
       - local: model_doc/fnet
         title: FNet
       - local: model_doc/fsmt
         title: FSMT
+      - local: model_doc/fun_asr_nano
+        title: Fun-ASR-Nano
       - local: model_doc/funnel
         title: Funnel Transformer
       - local: model_doc/fuyu
@@ -639,10 +697,10 @@
         title: GLM-4.5, GLM-4.6, GLM-4.7
       - local: model_doc/glm4_moe_lite
         title: GLM-4.7-Flash
+      - local: model_doc/glm_moe_dsa
+        title: GLM-5, GLM-5.1, GLM-5.2, GLM-5.3
       - local: model_doc/glm_image
         title: GLM-Image
-      - local: model_doc/glm_moe_dsa
-        title: GlmMoeDsa
       - local: model_doc/openai-gpt
         title: GPT
       - local: model_doc/gpt_neo
@@ -669,6 +727,12 @@
         title: GraniteMoeHybrid
       - local: model_doc/granitemoeshared
         title: GraniteMoeShared
+      - local: model_doc/granitemoe_swa
+        title: GraniteMoeSWA
+      - local: model_doc/granite_swa
+        title: GraniteSWA
+      - local: model_doc/gte
+        title: GTE
       - local: model_doc/helium
         title: Helium
       - local: model_doc/herbert
@@ -679,28 +743,54 @@
         title: HunYuanDenseV1
       - local: model_doc/hunyuan_v1_moe
         title: HunYuanMoEV1
+      - local: model_doc/hunyuan_vl
+        title: HunYuanVL
       - local: model_doc/hyperclovax
         title: HyperCLOVAX
       - local: model_doc/hy_v3
         title: HYV3
+      - local: model_doc/hy_v4
+        title: HYV4
+      - local: model_doc/hy_v4_vl
+        title: HYV4VL
       - local: model_doc/ibert
         title: I-BERT
+      - local: model_doc/internlm3
+        title: InternLM3
+      - local: model_doc/iquestcoder
+        title: IQuestCoder
       - local: model_doc/jais2
         title: Jais2
       - local: model_doc/jamba
         title: Jamba
       - local: model_doc/jetmoe
         title: JetMoe
+      - local: model_doc/jev
+        title: JEV
       - local: model_doc/jina_embeddings_v3
         title: jina_embeddings_v3
+      - local: model_doc/kimi_linear
+        title: KimiLinear
+      - local: model_doc/kolibri1
+        title: Kolibri1
+      - local: model_doc/kolibri1_1
+        title: Kolibri1_1
       - local: model_doc/laguna
         title: Laguna
+      - local: model_doc/lara_mini
+        title: Lara Mini
       - local: model_doc/led
         title: LED
       - local: model_doc/lfm2
         title: LFM2
       - local: model_doc/lfm2_moe
         title: LFM2Moe
+      - local: model_doc/lfm3
+        title: LFM3
+      - local: model_doc/bailing_moe
+        title: Ling 2
+      - local: model_doc/bailing_hybrid
+        title: Ling 3
       - local: model_doc/llama
         title: LLaMA
       - local: model_doc/llama2
@@ -731,14 +821,20 @@
         title: MBart and MBart-50
       - local: model_doc/megatron-bert
         title: MegatronBERT
-      - local: model_doc/megatron_gpt2
-        title: MegatronGPT2
       - local: model_doc/mellum
         title: Mellum
+      - local: model_doc/mimo_v2_flash
+        title: MiMo-V2-Flash
+      - local: model_doc/minicpm3
+        title: MiniCPM3
+      - local: model_doc/minicpm5_moe
+        title: MiniCPM5-15B-A2.5B
       - local: model_doc/minimax
         title: MiniMax
       - local: model_doc/minimax_m2
         title: MiniMax-M2
+      - local: model_doc/minimax_m3_vl
+        title: MiniMax-M3-VL
       - local: model_doc/ministral
         title: Ministral
       - local: model_doc/ministral3
@@ -765,6 +861,12 @@
         title: MRA
       - local: model_doc/mt5
         title: MT5
+      - local: model_doc/muse_spark
+        title: Muse Spark Open
+      - local: model_doc/muse_glimmer
+        title: MuseGlimmer
+      - local: model_doc/muse_glimmer_assistant
+        title: MuseGlimmerAssistant
       - local: model_doc/mvp
         title: MVP
       - local: model_doc/myt5
@@ -775,6 +877,8 @@
         title: Nemotron
       - local: model_doc/nemotron_h
         title: NemotronH
+      - local: model_doc/nemotron_h_omni
+        title: NemotronH Omni
       - local: model_doc/nllb
         title: NLLB
       - local: model_doc/nllb-moe
@@ -797,6 +901,8 @@
         title: OpenAI Privacy Filter
       - local: model_doc/opt
         title: OPT
+      - local: model_doc/param2moe
+        title: Param2Moe
       - local: model_doc/pegasus
         title: Pegasus
       - local: model_doc/pegasus_x
@@ -829,6 +935,12 @@
         title: Qwen3MoE
       - local: model_doc/qwen3_next
         title: Qwen3Next
+      - local: model_doc/qwen4
+        title: Qwen4
+      - local: model_doc/qwen4_moe
+        title: Qwen4 MoE
+      - local: model_doc/qwen4_exp
+        title: Qwen4-Exp
       - local: model_doc/rag
         title: RAG
       - local: model_doc/recurrent_gemma
@@ -847,8 +959,14 @@
         title: RoFormer
       - local: model_doc/rwkv
         title: RWKV
+      - local: model_doc/sarvam_mla
+        title: SarvamMLA
+      - local: model_doc/sarvam_moe
+        title: SarvamMoE
       - local: model_doc/seed_oss
         title: Seed-Oss
+      - local: model_doc/smollm3
+        title: SmolLM3
       - local: model_doc/solar_open
         title: SolarOpen
       - local: model_doc/splinter
@@ -859,6 +977,8 @@
         title: StableLm
       - local: model_doc/starcoder2
         title: Starcoder2
+      - local: model_doc/step3p7
+        title: Step3p7
       - local: model_doc/switch_transformers
         title: SwitchTransformers
       - local: model_doc/t5
@@ -871,6 +991,10 @@
         title: T5v1.1
       - local: model_doc/ul2
         title: UL2
+      - local: model_doc/ultrabert
+        title: UltraBERT
+      - local: model_doc/ultravbert
+        title: UltraVBert
       - local: model_doc/umt5
         title: UMT5
       - local: model_doc/vaultgemma
@@ -899,6 +1023,8 @@
         title: Zamba
       - local: model_doc/zamba2
         title: Zamba2
+      - local: model_doc/zaya
+        title: ZAYA
       title: Text models
     - sections:
       - local: model_doc/aimv2
@@ -943,8 +1069,6 @@
         title: DINOv2 with Registers
       - local: model_doc/dinov3
         title: DINOv3
-      - local: model_doc/dit
-        title: DiT
       - local: model_doc/dpt
         title: DPT
       - local: model_doc/efficientloftr
@@ -997,6 +1121,8 @@
         title: Pyramid Vision Transformer (PVT)
       - local: model_doc/pvt_v2
         title: Pyramid Vision Transformer v2 (PVTv2)
+      - local: model_doc/radio
+        title: RADIO
       - local: model_doc/regnet
         title: RegNet
       - local: model_doc/resnet
@@ -1067,10 +1193,14 @@
         title: Audio Spectrogram Transformer
       - local: model_doc/bark
         title: Bark
+      - local: model_doc/canary
+        title: Canary
       - local: model_doc/clap
         title: CLAP
       - local: model_doc/cohere_asr
         title: Cohere ASR
+      - local: model_doc/cohere_asr_v2
+        title: Cohere ASR v2
       - local: model_doc/csm
         title: CSM
       - local: model_doc/dac
@@ -1083,8 +1213,12 @@
         title: FastSpeech2Conformer
       - local: model_doc/glmasr
         title: GLM-ASR
+      - local: model_doc/gradium_phonon_tts
+        title: Gradium Phonon TTS
       - local: model_doc/granite_speech
         title: GraniteSpeech
+      - local: model_doc/granite_speech5
+        title: GraniteSpeech5
       - local: model_doc/granite_speech_plus
         title: GraniteSpeechPlus
       - local: model_doc/higgs_audio_v2
@@ -1097,6 +1231,8 @@
         title: Kyutai Speech-To-Text
       - local: model_doc/lasr
         title: LASR
+      - local: model_doc/liquid_codec
+        title: Liquid Codec
       - local: model_doc/mimi
         title: Mimi
       - local: model_doc/mms
@@ -1107,16 +1243,38 @@
         title: Moonshine Streaming
       - local: model_doc/moshi
         title: Moshi
+      - local: model_doc/moss_transcribe_diarize
+        title: MOSS-Transcribe-Diarize
       - local: model_doc/musicgen
         title: MusicGen
       - local: model_doc/musicgen_melody
         title: MusicGen Melody
+      - local: model_doc/nemotron3_diarization
+        title: Nemotron 3 Diarization
+      - local: model_doc/nemotron3_5_asr
+        title: Nemotron 3.5 ASR
+      - local: model_doc/nemotron3_5_transcribe
+        title: Nemotron 3.5 Transcribe
+      - local: model_doc/nemotron_asr_streaming
+        title: Nemotron ASR Streaming
+      - local: model_doc/neucodec
+        title: NeuCodec
+      - local: model_doc/omniasr
+        title: Omnilingual ASR
+      - local: model_doc/omniasr_ctc
+        title: Omnilingual ASR CTC
       - local: model_doc/parakeet
         title: Parakeet
       - local: model_doc/pe_audio
         title: PE Audio
+      - local: model_doc/pocket_tts
+        title: Pocket TTS
+      - local: model_doc/pocket_tts_audio_tokenizer
+        title: Pocket TTS Audio Tokenizer
       - local: model_doc/pop2piano
         title: Pop2Piano
+      - local: model_doc/qwen3_asr
+        title: Qwen3 ASR
       - local: model_doc/seamless_m4t
         title: Seamless-M4T
       - local: model_doc/seamless_m4t_v2
@@ -1135,6 +1293,8 @@
         title: UniSpeech-SAT
       - local: model_doc/univnet
         title: UnivNet
+      - local: model_doc/vibevoice
+        title: VibeVoice
       - local: model_doc/vibevoice_acoustic_tokenizer
         title: VibeVoice Acoustic Tokenizer
       - local: model_doc/vibevoice_asr
@@ -1151,14 +1311,20 @@
         title: Wav2Vec2Phoneme
       - local: model_doc/wavlm
         title: WavLM
+      - local: model_doc/wavtokenizer
+        title: WavTokenizer
       - local: model_doc/whisper
         title: Whisper
       - local: model_doc/xcodec
         title: X-Codec
+      - local: model_doc/xcodec2
+        title: X-Codec2
       - local: model_doc/xls_r
         title: XLS-R
       - local: model_doc/xlsr_wav2vec2
         title: XLSR-Wav2Vec2
+      - local: model_doc/yue2_acoustic_tokenizer
+        title: YuE2 Acoustic Tokenizer
       title: Audio models
     - sections:
       - local: model_doc/pe_video
@@ -1173,6 +1339,8 @@
         title: V-JEPA 2
       - local: model_doc/videomae
         title: VideoMAE
+      - local: model_doc/videoprism
+        title: VideoPrism
       - local: model_doc/vivit
         title: ViViT
       title: Video models
@@ -1181,6 +1349,8 @@
         title: ALIGN
       - local: model_doc/altclip
         title: AltCLIP
+      - local: model_doc/apertus1p5
+        title: Apertus 1.5
       - local: model_doc/aria
         title: Aria
       - local: model_doc/audioflamingo3
@@ -1209,12 +1379,16 @@
         title: Code World Model (CWM)
       - local: model_doc/cohere2_vision
         title: Cohere2Vision
+      - local: model_doc/cohere_compass
+        title: CohereCompass
       - local: model_doc/colmodernvbert
         title: ColModernVBert
       - local: model_doc/colpali
         title: ColPali
       - local: model_doc/colqwen2
         title: ColQwen2
+      - local: model_doc/cosmos3_edge
+        title: Cosmos3 Edge
       - local: model_doc/cosmos3_omni
         title: Cosmos3 Omni
       - local: model_doc/data2vec
@@ -1223,14 +1397,22 @@
         title: DeepseekVL
       - local: model_doc/deepseek_vl_hybrid
         title: DeepseekVLHybrid
+      - local: model_doc/deepseek_vl_v2
+        title: DeepseekVLV2
       - local: model_doc/deplot
         title: DePlot
+      - local: model_doc/diffusion_gemma
+        title: DiffusionGemma
       - local: model_doc/donut
         title: Donut
+      - local: model_doc/dots3_note
+        title: Dots 3 Note Preview
       - local: model_doc/edgetam
         title: EdgeTAM
       - local: model_doc/edgetam_video
         title: EdgeTamVideo
+      - local: model_doc/embedding_gemma2
+        title: EmbeddingGemma2
       - local: model_doc/emu3
         title: Emu3
       - local: model_doc/ernie4_5_vl_moe
@@ -1257,6 +1439,8 @@
         title: Gemma4 Unified
       - local: model_doc/git
         title: GIT
+      - local: model_doc/glm5_next
+        title: GLM-5.3-Flash
       - local: model_doc/glm46v
         title: Glm46V
       - local: model_doc/glm4v
@@ -1271,18 +1455,28 @@
         title: GOT-OCR2
       - local: model_doc/granite4_vision
         title: Granite4Vision
+      - local: model_doc/granite_docling
+        title: GraniteDocling
       - local: model_doc/granitevision
         title: GraniteVision
       - local: model_doc/grounding-dino
         title: Grounding DINO
       - local: model_doc/groupvit
         title: GroupViT
+      - local: model_doc/hyperclovax_vision_v2
+        title: HyperCLOVAX Vision V2
       - local: model_doc/idefics
         title: IDEFICS
       - local: model_doc/idefics2
         title: Idefics2
       - local: model_doc/idefics3
         title: Idefics3
+      - local: model_doc/inkling
+        title: Inkling
+      - local: model_doc/inkling2
+        title: Inkling2
+      - local: model_doc/inkling2_loop
+        title: Inkling2Loop
       - local: model_doc/instructblip
         title: InstructBLIP
       - local: model_doc/instructblipvideo
@@ -1291,6 +1485,8 @@
         title: InternVL
       - local: model_doc/janus
         title: Janus
+      - local: model_doc/kimi_k25
+        title: KimiK-2.5
       - local: model_doc/kosmos-2
         title: KOSMOS-2
       - local: model_doc/kosmos2_5
@@ -1305,6 +1501,8 @@
         title: LayoutXLM
       - local: model_doc/lfm2_vl
         title: LFM2-VL
+      - local: model_doc/lfm3_vl
+        title: LFM3-VL
       - local: model_doc/lighton_ocr
         title: LightOnOcr
       - local: model_doc/lilt
@@ -1319,6 +1517,8 @@
         title: LLaVa-NeXT-Video
       - local: model_doc/llava_onevision
         title: LLaVA-Onevision
+      - local: model_doc/llava_onevision1_5
+        title: LLaVA-OneVision-1.5
       - local: model_doc/lxmert
         title: LXMERT
       - local: model_doc/matcha
@@ -1327,8 +1527,14 @@
         title: MetaCLIP 2
       - local: model_doc/mgp-str
         title: MGP-STR
+      - local: model_doc/minicpm_ocr
+        title: MiniCPM-OCR
       - local: model_doc/minicpmv4_6
         title: MiniCPM-V
+      - local: model_doc/minicpmv4_7
+        title: MiniCPM-V 4.7
+      - local: model_doc/mistral_large4
+        title: Mistral Large 4
       - local: model_doc/mistral3
         title: Mistral3
       - local: model_doc/mistral4
@@ -1337,8 +1543,16 @@
         title: mllama
       - local: model_doc/mm-grounding-dino
         title: MM Grounding DINO
+      - local: model_doc/molmo2
+        title: Molmo2
+      - local: model_doc/molmo3
+        title: Molmo3
       - local: model_doc/musicflamingo
         title: MusicFlamingo
+      - local: model_doc/nemotron_parse
+        title: Nemotron-Parse
+      - local: model_doc/neomme
+        title: NeoMME
       - local: model_doc/nougat
         title: Nougat
       - local: model_doc/omdet-turbo
@@ -1347,6 +1561,8 @@
         title: OneFormer
       - local: model_doc/ovis2
         title: Ovis2
+      - local: model_doc/ovis2_5
+        title: Ovis2.5
       - local: model_doc/owlvit
         title: OWL-ViT
       - local: model_doc/owlv2
@@ -1361,10 +1577,14 @@
         title: Perceiver
       - local: model_doc/perception_lm
         title: PerceptionLM
+      - local: model_doc/phi3_v
+        title: Phi-3-vision
       - local: model_doc/phi4_multimodal
         title: Phi4 Multimodal
       - local: model_doc/pi0
         title: PI0
+      - local: model_doc/pi05
+        title: PI0.5
       - local: model_doc/pix2struct
         title: Pix2Struct
       - local: model_doc/pixtral
@@ -1373,6 +1593,8 @@
         title: PP-DocLayoutV2
       - local: model_doc/pp_doclayout_v3
         title: PP-DocLayoutV3
+      - local: model_doc/pp_doclayout_v4
+        title: PP-DocLayoutV4
       - local: model_doc/pp_formulanet
         title: PP-FormulaNet
       - local: model_doc/pp_ocrv5_mobile_det
@@ -1431,20 +1653,24 @@
         title: SLANet
       - local: model_doc/slanext
         title: SLANeXt
-      - local: model_doc/smollm3
-        title: SmolLM3
       - local: model_doc/smolvlm
         title: SmolVLM
       - local: model_doc/speech-encoder-decoder
         title: Speech Encoder Decoder Models
       - local: model_doc/tapas
         title: TAPAS
+      - local: model_doc/tipsv2
+        title: TIPSv2
+      - local: model_doc/tipsv2_dpt
+        title: TIPSv2 DPT
       - local: model_doc/trocr
         title: TrOCR
       - local: model_doc/tvp
         title: TVP
       - local: model_doc/udop
         title: UDOP
+      - local: model_doc/unlimited_ocr
+        title: UnlimitedOcr
       - local: model_doc/video_llama_3
         title: VideoLlama3
       - local: model_doc/video_llava
@@ -1485,36 +1711,38 @@
         title: TimesFM
       - local: model_doc/timesfm2_5
         title: TimesFM2.5
+      - local: model_doc/weathernext2
+        title: WeatherNext 2
       title: Time series models
     title: Models
   - sections:
     - local: internal/modeling_utils
-      title: Custom Layers and Utilities
+      title: Custom layers and utilities
     - local: internal/model_debugging_utils
-      title: Utilities for Model Debugging
+      title: Utilities for model debugging
     - local: internal/pipelines_utils
       title: Utilities for pipelines
     - local: internal/tokenization_utils
-      title: Utilities for Tokenizers
+      title: Utilities for tokenizers
     - local: internal/trainer_utils
       title: Utilities for Trainer
     - local: internal/generation_utils
-      title: Utilities for Generation
+      title: Utilities for generation
     - local: internal/image_processing_utils
-      title: Utilities for Image Processors
+      title: Utilities for image processors
     - local: internal/audio_utils
-      title: Utilities for Audio processing
+      title: Utilities for audio processing
     - local: internal/file_utils
-      title: General Utilities
+      title: General utilities
     - local: internal/import_utils
-      title: Importing Utilities
+      title: Importing utilities
     - local: internal/time_series_utils
-      title: Utilities for Time Series
+      title: Utilities for time series
     - local: internal/rope_utils
-      title: Rotary Embeddings Utilities
+      title: Rotary embeddings utilities
     title: Internal helpers
   - sections:
     - local: reference/environment_variables
-      title: Environment Variables
+      title: Environment variables
     title: Reference
   title: API

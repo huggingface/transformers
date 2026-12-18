@@ -18,6 +18,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
@@ -63,8 +64,7 @@ class ExaoneMoeConfig(PreTrainedConfig):
     ```"""
 
     model_type = "exaone_moe"
-    keys_to_ignore_at_inference = ["past_key_values"]
-    # Default tensor parallel plan for base model `LlamaModel`
+
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
         "layers.*.self_attn.k_proj": "colwise",
@@ -102,11 +102,17 @@ class ExaoneMoeConfig(PreTrainedConfig):
     sliding_window: int = 4096
     sliding_window_pattern: str | int | None = 4
     layer_types: list[str] | None = None
+    base_model_ep_plan = {
+        "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
+        "layers.*.mlp.experts.down_proj": "grouped_gemm",
+        "layers.*.mlp.experts": "ep_dispatch_experts",
+    }
     mlp_layer_types: list[str] | None = None
     first_k_dense_replace: int = 1
     moe_intermediate_size: int = 1024
     num_experts: int = 64
     num_experts_per_tok: int = 8
+    output_router_logits: bool = False
     num_shared_experts: int = 1
     norm_topk_prob: bool = True
     routed_scaling_factor: float = 2.5
@@ -121,12 +127,21 @@ class ExaoneMoeConfig(PreTrainedConfig):
         if self.sliding_window is None:
             self.sliding_window_pattern = 0
         if self.layer_types is None:
-            self.layer_types = [
-                "sliding_attention"
-                if ((i + 1) % (self.sliding_window_pattern) != 0 and i < self.num_hidden_layers)
-                else "full_attention"
-                for i in range(self.num_hidden_layers)
-            ]
+            pattern = self.sliding_window_pattern
+            if not pattern:
+                self.layer_types = ["full_attention"] * self.num_hidden_layers
+            elif isinstance(pattern, str):
+                self.layer_types = [
+                    "sliding_attention"
+                    if pattern[i % len(pattern)] == "L" and i < self.num_hidden_layers - 1
+                    else "full_attention"
+                    for i in range(self.num_hidden_layers)
+                ]
+            else:
+                self.layer_types = [
+                    "sliding_attention" if (i + 1) % pattern != 0 else "full_attention"
+                    for i in range(self.num_hidden_layers)
+                ]
 
         super().__post_init__(**kwargs)
 

@@ -22,7 +22,7 @@ Video classification is the task of assigning a label or class to an entire vide
 
 This guide will show you how to:
 
-1. Fine-tune [VideoMAE](https://huggingface.co/docs/transformers/main/en/model_doc/videomae) on a subset of the [UCF101](https://www.crcv.ucf.edu/data/UCF101.php) dataset.
+1. Fine-tune [VideoMAE](../model_doc/videomae) on a subset of the [UCF101](https://www.crcv.ucf.edu/data/UCF101.php) dataset.
 2. Use your fine-tuned model for inference.
 
 <Tip>
@@ -191,13 +191,14 @@ You should probably TRAIN this model on a down-stream task to be able to use it 
 
 The warning is telling us we are throwing away some weights (e.g. the weights and bias of the `classifier` layer) and randomly initializing some others (the weights and bias of a new `classifier` layer). This is expected in this case, because we are adding a new head for which we don't have pretrained weights, so the library warns us we should fine-tune this model before using it for inference, which is exactly what we are going to do.
 
-**Note** that [this checkpoint](https://huggingface.co/MCG-NJU/videomae-base-finetuned-kinetics) leads to better performance on this task as the checkpoint was obtained fine-tuning on a similar downstream task having considerable domain overlap. You can check out [this checkpoint](https://huggingface.co/sayakpaul/videomae-base-finetuned-kinetics-finetuned-ucf101-subset) which was obtained by fine-tuning `MCG-NJU/videomae-base-finetuned-kinetics`.
+**Note** that [this checkpoint](https://huggingface.co/MCG-NJU/videomae-base-finetuned-kinetics) leads to better performance on this task as the checkpoint was obtained fine-tuning on a similar downstream task having considerable domain overlap.
 
 ## Prepare the datasets for training
 
 For preprocessing the videos, you will leverage the [PyTorchVideo library](https://pytorchvideo.org/). Start by importing the dependencies we need.
 
 ```py
+>>> import os
 >>> import pytorchvideo.data
 
 >>> from pytorchvideo.transforms import (
@@ -232,7 +233,7 @@ Start by defining some constants.
 >>> std = image_processor.image_std
 >>> if "shortest_edge" in image_processor.size:
 ...     height = width = image_processor.size["shortest_edge"]
->>> else:
+... else:
 ...     height = image_processor.size["height"]
 ...     width = image_processor.size["width"]
 >>> resize_to = (height, width)
@@ -330,7 +331,6 @@ You can access the `num_videos` argument to know the number of videos in the dat
 
 >>> def create_gif(video_tensor, filename="sample.gif"):
 ...     """Prepares a GIF from a video tensor.
-...
 ...     The video tensor is expected to have the following shape:
 ...     (num_frames, num_channels, height, width).
 ...     """
@@ -359,7 +359,7 @@ You can access the `num_videos` argument to know the number of videos in the dat
 
 ## Train the model
 
-Leverage [`Trainer`](https://huggingface.co/docs/transformers/main_classes/trainer) from  🤗 Transformers for training the model. To instantiate a `Trainer`, you need to define the training configuration and an evaluation metric. The most important is the [`TrainingArguments`](https://huggingface.co/transformers/main_classes/trainer.html#transformers.TrainingArguments), which is a class that contains all the attributes to configure the training. It requires an output folder name, which will be used to save the checkpoints of the model. It also helps sync all the information in the model repository on 🤗 Hub.
+Leverage [`Trainer`] from  🤗 Transformers for training the model. To instantiate a `Trainer`, you need to define the training configuration and an evaluation metric. The most important is the [`TrainingArguments`], which is a class that contains all the attributes to configure the training. It requires an output folder name, which will be used to save the checkpoints of the model. It also helps sync all the information in the model repository on 🤗 Hub.
 
 Most of the training arguments are self-explanatory, but one that is quite important here is `remove_unused_columns=False`. This one will drop any features not used by the model's call function. By default it's `True` because usually it's ideal to drop unused feature columns, making it easier to unpack inputs into the model's call function. But, in this case, you need the unused features ('video' in particular) in order to create `pixel_values` (which is a mandatory key our model expects in its inputs).
 
@@ -369,6 +369,7 @@ Most of the training arguments are self-explanatory, but one that is quite impor
 >>> model_name = model_ckpt.split("/")[-1]
 >>> new_model_name = f"{model_name}-finetuned-ucf101-subset"
 >>> num_epochs = 4
+>>> batch_size = 8
 
 >>> args = TrainingArguments(
 ...     new_model_name,
@@ -409,6 +410,8 @@ In the [VideoMAE paper](https://huggingface.co/papers/2203.12602), the authors u
 Also, define a `collate_fn`, which will be used to batch examples together. Each batch consists of 2 keys, namely `pixel_values` and `labels`.
 
 ```py
+>>> import torch
+
 >>> def collate_fn(examples):
 ...     # permute to (num_frames, num_channels, height, width)
 ...     pixel_values = torch.stack(
@@ -460,11 +463,10 @@ Load a video for inference:
     <img src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/transformers/tasks/sample_gif_two.gif" alt="Teams playing basketball"/>
 </div>
 
-The simplest way to try out your fine-tuned model for inference is to use it in a [`pipeline`](https://huggingface.co/docs/transformers/main/en/main_classes/pipelines#transformers.VideoClassificationPipeline). Instantiate a `pipeline` for video classification with your model, and pass your video to it:
+The simplest way to try out your fine-tuned model for inference is to use it in a [`VideoClassificationPipeline`]. Instantiate a `pipeline` for video classification with your model, and pass your video to it:
 
 ```py
 >>> from transformers import pipeline
-from accelerate import Accelerator
 
 >>> video_cls = pipeline(model="my_awesome_video_cls_model")
 >>> video_cls("https://huggingface.co/datasets/sayakpaul/ucf101-subset/resolve/main/v_BasketballDunk_g14_c06.avi")
@@ -478,32 +480,31 @@ from accelerate import Accelerator
 You can also manually replicate the results of the `pipeline` if you'd like.
 
 ```py
+>>> from accelerate import Accelerator
+
 >>> def run_inference(model, video):
 ...     # (num_frames, num_channels, height, width)
-...     perumuted_sample_test_video = video.permute(1, 0, 2, 3)
+...     permuted_sample_test_video = video.permute(1, 0, 2, 3)
 ...     inputs = {
-...         "pixel_values": perumuted_sample_test_video.unsqueeze(0),
+...         "pixel_values": permuted_sample_test_video.unsqueeze(0),
 ...         "labels": torch.tensor(
 ...             [sample_test_video["label"]]
 ...         ),  # this can be skipped if you don't have labels available.
 ...     }
-
 ...     device = Accelerator().device
 ...     inputs = {k: v.to(device) for k, v in inputs.items()}
 ...     model = model.to(device)
-
 ...     # forward pass
 ...     with torch.no_grad():
 ...         outputs = model(**inputs)
 ...         logits = outputs.logits
-
 ...     return logits
 ```
 
 Now, pass your input to the model and return the `logits`:
 
 ```py
->>> logits = run_inference(trained_model, sample_test_video["video"])
+>>> logits = run_inference(model, sample_test_video["video"])
 ```
 
 Decoding the `logits`, we get:

@@ -43,8 +43,16 @@ class BambaConfig(PreTrainedConfig):
     """
 
     model_type = "bamba"
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.feed_forward.gate_proj": "colwise",
+        "layers.*.feed_forward.up_proj": "colwise",
+        "layers.*.feed_forward.down_proj": "rowwise",
+    }
     attribute_map = {"layer_types": "layers_block_type"}
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     vocab_size: int = 128000
     tie_word_embeddings: bool = False
@@ -73,8 +81,6 @@ class BambaConfig(PreTrainedConfig):
     mamba_chunk_size: int | None = 256
     mamba_conv_bias: bool | None = True
     mamba_proj_bias: bool | None = False
-    time_step_min: float | None = 0.001
-    time_step_max: float | None = 0.1
     time_step_limit: list[float] | tuple[float, float] | None = (0.0, float("inf"))
     z_loss_coefficient: float | None = 0.0
     rope_parameters: RopeParameters | dict | None = None
@@ -98,7 +104,7 @@ class BambaConfig(PreTrainedConfig):
     @property
     def layers_block_type(self):
         return [
-            "attention" if (self.attn_layer_indices and i in self.attn_layer_indices) else "mamba"
+            "full_attention" if (self.attn_layer_indices and i in self.attn_layer_indices) else "linear_attention"
             for i in range(self.num_hidden_layers)
         ]
 

@@ -1,15 +1,29 @@
 import gc
 import unittest
 import weakref
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
+from parameterized import parameterized
 
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, GenerationConfig, pipeline
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    GenerationConfig,
+    LlamaConfig,
+    LlamaForCausalLM,
+    pipeline,
+)
 from transformers.generation.candidate_generator import (
     AssistantToTargetTranslator,
     AssistantVocabTranslatorCache,
     UniversalSpeculativeDecodingGenerator,
+)
+from transformers.modeling_layers import MtpModel
+from transformers.models.muse_glimmer_assistant import (
+    MuseGlimmerAssistantConfig,
+    MuseGlimmerAssistantModel,
 )
 from transformers.testing_utils import require_torch, torch_device
 
@@ -336,3 +350,165 @@ class TestUniversalSpeculativeDecoding(unittest.TestCase):
 
         # Assert that the outputs match
         cls.assertEqual(usd_text, vanilla_text)
+
+    @parameterized.expand([False, True])
+    def test_assistant_cache_rollback_with_different_tokenizers(self, do_sample: bool):
+        """
+        With different tokenizers (UAD with greedy decoding, USD with sampling), the assistant cache keeps at most the
+        common prefix of the previous draft and the new assistant input, counted in assistant tokens, and the output
+        matches greedy decoding.
+        """
+        model = AutoModelForCausalLM.from_pretrained(self.target_name).to(torch_device)
+        inputs = self.target_tokenizer("Hugging Face is an open-source company", return_tensors="pt").to(torch_device)
+        expected = model.generate(**inputs, max_new_tokens=30, do_sample=False)
+
+        generation_kwargs = {"do_sample": do_sample}
+        if do_sample:
+            generation_kwargs["top_k"] = 1
+
+        # USD prunes the assistant's LM head in place, and keeps its translator per pair of tokenizers
+        assistant_model = AutoModelForCausalLM.from_pretrained(self.assistant_name).to(torch_device)
+        assistant_tokenizer = AutoTokenizer.from_pretrained(self.assistant_name)
+
+        assistant_generate = assistant_model.generate
+        drafts = []
+
+        def new_generate(*args, **kwargs):
+            cache, input_ids = kwargs.get("cache"), kwargs["input_ids"]
+            if cache is not None:
+                # The cache holds all the ids of the previous draft but the last one
+                cached_ids = drafts[-1][0, :-1]
+                length = min(cached_ids.shape[-1], input_ids.shape[-1] - 1)
+                num_common = int((cached_ids[:length] == input_ids[0, :length]).long().cumprod(-1).sum())
+                self.assertLessEqual(cache.get_seq_length(), num_common)
+            output = assistant_generate(*args, **kwargs)
+            drafts.append(output.sequences)
+            return output
+
+        assistant_model.generate = new_generate
+        output = model.generate(
+            **inputs,
+            max_new_tokens=30,
+            assistant_model=assistant_model,
+            tokenizer=self.target_tokenizer,
+            assistant_tokenizer=assistant_tokenizer,
+            **generation_kwargs,
+        )
+        self.assertGreater(len(drafts), 1)
+        self.assertTrue(torch.equal(output, expected))
+
+
+@require_torch
+class TestCandidateGeneratorStaticCacheMaxLength(unittest.TestCase):
+    @staticmethod
+    def _build_tiny_llama(num_mtp_layers: int | None = None) -> LlamaForCausalLM:
+        config = LlamaConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            eos_token_id=None,
+            pad_token_id=0,
+        )
+        if num_mtp_layers is not None:
+            config.num_mtp_layers = num_mtp_layers
+        return LlamaForCausalLM(config).to(torch_device).eval()
+
+    def test_mtp_static_cache_near_max_length(self):
+        """Regression test: MTPCandidateGenerator must not exceed max_length - 1 with StaticCache."""
+        model = self._build_tiny_llama(num_mtp_layers=3)
+        mtp_model = MtpModel(model, num_mtp_layers=3).to(torch_device).eval()
+        # Prompt length 8 with max_new_tokens in (4, 5) forces multiple capped drafting rounds
+        # (0 < max_new_tokens < num_mtp_layers=3) and exercises cache rollback on n_matches == 0.
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=int, device=torch_device)
+
+        for max_new_tokens in (4, 5):
+            with self.subTest(max_new_tokens=max_new_tokens):
+                greedy = model.generate(input_ids, do_sample=False, max_new_tokens=max_new_tokens)
+                with patch.object(MtpModel, "from_pretrained", return_value=mtp_model):
+                    out_dynamic = model.generate(
+                        input_ids,
+                        use_mtp=True,
+                        do_sample=False,
+                        max_new_tokens=max_new_tokens,
+                        cache_implementation="dynamic",
+                    )
+                    out_static = model.generate(
+                        input_ids,
+                        use_mtp=True,
+                        do_sample=False,
+                        max_new_tokens=max_new_tokens,
+                        cache_implementation="static",
+                    )
+
+                self.assertEqual(out_static.shape, (1, input_ids.shape[1] + max_new_tokens))
+                self.assertTrue(torch.equal(out_static, out_dynamic))
+                self.assertTrue(torch.equal(out_static, greedy))
+
+        # Also verify sampling + logits_processor (speculative sampling requires matching candidate_logits length).
+        with patch.object(MtpModel, "from_pretrained", return_value=mtp_model):
+            out_sample_static = model.generate(
+                input_ids,
+                use_mtp=True,
+                do_sample=True,
+                repetition_penalty=1.2,
+                max_new_tokens=4,
+                cache_implementation="static",
+            )
+        self.assertEqual(out_sample_static.shape, (1, input_ids.shape[1] + 4))
+
+    def test_dflash_static_cache_near_max_length(self):
+        """Regression test: DFlashTokenCandidateGenerator must not exceed max_length - 1 with StaticCache."""
+        model = self._build_tiny_llama()
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=int, device=torch_device)
+
+        for block_size in (2, 4, 8):
+            with self.subTest(block_size=block_size):
+                torch.manual_seed(2)
+                assistant_config = MuseGlimmerAssistantConfig(
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=1,
+                    num_attention_heads=4,
+                    num_key_value_heads=4,
+                    head_dim=8,
+                    block_size=block_size,
+                    mask_token_id=0,
+                    target_layer_ids=[0, 1],
+                )
+                assistant = MuseGlimmerAssistantModel(assistant_config).to(torch_device).eval()
+
+                greedy = model.generate(input_ids, do_sample=False, max_new_tokens=5)
+                out_dynamic = model.generate(
+                    input_ids,
+                    assistant_model=assistant,
+                    speculation_type="dflash",
+                    do_sample=False,
+                    max_new_tokens=5,
+                    cache_implementation="dynamic",
+                )
+                out_static = model.generate(
+                    input_ids,
+                    assistant_model=assistant,
+                    speculation_type="dflash",
+                    do_sample=False,
+                    max_new_tokens=5,
+                    cache_implementation="static",
+                )
+
+                self.assertEqual(out_static.shape, (1, input_ids.shape[1] + 5))
+                self.assertTrue(torch.equal(out_static, out_dynamic))
+                self.assertTrue(torch.equal(out_static, greedy))
+
+                out_sample_static = model.generate(
+                    input_ids,
+                    assistant_model=assistant,
+                    speculation_type="dflash",
+                    do_sample=True,
+                    repetition_penalty=1.2,
+                    max_new_tokens=5,
+                    cache_implementation="static",
+                )
+                self.assertEqual(out_sample_static.shape, (1, input_ids.shape[1] + 5))

@@ -23,9 +23,8 @@ from ..glm4_moe.modeling_glm4_moe import (
     Glm4MoeModel,
     Glm4MoeMoE,
     Glm4MoePreTrainedModel,
-    Glm4MoeRMSNorm,
 )
-from ..llama.modeling_llama import LlamaAttention, LlamaDecoderLayer
+from ..llama.modeling_llama import LlamaAttention, LlamaDecoderLayer, LlamaRMSNorm
 
 
 logger = logging.get_logger(__name__)
@@ -48,9 +47,9 @@ class SolarOpenConfig(Glm4MoeConfig):
         "layers.*.self_attn.k_proj": "colwise",
         "layers.*.self_attn.v_proj": "colwise",
         "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
+    }
+    attribute_map = {
+        "num_local_experts": "n_routed_experts",
     }
 
     vocab_size: int = 196608
@@ -62,10 +61,10 @@ class SolarOpenConfig(Glm4MoeConfig):
     intermediate_size = AttributeError()
     first_k_dense_replace = AttributeError()
     use_qk_norm = AttributeError()
+    num_mtp_layers = AttributeError()
 
     def __post_init__(self, **kwargs):
-        kwargs.setdefault("partial_rotary_factor", 1.0)
-        super().__post_init__(**kwargs)
+        raise NotImplementedError("no need to override for SolarOpen")
 
 
 class SolarOpenDecoderLayer(LlamaDecoderLayer):
@@ -84,7 +83,7 @@ class SolarOpenAttention(LlamaAttention):
         self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=False)
 
 
-class SolarOpenRMSNorm(Glm4MoeRMSNorm):
+class SolarOpenRMSNorm(LlamaRMSNorm):
     pass
 
 

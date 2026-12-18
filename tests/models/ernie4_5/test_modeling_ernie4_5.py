@@ -18,14 +18,14 @@ import unittest
 from transformers import is_torch_available
 from transformers.testing_utils import (
     Expectations,
-    cleanup,
     require_torch,
     require_torch_accelerator,
     slow,
-    torch_device,
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -44,7 +44,7 @@ class Ernie4_5ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Ernie4_5ModelTest(CausalLMModelTest, unittest.TestCase):
+class Ernie4_5ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Ernie4_5ModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`
@@ -56,13 +56,7 @@ class Ernie4_5ModelTest(CausalLMModelTest, unittest.TestCase):
 
 
 @require_torch_accelerator
-class Ernie4_5IntegrationTest(unittest.TestCase):
-    def setup(self):
-        cleanup(torch_device, gc_collect=True)
-
-    def tearDown(self):
-        cleanup(torch_device, gc_collect=True)
-
+class Ernie4_5IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     @slow
     def test_ernie4_5_0p3B(self):
         """

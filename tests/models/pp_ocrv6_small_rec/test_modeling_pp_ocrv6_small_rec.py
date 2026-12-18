@@ -36,48 +36,41 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
     import torch
 
 
-class PPOCRV6SmallRecModelTester:
-    def __init__(
-        self,
-        parent,
-        batch_size=3,
-        image_size=[48, 320],
-        num_channels=3,
-        is_training=False,
-        hidden_act="silu",
-        hidden_size=10,
-        mlp_ratio=2.0,
-        depth=2,
-        head_out_channels=30,
-        conv_kernel_size=[1, 7],
-        qkv_bias=True,
-        num_attention_heads=2,
-        attention_dropout=0.0,
-    ):
+class PPOCRV6SmallRecModelTester(ModelTesterConfigMixin):
+    defaults = {}
+    small_config_overrides = {
+        "batch_size": 3,
+        "num_channels": 3,
+        "image_size": [48, 320],
+        "is_training": False,
+        "hidden_act": "silu",
+        "hidden_size": 10,
+        "mlp_ratio": 2.0,
+        "depth": 2,
+        "head_out_channels": 30,
+        "conv_kernel_size": [1, 7],
+        "qkv_bias": True,
+        "num_attention_heads": 2,
+        "attention_dropout": 0.0,
+    }
+
+    def __init__(self, parent, **kwargs):
         self.parent = parent
-        self.batch_size = batch_size
-        self.num_channels = num_channels
-        self.image_size = image_size
-        self.is_training = is_training
-        self.hidden_act = hidden_act
-        self.hidden_size = hidden_size
-        self.mlp_ratio = mlp_ratio
-        self.depth = depth
-        self.head_out_channels = head_out_channels
-        self.conv_kernel_size = conv_kernel_size
-        self.qkv_bias = qkv_bias
-        self.num_attention_heads = num_attention_heads
-        self.attention_dropout = attention_dropout
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def prepare_config_and_inputs_for_common(self):
         config, pixel_values = self.prepare_config_and_inputs()
@@ -130,7 +123,9 @@ class PPOCRV6SmallRecModelTester:
 
 
 @require_torch
-class PPOCRV6SmallRecModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PPOCRV6SmallRecModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
+    model_tester_class = PPOCRV6SmallRecModelTester
+
     all_model_classes = (PPOCRV6SmallRecForTextRecognition,) if is_torch_available() else ()
     pipeline_model_mapping = (
         {"image-feature-extraction": PPOCRV6SmallRecForTextRecognition} if is_torch_available() else {}
@@ -243,11 +238,9 @@ class PPOCRV6SmallRecModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.T
             check_hidden_states_output(inputs_dict.copy(), config, model_class)
 
 
-# TODO: vasqu
 @require_torch
 @require_vision
 @slow
-@unittest.skip(reason="PP-OCRv6_small_rec_safetensors weights have not been uploaded yet.")
 class PPOCRV6SmallRecModelIntegrationTest(unittest.TestCase):
     def setUp(self):
         model_path = "PaddlePaddle/PP-OCRv6_small_rec_safetensors"
@@ -256,7 +249,7 @@ class PPOCRV6SmallRecModelIntegrationTest(unittest.TestCase):
             AutoImageProcessor.from_pretrained(model_path, return_tensors="pt") if is_vision_available() else None
         )
         img_url = url_to_local_path(
-            "https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/general_ocr_rec_001.png"
+            "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/paddle_general_ocr_rec_001.png"
         )
         self.image = load_image(img_url)
 
@@ -266,7 +259,7 @@ class PPOCRV6SmallRecModelIntegrationTest(unittest.TestCase):
 
         results = self.image_processor.post_process_text_recognition(outputs)
         expected_text = "绿洲仕格维花园公寓"
-        expected_score = 0.9837473630905151
+        expected_score = 0.9993069767951965
 
         self.assertEqual(results[0]["text"], expected_text)
         torch.testing.assert_close(results[0]["score"], expected_score, rtol=2e-2, atol=2e-2)

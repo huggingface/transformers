@@ -16,6 +16,7 @@
 import copy
 import json
 import os
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, is_dataclass
@@ -27,10 +28,9 @@ from ..utils import (
     ExplicitEnum,
     PushToHubMixin,
     cached_file,
-    extract_commit_hash,
     hf_api,
-    is_torch_available,
     logging,
+    resolve_revision,
 )
 
 
@@ -39,12 +39,13 @@ if TYPE_CHECKING:
 
     from ..configuration_utils import PreTrainedConfig
     from ..modeling_utils import PreTrainedModel
+    from .logits_process import WatermarkLogitsProcessor
 
 
 logger = logging.get_logger(__name__)
 METADATA_FIELDS = ("_from_model_config", "_commit_hash", "_original_object_hash", "transformers_version")
 STATIC_CACHE_IMPLEMENTATIONS = ("static", "offloaded_static")
-DYNAMIC_CACHE_IMPLEMENTATIONS = ("dynamic", "dynamic_full", "offloaded", "quantized")
+DYNAMIC_CACHE_IMPLEMENTATIONS = ("dynamic", "offloaded", "quantized")
 # All the following are redundant and deprecated, but kept for BC
 DEPRECATED_STATIC_CACHE_IMPLEMENTATIONS = (
     "sliding_window",
@@ -55,10 +56,6 @@ DEPRECATED_STATIC_CACHE_IMPLEMENTATIONS = (
 )
 ALL_STATIC_CACHE_IMPLEMENTATIONS = STATIC_CACHE_IMPLEMENTATIONS + DEPRECATED_STATIC_CACHE_IMPLEMENTATIONS
 ALL_CACHE_IMPLEMENTATIONS = ALL_STATIC_CACHE_IMPLEMENTATIONS + DYNAMIC_CACHE_IMPLEMENTATIONS
-
-
-if is_torch_available():
-    from .logits_process import SynthIDTextWatermarkLogitsProcessor, WatermarkLogitsProcessor
 
 
 def _should_warn(outer_attr: str, inner_attr: str, user_set_attributes: set | None) -> bool:
@@ -145,7 +142,7 @@ class GenerationConfig(PushToHubMixin):
         max_time (`float`, *optional*):
             The maximum amount of time you allow the computation to run for in seconds. generation will still finish
             the current pass after allocated time has been passed.
-        stop_strings (`str or list[str]`, *optional*):
+        stop_strings (`str` or `list[str]`, *optional*):
             A string or a list of strings that should terminate generation if the model outputs them.
 
         > Parameters that control the generation strategy used
@@ -154,6 +151,8 @@ class GenerationConfig(PushToHubMixin):
             Whether or not to use sampling ; use greedy decoding otherwise.
         num_beams (`int`, *optional*):
             Number of beams for beam search. 1 means no beam search.
+        use_mtp: (`bool`):
+            Whether or not to use Multi-Token Prediction (MTP) if the model supports it.
 
         > Parameters that control the cache
 
@@ -173,6 +172,12 @@ class GenerationConfig(PushToHubMixin):
             our [cache documentation](https://huggingface.co/docs/transformers/en/kv_cache) for further information.
         cache_config (`dict`, *optional*, default to `None`):
             Arguments used in the key-value cache class can be passed in `cache_config`.
+        max_cache_len (`int`, *optional*):
+            Only used with static caches (`cache_implementation` set to `"static"` or `"offloaded_static"`).
+            Pre-sizes the cache to this length instead of the current call's `max_length`. Set it once to the
+            largest call you expect so that repeated `generate()` calls with a longer prompt or a larger
+            `max_new_tokens` (up to this ceiling) reuse the same cache instead of triggering a reallocation and a
+            `torch.compile` recompilation.
 
         > Parameters for manipulation of the model output logits
 
@@ -265,7 +270,8 @@ class GenerationConfig(PushToHubMixin):
         watermarking_config (`BaseWatermarkingConfig` or `dict`, *optional*):
             Arguments used to watermark the model outputs by adding a small bias to randomly selected set of "green"
             tokens. See the docs of [`SynthIDTextWatermarkingConfig`] and [`WatermarkingConfig`] for more
-            details. If passed as `Dict`, it will be converted to a `WatermarkingConfig` internally.
+            details. If passed as `Dict`, it will be converted to a `SynthIDTextWatermarkingConfig` if it contains
+            `ngram_len`, and to a `WatermarkingConfig` otherwise.
 
         > Parameters that define the output variables of generate
 
@@ -282,6 +288,9 @@ class GenerationConfig(PushToHubMixin):
         output_logits (`bool`):
             Whether or not to return the unprocessed prediction logit scores. See `logits` under returned tensors for
             more details.
+        output_num_accepted_tokens (`bool`):
+            During assisted decoding, setting `output_num_drafted_tokens=True` will return an additional list containing the
+            number of accepted tokens from the assistant's draft in each round.
         return_dict_in_generate (`bool`):
             Whether or not to return a [`~utils.ModelOutput`], as opposed to returning exclusively the generated
             sequence. This flag must be set to `True` to return the generation cache (when `use_cache` is `True`)
@@ -324,7 +333,7 @@ class GenerationConfig(PushToHubMixin):
             The confidence threshold for the assistant model. If the assistant model's confidence in its prediction for the current token is lower
             than this threshold, the assistant model stops the current token generation iteration, even if the number of _speculative tokens_
             (defined by `num_assistant_tokens`) is not yet reached. The assistant's confidence threshold is adjusted throughout the speculative iterations to reduce the number of unnecessary draft and target forward passes, biased towards avoiding false negatives.
-            `assistant_confidence_threshold` value is persistent over multiple generation calls with the same assistant model.
+            `assistant_confidence_threshold` is reset to its initial value after each generation call.
             It is an unsupervised version of the dynamic speculation lookahead
             from Dynamic Speculation Lookahead Accelerates Speculative Decoding of Large Language Models <https://huggingface.co/papers/2405.04304>.
         prompt_lookup_num_tokens (`int`, *optional*):
@@ -342,6 +351,14 @@ class GenerationConfig(PushToHubMixin):
             If set to a positive integer, the re-encodeing process will additionally consider the last `target_lookbehind` target tokens
             to correctly align tokens. Can only be used with different tokenizers in speculative decoding.
             See this [blog](https://huggingface.co/blog/universal_assisted_generation) for more details.
+        assistant_ensemble_weight (`float`, *optional*):
+            Enables static ensemble verification in speculative decoding. If set to a value in `(0.0, 1.0)`,
+            the verifier accepts tokens against the mixture `w * p_target + (1 - w) * q_draft` instead of
+            `p_target`, trading a controlled distributional bias for a higher acceptance rate. Defaults
+            to `None`, which keeps decoding lossless. Requires the assistant model to return logits, so it
+            is not compatible with prompt lookup decoding.
+        speculation_type (`str`, *optional*):
+            The requested speculation type. Accepted values are [`dflash`].
 
         > Parameters related to performances and compilation
 
@@ -365,6 +382,10 @@ class GenerationConfig(PushToHubMixin):
     # Hash to detect whether the instance was modified after loading
     _original_object_hash: int | None
 
+    # Set at runtime to correctly slice inputs in `_prefill` in case we restart from an existing non-empty Cache, and the mask would
+    # otherwise be dropped due to containing only 1s. This allows to differentiate between restarting with full or sliced input_ids
+    _mask_length: int | None
+
     def __init__(self, **kwargs):
         # Snapshot of the attributes the caller explicitly provided (before the `kwargs.pop(...)` calls below
         # consume them). Used by `validate()` to restrict "minor issue" warnings to flags actually set by the user,
@@ -383,11 +404,13 @@ class GenerationConfig(PushToHubMixin):
         # Parameters that control the generation strategy used
         self.do_sample = kwargs.pop("do_sample", None)
         self.num_beams = kwargs.pop("num_beams", None)
+        self.use_mtp = kwargs.pop("use_mtp", None)
 
         # Parameters that control the cache
         self.use_cache = kwargs.pop("use_cache", None)
         self.cache_implementation = kwargs.pop("cache_implementation", None)
         self.cache_config = kwargs.pop("cache_config", None)
+        self.max_cache_len = kwargs.pop("max_cache_len", None)
 
         # Parameters for manipulation of the model output logits
         self.temperature = kwargs.pop("temperature", None)
@@ -416,7 +439,11 @@ class GenerationConfig(PushToHubMixin):
 
         self.watermarking_config = kwargs.pop("watermarking_config", None)
         if isinstance(self.watermarking_config, dict):
-            self.watermarking_config = WatermarkingConfig.from_dict(self.watermarking_config)
+            # A serialized watermarking config doesn't store its class, so `ngram_len` (only in SynthID) tells them apart
+            config_class = (
+                SynthIDTextWatermarkingConfig if "ngram_len" in self.watermarking_config else WatermarkingConfig
+            )
+            self.watermarking_config = config_class.from_dict(self.watermarking_config)
 
         # Parameters that define the output variables of `generate`
         self.num_return_sequences = kwargs.pop("num_return_sequences", None)
@@ -424,6 +451,7 @@ class GenerationConfig(PushToHubMixin):
         self.output_hidden_states = kwargs.pop("output_hidden_states", None)
         self.output_scores = kwargs.pop("output_scores", None)
         self.output_logits = kwargs.pop("output_logits", None)
+        self.output_num_accepted_tokens = kwargs.pop("output_num_accepted_tokens", None)
         self.return_dict_in_generate = kwargs.pop("return_dict_in_generate", None)
 
         # Special tokens that can be used at generation time
@@ -445,12 +473,21 @@ class GenerationConfig(PushToHubMixin):
         self.assistant_early_exit = kwargs.pop("assistant_early_exit", None)
         self.assistant_lookbehind = kwargs.pop("assistant_lookbehind", None)
         self.target_lookbehind = kwargs.pop("target_lookbehind", None)
+        self.assistant_ensemble_weight = kwargs.pop("assistant_ensemble_weight", None)
+        self.speculation_type = kwargs.pop("speculation_type", None)
 
         # Performance
         self.compile_config = kwargs.pop("compile_config", None)
         self.disable_compile = kwargs.pop("disable_compile", None)
 
+        # Deprecated in 5.13
         self.continuous_batching_config = kwargs.pop("continuous_batching_config", None)
+        if self.continuous_batching_config is not None:
+            msg = (
+                "Passing ContinuousBatchingConfig through GenerationConfig is deprecated and will be removed in v5.19. "
+                "Please pass it separately using the continuous_batching_config kwarg."
+            )
+            warnings.warn(msg, FutureWarning, stacklevel=2)
 
         # Deprecated (moved to the Hub). TODO remove for v5
         self.low_memory = kwargs.pop("low_memory", None)
@@ -464,7 +501,8 @@ class GenerationConfig(PushToHubMixin):
         self.prefill_chunk_size = kwargs.pop("prefill_chunk_size", None)
 
         # Common attributes
-        self._commit_hash = kwargs.pop("_commit_hash", None)
+        # BC: generation configs saved by older versions may still carry `_commit_hash`, it is not used anymore.
+        kwargs.pop("_commit_hash", None)
         self._from_model_config = kwargs.pop("_from_model_config", None)
         self.transformers_version = kwargs.pop("transformers_version", None)
 
@@ -543,6 +581,7 @@ class GenerationConfig(PushToHubMixin):
         # Assisted generation may extend some generation modes
         if (
             assistant_model is not None
+            or self.use_mtp
             or self.prompt_lookup_num_tokens is not None
             or self.assistant_early_exit is not None
         ):
@@ -550,7 +589,7 @@ class GenerationConfig(PushToHubMixin):
                 generation_mode = GenerationMode.ASSISTED_GENERATION
             else:
                 logger.warning(
-                    "You've set `assistant_model`, which triggers assisted generate. Currently, assisted generate "
+                    "You've set `assistant_model` or `use_mtp`, which triggers assisted generate. Currently, assisted generate "
                     "is only supported with Greedy Search and Sample. However, the base decoding mode (based on "
                     f"current flags) is {generation_mode} -- some of the set flags will be ignored."
                 )
@@ -570,6 +609,13 @@ class GenerationConfig(PushToHubMixin):
 
     @staticmethod
     def _get_default_generation_params() -> dict[str, Any]:
+        """
+        Defaults to be applied when unset by the model OR by the user, such that `model.generate()` works with minimal
+        parameterization.
+
+        Pretrained checkpoints should set these as appropriate in their `generation_config.json`, to establish
+        a better default baseline. Be mindful that tests will often use these values.
+        """
         return {
             "max_length": 20,
             "min_length": 0,
@@ -632,6 +678,11 @@ class GenerationConfig(PushToHubMixin):
             raise ValueError(f"`early_stopping` must be a boolean or 'never', but is {self.early_stopping}.")
         if self.max_new_tokens is not None and self.max_new_tokens <= 0:
             raise ValueError(f"`max_new_tokens` must be greater than 0, but is {self.max_new_tokens}.")
+        if self.assistant_ensemble_weight is not None and not (0.0 < self.assistant_ensemble_weight < 1.0):
+            raise ValueError(
+                f"`assistant_ensemble_weight` must be in the open interval `(0.0, 1.0)`, "
+                f"but is {self.assistant_ensemble_weight}. Use `None` for standard (lossless) speculative decoding."
+            )
         if self.pad_token_id is not None and self.pad_token_id < 0:
             minor_issues["pad_token_id"] = (
                 f"`pad_token_id` should be positive but got {self.pad_token_id}. This will cause errors when batch "
@@ -646,6 +697,11 @@ class GenerationConfig(PushToHubMixin):
             raise ValueError(
                 f"Invalid `cache_implementation` ({self.cache_implementation}). Choose one of: "
                 f"{valid_cache_implementations}"
+            )
+        if self.max_cache_len is not None and self.cache_implementation not in ALL_STATIC_CACHE_IMPLEMENTATIONS:
+            logger.warning_once(
+                f"`max_cache_len` is only used with static caches ({STATIC_CACHE_IMPLEMENTATIONS}); it will be "
+                f"ignored with `cache_implementation={self.cache_implementation!r}`."
             )
         # 1.3. Performance attributes
         if self.compile_config is not None and not isinstance(self.compile_config, CompileConfig):
@@ -781,6 +837,24 @@ class GenerationConfig(PushToHubMixin):
                         f"`return_dict_in_generate` is not `True`, `{extra_output_flag}` is ignored."
                     )
 
+        # 2.7. Forcing a token while suppressing it. If every forced (bos/eos) token is also suppressed, all logits
+        # become `-inf` at the forcing step, yielding `nan` probabilities and a generation crash (see #24099).
+        if self.suppress_tokens is not None:
+            suppressed_tokens = set(self.suppress_tokens)
+            for forced_attr in ("forced_bos_token_id", "forced_eos_token_id"):
+                forced_tokens = getattr(self, forced_attr)
+                if forced_tokens is None:
+                    continue
+                forced_tokens = {forced_tokens} if isinstance(forced_tokens, int) else set(forced_tokens)
+                if forced_tokens and forced_tokens.issubset(suppressed_tokens):
+                    raise ValueError(
+                        f"Every token in `{forced_attr}` ({sorted(forced_tokens)}) is also in `suppress_tokens`. "
+                        "Forcing a token while suppressing it sets all logits to `-inf` at the forcing step, which "
+                        "produces `nan` probabilities and crashes generation. Remove the overlapping token(s) from "
+                        f"either `{forced_attr}` or `suppress_tokens` (if you meant to prevent an early EOS token, use "
+                        "`min_new_tokens` instead)."
+                    )
+
         # 3. Check common issue: passing `generate` arguments inside the generation config
         generate_arguments = (
             "logits_processor",
@@ -849,9 +923,11 @@ class GenerationConfig(PushToHubMixin):
 
         # At save time, validate the instance enforcing strictness -- if any warning/exception would be thrown, we
         # refuse to save the instance.
-        # This strictness is enforced to prevent bad configurations from being saved and re-used.
+        # This strictness is enforced to prevent bad configurations from being saved and re-used. A config that is
+        # unchanged since it was loaded is only warned about, so that published configs can always be saved back.
+        was_modified = getattr(self, "_original_object_hash", None) != hash(self)
         try:
-            self.validate(strict=True)
+            self.validate(strict=was_modified)
         except ValueError as exc:
             raise ValueError(str(exc) + "\n\nFix these issues to save the configuration.")
 
@@ -980,7 +1056,15 @@ class GenerationConfig(PushToHubMixin):
         subfolder = kwargs.pop("subfolder", "")
         from_pipeline = kwargs.pop("_from_pipeline", None)
         from_auto_class = kwargs.pop("_from_auto", False)
-        commit_hash = kwargs.pop("_commit_hash", None)
+
+        # Resolve the revision once, so that all the files of this load come from the same repository state.
+        revision = resolve_revision(
+            pretrained_model_name,
+            revision,
+            token=token,
+            local_files_only=local_files_only,
+            cache_dir=cache_dir,
+        )
 
         user_agent = {"file_type": "config", "from_auto_class": from_auto_class}
         if from_pipeline is not None:
@@ -1009,9 +1093,7 @@ class GenerationConfig(PushToHubMixin):
                     user_agent=user_agent,
                     revision=revision,
                     subfolder=subfolder,
-                    _commit_hash=commit_hash,
                 )
-                commit_hash = extract_commit_hash(resolved_config_file, commit_hash)
             except OSError:
                 # Raise any environment error raise by `cached_file`. It will have a helpful error message adapted to
                 # the original exception.
@@ -1028,7 +1110,6 @@ class GenerationConfig(PushToHubMixin):
         try:
             # Load config dict
             config_dict = cls._dict_from_json_file(resolved_config_file)
-            config_dict["_commit_hash"] = commit_hash
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise OSError(f"It looks like the config file at '{resolved_config_file}' is not a valid JSON file.")
 
@@ -1073,9 +1154,6 @@ class GenerationConfig(PushToHubMixin):
         # We remove them so they don't appear in `return_unused_kwargs`.
         kwargs.pop("_from_auto", None)
         kwargs.pop("_from_pipeline", None)
-        # The commit hash might have been updated in the `config_dict`, we don't want the kwargs to erase that update.
-        if "_commit_hash" in kwargs and "_commit_hash" in config_dict:
-            kwargs["_commit_hash"] = config_dict["_commit_hash"]
 
         # The line below allows model-specific config to be loaded as well through kwargs, with safety checks.
         # See https://github.com/huggingface/transformers/pull/21269
@@ -1137,6 +1215,8 @@ class GenerationConfig(PushToHubMixin):
             del output["_commit_hash"]
         if "_original_object_hash" in output:
             del output["_original_object_hash"]
+        if "_mask_length" in output:
+            del output["_mask_length"]
 
         # Transformers version when serializing this file
         output["transformers_version"] = __version__
@@ -1187,7 +1267,9 @@ class GenerationConfig(PushToHubMixin):
             if isinstance(obj, dict):
                 return {key: convert_dataclass_to_dict(value) for key, value in obj.items()}
             elif is_dataclass(obj):
-                return obj.to_dict()
+                # Some of our dataclasses have a custom `to_dict()` method, and we prefer it
+                if hasattr(obj, "to_dict"):
+                    return obj.to_dict()
             else:
                 return obj
 
@@ -1287,6 +1369,10 @@ class GenerationConfig(PushToHubMixin):
                 to_remove.append(key)
             elif hasattr(self, key):
                 if not defaults_only or getattr(self, key) is None:
+                    if key == "watermarking_config" and isinstance(value, dict):
+                        # A serialized watermarking config doesn't store its class, so `ngram_len` (only in SynthID) tells them apart
+                        config_class = SynthIDTextWatermarkingConfig if "ngram_len" in value else WatermarkingConfig
+                        value = config_class.from_dict(value)
                     setattr(self, key, value)
                     to_remove.append(key)
 
@@ -1400,7 +1486,8 @@ class WatermarkingConfig(BaseWatermarkingConfig):
                 - "selfhash": "green" tokens selection depends on the current token itself (Algorithm 3 from the paper)
                     The downside of this scheme is that it considers all possible next tokens and can be slower than "lefthash".
         - context_width(`int`):
-            The context length of previous tokens to use in seeding. Higher context length makes watermarking more robust.
+            The number of previous tokens kept when seeding. Only "selfhash" uses all of them; "lefthash" seeds on
+            the last token alone, so `context_width > 1` does not change its green lists.
     """
 
     def __init__(
@@ -1448,6 +1535,8 @@ class WatermarkingConfig(BaseWatermarkingConfig):
             )
 
     def construct_processor(self, vocab_size: int, device) -> "WatermarkLogitsProcessor":
+        from .logits_process import WatermarkLogitsProcessor
+
         return WatermarkLogitsProcessor(
             vocab_size=vocab_size,
             device=device,
@@ -1478,7 +1567,7 @@ class SynthIDTextWatermarkingConfig(BaseWatermarkingConfig):
             Size of the sampling table.
         skip_first_ngram_calls (`bool`, *optional*, defaults to `False`):
             Whether to skip first ngram calls.
-        debug_mode (`bool`, optional, *optional*, defaults to `False`):
+        debug_mode (`bool`, *optional*, defaults to `False`):
             Logits are modified to uniform one got before watermarking modification is applied. This is to test the
             implementation.
 
@@ -1537,6 +1626,8 @@ class SynthIDTextWatermarkingConfig(BaseWatermarkingConfig):
             )
 
     def construct_processor(self, vocab_size: int, device) -> "WatermarkLogitsProcessor":
+        from .logits_process import SynthIDTextWatermarkLogitsProcessor
+
         return SynthIDTextWatermarkLogitsProcessor(
             ngram_len=self.ngram_len,
             keys=self.keys,
@@ -1564,7 +1655,7 @@ class CompileConfig:
             Whether to try to use dynamic shape graphs.
         backend (`str` or `Callable`, *optional*, defaults to `"inductor"`):
             Backend to be used.
-        mode (`str`, *optional*, defaults to `"reduce-overhead"`):
+        mode (`str` or `None`, *optional*, defaults to `"reduce-overhead"`):
             Controls balance between performance and overhead.
         options (`dict`, *optional*):
             A dictionary of options to pass to the backend.
@@ -1591,14 +1682,22 @@ class CompileConfig:
     fullgraph: bool = False
     dynamic: bool | None = None
     backend: str | Callable = "inductor"
-    mode: str = "reduce-overhead"
+    mode: str | None = "reduce-overhead"
     options: dict | None = None
     # Used to flag our `generate` call to compile on e.g. CPU. Often not optimal, but useful for testing purposes.
     _compile_all_devices = None
+    # We override some fields by default if the model's Cache does not support them - this allows to skip it
+    _allow_overrides: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this instance to a Python dictionary."""
-        return copy.deepcopy({key: value for key, value in self.__dict__.items() if key != "_compile_all_devices"})
+        return copy.deepcopy(
+            {
+                key: value
+                for key, value in self.__dict__.items()
+                if key not in ("_compile_all_devices", "_allow_overrides")
+            }
+        )
 
 
 # TODO: add the @strict decorator to prevent attributes passed as args rather than kwargs
@@ -1609,21 +1708,30 @@ class ContinuousBatchingConfig:
     `generate_batch` method or the `continuous_batching_context_manager` context manager.
 
     Args:
-        block_size (`int`, *optional*, defaults to 256):
-            Size of each KV cache block in tokens.
+        page_size (`int`, *optional*, defaults to 256):
+            The number of tokens stored for each layer inside a (full-attention) page. A block storing the cache of N
+            layers has N pages (one per layer), each holding cache for `page_size` tokens for one layer. Default is 256.
         num_blocks (`int`, *optional*):
-            Number of blocks in the KV cache. Auto-inferred from GPU memory when `None`.
+            Size of the KV cache, as the number of blocks every cache allocator can hold at the same time. Each request
+            needs at least one block of every allocator, so this is also the maximum number of concurrent requests.
+            Auto-inferred when `None` (preferable over choosing a value manually).
+        num_sectors (`int`, *optional*):
+            Exact size of the KV cache, in sectors. Meant to be left to `None`: it is filled in when the cache is
+            created, with the inferred size or the one converted from `num_blocks`, so that a re-created cache gets the
+            same size.
         max_batch_tokens (`int`, *optional*):
-            Maximum number of tokens in a batch. Auto-inferred from GPU memory when `None`.
+            Maximum number of tokens in a batch. Defaults to 8192 when `None`.
         max_memory_percent (`float`, *optional*):
-            Maximum percentage of free GPU memory (after the model is loaded) to use for the KV cache. When `None`,
-            resolved at runtime to 0.9 if there is no logit processing and 0.8 if there is, to leave headroom for
-            vocabulary-sized temporary tensors.
+            Maximum percentage of free GPU memory (after the model is loaded) to use for continuous batching: the KV
+            cache, the input / output buffers and the activations. When `None`, resolved at runtime to 0.9, or 0.6 on
+            MPS and CPU where memory is shared with the host. The rest of the free memory is a margin, which is useful
+            because some costs like the memory of CUDA graphs outside of torch are hard to measure.
         max_requests_per_batch (`int`, *optional*):
             Maximum number of requests per batch. Auto-inferred from workload hints when `None`, with fallback of 1024.
         max_blocks_per_request (`int`, *optional*):
-            Maximum blocks per request, used in the `flash_attn_with_kvcache` fast decode path to dimension
-            the block table. Setting this to 0 disables the fast decode path. Default is None (auto-inferred).
+            Maximum blocks per request, used to dimension the block table, through which the attention kernel
+            reads the paged cache in place. For now, only decode batches use it, with `flash_attn_with_kvcache`.
+            Setting this to 0 disables the block table. Default is None (auto-inferred).
         allow_block_sharing (`bool`, *optional*, defaults to `True`):
             Whether to allow block sharing for prefix caching. Block sharing can only be allowed, never forced,
             as some models do not support it. Disable if you have few short prompts but long generation lengths.
@@ -1631,25 +1739,24 @@ class ContinuousBatchingConfig:
             Whether to enable async double-buffering, which removes CPU overhead from the continuous batching
             loop at the cost of doubled VRAM usage. Auto-detected when `None`.
         use_cuda_graph (`bool` or `tuple[bool, bool]`, *optional*):
-            Whether to enable CUDA graphs. This can be a tuple of booleans (one for the varlen path and one for the
-            decode fast path), a boolean which will apply to both paths, or None (automatically inferred). After calling
+            Whether to enable CUDA graphs. This can be a tuple of booleans (one for varlen batches and one for decode
+            batches), a boolean which will apply to both, or None (automatically inferred). After calling
             `decide_use_cuda_graphs`, the attribute will be a tuple of booleans. Default is None (automatically inferred).
-        q_padding_interval_size (`int`, *optional*, defaults to 0):
-            Query padding granularity in tokens for CUDA graphs. Uses a preset from `continuous_api.py` when
-            set to 0.
-        kv_padding_interval_size (`int`, *optional*, defaults to 0):
-            KV padding granularity in tokens for CUDA graphs. Uses a preset from `continuous_api.py` when
-            set to 0.
-        max_cached_graphs (`int`, *optional*, defaults to 0):
-            Maximum number of cached CUDA graphs. Uses a preset from `continuous_api.py` when set to 0.
+        q_padding_lower_bound (`int`, *optional*, defaults to 64):
+            Lower bound of the padded number of query tokens in varlen batches, which are padded to a power of 2 when
+            they use CUDA graphs or compile. A higher value means fewer graphs, but more padding for small batches.
+        kv_padding_lower_bound (`int`, *optional*, defaults to 1024):
+            Lower bound of the padded number of KV tokens read from the cache, which are padded to a power of 2 too.
+            A padded KV token is gathered from the cache in every layer, so a high value slows down small batches.
         varlen_compile_config (`CompileConfig`, *optional*):
-            CompileConfig for varlen (prefill) path. Default is None (uses generation_config fallback)
-            The varlen path handles batches with varying query and KV lengths, often benefiting from dynamic=True.
+            CompileConfig for varlen batches. Default is None (uses generation_config fallback)
+            Varlen batches have varying query and KV lengths, often benefiting from dynamic=True.
         decode_compile_config (`CompileConfig`, *optional*):
-            CompileConfig for decode (fast) path. Default is None (uses generation_config fallback)
-            The decode path handles batches has no dynamic KV length, so static shapes are a better fit.
-        use_default_compile_configs (`bool`, *optional*, defaults to `False`):
-            If True, a default compile config will be used for paths that are not explicitly set.
+            CompileConfig for decode batches. Default is None (uses generation_config fallback)
+            Decode batches that use the block table have no dynamic KV length, so static shapes are a better fit.
+        default_compile_level (`int`, *optional*, defaults to 0):
+            If this is >0 and no varlen or decode compile config is provided, a default compile config will be
+            provided. The level can go up to 3, and a higher level means more performance but longer warmup time.
         scheduler_type (`str`, *optional*, defaults to `"fifo"`):
             Scheduler type to use.
         safety_margin (`float`, *optional*):
@@ -1658,6 +1765,10 @@ class ContinuousBatchingConfig:
             Whether to return log probabilities along with the generated tokens.
         seed (`int | None`, *optional*):
             An optional seed for generation. If not specified, the internal seed will be set to a random value.
+        auto_switch_to_flash (`bool`, *optional*, defaults to `True`):
+            Whether to automatically switch to flash attention (if available) when the implementation is SDPA or eager
+            and the model is in float16 or bfloat16.
+            Default is True, because flash is much better for continuous batching.
         cpu_offload_space (`float`, *optional*, defaults to 0.0):
             CPU swap space in GiB for KV cache offloading. A pre-allocated pinned CPU buffer of this size is
             created at initialization. When the GPU cache is full, evicted requests' KV caches are copied here
@@ -1676,26 +1787,43 @@ class ContinuousBatchingConfig:
         cpu_group_timeout (`float`, *optional*, defaults to 300.0):
             The time (in seconds) after which a CPU communication will timeout and the process will crash. Leave to None
             for no timeout. Default is 300 seconds.
+        use_default_compile_configs (`bool | None`, *optional*):
+            Deprecated in 5.11: please use default_compile_level instead.
+        max_cached_graphs (`int`, *optional*):
+            Deprecated in 5.13: maximum number of graph is no longer an issue.
+        block_size (`int | None`, *optional*):
+            Deprecated in 5.17: now page_size is used instead.
+        q_padding_interval_size (`int | None`, *optional*):
+            Deprecated in 5.27 and ignored: now q_padding_lower_bound is used instead.
+        kv_padding_interval_size (`int | None`, *optional*):
+            Deprecated in 5.27 and ignored: now kv_padding_lower_bound is used instead.
     """
 
-    # Size of each KV cache block
-    block_size: int = 256
+    # The number of tokens stored inside a (full attention) page. A block storing the cache of N layers has N pages, one
+    # per layer. Since different page types can hold different number of tokens, this is for a full attention page.
+    # Default is 256. Must be at least 4 (for an efficient cache, it should be well above that)
+    page_size: int = 256
 
-    # The number of blocks used in the KV cache and the maximum number of tokens in a batch. Once the block size is set,
-    # these can be auto inferred using GPU size.
+    # Number of blocks the cache contains. Usually better to leave it as None and be auto inferred.
     num_blocks: int | None = None
+
+    # Exact number of sectors in the cache. Filled in when the cache is created, which memoizes its size.
+    num_sectors: int | None = None
+
+    # The maximum number of tokens in a batch. If None, defaults to 8192.
     max_batch_tokens: int | None = None
 
-    # The max percentage of free GPU memory (after the model is loaded) to use for the KV cache. If None, auto resolved
-    # to 0.9 (no logit processing) or 0.8 (logit processing) to leave headroom for temporary tensors.
+    # The max percentage of free GPU memory (after the model is loaded) to use for continuous batching. If None, auto
+    # resolved to 0.9, or 0.6 on MPS and CPU where memory is shared with the host.
     max_memory_percent: float | None = None
 
     # The maximum number of requests in a batch. Helps limiting the memory footprint of the logits, which scale with the
     # vocabulary size.
     max_requests_per_batch: int | None = None
 
-    # This is only used in the flash_attn_with_kvcache fast decode path to dimension the block table. If it is set to 0,
-    # the fast decode path will not be used. Auto-inferred from GPU memory when `None` (default).
+    # Dimensions the block table, through which the attention kernel reads the paged cache in place. For now, only
+    # decode batches use it, with flash_attn_with_kvcache. If it is set to 0, the block table will not be used.
+    # Auto-inferred from GPU memory when `None` (default).
     max_blocks_per_request: int | None = None
 
     # Block sharing can only be allowed, but never forced: some model just do not support it. If you only have a few
@@ -1706,25 +1834,24 @@ class ContinuousBatchingConfig:
     # doubling the VRAM usage. If None, will be automatically detected.
     use_async_batching: bool | None = None
 
-    # Enables cuda graphs. This can be a tuple of booleans (one for the varlen path and one for the decode fast path), a
-    # boolean which will apply to both paths, or None (automatically inferred). After calling `decide_use_cuda_graphs`,
+    # Enables cuda graphs. This can be a tuple of booleans (one for varlen batches and one for decode batches), a
+    # boolean which will apply to both, or None (automatically inferred). After calling `decide_use_cuda_graphs`,
     # the attribute will ALWAYS be a tuple of booleans.
     use_cuda_graph: bool | tuple[bool, bool] | None = None
 
-    # If any of these parameters are set to a non-default, CUDA graphs will be used. Otherwise we automatically infer
-    # if they should be turned on. Padding interval sizes are in tokens and further explained in the docstring at the
-    # top of the continuous_batching/continuous_api.py file.
-    q_padding_interval_size: int = 0
-    kv_padding_interval_size: int = 0
-    max_cached_graphs: int = 0
+    # Lower bounds of the padded number of query tokens (varlen batches only) and of KV tokens read from the cache. A
+    # padded KV token is gathered from the cache in every layer, so a high KV lower bound slows down small batches
+    q_padding_lower_bound: int = 64
+    kv_padding_lower_bound: int = 1024
 
-    # Compile configs for the two execution paths. If None, uses the compile_config from generation_config as fallback.
-    # The varlen path is used for prefill and when fast decode is unavailable. The decode path is used when
-    # max_blocks_per_request > 0 (fast decode with block table).
+    # Compile configs for varlen and decode batches. If None, uses the compile_config from generation_config as fallback.
     varlen_compile_config: CompileConfig | None = None
     decode_compile_config: CompileConfig | None = None
-    # If this flag is set to True, a default compile config will be used for paths that are not explicitly set.
-    use_default_compile_configs: bool = False
+    # Compile level for a batch kind with no compile config. Default is 0 (no compile).
+    # Level 1: `mode=default, dynamic=True`
+    # Level 2: `mode=max-autotune-no-cudagraphs, dynamic=True`
+    # Level 3: `mode=max-autotune-no-cudagraphs, dynamic=False`
+    default_compile_level: int = 0
 
     # Scheduler type. FIFO by default. For all types available, checks SCHEDULER_MAPPING in scheduler.py
     scheduler_type: str = "fifo"
@@ -1738,6 +1865,9 @@ class ContinuousBatchingConfig:
 
     # An optional seed for generation. If not specified, the internal seed will be set to a random value.
     seed: int | None = None
+
+    # If this is True, the model will switch to flash attention (if available) when the implementation is SDPA or eager
+    auto_switch_to_flash: bool = True  # True by default because much better for continuous batching
 
     # CPU swap space in GiB for KV cache offloading. When the GPU cache is full and a request must be evicted, its KV
     # cache is copied to this pre-allocated pinned CPU buffer instead of being discarded. Default to 0.0 GiB. You can
@@ -1769,17 +1899,65 @@ class ContinuousBatchingConfig:
     # long for almost all use cases.
     cpu_group_timeout: float | None = 300.0
 
+    # Deprecated arguments
+    use_default_compile_configs: bool | None = None
+    max_cached_graphs: int | None = None
+    block_size: int | None = None
+    q_padding_interval_size: int | None = None
+    kv_padding_interval_size: int | None = None
+
     def __post_init__(self):
+        # Convert dicts to CompileConfig objects
+        if isinstance(self.varlen_compile_config, dict):
+            self.varlen_compile_config = CompileConfig(**self.varlen_compile_config)
+        if isinstance(self.decode_compile_config, dict):
+            self.decode_compile_config = CompileConfig(**self.decode_compile_config)
+
         # Only turn off graph mixing support if TP is on
-        if self.disable_nccl_graph_mixing and int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        graph_mixing_supported = os.environ.get("NCCL_GRAPH_MIXING_SUPPORT", "1") == "1"
+        distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
+        if self.disable_nccl_graph_mixing and graph_mixing_supported and distributed:
             logger.warning(
                 "Setting NCCL_GRAPH_MIXING_SUPPORT = 0 because disable_nccl_graph_mixing is True and WORLD_SIZE > 1."
             )
             os.environ.setdefault("NCCL_GRAPH_MIXING_SUPPORT", "0")
 
+        # Warn about deprecated arguments
+        if self.use_default_compile_configs is not None:  # Deprecated in 5.11
+            if self.use_default_compile_configs:
+                level_msg = "setting default_compile_level to 3. Consider using a lower level for faster warmup time."
+                self.default_compile_level = 3
+            else:
+                level_msg = "setting default_compile_level to 0."
+                self.default_compile_level = 0
+            logger.warning(
+                "use_default_compile_configs is deprecated: please use default_compile_level instead. For backwards "
+                f"compatibility, {level_msg}"
+            )
+        if self.max_cached_graphs is not None:  # Deprecated in 5.13
+            logger.warning(
+                "max_cached_graphs is deprecated: maximum number of graph is no longer an issue. Deprecated in 5.13."
+            )
+        if self.block_size is not None:  # Deprecated in 5.17
+            logger.warning(
+                "block_size is deprecated: please use page_size instead. For backwards compatibility, block_size will "
+                "be used as the full attention page size."
+            )
+            self.page_size = self.block_size
+        if self.q_padding_interval_size is not None:  # Deprecated in 5.27
+            logger.warning(
+                "q_padding_interval_size is deprecated and ignored: query tokens are now padded to a power of 2 of at "
+                "least q_padding_lower_bound. It no longer turns on CUDA graphs either: use use_cuda_graph."
+            )
+        if self.kv_padding_interval_size is not None:  # Deprecated in 5.27
+            logger.warning(
+                "kv_padding_interval_size is deprecated and ignored: KV tokens are now padded to a power of 2 of at "
+                "least kv_padding_lower_bound. It no longer turns on CUDA graphs either: use use_cuda_graph."
+            )
+
     @property
     def cuda_graph_booleans(self) -> tuple[bool, bool]:
-        """The cuda graph booleans for the varlen and decode paths."""
+        """The cuda graph booleans for varlen and decode batches."""
         if self.use_cuda_graph is None:
             return False, False
         if isinstance(self.use_cuda_graph, bool):
@@ -1788,5 +1966,5 @@ class ContinuousBatchingConfig:
 
     @property
     def fallback_max_blocks_per_request(self) -> int:
-        """Fallback if no user-hint is given and decode path is available."""
+        """Fallback if no user-hint is given and the block table is available."""
         return 32

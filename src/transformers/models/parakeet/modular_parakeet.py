@@ -34,13 +34,17 @@ from ...utils import (
     can_return_tuple,
     logging,
 )
-from ...utils.generic import maybe_autocast, merge_with_config_defaults
+from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..auto import AutoModel
 from ..fastspeech2_conformer.modeling_fastspeech2_conformer import FastSpeech2ConformerConvolutionModule
 from ..llama.modeling_llama import LlamaAttention, eager_attention_forward
-from .configuration_parakeet import ParakeetCTCConfig, ParakeetEncoderConfig, ParakeetTDTConfig
-from .generation_parakeet import ParakeetTDTDecoderCache, ParakeetTDTGenerationMixin
+from .configuration_parakeet import ParakeetCTCConfig, ParakeetEncoderConfig, ParakeetRNNTConfig, ParakeetTDTConfig
+from .generation_parakeet import (
+    ParakeetRNNTDecoderCache,
+    ParakeetRNNTGenerationMixin,
+    ParakeetTDTGenerationMixin,
+)
 
 
 logger = logging.get_logger(__name__)
@@ -67,51 +71,30 @@ class ParakeetEncoderModelOutput(BaseModelOutputWithPooling):
 
 
 class ParakeetEncoderRelPositionalEncoding(nn.Module):
-    inv_freq: torch.Tensor  # fix linting for `register_buffer`
-
-    def __init__(self, config: ParakeetEncoderConfig, device=None):
+    def __init__(self, config: ParakeetEncoderConfig):
         super().__init__()
         self.max_position_embeddings = config.max_position_embeddings
         self.config = config
-        inv_freq = self.compute_default_relative_positional_parameters(config, device=device)
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        inv_freq = self.compute_default_relative_positional_parameters(config)
+        self.inv_freq = nn.Buffer(inv_freq, persistent=False)
 
     @staticmethod
-    def compute_default_relative_positional_parameters(
-        config: ParakeetEncoderConfig | None = None,
-        device=None,
-    ) -> torch.Tensor:
+    def compute_default_relative_positional_parameters(config: ParakeetEncoderConfig) -> torch.Tensor:
         base = 10000.0
-        inv_freq = 1.0 / (
-            base
-            ** (
-                torch.arange(0, config.hidden_size, 2, dtype=torch.int64).to(device=device, dtype=torch.float)
-                / config.hidden_size
-            )
-        )
+        inv_freq = 1.0 / (base ** (torch.arange(0, config.hidden_size, 2, dtype=torch.float) / config.hidden_size))
         return inv_freq
 
-    @torch.no_grad()
     def forward(self, hidden_states: torch.Tensor):
         seq_length = hidden_states.shape[1]
         position_ids = torch.arange(seq_length - 1, -seq_length, -1, device=hidden_states.device)
-        inv_freq_expanded = (
-            self.inv_freq[None, :, None].float().expand(hidden_states.shape[0], -1, 1).to(hidden_states.device)
-        )
-        position_ids_expanded = position_ids[None, None, :].float()
-
-        device_type = (
-            hidden_states.device.type
-            if isinstance(hidden_states.device.type, str) and hidden_states.device.type != "mps"
-            else "cpu"
-        )
-        with maybe_autocast(device_type=device_type, enabled=False):  # Force float32
-            freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)
-            sin = freqs.sin()
-            cos = freqs.cos()
-            # interleave sin and cos
-            pos_embed = torch.stack([sin, cos], dim=-1)
-            pos_embed = pos_embed.reshape(*pos_embed.shape[:-2], -1)
+        freqs = position_ids[:, None].float() * self.inv_freq.to(device=hidden_states.device, dtype=torch.float)
+        # The attention layers expect a batch dimension on the positional embeddings
+        freqs = freqs.expand(hidden_states.shape[0], -1, -1)
+        sin = freqs.sin()
+        cos = freqs.cos()
+        # interleave sin and cos
+        pos_embed = torch.stack([sin, cos], dim=-1)
+        pos_embed = pos_embed.reshape(*pos_embed.shape[:-2], -1)
 
         return pos_embed.to(dtype=hidden_states.dtype)
 
@@ -185,10 +168,7 @@ class ParakeetEncoderAttention(LlamaAttention):
         matrix_bd = matrix_bd * self.scaling
 
         if attention_mask is not None:
-            # here the original codebase uses -10000.0 rather than float("-inf") and then manual masked fill with 0.0s
-            # see: https://github.com/NVIDIA-NeMo/NeMo/blob/8cfedd7203462cb251a914e700e5605444277561/nemo/collections/asr/parts/submodules/multi_head_attention.py#L320-L340
-            # we rather went for a straight-forward approach with float("-inf")
-            matrix_bd = matrix_bd.masked_fill_(attention_mask.logical_not(), float("-inf"))
+            matrix_bd = matrix_bd.masked_fill_(attention_mask.logical_not(), torch.finfo(matrix_bd.dtype).min)
 
         # will compute matrix_ac - terms (a) and (c) - and add matrix_bd
         attn_output, attn_weights = attention_interface(
@@ -230,7 +210,7 @@ class ParakeetEncoderSubsamplingConv2D(nn.Module):
         self.layers.append(
             nn.Conv2d(1, self.channels, kernel_size=self.kernel_size, stride=self.stride, padding=self.padding)
         )
-        self.layers.append(nn.ReLU())
+        self.layers.append(ACT2FN[config.subsampler_hidden_act])
         for i in range(self.num_layers - 1):
             # depthwise conv
             self.layers.append(
@@ -246,7 +226,7 @@ class ParakeetEncoderSubsamplingConv2D(nn.Module):
             # pointwise conv
             self.layers.append(nn.Conv2d(self.channels, self.channels, kernel_size=1))
             # activation
-            self.layers.append(nn.ReLU())
+            self.layers.append(ACT2FN[config.subsampler_hidden_act])
 
         out_length = config.num_mel_bins // (self.stride**self.num_layers)
         self.linear = nn.Linear(config.subsampling_conv_channels * out_length, config.hidden_size, bias=True)
@@ -353,7 +333,6 @@ class ParakeetPreTrainedModel(PreTrainedModel):
         "attentions": ParakeetEncoderAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         std = getattr(self.config, "initializer_range", 0.02)
@@ -425,7 +404,6 @@ class ParakeetEncoder(ParakeetPreTrainedModel):
     @auto_docstring
     @merge_with_config_defaults
     @capture_outputs
-    @can_return_tuple
     def forward(
         self,
         input_features: torch.Tensor,
@@ -476,7 +454,7 @@ class ParakeetEncoder(ParakeetPreTrainedModel):
         for encoder_layer in self.layers:
             # add LayerDrop (see https://huggingface.co/papers/1909.11556 for description)
             to_drop = False
-            if self.training:
+            if self.training and self.layerdrop > 0.0:
                 dropout_probability = torch.rand([])
                 if dropout_probability < self.layerdrop:  # skip the layer
                     to_drop = True
@@ -495,31 +473,29 @@ class ParakeetEncoder(ParakeetPreTrainedModel):
         )
 
 
+@auto_docstring
 @dataclass
 class ParakeetCTCGenerateOutput(ModelOutput):
-    """
-    Outputs of Parakeet CTC model generation.
-
-    Args:
-        sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
-            The generated sequences. The second dimension (sequence_length) is either equal to `max_length` or shorter
-            if all batches finished early due to the `eos_token_id`.
-        logits (`tuple(torch.FloatTensor)` *optional*, returned when `output_logits=True`):
-            Unprocessed prediction scores of the language modeling head (scores for each vocabulary token before SoftMax)
-            at each generation step. Tuple of `torch.FloatTensor` with up to `max_new_tokens` elements (one element for
-            each generated token), with each tensor of shape `(batch_size, config.vocab_size)`.
-        attentions (`tuple(tuple(torch.FloatTensor))`, *optional*, returned when `output_attentions=True`):
-            Tuple (one element for each generated token) of tuples (one element for each layer of the decoder) of
-            `torch.FloatTensor` of shape `(batch_size, num_heads, generated_length, sequence_length)`.
-        hidden_states (`tuple(tuple(torch.FloatTensor))`, *optional*, returned when `output_hidden_states=True`):
-            Tuple (one element for each generated token) of tuples (one element for each layer of the decoder) of
-            `torch.FloatTensor` of shape `(batch_size, generated_length, hidden_size)`.
+    r"""
+    sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
+        The generated sequences. The second dimension (sequence_length) is either equal to `max_length` or shorter
+        if all batches finished early due to the `eos_token_id`.
+    logits (`tuple(torch.Tensor)` *optional*, returned when `output_logits=True`):
+        Unprocessed prediction scores of the language modeling head (scores for each vocabulary token before SoftMax)
+        at each generation step. Tuple of `torch.Tensor` with up to `max_new_tokens` elements (one element for
+        each generated token), with each tensor of shape `(batch_size, config.vocab_size)`.
+    attentions (`tuple(tuple(torch.Tensor))`, *optional*, returned when `output_attentions=True`):
+        Tuple (one element for each generated token) of tuples (one element for each layer of the decoder) of
+        `torch.Tensor` of shape `(batch_size, num_heads, generated_length, sequence_length)`.
+    hidden_states (`tuple(tuple(torch.Tensor))`, *optional*, returned when `output_hidden_states=True`):
+        Tuple (one element for each generated token) of tuples (one element for each layer of the decoder) of
+        `torch.Tensor` of shape `(batch_size, generated_length, hidden_size)`.
     """
 
     sequences: torch.LongTensor
-    logits: tuple[torch.FloatTensor] | None = None
-    attentions: tuple[tuple[torch.FloatTensor]] | None = None
-    hidden_states: tuple[tuple[torch.FloatTensor]] | None = None
+    logits: tuple[torch.Tensor] | None = None
+    attentions: tuple[tuple[torch.Tensor]] | None = None
+    hidden_states: tuple[tuple[torch.Tensor]] | None = None
 
 
 @dataclass
@@ -535,6 +511,11 @@ class ParakeetGenerateOutput(ParakeetCTCGenerateOutput):
         )
 
 
+class ParakeetEncoderCTCHead(nn.Conv1d):
+    def forward(self, hidden_states: torch.Tensor):
+        return super().forward(hidden_states.transpose(1, 2)).transpose(1, 2)
+
+
 @auto_docstring(
     custom_intro="""
     Parakeet Encoder with a Connectionist Temporal Classification (CTC) head.
@@ -547,7 +528,7 @@ class ParakeetForCTC(ParakeetPreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.encoder = AutoModel.from_config(config.encoder_config)
         # Conv rather than linear to be consistent with NeMO decoding layer
-        self.ctc_head = nn.Conv1d(config.encoder_config.hidden_size, config.vocab_size, kernel_size=1)
+        self.ctc_head = ParakeetEncoderCTCHead(config.encoder_config.hidden_size, config.vocab_size, kernel_size=1)
 
         self.post_init()
 
@@ -589,30 +570,20 @@ class ParakeetForCTC(ParakeetPreTrainedModel, GenerationMixin):
         )
 
         hidden_states = encoder_outputs.last_hidden_state
-        logits = self.ctc_head(hidden_states.transpose(1, 2)).transpose(1, 2)
+        logits = self.ctc_head(hidden_states)
 
         loss = None
         if labels is not None:
             encoder_lengths = encoder_outputs.attention_mask.sum(-1)
-
-            # assuming that padded tokens are filled with pad_token_id when not being attended to
-            labels_mask = labels != self.config.pad_token_id
-            target_lengths = labels_mask.sum(-1)
-            flattened_targets = labels.masked_select(labels_mask)
-
-            # ctc_loss doesn't support fp16
-            log_probs = nn.functional.log_softmax(logits, dim=-1, dtype=torch.float32).transpose(0, 1)
-
-            with torch.backends.cudnn.flags(enabled=False):
-                loss = nn.functional.ctc_loss(
-                    log_probs,
-                    flattened_targets,
-                    encoder_lengths,
-                    target_lengths,
-                    blank=self.config.pad_token_id,
-                    reduction=self.config.ctc_loss_reduction,
-                    zero_infinity=self.config.ctc_zero_infinity,
-                )
+            loss = self.loss_function(
+                logits=logits,
+                labels=labels,
+                logit_lengths=encoder_lengths,
+                blank_token_id=self.config.pad_token_id,
+                reduction=self.config.ctc_loss_reduction,
+                zero_infinity=self.config.ctc_zero_infinity,
+                **kwargs,
+            )
 
         return CausalLMOutput(
             loss=loss,
@@ -682,10 +653,10 @@ class ParakeetForCTC(ParakeetPreTrainedModel, GenerationMixin):
         return sequences
 
 
-class ParakeetTDTDecoder(nn.Module):
-    """LSTM-based prediction network for TDT."""
+class ParakeetRNNTDecoder(nn.Module):
+    """LSTM-based prediction network For RNN-T"""
 
-    def __init__(self, config: ParakeetTDTConfig):
+    def __init__(self, config: ParakeetRNNTConfig):
         super().__init__()
         self.blank_token_id = config.blank_token_id
         self.embedding = nn.Embedding(config.vocab_size, config.decoder_hidden_size)
@@ -700,7 +671,7 @@ class ParakeetTDTDecoder(nn.Module):
     def forward(
         self,
         input_ids: torch.LongTensor,
-        cache: ParakeetTDTDecoderCache | None = None,
+        cache: ParakeetRNNTDecoderCache | None = None,
     ) -> torch.Tensor:
         if cache is not None:
             blank_mask = input_ids[:, -1] == self.blank_token_id
@@ -710,7 +681,7 @@ class ParakeetTDTDecoder(nn.Module):
 
         embeddings = self.embedding(input_ids)
 
-        # Get cached hidden/cell states if available, otherwise initialize with ParakeetTDTDecoderCache
+        # Get cached hidden/cell states if available, otherwise initialize with ParakeetRNNTDecoderCache
         if cache is not None:
             was_initialized = cache.is_initialized
             if not was_initialized:
@@ -730,13 +701,13 @@ class ParakeetTDTDecoder(nn.Module):
         return decoder_output
 
 
-class ParakeetTDTJointNetwork(nn.Module):
-    """Joint network that combines encoder and decoder outputs to predict tokens and durations."""
+class ParakeetRNNTJointNetwork(nn.Module):
+    """Joint network that combines encoder and decoder outputs to predict token logits."""
 
-    def __init__(self, config: ParakeetTDTConfig):
+    def __init__(self, config: ParakeetRNNTConfig):
         super().__init__()
         self.activation = ACT2FN[config.hidden_act]
-        self.head = nn.Linear(config.decoder_hidden_size, config.vocab_size + len(config.durations))
+        self.head = nn.Linear(config.decoder_hidden_size, config.vocab_size)
         self.vocab_size = config.vocab_size
 
     def forward(
@@ -749,41 +720,41 @@ class ParakeetTDTJointNetwork(nn.Module):
 
 
 @dataclass
-class ParakeetTDTOutput(BaseModelOutputWithPooling):
+class ParakeetRNNTOutput(BaseModelOutputWithPooling):
     """
-    Output of the Parakeet TDT forward pass.
+    Output of the Parakeet RNN-T forward pass.
 
     Args:
-        loss (`torch.FloatTensor`, *optional*):
-            TDT loss, returned when `labels` are provided.
-        logits (`torch.FloatTensor`):
-            Joint token and duration logits. Shape is `(batch, T, U+1, vocab+durations)` for training
-            or `(batch, 1, 1, vocab+durations)` for single-step inference.
-        decoder_cache (`ParakeetTDTDecoderCache`, *optional*):
+        loss (`torch.Tensor`, *optional*):
+            RNN-T loss, returned when `labels` are provided.
+        logits (`torch.Tensor`):
+            Joint token logits. Shape is `(batch, T, U+1, vocab)` for training
+            or `(batch, 1, 1, vocab)` for single-step inference.
+        decoder_cache (`ParakeetRNNTDecoderCache`, *optional*):
             Decoder LSTM cache containing hidden state, cell state, and last output.
     """
 
-    loss: torch.FloatTensor | None = None
-    logits: torch.FloatTensor | None = None
-    decoder_cache: ParakeetTDTDecoderCache | None = None
+    loss: torch.Tensor | None = None
+    logits: torch.Tensor | None = None
+    decoder_cache: ParakeetRNNTDecoderCache | None = None
 
 
 @auto_docstring(
     custom_intro="""
-    Parakeet Encoder with a TDT (Token Duration Transducer) head.
+    Parakeet Encoder with an RNN-T (RNN Transducer) head.
     """
 )
-class ParakeetForTDT(ParakeetPreTrainedModel, ParakeetTDTGenerationMixin):
-    config: ParakeetTDTConfig
-    _no_split_modules = ["ParakeetTDTDecoder"]
+class ParakeetForRNNT(ParakeetPreTrainedModel, ParakeetRNNTGenerationMixin):
+    config: ParakeetRNNTConfig
+    _no_split_modules = ["ParakeetRNNTDecoder"]
     _supported_generation_modes = [GenerationMode.GREEDY_SEARCH]
 
-    def __init__(self, config: ParakeetTDTConfig):
+    def __init__(self, config: ParakeetRNNTConfig):
         super().__init__(config)
         self.encoder = AutoModel.from_config(config.encoder_config)
         self.encoder_projector = nn.Linear(config.encoder_config.hidden_size, config.decoder_hidden_size)
-        self.decoder = ParakeetTDTDecoder(config)
-        self.joint = ParakeetTDTJointNetwork(config)
+        self.decoder = ParakeetRNNTDecoder(config)
+        self.joint = ParakeetRNNTJointNetwork(config)
         self.max_symbols_per_step = config.max_symbols_per_step  # used in generation
 
         self.post_init()
@@ -810,23 +781,132 @@ class ParakeetForTDT(ParakeetPreTrainedModel, ParakeetTDTGenerationMixin):
         input_features: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         decoder_input_ids: torch.LongTensor | None = None,
-        decoder_cache: ParakeetTDTDecoderCache | None = None,
+        decoder_cache: ParakeetRNNTDecoderCache | None = None,
         use_decoder_cache: bool | None = None,
-        encoder_outputs: ParakeetEncoderModelOutput | tuple[torch.FloatTensor] | None = None,
+        encoder_outputs: ParakeetEncoderModelOutput | tuple[torch.Tensor] | None = None,
         labels: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> ParakeetTDTOutput:
+    ) -> ParakeetRNNTOutput:
         r"""
         decoder_input_ids (`torch.LongTensor` of shape `(batch_size, 1)`, *optional*):
             Decoder input token ids for single-step inference.
-        decoder_cache (`ParakeetTDTDecoderCache`, *optional*):
+        decoder_cache (`ParakeetRNNTDecoderCache`, *optional*):
             Decoder LSTM cache. When provided and initialized, the cached `decoder_output` is reused
             (e.g. during blank-skipping) instead of running the decoder. When `input_ids` is provided,
             the decoder runs and the cache is updated in-place.
         use_decoder_cache (`bool`, *optional*):
             Whether to use a decoder cache. When `True` and `decoder_cache` is `None`, a new cache
             is created automatically during the forward pass.
-        encoder_outputs (`tuple(torch.FloatTensor)`, *optional*):
+        encoder_outputs (`tuple(torch.Tensor)`, *optional*):
+            Pre-computed encoder outputs (last_hidden_state, pooler_output, hidden_states, attentions, attention_mask).
+            Can be a tuple or `ParakeetEncoderModelOutput`.
+
+        Example:
+
+        ```python
+        >>> from transformers import AutoProcessor, ParakeetForRNNT
+        >>> from datasets import load_dataset, Audio
+
+        >>> model_id = "nvidia/parakeet-rnnt-0.6b"
+        >>> processor = AutoProcessor.from_pretrained(model_id)
+        >>> model = ParakeetForRNNT.from_pretrained(model_id)
+
+        >>> ds = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
+        >>> ds = ds.cast_column("audio", Audio(sampling_rate=processor.feature_extractor.sampling_rate))
+
+        >>> inputs = processor(ds[0]["audio"]["array"])
+        >>> outputs = model(**inputs)
+        ```
+        """
+        if encoder_outputs is None:
+            encoder_outputs = self.get_audio_features(
+                input_features=input_features,
+                attention_mask=attention_mask,
+                **kwargs,
+            )
+
+        if use_decoder_cache and decoder_cache is None:
+            decoder_cache = ParakeetRNNTDecoderCache(self.config)
+
+        decoder_hidden_states = self.decoder(decoder_input_ids, cache=decoder_cache)
+        logits = self.joint(
+            encoder_hidden_states=encoder_outputs.pooler_output[:, :, None, :],
+            decoder_hidden_states=decoder_hidden_states[:, None, :, :],
+        ).squeeze(2)
+
+        loss = None
+        if labels is not None:
+            logit_lengths = encoder_outputs.attention_mask.sum(-1)
+            loss = self.loss_function(
+                logits=logits[:, : int(logit_lengths.max())],
+                labels=labels,
+                logit_lengths=logit_lengths,
+                label_lengths=(labels != self.config.blank_token_id).sum(-1),
+                blank_token_id=self.config.blank_token_id,
+                **kwargs,
+            )
+
+        return ParakeetRNNTOutput(
+            loss=loss,
+            logits=logits,
+            last_hidden_state=encoder_outputs.last_hidden_state,
+            pooler_output=encoder_outputs.pooler_output,
+            hidden_states=encoder_outputs.hidden_states,
+            attentions=encoder_outputs.attentions,
+            decoder_cache=decoder_cache,
+        )
+
+
+class ParakeetTDTJointNetwork(ParakeetRNNTJointNetwork):
+    """Extends the RNN-T joint network with a duration head.
+
+    The only difference from [`ParakeetRNNTJointNetwork`] is the output width of `head`: it grows from
+    `vocab_size` to `vocab_size + len(durations)` so the network jointly predicts tokens and durations.
+    """
+
+    def __init__(self, config: ParakeetTDTConfig):
+        super().__init__(config)
+        self.head = nn.Linear(config.decoder_hidden_size, config.vocab_size + len(config.durations))
+
+
+@auto_docstring(
+    custom_intro="""
+    Parakeet Encoder with a TDT (Token Duration Transducer) head.
+    """
+)
+class ParakeetForTDT(ParakeetTDTGenerationMixin, ParakeetForRNNT):
+    config: ParakeetTDTConfig
+
+    def __init__(self, config: ParakeetTDTConfig):
+        super().__init__(config)
+        self.joint = ParakeetTDTJointNetwork(config)
+
+        self.post_init()
+
+    @auto_docstring
+    @can_return_tuple
+    def forward(
+        self,
+        input_features: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        decoder_input_ids: torch.LongTensor | None = None,
+        decoder_cache: ParakeetRNNTDecoderCache | None = None,
+        use_decoder_cache: bool | None = None,
+        encoder_outputs: ParakeetEncoderModelOutput | tuple[torch.Tensor] | None = None,
+        labels: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> ParakeetRNNTOutput:
+        r"""
+        decoder_input_ids (`torch.LongTensor` of shape `(batch_size, 1)`, *optional*):
+            Decoder input token ids for single-step inference.
+        decoder_cache (`ParakeetRNNTDecoderCache`, *optional*):
+            Decoder LSTM cache. When provided and initialized, the cached `decoder_output` is reused
+            (e.g. during blank-skipping) instead of running the decoder. When `input_ids` is provided,
+            the decoder runs and the cache is updated in-place.
+        use_decoder_cache (`bool`, *optional*):
+            Whether to use a decoder cache. When `True` and `decoder_cache` is `None`, a new cache
+            is created automatically during the forward pass.
+        encoder_outputs (`tuple(torch.Tensor)`, *optional*):
             Pre-computed encoder outputs (last_hidden_state, pooler_output, hidden_states, attentions, attention_mask).
             Can be a tuple or `ParakeetEncoderModelOutput`.
 
@@ -855,7 +935,7 @@ class ParakeetForTDT(ParakeetPreTrainedModel, ParakeetTDTGenerationMixin):
             )
 
         if use_decoder_cache and decoder_cache is None:
-            decoder_cache = ParakeetTDTDecoderCache(self.config)
+            decoder_cache = ParakeetRNNTDecoderCache(self.config)
 
         decoder_hidden_states = self.decoder(decoder_input_ids, cache=decoder_cache)
         logits = self.joint(
@@ -873,9 +953,10 @@ class ParakeetForTDT(ParakeetPreTrainedModel, ParakeetTDTGenerationMixin):
                 label_lengths=(labels != self.config.pad_token_id).sum(-1),
                 blank_token_id=self.config.blank_token_id,
                 durations=self.config.durations,
+                **kwargs,
             )
 
-        return ParakeetTDTOutput(
+        return ParakeetRNNTOutput(
             loss=loss,
             logits=logits,
             last_hidden_state=encoder_outputs.last_hidden_state,
@@ -886,4 +967,4 @@ class ParakeetForTDT(ParakeetPreTrainedModel, ParakeetTDTGenerationMixin):
         )
 
 
-__all__ = ["ParakeetForCTC", "ParakeetForTDT", "ParakeetEncoder", "ParakeetPreTrainedModel"]
+__all__ = ["ParakeetForCTC", "ParakeetForRNNT", "ParakeetForTDT", "ParakeetEncoder", "ParakeetPreTrainedModel"]

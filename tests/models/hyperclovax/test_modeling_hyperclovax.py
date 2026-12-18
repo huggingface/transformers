@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -45,7 +46,7 @@ class HyperCLOVAXModelTester(CausalLMModelTester):
 
 
 @require_torch
-class HyperCLOVAXModelTest(CausalLMModelTest, unittest.TestCase):
+class HyperCLOVAXModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = HyperCLOVAXModelTester
 
     # Same as Granite — avoids edge cases with the causal_mask buffer during CPU offload
@@ -125,7 +126,7 @@ class HyperCLOVAXIntegrationTest(unittest.TestCase):
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
 
         inputs = tokenizer(self.input_text, return_tensors="pt", padding=True).to(torch_device)
-        output = model.generate(**inputs, max_new_tokens=20, do_sample=False)
+        output = model.generate(**inputs, max_new_tokens=20, do_sample=False, tokenizer=tokenizer)
         output_text = tokenizer.batch_decode(output, skip_special_tokens=False)
 
         self.assertEqual(output_text, EXPECTED_TEXTS)

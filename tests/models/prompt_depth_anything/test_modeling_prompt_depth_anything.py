@@ -21,9 +21,11 @@ from transformers import Dinov2Config, PromptDepthAnythingConfig
 from transformers.file_utils import is_torch_available, is_vision_available
 from transformers.testing_utils import require_torch, require_vision, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -130,7 +132,7 @@ class PromptDepthAnythingModelTester:
 
 
 @require_torch
-class PromptDepthAnythingModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PromptDepthAnythingModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as Prompt Depth Anything does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -216,15 +218,13 @@ class PromptDepthAnythingModelTest(ModelTesterMixin, PipelineTesterMixin, unitte
 
 
 def prepare_img():
-    url = "https://raw.githubusercontent.com/DepthAnything/PromptDA/main/assets/example_images/image.jpg"
+    url = "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/promptda_image.jpg"
     image = Image.open(requests.get(url, stream=True).raw)
     return image
 
 
 def prepare_prompt_depth():
-    prompt_depth_url = (
-        "https://raw.githubusercontent.com/DepthAnything/PromptDA/main/assets/example_images/arkit_depth.png"
-    )
+    prompt_depth_url = "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/promptda_arkit_depth.png"
     prompt_depth = Image.open(requests.get(prompt_depth_url, stream=True).raw)
     return prompt_depth
 
@@ -250,10 +250,10 @@ class PromptDepthAnythingModelIntegrationTest(unittest.TestCase):
         self.assertEqual(predicted_depth.shape, expected_shape)
 
         expected_slice = torch.tensor(
-            [[0.5029, 0.5120, 0.5176], [0.4998, 0.5147, 0.5197], [0.4973, 0.5201, 0.5241]]
+            [[0.4406, 0.4475, 0.4476], [0.4434, 0.4506, 0.4535], [0.4449, 0.4486, 0.4513]]
         ).to(torch_device)
 
-        self.assertTrue(torch.allclose(predicted_depth[0, :3, :3], expected_slice, atol=1e-3))
+        torch.testing.assert_close(predicted_depth[0, :3, :3], expected_slice, atol=1e-3, rtol=1e-5)
 
     def test_inference(self):
         image_processor = AutoImageProcessor.from_pretrained("depth-anything/prompt-depth-anything-vits-hf")
@@ -273,7 +273,7 @@ class PromptDepthAnythingModelIntegrationTest(unittest.TestCase):
         self.assertEqual(predicted_depth.shape, expected_shape)
 
         expected_slice = torch.tensor(
-            [[3.0100, 3.0016, 3.0219], [3.0046, 3.0137, 3.0275], [3.0083, 3.0191, 3.0292]]
+            [[4.3877, 4.4003, 4.4418], [4.3823, 4.4161, 4.4529], [4.407, 4.4338, 4.4586]]
         ).to(torch_device)
 
-        self.assertTrue(torch.allclose(predicted_depth[0, :3, :3], expected_slice, atol=1e-3))
+        torch.testing.assert_close(predicted_depth[0, :3, :3], expected_slice, atol=1e-3, rtol=1e-5)

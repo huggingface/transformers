@@ -175,7 +175,7 @@ class RoCBertTokenizer(PreTrainedTokenizer):
         text_target: TextInput | list[TextInput] | None = None,
         add_special_tokens: bool = True,
         padding: bool | str | PaddingStrategy = False,
-        truncation: bool | str | TruncationStrategy = None,
+        truncation: bool | str | TruncationStrategy | None = None,
         max_length: int | None = None,
         max_target_length: int | None = None,
         stride: int = 0,
@@ -299,7 +299,7 @@ class RoCBertTokenizer(PreTrainedTokenizer):
         text_pair: TextInput | PreTokenizedInput | EncodedInput | None = None,
         add_special_tokens: bool = True,
         padding: bool | str | PaddingStrategy = False,
-        truncation: bool | str | TruncationStrategy = None,
+        truncation: bool | str | TruncationStrategy | None = None,
         max_length: int | None = None,
         stride: int = 0,
         is_split_into_words: bool = False,
@@ -356,7 +356,7 @@ class RoCBertTokenizer(PreTrainedTokenizer):
         | list[EncodedInputPair],
         add_special_tokens: bool = True,
         padding: bool | str | PaddingStrategy = False,
-        truncation: bool | str | TruncationStrategy = None,
+        truncation: bool | str | TruncationStrategy | None = None,
         max_length: int | None = None,
         stride: int = 0,
         is_split_into_words: bool = False,
@@ -535,7 +535,7 @@ class RoCBertTokenizer(PreTrainedTokenizer):
         pair_pronunciation_ids: list[int] | None = None,
         add_special_tokens: bool = True,
         padding: bool | str | PaddingStrategy = False,
-        truncation: bool | str | TruncationStrategy = None,
+        truncation: bool | str | TruncationStrategy | None = None,
         max_length: int | None = None,
         stride: int = 0,
         pad_to_multiple_of: int | None = None,
@@ -647,7 +647,7 @@ class RoCBertTokenizer(PreTrainedTokenizer):
                 stride=stride,
             )
 
-        if return_overflowing_tokens and not return_tensors and overflowing_tokens:
+        if return_overflowing_tokens and not return_tensors:
             encoded_inputs["overflowing_tokens"] = overflowing_tokens
             encoded_inputs["num_truncated_tokens"] = total_len - max_length if max_length else 0
 

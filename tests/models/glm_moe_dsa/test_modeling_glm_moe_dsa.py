@@ -13,20 +13,20 @@
 # limitations under the License.
 """Testing suite for the PyTorch GlmMoeDsa model."""
 
+import os
 import unittest
 
 import torch
-from parameterized import parameterized
 
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
-    Cache,
     FineGrainedFP8Config,
     GlmMoeDsaConfig,
     is_torch_available,
     set_seed,
 )
+from transformers.distributed import DistributedConfig
 from transformers.testing_utils import (
     require_torch,
     require_torch_accelerator,
@@ -34,9 +34,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-)
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -44,58 +42,32 @@ if is_torch_available():
 
 
 class GlmMoeDsaModelTester(CausalLMModelTester):
-    if is_torch_available():
-        base_model_class = GlmMoeDsaModel
-        causal_lm_class = GlmMoeDsaForCausalLM
+    base_model_class = GlmMoeDsaModel
+    causal_lm_class = GlmMoeDsaForCausalLM
 
-    def __init__(
-        self,
-        parent,
-        n_routed_experts=8,
-        kv_lora_rank=32,
-        q_lora_rank=16,
-        qk_nope_head_dim=64,
-        qk_rope_head_dim=64,
-        v_head_dim=128,
-        num_hidden_layers=2,
-        mlp_layer_types=["sparse", "dense"],
-    ):
-        super().__init__(parent=parent, num_hidden_layers=num_hidden_layers)
-        self.n_routed_experts = n_routed_experts
-        self.kv_lora_rank = kv_lora_rank
-        self.q_lora_rank = q_lora_rank
-        self.qk_nope_head_dim = qk_nope_head_dim
-        self.qk_rope_head_dim = qk_rope_head_dim
-        self.v_head_dim = v_head_dim
-        self.mlp_layer_types = mlp_layer_types
+    small_config_overrides = {
+        "n_routed_experts": 8,
+        "kv_lora_rank": 32,
+        "q_lora_rank": 16,
+        "qk_nope_head_dim": 64,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 128,
+        "mlp_layer_types": ["sparse", "dense"],
+        "index_topk": 8,
+        "num_hidden_layers": 2,
+    }
 
 
 @require_torch
-class GlmMoeDsaModelTest(CausalLMModelTest, unittest.TestCase):
+class GlmMoeDsaModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = GlmMoeDsaModelTester
     test_all_params_have_gradient = False
+    is_compression_based = True
     model_split_percents = [0.5, 0.7, 0.8]
 
     @unittest.skip("Float8 quantization + TP numerical noise exceeds match threshold")
     def test_tp_generation_quantized(self):
         pass
-
-    def _check_past_key_values_for_generate(self, batch_size, past_key_values, seq_length, config):
-        """Needs to be overridden as GLM-4.7-Flash has special MLA cache format (though we don't really use the MLA)"""
-        self.assertIsInstance(past_key_values, Cache)
-
-        # (batch, head, seq_length, head_features)
-        expected_common_shape = (
-            batch_size,
-            getattr(config, "num_key_value_heads", config.num_attention_heads),
-            seq_length,
-        )
-        expected_key_shape = expected_common_shape + (config.qk_nope_head_dim + config.qk_rope_head_dim,)
-        expected_value_shape = expected_common_shape + (config.v_head_dim,)
-
-        for layer in past_key_values.layers:
-            self.assertEqual(layer.keys.shape, expected_key_shape)
-            self.assertEqual(layer.values.shape, expected_value_shape)
 
     def test_default_mlp_layer_types(self):
         config = GlmMoeDsaConfig(num_hidden_layers=8)
@@ -110,66 +82,10 @@ class GlmMoeDsaModelTest(CausalLMModelTest, unittest.TestCase):
             ["full", "full", "full", "shared", "shared", "shared", "full", "shared"],
         )
 
-    @parameterized.expand(TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION)
-    @unittest.skip("Won't fix: Blip2 + T5 backbone needs custom input preparation for this test")
-    def test_eager_matches_sdpa_inference(self, *args):
-        pass
-
-    @unittest.skip("Not sure MoE can pass this + indexer outputs are not deterministic wrt padding")
-    def test_left_padding_compatibility(
-        self,
-    ):
-        pass
-
-    @unittest.skip("Not sure MoE can pass this + indexer outputs are not deterministic wrt padding")
-    def test_sdpa_padding_matches_padding_free_with_position_ids(
-        self,
-    ):
-        pass
-
     @unittest.skip("Not sure MoE can pass this + indexer outputs are not deterministic wrt padding")
     def test_training_overfit(
         self,
     ):
-        pass
-
-    @require_torch_accelerator
-    @slow
-    def test_flash_attn_2_inference_equivalence_right_padding(self):
-        self.skipTest(reason="Qwen2Moe flash attention does not support right padding")
-
-    @unittest.skip("DSA indexer mask shape mismatch with assisted decoding")
-    @parameterized.expand([("random",), ("same",)])
-    def test_assisted_decoding_matches_greedy_search(self, assistant_type):
-        pass
-
-    @unittest.skip("DSA indexer mask shape mismatch with assisted decoding")
-    def test_assisted_decoding_sample(self):
-        pass
-
-    @unittest.skip("DSA indexer mask shape mismatch with static cache")
-    def test_generate_from_inputs_embeds_with_static_cache(self):
-        pass
-
-    @unittest.skip("DSA indexer mask shape mismatch with compiled forward")
-    def test_generate_compile_model_forward_fullgraph(self):
-        pass
-
-    @unittest.skip("DSA indexer mask shape mismatch with compilation")
-    def test_generate_compilation_all_outputs(self):
-        pass
-
-    @unittest.skip("DSA indexer mask shape mismatch with static cache")
-    def test_generate_with_static_cache(self):
-        pass
-
-    @unittest.skip("GLM-MoE-DSA uses qk_rope_head_dim; generic rope scaling tests assume config.head_dim")
-    def test_model_rope_scaling_frequencies(self):
-        pass
-
-    @parameterized.expand([("linear",), ("dynamic",), ("yarn",)])
-    @unittest.skip("GLM-MoE-DSA uses qk_rope_head_dim; generic rope scaling tests assume config.head_dim")
-    def test_model_rope_scaling_from_config(self, scaling_type):
         pass
 
 
@@ -185,7 +101,7 @@ class GlmMoeDsaIntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(
             modules_to_not_convert=[
                 "model.layers.*.mlp.gate$",
-                "model.layers.*.self_attn.indexer.weights_proj$",
+                "model.layers.*.self_attn.indexer.selector.weights_proj$",
                 "lm_head",
             ],
             weight_block_size=(128, 128),
@@ -195,7 +111,7 @@ class GlmMoeDsaIntegrationTest(unittest.TestCase):
         model = AutoModelForCausalLM.from_pretrained(
             model_id,
             quantization_config=quantization_config,
-            tp_plan="auto",
+            distributed_config=DistributedConfig(tp_size=int(os.environ["WORLD_SIZE"])),
             attn_implementation="eager",
         )
 
@@ -208,8 +124,8 @@ class GlmMoeDsaIntegrationTest(unittest.TestCase):
                 max_new_tokens=16,
             )
 
-        output = tokenizer.decode(outputs, skip_special_tokens=False)
-        self.assertqual(
+        output = tokenizer.batch_decode(outputs, skip_special_tokens=False)
+        self.assertEqual(
             output,
             [
                 "<|endoftext|><|endoftext|><|endoftext|>Hi, introduce yourself!\nI'm a 18 years old boy from Italy and I'm a student",

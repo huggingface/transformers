@@ -8,7 +8,7 @@ http://www.apache.org/licenses/LICENSE-2.0
 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
 an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
 
-⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be
+⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be
 rendered properly in your Markdown viewer.
 
 -->
@@ -19,16 +19,17 @@ All attention implementations perform the same computation. Every token is compa
 
 The [`AttentionInterface`] provides optimized attention implementations. It decouples the attention implementation from the model implementation to simplify experimentation with different functions. Add new backends easily with this consistent interface.
 
-| attention backend | description |
-|---|---|
-| `"flash_attention_3"` | improves FlashAttention-2 by also overlapping operations and fusing forward and backward passes more tightly |
-| `"flash_attention_2"` | tiles computations into smaller blocks and uses fast on-chip memory |
-| `"flex_attention"` | framework for specifying custom attention patterns (sparse, block-local, sliding window) without writing low-level kernels by hand |
-| `"sdpa"` | built-in PyTorch implementation of [scaled dot product attention](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html) |
-| <code>"paged&#124;flash_attention_3"</code> | Paged version of FlashAttention-3 |
-| <code>"paged&#124;flash_attention_2"</code> | Paged version of FlashAttention-2 |
-| <code>"paged&#124;sdpa"</code> | Paged version of SDPA |
-| <code>"paged&#124;eager"</code> | Paged version of eager |
+<table>
+<tr><th>Attention backend</th><th>Description</th></tr>
+<tr><td><code>"flash_attention_3"</code></td><td>improves FlashAttention-2 by also overlapping operations and fusing forward and backward passes more tightly</td></tr>
+<tr><td><code>"flash_attention_2"</code></td><td>tiles computations into smaller blocks and uses fast on-chip memory</td></tr>
+<tr><td><code>"flex_attention"</code></td><td>framework for specifying custom attention patterns (sparse, block-local, sliding window) without writing low-level kernels by hand</td></tr>
+<tr><td><code>"sdpa"</code></td><td>built-in PyTorch implementation of <a href="https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html">scaled dot product attention</a></td></tr>
+<tr><td><code>"paged&#124;flash_attention_3"</code></td><td>Paged version of FlashAttention-3</td></tr>
+<tr><td><code>"paged&#124;flash_attention_2"</code></td><td>Paged version of FlashAttention-2</td></tr>
+<tr><td><code>"paged&#124;sdpa"</code></td><td>Paged version of SDPA</td></tr>
+<tr><td><code>"paged&#124;eager"</code></td><td>Paged version of eager</td></tr>
+</table>
 
 ## Set an attention backend
 
@@ -53,7 +54,7 @@ model.set_attn_implementation("sdpa")
 
 Download and load compiled compute kernels directly from the [Hub](https://huggingface.co/models?other=kernels) at runtime with the [Kernels](https://huggingface.co/docs/kernels/index) library. This avoids packaging issues from mismatched PyTorch or CUDA versions.
 
-Kernels automatically register to [`AttentionInterface`] upon detection. You don't need to install the FlashAttention package explicitly.
+Kernels automatically register to [`AttentionInterface`] upon detection. You don't need to install the FlashAttention package explicitly. Requesting FlashAttention by name also falls back to the Hub kernel, see [FlashAttention fallback](./kernel_doc/loading_kernels#flashattention-fallback).
 
 ```py
 import torch
@@ -125,6 +126,49 @@ model = AutoModelForImageTextToText.from_pretrained(
     "facebook/chameleon-7b", attn_implementation={"": "eager"}
 )
 ```
+
+## Multi-head latent attention
+
+Models with multi-head latent attention (MLA), like [DeepSeek-V3](./model_doc/deepseek_v3), cache one compressed latent per token instead of full keys and values. By default, each layer expands the cached latents back into keys and values with its `kv_b_proj` projection at every step. With FlashAttention-3 or FlashAttention-4, Transformers can instead attend to the latents directly and skip the expansion. This saves the most when each step reads a lot of cached tokens, like decoding a large batch of long sequences. Small batches see little difference.
+
+To get the full speedup, load the model in half precision with the FlashAttention version that matches your GPU, and run inference.
+
+```py
+import torch
+from transformers import AutoModelForCausalLM
+
+model = AutoModelForCausalLM.from_pretrained(
+    "deepseek-ai/DeepSeek-V2-Lite",
+    dtype=torch.bfloat16,
+    attn_implementation="flash_attention_4",  # flash_attention_3 on Hopper GPUs
+    device_map="cuda",
+)
+```
+
+Transformers chooses between the latents and the expansion for each layer and each forward pass. Both paths compute the same attention, so this is purely about performance. This performance-optimized path is only used under these conditions:
+
+- gradients are disabled (the default in [`~GenerationMixin.generate`], otherwise use `torch.no_grad()` or `torch.inference_mode()`)
+- the `kv_b_proj` layer is a plain linear layer with fp16 or bf16 weights (quantized layers are not supported for now)
+- using the latents directly saves compute for this forward pass (see [`_latents_can_save_flops`](https://github.com/huggingface/transformers/blob/main/src/transformers/integrations/latent_attention.py))
+- the attention backend is a FlashAttention build that accepts the `qv` argument
+- the attention backend, the GPU and the model's dimensions match a row of the table below:
+
+| Backend | GPU | `qk_rope_head_dim` | `kv_lora_rank` | `num_attention_heads` |
+|:--|:--|:--|:--|:--|
+| `flash_attention_3` | Hopper (compute capability 9.x), e.g. H100 | up to 64 | 256 to 512 | any |
+| `flash_attention_4` | Blackwell (compute capability 10.x or 11.x), e.g. B200 | 64 | 512 | divides 128 |
+
+Layers with DeepSeek Sparse Attention, like in [DeepSeek-V3.2](./model_doc/deepseek_v32), always expand the latents for now.
+
+### Value head padding
+
+MLA models use a smaller head dimension for the values than for the queries and keys, for example 128 and 192 in DeepSeek-V3. Some FlashAttention versions require them to match, so Transformers pads the values with zeros and crops the output, which wastes compute and memory. The table below shows which head dimensions run without padding. On other GPUs, the values are always padded. When a layer attends to the latents ([see above](#multi-head-latent-attention)), no padding is needed.
+
+| Backend | GPU | Head dimensions without padding |
+|:--|:--|:--|
+| `flash_attention_2` | all | none, the values are always padded to the query head dimension |
+| `flash_attention_3` | Hopper (compute capability 9.x) | any query head dimension up to 64, or 128 < query head dimension ≤ 192 and 96 < value head dimension ≤ 128 |
+| `flash_attention_4` | Blackwell (compute capability 10.x or 11.x) | all, except a query head dimension of 256 or 512 |
 
 ## Create a new attention function
 
@@ -249,14 +293,14 @@ attention_mask = create_causal_mask(
     config=self.config,
     inputs_embeds=inputs_embeds,
     attention_mask=attention_mask,
-    past_key_values=past_key_values,
+    cache=cache,
 )
 ```
 
 </hfoption>
 <hfoption id="encoder self-attention">
 
-Call [`create_bidirectional_mask`] for encoder self-attention. Drop `past_key_values` because encoders don't cache.
+Call [`create_bidirectional_mask`] for encoder self-attention. Drop `cache` because encoders don't cache.
 
 ```py
 from transformers.masking_utils import create_bidirectional_mask
@@ -297,7 +341,7 @@ mask_kwargs = {
     "config": self.config,
     "inputs_embeds": inputs_embeds,
     "attention_mask": attention_mask,
-    "past_key_values": past_key_values,
+    "cache": cache,
     "position_ids": position_ids,
     "or_mask_function": lambda *args: torch.tensor(True, dtype=torch.bool),
 }
@@ -306,6 +350,60 @@ attention_mask = create_causal_mask(**mask_kwargs)
 ```
 
 During generation, [`~GenerationMixin.generate`] builds masks through [`create_masks_for_generate`], which dispatches to the right `create_*_mask` based on the model config. Override it on a model class to plug in a custom masking strategy for generation.
+
+## Pass a custom 4D attention mask
+
+Pass your own 4D mask when you need an attention pattern the `create_*_mask` functions can't express. A 4D mask has the shape `(batch_size, 1, query_length, kv_length)`, where `1` broadcasts the same mask across every attention head. Transformers detects and uses the mask as-is, skipping `create_*_mask`.
+
+A 4D mask uses one of two value conventions.
+
+| dtype | attend | mask out |
+|---|---|---|
+| boolean | `True` | `False` |
+| float | `0.0` | `-inf` |
+
+The float convention adds the mask to the attention scores before the softmax. A score plus `0.0` stays unchanged, so the position contributes. A score plus `-inf` drops to zero after the softmax, so the position is excluded.
+
+> [!IMPORTANT]
+> The accepted convention depends on the attention backend. `sdpa` takes a boolean or a float mask. `eager` adds the mask to the scores, so it takes a float mask only. `flash_attention_2` and `flex_attention` consume their own formats (a 2D padding mask and a [BlockMask](https://docs.pytorch.org/docs/stable/nn.attention.flex_attention.html#torch.nn.attention.flex_attention.BlockMask)) and don't accept a raw 4D mask.
+
+A common mistake is to reuse the `1`/`0` convention of a 2D padding mask in a float 4D mask. Because the mask is added to the scores, `0.0` keeps a position and `1.0` only adds a small bias.
+
+The example below contrasts a wrong mask with a correct one. Both start from the same `1`/`0` causal pattern.
+
+```py
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model = AutoModelForCausalLM.from_pretrained("TinyLlama/TinyLlama-1.1B-Chat-v1.0", attn_implementation="sdpa")
+tokenizer = AutoTokenizer.from_pretrained("TinyLlama/TinyLlama-1.1B-Chat-v1.0")
+
+input_ids = tokenizer("my favorite condiment on a", return_tensors="pt").input_ids
+seq_len = input_ids.shape[1]
+
+# 1 attends, 0 masks
+causal = torch.tril(torch.ones(seq_len, seq_len))
+
+# wrong: 1.0/0.0 floats are added to the scores, so 0.0 keeps a token and 1.0 barely changes it
+wrong_mask = causal[None, None]
+
+# correct: 0.0 attends, -inf masks
+correct_mask = torch.where(causal.bool(), 0.0, float("-inf"))[None, None]
+```
+
+The wrong mask keeps every position because `0.0` is the value that masks, so it never excludes anything.
+
+```text
+        wrong_mask                          correct_mask
+   (1 attends, 0 masks)              (0 attends, -inf masks)
+
+      k0 k1 k2 k3 k4                     k0   k1   k2   k3   k4
+   q0  1  0  0  0  0                  q0  0  -inf -inf -inf -inf
+   q1  1  1  0  0  0                  q1  0   0   -inf -inf -inf
+   q2  1  1  1  0  0                  q2  0   0    0   -inf -inf
+   q3  1  1  1  1  0                  q3  0   0    0    0   -inf
+   q4  1  1  1  1  1                  q4  0   0    0    0    0
+```
 
 ## Bidirectional attention
 
