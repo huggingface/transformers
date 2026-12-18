@@ -1536,6 +1536,13 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
                         m.gradient_checkpointing, f"Module {n} does not have gradient_checkpointing set to False"
                     )
 
+            model.activation_checkpointing_enable()
+            num_hooks = len(getattr(model, "_require_grads_hooks", []))
+            model.activation_checkpointing_enable()
+            self.assertEqual(len(getattr(model, "_require_grads_hooks", [])), num_hooks)
+            model.activation_checkpointing_disable()
+            self.assertFalse(getattr(model, "_require_grads_hooks", None))
+
     def test_peft_gradient_checkpointing_enable_disable(self):
         config = self.model_tester.get_config()
 

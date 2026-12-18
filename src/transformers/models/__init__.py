@@ -597,6 +597,7 @@ if TYPE_CHECKING:
     from .yoso import *
     from .youtu import *
     from .yue2_acoustic_tokenizer import *
+    from .zac import *
     from .zamba import *
     from .zamba2 import *
     from .zaya import *
