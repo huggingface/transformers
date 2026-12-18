@@ -341,7 +341,9 @@ class HeterogeneousConfigMixin:
         """
         layer_indices_by_value = defaultdict(list)
         for layer_idx, layer_config in enumerate(self.per_layer_config):
-            layer_indices_by_value[getattr(layer_config, attribute, None)].append(layer_idx)
+            layer_value = getattr(layer_config, attribute, None)
+            if layer_value is not None:
+                layer_indices_by_value[layer_value].append(layer_idx)
         return layer_indices_by_value
 
     @property
