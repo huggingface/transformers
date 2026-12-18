@@ -23,6 +23,7 @@ from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...unittest_compat import UnittestCompatMixin
@@ -148,29 +149,54 @@ class BartLSModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
 
 @require_torch
 @slow
-class BartLSIntegrationTest(unittest.TestCase):
-    def test_original_checkpoint(self):
+class BartLSIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
+    def _load_checkpoint(self, checkpoint, sha256):
         from transformers.models.bart_ls.convert_bart_ls_original_checkpoint_to_pytorch import convert_checkpoint
 
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for filename, digest in (
-                ("model_100k.pt", "be27c1fa89db42bab92cf7eac9290007390ce43461c0aa6656a6045ba97eee32"),
-                ("dict.txt", "2544eec25e66721553449621e495ca8246c59bfc4fb3d8d3ea607e6587d5d733"),
-            ):
-                torch.hub.download_url_to_file(
-                    f"https://dl.fbaipublicfiles.com/lsbart/{filename}", str(root / filename), hash_prefix=digest
-                )
-            convert_checkpoint(root / "model_100k.pt", root / "dict.txt", root / "converted")
-            tokenizer = AutoTokenizer.from_pretrained(root / "converted")
-            model = AutoModelForSeq2SeqLM.from_pretrained(root / "converted", attn_implementation="eager").eval()
-            self.assertEqual(tokenizer.encode("<sentinel_340>", add_special_tokens=False), [50605])
-            # Span two encoder blocks and leave the last one partially filled.
-            inputs = tokenizer("The quick brown fox jumps over the lazy dog. " * 109, return_tensors="pt")
-            self.assertEqual(inputs.input_ids.shape[-1], 1093)
-            with torch.no_grad():
-                logits = model(**inputs, decoder_input_ids=torch.tensor([[2, 0, 133, 42]])).logits
-            # Reference computed with Meta's block_noglobal and pooling attention on the fairseq weights.
-            expected = torch.tensor([13.2646, -2.3310, 3.9373, -2.2790, 9.7291])
-            torch.testing.assert_close(logits[0, 0, :5], expected, atol=1e-3, rtol=1e-4)
-            self.assertEqual(logits.argmax(-1).tolist(), [[50265, 50265, 2119, 1842]])
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for filename, digest in (
+            (checkpoint, sha256),
+            ("dict.txt", "2544eec25e66721553449621e495ca8246c59bfc4fb3d8d3ea607e6587d5d733"),
+        ):
+            torch.hub.download_url_to_file(
+                f"https://dl.fbaipublicfiles.com/lsbart/{filename}", str(root / filename), hash_prefix=digest
+            )
+        convert_checkpoint(root / checkpoint, root / "dict.txt", root / "converted")
+        tokenizer = AutoTokenizer.from_pretrained(root / "converted")
+        model = AutoModelForSeq2SeqLM.from_pretrained(root / "converted", attn_implementation="eager").eval()
+        return tokenizer, model
+
+    def test_original_checkpoint(self):
+        tokenizer, model = self._load_checkpoint(
+            "model_100k.pt", "be27c1fa89db42bab92cf7eac9290007390ce43461c0aa6656a6045ba97eee32"
+        )
+        self.assertEqual(tokenizer.encode("<sentinel_340>", add_special_tokens=False), [50605])
+        # Span two encoder blocks and leave the last one partially filled.
+        inputs = tokenizer("The quick brown fox jumps over the lazy dog. " * 109, return_tensors="pt")
+        self.assertEqual(inputs.input_ids.shape[-1], 1093)
+        logits = model(**inputs, decoder_input_ids=torch.tensor([[2, 0, 133, 42]])).logits
+        # Reference computed with Meta's block_noglobal and pooling attention on the fairseq weights.
+        expected = torch.tensor([13.2646, -2.3310, 3.9373, -2.2790, 9.7291])
+        torch.testing.assert_close(logits[0, 0, :5], expected, atol=1e-3, rtol=1e-4)
+        self.assertEqual(logits.argmax(-1).tolist(), [[50265, 50265, 2119, 1842]])
+
+    def test_govreport_summarization(self):
+        tokenizer, model = self._load_checkpoint(
+            "model_gov.pt", "e24d1183590aec1cd0a3105d930b8cc2bceb35a18beede262485cdee15a98728"
+        )
+        report = "We reviewed the Department of Transportation's bridge inspection program. "
+        report += " ".join(
+            f"In region {region}, officials inspected all 45 bridges before the deadline. "
+            "Inspectors recorded the condition of each bridge but did not document repairs to damaged guardrails."
+            for region in range(1, 37)
+        )
+        report += " We recommend that the department require regional officials to document and verify all guardrail repairs."
+        inputs = tokenizer(report, return_tensors="pt")
+        self.assertEqual(inputs.input_ids.shape[-1], 1182)
+
+        # Check the greedy prefix against the original weights without forcing EOS at the cutoff.
+        outputs = model.generate(**inputs, do_sample=False, max_new_tokens=12, forced_eos_token_id=None)
+        self.assertEqual(
+            tokenizer.decode(outputs[0], skip_special_tokens=True),
+            "The Department of Transportation's (DOT) bridge inspection program",
+        )

@@ -28,7 +28,7 @@ python src/transformers/models/bart_ls/convert_bart_ls_original_checkpoint_to_py
     --checkpoint model_100k.pt --dictionary dict.txt --output_dir ./bart-ls
 ```
 
-The pretrained checkpoint is trained for denoising. Fine-tune it on document-summary pairs before using it for summarization.
+The pretrained checkpoint reconstructs spans replaced by sentinel tokens. For summarization, use a fine-tuned checkpoint such as the one below.
 
 ```python
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
@@ -36,8 +36,34 @@ from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 tokenizer = AutoTokenizer.from_pretrained("./bart-ls")
 model = AutoModelForSeq2SeqLM.from_pretrained("./bart-ls")
 inputs = tokenizer("The team published <sentinel_0> on Friday.", return_tensors="pt")
-outputs = model.generate(**inputs, max_new_tokens=32)
-print(tokenizer.decode(outputs[0]))
+encoded = model.get_encoder()(**inputs)
+print(encoded.last_hidden_state.shape)
+```
+
+## Summarize a long report
+
+Download Meta's [GovReport checkpoint](https://dl.fbaipublicfiles.com/lsbart/model_gov.pt) and use the same dictionary as above.
+
+```bash
+python src/transformers/models/bart_ls/convert_bart_ls_original_checkpoint_to_pytorch.py \
+    --checkpoint model_gov.pt --dictionary dict.txt --output_dir ./bart-ls-govreport
+```
+
+Save the report as `report.txt`. The example truncates reports longer than the encoder's context window and uses the beam search settings from [Meta's generation script](https://github.com/facebookresearch/bart_ls/blob/main/fairseq-py/scripts/summarization/long_generate.py).
+
+```python
+from pathlib import Path
+
+from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained("./bart-ls-govreport")
+model = AutoModelForSeq2SeqLM.from_pretrained("./bart-ls-govreport")
+report = Path("report.txt").read_text(encoding="utf-8")
+inputs = tokenizer(report, truncation=True, max_length=16384, return_tensors="pt")
+outputs = model.generate(
+    **inputs, num_beams=4, min_new_tokens=60, max_new_tokens=1023, length_penalty=3.0, no_repeat_ngram_size=3
+)
+print(tokenizer.decode(outputs[0], skip_special_tokens=True))
 ```
 
 ## Usage notes

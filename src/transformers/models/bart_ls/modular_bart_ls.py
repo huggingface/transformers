@@ -21,7 +21,7 @@ from torch.nn import functional as F
 from ...modeling_outputs import BaseModelOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring
+from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..bart.configuration_bart import BartConfig
@@ -35,6 +35,9 @@ from ..bart.modeling_bart import (
     BartPreTrainedModel,
     eager_attention_forward,
 )
+
+
+logger = logging.get_logger(__name__)
 
 
 @auto_docstring(

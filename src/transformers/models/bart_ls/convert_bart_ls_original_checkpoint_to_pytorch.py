@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Convert Meta's fairseq BART-LS model_100k.pt and dict.txt to a local Transformers directory."""
+"""Convert Meta's fairseq BART-LS checkpoint (model_100k.pt or model_gov.pt) and dict.txt to a local Transformers directory."""
 
 import argparse
 import json
@@ -48,8 +48,9 @@ def convert_tokenizer(dictionary: Path, config: BartLSConfig):
 def convert_checkpoint(checkpoint: Path, dictionary: Path, output_dir: Path):
     config = BartLSConfig()
     tokenizer = convert_tokenizer(dictionary, config)
+    # The GovReport checkpoint also contains optimizer state. Map it without reading it into RAM.
     with torch.serialization.safe_globals([argparse.Namespace]):
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True)["model"]
+        state = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)["model"]
 
     state.pop("encoder.version", None)
     state.pop("decoder.version", None)
