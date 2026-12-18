@@ -99,34 +99,34 @@ class GroundingDinoHungarianMatcher(HungarianMatcher):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits = _upcast(outputs["logits"].flatten(0, 1))
-        predicted_boxes = _upcast(outputs["pred_boxes"].flatten(0, 1))
-        target_boxes = torch.cat([target["boxes"].to(predicted_boxes) for target in targets])
-        class_probabilities = logits.sigmoid()
+        # We flatten to compute the cost matrices in a batch
+        out_prob = _upcast(outputs["logits"].flatten(0, 1)).sigmoid()  # [batch_size * num_queries, hidden_dim]
+        out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))  # [batch_size * num_queries, 4]
         label_maps = outputs["label_maps"]
 
         # First take the label map for each class in each batch and then concatenate them
         label_maps = torch.cat([label_map[target["class_labels"]] for label_map, target in zip(label_maps, targets)])
         # Normalize label maps based on number of tokens per class
-        label_maps = label_maps.to(class_probabilities.dtype)
+        label_maps = label_maps.to(out_prob.dtype)
         label_maps = label_maps / label_maps.sum(dim=-1, keepdim=True)
+
+        # Also concat the target labels and boxes
+        target_bbox = torch.cat([v["boxes"] for v in targets]).to(out_bbox)
 
         # Compute the classification cost.
         alpha = 0.25
         gamma = 2.0
-        negative_class_cost = (1 - alpha) * (class_probabilities**gamma) * (-(1 - class_probabilities + 1e-8).log())
-        positive_class_cost = alpha * ((1 - class_probabilities) ** gamma) * (-(class_probabilities + 1e-8).log())
+        neg_cost_class = (1 - alpha) * (out_prob**gamma) * (-(1 - out_prob + 1e-8).log())
+        pos_cost_class = alpha * ((1 - out_prob) ** gamma) * (-(out_prob + 1e-8).log())
         # Compute the classification cost by taking pos and neg cost in the appropriate index
-        with maybe_autocast(device_type=class_probabilities.device.type, enabled=False):
-            class_cost = (positive_class_cost - negative_class_cost) @ label_maps.t()
+        with maybe_autocast(device_type=out_prob.device.type, enabled=False):
+            class_cost = (pos_cost_class - neg_cost_class) @ label_maps.t()
 
         # Compute the L1 cost between boxes
-        bbox_cost = torch.cdist(predicted_boxes, target_boxes, p=1)
+        bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
 
         # Compute the giou cost between boxes
-        giou_cost = -generalized_box_iou(
-            center_to_corners_format(predicted_boxes), center_to_corners_format(target_boxes)
-        )
+        giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
 
         # Final cost matrix
         cost_matrix = self.bbox_cost * bbox_cost + self.class_cost * class_cost + self.giou_cost * giou_cost

@@ -51,25 +51,26 @@ class LwDetrHungarianMatcher(HungarianMatcher):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits = _upcast(outputs["logits"].flatten(0, 1))
-        predicted_boxes = _upcast(outputs["pred_boxes"].flatten(0, 1))
-        target_boxes = torch.cat([target["boxes"].to(predicted_boxes) for target in targets])
-        class_probabilities = logits.sigmoid()
-        target_ids = torch.cat([target["class_labels"] for target in targets])
+        # We flatten to compute the cost matrices in a batch
+        out_prob = _upcast(outputs["logits"].flatten(0, 1)).sigmoid()  # [batch_size * num_queries, num_classes]
+        out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))  # [batch_size * num_queries, 4]
+
+        # Also concat the target labels and boxes
+        target_ids = torch.cat([v["class_labels"] for v in targets])
+        target_bbox = torch.cat([v["boxes"] for v in targets]).to(out_bbox)
 
         # Compute the classification cost.
         alpha = 0.25
         gamma = 2.0
-        negative_class_cost = (1 - alpha) * (class_probabilities**gamma) * (-(1 - class_probabilities + 1e-8).log())
-        positive_class_cost = alpha * ((1 - class_probabilities) ** gamma) * (-(class_probabilities + 1e-8).log())
-        class_cost = positive_class_cost[:, target_ids] - negative_class_cost[:, target_ids]
+        neg_cost_class = (1 - alpha) * (out_prob**gamma) * (-(1 - out_prob + 1e-8).log())
+        pos_cost_class = alpha * ((1 - out_prob) ** gamma) * (-(out_prob + 1e-8).log())
+        class_cost = pos_cost_class[:, target_ids] - neg_cost_class[:, target_ids]
 
-        bbox_cost = torch.cdist(predicted_boxes, target_boxes, p=1)
+        # Compute the L1 cost between boxes
+        bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
 
         # Compute the giou cost between boxes
-        giou_cost = -generalized_box_iou(
-            center_to_corners_format(predicted_boxes), center_to_corners_format(target_boxes)
-        )
+        giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
 
         # Final cost matrix
         cost_matrix = self.bbox_cost * bbox_cost + self.class_cost * class_cost + self.giou_cost * giou_cost

@@ -98,25 +98,21 @@ class RTDetrHungarianMatcher(nn.Module):
         batch_size, num_queries = outputs["logits"].shape[:2]
 
         logits = _upcast(outputs["logits"].flatten(0, 1))
-        out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))
-        target_bbox = torch.cat([target["boxes"].to(out_bbox) for target in targets])
-        target_ids = torch.cat([target["class_labels"] for target in targets])
+        out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))  # [batch_size * num_queries, 4]
+        # Also concat the target labels and boxes
+        target_ids = torch.cat([v["class_labels"] for v in targets])
+        target_bbox = torch.cat([v["boxes"] for v in targets]).to(out_bbox)
         # Compute the classification cost. Contrary to the loss, we don't use the NLL,
         # but approximate it in 1 - proba[target class].
         # The 1 is a constant that doesn't change the matching, it can be omitted.
         if self.use_focal_loss:
-            class_probabilities = logits.sigmoid()
-            class_probabilities = class_probabilities[:, target_ids]
-            negative_class_cost = (
-                (1 - self.alpha) * (class_probabilities**self.gamma) * (-(1 - class_probabilities + 1e-8).log())
-            )
-            positive_class_cost = (
-                self.alpha * ((1 - class_probabilities) ** self.gamma) * (-(class_probabilities + 1e-8).log())
-            )
-            class_cost = positive_class_cost - negative_class_cost
+            out_prob = logits.sigmoid()[:, target_ids]
+            neg_cost_class = (1 - self.alpha) * (out_prob**self.gamma) * (-(1 - out_prob + 1e-8).log())
+            pos_cost_class = self.alpha * ((1 - out_prob) ** self.gamma) * (-(out_prob + 1e-8).log())
+            class_cost = pos_cost_class - neg_cost_class
         else:
-            class_probabilities = logits.softmax(-1)
-            class_cost = -class_probabilities[:, target_ids]
+            out_prob = logits.softmax(-1)
+            class_cost = -out_prob[:, target_ids]
 
         # Compute the L1 cost between boxes
         bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)

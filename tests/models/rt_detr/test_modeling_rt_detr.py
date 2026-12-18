@@ -582,12 +582,12 @@ class RTDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
     def _prepare_matcher_and_targets(self, num_queries, num_targets):
         config = RTDetrConfig(num_labels=4)
         matcher = RTDetrHungarianMatcher(config)
-        logits = torch.rand(1, num_queries, config.num_labels)
-        pred_boxes = torch.rand(1, num_queries, 4) * 0.5 + 0.25
+        logits = torch.rand(1, num_queries, config.num_labels, device=torch_device)
+        pred_boxes = torch.rand(1, num_queries, 4, device=torch_device) * 0.5 + 0.25
         targets = [
             {
-                "class_labels": torch.arange(num_targets) % config.num_labels,
-                "boxes": torch.rand(num_targets, 4) * 0.5 + 0.25,
+                "class_labels": torch.arange(num_targets, device=torch_device) % config.num_labels,
+                "boxes": torch.rand(num_targets, 4, device=torch_device) * 0.5 + 0.25,
             }
         ]
         return matcher, logits, pred_boxes, targets
@@ -606,7 +606,7 @@ class RTDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
         matcher, logits, predicted_boxes, targets = self._prepare_matcher_and_targets(num_queries=2, num_targets=1)
         # Both sigmoid scores round to 1 in fp16 and bf16.
         predicted_boxes[:] = targets[0]["boxes"]
-        logits[0, :, 0] = torch.tensor([9.0, 10.0])
+        logits[0, :, 0] = torch.tensor([9.0, 10.0], device=torch_device)
         outputs = {"logits": logits.to(dtype), "pred_boxes": predicted_boxes.to(dtype)}
 
         source_indices, _ = matcher(outputs, targets)[0]

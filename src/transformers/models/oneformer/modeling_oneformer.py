@@ -302,14 +302,14 @@ class OneFormerHungarianMatcher(nn.Module):
         preds_probs = class_queries_logits
         # iterate through batch size
         for pred_probs, pred_mask, target_mask, labels in zip(preds_probs, preds_masks, mask_labels, class_labels):
-            pred_probs = pred_probs.softmax(-1)
+            pred_probs = pred_probs.float().softmax(-1)
             # Compute the classification cost. Contrary to the loss, we don't use the NLL,
             # but approximate it in 1 - proba[target class].
             # The 1 is a constant that doesn't change the matching, it can be omitted.
             cost_class = -pred_probs[:, labels]
 
-            pred_mask = pred_mask[:, None]
-            target_mask = target_mask[:, None].to(pred_mask.device)
+            pred_mask = pred_mask[:, None].float()
+            target_mask = target_mask[:, None].to(pred_mask)
 
             # all masks share the same set of points for efficient matching!
             point_coords = torch.rand(1, self.num_points, 2, device=pred_mask.device)
@@ -327,10 +327,7 @@ class OneFormerHungarianMatcher(nn.Module):
                 align_corners=False,
             ).squeeze(1)
 
-            with maybe_autocast(device_type="cuda", enabled=False):
-                pred_mask = pred_mask.float()
-                target_mask = target_mask.float()
-
+            with maybe_autocast(device_type=pred_mask.device.type, enabled=False):
                 # compute the sigmoid ce loss
                 cost_mask = pair_wise_sigmoid_cross_entropy_loss(pred_mask, target_mask)
                 # Compute the dice loss

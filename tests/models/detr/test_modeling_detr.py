@@ -24,6 +24,7 @@ from parameterized import parameterized
 from transformers import DetrConfig, ResNetConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import (
     Expectations,
+    require_scipy,
     require_timm,
     require_torch,
     require_torch_bf16,
@@ -416,6 +417,7 @@ class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
         self.assertIsNotNone(decoder_attentions.grad)
         self.assertIsNotNone(cross_attentions.grad)
 
+    @require_scipy
     @require_torch_bf16
     def test_training_with_bfloat16_predictions(self):
         config, pixel_values, _, labels = self.model_tester.prepare_config_and_inputs()

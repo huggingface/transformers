@@ -343,24 +343,24 @@ class HungarianMatcher(nn.Module):
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
-        logits = _upcast(outputs["logits"].flatten(0, 1))
-        predicted_boxes = _upcast(outputs["pred_boxes"].flatten(0, 1))
-        target_boxes = torch.cat([target["boxes"].to(predicted_boxes) for target in targets])
-        class_probabilities = logits.softmax(-1)
-        target_ids = torch.cat([target["class_labels"] for target in targets])
+        # We flatten to compute the cost matrices in a batch
+        out_prob = _upcast(outputs["logits"].flatten(0, 1)).softmax(-1)  # [batch_size * num_queries, num_classes]
+        out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))  # [batch_size * num_queries, 4]
+
+        # Also concat the target labels and boxes
+        target_ids = torch.cat([v["class_labels"] for v in targets])
+        target_bbox = torch.cat([v["boxes"] for v in targets]).to(out_bbox)
 
         # Compute the classification cost. Contrary to the loss, we don't use the NLL,
         # but approximate it in 1 - proba[target class].
         # The 1 is a constant that doesn't change the matching, it can be omitted.
-        class_cost = -class_probabilities[:, target_ids]
+        class_cost = -out_prob[:, target_ids]
 
         # Compute the L1 cost between boxes
-        bbox_cost = torch.cdist(predicted_boxes, target_boxes, p=1)
+        bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
 
         # Compute the giou cost between boxes
-        giou_cost = -generalized_box_iou(
-            center_to_corners_format(predicted_boxes), center_to_corners_format(target_boxes)
-        )
+        giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
 
         # Final cost matrix
         cost_matrix = self.bbox_cost * bbox_cost + self.class_cost * class_cost + self.giou_cost * giou_cost
