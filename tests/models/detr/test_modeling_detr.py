@@ -425,6 +425,7 @@ class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
             self.assertEqual(len(outputs.auxiliary_outputs), self.model_tester.num_hidden_layers - 1)
 
     def test_auxiliary_loss_does_not_change_decoder_output(self):
+        """Regression test for https://github.com/huggingface/transformers/pull/52153"""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = DetrModel(config).to(torch_device).eval()
 
