@@ -83,8 +83,9 @@ class Qwen3TTSTokenizerModelTester:
                 "codebook_dim": 16,
                 "latent_dim": 16,
                 "decoder_dim": 32,
-                "upsample_rates": [2, 12],
-                "upsampling_ratios": [2, 12],
+                # decoder hop 2 * 6 * 2 * 4 = 96 samples per frame, the encoder's frame size (8 * 6 * downsampling 2)
+                "upsample_rates": [2, 6],
+                "upsampling_ratios": [2, 4],
             },
             "quantizer_config": {
                 "codebook_size": 8,
@@ -125,17 +126,17 @@ class Qwen3TTSTokenizerModelTester:
         model = Qwen3TTSTokenizerModel(config=config).to(torch_device).eval()
         result = model(**inputs_dict)
         self.parent.assertEqual(result.audio_values.shape, inputs_dict["padding_mask"].shape)
+        # the decoder restores exactly the encoded length, without relying on `forward`'s truncation
+        decoded = model.decode(result.audio_codes).audio_values
+        self.parent.assertEqual(decoded.shape, inputs_dict["padding_mask"].shape)
 
 
 @require_torch
 class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
     all_model_classes = (Qwen3TTSTokenizerModel,) if is_torch_available() else ()
     _is_composite = True
-    test_pruning = False
     test_resize_embeddings = False
     test_torch_exportable = False  # data-dependent guard in codec attention padding
-    test_head_masking = False
-    test_missing_keys = False
 
     def setUp(self):
         self.model_tester = Qwen3TTSTokenizerModelTester(self)
@@ -316,10 +317,6 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
             arg_names = [*signature.parameters.keys()]
             self.assertListEqual(arg_names[:2], ["input_values", "padding_mask"])
 
-    @unittest.skip(reason="The codec forward method does not expose submodel capture outputs.")
-    def test_capture_outputs_decorator(self):
-        pass
-
     @unittest.skip(
         reason="`audio_values` is decoded from the discrete codes (nearest-centroid search), so no gradient reaches "
         "the encoder hidden states and attentions"
@@ -334,7 +331,6 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
     @unittest.skip(reason="codec model has no token embeddings, so `get_input_embeddings` is not implemented")
     def test_model_get_set_embeddings(self):
         pass
-
 
 
 @require_torch
