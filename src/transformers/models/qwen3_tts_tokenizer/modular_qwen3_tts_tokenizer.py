@@ -238,10 +238,16 @@ class Qwen3TTSTokenizerEncoderOutput(ModelOutput):
         Discrete code indices computed using `model.encode`.
     audio_codes_mask (`torch.Tensor` of shape `(batch_size, codes_length)`, *optional*):
         Downsampled `padding_mask` indicating the valid frames in `audio_codes`.
+    hidden_states (`tuple(torch.Tensor)`, *optional*, returned when `output_hidden_states=True`):
+        Hidden states of the encoder transformer at the output of each layer plus its input, at the SEANet frame rate.
+    attentions (`tuple(torch.Tensor)`, *optional*, returned when `output_attentions=True`):
+        Attention weights of each encoder transformer layer.
     """
 
     audio_codes: torch.LongTensor | None = None
     audio_codes_mask: torch.Tensor | None = None
+    hidden_states: tuple[torch.Tensor, ...] | None = None
+    attentions: tuple[torch.Tensor, ...] | None = None
 
 
 class Qwen3TTSTokenizerDecoderOutput(DacDecoderOutput):
@@ -258,11 +264,17 @@ class Qwen3TTSTokenizerOutput(ModelOutput):
         Discrete code indices computed using `model.encode`.
     audio_codes_mask (`torch.Tensor` of shape `(batch_size, codes_length)`, *optional*):
         Downsampled `padding_mask` indicating the valid frames in `audio_codes`.
+    hidden_states (`tuple(torch.Tensor)`, *optional*, returned when `output_hidden_states=True`):
+        Hidden states of the encoder transformer at the output of each layer plus its input.
+    attentions (`tuple(torch.Tensor)`, *optional*, returned when `output_attentions=True`):
+        Attention weights of each encoder transformer layer.
     """
 
     audio_values: torch.FloatTensor | None = None
     audio_codes: torch.LongTensor | None = None
     audio_codes_mask: torch.Tensor | None = None
+    hidden_states: tuple[torch.Tensor, ...] | None = None
+    attentions: tuple[torch.Tensor, ...] | None = None
 
 
 class Qwen3TTSTokenizerPreTrainedModel(MimiPreTrainedModel):
@@ -454,9 +466,7 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    def forward(
-        self, quantized_representation, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | Qwen3TTSTokenizerDecoderOutput:
+    def forward(self, quantized_representation) -> tuple | Qwen3TTSTokenizerDecoderOutput:
         r"""
         quantized_representation (`torch.FloatTensor` of shape `(batch_size, codebook_dim, sequence_length)`):
             Quantized continuous representation to decode into waveform values.
@@ -493,15 +503,16 @@ class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTok
         self,
         input_values: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
-    ):
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | Qwen3TTSTokenizerEncoderOutput:
         r"""
         input_values (`torch.Tensor` of shape `(batch_size, 1, sequence_length)`):
             Input audio waveform.
         padding_mask (`torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*):
             Padding mask used to pad `input_values`.
         """
-        embeddings = self.encoder(input_values).latents
-        audio_codes = self.quantizer.encode(embeddings).permute(1, 2, 0)
+        encoder_outputs = self.encoder(input_values, return_dict=True, **kwargs)
+        audio_codes = self.quantizer.encode(encoder_outputs.latents).permute(1, 2, 0)
 
         audio_codes_mask = None
         if padding_mask is not None:
@@ -509,7 +520,12 @@ class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTok
             frame_index = torch.arange(audio_codes.shape[1], device=padding_mask.device)
             audio_codes_mask = (frame_index < codes_length[:, None]).to(padding_mask.dtype)
 
-        return Qwen3TTSTokenizerEncoderOutput(audio_codes=audio_codes, audio_codes_mask=audio_codes_mask)
+        return Qwen3TTSTokenizerEncoderOutput(
+            audio_codes=audio_codes,
+            audio_codes_mask=audio_codes_mask,
+            hidden_states=encoder_outputs.hidden_states,
+            attentions=encoder_outputs.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring
@@ -517,7 +533,6 @@ class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTok
         self,
         audio_codes: torch.Tensor | None = None,
         latents: torch.Tensor | None = None,
-        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen3TTSTokenizerDecoderOutput:
         r"""
         audio_codes (`torch.LongTensor` of shape `(batch_size, codes_length, num_quantizers)`, *optional*):
@@ -560,13 +575,16 @@ class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTok
             Padding mask used to pad `input_values`.
         """
         length = input_values.shape[-1]
-        encoder_outputs = self.encode(input_values, padding_mask=padding_mask, return_dict=True)
-        audio_values = self.decode(encoder_outputs.audio_codes, return_dict=True, **kwargs).audio_values[..., :length]
+        # the recorded hidden states and attentions are the encoder's, as for an encoder-decoder model's encoder outputs
+        encoder_outputs = self.encode(input_values, padding_mask=padding_mask, return_dict=True, **kwargs)
+        audio_values = self.decode(encoder_outputs.audio_codes, return_dict=True).audio_values[..., :length]
 
         return Qwen3TTSTokenizerOutput(
             audio_values=audio_values,
             audio_codes=encoder_outputs.audio_codes,
             audio_codes_mask=encoder_outputs.audio_codes_mask,
+            hidden_states=encoder_outputs.hidden_states,
+            attentions=encoder_outputs.attentions,
         )
 
 

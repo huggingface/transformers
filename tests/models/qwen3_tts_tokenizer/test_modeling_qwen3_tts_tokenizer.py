@@ -14,6 +14,7 @@
 import copy
 import inspect
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,6 +95,13 @@ class Qwen3TTSTokenizerModelTester:
                 "num_semantic_quantizers": 1,
             },
         }
+        # read by the common hidden-states/attentions tests, which check the encoder transformer's outputs: it runs
+        # at the SEANet rate, before the encoder's downsampling to the codes' frame rate
+        encoder_config = self.config_kwargs["encoder_config"]
+        self.hidden_size = encoder_config["hidden_size"]
+        self.num_hidden_layers = encoder_config["num_hidden_layers"]
+        self.num_attention_heads = encoder_config["num_attention_heads"]
+        self.seq_length = audio_samples // math.prod(encoder_config["upsampling_ratios"])
 
     def get_config(self, **overrides):
         config_kwargs = copy.deepcopy(self.config_kwargs)
@@ -123,18 +131,11 @@ class Qwen3TTSTokenizerModelTester:
 class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
     all_model_classes = (Qwen3TTSTokenizerModel,) if is_torch_available() else ()
     _is_composite = True
-    is_encoder_decoder = True
     test_pruning = False
     test_resize_embeddings = False
     test_torch_exportable = False  # data-dependent guard in codec attention padding
     test_head_masking = False
     test_missing_keys = False
-
-    def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
-        inputs_dict = super()._prepare_for_class(inputs_dict, model_class, return_labels=return_labels)
-        inputs_dict.pop("output_attentions", None)
-        inputs_dict.pop("output_hidden_states", None)
-        return inputs_dict
 
     def setUp(self):
         self.model_tester = Qwen3TTSTokenizerModelTester(self)
@@ -319,8 +320,11 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
     def test_capture_outputs_decorator(self):
         pass
 
-    @unittest.skip(reason="The codec forward method does not expose submodel hidden states.")
-    def test_can_capture_specific_layers_hidden_states(self):
+    @unittest.skip(
+        reason="`audio_values` is decoded from the discrete codes (nearest-centroid search), so no gradient reaches "
+        "the encoder hidden states and attentions"
+    )
+    def test_retain_grad_hidden_states_attentions(self):
         pass
 
     @unittest.skip(reason="Qwen3TTSTokenizerModel does not have `inputs_embeds` logic")
@@ -331,17 +335,6 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
     def test_model_get_set_embeddings(self):
         pass
 
-    @unittest.skip(reason="Qwen3TTSTokenizerModel does not have the usual `attention` logic")
-    def test_retain_grad_hidden_states_attentions(self):
-        pass
-
-    @unittest.skip(reason="Qwen3TTSTokenizerModel does not have the usual `attention` logic")
-    def test_attention_outputs(self):
-        pass
-
-    @unittest.skip(reason="Qwen3TTSTokenizerModel does not have the usual `hidden_states` logic")
-    def test_hidden_states_output(self):
-        pass
 
 
 @require_torch
