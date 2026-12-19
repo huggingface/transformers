@@ -243,6 +243,7 @@ if TYPE_CHECKING:
     from .hy_v3 import *
     from .hy_v4 import *
     from .hy_v4_vl import *
+    from .hyenadna import *
     from .hyperclovax import *
     from .hyperclovax_vision_v2 import *
     from .ibert import *
