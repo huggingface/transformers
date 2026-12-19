@@ -203,7 +203,9 @@ class Qwen3TTSTokenizerConfig(PreTrainedConfig):
     decoder_config (`dict` or `Qwen3TTSTokenizerDecoderConfig`, *optional*):
         Configuration of the decoder (pre-transformer, upsampling and waveform synthesis).
     quantizer_config (`dict` or `Qwen3TTSTokenizerQuantizerConfig`, *optional*):
-        Configuration of the split residual vector quantizer (semantic codebooks first, then acoustic ones).
+        Configuration of the split residual vector quantizer (semantic codebooks first, then acoustic ones). When not
+        given, it is read from the original checkpoint's layout, which keeps the quantizer settings in
+        `decoder_config`.
     """
 
     model_type = "qwen3_tts_tokenizer_12hz"
@@ -216,6 +218,58 @@ class Qwen3TTSTokenizerConfig(PreTrainedConfig):
     encoder_config: dict | PreTrainedConfig | None = None
     decoder_config: dict | PreTrainedConfig | None = None
     quantizer_config: dict | PreTrainedConfig | None = None
+
+    def __post_init__(self, **kwargs):
+        # The original checkpoint has no `quantizer_config`: the quantizer's settings sit in `decoder_config`, along
+        # with `encoder_valid_num_quantizers` and the settings of the encoder's own copy of the quantizer, which is not
+        # loaded. Move them to `quantizer_config`, so that the settings are read from the checkpoint and saved once.
+        encoder_valid_num_quantizers = kwargs.pop("encoder_valid_num_quantizers", None)
+        if isinstance(self.encoder_config, dict):
+            encoder_quantizer_keys = (
+                "codebook_size",
+                "codebook_dim",
+                "num_quantizers",
+                "num_semantic_quantizers",
+                "vector_quantization_hidden_dimension",
+            )
+            self.encoder_config = {
+                key: value for key, value in self.encoder_config.items() if key not in encoder_quantizer_keys
+            }
+        if isinstance(self.decoder_config, dict) and "num_quantizers" in self.decoder_config:
+            decoder_config = dict(self.decoder_config)
+            # the original builds its quantizer from these, and ignores the last two
+            codebook_size = decoder_config.pop("codebook_size", None)
+            num_quantizers = decoder_config.pop("num_quantizers")
+            num_semantic_quantizers = decoder_config.pop("num_semantic_quantizers", None)
+            decoder_config.pop("semantic_codebook_size", None)
+            decoder_config.pop("vector_quantization_hidden_dimension", None)
+            if self.quantizer_config is None:
+                # the quantizer projects to and from the decoder's input width, with codebooks of half that width
+                input_width = decoder_config.get("codebook_dim", Qwen3TTSTokenizerDecoderConfig.codebook_dim)
+                quantizer_config = {
+                    "num_quantizers": num_quantizers,
+                    "codebook_dim": input_width // 2,
+                    "vector_quantization_hidden_dimension": input_width // 2,
+                    "hidden_size": input_width,
+                }
+                if codebook_size is not None:
+                    quantizer_config["codebook_size"] = codebook_size
+                if num_semantic_quantizers is not None:
+                    quantizer_config["num_semantic_quantizers"] = num_semantic_quantizers
+                self.quantizer_config = quantizer_config
+            self.decoder_config = decoder_config
+
+        super().__post_init__(**kwargs)
+
+        if (
+            encoder_valid_num_quantizers is not None
+            and encoder_valid_num_quantizers != self.quantizer_config.num_quantizers
+        ):
+            raise ValueError(
+                f"`encoder_valid_num_quantizers` ({encoder_valid_num_quantizers}) must equal the decoder's "
+                f"`num_quantizers` ({self.quantizer_config.num_quantizers}): the codec encodes and decodes with one "
+                "quantizer."
+            )
 
 
 class Qwen3TTSTokenizerCausalConvNet(Qwen3OmniMoeCausalConvNet):

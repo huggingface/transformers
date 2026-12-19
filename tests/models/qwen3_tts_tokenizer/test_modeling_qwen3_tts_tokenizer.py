@@ -155,6 +155,45 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
             with self.subTest(**kwargs), self.assertRaises(error):
                 Qwen3TTSTokenizerQuantizerConfig(**kwargs)
 
+    def test_config_reads_quantizer_from_original_layout(self):
+        # The original checkpoint has no `quantizer_config`: its settings sit in `decoder_config`.
+        config_dict = self.model_tester.get_config().to_dict()
+        del config_dict["quantizer_config"]
+        config_dict["encoder_valid_num_quantizers"] = 3
+        config_dict["encoder_config"].update(num_quantizers=6, codebook_size=8, codebook_dim=8)
+        config_dict["decoder_config"].update(
+            num_quantizers=3,
+            num_semantic_quantizers=1,
+            codebook_size=8,
+            semantic_codebook_size=16,
+            vector_quantization_hidden_dimension=16,
+        )
+        config = Qwen3TTSTokenizerConfig.from_dict(config_dict)
+        quantizer_config = config.quantizer_config
+        self.assertEqual(quantizer_config.num_quantizers, 3)
+        self.assertEqual(quantizer_config.num_semantic_quantizers, 1)
+        self.assertEqual(quantizer_config.codebook_size, 8)
+        # the quantizer maps to the decoder's input width (`codebook_dim`), with codebooks of half that width
+        self.assertEqual(quantizer_config.hidden_size, 16)
+        self.assertEqual(quantizer_config.codebook_dim, 8)
+        self.assertEqual(quantizer_config.vector_quantization_hidden_dimension, 8)
+
+        with tempfile.TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            with open(Path(directory) / "config.json", encoding="utf-8") as config_file:
+                saved_config = json.load(config_file)
+            restored = Qwen3TTSTokenizerConfig.from_pretrained(directory)
+        # each setting is saved once, in `quantizer_config`
+        self.assertNotIn("encoder_valid_num_quantizers", saved_config)
+        self.assertNotIn("num_quantizers", saved_config["encoder_config"])
+        self.assertNotIn("num_quantizers", saved_config["decoder_config"])
+        self.assertEqual(saved_config["quantizer_config"]["num_quantizers"], 3)
+        self.assertEqual(restored.to_dict(), config.to_dict())
+
+        config_dict["encoder_valid_num_quantizers"] = 2
+        with self.assertRaises(ValueError):
+            Qwen3TTSTokenizerConfig.from_dict(config_dict)
+
     def test_model_forward(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model_forward(*config_and_inputs)
