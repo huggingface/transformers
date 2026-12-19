@@ -47,6 +47,7 @@ deps = {
     "pytest-xdist": "pytest-xdist",
     "pytest-order": "pytest-order",
     "python": "python>=3.11.0",
+    "python-multipart": "python-multipart",
     "regex": "regex>=2025.10.22",
     "rhoknp": "rhoknp>=1.1.0,<1.3.1",
     "rjieba": "rjieba",

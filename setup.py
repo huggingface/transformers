@@ -115,6 +115,7 @@ _deps = [
     "pytest-xdist",
     "pytest-order",
     "python>=3.11.0",
+    "python-multipart",
     "regex>=2025.10.22",
     "rhoknp>=1.1.0,<1.3.1",
     "rjieba",
@@ -194,7 +195,10 @@ if PYTHON_MINOR_VERSION < 14:
     extras["integrations"] += extras["ray"]
 extras["codecarbon"] = deps_list("codecarbon")
 extras["serving"] = (
-    deps_list("openai", "pydantic", "uvicorn", "fastapi", "starlette", "rich", "urllib3") + extras["torch"]
+    deps_list("openai", "pydantic", "uvicorn", "fastapi", "starlette", "python-multipart", "rich", "urllib3")
+    + extras["torch"]
+    + extras["vision"]
+    + extras["audio"]
 )
 extras["num2words"] = deps_list("num2words")
 extras["zyphra-textnorm"] = deps_list("zyphra-textnorm")
