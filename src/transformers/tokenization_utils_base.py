@@ -1905,7 +1905,9 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 with open(special_tokens_map_file, encoding="utf-8") as f:
                     special_tokens_map = json.load(f)
                 for key, value in special_tokens_map.items():
-                    if key in kwargs and kwargs[key]:
+                    if key == "additional_special_tokens":
+                        key = "extra_special_tokens"  # v4 name
+                    if kwargs.get(key) or (key == "extra_special_tokens" and kwargs.get("additional_special_tokens")):
                         continue  # User-provided kwargs take precedence
                     if isinstance(value, dict) and key != "extra_special_tokens":
                         value.pop("special", None)
