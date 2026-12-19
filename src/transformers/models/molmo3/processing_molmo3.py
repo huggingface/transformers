@@ -329,9 +329,10 @@ class Molmo3Processor(ProcessorMixin):
             *(next(visuals[token]) for token in chain.from_iterable(visual_tokens))
         )
 
-        # Images pool fewer ViT patches per token than videos
+        # Images pool fewer ViT patches per token than videos. Distinguish batch padding from padding inside a window,
+        # whose position embeddings still contribute to the pooling query.
         num_subpatches = max(pooling.shape[1] for pooling in token_pooling)
-        token_pooling = [F.pad(pooling, (0, num_subpatches - pooling.shape[1]), value=-1) for pooling in token_pooling]
+        token_pooling = [F.pad(pooling, (0, num_subpatches - pooling.shape[1]), value=-2) for pooling in token_pooling]
 
         outputs.update(
             {
