@@ -8,6 +8,19 @@
 # Includes Apache-2.0 code and AGPL-3.0-only detector code.
 # The YOLO detector sections retain their AGPL-3.0-only license.
 # See LICENSE and LICENSES/README.md for provenance and terms.
+# The following notice applies only to the Apache-licensed portions.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import ast
 import copy
@@ -32,8 +45,8 @@ from torchvision.ops import nms
 
 from ... import initialization as init
 from ...modeling_utils import PreTrainedModel
-from ...utils import ModelOutput, can_return_tuple
-from ...utils.import_utils import requires, requires_backends
+from ...utils import ModelOutput, auto_docstring, can_return_tuple
+from ...utils.import_utils import requires
 from .configuration_czur_doc import CZURDocConfig
 from .image_processing_czur_doc import CZURDocImageProcessor
 
@@ -859,26 +872,37 @@ class UpFuseBlock(nn.Module):
 
     def __init__(self, in_channels: int, skip_channels: int, out_channels: int) -> None:
         super().__init__()
-        self.project = nn.Sequential(
-            nn.Conv2d(in_channels + skip_channels, out_channels, 1, bias=False),
-            LayerNorm2d(out_channels),
-            nn.GELU(),
+        # Keep the numbered parameter names in existing checkpoints.
+        self.project = nn.ModuleList(
+            [
+                nn.Conv2d(in_channels + skip_channels, out_channels, 1, bias=False),
+                LayerNorm2d(out_channels),
+                nn.GELU(),
+            ]
         )
         self.refine = LightConvNeXtBlock(out_channels, expansion=2)
 
     def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
         x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
-        return self.refine(self.project(torch.cat([x, skip], dim=1)))
+        x = torch.cat([x, skip], dim=1)
+        for layer in self.project:
+            x = layer(x)
+        return self.refine(x)
 
 
-class SpatialDecoderBlock(Block):
+class SpatialDecoderBlock(nn.Module):
     """Global token block followed by a local residual on the image tokens.
 
     An optional prefix token participates in attention but is not convolved.
     """
 
     def __init__(self, dim: int, num_heads: int, grid_size: int, kernel_size: int, document_token: bool = True):
-        super().__init__(dim, num_heads, mlp_ratio=4.0)
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim, eps=1e-6)
+        self.attn = CZURDocUVAttention(dim=dim, num_heads=num_heads)
+        self.drop_path = nn.Identity()
+        self.norm2 = nn.LayerNorm(dim, eps=1e-6)
+        self.mlp = Mlp(dim, dim * 4, dim)
         self.grid_size = grid_size
         self.prefix_tokens = int(document_token)
         self.local_norm = nn.LayerNorm(dim, eps=1e-6)
@@ -896,7 +920,8 @@ class SpatialDecoderBlock(Block):
         nn.init.zeros_(self.local_conv.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = super().forward(x)
+        x = x + self.drop_path(self.attn(self.norm1(x)))
+        x = x + self.drop_path(self.mlp(self.norm2(x)))
         if x.shape[1] != self.prefix_tokens + self.grid_size**2:
             raise ValueError("Spatial decoder token count does not match its image grid and prefix")
         image_tokens = x[:, self.prefix_tokens :, :]
@@ -1012,11 +1037,14 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
 
         c1, c2, c3, c4 = (int(x) for x in unet_channels)
         b1, b2, b3, b4 = backbone_channels
-        self.deep_project = nn.Sequential(
-            nn.Conv2d(b4, c4, 1, bias=False),
-            LayerNorm2d(c4),
-            nn.GELU(),
-            LightConvNeXtBlock(c4, expansion=2),
+        # Keep the numbered parameter names in existing checkpoints.
+        self.deep_project = nn.ModuleList(
+            [
+                nn.Conv2d(b4, c4, 1, bias=False),
+                LayerNorm2d(c4),
+                nn.GELU(),
+                LightConvNeXtBlock(c4, expansion=2),
+            ]
         )
         self.up3 = UpFuseBlock(c4, b3, c3)
         self.up2 = UpFuseBlock(c3, b2, c2)
@@ -1063,18 +1091,15 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
             torch.arange(uv_size, dtype=torch.float32),
             indexing="ij",
         )
-        self.register_buffer(
-            "identity_pix_128",
+        self.identity_pix_128 = nn.Buffer(
             torch.stack([identity_x, identity_y], dim=-1).unsqueeze(0),
             persistent=False,
         )
-        self.register_buffer(
-            "input_mean",
+        self.input_mean = nn.Buffer(
             torch.tensor((0.485, 0.456, 0.406), dtype=torch.float32).view(1, 3, 1, 1),
             persistent=False,
         )
-        self.register_buffer(
-            "input_std",
+        self.input_std = nn.Buffer(
             torch.tensor((0.229, 0.224, 0.225), dtype=torch.float32).view(1, 3, 1, 1),
             persistent=False,
         )
@@ -1123,7 +1148,9 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
             backbone_input = (x - self.input_mean.to(x.dtype)) / self.input_std.to(x.dtype)
         features = self.backbone(backbone_input)
 
-        unet = self.deep_project(features[3])
+        unet = features[3]
+        for layer in self.deep_project:
+            unet = layer(unet)
         unet = self.up3(unet, features[2])
         unet = self.up2(unet, features[1])
         unet = self.up1(unet, features[0])
@@ -1199,10 +1226,22 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
 # Integrated from image_processing_czur_doc.py.
 
 
+@auto_docstring
 @dataclass
 @requires(backends=("timm", "torchvision", "vision"))
 class CZURDocOutput(ModelOutput):
-    """UV grid in (B,H,W,2), with pixel-center coordinates in [-1,1]."""
+    r"""
+    last_hidden_state (`torch.Tensor`, *optional*):
+        Inverse UV grid of shape `(batch_size, height, width, 2)`, in normalized pixel-center coordinates.
+    images (`list`, *optional*):
+        Rectified RGB images and their crop metadata, when requested through `predict`.
+    document_corners (`list`, *optional*):
+        Per-image corner coordinates in the original image, if available.
+    detection_scores (`list`, *optional*):
+        Corner detector scores for images on which detection was run.
+    crop_metadata (`list`, *optional*):
+        Crop dimensions and inverse geometric transforms for each image.
+    """
 
     last_hidden_state: torch.Tensor | None = None
     images: list | None = None
@@ -1212,14 +1251,15 @@ class CZURDocOutput(ModelOutput):
 
 
 @requires(backends=("timm", "torchvision", "vision"))
+@auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
 class CZURDocModel(PreTrainedModel):
     """CZUR corner detector and Stage1 geometry only; no restoration heads."""
 
-    config_class = CZURDocConfig
+    config: CZURDocConfig
     base_model_prefix = "czur_doc"
     main_input_name = "pixel_values"
 
-    def __init__(self, config):
+    def __init__(self, config: CZURDocConfig):
         super().__init__(config)
         self.detector = CropModel(config.crop_config) if config.crop_config is not None else None
         if self.detector is not None:
@@ -1277,15 +1317,19 @@ class CZURDocModel(PreTrainedModel):
                 init.copy_(buf, torch.tensor(values, device=buf.device, dtype=buf.dtype).view(1, 3, 1, 1))
 
     @can_return_tuple
-    def forward(self, pixel_values, **kwargs):
-        """Run the geometry stage on already cropped and normalized tensors."""
+    @auto_docstring
+    def forward(self, pixel_values: torch.Tensor, **kwargs) -> CZURDocOutput:
+        r"""
+        pixel_values (`torch.Tensor`):
+            Already cropped and normalized RGB pixels, shaped `(batch_size, 3, height, width)`.
+        """
         prediction = self.geometry(pixel_values.float())
         return CZURDocOutput(last_hidden_state=prediction["grid_small"])
 
     @staticmethod
+    @requires(backends=("cv2",))
     @torch.inference_mode()
     def _detect_quad(detector, source):
-        requires_backends(detector, ["cv2"])
         import cv2
 
         result = detector.predict(source=source[..., ::-1].copy())[0]

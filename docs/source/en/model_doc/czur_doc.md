@@ -13,6 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
+*This model was contributed to Hugging Face Transformers on 2026-12-16.*
 
 # CZUR Doc
 
@@ -97,6 +98,9 @@ for index, result in enumerate(results):
 By default, images without a reliable document detection retain their full
 source extent before dewarping. Pass `on_no_document="error"` to
 `model.predict` to raise an exception instead.
+
+Constructing `CZURDocConfig()` uses the published checkpoint's architecture, including the detector.
+Use `CZURDocConfig(crop_config=None)` to construct a geometry-only model.
 
 The image processor and geometry stage do not require OpenCV. To dewarp an image
 without corner detection, pass `crop=False` to `model.predict()`. This skips

@@ -8,6 +8,19 @@
 # Includes Apache-2.0 code and AGPL-3.0-only detector code.
 # The YOLO detector sections retain their AGPL-3.0-only license.
 # See LICENSE and LICENSES/README.md for provenance and terms.
+# The following notice applies only to the Apache-licensed portions.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import math
 from collections import defaultdict
@@ -21,10 +34,16 @@ from ...feature_extraction_utils import BatchFeature
 from ...image_processing_backends import PilBackend
 from ...image_utils import ChannelDimension
 from ...processing_utils import ImagesKwargs
+from ...utils import auto_docstring
 from ...utils.import_utils import requires
 
 
 class CZURDocImageProcessorKwargs(ImagesKwargs, total=False):
+    r"""
+    blur_uv (`bool`, *optional*, defaults to `True`):
+        Whether to smooth the UV displacement before rectification.
+    """
+
     blur_uv: bool
 
 
@@ -339,6 +358,7 @@ def _sample_rectified_page(image, grid, crop_size, inverse, fill):
 
 
 @requires(backends=("torch",))
+@auto_docstring
 class CZURDocImageProcessor(PilBackend):
     """Crop images using caller-supplied corner coordinates and rectify their original pixels."""
 
@@ -351,6 +371,7 @@ class CZURDocImageProcessor(PilBackend):
         return _read_rgb_image(self, image)
 
     @torch.inference_mode()
+    @auto_docstring
     def preprocess(
         self,
         images,
@@ -360,6 +381,14 @@ class CZURDocImageProcessor(PilBackend):
         return_tensors="pt",
         **kwargs,
     ):
+        r"""
+        document_corners (`list`, *optional*):
+            Source-space coordinates of the four corners for each image. A `None` item marks a missing detection.
+        crop (`bool`, *optional*, defaults to `True`):
+            Apply perspective cropping using the supplied corners. Disable this for already cropped inputs.
+        on_no_document (`str`, *optional*, defaults to `"keep"`):
+            Keep the full image or raise an exception when corners are missing for an image.
+        """
         if on_no_document not in ("keep", "error"):
             raise ValueError("on_no_document must be keep or error")
         if crop and document_corners is None:

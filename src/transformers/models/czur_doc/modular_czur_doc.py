@@ -2,6 +2,19 @@
 # Includes Apache-2.0 code and AGPL-3.0-only detector code.
 # The YOLO detector sections retain their AGPL-3.0-only license.
 # See LICENSE and LICENSES/README.md for provenance and terms.
+# The following notice applies only to the Apache-licensed portions.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import ast
 import copy
@@ -10,7 +23,7 @@ import json
 import math
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,7 +48,7 @@ from ...image_utils import ChannelDimension
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import ImagesKwargs
 from ...utils import ModelOutput, auto_docstring, can_return_tuple
-from ...utils.import_utils import requires, requires_backends
+from ...utils.import_utils import requires
 
 
 @auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
@@ -110,8 +123,6 @@ class CZURDocCropConfig(PreTrainedConfig):
         Epsilon used by detector batch-normalization layers.
     inference_head (`str`, *optional*):
         Name of the detector head used during inference.
-    fuse_for_inference (`bool`, *optional*, defaults to `True`):
-        Whether to fuse detector layers before inference.
     fused (`bool`, *optional*, defaults to `False`):
         Whether the detector graph is already fused.
     input_size (`int`, *optional*):
@@ -124,13 +135,56 @@ class CZURDocCropConfig(PreTrainedConfig):
     strides: list[float] | tuple[float, ...] = (8.0, 16.0, 32.0)
     batch_norm_eps: float = 0.001
     inference_head: str | None = None
-    fuse_for_inference: bool = True
     fused: bool = False
     input_size: int | None = None
 
     def __post_init__(self, **kwargs):
+        # Schema-3 bundles and the original Hub config can include this
+        # conversion hint, which is not a Transformers runtime setting.
+        kwargs.pop("fuse_for_inference", None)
         self.strides = tuple(self.strides)
         super().__post_init__(**kwargs)
+
+
+def _default_crop_config():
+    # Architecture metadata from CZUR-Research/czur_doc_small_hf.
+    return CZURDocCropConfig(
+        inference_head="one2one_only",
+        graph={
+            "backbone": [
+                [-1, 1, "Conv", [64, 3, 2]],
+                [-1, 1, "Conv", [128, 3, 2]],
+                [-1, 3, "C2f", [128, True]],
+                [-1, 1, "Conv", [256, 3, 2]],
+                [-1, 6, "C2f", [256, True]],
+                [-1, 1, "SCDown", [512, 3, 2]],
+                [-1, 6, "C2f", [512, True]],
+                [-1, 1, "SCDown", [1024, 3, 2]],
+                [-1, 3, "C2fCIB", [1024, True, True]],
+                [-1, 1, "SPPF", [1024, 5]],
+                [-1, 1, "PSA", [1024]],
+            ],
+            "head": [
+                [-1, 1, "nn.Upsample", ["None", 2, "nearest"]],
+                [[-1, 6], 1, "Concat", [1]],
+                [-1, 3, "C2f", [512]],
+                [-1, 1, "nn.Upsample", ["None", 2, "nearest"]],
+                [[-1, 4], 1, "Concat", [1]],
+                [-1, 3, "C2f", [256]],
+                [-1, 1, "Conv", [256, 3, 2]],
+                [[-1, 13], 1, "Concat", [1]],
+                [-1, 3, "C2f", [512]],
+                [-1, 1, "SCDown", [512, 3, 2]],
+                [[-1, 10], 1, "Concat", [1]],
+                [-1, 3, "C2fCIB", [1024, True, True]],
+                [[16, 19, 22], 1, "v10Pose", ["nc", "kpt_shape"]],
+            ],
+            "kpt_shape": [4, 3],
+            "nc": 1,
+            "scale": "s",
+            "scales": {"s": [0.33, 0.5, 1024]},
+        },
+    )
 
 
 @auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
@@ -138,9 +192,10 @@ class CZURDocCropConfig(PreTrainedConfig):
 class CZURDocConfig(PreTrainedConfig):
     r"""
     crop_config (`CZURDocCropConfig` or `dict`, *optional*):
-        Configuration for the document-corner detector.
+        Configuration for the document-corner detector. If omitted in the constructor, use the detector from the
+        default checkpoint. Pass `None` for a geometry-only model.
     uv_config (`CZURDocUVConfig` or `dict`, *optional*):
-        Configuration for the inverse-UV geometry network.
+        Configuration for the inverse-UV geometry network. If omitted, use the values from the default checkpoint.
     blur_uv (`bool`, *optional*, defaults to `True`):
         Whether to blur the predicted UV grid during rectification.
     """
@@ -148,12 +203,36 @@ class CZURDocConfig(PreTrainedConfig):
     model_type = "czur_doc"
     sub_configs_defaults = {
         "crop_config": SubConfigSpec(CZURDocCropConfig, optional=True),
-        "uv_config": SubConfigSpec(CZURDocUVConfig),
+        "uv_config": SubConfigSpec(
+            CZURDocUVConfig,
+            init_kwargs={
+                "backbone_depths": (3, 3, 9, 3),
+                "backbone_dims": (68, 136, 272, 544),
+                "decoder_depth": 2,
+                "decoder_local_kernel": 3,
+                "decoder_document_token": False,
+            },
+        ),
     }
 
-    crop_config: CZURDocCropConfig | dict | None = None
+    crop_config: CZURDocCropConfig | dict | None = field(default_factory=_default_crop_config)
     uv_config: CZURDocUVConfig | dict | None = None
     blur_uv: bool = True
+
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        """Load serialized settings without changing the defaults of existing checkpoints."""
+        config_dict = dict(config_dict)
+        if "crop_config" not in config_dict:
+            config_dict["crop_config"] = kwargs.pop("crop_config", None)
+        if config_dict.get("uv_config") is None:
+            config_dict["uv_config"] = {}
+        return super().from_dict(config_dict, **kwargs)
+
+    @classmethod
+    def from_json_file(cls, json_file):
+        """Read a configuration JSON, including legacy files without detector settings."""
+        return cls.from_dict(cls._dict_from_json_file(json_file))
 
 
 # Processor provenance carried over from image_processing_czur_doc.py:
@@ -467,10 +546,16 @@ def _sample_rectified_page(image, grid, crop_size, inverse, fill):
 
 
 class CZURDocImageProcessorKwargs(ImagesKwargs, total=False):
+    r"""
+    blur_uv (`bool`, *optional*, defaults to `True`):
+        Whether to smooth the UV displacement before rectification.
+    """
+
     blur_uv: bool
 
 
 @requires(backends=("torch",))
+@auto_docstring
 class CZURDocImageProcessor(PilBackend):
     """Crop images using caller-supplied corner coordinates and rectify their original pixels."""
 
@@ -483,6 +568,7 @@ class CZURDocImageProcessor(PilBackend):
         return _read_rgb_image(self, image)
 
     @torch.inference_mode()
+    @auto_docstring
     def preprocess(
         self,
         images,
@@ -492,6 +578,14 @@ class CZURDocImageProcessor(PilBackend):
         return_tensors="pt",
         **kwargs,
     ):
+        r"""
+        document_corners (`list`, *optional*):
+            Source-space coordinates of the four corners for each image. A `None` item marks a missing detection.
+        crop (`bool`, *optional*, defaults to `True`):
+            Apply perspective cropping using the supplied corners. Disable this for already cropped inputs.
+        on_no_document (`str`, *optional*, defaults to `"keep"`):
+            Keep the full image or raise an exception when corners are missing for an image.
+        """
         if on_no_document not in ("keep", "error"):
             raise ValueError("on_no_document must be keep or error")
         if crop and document_corners is None:
@@ -1443,26 +1537,37 @@ class UpFuseBlock(nn.Module):
 
     def __init__(self, in_channels: int, skip_channels: int, out_channels: int) -> None:
         super().__init__()
-        self.project = nn.Sequential(
-            nn.Conv2d(in_channels + skip_channels, out_channels, 1, bias=False),
-            LayerNorm2d(out_channels),
-            nn.GELU(),
+        # Keep the numbered parameter names in existing checkpoints.
+        self.project = nn.ModuleList(
+            [
+                nn.Conv2d(in_channels + skip_channels, out_channels, 1, bias=False),
+                LayerNorm2d(out_channels),
+                nn.GELU(),
+            ]
         )
         self.refine = LightConvNeXtBlock(out_channels, expansion=2)
 
     def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
         x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
-        return self.refine(self.project(torch.cat([x, skip], dim=1)))
+        x = torch.cat([x, skip], dim=1)
+        for layer in self.project:
+            x = layer(x)
+        return self.refine(x)
 
 
-class SpatialDecoderBlock(Block):
+class SpatialDecoderBlock(nn.Module):
     """Global token block followed by a local residual on the image tokens.
 
     An optional prefix token participates in attention but is not convolved.
     """
 
     def __init__(self, dim: int, num_heads: int, grid_size: int, kernel_size: int, document_token: bool = True):
-        super().__init__(dim, num_heads, mlp_ratio=4.0)
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim, eps=1e-6)
+        self.attn = CZURDocUVAttention(dim=dim, num_heads=num_heads)
+        self.drop_path = nn.Identity()
+        self.norm2 = nn.LayerNorm(dim, eps=1e-6)
+        self.mlp = Mlp(dim, dim * 4, dim)
         self.grid_size = grid_size
         self.prefix_tokens = int(document_token)
         self.local_norm = nn.LayerNorm(dim, eps=1e-6)
@@ -1480,7 +1585,8 @@ class SpatialDecoderBlock(Block):
         nn.init.zeros_(self.local_conv.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = super().forward(x)
+        x = x + self.drop_path(self.attn(self.norm1(x)))
+        x = x + self.drop_path(self.mlp(self.norm2(x)))
         if x.shape[1] != self.prefix_tokens + self.grid_size**2:
             raise ValueError("Spatial decoder token count does not match its image grid and prefix")
         image_tokens = x[:, self.prefix_tokens :, :]
@@ -1573,11 +1679,14 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
 
         c1, c2, c3, c4 = (int(x) for x in unet_channels)
         b1, b2, b3, b4 = backbone_channels
-        self.deep_project = nn.Sequential(
-            nn.Conv2d(b4, c4, 1, bias=False),
-            LayerNorm2d(c4),
-            nn.GELU(),
-            LightConvNeXtBlock(c4, expansion=2),
+        # Keep the numbered parameter names in existing checkpoints.
+        self.deep_project = nn.ModuleList(
+            [
+                nn.Conv2d(b4, c4, 1, bias=False),
+                LayerNorm2d(c4),
+                nn.GELU(),
+                LightConvNeXtBlock(c4, expansion=2),
+            ]
         )
         self.up3 = UpFuseBlock(c4, b3, c3)
         self.up2 = UpFuseBlock(c3, b2, c2)
@@ -1624,18 +1733,15 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
             torch.arange(uv_size, dtype=torch.float32),
             indexing="ij",
         )
-        self.register_buffer(
-            "identity_pix_128",
+        self.identity_pix_128 = nn.Buffer(
             torch.stack([identity_x, identity_y], dim=-1).unsqueeze(0),
             persistent=False,
         )
-        self.register_buffer(
-            "input_mean",
+        self.input_mean = nn.Buffer(
             torch.tensor((0.485, 0.456, 0.406), dtype=torch.float32).view(1, 3, 1, 1),
             persistent=False,
         )
-        self.register_buffer(
-            "input_std",
+        self.input_std = nn.Buffer(
             torch.tensor((0.229, 0.224, 0.225), dtype=torch.float32).view(1, 3, 1, 1),
             persistent=False,
         )
@@ -1684,7 +1790,9 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
             backbone_input = (x - self.input_mean.to(x.dtype)) / self.input_std.to(x.dtype)
         features = self.backbone(backbone_input)
 
-        unet = self.deep_project(features[3])
+        unet = features[3]
+        for layer in self.deep_project:
+            unet = layer(unet)
         unet = self.up3(unet, features[2])
         unet = self.up2(unet, features[1])
         unet = self.up1(unet, features[0])
@@ -1760,10 +1868,22 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
 # Integrated from image_processing_czur_doc.py.
 
 
+@auto_docstring
 @dataclass
 @requires(backends=("timm", "torchvision", "vision"))
 class CZURDocOutput(ModelOutput):
-    """UV grid in (B,H,W,2), with pixel-center coordinates in [-1,1]."""
+    r"""
+    last_hidden_state (`torch.Tensor`, *optional*):
+        Inverse UV grid of shape `(batch_size, height, width, 2)`, in normalized pixel-center coordinates.
+    images (`list`, *optional*):
+        Rectified RGB images and their crop metadata, when requested through `predict`.
+    document_corners (`list`, *optional*):
+        Per-image corner coordinates in the original image, if available.
+    detection_scores (`list`, *optional*):
+        Corner detector scores for images on which detection was run.
+    crop_metadata (`list`, *optional*):
+        Crop dimensions and inverse geometric transforms for each image.
+    """
 
     last_hidden_state: torch.Tensor | None = None
     images: list | None = None
@@ -1773,14 +1893,15 @@ class CZURDocOutput(ModelOutput):
 
 
 @requires(backends=("timm", "torchvision", "vision"))
+@auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
 class CZURDocModel(PreTrainedModel):
     """CZUR corner detector and Stage1 geometry only; no restoration heads."""
 
-    config_class = CZURDocConfig
+    config: CZURDocConfig
     base_model_prefix = "czur_doc"
     main_input_name = "pixel_values"
 
-    def __init__(self, config):
+    def __init__(self, config: CZURDocConfig):
         super().__init__(config)
         self.detector = CropModel(config.crop_config) if config.crop_config is not None else None
         if self.detector is not None:
@@ -1838,15 +1959,19 @@ class CZURDocModel(PreTrainedModel):
                 init.copy_(buf, torch.tensor(values, device=buf.device, dtype=buf.dtype).view(1, 3, 1, 1))
 
     @can_return_tuple
-    def forward(self, pixel_values, **kwargs):
-        """Run the geometry stage on already cropped and normalized tensors."""
+    @auto_docstring
+    def forward(self, pixel_values: torch.Tensor, **kwargs) -> CZURDocOutput:
+        r"""
+        pixel_values (`torch.Tensor`):
+            Already cropped and normalized RGB pixels, shaped `(batch_size, 3, height, width)`.
+        """
         prediction = self.geometry(pixel_values.float())
         return CZURDocOutput(last_hidden_state=prediction["grid_small"])
 
     @staticmethod
+    @requires(backends=("cv2",))
     @torch.inference_mode()
     def _detect_quad(detector, source):
-        requires_backends(detector, ["cv2"])
         import cv2
 
         result = detector.predict(source=source[..., ::-1].copy())[0]
