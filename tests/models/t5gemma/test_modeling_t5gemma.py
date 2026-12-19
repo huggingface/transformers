@@ -29,10 +29,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin, assert_similar_generate_outputs
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -570,7 +572,7 @@ class T5GemmaModelTester:
 
 
 @require_torch
-class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             T5GemmaModel,
@@ -994,10 +996,6 @@ class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
                     [self.model_tester.num_attention_heads, encoder_seq_length, encoder_key_length],
                 )
 
-    @unittest.skip("Mismatch issue doesn't exist in T5Gemma.")
-    def test_load_with_mismatched_shapes(self):
-        pass
-
     # Based on tests.generation.test_utils.GenerationTesterMixin.test_generate_continue_from_cache
     # Updated decoder_attention_mask to consider the appended bos token
     @pytest.mark.generate
@@ -1416,11 +1414,7 @@ class T5GemmaEncoderOnlyModelTester:
 
         config = self.get_config()
 
-        return (
-            config,
-            input_ids,
-            attention_mask,
-        )
+        return config, input_ids, attention_mask
 
     def create_and_check_model(
         self,

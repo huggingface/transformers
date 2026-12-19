@@ -26,10 +26,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -292,7 +294,7 @@ class LongformerModelTester(ModelTesterConfigMixin):
 
 @require_torch
 @skip_tpu("model aborts in the sliding chunks attention")
-class LongformerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class LongformerModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = LongformerModelTester
 
     all_model_classes = (

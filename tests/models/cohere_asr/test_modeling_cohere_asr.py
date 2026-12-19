@@ -18,17 +18,15 @@ import unittest
 
 from transformers import AutoProcessor, CohereAsrConfig, CohereAsrForConditionalGeneration, is_torch_available
 from transformers.audio_utils import load_audio
+from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
 from transformers.testing_utils import Expectations, cleanup, require_torch, slow, torch_device
 
+from ..._helpers import floats_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    GenerationTesterMixin,
-    ModelTesterMixin,
-    floats_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import GenerationTesterMixin, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -155,7 +153,7 @@ class CohereAsrModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = CohereAsrModelTester
 
     all_model_classes = (CohereAsrModel, CohereAsrForConditionalGeneration) if is_torch_available() else ()
@@ -217,7 +215,7 @@ class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
         # proj_out conversion only applies to ForConditionalGeneration, not the base model
         super().test_reverse_loading_mapping(skip_base_model=True)
 
-    # Copied from tests.models.moonshine_streaming.test_modeling_moonshine_streaming.MoonshineStreamingModelTest.test_resize_tokens_embeddings
+    # Overridden: the model takes `input_features` and `decoder_input_ids`
     def test_resize_tokens_embeddings(self):
         (
             original_config,
@@ -228,8 +226,11 @@ class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
 
         for model_class in self.all_model_classes:
             config = copy.deepcopy(original_config)
-            model = model_class(config)
-            model.to(torch_device)
+            if is_deepspeed_zero3_enabled():
+                model = model_class._from_config(config)
+            else:
+                model = model_class(config)
+                model.to(torch_device)
 
             if self.model_tester.is_training is False:
                 model.eval()
@@ -245,7 +246,9 @@ class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
             # Check that it actually resizes the embeddings matrix
             self.assertEqual(model_embed.weight.shape[0], cloned_embeddings.shape[0] + 10)
             # Check that the model can still do a forward pass successfully (every parameter should be resized)
-            model(**self._prepare_for_class(inputs_dict, model_class))
+            if not is_deepspeed_zero3_enabled():
+                # A distributed launcher is needed for the forward pass when deepspeed is enabled
+                model(**self._prepare_for_class(inputs_dict, model_class))
 
             # Check that resizing the token embeddings with a smaller vocab size decreases the model's vocab size
             model_embed = model.resize_token_embeddings(model_vocab_size - 15)
@@ -256,7 +259,8 @@ class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
             # make sure that decoder_input_ids are resized
             if "decoder_input_ids" in inputs_dict:
                 inputs_dict["decoder_input_ids"].clamp_(max=model_vocab_size - 15 - 1)
-            model(**self._prepare_for_class(inputs_dict, model_class))
+            if not is_deepspeed_zero3_enabled():
+                model(**self._prepare_for_class(inputs_dict, model_class))
 
             # Check that adding and removing tokens has not modified the first part of the embedding matrix.
             models_equal = True
@@ -266,7 +270,7 @@ class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
 
             self.assertTrue(models_equal)
 
-    # Copied from tests.models.moonshine_streaming.test_modeling_moonshine_streaming.MoonshineStreamingModelTest.test_resize_embeddings_untied
+    # Overridden for the same reasons as `test_resize_tokens_embeddings`
     def test_resize_embeddings_untied(self):
         (
             original_config,
@@ -300,7 +304,9 @@ class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
             if output_embeds.bias is not None:
                 self.assertEqual(output_embeds.bias.shape[0], model_vocab_size + 10)
             # Check that the model can still do a forward pass successfully (every parameter should be resized)
-            model(**self._prepare_for_class(inputs_dict, model_class))
+            if not is_deepspeed_zero3_enabled():
+                # A distributed launcher is needed for the forward pass when deepspeed is enabled
+                model(**self._prepare_for_class(inputs_dict, model_class))
 
             # Check that resizing the token embeddings with a smaller vocab size decreases the model's vocab size
             model.resize_token_embeddings(model_vocab_size - 15)
@@ -315,7 +321,9 @@ class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
             if "decoder_input_ids" in inputs_dict:
                 inputs_dict["decoder_input_ids"].clamp_(max=model_vocab_size - 15 - 1)
             # Check that the model can still do a forward pass successfully (every parameter should be resized)
-            model(**self._prepare_for_class(inputs_dict, model_class))
+            if not is_deepspeed_zero3_enabled():
+                # A distributed launcher is needed for the forward pass when deepspeed is enabled
+                model(**self._prepare_for_class(inputs_dict, model_class))
 
     @unittest.skip(reason="Not known - aborted for now, not super important")
     def test_sdpa_can_dispatch_on_flash(self):
@@ -368,6 +376,9 @@ class CohereAsrIntegrationTest(unittest.TestCase):
                 ("cuda", None): [
                     " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees."
                 ],
+                ("tpu", None): [
+                    " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees."
+                ],
             }
         ).get_expectation()
         self.assertEqual(text, EXPECTED_OUTPUT)
@@ -406,6 +417,9 @@ class CohereAsrIntegrationTest(unittest.TestCase):
                 ("cuda", None): [
                     " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees."
                 ],
+                ("tpu", None): [
+                    " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees."
+                ],
             }
         ).get_expectation()
         EXPECTED_OUTPUT_NOPNC = Expectations(
@@ -414,6 +428,9 @@ class CohereAsrIntegrationTest(unittest.TestCase):
                     " yesterday it was 35 degrees in barcelona but today the temperature will go down to minus 20 degrees"
                 ],
                 ("cuda", None): [
+                    " yesterday it was 35 degrees in barcelona but today the temperature will go down to minus 20 degrees"
+                ],
+                ("tpu", None): [
                     " yesterday it was 35 degrees in barcelona but today the temperature will go down to minus 20 degrees"
                 ],
             }
@@ -482,6 +499,10 @@ class CohereAsrIntegrationTest(unittest.TestCase):
                     " This week, I traveled to Chicago to deliver my final farewell address to the nation, following in the tradition of presidents before me. It was an opportunity to say thank you. Whether we've seen eye to eye or rarely agreed at all, my conversations with you, the American people, in living rooms and schools, at farms and on factory floors, at diners and on distant military outposts, all these conversations are what have kept me honest, kept me inspired, and kept me going. Every day I learned from you. You made me a better president and you made me a better man. Over the course of these eight years, I've seen the goodness, the resilience, and the hope of the American.",
                 ],
                 ("cuda", None): [
+                    " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees.",
+                    " This week, I traveled to Chicago to deliver my final farewell address to the nation, following in the tradition of presidents before me. It was an opportunity to say thank you. Whether we've seen eye to eye or rarely agreed at all, my conversations with you, the American people, in living rooms and schools, at farms and on factory floors, at diners and on distant military outposts, all these conversations are what have kept me honest, kept me inspired, and kept me going. Every day I learned from you. You made me a better president and you made me a better man. Over the course of these eight years, I've seen the goodness, the resilience, and the hope of the American."
+                ],
+                ("tpu", None): [
                     " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees.",
                     " This week, I traveled to Chicago to deliver my final farewell address to the nation, following in the tradition of presidents before me. It was an opportunity to say thank you. Whether we've seen eye to eye or rarely agreed at all, my conversations with you, the American people, in living rooms and schools, at farms and on factory floors, at diners and on distant military outposts, all these conversations are what have kept me honest, kept me inspired, and kept me going. Every day I learned from you. You made me a better president and you made me a better man. Over the course of these eight years, I've seen the goodness, the resilience, and the hope of the American."
                 ],

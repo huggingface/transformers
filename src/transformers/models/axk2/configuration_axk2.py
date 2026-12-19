@@ -42,7 +42,7 @@ class AXK2Config(PreTrainedConfig):
     index_n_heads (`int`, *optional*, defaults to 16):
         Number of heads for the indexer projections (DSA).
     gated_norm_rank (`int`, *optional*, defaults to 16):
-        Bottleneck rank for the low-rank input-dependent gate used by `AXK2GatedRMSNorm`. The gate wraps
+        Bottleneck rank for the low-rank input-dependent gate used by `AXK2RMSNormGated`. The gate wraps
         `input_layernorm` on every layer and `post_attention_layernorm` on MoE layers.
 
     ```python
@@ -147,6 +147,10 @@ class AXK2Config(PreTrainedConfig):
             self.layer_types = ["indexed_attention"] * self.num_hidden_layers
 
         super().__post_init__(**kwargs)
+
+    @property
+    def index_group_size(self) -> int:
+        return 1
 
     def validate_architecture(self):
         super().validate_architecture()

@@ -39,6 +39,7 @@ if is_torch_available():
     )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class Starcoder2ModelTester(CausalLMModelTester):
@@ -47,7 +48,7 @@ class Starcoder2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Starcoder2ModelTest(CausalLMModelTest, unittest.TestCase):
+class Starcoder2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Starcoder2ModelTester
 
     def test_config(self):
