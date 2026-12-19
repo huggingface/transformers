@@ -92,6 +92,11 @@ class BertTokenizer(TokenizersBackend):
         self.do_lower_case = do_lower_case
         self.tokenize_chinese_chars = tokenize_chinese_chars
         self.strip_accents = strip_accents
+        # A vocab file path must be read in Python (keeping each line verbatim apart from the trailing
+        # newline); handing the path to `WordPiece` lets the backend strip leading/trailing whitespace
+        # (e.g. no-break spaces U+00A0/U+202F) from pieces, silently dropping and remapping ids (#52187).
+        if isinstance(vocab, str):
+            vocab = load_vocab(vocab)
         if vocab is None:
             vocab = {
                 str(pad_token): 0,

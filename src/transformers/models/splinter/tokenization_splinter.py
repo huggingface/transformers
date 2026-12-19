@@ -92,6 +92,11 @@ class SplinterTokenizer(TokenizersBackend):
         strip_accents: bool | None = None,
         **kwargs,
     ):
+        # Read a vocab file path in Python so pieces are kept verbatim (apart from the trailing newline);
+        # passing the path to `WordPiece` lets the backend strip leading/trailing whitespace such as
+        # no-break spaces (U+00A0/U+202F), silently dropping and remapping token ids (#52187).
+        if isinstance(vocab, str):
+            vocab = load_vocab(vocab)
         self._vocab = (
             vocab
             if vocab is not None

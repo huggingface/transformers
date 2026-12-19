@@ -14,6 +14,8 @@
 # limitations under the License.
 """Tokenization classes for MPNet."""
 
+import collections
+
 from tokenizers import Tokenizer, decoders, normalizers, pre_tokenizers, processors
 from tokenizers.models import WordPiece
 
@@ -25,6 +27,18 @@ from ...utils import logging
 logger = logging.get_logger(__name__)
 
 VOCAB_FILES_NAMES = {"vocab_file": "vocab.txt", "tokenizer_file": "tokenizer.json"}
+
+
+# Copied from transformers.models.bert.tokenization_bert.load_vocab
+def load_vocab(vocab_file):
+    """Loads a vocabulary file into a dictionary."""
+    vocab = collections.OrderedDict()
+    with open(vocab_file, "r", encoding="utf-8") as reader:
+        tokens = reader.readlines()
+    for index, token in enumerate(tokens):
+        token = token.rstrip("\n")
+        vocab[token] = index
+    return vocab
 
 
 class MPNetTokenizer(TokenizersBackend):
@@ -102,6 +116,11 @@ class MPNetTokenizer(TokenizersBackend):
         **kwargs,
     ):
         # Initialize vocab
+        # Read a vocab file path in Python so pieces are kept verbatim (apart from the trailing newline);
+        # passing the path to `WordPiece` lets the backend strip leading/trailing whitespace such as
+        # no-break spaces (U+00A0/U+202F), silently dropping and remapping token ids (#52187).
+        if isinstance(vocab, str):
+            vocab = load_vocab(vocab)
         self._vocab = vocab if vocab is not None else {}
 
         # Initialize the tokenizer with WordPiece model
