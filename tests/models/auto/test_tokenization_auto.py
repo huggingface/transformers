@@ -110,15 +110,40 @@ class AutoTokenizerTest(unittest.TestCase):
         "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
     ]
 
+    @parameterized.expand(BYTE_LEVEL_LLAMA_TOKENIZER_CLASS_CHECKPOINTS)
     @slow
     @require_tokenizers
-    @parameterized.expand(BYTE_LEVEL_LLAMA_TOKENIZER_CLASS_CHECKPOINTS)
     def test_byte_level_llama_tokenizer_class_uses_tokenizers_backend(self, repo_id):
         text = "Hello world. 嗯，"
         tokenizer = AutoTokenizer.from_pretrained(repo_id)
-        # exact type: LlamaTokenizer subclasses TokenizersBackend
         self.assertIs(type(tokenizer), TokenizersBackend)
         self.assertEqual(tokenizer.decode(tokenizer.encode(text, add_special_tokens=False)), text)
+
+    @parameterized.expand(
+        [
+            # (repo_id, add_eos_token, padding_side)
+            # Hub class replaced by `TokenizersBackend`, whose `tokenizer.json` adds no BOS and pads right
+            ("deepseek-ai/DeepSeek-V2-Lite", False, "left"),
+            # Config sets `add_eos_token: true`
+            ("intfloat/e5-mistral-7b-instruct", True, "left"),
+            # `tokenizer.json` sets right padding
+            ("Salesforce/SFR-Embedding-Mistral", True, "right"),
+        ]
+    )
+    @slow
+    @require_tokenizers
+    def test_llama_hub_tokenizer_class_keeps_llama_defaults(self, repo_id, add_eos_token, padding_side):
+        # The Hub `tokenizer_class` is `LlamaTokenizerFast`. Whichever class loads, BOS/EOS and padding side follow
+        # Llama's defaults unless the checkpoint's config overrides them
+        tokenizer = AutoTokenizer.from_pretrained(repo_id)
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], tokenizer.bos_token_id)
+        self.assertEqual(input_ids[-1] == tokenizer.eos_token_id, add_eos_token)
+        self.assertEqual(tokenizer.padding_side, padding_side)
+
+        # A user kwarg still wins over these defaults
+        tokenizer = AutoTokenizer.from_pretrained(repo_id, padding_side="right" if padding_side == "left" else "left")
+        self.assertNotEqual(tokenizer.padding_side, padding_side)
 
     @slow
     def test_tokenizer_from_pretrained(self):
