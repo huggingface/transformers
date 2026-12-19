@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from huggingface_hub import hf_hub_download
 from parameterized import parameterized
 
 import transformers
@@ -1055,6 +1056,35 @@ class NopConfig(PreTrainedConfig):
             mock_tb.assert_not_called()
             self.assertIs(result, mock_tokenizer)
 
+    @parameterized.expand(
+        [
+            # qwen3_5, tokenizer_class TokenizersBackend (#50902)
+            ("datalab-to/surya-ocr-2", "a4f629809eec889a2c4fa23e197e85b6027e4d96"),
+            # qwen3_5, tokenizer_class PreTrainedTokenizerFast (#49578)
+            ("tencent/WeMM-Embedding-2B", "bbd6cd4bf52cfc6716f752a2df80b2706720bd95"),
+            # qwen2, tokenizer_class PreTrainedTokenizerFast
+            ("Qwen/CodeQwen1.5-7B-Chat", "7b0cc3380fe815e6f08fe2f80c03e05a8b1883d8"),
+            ("datalab-to/surya-ocr-2.5", "4b3f4752bd4d40680afdf756f8fced3b3b55e714"),
+            ("vllm/small_qwen3_5_20b", "b6538eb1b2b087366b129abef23d377f852cecf4"),
+        ]
+    )
+    @slow
+    @require_tokenizers
+    def test_generic_hub_tokenizer_class_kept_for_incorrect_hub_class_model_types(self, repo_id, revision):
+        """The Hub class is generic (TokenizersBackend or PreTrainedTokenizerFast) and the model type is in
+        MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS: the Hub class is kept and tokenizer.json is used unchanged."""
+        from tokenizers import Tokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(repo_id, revision=revision)
+        # exact type: model-specific classes subclass TokenizersBackend
+        self.assertIs(type(tokenizer), TokenizersBackend)
+
+        raw = Tokenizer.from_file(hf_hub_download(repo_id, "tokenizer.json", revision=revision))
+        text = "Hello world. 嗯，foo_bar\n\n123 "
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        self.assertEqual(ids, raw.encode(text, add_special_tokens=False).ids)
+        self.assertEqual(tokenizer.decode(ids), raw.decode(ids, skip_special_tokens=False))
+
     @require_tokenizers
     @parameterized.expand([p for p in MODEL_IDS_TO_TOKENIZERS_BACKEND if "*" not in p])
     def test_roundtrip_models_without_tokenizer_class(self, repo_id):
@@ -1107,6 +1137,7 @@ class NopConfig(PreTrainedConfig):
         "deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
         "naver-clova-ix/donut-base-finetuned-docvqa",
         "almanach/camembertv2-base",
+        "datalab-to/surya-ocr-2",
     ]
 
     @slow

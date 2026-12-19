@@ -398,7 +398,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
 )
 
 # Models with incorrect tokenizer_class in their Hub tokenizer_config.json files.
-# These models will be forced to use TokenizersBackend.
+# AutoTokenizer ignores that class and uses the class registered for the model type, else TokenizersBackend.
 MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS: set[str] = {
     "arctic",
     "chatlm",
@@ -891,12 +891,14 @@ class AutoTokenizer:
                 "MistralCommonBackend",
             ):
                 # If the hub class is known incorrect for this model type, use the registered class; otherwise trust the hub.
+                # A generic TokenizersBackend declaration is never incorrect: it loads tokenizer.json as-is.
                 class_name = (
                     registered_class_name
                     if (
                         config_model_type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
                         or config_model_name in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
                     )
+                    and _hub_class not in ("TokenizersBackend", "PreTrainedTokenizerFast")
                     else _hub_class
                 )
                 tokenizer_class = tokenizer_class_from_name(class_name)
