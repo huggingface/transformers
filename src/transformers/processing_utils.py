@@ -1397,6 +1397,7 @@ class ProcessorMixin(PushToHubMixin):
         local_files_only = kwargs.pop("local_files_only", False)
         revision = kwargs.pop("revision", None)
         subfolder = kwargs.pop("subfolder", "")
+        kwargs.pop("code_revision", None)
 
         # Resolve the revision once, so that the template listing and all the files below come from the same repo state
         revision = resolve_revision(
@@ -2093,7 +2094,8 @@ class ProcessorMixin(PushToHubMixin):
             processor_dict: Dict containing nested processor config (from `processor_config.json`).
         """
         # Remove subfolder from kwargs to avoid duplicate keyword arguments
-        keys_to_remove = set({"return_unused_kwargs"})
+        # `code_revision` is only for the Auto classes that load the sub-processors
+        keys_to_remove = {"return_unused_kwargs", "code_revision"}
         processor_sig = list(inspect.signature(cls.__init__).parameters)
 
         # get attributes from processor init signature
@@ -2112,6 +2114,7 @@ class ProcessorMixin(PushToHubMixin):
                 if "PixtralProcessor" in cls.__name__:
                     from .tokenization_utils_tokenizers import TokenizersBackend
 
+                    loading_kwargs.pop("code_revision", None)
                     tokenizer = TokenizersBackend.from_pretrained(pretrained_model_name_or_path, **loading_kwargs)
                 else:
                     tokenizer = cls._load_tokenizer_from_pretrained(

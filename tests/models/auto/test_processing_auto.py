@@ -576,6 +576,23 @@ class AutoFeatureExtractorTest(unittest.TestCase):
         self.assertEqual(processor.__class__.__name__, "CustomOmniProcessor")
         self.assertEqual(processor.image_processor.__class__.__name__, "CustomImageProcessorOwnFromDict")
 
+    def test_from_pretrained_dynamic_processor_forwards_code_revision(self):
+        """The code of a custom processor and all its sub-processors comes from `code_revision`, not from `main`."""
+        code_revision = "f3557c45270d91469b6cc241a48fa07f2f028948"  # the code on `main` has changed since
+        processor = AutoProcessor.from_pretrained(
+            "hf-internal-testing/test_dynamic_processor_code_revision",
+            code_revision=code_revision,
+            trust_remote_code=True,
+        )
+        for component in (
+            processor,
+            processor.image_processor,
+            processor.video_processor,
+            processor.feature_extractor,
+            processor.tokenizer,
+        ):
+            self.assertIn(code_revision, type(component).__module__)
+
     def test_auto_processor_creates_tokenizer(self):
         processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-random-bert")
         self.assertEqual(processor.__class__.__name__, "BertTokenizer")

@@ -281,3 +281,10 @@ class PixtralProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertIn("input_ids", inputs_image)
         self.assertTrue(len(inputs_image["input_ids"]) == 5)
         self.assertTrue(len(inputs_image["pixel_values"]) == 5)
+
+    def test_code_revision_is_not_kept(self):
+        _, kwargs = PixtralProcessor.get_processor_dict(self.tmpdirname, code_revision="main")
+        self.assertNotIn("code_revision", kwargs)
+
+        processor = PixtralProcessor.from_pretrained(self.tmpdirname, code_revision="main")
+        self.assertNotIn("code_revision", processor.tokenizer.init_kwargs)
