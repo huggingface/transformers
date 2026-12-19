@@ -1406,6 +1406,59 @@ class TestMistralCommonBackend(unittest.TestCase):
             )
             self.assertEqual(token, expected.tokens)
 
+    def test_batch_apply_chat_template_tools_per_conversation(self):
+        conversations = [
+            [
+                {"role": "user", "content": "What is the temperature in Paris?"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "azerty123",
+                            "function": {"name": "get_current_weather", "arguments": {"location": "Paris"}},
+                        }
+                    ],
+                },
+                {"role": "tool", "name": "get_current_weather", "content": "22", "tool_call_id": "azerty123"},
+            ],
+            [{"role": "user", "content": "Hi!"}],
+        ]
+        weather_tool = {
+            "type": "function",
+            "function": {
+                "name": "get_current_weather",
+                "description": "Get the current weather in a given location",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"location": {"type": "string", "description": "The city, e.g. Paris"}},
+                    "required": ["location"],
+                },
+            },
+        }
+        tools = [[weather_tool], None]
+
+        expected_tokenized = [
+            self.ref_tokenizer.encode_chat_completion(
+                ChatCompletionRequest.from_openai(conversation, tools=conversation_tools)
+            )
+            for conversation, conversation_tools in zip(conversations, tools)
+        ]
+
+        text_outputs = self.tokenizer.apply_chat_template(conversations, tools=tools, tokenize=False)
+        token_outputs = self.tokenizer.apply_chat_template(conversations, tools=tools, tokenize=True).input_ids
+
+        self.assertEqual(len(text_outputs), len(expected_tokenized))
+        for text, token, expected in zip(text_outputs, token_outputs, expected_tokenized):
+            self.assertEqual(
+                text, self.ref_tokenizer.decode(tokens=expected.tokens, special_token_policy=SpecialTokenPolicy.KEEP)
+            )
+            self.assertEqual(token, expected.tokens)
+        self.assertIn("get_current_weather", text_outputs[0].split("[/AVAILABLE_TOOLS]")[0])
+        self.assertNotIn("[AVAILABLE_TOOLS]", text_outputs[1])
+
+        with self.assertRaisesRegex(ValueError, "1 lists of tools for 2 conversations"):
+            self.tokenizer.apply_chat_template(conversations, tools=[[weather_tool]], tokenize=False)
+
     def test_batch_apply_chat_template_images(self):
         conversations = [
             [

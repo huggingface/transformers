@@ -1858,6 +1858,43 @@ class ProcessorTesterMixin:
         result_none = processor.apply_chat_template(messages_with_none, tokenize=True)
         self.assertIsInstance(result_none, list)
 
+    def test_apply_chat_template_tools_per_conversation(self):
+        processor = self.get_processor()
+
+        if processor.chat_template is None:
+            self.skipTest("Processor has no chat template")
+
+        if "tool" not in processor.chat_template:  # good heuristic to check if template supports tools
+            self.skipTest("Chat template does not support tools")
+
+        weather_tool = {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get the weather in a city",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            },
+        }
+        conversations = [
+            [{"role": "user", "content": [{"type": "text", "text": "What is the weather in Paris?"}]}],
+            [{"role": "user", "content": [{"type": "text", "text": "Hi!"}]}],
+        ]
+        tools = [[weather_tool], None]
+
+        expected = [
+            processor.apply_chat_template(chat, tools=chat_tools, add_generation_prompt=True, tokenize=False)
+            for chat, chat_tools in zip(conversations, tools)
+        ]
+        if "get_weather" not in expected[0]:
+            self.skipTest("Chat template does not render tools")
+
+        # Each conversation is rendered with its own tools, as it is on its own
+        rendered = processor.apply_chat_template(
+            conversations, tools=tools, add_generation_prompt=True, tokenize=False
+        )
+        self.assertEqual(rendered, expected)
+        self.assertNotIn("get_weather", rendered[1])
+
     def _count_embed_tokens(self, processor, inputs, modality):
         """Counts the tokens holding the embeddings in each item's replacement, as vLLM does."""
         if "text_replacement_offsets" not in inputs:

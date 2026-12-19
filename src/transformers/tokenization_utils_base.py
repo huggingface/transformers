@@ -3044,7 +3044,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
     def apply_chat_template(
         self,
         conversation: list[dict[str, str]] | list[list[dict[str, str]]],
-        tools: list[dict | Callable] | None = None,
+        tools: list[dict | Callable] | list[list[dict | Callable] | None] | None = None,
         documents: list[dict[str, str]] | None = None,
         chat_template: str | None = None,
         add_generation_prompt: bool = False,
@@ -3074,6 +3074,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 giving the name, description and argument types for the tool. See our
                 [tool use guide](https://huggingface.co/docs/transformers/en/chat_extras#passing-tools)
                 for more information.
+                When `conversation` is a batch, `tools` can also hold one list of tools (or `None`) per conversation,
+                and each conversation is then rendered with its own tools.
             documents (`list[dict[str, str]]`, *optional*):
                 A list of dicts representing documents that will be accessible to the model if it is performing RAG
                 (retrieval-augmented generation). If the template does not support RAG, this argument will have no
