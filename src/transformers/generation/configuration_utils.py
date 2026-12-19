@@ -288,6 +288,9 @@ class GenerationConfig(PushToHubMixin):
         output_logits (`bool`):
             Whether or not to return the unprocessed prediction logit scores. See `logits` under returned tensors for
             more details.
+        output_num_accepted_tokens (`bool`):
+            During assisted decoding, setting `output_num_drafted_tokens=True` will return an additional list containing the
+            number of accepted tokens from the assistant's draft in each round.
         return_dict_in_generate (`bool`):
             Whether or not to return a [`~utils.ModelOutput`], as opposed to returning exclusively the generated
             sequence. This flag must be set to `True` to return the generation cache (when `use_cache` is `True`)
@@ -330,7 +333,7 @@ class GenerationConfig(PushToHubMixin):
             The confidence threshold for the assistant model. If the assistant model's confidence in its prediction for the current token is lower
             than this threshold, the assistant model stops the current token generation iteration, even if the number of _speculative tokens_
             (defined by `num_assistant_tokens`) is not yet reached. The assistant's confidence threshold is adjusted throughout the speculative iterations to reduce the number of unnecessary draft and target forward passes, biased towards avoiding false negatives.
-            `assistant_confidence_threshold` value is persistent over multiple generation calls with the same assistant model.
+            `assistant_confidence_threshold` is reset to its initial value after each generation call.
             It is an unsupervised version of the dynamic speculation lookahead
             from Dynamic Speculation Lookahead Accelerates Speculative Decoding of Large Language Models <https://huggingface.co/papers/2405.04304>.
         prompt_lookup_num_tokens (`int`, *optional*):
@@ -448,6 +451,7 @@ class GenerationConfig(PushToHubMixin):
         self.output_hidden_states = kwargs.pop("output_hidden_states", None)
         self.output_scores = kwargs.pop("output_scores", None)
         self.output_logits = kwargs.pop("output_logits", None)
+        self.output_num_accepted_tokens = kwargs.pop("output_num_accepted_tokens", None)
         self.return_dict_in_generate = kwargs.pop("return_dict_in_generate", None)
 
         # Special tokens that can be used at generation time

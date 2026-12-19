@@ -37,6 +37,7 @@ from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -80,7 +81,7 @@ class Dots3NoteTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Dots3NoteTextModelTest(CausalLMModelTest, unittest.TestCase):
+class Dots3NoteTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Dots3NoteTextModelTester
     test_all_params_have_gradient = False  # The shared DSA indexer has no auxiliary training loss.
     is_compression_based = True
@@ -312,6 +313,9 @@ class Dots3NoteHubIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "\ufffd3\u0229\u0016\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\u001f"
                     "\ufffd1\ufffd(\u007fj\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd"
                 ),
+                ("tpu", None): (
+                    "\ufffd3ȩ\x16\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\x1f\ufffd1\ufffd\x16\ufffd\ufffdG\ufffd\x7fj\ufffd<dots_function_response>H\x1f\ufffd"
+                ),
             }
         )
         self._check_generation("text", None, "Briefly introduce yourself.", expected)
@@ -332,6 +336,9 @@ class Dots3NoteHubIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "\ufffd3\u0229\u0016\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\u001f"
                     "\ufffdG\ufffd\u007fj\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd<do"
                     "ts_function_response>H"
+                ),
+                ("tpu", None): (
+                    "\ufffd3ȩ\x16\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\x1f\ufffd1\ufffd(\x7fj\ufffd<dots_function_response>H\x1f\ufffdG\ufffd\x7fj\ufffd"
                 ),
             }
         )
@@ -363,6 +370,11 @@ class Dots3NoteHubIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "unction_response>H"
                 ),
                 ("xpu", None): (
+                    "\ufffd3\u0229(\u007fj\ufffd<dots_function_response>H\u001f\ufffd1\ufffd\ufffd\ufffd"
+                    "\ufffd<no_think>\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd<dots_f"
+                    "unction_response>H"
+                ),
+                ("tpu", None): (
                     "\ufffd3\u0229(\u007fj\ufffd<dots_function_response>H\u001f\ufffd1\ufffd\ufffd\ufffd"
                     "\ufffd<no_think>\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd<dots_f"
                     "unction_response>H"

@@ -208,6 +208,7 @@ class MuseGlimmerAssistantIntegrationTest(MemoryCleanupMixin, unittest.TestCase)
         expected = Expectations(
             {
                 ("cuda", None): " to find your gift. The purpose of life is to give it away.\n\nThe meaning of life is to find your gift",
+                ("xpu", 5): " to find your gift. The purpose of life is to give it away.\n\nThe meaning of life is to find your gift",
             }
         )
         # fmt: on

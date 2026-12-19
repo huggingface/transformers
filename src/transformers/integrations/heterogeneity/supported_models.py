@@ -108,14 +108,16 @@ def llama4() -> HeterogeneousModelingSpec:
         skip_support=SkipSupport(
             skip_descriptors={
                 "attention": {
-                    "input_layernorm": get_skip_replacement_factory(ReturnEntry(arg_name="x", transform=_identity)),
+                    "input_layernorm": get_skip_replacement_factory(
+                        ReturnEntry(arg_name="hidden_states", transform=_identity)
+                    ),
                     "self_attn": get_skip_replacement_factory(
                         [ReturnEntry(arg_name="hidden_states", transform=torch.zeros_like), None]
                     ),
                 },
                 "mlp": {
                     "post_attention_layernorm": get_skip_replacement_factory(
-                        ReturnEntry(arg_name="x", transform=_identity)
+                        ReturnEntry(arg_name="hidden_states", transform=_identity)
                     ),
                     ("feed_forward", Llama4TextMLP): get_skip_replacement_factory(
                         ReturnEntry(arg_name="x", transform=torch.zeros_like)

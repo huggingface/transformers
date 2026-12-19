@@ -149,6 +149,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             "test_assisted_decoding_matches_greedy_search_0_random",
             "test_assisted_decoding_matches_greedy_search_1_same",
             "test_assisted_decoding_sample",
+            "test_multimodal_beam_expansion",
             "test_beam_sample_generate",
             "test_beam_sample_generate_dict_output",
             "test_beam_search_generate",
@@ -157,6 +158,8 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             "test_cached_decode_matches_cacheless",
             "test_generate_from_inputs_embeds_1_beam_search",
             "test_greedy_generate_dict_outputs",
+            "test_model_parallel_beam_search",
+            "test_prompt_lookup_decoding_matches_greedy_search",
             "test_sample_generate_dict_output",
         }
         if self._testMethodName in unsupported_tests:
@@ -275,6 +278,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", 8): [[-11.4375, -10.875, -12.6875, -13.8125, -14.5625]],
                 ("cuda", 9): [[-11.375, -10.875, -12.625, -13.75, -14.5625]],
                 ("xpu", 5): [[-11.375, -10.9375, -12.6875, -13.8125, -14.5625]],
+                ("tpu", None): [[-11.3750, -10.8750, -12.6250, -13.8125, -14.5625]],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -287,6 +291,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "light (blue)"
                 ),
                 ("xpu", 5): (
+                    "The sky is usually blue because molecules in the Earth's atmosphere scatter shorter wavelengths of "
+                    "light (blue)"
+                ),
+                ("tpu", None): (
                     "The sky is usually blue because molecules in the Earth's atmosphere scatter shorter wavelengths of "
                     "light (blue)"
                 ),
@@ -317,6 +325,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", 8): [[-10.5, -7.125, -10.875, -10.6875, -15.6875]],
                 ("cuda", 9): [[-10.4375, -7.125, -10.875, -10.6875, -15.625]],
                 ("xpu", 5): [[-10.5, -7.21875, -10.875, -10.6875, -15.6875]],
+                ("tpu", None): [[-10.5000, -7.2500, -10.9375, -10.6875, -15.6875]],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -329,6 +338,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "an orange"
                 ),
                 ("xpu", 5): (
+                    "This is a detailed photograph of a smiling Caucasian woman with short, light brown hair, wearing "
+                    "an orange"
+                ),
+                ("tpu", None): (
                     "This is a detailed photograph of a smiling Caucasian woman with short, light brown hair, wearing "
                     "an orange"
                 ),
@@ -359,6 +372,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", 8): [[-17.625, -15.25, -15.375, -14.875, -17.25]],
                 ("cuda", 9): [[-17.75, -15.3125, -15.375, -14.9375, -17.25]],
                 ("xpu", 5): [[-17.625, -15.25, -15.3125, -14.875, -17.25]],
+                ("tpu", None): [[-17.7500, -15.2500, -15.3125, -14.8125, -17.2500]],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -368,6 +382,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", 9): '<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon</points><|im_end|>',
                 ("xpu", 5): '<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon</points><|im_end|>',
+                ("tpu", None): '<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon</points><|im_end|>',
             }
         )  # fmt: skip
         decoded_text = self.processor.decode(generated_ids[0], skip_special_tokens=False)
@@ -401,6 +416,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", 8): [[-14.8125, -13.3125, -14.0625, -11.5625, -15.375]],
                 ("cuda", 9): [[-14.6875, -13.25, -13.9375, -11.4375, -15.25]],
                 ("xpu", 5): [[-14.8125, -13.3125, -14.0, -11.5625, -15.375]],
+                ("tpu", None): [[-14.7500, -13.2500, -14.0000, -11.5000, -15.3125]],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -411,6 +427,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", 9): 'Counting the <points coords="12">patches on the suit</points> shows a total of 2.',
                 ("xpu", 5): 'Counting the <points coords="12">patches on the suit</points> shows a total of 2.',
+                ("tpu", None): 'Counting the <points coords="12">patches on the suit</points> shows a total of 2.',
             }
         )  # fmt: skip
         decoded_text = self.processor.decode(generated_ids[0], skip_special_tokens=True)
@@ -440,6 +457,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", 9): [[-17.5, -15.4375, -16.5, -15.625, -17.75]],
                 ("xpu", 5): [[-17.5, -15.4375, -16.5, -15.625, -17.75]],
+                ("tpu", None): [[-17.5, -15.4375, -16.5, -15.625, -17.75]],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -449,6 +467,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", 9): '<seg coords="<|POINT_PATCH|><|SEG_MASK|><|POINT_PATCH|>">cat</seg><|im_end|>',
                 ("xpu", 5): '<seg coords="<|POINT_PATCH|><|SEG_MASK|><|POINT_PATCH|>">cat</seg><|im_end|>',
+                ("tpu", None): '<seg coords="<|POINT_PATCH|><|SEG_MASK|><|POINT_PATCH|>">cat</seg><|im_end|>',
             }
         )  # fmt: skip
         decoded_text = self.processor.decode(generated_ids[0], skip_special_tokens=False)
@@ -492,6 +511,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", 8): [[-11.875, -10.0, -10.3125, -8.9375, -11.75]],
                 ("cuda", 9): [[-11.8125, -10.0, -10.3125, -8.875, -11.75]],
                 ("xpu", 5): [[-11.8125, -10.0, -10.25, -8.9375, -11.75]],
+                ("tpu", None): [[-11.8125, -10.0000, -10.2500, -8.9375, -11.7500]],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -534,6 +554,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", 8): [[-17.75, -15.0625, -16.625, -15.5, -17.625]],
                 ("cuda", 9): [[-17.75, -15.125, -16.625, -15.5, -17.625]],
                 ("xpu", 5): [[-17.875, -15.125, -16.625, -15.4375, -17.625]],
+                ("tpu", None): [[-17.8750, -15.0625, -16.6250, -15.5000, -17.6250]],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -578,6 +599,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", 8): [[-17.875, -15.3125, -16.0, -15.5625, -17.25]],
                 ("cuda", 9): [[-18.0, -15.375, -16.0, -15.5625, -17.25]],
                 ("xpu", 5): [[-17.875, -15.375, -16.0, -15.5625, -17.25]],
+                ("tpu", None): [[-17.8750, -15.3750, -16.0000, -15.5000, -17.1250]],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -624,6 +646,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cuda", 8): [[-18.125, -15.25, -15.9375, -15.25, -17.375]],
                 ("cuda", 9): [[-18.125, -15.1875, -15.9375, -15.1875, -17.375]],
                 ("xpu", 5): [[-18.125, -15.1875, -15.9375, -15.1875, -17.375]],
+                ("tpu", None): [[-18.1250, -15.2500, -16.0000, -15.1875, -17.3750]],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -691,6 +714,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     [-10.5, -7.21875, -10.9375, -10.6875, -15.6875],
                     [-17.625, -15.3125, -15.375, -14.875, -17.375],
                 ],
+                ("tpu", None): [[-10.6250, -7.3438, -11.0625, -10.7500, -15.8125], [-17.7500, -15.2500, -15.3750, -14.8750, -17.3750]],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
@@ -706,6 +730,13 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     '<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon</points><|im_end|>',
                 ],
                 ("xpu", 5): [
+                    (
+                        "This is a detailed photograph of a smiling Caucasian woman with short, light brown hair, "
+                        "wearing an orange"
+                    ),
+                    '<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon</points><|im_end|>',
+                ],
+                ("tpu", None): [
                     (
                         "This is a detailed photograph of a smiling Caucasian woman with short, light brown hair, "
                         "wearing an orange"

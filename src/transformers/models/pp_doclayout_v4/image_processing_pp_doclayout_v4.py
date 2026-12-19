@@ -53,6 +53,7 @@ class PPDocLayoutV4ImageProcessor(TorchvisionBackend):
     do_resize = True
     do_rescale = True
     do_normalize = True
+    do_convert_rgb = True
 
     def _preprocess(
         self,

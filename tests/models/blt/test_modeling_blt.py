@@ -36,6 +36,7 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     _test_eager_matches_sdpa_inference,
 )
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -145,7 +146,7 @@ class BltModelTester(CausalLMModelTester):
 
 
 @require_torch
-class BltModelTest(CausalLMModelTest, unittest.TestCase):
+class BltModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = BltModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`

@@ -139,10 +139,11 @@ class NemotronHOmniVision2TextModelTester(VLMModelTester):
     def pipeline_model_mapping(self):
         return {"image-text-to-text": self.conditional_generation_class}
 
-    def _prepare_modality_inputs(self, input_ids, config):
+    def _prepare_modality_inputs(self, input_ids, config, batch_size: int | None = None):
+        batch_size = batch_size if batch_size is not None else self.batch_size
         grid_size = self.image_size // self.patch_size
-        pixel_values = floats_tensor([self.batch_size * grid_size**2, self.num_channels * self.patch_size**2])
-        image_grid_hw = torch.tensor([[grid_size, grid_size]] * self.batch_size, device=torch_device)
+        pixel_values = floats_tensor([batch_size * grid_size**2, self.num_channels * self.patch_size**2])
+        image_grid_hw = torch.tensor([[grid_size, grid_size]] * batch_size, device=torch_device)
         input_ids = self.place_image_tokens(input_ids, config)
         return input_ids, {"pixel_values": pixel_values, "image_grid_hw": image_grid_hw}
 
@@ -350,13 +351,6 @@ class NemotronHOmniModelTestMixin:
 
     @unittest.skip(reason="The model is a single generative class; there is no separate base model to expose")
     def test_model_base_model_prefix(self):
-        pass
-
-    @unittest.skip(
-        reason="`_config_zero_init` sets every `*_std` config field to a scalar, which RADIO's strict `norm_std` "
-        "(a per-channel list) rejects"
-    )
-    def test_can_load_ignoring_mismatched_shapes(self):
         pass
 
 
