@@ -30,11 +30,15 @@ def should_convert_module(full_name, patterns: list[str] | None = None):
     # Skip converting when a pattern matches `full_name`:
     # 1. from the start up to a module boundary ("layer.1" matches "layer.1.attn", not "layer.11.attn")
     # 2. as a regex, with the same boundary ("layer.*" matches "layer.11.attn"; "mlp.gate" not "mlp.gate_proj")
-    # 3. as a suffix ("fc1" matches "model.decoder.layers.23.fc1")
+    # 3. as a suffix of `full_name` or of a module containing it ("fc1" matches "model.decoder.layers.23.fc1",
+    #    "merger" matches "model.visual.merger.mlp.0")
 
     boundary = r"(?:(?<=\.)|(?=\.|$))"
     # Group the key so the boundary applies to every alternative.
-    return not any(re.match(rf"(?:{key}){boundary}", full_name) or full_name.endswith(key) for key in patterns)
+    return not any(
+        re.match(rf"(?:{key}){boundary}", full_name) or full_name.endswith(key) or f"{key}." in full_name
+        for key in patterns
+    )
 
 
 @contextmanager
