@@ -99,7 +99,33 @@ def add_to_mapping_local(layer_name, device, repo_name, mode, compatible_mapping
 
 class KernelConfig(PushToHubMixin):
     """
-    Kernel configuration class. This class is used to configure the kernel mapping for a model.
+    Configures which Hub kernels replace a model's layers and functions.
+
+    Pass it to `kernel_config` in [`~PreTrainedModel.from_pretrained`] or [`~PreTrainedModel.set_use_kernels`].
+
+    Args:
+        kernel_mapping (`dict`, *optional*):
+            Maps a name registered by the model, such as `"RMSNorm"` or `"rotary_pos_emb"`, to a kernel. A kernel is
+            either a `"org/repo:kernel_name"` string or a `("org/repo:kernel_name", metadata)` tuple, where `metadata`
+            is a dict with exactly one of `version` or `revision`, and optionally `trust_remote_code`. A bare string
+            loads version `1`. To choose kernels per device type, map the name to a dict with device keys (`"cuda"`,
+            `"rocm"`, `"xpu"`, `"npu"`, `"neuron"`, `"tpu"`, or `"mps"`). To fuse modules, use a tuple of
+            `(class_name, path_pattern)` pairs as the key.
+        use_local_kernel (`bool`, *optional*, defaults to `False`):
+            Whether the kernels are local paths in the form `"/abs/path:kernel_name"` instead of Hub repositories.
+            Local kernels don't inherit the default Transformers mapping.
+        inherit_mapping (`bool`, *optional*, defaults to `True`):
+            Whether to start from the default Transformers kernel mapping and override it with `kernel_mapping`. If
+            `False`, only the entries in `kernel_mapping` are applied and everything else uses PyTorch.
+
+    Example:
+
+    ```python
+    from transformers import AutoModelForCausalLM, KernelConfig
+
+    kernel_config = KernelConfig({"RMSNorm": ("kernels-community/liger-kernels:LigerRMSNorm", {"version": 4})})
+    model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-0.6B", kernel_config=kernel_config)
+    ```
     """
 
     def __init__(self, kernel_mapping=None, use_local_kernel=False, inherit_mapping=True):
