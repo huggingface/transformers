@@ -195,6 +195,10 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
             torch.testing.assert_close(actual_outputs.audio_codes, expected_outputs.audio_codes)
             torch.testing.assert_close(actual_outputs.audio_values, expected_outputs.audio_values)
             torch.testing.assert_close(actual_outputs.audio_codes_mask, expected_outputs.audio_codes_mask)
+            # each half also loads on its own from the full checkpoint
+            for component, _ in components:
+                _, loading_info = type(component).from_pretrained(directory, output_loading_info=True)
+                self.assertFalse(any(loading_info.values()), loading_info)
 
         for (component, component_input), projected_config in zip(components, projected_configs):
             with self.subTest(component=type(component).__name__), tempfile.TemporaryDirectory() as directory:

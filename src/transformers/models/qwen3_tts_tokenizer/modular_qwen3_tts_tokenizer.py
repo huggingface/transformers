@@ -453,6 +453,8 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
     config: Qwen3TTSTokenizerDecoderConfig
     base_model_prefix = "decoder"
     _no_split_modules = ["Qwen3TTSTokenizerCode2WavTransformerLayer", "Qwen3TTSTokenizerDecoderLayer"]
+    # The full checkpoint stores the quantizer under `decoder.`, as in the original.
+    _keys_to_ignore_on_load_unexpected = [r"^encoder\.", r"^decoder\.quantizer\."]
 
     def __init__(self, config: Qwen3TTSTokenizerDecoderConfig):
         super().__init__(config)
@@ -490,6 +492,7 @@ class Qwen3TTSTokenizerEncoderModel(MimiEncoderModel):
 class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTokenizerBase):
     config: Qwen3TTSTokenizerConfig
     main_input_name = "input_values"
+    _no_split_modules = ["Qwen3TTSTokenizerSplitResidualVectorQuantizer", "Qwen3TTSTokenizerTransformerLayer"]
     # The original checkpoint also stores the encoder's own copy of the quantizer, identical to `quantizer`.
     _keys_to_ignore_on_load_unexpected = [r"^encoder\.quantizer\."]
 
