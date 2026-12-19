@@ -359,7 +359,7 @@ class Rwkv7ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixi
         harmless here, which would make the first assertion prove nothing.
         """
         config = _tiny_config()
-        model = _randomised(Rwkv7ForCausalLM(config)).to(torch_device)
+        model = _sharpened(Rwkv7ForCausalLM(config)).to(torch_device)
         real = torch.randint(1, config.vocab_size, (1, 4), device=torch_device)
         pads = torch.zeros(1, 3, dtype=real.dtype, device=torch_device)
         padded = torch.cat([pads, real], dim=1)
