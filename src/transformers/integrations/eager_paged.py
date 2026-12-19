@@ -24,9 +24,10 @@ def eager_paged_attention_forward(
     **kwargs,
 ):
     # Repeat the key and value tensors for each group of key-value heads
-    if hasattr(module, "num_key_value_groups"):
-        key = repeat_kv(key, module.num_key_value_groups)
-        value = repeat_kv(value, module.num_key_value_groups)
+    num_key_value_groups = query.shape[1] // key.shape[1]
+    if num_key_value_groups > 1:
+        key = repeat_kv(key, num_key_value_groups)
+        value = repeat_kv(value, num_key_value_groups)
 
     attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
     if attention_mask is not None:

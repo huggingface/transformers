@@ -2184,7 +2184,14 @@ class GenerationMixin(ContinuousMixin):
         num_heads, head_dim = get_head_shapes(text_config)
         tp_size = getattr(self, "_tp_size", None) or 1
         if tp_size > 1:
-            num_heads = get_kv_heads_per_rank(self.tp_plan, num_heads, tp_size)
+            tp_plan = self.tp_plan
+            decoder = self.get_decoder() if hasattr(self, "get_decoder") else None
+            if decoder is not None and decoder is not self:
+                for name, mod in self.named_modules():
+                    if mod is decoder and name:
+                        tp_plan = {k: v for k, v in tp_plan.items() if k.startswith(f"{name}.")}
+                        break
+            num_heads = get_kv_heads_per_rank(tp_plan, num_heads, tp_size)
             if num_heads is None:
                 # The model cannot be evenly sharded by head
                 return None
