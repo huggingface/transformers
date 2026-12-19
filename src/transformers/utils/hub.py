@@ -183,10 +183,14 @@ def define_sagemaker_information():
         dlc_container_used = None
         dlc_tag = None
 
-    sagemaker_params = json.loads(os.getenv("SM_FRAMEWORK_PARAMS", "{}"))
+    try:
+        sagemaker_params = json.loads(os.getenv("SM_FRAMEWORK_PARAMS") or "{}")
+    except json.JSONDecodeError:
+        sagemaker_params = {}
     runs_distributed_training = "sagemaker_distributed_dataparallel_enabled" in sagemaker_params
     training_job_arn = os.getenv("TRAINING_JOB_ARN")
-    account_id = training_job_arn.split(":")[4] if training_job_arn is not None else None
+    arn_parts = training_job_arn.split(":") if training_job_arn is not None else []
+    account_id = arn_parts[4] if len(arn_parts) > 4 else None
 
     sagemaker_object = {
         "sm_framework": os.getenv("SM_FRAMEWORK_MODULE", None),
