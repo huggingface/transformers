@@ -340,6 +340,41 @@ class Qwen3TTSTokenizerIntegrationTest(unittest.TestCase):
     """
 
     TARGET_SAMPLE_RATE = 24000
+    # On CPU (fp32) the pinned slices of the original's audio differ by at most 1.1e-8 from ours.
+    FIXTURE_ATOL = 1e-6
+    # The fixture slices are the first 2048 samples, nearly silent (|value| <= 3e-3). These 16 samples around each
+    # utterance's peak were computed by this implementation from the pinned codes, so the check also sees real signal;
+    # batched vs single-row decoding of the same codes moves such samples by up to 1.0e-6 on CPU (fp32).
+    SIGNAL_ATOL = 1e-5
+    EXPECTED_SIGNAL_SLICES = (
+        (
+            22840,
+            [
+                -2.02721983e-01, -2.29254067e-01, -2.39507377e-01, -2.46735185e-01, -2.69120455e-01, -2.81310290e-01,
+                -2.81871051e-01, -2.96145767e-01, -3.08019698e-01, -2.96562880e-01, -2.83596694e-01, -2.79663831e-01,
+                -2.67182767e-01, -2.51574695e-01, -2.39131659e-01, -2.20629632e-01,
+            ],
+        ),
+        (
+            17168,
+            [
+                4.00000960e-02, 1.04245722e-01, 1.68136016e-01, 2.29636028e-01, 2.90903240e-01, 3.48860592e-01,
+                4.02620524e-01, 4.52692896e-01, 4.94719863e-01, 5.23209155e-01, 5.35145283e-01, 5.35670757e-01,
+                5.32491386e-01, 5.16284287e-01, 4.76919442e-01, 4.28530842e-01,
+            ],
+        ),
+    )  # fmt: skip
+
+    def _check_audio(self, audio_values, expected_slice, sample_index):
+        expected_slice = torch.tensor(expected_slice, dtype=torch.float32)
+        torch.testing.assert_close(
+            audio_values[: expected_slice.shape[-1]], expected_slice, atol=self.FIXTURE_ATOL, rtol=0
+        )
+        start, signal_slice = self.EXPECTED_SIGNAL_SLICES[sample_index]
+        signal_slice = torch.tensor(signal_slice, dtype=torch.float32)
+        torch.testing.assert_close(
+            audio_values[start : start + signal_slice.shape[-1]], signal_slice, atol=self.SIGNAL_ATOL, rtol=0
+        )
 
     @classmethod
     def setUpClass(cls):
@@ -417,13 +452,7 @@ class Qwen3TTSTokenizerIntegrationTest(unittest.TestCase):
         with torch.no_grad():
             decoded = model.decode(codes.unsqueeze(0))
 
-        expected_slice = torch.tensor(expected["audio_values_slice"][0], dtype=torch.float32)
-        torch.testing.assert_close(
-            decoded.audio_values[0].cpu().float()[..., : expected_slice.shape[-1]],
-            expected_slice,
-            atol=2e-2,
-            rtol=1e-3,
-        )
+        self._check_audio(decoded.audio_values[0].cpu().float(), expected["audio_values_slice"][0], 0)
 
     @slow
     def test_batch(self):
@@ -468,10 +497,4 @@ class Qwen3TTSTokenizerIntegrationTest(unittest.TestCase):
         for i, (codes, exp_slice) in enumerate(zip(codes_list, expected["audio_values_slice"])):
             with torch.no_grad():
                 decoded = model.decode(codes.unsqueeze(0))
-            expected_slice = torch.tensor(exp_slice, dtype=torch.float32)
-            torch.testing.assert_close(
-                decoded.audio_values[0].cpu().float()[..., : expected_slice.shape[-1]],
-                expected_slice,
-                atol=2e-2,
-                rtol=1e-3,
-            )
+            self._check_audio(decoded.audio_values[0].cpu().float(), exp_slice, i)
