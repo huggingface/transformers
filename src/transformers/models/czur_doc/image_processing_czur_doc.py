@@ -9,6 +9,7 @@
 # The YOLO detector sections retain their AGPL-3.0-only license.
 # See LICENSE and LICENSES/README.md for provenance and terms.
 
+import math
 from collections import defaultdict
 
 import numpy as np
@@ -20,7 +21,7 @@ from ...feature_extraction_utils import BatchFeature
 from ...image_processing_backends import PilBackend
 from ...image_utils import ChannelDimension
 from ...processing_utils import ImagesKwargs
-from ...utils.import_utils import requires, requires_backends
+from ...utils.import_utils import requires
 
 
 class CZURDocImageProcessorKwargs(ImagesKwargs, total=False):
@@ -98,12 +99,91 @@ def _crop_inverse_homographies(corners, sizes):
     return torch.cat((solution, torch.ones_like(solution[:, :1])), dim=-1).reshape(-1, 3, 3)
 
 
-def _area_resize(image, size):
-    # Keep native INTER_AREA for final uint8 model-input resize: Torch area uses
-    # different binning for nonintegral scales and would change existing predictions.
-    import cv2
+def _area_axis_weights(source_size, target_size):
+    """Sparse per-pixel area overlaps in source order."""
+    scale = 1 / (target_size / source_size)
+    source_indices, target_indices, weights = [], [], []
+    for target in range(target_size):
+        left = target * scale
+        right = left + scale
+        length = min(scale, source_size - left)
+        last = min(math.floor(right), source_size - 1)
+        first = min(math.ceil(left), last)
+        if first - left > 1e-3:
+            source_indices.append(first - 1)
+            target_indices.append(target)
+            weights.append((first - left) / length)
+        for source in range(first, last):
+            source_indices.append(source)
+            target_indices.append(target)
+            weights.append(1 / length)
+        if right - last > 1e-3:
+            source_indices.append(last)
+            target_indices.append(target)
+            weights.append(min(right - last, 1, length) / length)
+    return torch.tensor(source_indices), torch.tensor(target_indices), torch.tensor(weights, dtype=torch.float32)
 
-    return cv2.resize(image, (size.width, size.height), interpolation=cv2.INTER_AREA)
+
+def _resize_area_axis(image, size, axis):
+    image = image.movedim(axis, 0)
+    source, target, weights = _area_axis_weights(image.shape[0], size)
+    result = torch.zeros((size, *image.shape[1:]), dtype=torch.float32)
+    # Avoid both a dense source-by-target weight matrix and a full float32 copy
+    # of the input. Accumulate overlap contributions in source order.
+    chunk_size = max(1, 1_000_000 // (image.shape[1] * image.shape[2]))
+    for start in range(0, len(source), chunk_size):
+        stop = start + chunk_size
+        samples = image.index_select(0, source[start:stop]).float()
+        result.index_add_(0, target[start:stop], samples.mul_(weights[start:stop, None, None]))
+    return result.movedim(0, axis)
+
+
+def _area_enlargement_taps(source_size, target_size):
+    scale = target_size / source_size
+    destination = torch.arange(target_size, dtype=torch.float64)
+    first = (destination * (1 / scale)).floor().long()
+    fraction = ((destination + 1) - (first + 1).double() * scale).float()
+    fraction = fraction.clamp_min(0).frac()
+    second = (first + 1).clamp_max(source_size - 1)
+    # Fixed-point two-tap weights used by the RGB uint8 reference.
+    return first, second, ((1 - fraction) * 2048).round().int(), (fraction * 2048).round().int()
+
+
+def _resize_area_with_enlargement(image, height, width):
+    # If either axis grows, the reference uses two taps on BOTH axes, even
+    # on the shrinking axis of a mixed resize. These are not half-pixel taps.
+    left, right, left_weight, right_weight = _area_enlargement_taps(image.shape[1], width)
+    top, bottom, top_weight, bottom_weight = _area_enlargement_taps(image.shape[0], height)
+
+    def horizontal(rows):
+        return (
+            image[rows[:, None], left[None, :]].int() * left_weight[None, :, None]
+            + image[rows[:, None], right[None, :]].int() * right_weight[None, :, None]
+        )
+
+    top_value = (top_weight[:, None, None] * (horizontal(top) >> 4)) >> 16
+    bottom_value = (bottom_weight[:, None, None] * (horizontal(bottom) >> 4)) >> 16
+    return ((top_value + bottom_value + 2) >> 2).to(torch.uint8)
+
+
+def _area_resize(image, size):
+    """Resize an RGB uint8 tensor with the legacy area sampling geometry."""
+    height, width = size.height, size.width
+    source_height, source_width = image.shape[:2]
+    if (source_height, source_width) == (height, width):
+        return image
+    if height > source_height or width > source_width:
+        return _resize_area_with_enlargement(image, height, width)
+    if source_height % height == 0 and source_width % width == 0:
+        block = (source_height // height, source_width // width)
+        pixels = image.permute(2, 0, 1).float().unsqueeze(0)
+        sums = F.avg_pool2d(pixels, block, stride=block, divisor_override=1)[0].permute(1, 2, 0)
+        if block == (2, 2):
+            return ((sums + 2) * 0.25).floor().to(torch.uint8)
+        values = sums * (1 / (block[0] * block[1]))
+    else:
+        values = _resize_area_axis(_resize_area_axis(image, width, 1), height, 0)
+    return values.round().clamp_(0, 255).to(torch.uint8)
 
 
 def _reflect_pixel_indices(indices, size):
@@ -227,22 +307,6 @@ def _limited_size(size, max_side):
     return tuple(max(1, round(value * scale)) for value in size)
 
 
-def _remap_rgb_compat(source, source_x, source_y, border):
-    # OpenCV versions can differ in float-map interpolation. Preserve the native
-    # path for normal-sized pages and use the legacy 1/32-pixel policy for long ones.
-    import cv2
-
-    return torch.from_numpy(
-        cv2.remap(
-            source.numpy(),
-            source_x.contiguous().numpy(),
-            source_y.contiguous().numpy(),
-            cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_REPLICATE if border == "replicate" else cv2.BORDER_CONSTANT,
-        )
-    )
-
-
 def _sample_rectified_page(image, grid, crop_size, inverse, fill):
     source = torch.from_numpy(image).float() / 255
     inverse = torch.as_tensor(inverse, dtype=torch.float64)
@@ -261,10 +325,7 @@ def _sample_rectified_page(image, grid, crop_size, inverse, fill):
             y = (tile[..., 1] + 1) * crop_height / 2 - 0.5
             source_x, source_y = _project_pixels(x, y, inverse)
             source_x, source_y = source_x.float(), source_y.float()
-            if max(source_height, source_width, height, width) < 32767:
-                samples = _remap_rgb_compat(source, source_x, source_y, border)
-            else:
-                samples = _sample_quantized_bilinear(source, source_x, source_y, border)
+            samples = _sample_quantized_bilinear(source, source_x, source_y, border)
             if fill != "replicate":
                 outside = (
                     (source_x < -tolerance)
@@ -277,7 +338,7 @@ def _sample_rectified_page(image, grid, crop_size, inverse, fill):
     return output.numpy()
 
 
-@requires(backends=("torch", "cv2"))
+@requires(backends=("torch",))
 class CZURDocImageProcessor(PilBackend):
     """Crop images using caller-supplied corner coordinates and rectify their original pixels."""
 
@@ -299,7 +360,6 @@ class CZURDocImageProcessor(PilBackend):
         return_tensors="pt",
         **kwargs,
     ):
-        requires_backends(self, ["cv2"])
         if on_no_document not in ("keep", "error"):
             raise ValueError("on_no_document must be keep or error")
         if crop and document_corners is None:
@@ -341,10 +401,9 @@ class CZURDocImageProcessor(PilBackend):
         for source, corners, inverse, crop_size, status in zip(
             originals, ordered_corners, inverses, crop_sizes, statuses
         ):
-            cropped = (
-                _crop_page(torch.from_numpy(source), inverse, crop_size).numpy() if corners is not None else source
-            )
-            resized_images.append(torch.from_numpy(_area_resize(cropped, self.size)))
+            source = torch.from_numpy(source)
+            cropped = _crop_page(source, inverse, crop_size) if corners is not None else source
+            resized_images.append(_area_resize(cropped, self.size))
             metadata.append(
                 {
                     "crop_hw": crop_size,

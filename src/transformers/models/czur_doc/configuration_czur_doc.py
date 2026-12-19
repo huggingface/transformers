@@ -12,11 +12,42 @@
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...utils import auto_docstring
 
 
+@auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
 @strict
 class CZURDocUVConfig(PreTrainedConfig):
-    """Architecture parameters for the inverse-UV network."""
+    r"""
+    input_size (`int`, *optional*, defaults to 512):
+        Spatial size of the image passed to the UV network.
+    uv_size (`int`, *optional*, defaults to 128):
+        Spatial size of the predicted inverse UV grid.
+    backbone_name (`str`, *optional*, defaults to `"convnextv2_tiny"`):
+        Name of the timm backbone used by the UV encoder.
+    unet_channels (`list[int]` or `tuple[int, ...]`, *optional*, defaults to `(96, 192, 384, 384)`):
+        Channel dimensions of the UV U-Net stages.
+    encoder_token_dim (`int`, *optional*, defaults to 768):
+        Token dimension emitted by the encoder.
+    decoder_embed_dim (`int`, *optional*, defaults to 512):
+        Embedding dimension used by the UV decoder.
+    decoder_depth (`int`, *optional*, defaults to 4):
+        Number of decoder blocks.
+    decoder_num_heads (`int`, *optional*, defaults to 16):
+        Number of attention heads in each decoder block.
+    patch_size (`int`, *optional*, defaults to 16):
+        Patch size used by the decoder.
+    normalize_input (`bool`, *optional*, defaults to `True`):
+        Whether to normalize the UV network input.
+    backbone_depths (`list[int]` or `tuple[int, ...]`, *optional*):
+        Optional depths to use when constructing the backbone.
+    backbone_dims (`list[int]` or `tuple[int, ...]`, *optional*):
+        Optional channel dimensions to use when constructing the backbone.
+    decoder_local_kernel (`int`, *optional*, defaults to 0):
+        Kernel size for the decoder's local attention branch.
+    decoder_document_token (`bool`, *optional*, defaults to `True`):
+        Whether to add a document token to the decoder input.
+    """
 
     model_type = "czur_doc_uv"
 
@@ -44,9 +75,25 @@ class CZURDocUVConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
+@auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
 @strict
 class CZURDocCropConfig(PreTrainedConfig):
-    """Document-corner detector architecture and checkpoint layout."""
+    r"""
+    graph (`dict`, *optional*):
+        Serialized detector graph used to construct the corner detector.
+    strides (`list[float]` or `tuple[float, ...]`, *optional*, defaults to `(8.0, 16.0, 32.0)`):
+        Feature-map strides used by the detector heads.
+    batch_norm_eps (`float`, *optional*, defaults to 0.001):
+        Epsilon used by detector batch-normalization layers.
+    inference_head (`str`, *optional*):
+        Name of the detector head used during inference.
+    fuse_for_inference (`bool`, *optional*, defaults to `True`):
+        Whether to fuse detector layers before inference.
+    fused (`bool`, *optional*, defaults to `False`):
+        Whether the detector graph is already fused.
+    input_size (`int`, *optional*):
+        Input size expected by the corner detector.
+    """
 
     model_type = "czur_doc_crop"
 
@@ -63,9 +110,17 @@ class CZURDocCropConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
+@auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
 @strict
 class CZURDocConfig(PreTrainedConfig):
-    """Network settings for the CZUR corner detector and geometry branch."""
+    r"""
+    crop_config (`CZURDocCropConfig` or `dict`, *optional*):
+        Configuration for the document-corner detector.
+    uv_config (`CZURDocUVConfig` or `dict`, *optional*):
+        Configuration for the inverse-UV geometry network.
+    blur_uv (`bool`, *optional*, defaults to `True`):
+        Whether to blur the predicted UV grid during rectification.
+    """
 
     model_type = "czur_doc"
     sub_configs_defaults = {

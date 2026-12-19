@@ -33,7 +33,7 @@ from torchvision.ops import nms
 from ... import initialization as init
 from ...modeling_utils import PreTrainedModel
 from ...utils import ModelOutput, can_return_tuple
-from ...utils.import_utils import requires
+from ...utils.import_utils import requires, requires_backends
 from .configuration_czur_doc import CZURDocConfig
 from .image_processing_czur_doc import CZURDocImageProcessor
 
@@ -1200,7 +1200,7 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
 
 
 @dataclass
-@requires(backends=("cv2", "timm", "torchvision", "vision"))
+@requires(backends=("timm", "torchvision", "vision"))
 class CZURDocOutput(ModelOutput):
     """UV grid in (B,H,W,2), with pixel-center coordinates in [-1,1]."""
 
@@ -1211,7 +1211,7 @@ class CZURDocOutput(ModelOutput):
     crop_metadata: list | None = None
 
 
-@requires(backends=("cv2", "timm", "torchvision", "vision"))
+@requires(backends=("timm", "torchvision", "vision"))
 class CZURDocModel(PreTrainedModel):
     """CZUR corner detector and Stage1 geometry only; no restoration heads."""
 
@@ -1285,6 +1285,7 @@ class CZURDocModel(PreTrainedModel):
     @staticmethod
     @torch.inference_mode()
     def _detect_quad(detector, source):
+        requires_backends(detector, ["cv2"])
         import cv2
 
         result = detector.predict(source=source[..., ::-1].copy())[0]

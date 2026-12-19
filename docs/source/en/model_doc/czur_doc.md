@@ -32,7 +32,9 @@ not included.
 Install the additional vision dependencies before running the examples:
 
 ```bash
-pip install timm torchvision opencv-python
+pip install timm torchvision
+# Only needed for automatic corner detection:
+pip install opencv-python
 ```
 
 ## Usage
@@ -96,10 +98,15 @@ By default, images without a reliable document detection retain their full
 source extent before dewarping. Pass `on_no_document="error"` to
 `model.predict` to raise an exception instead.
 
-To dewarp an image without corner detection, pass `crop=False` to
-`model.predict()`. This skips detection but does not change the checkpoint files
-downloaded. To provide your own corners, pass `document_corners=[corners]`, with
-one finite `(4, 2)` array in source-image pixel coordinates per image.
+The image processor and geometry stage do not require OpenCV. To dewarp an image
+without corner detection, pass `crop=False` to `model.predict()`. This skips
+detection but does not change the checkpoint files downloaded. To provide your
+own corners, pass `document_corners=[corners]`, with one finite `(4, 2)` array
+in source-image pixel coordinates per image.
+
+Final rectification uses bilinear sampling at 1/32-pixel coordinate precision
+for all image sizes. Results can differ slightly from OpenCV builds that use
+continuous coordinates for floating-point maps.
 
 For perspective cropping without UV dewarping, pass `dewarp=False` to
 `post_process_document_rectification()`.
@@ -124,6 +131,14 @@ image_processor = AutoImageProcessor.from_pretrained(checkpoint, backend="pil")
 ## CZURDocConfig
 
 [[autodoc]] CZURDocConfig
+
+## CZURDocCropConfig
+
+[[autodoc]] CZURDocCropConfig
+
+## CZURDocUVConfig
+
+[[autodoc]] CZURDocUVConfig
 
 ## CZURDocModel
 

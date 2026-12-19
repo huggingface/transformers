@@ -22,11 +22,9 @@ from transformers.testing_utils import (
 )
 
 
-CZURDOC_AVAILABLE = all(
-    (is_torch_available(), is_torchvision_available(), is_timm_available(), is_cv2_available(), is_vision_available())
-)
+CZURDOC_AVAILABLE = all((is_torch_available(), is_torchvision_available(), is_timm_available(), is_vision_available()))
 if not CZURDOC_AVAILABLE:
-    raise unittest.SkipTest("CZUR Doc tests require PyTorch, torchvision, timm, OpenCV, and Pillow")
+    raise unittest.SkipTest("CZUR Doc tests require PyTorch, torchvision, timm, and Pillow")
 
 import torch  # noqa: E402
 from PIL import Image  # noqa: E402
@@ -163,6 +161,66 @@ class CZURDocGeometryTest(unittest.TestCase):
             )
             np.testing.assert_array_equal(batch_result[index]["images"], result[0]["images"])
 
+    def test_resize_area_mixed_axes(self):
+        # An area reduction along height alone would give 100 instead of 0.
+        source = np.broadcast_to(np.array([0, 0, 200, 200, 0, 0, 200, 200], dtype=np.uint8)[:, None, None], (8, 2, 3))
+        processor = CZURDocImageProcessor(size={"height": 2, "width": 4})
+        result = processor(source, crop=False).pixel_values
+        torch.testing.assert_close(result, torch.zeros((1, 3, 2, 4)), rtol=0, atol=0)
+
+    @unittest.skipUnless(is_cv2_available(), "Requires an OpenCV resize reference")
+    def test_resize_area_matches_opencv(self):
+        import cv2
+
+        generator = np.random.default_rng(82)
+        for source_size, target_size in (
+            ((1024, 1024), (512, 512)),
+            ((911, 1023), (512, 512)),
+            ((256, 2048), (512, 512)),
+            ((2048, 256), (512, 512)),
+            ((7, 11), (16, 19)),
+            ((1, 1), (5, 7)),
+        ):
+            with self.subTest(source=source_size, target=target_size):
+                height, width = target_size
+                image = generator.integers(0, 256, (*source_size, 3), dtype=np.uint8)
+                processor = CZURDocImageProcessor(size={"height": height, "width": width})
+                expected = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+                result = processor(image, crop=False).pixel_values[0]
+                torch.testing.assert_close(
+                    result, torch.from_numpy(expected).permute(2, 0, 1).float() / 255, rtol=0, atol=0
+                )
+
+    @unittest.skipUnless(is_cv2_available(), "Requires an OpenCV remap reference")
+    def test_rectification_matches_fixed_point_remap(self):
+        import cv2
+
+        generator = np.random.default_rng(54)
+        image = generator.integers(0, 256, (33, 47, 3), dtype=np.uint8)
+        processor = CZURDocImageProcessor(size={"height": 16, "width": 16})
+        inputs = processor(image, crop=False)
+        inputs.crop_metadata[0]["inverse"][0, 2] = 0.361
+        inputs.crop_metadata[0]["inverse"][1, 2] = -0.222
+        rows, columns = np.indices(image.shape[:2], dtype=np.float32)
+        source_x, source_y = columns + 0.361, rows - 0.222
+        fixed, fraction = cv2.convertMaps(source_x, source_y, cv2.CV_16SC2)
+        outside = (source_y < 0) | (source_x > image.shape[1] - 1)
+        for fill, border in (
+            ("white", cv2.BORDER_CONSTANT),
+            ("black", cv2.BORDER_CONSTANT),
+            ("replicate", cv2.BORDER_REPLICATE),
+        ):
+            with self.subTest(fill=fill):
+                reference = cv2.remap(
+                    image.astype(np.float32) / 255, fixed, fraction, cv2.INTER_LINEAR, borderMode=border
+                )
+                if fill != "replicate":
+                    reference[outside] = float(fill == "white")
+                result = processor.post_process_document_rectification(
+                    torch.zeros((1, 4, 4, 2)), inputs.original_images, inputs.crop_metadata, fill=fill, dewarp=False
+                )
+                np.testing.assert_array_equal(result[0]["images"], np.rint(reference * 255).astype(np.uint8))
+
     def test_reflect_101_uses_pixel_centers(self):
         image = torch.tensor([0, 128, 255], dtype=torch.uint8).view(1, 3, 1).expand(-1, -1, 3)
         inverse = torch.eye(3, dtype=torch.float64)
@@ -193,6 +251,7 @@ class CZURDocGeometryTest(unittest.TestCase):
         )
         np.testing.assert_array_equal(result[0]["images"], image)
 
+    @unittest.skipUnless(is_cv2_available(), "Requires the native OpenCV implementation")
     @unittest.skipUnless(os.environ.get("CZUR_DOC_BUNDLE"), "Requires original CZUR bundle")
     def test_native_crop_and_geometry_parity(self):
         import cv2
@@ -239,7 +298,15 @@ class CZURDocGeometryTest(unittest.TestCase):
             blur=cfg.get("blur_uv", True),
             fill="white",
         )
-        reference = np.rint(native_result["filled"].clip(0, 1) * 255).astype(np.uint8)
+        # OpenCV's float-map kernels can differ across releases and builds.
+        # Test the fixed-point remap policy using the native projected coordinates.
+        map_x, map_y = np.ascontiguousarray(native_result["xy"], dtype=np.float32).transpose(2, 0, 1)
+        fixed, fraction = cv2.convertMaps(map_x, map_y, cv2.CV_16SC2)
+        remapped = cv2.remap(
+            source.astype(np.float32) / 255, fixed, fraction, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT
+        )
+        filled = np.where(native_result["outside"][..., None], 1, remapped)
+        reference = np.rint(filled.clip(0, 1) * 255).astype(np.uint8)
         np.testing.assert_array_equal(result[0]["images"], reference)
         from transformers import AutoImageProcessor, AutoModel
 
