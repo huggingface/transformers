@@ -41,7 +41,11 @@ from transformers import (
     GenerationConfig,
     GenerationMixin,
     LlavaForConditionalGeneration,
+    LogitsProcessorList,
     StaticCache,
+    TemperatureLogitsWarper,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
 )
 from transformers.generation.continuous_batching.cache import (
     PagedAttentionCache,
@@ -53,6 +57,10 @@ from transformers.generation.continuous_batching.cache_allocators import (
     FullAttentionCacheAllocator,
     MLACacheAllocator,
     SlidingAttentionCacheAllocator,
+)
+from transformers.generation.continuous_batching.cb_logits_processors import (
+    ContinuousBatchingFusedSamplingLogitsWarper,
+    ContinuousBatchingLogitsProcessorList,
 )
 from transformers.generation.continuous_batching.continuous_api import (
     BackgroundThreadStatus,
@@ -1218,6 +1226,63 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                 os.environ.pop("WORLD_SIZE", None)
             else:
                 os.environ["WORLD_SIZE"] = original_ws
+
+    def test_fused_warper_matches_the_processors_it_replaces(self):
+        settings = [
+            {"temperature": 0.7, "top_k": 20, "top_p": 0.8},
+            {"temperature": 1.3, "top_k": 1, "top_p": 0.9},
+            {"temperature": 0.5, "top_k": 300, "top_p": 0.3},
+        ]
+
+        def warpers(temperature: float, top_k: int, top_p: float) -> LogitsProcessorList:
+            return LogitsProcessorList(
+                [TemperatureLogitsWarper(temperature), TopKLogitsWarper(top_k), TopPLogitsWarper(top_p)]
+            )
+
+        # A vocabulary larger than the logits the fused processor looks at
+        scores = 4 * torch.randn(
+            len(settings),
+            2 * ContinuousBatchingFusedSamplingLogitsWarper.sampling_window,
+            generator=torch.Generator().manual_seed(0),
+        )
+        expected = torch.cat([warpers(**setting)(None, scores[i : i + 1]) for i, setting in enumerate(settings)])
+
+        # A setting per request
+        processors = ContinuousBatchingLogitsProcessorList(warpers(**settings[0]), per_request_processors=True)
+        self.assertEqual(
+            [type(processor) for processor in processors.logits_processor],
+            [ContinuousBatchingFusedSamplingLogitsWarper],
+        )
+        requests = [
+            SimpleNamespace(has_new_token=True, state=SimpleNamespace(logit_processor_kwargs=setting))
+            for setting in settings
+        ]
+        args = torch.empty((processors.tensors_required, len(settings)), dtype=torch.int32)
+        processors.prepare_tensor_args(requests, args)
+        torch.testing.assert_close(processors(None, scores, args), expected)
+
+        # One setting for the whole batch
+        processors = ContinuousBatchingLogitsProcessorList(warpers(**settings[0]))
+        self.assertEqual(
+            [type(processor) for processor in processors.logits_processor],
+            [ContinuousBatchingFusedSamplingLogitsWarper],
+        )
+        torch.testing.assert_close(processors(None, scores[:1], args[:0]), expected[:1])
+
+    def test_fused_warper_needs_a_top_k_within_its_window(self):
+        top_k = LogitsProcessorList(
+            [TopKLogitsWarper(ContinuousBatchingFusedSamplingLogitsWarper.sampling_window + 1)]
+        )
+        self.assertEqual(ContinuousBatchingLogitsProcessorList(top_k).logits_processor, top_k)
+        top_p = LogitsProcessorList([TopPLogitsWarper(0.9)])
+        self.assertEqual(ContinuousBatchingLogitsProcessorList(top_p).logits_processor, top_p)
+
+        processors = ContinuousBatchingLogitsProcessorList(
+            LogitsProcessorList([TopKLogitsWarper(20)]), per_request_processors=True
+        )
+        processors.check_kwargs({"top_k": ContinuousBatchingFusedSamplingLogitsWarper.sampling_window})
+        with self.assertRaisesRegex(ValueError, "top_k"):
+            processors.check_kwargs({"top_k": ContinuousBatchingFusedSamplingLogitsWarper.sampling_window + 1})
 
 
 class ContinuousBatchingPauseTest(unittest.TestCase):
