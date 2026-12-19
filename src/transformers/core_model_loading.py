@@ -1431,7 +1431,7 @@ class LayerPairCollapse(WeightRenaming):
 
 
 class WeightConverter(WeightTransform):
-    __slots__ = ("operations", "force_cpu")
+    __slots__ = ("operations", "force_cpu", "replicated_source_patterns")
 
     def __init__(
         self,
@@ -1439,10 +1439,24 @@ class WeightConverter(WeightTransform):
         target_patterns: str | list[str],
         operations: list[ConversionOps],
         force_cpu: bool = False,
+        replicated_source_patterns: str | list[str] | None = None,
     ):
         super().__init__(source_patterns, target_patterns)
         self.operations: list[ConversionOps] = operations
         self.force_cpu = force_cpu
+
+        # Sources loaded whole on every rank instead of sharded like the target param, e.g. a per-tensor scale
+        if isinstance(replicated_source_patterns, str):
+            replicated_source_patterns = [replicated_source_patterns]
+        replicated_source_patterns = replicated_source_patterns or []
+        unknown = set(replicated_source_patterns) - set(self._original_source_patterns)
+        if unknown:
+            raise ValueError(f"replicated_source_patterns {unknown} are not in source_patterns.")
+        self.replicated_source_patterns = {
+            processed
+            for original, processed in zip(self._original_source_patterns, self.source_patterns)
+            if original in replicated_source_patterns
+        }
 
         if bool(len(self.source_patterns) - 1) + bool(len(self.target_patterns) - 1) >= 2:
             if not any(op.supports_many_to_many for op in self.operations):
@@ -1999,7 +2013,8 @@ def convert_and_load_state_dict_in_model(
             # 4. Handle DTensor sharding or device_map placement
             param_device = get_device(device_map, renamed_key, valid_torch_device=True)
             sharding_op = None
-            if is_dtensor(empty_param):
+            replicated = isinstance(mapping, WeightConverter) and source_pattern in mapping.replicated_source_patterns
+            if is_dtensor(empty_param) and not replicated:
                 sharding_op = DtensorShardOperation(empty_param)
 
             # Very large params (e.g. qwen4_exp ple_embedding ~95 GiB) would blow up memory if sharded

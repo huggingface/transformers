@@ -3040,6 +3040,8 @@ def _build_checkpoint_conversion_mapping():
             ],
             target_patterns=r"mlp.experts.gate_up_proj",
             operations=[Inkling2LoopDequantizeExperts(), Interleave(dim=1)],
+            # The NVFP4 outer scale is one value for all the experts
+            replicated_source_patterns=r"mlp\.experts\.w13_weight_outer_scale_denominator",
         ),
         WeightConverter(
             source_patterns=[
@@ -3050,6 +3052,8 @@ def _build_checkpoint_conversion_mapping():
             ],
             target_patterns=r"mlp.experts.down_proj",
             operations=[Inkling2LoopDequantizeExperts()],
+            # The NVFP4 outer scale is one value for all the experts
+            replicated_source_patterns=r"mlp\.experts\.w2_weight_outer_scale_denominator",
         ),
     ]
     inkling2_text = [
