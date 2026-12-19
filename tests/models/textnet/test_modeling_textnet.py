@@ -24,11 +24,13 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -195,7 +197,7 @@ class TextNetModelTester:
 
 
 @require_torch
-class TextNetModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class TextNetModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some tests of test_modeling_common.py, as TextNet does not use input_ids, inputs_embeds,
     attention_mask and seq_length.

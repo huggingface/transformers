@@ -1511,7 +1511,17 @@ class Trainer:
 
         # When fp16/bf16 full eval is enabled, __init__ skips device placement so that
         # evaluation_loop can cast dtype and move in one step. Move the model now for training.
-        if (args.fp16_full_eval or args.bf16_full_eval) and not self.is_model_parallel and self.model_init is None:
+        # Distributed backends (model parallel, DeepSpeed, FSDP, SageMaker MP, sharded loading) place the model
+        # themselves.
+        backend_places_model = (
+            self.is_model_parallel
+            or self.is_deepspeed_enabled
+            or self.is_fsdp_xla_enabled
+            or self.is_fsdp_enabled
+            or is_sagemaker_mp_enabled()
+            or self.is_distributed_loading_by_transformers
+        )
+        if (args.fp16_full_eval or args.bf16_full_eval) and not backend_places_model and self.model_init is None:
             self._move_model_to_device(self.model, args.device)
 
         # Activate activation checkpointing if needed
@@ -1820,6 +1830,28 @@ class Trainer:
         if pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled:
             train_dataloader = self.accelerator.deepspeed_ulysses_dl_adapter(train_dataloader, model)
 
+            # `deepspeed_sp_compute_loss` relies on DeepSpeed scaling gradients over the SP group, which ZeRO-3 does
+            # since deepspeedai/DeepSpeed#8854 (it averaged them before), so the loss rescales for older versions.
+            # But the rescale only covers the average path: with `reduce_scatter: false` and
+            # `contiguous_gradients: true`, parameters in different buckets take different reduction paths
+            # (e.g. the weight and bias of the same layer) and the ones skipping the average are over-scaled.
+            if self.accelerator.state.deepspeed_plugin.zero_stage == 3:
+                import deepspeed
+
+                zero3_config = self.accelerator.state.deepspeed_plugin.hf_ds_config.config["zero_optimization"]
+                reduce_scatter = zero3_config.get("reduce_scatter", True)
+                contiguous_gradients = zero3_config.get("contiguous_gradients", True)
+                if (
+                    not reduce_scatter
+                    and contiguous_gradients
+                    and version.parse(deepspeed.__version__) < version.parse("0.20.2")
+                ):
+                    raise ImportError(
+                        "DeepSpeed sequence parallelism with ZeRO-3 requires `reduce_scatter: true` (the default) "
+                        "on `deepspeed<0.20.2`: with `reduce_scatter: false` and `contiguous_gradients: true`, "
+                        "some gradients are left scaled by sp_size. Alternatively, upgrade to `deepspeed>=0.20.2`."
+                    )
+
         # load checkpoint
         if resume_from_checkpoint is not None:
             if self.is_deepspeed_enabled:
@@ -1910,6 +1942,10 @@ class Trainer:
             for i, inputs in enumerate(batch_samples):
                 step += 1
                 do_sync_step = (step + 1) % self.args.gradient_accumulation_steps == 0 or (step + 1) == steps_in_epoch
+                # A dataloader without a length can run out in the middle of an accumulation window. Step on
+                # the last batch of every window so the leftover gradients are not carried over into the next epoch.
+                if i == len(batch_samples) - 1:
+                    do_sync_step = True
                 # Since we perform prefetching, we need to manually set sync_gradients
                 self.accelerator.gradient_state._set_sync_gradients(do_sync_step)
 
@@ -2227,7 +2263,7 @@ class Trainer:
             # TP ranks (and the expert-parallel ranks sharing their batch) see replicated batches; `num_processes`
             # over-counts them by `tp_size`. Mirror the divisor used in `_get_num_items_in_batch`.
             loss_scale = self.accelerator.num_processes // self.get_tp_size()
-            loss *= loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu
+            loss = loss * (loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu)
 
         return (loss, outputs) if return_outputs else loss
 
@@ -2692,6 +2728,13 @@ class Trainer:
             and not getattr(model, "is_loaded_in_8bit", False)
             and not getattr(model, "is_loaded_in_4bit", False)
         ):
+            # A kernel is bound to the layer it was set on, so the replicas would all run the layers of the first device
+            if getattr(model, "use_kernels", False):
+                logger.warning_once(
+                    "Kernels are not supported with `nn.DataParallel`, disabling them. To use them on several GPUs, "
+                    "launch the training with `torchrun` or `accelerate launch`."
+                )
+                model.use_kernels = False
             model = nn.DataParallel(model)
 
         # Note: in torch.distributed mode, there's no point in wrapping the model

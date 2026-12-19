@@ -16,6 +16,8 @@ Shared types, constants, and utilities for the serving layer.
 """
 
 import asyncio
+import collections
+import contextvars
 import copy
 import enum
 import gc
@@ -24,6 +26,7 @@ import json
 import multiprocessing
 import os
 import queue
+import secrets
 import signal
 import threading
 import time
@@ -45,7 +48,7 @@ from transformers.utils.import_utils import is_serve_available
 
 if is_serve_available():
     from starlette.datastructures import Headers, MutableHeaders
-    from starlette.responses import StreamingResponse
+    from starlette.responses import JSONResponse, StreamingResponse
 
 
 if TYPE_CHECKING:
@@ -225,8 +228,8 @@ X_REQUEST_ID = "x-request-id"
 
 class RequestIdMiddleware:
     """
-    Gets or sets the request ID in the header. A plain ASGI middleware: `@app.middleware("http")` would pass every
-    chunk of a streamed response through an extra task.
+    Gets or sets the request ID in the header, and records the request's endpoint (see `request_endpoint`). A plain
+    ASGI middleware: `@app.middleware("http")` would pass every chunk of a streamed response through an extra task.
     """
 
     def __init__(self, app):
@@ -237,6 +240,7 @@ class RequestIdMiddleware:
             return await self.app(scope, receive, send)
         request_id = Headers(scope=scope).get(X_REQUEST_ID) or str(uuid.uuid4())
         scope.setdefault("state", {})["request_id"] = request_id
+        request_endpoint.set(scope["path"])
 
         async def send_with_request_id(message) -> None:
             if message["type"] == "http.response.start":
@@ -244,6 +248,26 @@ class RequestIdMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_request_id)
+
+
+class ApiKeyMiddleware:
+    """
+    Answers 401 to a request that doesn't send `Authorization: Bearer <api_key>`, except `/health` and CORS preflights.
+    A plain ASGI middleware, like `RequestIdMiddleware`.
+    """
+
+    def __init__(self, app, api_key: str):
+        self.app = app
+        self.api_key = api_key.encode()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope["method"] == "OPTIONS" or scope["path"] == "/health":
+            return await self.app(scope, receive, send)
+        scheme, _, key = Headers(scope=scope).get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not secrets.compare_digest(key.encode(), self.api_key):
+            response = JSONResponse({"error": "Invalid or missing API key."}, status_code=401)
+            return await response(scope, receive, send)
+        await self.app(scope, receive, send)
 
 
 class CancelOnDisconnect:
@@ -303,6 +327,90 @@ if is_serve_available():
             await self.stream_response(send)
             if self.background is not None:
                 await self.background()
+
+
+# Usage data
+# The path of the request being handled, e.g. "/v1/chat/completions": what `ModelUsage` counts the requests by
+request_endpoint: contextvars.ContextVar[str] = contextvars.ContextVar("request_endpoint", default="other")
+
+
+class ModelUsage:
+    """Reports a model from its process, for as long as it runs: the "model" event once it is ready (its architecture
+    and how it runs, never its id, its path or a custom model's name), then a "heartbeat" event every 10 minutes, with
+    the number of requests the model received from each endpoint in that interval (see `count_request`) and the
+    interval's length. There is no event when the process stops, however it stops: the time between the first and
+    the last event is how long the model was served. `attention` is the attention implementation the server was asked
+    for, if any.
+    """
+
+    def __init__(self, attention: str | None):
+        self.attention = attention
+        self.requests = collections.Counter()
+
+    def count_request(self, endpoint: str) -> None:
+        """Counts a request under its endpoint's name: "/v1/chat/completions" as `chat_completions`."""
+        self.requests[endpoint.removeprefix("/v1/").replace("/", "_")] += 1
+
+    def send(self, event: str, **data) -> None:
+        """Sends anonymous usage data to the Hub, from a background thread, unless `HF_HUB_DISABLE_TELEMETRY=1`
+        or offline mode. `http_user_agent` adds the transformers, Python and torch versions."""
+        from huggingface_hub.utils import send_telemetry
+
+        from transformers import __version__
+        from transformers.utils.hub import http_user_agent
+
+        try:
+            send_telemetry(
+                f"transformers/serve/{event}",
+                library_name="transformers",
+                library_version=__version__,
+                user_agent=http_user_agent({key: value for key, value in data.items() if value is not None}),
+            )
+        except Exception as error:  # one event lost must not end the reporting: the next ones are still sent
+            logger.debug(f"Could not send the usage data of the {event} event: {error}")
+
+    def describe(self, model: "PreTrainedModel") -> dict:
+        """How the model runs: its dtype, its quantization and its devices."""
+        import torch
+
+        # The device's backend, e.g. `torch.cuda`: not all count their devices, and only some name them
+        backend = getattr(torch, model.device.type, None)
+        device_count = getattr(backend, "device_count", None)
+        get_device_name = getattr(backend, "get_device_name", None)
+        quantizer = getattr(model, "hf_quantizer", None)
+        quantization = None if quantizer is None else quantizer.quantization_config.quant_method
+        return {
+            "dtype": str(model.dtype).removeprefix("torch."),
+            "quantization": getattr(quantization, "value", quantization),
+            "device_type": model.device.type,
+            "device_count": None if device_count is None else device_count(),
+            "device_name": None if get_device_name is None else get_device_name(0),
+        }
+
+    def report(self, model: "PreTrainedModel", continuous_batching: bool, api_servers: int) -> None:
+        # Only the library's own classes: a custom model's name can say whose it is
+        is_library_model = type(model).__module__.startswith("transformers.")
+        model_architecture = type(model).__name__ if is_library_model else "other"
+        try:
+            description = self.describe(model)
+        except Exception as error:  # e.g. a backend that can't name its device: the model is reported without these
+            logger.debug(f"Could not describe the model for the usage data: {error}")
+            description = {}
+        self.send(
+            "model",
+            model_architecture=model_architecture,
+            attention=self.attention,
+            continuous_batching=continuous_batching,
+            api_servers=api_servers,
+            **description,
+        )
+        interval_seconds = 600
+        while True:
+            time.sleep(interval_seconds)
+            requests, self.requests = self.requests, collections.Counter()
+            self.send(
+                "heartbeat", model_architecture=model_architecture, interval_seconds=interval_seconds, **requests
+            )
 
 
 # Errors
@@ -590,7 +698,7 @@ def build_response_parser(
     Returns ``None`` when no template is available for the model (then text
     streams through unparsed).
 
-    `input_ids` is decoded and passed to the parser as `prefix=` so templates
+    The parser is fed generated token ids, with `input_ids` as `prefix=` so templates
     that declare a `start_anchor` get prefill-aware parsing (e.g. for a future
     prefilled `<think>\\n` opener). Templates without `start_anchor` fail
     closed and ignore the prefix — safe for chat templates where the anchor
@@ -600,7 +708,7 @@ def build_response_parser(
     if template is None:
         return None
     tokenizer = getattr(processor, "tokenizer", processor)
-    return ResponseParser(template, prefix=_decode_prefix(tokenizer, input_ids), tools=tools)
+    return ResponseParser(template, prefix=_unwrap_ids(input_ids), tools=tools, tokenizer=tokenizer)
 
 
 def _normalize_tool_call(value: dict) -> ToolCall:
@@ -620,18 +728,18 @@ def _normalize_tool_call(value: dict) -> ToolCall:
     return ToolCall(name=fn["name"], arguments=args)
 
 
-def _decode_prefix(tokenizer, input_ids) -> str:
-    """Decode ``input_ids`` to the chat prompt string the parser expects as ``prefix=``.
+def _unwrap_ids(input_ids) -> list[int]:
+    """Unwrap ``input_ids`` to the token ids the parser expects as ``prefix=``.
 
     Its shape varies:
     ``apply_chat_template(return_tensors="pt")`` hands us a 2D ``[1, N]`` tensor
     while continuous batching hands us a flat ``list[int]``. Both forms hold a
-    single sequence; this helper unwraps it before decoding."""
+    single sequence."""
     if hasattr(input_ids, "tolist"):
         input_ids = input_ids.tolist()
     if input_ids and isinstance(input_ids[0], list):
         input_ids = input_ids[0]
-    return tokenizer.decode(input_ids)
+    return input_ids
 
 
 def parse_assistant_message(
@@ -649,16 +757,14 @@ def parse_assistant_message(
     ``(cleaned_content, None, None)`` — i.e., surface the raw model decode.
 
     ``cleaned_content`` is the ``skip_special_tokens=True`` decode of
-    ``generated_ids``. The parser itself runs on the raw decode (keeping
-    special tokens so it can match delimiters like Gemma 4's ``<|tool_call>``);
+    ``generated_ids``. The parser itself runs on the token ids (so it can match
+    special-token delimiters like Gemma 4's ``<|tool_call>``);
     ``cleaned_content`` is only used on the no-template path."""
     template = get_response_template(processor, config)
     if template is None:
         return cleaned_content, None, None
     tokenizer = getattr(processor, "tokenizer", processor)
-    parsed = tokenizer.parse_response(
-        generated_ids, template, prefix=_decode_prefix(tokenizer, input_ids), tools=tools
-    )
+    parsed = tokenizer.parse_response(generated_ids, template, prefix=_unwrap_ids(input_ids), tools=tools)
     # Absent ``content`` key means the model emitted only tool calls / thinking;
     # surface that as an empty string rather than swapping in the raw decode.
     content = parsed.get("content", "")
@@ -709,14 +815,14 @@ def response_events_to_chunks(events: list[dict]) -> list:
 class Detokenizer:
     """
     Turns one request's tokens into text, as they come from the model's process: decodes them incrementally (the Rust
-    tokenizer's ``DecodeStream``), and with a response parser, turns the text into typed items: plain ``str`` content,
+    tokenizer's ``DecodeStream``), or with a response parser, parses the tokens into typed items: plain ``str`` content,
     :class:`ReasoningText`, :class:`ToolCall`. The items go to `queue`, which ends with ``None`` (see `end`), or a
     `_StreamError`. `cancel` cancels the request (see `EngineClient.generate_streaming`).
 
     Args:
         tokenizer (`tokenizers.Tokenizer`): The Rust tokenizer (``tokenizer._tokenizer``).
         queue (`asyncio.Queue`): Receives the text, on the event loop.
-        response_parser (`ResponseParser`, *optional*): Parses the text into content, reasoning and tool calls.
+        response_parser (`ResponseParser`, *optional*): Parses the tokens into content, reasoning and tool calls.
             Without it, the text streams as is, without special tokens.
     """
 
@@ -726,7 +832,7 @@ class Detokenizer:
         from tokenizers.decoders import DecodeStream
 
         self._tokenizer, self._queue, self._parser = tokenizer, queue, response_parser
-        self._decode_stream = DecodeStream([], skip_special_tokens=response_parser is None)
+        self._decode_stream = DecodeStream([], skip_special_tokens=True)
         self.total_tokens = 0
         self.task: asyncio.Task | None = None
         if response_parser is not None:
@@ -736,14 +842,11 @@ class Detokenizer:
     def put_token(self, token_id: int) -> None:
         """A token from the model's process: decoded, and its text queued."""
         self.total_tokens += 1
-        text = self._decode_stream.step(self._tokenizer, token_id)
-        if text is None:
-            return
-        if self._parser is None:
-            self._queue.put_nowait(text)
-        else:
-            for item in response_events_to_chunks(self._parser.feed(text)):
+        if self._parser is not None:
+            for item in response_events_to_chunks(self._parser.feed([token_id])):
                 self._queue.put_nowait(item)
+        elif (text := self._decode_stream.step(self._tokenizer, token_id)) is not None:
+            self._queue.put_nowait(text)
 
     def end(self) -> None:
         """The request ended: flushes the parser's last events, then queues ``None``."""
@@ -959,9 +1062,17 @@ class CBGenerateRunner(GenerateRunner):
         if self._fail_if_worker_died(request_id):
             return
         batching_kwargs = self._build_continuous_batching_kwargs(generation_kwargs)
+        # The batching manager would deny the request too, but as a failed request (500): checking first makes it a 400
+        num_prompt_tokens = prompt_length(inputs)
+        cache = self.manager.batch_processor.cache  # type: ignore[union-attr]  # set by the warmup
+        if not cache.can_hold_request(num_prompt_tokens + 1):
+            raise ValueError(
+                f"The prompt has {num_prompt_tokens} tokens, but the KV cache holds at most "
+                f"{cache.max_single_request_tokens} tokens for a single request, prompt and answer."
+            )
         with self.lock:
             self.active_requests[request_id] = [stream, 0]
-        self.count_tokens(prompt=prompt_length(inputs))
+        self.count_tokens(prompt=num_prompt_tokens)
         self.manager.add_request(inputs["input_ids"], request_id=str(request_id), streaming=stream, **batching_kwargs)
 
     def cancel(self, request_id: int) -> None:
@@ -1410,6 +1521,9 @@ class BaseHandler:
 
         for message in messages:
             parsed = {"role": message["role"], "content": []}
+            for field in _REASONING_FIELDS:
+                if message.get(field) is not None:
+                    parsed[field] = message[field]
 
             # Parse function.arguments back to a dict — chat templates iterate it as a mapping.
             if message.get("tool_calls"):

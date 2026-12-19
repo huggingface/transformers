@@ -32,7 +32,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ...test_modeling_common import floats_tensor
+from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -251,11 +251,13 @@ class Granite4VisionIntegrationTest(unittest.TestCase):
         EXPECTED_SINGLE = Expectations(
             {
                 ("cuda", (8, 6)): "I see two cats lying on a pink blanket. One cat is on the left side, and the other is on the right side. There are two",
+                ("xpu", 5): "I see two cats lying on a pink blanket. One cat is on the left side, and the other is on the right side. There are two",
             }
         ).get_expectation()  # fmt: skip
         EXPECTED_BATCH = Expectations(
             {
                 ("cuda", (8, 6)): "The image depicts two cats resting on a bright pink blanket spread over a piece of furniture, likely a couch. The cat on the left is lying on",
+                ("xpu", 5): "I see two cats lying on a pink blanket. One cat is on the left side, and the other is on the right side. There are two",
             }
         ).get_expectation()  # fmt: skip
         self.assertEqual(decoded_single, EXPECTED_SINGLE)

@@ -20,11 +20,13 @@ from transformers import MaskFormerSwinConfig
 from transformers.testing_utils import require_torch, torch_device
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -143,7 +145,7 @@ class MaskFormerSwinModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MaskFormerSwinModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MaskFormerSwinModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = MaskFormerSwinModelTester
 
     all_model_classes = (
