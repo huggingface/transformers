@@ -27,10 +27,12 @@ rendered properly in your Markdown viewer.
 
 ## Overview
 
-[Apertus](https://www.swiss-ai.org) is a family of large language models from the Swiss AI Initiative.
+[Apertus](https://arxiv.org/abs/2509.14233) is a family of open, multilingual large language models from the Swiss AI Initiative, developed by EPFL, ETH Zurich and the Swiss National Supercomputing Centre (CSCS). The models are available in 8B and 70B parameter sizes and were pretrained on 15T tokens, about 40% of which are non-English. Apertus is a decoder-only transformer that uses the xIELU activation function. The model weights, training code and data preparation scripts are released under the Apache-2.0 license.
+
+You can find all the original Apertus checkpoints under the [Swiss AI](https://huggingface.co/swiss-ai) organization.
 
 > [!TIP]
-> Coming soon
+> Click on the Apertus models in the right sidebar for more examples of how to apply Apertus to different language tasks.
 
 The example below demonstrates how to generate text with [`Pipeline`] or the [`AutoModel`], and from the command line.
 
