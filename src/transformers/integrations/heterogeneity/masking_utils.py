@@ -97,13 +97,12 @@ def _get_cache_geometry(*, cache: Any, query_length: Any, layer_idx: int) -> tup
 
     query_offset = cache.get_query_offset(layer_idx)
     key_value_length, key_value_offset = cache.get_mask_sizes(query_length, layer_idx)
-    if is_torch_tensor(query_offset):
-        # An initialized `StaticLayer` returns its query offset as a device tensor. Comparing tensor values would force
-        # a device sync, or a graph break under `torch.compile`. Instead, assume that these layers are all at the same
-        # position, as the standard mask creation in `masking_utils.py` does, and leave the query offset out.
-        return key_value_length, key_value_offset
-
-    return query_offset, key_value_length, key_value_offset
+    # Static layers return some of these values as device tensors: the query offset of an initialized `StaticLayer`,
+    # and the key/value offset of a static sliding window layer. Comparing tensor values would force a device sync, or
+    # a graph break under `torch.compile`. Instead, assume that these layers are all at the same position, as the
+    # standard mask creation in `masking_utils.py` does, and leave the tensors out.
+    cache_geometry = (query_offset, key_value_length, key_value_offset)
+    return tuple(value for value in cache_geometry if not is_torch_tensor(value))
 
 
 def _create_per_layer_attention_masks(

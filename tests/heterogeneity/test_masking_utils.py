@@ -175,7 +175,7 @@ class TestHeterogeneousMasking(unittest.TestCase):
         # Without `dynamic=True`, the first change in cache length would recompile once, which is expected
         create_mask = torch.compile(create_sliding_window_causal_mask, backend="eager", dynamic=True)
 
-        # Static sliding window layers track their length as a Python int, which grows with every update
+        # A static sliding window layer returns its key/value offset as a device tensor, which changes with each update
         with torch._dynamo.config.patch(error_on_recompile=True):
             for _ in range(3):
                 for layer_idx in range(config.num_hidden_layers):

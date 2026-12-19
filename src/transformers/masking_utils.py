@@ -1949,7 +1949,8 @@ def create_masks_for_generate(
             return attention_mask
         # Layers of the same type with different windows or chunk sizes need masks keyed by layer index
         if any(x in (effective_config.per_layer_attributes or ()) for x in LAYER_PATTERN_TO_MASK_ATTRIBUTE.values()):
-            return create_masks_per_layer(**mask_kwargs)
+            if not effective_config.used_for_generic_heterogeneous_modeling:
+                return create_masks_per_layer(**mask_kwargs)
         causal_masks = {}
         for layer_pattern in layer_patterns:
             mask_function = LAYER_PATTERN_TO_MASK_FUNCTION_MAPPING[layer_pattern]
