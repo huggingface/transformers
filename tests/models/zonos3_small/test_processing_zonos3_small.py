@@ -38,6 +38,7 @@ if is_torch_available():
 NUM_CODEBOOKS, AUDIO_EOS, AUDIO_PAD = 10, 16, 17
 
 
+@unittest.skip("TODO: remove at release, `Zyphra/ZONOS3-Small` is not public yet")
 @require_torch
 @require_tokenizers
 class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):

@@ -140,6 +140,8 @@ class Zonos3SmallConfig(PreTrainedConfig):
     ```
     """
 
+    # config-defaults-check: skip(gated) Checkpoint not public
+
     model_type = "zonos3_small"
     sub_configs_defaults = {"audio_config": SubConfigSpec(config_class=Zonos3SmallAudioEncoderConfig)}
 
