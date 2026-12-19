@@ -5,6 +5,7 @@ tests.models.czur_doc.test_czur_doc. The native package must be importable for p
 """
 # ruff: noqa: E402, I001
 
+import json
 import os
 import tempfile
 import unittest
@@ -31,7 +32,14 @@ import torch  # noqa: E402
 from PIL import Image  # noqa: E402
 
 if CZURDOC_AVAILABLE:
-    from transformers.models.czur_doc import CZURDocConfig, CZURDocImageProcessor, CZURDocModel
+    from transformers.models.czur_doc import (
+        CZURDocConfig,
+        CZURDocCropConfig,
+        CZURDocImageProcessor,
+        CZURDocModel,
+        CZURDocUVConfig,
+    )
+    from transformers.models.czur_doc.image_processing_czur_doc import _crop_page
 
 
 @unittest.skipUnless(CZURDOC_AVAILABLE, "CZUR Doc dependencies are unavailable")
@@ -42,8 +50,18 @@ class CZURDocGeometryTest(unittest.TestCase):
             config.save_pretrained(folder)
             restored = CZURDocConfig.from_pretrained(folder)
         self.assertEqual(restored.model_type, "czur_doc")
-        self.assertEqual(restored.crop_config, config.crop_config)
-        self.assertEqual(restored.uv_config, config.uv_config)
+        self.assertIsInstance(restored.crop_config, CZURDocCropConfig)
+        self.assertIsInstance(restored.uv_config, CZURDocUVConfig)
+        self.assertEqual(restored.crop_config.input_size, 64)
+        self.assertEqual(restored.uv_config.uv_size, 16)
+        self.assertEqual(
+            json.dumps(restored.crop_config.to_dict(), sort_keys=True),
+            json.dumps(config.crop_config.to_dict(), sort_keys=True),
+        )
+        self.assertEqual(
+            json.dumps(restored.uv_config.to_dict(), sort_keys=True),
+            json.dumps(config.uv_config.to_dict(), sort_keys=True),
+        )
         self.assertFalse(restored.blur_uv)
 
     def test_preprocess_with_explicit_corners(self):
@@ -81,10 +99,102 @@ class CZURDocGeometryTest(unittest.TestCase):
             restored = CZURDocImageProcessor.from_pretrained(folder)
             self.assertEqual(restored.size, processor.size)
 
+    def test_legacy_uv_config_and_no_detector(self):
+        fields = {
+            "input_size": 32,
+            "uv_size": 8,
+            "unet_channels": [8, 16, 24, 32],
+            "encoder_token_dim": 32,
+            "decoder_embed_dim": 16,
+            "decoder_depth": 1,
+            "decoder_num_heads": 2,
+            "patch_size": 8,
+            "backbone_depths": [1, 1, 1, 1],
+            "backbone_dims": [8, 16, 24, 32],
+        }
+        legacy_config = CZURDocConfig.from_dict({"model_type": "czur_doc", "uv_config": fields})
+        typed_config = CZURDocConfig(uv_config=CZURDocUVConfig(**fields), crop_config=None)
+        self.assertIsNone(legacy_config.crop_config)
+        self.assertIsNone(typed_config.crop_config)
+        legacy = CZURDocModel(legacy_config)
+        with tempfile.TemporaryDirectory() as folder:
+            typed_config.save_pretrained(folder)
+            reloaded = CZURDocModel(CZURDocConfig.from_pretrained(folder))
+        self.assertIsNone(reloaded.detector)
+        self.assertEqual(
+            {k: v.shape for k, v in legacy.state_dict().items()},
+            {k: v.shape for k, v in reloaded.state_dict().items()},
+        )
+
+    def test_rgb_input_layout_and_exif(self):
+        processor = CZURDocImageProcessor(size={"height": 12, "width": 12})
+        rgb = np.zeros((4, 6, 3), dtype=np.uint8)
+        rgb[:2, :, 0] = 255
+        rgb[2:, :, 2] = 255
+        pil_image = Image.fromarray(rgb)
+        pil_image.getexif()[274] = 6  # 90 degrees clockwise
+        expected = np.rot90(rgb, k=-1)
+        for image in (pil_image, expected, torch.from_numpy(expected.copy()).permute(2, 0, 1)):
+            inputs = processor(image, crop=False)
+            np.testing.assert_array_equal(inputs["original_images"][0], expected)
+
+    def test_mixed_batch_matches_single_images(self):
+        processor = CZURDocImageProcessor(size={"height": 32, "width": 32}, blur_uv=False)
+        first = np.arange(24 * 32 * 3, dtype=np.uint8).reshape(24, 32, 3)
+        second = np.arange(18 * 28 * 3, dtype=np.uint8).reshape(18, 28, 3)
+        third = np.flip(first, axis=1).copy()
+        corners = np.array([[2, 2], [29, 2], [29, 21], [2, 21]], dtype=np.float32)
+        images, quads = [first, second, third], [corners, None, corners]
+        inputs = processor(images, document_corners=quads, on_no_document="keep")
+        self.assertEqual(
+            [dict_item["crop_status"] for dict_item in inputs["crop_metadata"]],
+            ["detected", "no_detection_full_image", "detected"],
+        )
+        y, x = torch.meshgrid((torch.arange(4) + 0.5) * 2 / 4 - 1, (torch.arange(4) + 0.5) * 2 / 4 - 1, indexing="ij")
+        uv = torch.stack((x, y), -1)[None]
+        batch_result = processor.post_process_document_rectification(
+            uv.repeat(3, 1, 1, 1), inputs["original_images"], inputs["crop_metadata"]
+        )
+        for index, (image, quad) in enumerate(zip(images, quads)):
+            single = processor(image, document_corners=[quad])
+            torch.testing.assert_close(inputs["pixel_values"][index], single["pixel_values"][0], rtol=0, atol=0)
+            result = processor.post_process_document_rectification(
+                uv, single["original_images"], single["crop_metadata"]
+            )
+            np.testing.assert_array_equal(batch_result[index]["images"], result[0]["images"])
+
+    def test_reflect_101_uses_pixel_centers(self):
+        image = torch.tensor([0, 128, 255], dtype=torch.uint8).view(1, 3, 1).expand(-1, -1, 3)
+        inverse = torch.eye(3, dtype=torch.float64)
+        inverse[0, 2] = -1
+        output = _crop_page(image, inverse, (1, 5))
+        torch.testing.assert_close(output[0, :, 0], torch.tensor([128, 0, 128, 255, 128], dtype=torch.uint8))
+        inverse[0, 2] = -0.25
+        output = _crop_page(image, inverse, (1, 1))
+        self.assertEqual(output[0, 0, 0].item(), 32)
+
+    def test_max_side_keeps_original_coordinate_scale(self):
+        processor = CZURDocImageProcessor(size={"height": 4, "width": 4})
+        ramp = np.broadcast_to(np.arange(0, 160, 20, dtype=np.uint8)[None, :, None], (8, 8, 3))
+        inputs = processor(ramp, crop=False)
+        result = processor.post_process_document_rectification(
+            torch.zeros((1, 4, 4, 2)), inputs["original_images"], inputs["crop_metadata"], max_side=4, dewarp=False
+        )
+        np.testing.assert_array_equal(result[0]["images"][0, :, 0], [10, 50, 90, 130])
+
+    def test_long_page_identity_preserves_pixels(self):
+        processor = CZURDocImageProcessor(size={"height": 4, "width": 4})
+        image = np.arange(4 * 32768 * 3, dtype=np.uint8).reshape(4, 32768, 3)
+        crop = _crop_page(torch.from_numpy(image), torch.eye(3, dtype=torch.float64), image.shape[:2])
+        np.testing.assert_array_equal(crop.numpy(), image)
+        inputs = processor(image, crop=False)
+        result = processor.post_process_document_rectification(
+            torch.zeros((1, 4, 4, 2)), inputs["original_images"], inputs["crop_metadata"], dewarp=False
+        )
+        np.testing.assert_array_equal(result[0]["images"], image)
+
     @unittest.skipUnless(os.environ.get("CZUR_DOC_BUNDLE"), "Requires original CZUR bundle")
     def test_native_crop_and_geometry_parity(self):
-        import json
-
         import cv2
         from czur_doc import crop_geometry
         from czur_doc.geometry import rectify_heads
