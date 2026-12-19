@@ -34,11 +34,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
 
@@ -92,6 +93,8 @@ class JambaConfigTester(ConfigTester):
 
 
 class JambaModelTester(ModelTesterConfigMixin):
+    causal_lm_class = JambaForCausalLM
+
     defaults = {}
 
     small_config_overrides = {
@@ -108,7 +111,7 @@ class JambaModelTester(ModelTesterConfigMixin):
         "num_attention_heads": 2,
         "num_key_value_heads": 2,
         "intermediate_size": 40,
-        "hidden_act": "gelu",
+        "hidden_act": "silu",
         "hidden_dropout_prob": 0.1,
         "attention_probs_dropout_prob": 0.1,
         "max_position_embeddings": 512,
@@ -491,15 +494,6 @@ class JambaModelTest(
                 # with attention mask
                 _ = model(dummy_input, attention_mask=dummy_attention_mask)
 
-    @unittest.skip(
-        "Jamba's Mamba1 conv path has no chunked-continuation support: on a cached multi-token forward it "
-        "rebuilds conv_state from the zero-padded current chunk instead of bridging the previous window, so "
-        "the split-vs-single comparison diverges regardless of padding masking — the scenario is out of "
-        "Mamba1's contract."
-    )
-    def test_recurrent_layers_mask_padding_on_continued_forward(self):
-        pass
-
 
 @require_torch
 @slow
@@ -530,6 +524,7 @@ class JambaModelIntegrationTest(unittest.TestCase):
                 ("cuda", 8): "<|startoftext|>Hey how are you doing on this lovely evening? I'm so glad you're here.",
                 ("rocm", 9): "<|startoftext|>Hey how are you doing on this lovely evening? Canyon rins hugaughter glamour Rutgers Singh Hebrew llam bb",
                 ("xpu", 3): "<|startoftext|>Hey how are you doing on this lovely evening? I'm so glad you're here.",
+                ("tpu", None): "<|startoftext|>Hey how are you doing on this lovely evening? I'm so glad you're here.",
             }
         )
         # fmt: on
@@ -554,7 +549,8 @@ class JambaModelIntegrationTest(unittest.TestCase):
                 ("cuda", 8): ["<|startoftext|>Hey how are you doing on this lovely evening? I'm so glad you're here.", "<|startoftext|>Tell me a story<|pad|><|pad|><|pad|><|pad|><|pad|><|pad|>, I'm not sure, but I'",],
                 ("cuda", 9): ["<|startoftext|>Hey how are you doing on this lovely evening? I'm so glad you're here.", "<|startoftext|>Tell me a story<|pad|><|pad|><|pad|><|pad|><|pad|><|pad|>, I'm not sure, but I'",],
                 ("rocm", 9): ["<|startoftext|>Hey how are you doing on this lovely evening? Canyon rins hugaughter glamour Rutgers Singh<|reserved_797|>cw algunas", "<|pad|><|pad|><|pad|><|pad|><|pad|><|pad|><|startoftext|>Tell me a storyptus Nets Madison El chamadamodern updximVaparsed",],
-                ("xpu", 3): ["<|startoftext|>Hey how are you doing on this lovely evening? I'm so glad you're here.", "<|startoftext|>Tell me a story<|pad|><|pad|><|pad|><|pad|><|pad|><|pad|>, I'm not sure, but I'"]
+                ("xpu", 3): ["<|startoftext|>Hey how are you doing on this lovely evening? I'm so glad you're here.", "<|startoftext|>Tell me a story<|pad|><|pad|><|pad|><|pad|><|pad|><|pad|>, I'm not sure, but I'"],
+                ("tpu", None): ["<|startoftext|>Hey how are you doing on this lovely evening? I'm so glad you're here.", "<|startoftext|>Tell me a story<|pad|><|pad|><|pad|><|pad|><|pad|><|pad|>, I'm not sure, but I'",],
             }
         )
         # fmt: on
