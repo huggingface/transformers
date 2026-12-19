@@ -26,6 +26,7 @@ from ...utils.import_utils import define_import_structure
 if TYPE_CHECKING:
     from .configuration_jev import *
     from .modeling_jev import *
+    from .processing_jev import *
 else:
     import sys
 

@@ -40,9 +40,11 @@ decide(
 
 See the [decision pipeline](../main_classes/pipelines#transformers.DecisionPipeline) for image assets.
 
-Without the pipeline, decision models are used like `generate`: the decision config renders a prompt per question (or
-one for all of them) with the chat template, `decide` scores the options of each question, and `Question.answer` turns
-the scores into answers:
+## Inference with JevProcessor
+
+[`JevProcessor`] uses the checkpoint's chat template to render one prompt per question or a single prompt for all
+questions. For each prompt, pass the inputs and parsed questions from `render()` to `model.decide()`. Use
+`Question.answer()` to turn the probabilities into answers.
 
 > [!IMPORTANT]
 > `from_pretrained` does not load the LoRA of checkpoints that keep it in a subfolder (`decision_config.adapter`, e.g.
@@ -51,7 +53,7 @@ the scores into answers:
 
 ```python
 import torch
-from transformers import AutoTokenizer, JevForDecision
+from transformers import AutoTokenizer, JevForDecision, JevProcessor
 
 repo = "autotrust/JEV-9B"
 model = JevForDecision.from_pretrained(repo, dtype=torch.bfloat16, device_map="auto")
@@ -59,6 +61,7 @@ tokenizer, config = AutoTokenizer.from_pretrained(repo), model.decision_config  
 if config.adapter:  # JEV keeps its LoRA in a subfolder: `from_pretrained` doesn't load it, the pipeline does
     model.load_adapter(repo, adapter_kwargs={"subfolder": config.adapter})
 
+decision_processor = JevProcessor(tokenizer, config)
 request = {
     "state": "I was charged twice for my order and I want my money back today.",
     "questions": {
@@ -67,7 +70,7 @@ request = {
     },
 }
 answers = {}
-for inputs, questions in config.prepare_inputs(request, tokenizer):
+for inputs, questions in decision_processor.render(request):
     scores = model.decide(**inputs, decision_questions=questions)
     answers |= {q.name: q.answer(s.softmax(-1).tolist()) for q, s in zip(questions, scores)}
 ```
@@ -85,23 +88,20 @@ pipeline("decision", model="vllm-sr/d3")(request)  # or perplexity-ai/pplx-decid
 
 [JEV](https://huggingface.co/autotrust/JEV-9B#training-details) uses KL divergence over the active options and adds
 half the ranked probability score for ordered Score questions.
-Using the model and request above, train on the first option of each question:
+
+Call [`JevProcessor`] with one target distribution per question. JEV accepts one rendered prompt per batch.
+If the template renders a separate prompt for each question, train on one question at a time.
+Start each target with zero for the null option, followed by the probabilities in the order the options appear.
+For yes/no questions, the checkpoint sets this order in `config.noul_options`.
 
 ```python
-from transformers.decision import Question
+refund_request = {"state": request["state"], "questions": {"refund": request["questions"]["refund"]}}
 
 model.train()
-inputs, questions = config.prepare_inputs(request, tokenizer)[0]
-counts = torch.tensor([[len(q.options) for q in questions]])
-types = torch.tensor([[Question.questions_types.index(q.type) for q in questions]])
-
-inputs.update(
-    marks=inputs["marks"][None],
-    num_options=counts,
-    question_type_ids=types,
-    labels=torch.zeros_like(counts),
-)
-outputs = model(**{name: tensor.to(model.device) for name, tensor in inputs.items()})
+probabilities = {"true": 0.9, "false": 0.1}
+target = [0.0] + [probabilities[option] for option in config.noul_options]
+batch = decision_processor(refund_request, targets=[target])
+outputs = model(**batch.to(model.device))
 outputs.loss.backward()
 ```
 
@@ -115,6 +115,13 @@ different numbers of questions correctly. The standard `Trainer` averages the mi
 ## JevConfig
 
 [[autodoc]] JevConfig
+
+## JevProcessor
+
+See [decision processors](../main_classes/processors#decision-processors) for the shared rendering and batching API.
+
+[[autodoc]] JevProcessor
+    - prepare_batch
 
 ## JevForDecision
 
