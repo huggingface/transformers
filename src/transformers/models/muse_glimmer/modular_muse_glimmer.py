@@ -297,6 +297,9 @@ class MuseGlimmerVideoProcessorInitKwargs(VideosKwargs, total=False):
         Maximum number of vision tokens per video frame; frames are resized to stay under this cap.
     merge_size (`int`, *optional*):
         Factor by which the patch grid is downsampled by pixel shuffling after the vision encoder.
+    video_compression_ratio (`int`, *optional*):
+        Spatial compression ratio applied to video patch grids inside the vision encoder (e.g. `1` for 1.0,
+        `4` or `16` for 1.5+). Frames are aligned to `patch_size * merge_size * sqrt(video_compression_ratio)`.
     frame_timestamp_format (`str`, *optional*):
         Format in which frame timestamps are inserted when constructing prompts.
     """
@@ -305,6 +308,7 @@ class MuseGlimmerVideoProcessorInitKwargs(VideosKwargs, total=False):
     temporal_patch_size: int
     max_video_frame_tokens: int
     merge_size: int
+    video_compression_ratio: int
     frame_timestamp_format: str
 
 
@@ -321,6 +325,7 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
     patch_size = 14
     temporal_patch_size = 2
     merge_size = 2
+    video_compression_ratio = 1
     max_video_frame_tokens = 144
     num_frames = 96
     fps = 2.0
@@ -347,14 +352,21 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
         patch_size: int,
         merge_size: int,
         max_tokens: int,
+        video_compression_ratio: int = 1,
         **kwargs,
     ) -> torch.Tensor:
         """Resize dynamically based on input video aspect ratio."""
+        pool_factor = math.isqrt(video_compression_ratio) if video_compression_ratio >= 1 else 0
+        if video_compression_ratio < 1 or pool_factor * pool_factor != video_compression_ratio:
+            raise ValueError(
+                f"`video_compression_ratio` must be a positive perfect square (e.g. 1, 4, 16), "
+                f"got {video_compression_ratio}."
+            )
         height, width = videos.shape[-2:]
         resized_height, resized_width = smart_resize(
             height=height,
             width=width,
-            patch_size=patch_size * merge_size,
+            patch_size=patch_size * merge_size * pool_factor,
             max_tokens=max_tokens,
         )
 
@@ -431,6 +443,7 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
         """
         fps = fps if fps is not None else self.fps
         num_frames = num_frames if num_frames is not None else self.num_frames
+        temporal_patch_size = temporal_patch_size if temporal_patch_size is not None else self.temporal_patch_size
         if metadata.fps is None:
             logger.warning_once(
                 "The `fps` of the input video could not be inferred. Defaulting to `fps=24`. "
@@ -439,10 +452,10 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
             metadata.fps = 24
 
         total_num_frames = metadata.total_num_frames
-        num_frames = min(int(total_num_frames * fps / metadata.fps), num_frames, total_num_frames)
-        num_frames = max(temporal_patch_size, (num_frames // temporal_patch_size) * temporal_patch_size)
-        num_frames = min(num_frames, total_num_frames)
-        indices = torch.linspace(0, total_num_frames - 1, num_frames).long()
+        n = int(total_num_frames * fps / metadata.fps)
+        n = min(max(temporal_patch_size, n), num_frames, total_num_frames)
+        n = max(temporal_patch_size, (n // temporal_patch_size) * temporal_patch_size)
+        indices = torch.linspace(0, total_num_frames - 1, n, dtype=torch.float64).long()
         return indices
 
     def _preprocess(
@@ -460,6 +473,7 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
         temporal_patch_size: int,
         max_video_frame_tokens: int,
         merge_size: int,
+        video_compression_ratio: int = 1,
         disable_grouping: bool = False,
         **kwargs,
     ) -> BatchFeature:
@@ -473,6 +487,7 @@ class MuseGlimmerVideoProcessor(BaseVideoProcessor):
                     patch_size=patch_size,
                     merge_size=merge_size,
                     max_tokens=max_video_frame_tokens,
+                    video_compression_ratio=video_compression_ratio,
                     resample=resample,
                 )
             resized_videos_grouped[shape] = stacked_videos
@@ -528,6 +543,13 @@ class MuseGlimmerVisionConfig(Kimi_K25VisionConfig):
         The temporal patch size used to embed inputs.
     merge_size (`tuple[int] | list[int]`, *optional*):
         Kernel size for patch merging.
+    use_ij_pos_encoding (`bool`, *optional*, defaults to `False`):
+        Whether to resample the learned 2D position-embedding grid using row-major `ij` `(height, width)` order
+        (Muse Glimmer 1.5+) instead of the legacy transposed `xy` `(width, height)` order (Muse Glimmer 1.0).
+    video_compression_ratio (`int`, *optional*, defaults to `1`):
+        Spatial compression ratio applied to video patch grids inside the vision encoder (after `ln_post` and
+        before pixel shuffle) as a contiguous `sqrt(ratio) x sqrt(ratio)` average pool. Must be a perfect square
+        >= 1 (`1` for Muse Glimmer 1.0, `4` or `16` for Muse Glimmer 1.5+).
     """
 
     model_type = "muse_glimmer_vision"
@@ -552,10 +574,18 @@ class MuseGlimmerVisionConfig(Kimi_K25VisionConfig):
     max_position_embeddings: int = 32 * 32  # == `pos_h * pos_w`
     layer_norm_eps: float = 1e-05
     layer_types: list[str] | None = None
+    use_ij_pos_encoding: bool = False
+    video_compression_ratio: int = 1
     pos_emb_time = AttributeError()
     merge_kernel_size = AttributeError()
 
     def __post_init__(self, **kwargs):
+        pool_factor = math.isqrt(self.video_compression_ratio) if self.video_compression_ratio >= 1 else 0
+        if self.video_compression_ratio < 1 or pool_factor * pool_factor != self.video_compression_ratio:
+            raise ValueError(
+                f"`video_compression_ratio` must be a positive perfect square (e.g. 1, 4, 16), "
+                f"got {self.video_compression_ratio}."
+            )
         if self.layer_types is None:
             self.layer_types = [
                 "full_attention" if (i + 1) % 4 == 0 or i == self.num_hidden_layers - 1 else "window_attention"
@@ -904,6 +934,7 @@ class MuseGlimmerVisionPatchEmbedder(PaddleOCRVisionEmbeddings):
         self.interpolation_mode = "bilinear"
         self.interpolation_align_corners = False
         self.interpolation_padding = "zeros"
+        self.use_ij_pos_encoding = config.use_ij_pos_encoding
 
     def forward(
         self,
@@ -920,10 +951,11 @@ class MuseGlimmerVisionPatchEmbedder(PaddleOCRVisionEmbeddings):
         """
         embeddings = self.patch_embedding(pixel_values.to(dtype=self.patch_embedding.weight.dtype))
 
-        # Patch (h, w) reads the position table at (w, h): ref code passes
-        # `meshgrid(pos_h, pos_w, indexing="xy")` to `grid_sample` which takes first coord as width.
+        # 1.0 resamples the position table at (w, h) via `meshgrid(pos_h, pos_w, indexing="xy")`;
+        # 1.5+ (`use_ij_pos_encoding=True`) uses standard row-major `indexing="ij"` at (h, w).
+        pos_grid_thw = grid_thw if self.use_ij_pos_encoding else grid_thw[:, [0, 2, 1]]
         interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
-            grid_thw[:, [0, 2, 1]],
+            pos_grid_thw,
             num_grid_per_side=self.num_grid_per_side,
             mode=self.interpolation_mode,
             align_corners=self.interpolation_align_corners,
@@ -998,6 +1030,36 @@ class MuseGlimmerVisionModel(MuseGlimmerPreTrainedModel):
         self.merge_size = config.merge_size
         self.post_init()
 
+    def _pool_video_features(
+        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Average contiguous `pool_factor x pool_factor` blocks of each raster-order patch grid before pixel shuffle."""
+        dim = hidden_states.shape[-1]
+        pooled_chunks = []
+        offset = 0
+        for frames, height, width in grid_thw.tolist():
+            frames, height, width = int(frames), int(height), int(width)
+            if height % pool_factor != 0 or width % pool_factor != 0:
+                raise ValueError(
+                    f"Video patch grid ({height}, {width}) must be divisible by pool_factor={pool_factor}."
+                )
+            n = frames * height * width
+            chunk = hidden_states[offset : offset + n]
+            chunk = (
+                chunk.view(frames, height // pool_factor, pool_factor, width // pool_factor, pool_factor, dim)
+                .float()
+                .mean(dim=(2, 4))
+                .to(hidden_states.dtype)
+                .reshape(-1, dim)
+            )
+            pooled_chunks.append(chunk)
+            offset += n
+        pooled_grid_thw = torch.stack(
+            [grid_thw[:, 0], grid_thw[:, 1] // pool_factor, grid_thw[:, 2] // pool_factor],
+            dim=-1,
+        )
+        return torch.cat(pooled_chunks, dim=0), pooled_grid_thw
+
     def pixel_shuffle(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs) -> torch.Tensor:
         factor = self.merge_size
         dim = hidden_states.shape[-1]
@@ -1012,11 +1074,15 @@ class MuseGlimmerVisionModel(MuseGlimmerPreTrainedModel):
         self,
         pixel_values: torch.Tensor,
         grid_thw: torch.LongTensor,
+        pool_factor: int = 1,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         r"""
         grid_thw (`torch.LongTensor` of shape `(num_images_or_videos, 3)`):
             The temporal, height and width patch-grid dimensions for each packed image or video.
+        pool_factor (`int`, *optional*, defaults to `1`):
+            Spatial average-pooling factor (`sqrt(video_compression_ratio)`) applied to each raster-order patch
+            grid after `ln_post` and before pixel shuffle.
         """
         cu_seqlens = get_vision_cu_seqlens(grid_thw, kwargs=kwargs)
         # assumes pos_emb_height==pos_emb_width, adapt to non-square if needed
@@ -1053,6 +1119,8 @@ class MuseGlimmerVisionModel(MuseGlimmerPreTrainedModel):
         hidden_states = hidden_states[reverse_indices, :]
 
         hidden_states = self.ln_post(hidden_states)
+        if pool_factor > 1:
+            hidden_states, grid_thw = self._pool_video_features(hidden_states, grid_thw, pool_factor)
         hidden_states = self.pixel_shuffle(hidden_states, grid_thw, **kwargs)
         return BaseModelOutputWithPooling(last_hidden_state=hidden_states)
 
@@ -1093,6 +1161,35 @@ class MuseGlimmerModel(Kimi_K25Model):
         vision_features = self.vision_projection(vision_features)
         vision_features = self.perception_emb_norm(vision_features)
         split_sizes = (image_grid_thw.prod(-1) // self.config.vision_config.merge_size**2).tolist()
+        vision_outputs.pooler_output = torch.split(vision_features, split_sizes)
+        return vision_outputs
+
+    @can_return_tuple
+    @auto_docstring
+    def get_video_features(
+        self,
+        pixel_values_videos: torch.Tensor,
+        video_grid_thw: torch.LongTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | BaseModelOutputWithPooling:
+        r"""
+        pixel_values_videos (`torch.Tensor` of shape `(batch_size, num_channels, image_size, image_size)`):
+            The tensors corresponding to the input videos.
+        """
+        compression_ratio = self.config.vision_config.video_compression_ratio
+        pool_factor = math.isqrt(compression_ratio)
+        vision_outputs = self.vision_tower(
+            pixel_values=pixel_values_videos,
+            grid_thw=video_grid_thw,
+            pool_factor=pool_factor,
+            **kwargs,
+        )
+        vision_features = self.vision_adapter(vision_outputs.last_hidden_state)
+        vision_features = self.vision_projection(vision_features)
+        vision_features = self.perception_emb_norm(vision_features)
+        split_sizes = (
+            video_grid_thw.prod(-1) // (self.config.vision_config.merge_size**2 * compression_ratio)
+        ).tolist()
         vision_outputs.pooler_output = torch.split(vision_features, split_sizes)
         return vision_outputs
 
