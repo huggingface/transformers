@@ -28,7 +28,9 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
+from concurrent import futures
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -84,7 +86,7 @@ from transformers.trainer_utils import (
     set_seed,
     sort_checkpoints,
 )
-from transformers.utils import SAFE_WEIGHTS_NAME, logging
+from transformers.utils import CONFIG_NAME, SAFE_WEIGHTS_NAME, logging
 
 from .trainer_test_utils import (
     PATH_SAMPLE_TEXT,
@@ -2388,3 +2390,233 @@ class TrainerIntegrationWithHubTester(unittest.TestCase):
 
             commits = list_repo_commits(repo_id=trainer.hub_model_id, revision=branch, token=self._token)
             self.assertEqual(commits[0].commit_id, push_commit.oid)
+
+
+class FakeBucketApi:
+    """Stands in for `hf_api()`: records bucket syncs and hub uploads without any network call."""
+
+    def __init__(self, sync_seconds=0.0, failing_sync=False):
+        self.sync_seconds = sync_seconds
+        self.failing_sync = failing_sync
+        self.synced_checkpoints = []  # local checkpoints seen by each sync, in order
+        self.hub_uploads = 0
+        self.executor = futures.ThreadPoolExecutor(max_workers=1)
+
+    def create_bucket(self, bucket_id, **kwargs):
+        return Mock(bucket_id=bucket_id)
+
+    def sync_bucket(self, source, dest, **kwargs):
+        if self.failing_sync:
+            raise RuntimeError("bucket is unreachable")
+        # Like the real sync, list the local files first, then spend time uploading them.
+        checkpoints = {p for p in os.listdir(source) if p.startswith("checkpoint-")}
+        time.sleep(self.sync_seconds)
+        self.synced_checkpoints.append(checkpoints)
+
+    def upload_folder(self, **kwargs):
+        self.hub_uploads += 1
+        return self.executor.submit(time.sleep, 0)
+
+    def run_as_future(self, fn, *args, **kwargs):
+        return self.executor.submit(fn, *args, **kwargs)
+
+
+@require_torch
+class TrainerBucketSyncTester(unittest.TestCase):
+    """Bucket sync edge cases, with the Hub replaced by `FakeBucketApi`."""
+
+    def _bucket_trainer(self, output_dir, **kwargs):
+        return get_regression_trainer(
+            output_dir=output_dir,
+            push_to_bucket=True,
+            bucket_id="user/bucket",
+            save_strategy="steps",
+            save_steps=5,
+            **kwargs,
+        )
+
+    def test_rotated_checkpoints_reach_the_bucket(self):
+        # The sync is slow and `save_total_limit=1` deletes each checkpoint at the next save: every
+        # checkpoint must still be uploaded before it is removed from disk.
+        api = FakeBucketApi(sync_seconds=0.2)
+        with tempfile.TemporaryDirectory() as tmp_dir, patch("transformers.trainer.hf_api", return_value=api):
+            trainer = self._bucket_trainer(tmp_dir, save_total_limit=1)
+            trainer.train()
+            final_step = trainer.state.global_step
+
+        uploaded = set().union(*api.synced_checkpoints)
+        saved_steps = [*range(5, final_step, 5), final_step]
+        self.assertEqual(uploaded, {f"checkpoint-{step}" for step in saved_steps})
+
+    def test_last_checkpoint_reaches_the_bucket(self):
+        # Saves are skipped while a slow sync is running: the end of training must still upload the last one.
+        api = FakeBucketApi(sync_seconds=0.5)
+        with tempfile.TemporaryDirectory() as tmp_dir, patch("transformers.trainer.hf_api", return_value=api):
+            trainer = self._bucket_trainer(tmp_dir)
+            trainer.train()
+            final_step = trainer.state.global_step
+
+        self.assertIn(f"checkpoint-{final_step}", api.synced_checkpoints[-1])
+
+    def test_failed_bucket_sync_is_reported(self):
+        api = FakeBucketApi(failing_sync=True)
+        with tempfile.TemporaryDirectory() as tmp_dir, patch("transformers.trainer.hf_api", return_value=api):
+            trainer = self._bucket_trainer(tmp_dir)
+            with self.assertLogs("transformers.trainer", level="WARNING") as logs:
+                trainer.train()
+
+        self.assertTrue(any("Syncing checkpoints to the bucket failed" in line for line in logs.output))
+
+    def test_hub_strategy_end_without_bucket_does_not_push(self):
+        api = FakeBucketApi()
+        with tempfile.TemporaryDirectory() as tmp_dir, patch("transformers.trainer.hf_api", return_value=api):
+            with patch.object(Trainer, "init_hf_repo"):
+                trainer = get_regression_trainer(
+                    output_dir=tmp_dir, push_to_hub=True, hub_strategy="end", save_strategy="steps", save_steps=5
+                )
+                trainer.train()
+
+        self.assertEqual(api.hub_uploads, 0)
+
+
+@require_torch
+@is_staging_test
+class TrainerIntegrationWithHubBucketTester(unittest.TestCase):
+    """Checkpoints sync'd to a Hub bucket (mutable storage) instead of the model repo."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._token = TOKEN
+
+    def _bucket_trainer(self, output_dir, bucket_id, **kwargs):
+        return get_regression_trainer(
+            output_dir=output_dir,
+            push_to_hub=True,
+            push_to_bucket=True,
+            bucket_id=bucket_id,
+            hub_token=self._token,
+            save_strategy="steps",
+            save_steps=5,
+            **kwargs,
+        )
+
+    def test_push_checkpoint_to_bucket(self):
+        from huggingface_hub import create_bucket, delete_bucket, list_bucket_tree
+
+        with TemporaryHubRepo(token=self._token) as tmp_repo:
+            name = tmp_repo.repo_name
+            bucket_id = f"{USER}/{name}"
+            create_bucket(bucket_id, token=self._token, exist_ok=True, private=True)
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    trainer = self._bucket_trainer(os.path.join(tmp_dir, name), bucket_id, hub_always_push=True)
+                    trainer.train()
+                    trainer._finish_current_push()  # wait for the background bucket syncs to finish
+                    local_ckpts = {p for p in os.listdir(os.path.join(tmp_dir, name)) if p.startswith("checkpoint-")}
+
+                files = {
+                    it.path
+                    for it in list_bucket_tree(bucket_id, token=self._token, recursive=True)
+                    if it.type == "file"
+                }
+                bucket_ckpts = {p.split("/")[0] for p in files if p.startswith("checkpoint-")}
+                # all_checkpoints behavior: every checkpoint is accumulated under its own checkpoint-<step>/
+                # prefix (not overwritten into a single dir), so the bucket holds all of them.
+                self.assertGreater(len(bucket_ckpts), 1)
+                self.assertEqual(bucket_ckpts, local_ckpts)
+                self.assertTrue(any(p.endswith("/optimizer.pt") for p in files))
+                self.assertTrue(any(p.endswith("/trainer_state.json") for p in files))
+                # The bucket also holds a loadable model snapshot at its root (parity with the model repo).
+                root_files = {p for p in files if "/" not in p}
+                self.assertIn(SAFE_WEIGHTS_NAME, root_files)
+                self.assertIn(CONFIG_NAME, root_files)
+            finally:
+                delete_bucket(bucket_id, token=self._token, missing_ok=True)
+
+    def test_resume_from_bucket(self):
+        from huggingface_hub import create_bucket, delete_bucket
+
+        from transformers.trainer import TRAINER_STATE_NAME
+        from transformers.trainer_utils import download_latest_checkpoint_from_bucket
+
+        with TemporaryHubRepo(token=self._token) as tmp_repo:
+            name = tmp_repo.repo_name
+            bucket_id = f"{USER}/{name}"
+            create_bucket(bucket_id, token=self._token, exist_ok=True, private=True)
+            try:
+                # First run: train and mirror checkpoints to the bucket.
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    trainer = self._bucket_trainer(os.path.join(tmp_dir, name), bucket_id, hub_always_push=True)
+                    trainer.train()
+                    trainer._finish_current_push()
+                    final_step = trainer.state.global_step
+
+                # Fresh local dir, nothing on disk. The download helper pulls the latest checkpoint from
+                # the bucket into output_dir as `checkpoint-<step>` so the step is recovered on resume.
+                with tempfile.TemporaryDirectory() as tmp_dir2:
+                    out2 = os.path.join(tmp_dir2, name)
+                    trainer2 = self._bucket_trainer(out2, bucket_id)
+                    self.assertIsNone(get_last_checkpoint(out2))  # nothing local to resume from
+                    local = download_latest_checkpoint_from_bucket(trainer2._bucket_id, out2, token=self._token)
+                    self.assertIsNotNone(local, "expected a checkpoint to be downloaded from the bucket")
+                    bucket_step = int(os.path.basename(local).split("-")[-1])
+                    self.assertTrue(0 < bucket_step <= final_step)
+                    state = TrainerState.load_from_json(os.path.join(local, TRAINER_STATE_NAME))
+                    self.assertEqual(state.global_step, bucket_step)
+
+                # A bucket handle on a fresh dir must download from the bucket and run to the end (it
+                # raises if the bucket-resume wiring fails). The bucket root resolves to the latest checkpoint.
+                with tempfile.TemporaryDirectory() as tmp_dir3:
+                    out3 = os.path.join(tmp_dir3, name)
+                    trainer3 = self._bucket_trainer(out3, bucket_id)
+                    trainer3.train(resume_from_checkpoint=f"hf://buckets/{bucket_id}")
+                    self.assertEqual(trainer3.state.global_step, final_step)
+            finally:
+                delete_bucket(bucket_id, token=self._token, missing_ok=True)
+
+    def test_push_and_resume_with_bucket_prefix(self):
+        # Several runs sharing one bucket: extra components in `bucket_id` become a prefix inside the
+        # bucket, and the matching `hf://buckets/<bucket_id>` handle resumes from under that prefix.
+        from huggingface_hub import create_bucket, delete_bucket, list_bucket_tree, sync_bucket
+
+        with TemporaryHubRepo(token=self._token) as tmp_repo:
+            name = tmp_repo.repo_name
+            bucket_id = f"{USER}/{name}"
+            prefixed_id = f"{bucket_id}/expt-1"
+            create_bucket(bucket_id, token=self._token, exist_ok=True, private=True)
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    trainer = self._bucket_trainer(os.path.join(tmp_dir, name), prefixed_id, hub_always_push=True)
+                    trainer.train()
+                    trainer._finish_current_push()
+                    final_step = trainer.state.global_step
+
+                    # Plant a decoy under "expt-10/": resolving the latest checkpoint of "expt-1" must not
+                    # cross the prefix boundary and pick it up.
+                    decoy = os.path.join(tmp_dir, "decoy")
+                    os.makedirs(os.path.join(decoy, f"checkpoint-{final_step + 999}"))
+                    Path(decoy, f"checkpoint-{final_step + 999}", "dummy.txt").write_text(
+                        "not a checkpoint", encoding="utf-8"
+                    )
+                    sync_bucket(decoy, f"hf://buckets/{bucket_id}/expt-10", token=self._token, quiet=True)
+
+                files = {
+                    it.path
+                    for it in list_bucket_tree(bucket_id, token=self._token, recursive=True)
+                    if it.type == "file"
+                }
+                # Everything the trainer synced (checkpoints and model snapshot) lives under its prefix.
+                trainer_files = {p for p in files if not p.startswith("expt-10/")}
+                self.assertTrue(len(trainer_files) > 0)
+                self.assertTrue(all(p.startswith("expt-1/") for p in trainer_files), f"unexpected paths: {files}")
+                self.assertTrue(any(p.startswith(f"expt-1/checkpoint-{final_step}/") for p in trainer_files))
+
+                # Resuming from the prefixed handle on a fresh dir downloads the latest checkpoint under
+                # that prefix (ignoring the decoy in "expt-10/") and runs to the end.
+                with tempfile.TemporaryDirectory() as tmp_dir2:
+                    out2 = os.path.join(tmp_dir2, name)
+                    trainer2 = self._bucket_trainer(out2, prefixed_id)
+                    trainer2.train(resume_from_checkpoint=f"hf://buckets/{prefixed_id}")
+                    self.assertEqual(trainer2.state.global_step, final_step)
+            finally:
+                delete_bucket(bucket_id, token=self._token, missing_ok=True)
