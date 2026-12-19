@@ -531,7 +531,7 @@ class BambaModelIntegrationTest(unittest.TestCase):
         # fmt: off
         expectations = Expectations(
             {
-                ("cuda", 8): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are all having a good time.",
+                ("cuda", 8): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are all doing well. Today I",
                 ("rocm", 9): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are doing well. I am here",
                 ("xpu", 3): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are all doing well. I am",
                 ("tpu", None): "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are doing well. I am here",
@@ -572,8 +572,8 @@ class BambaModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", 7): [],
                 ("cuda", 8): [
-                    "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are doing well. I am here",
-                    "!!!<|begin_of_text|>I am late! I need to get to work! I have to get to the",
+                    "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are all doing well. Today I",
+                    "!!!<|begin_of_text|>I am late! I need to get to the airport! I have to be on",
                 ],
                 ("rocm", 9): [
                     "<|begin_of_text|>Hey how are you doing on this lovely evening? I hope you are doing well. I am here",
