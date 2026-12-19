@@ -15,21 +15,32 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass
+from itertools import zip_longest
 from typing import TYPE_CHECKING
+
+from huggingface_hub import split_torch_state_dict_into_shards
 
 from ..utils import (
     is_torch_available,
     is_torch_greater_or_equal,
     logging,
 )
+from ..utils.hub import convert_file_size_to_int
 from .utils import (
     _check_distributed_checkpointing_available,
     _distributed_barrier,
+    _get_torch_distributed_rank,
+    _get_torch_distributed_world_size,
+    _is_torch_distributed_initialized,
     is_dtensor,
 )
 
 
 if TYPE_CHECKING:
+    from huggingface_hub import StateDictSplit
+
+    from ..core_model_loading import WeightTransform
     from ..quantizers import HfQuantizer
 
 
@@ -37,11 +48,17 @@ logger = logging.get_logger(__name__)
 
 if is_torch_available():
     import torch
+    from safetensors.torch import save_file as safe_save_file
     from torch.utils._pytree import tree_map
+
+    from ..core_model_loading import _apply_reverse_weight_conversions, _build_reverse_weight_conversions
 
 if _check_distributed_checkpointing_available():
     from torch.distributed.tensor import Shard
     from torch.distributed.tensor.placement_types import _StridedShard
+
+
+_MIN_CAPPED_FILE_BYTES = 5 * 10**9
 
 
 def _redistribute_state_dict(state_dict, reference_state_dict: dict | None = None):
@@ -139,6 +156,136 @@ def _save_model_checkpoint_distributed(model, checkpoint_dir: str | os.PathLike)
 
     # All ranks wait until the checkpoint is ready for loading or consolidation.
     _distributed_barrier()
+
+
+@dataclass
+class _ShardedSavePlan:
+    state_dict_split: StateDictSplit
+    # Each inner list contains the weights gathered together for one conversion, e.g.
+    # {"model.safetensors": [["q_proj.weight", "k_proj.weight", "v_proj.weight"], ["norm.weight"]]}.
+    input_groups_by_file: dict[str, list[list[str]]]
+    reverse_weight_conversions: list[WeightTransform]
+
+
+def plan_sharded_state_dict(
+    model,
+    state_dict: dict[str, torch.Tensor],
+    *,
+    filename_pattern: str,
+    max_shard_size: int | str,
+    save_original_format: bool,
+) -> _ShardedSavePlan:
+    """
+    Plan checkpoint shards using meta tensors. Models can fuse weights for efficient GPU execution.
+    For example, Mixtral combines each expert's `w1` and `w3` weights into `gate_up_proj`. When saving in
+    the original format, we reverse this conversion so the shard plan uses the names and sizes of the
+    separate checkpoint weights.
+    """
+    if not _is_torch_distributed_initialized():
+        raise ValueError(
+            "Saving a model sharded across ranks requires torch.distributed to be initialized. "
+            "Call save_pretrained from every rank after init_process_group."
+        )
+    world_size = _get_torch_distributed_world_size()
+
+    meta_inputs = {
+        name: torch.empty(tensor.shape, dtype=tensor.dtype, device="meta") for name, tensor in state_dict.items()
+    }
+    # Reuse the renamings activated by the full state dict, even when a group lacks the guard key.
+    reverse_weight_conversions = _build_reverse_weight_conversions(model) if save_original_format else []
+    groups = _apply_reverse_weight_conversions(model, meta_inputs, reverse_weight_conversions)
+
+    # Split outputs can be views of a larger tensor. Give each its own storage so the shard planner
+    # counts only the bytes that will be written for that output.
+    meta_state_dict_to_save = meta_inputs
+    if reverse_weight_conversions:
+        meta_state_dict_to_save = {
+            name: torch.empty_like(tensor, device="meta") for _, outputs in groups for name, tensor in outputs.items()
+        }
+
+    # Compute the size of each file.
+    total_bytes = sum(tensor.nbytes for tensor in meta_state_dict_to_save.values())
+
+    # For large models, cap the target file size to spread writes across ranks.
+    file_size = min(
+        convert_file_size_to_int(max_shard_size),
+        max(-(-total_bytes // world_size), _MIN_CAPPED_FILE_BYTES),
+    )
+
+    state_dict_split = split_torch_state_dict_into_shards(
+        meta_state_dict_to_save, filename_pattern=filename_pattern, max_shard_size=file_size
+    )
+
+    # A conversion may produce several weights in the same file or span multiple files.
+    # Gather its inputs just once per destination file.
+    input_groups_by_file = {filename: [] for filename in state_dict_split.filename_to_tensors}
+    for input_names, outputs in groups:
+        for filename in {state_dict_split.tensor_to_filename[name] for name in outputs}:
+            input_groups_by_file[filename].append(input_names)
+
+    return _ShardedSavePlan(
+        state_dict_split=state_dict_split,
+        input_groups_by_file=input_groups_by_file,
+        reverse_weight_conversions=reverse_weight_conversions,
+    )
+
+
+def write_sharded_state_dict(
+    model,
+    state_dict: dict[str, torch.Tensor],
+    save_directory: str | os.PathLike,
+    plan: _ShardedSavePlan,
+    *,
+    metadata: dict[str, str],
+) -> None:
+    """
+    Write up to `world_size` files per round. Rank `r` owns the file at index `r` within the round, if present.
+    All ranks gather the inputs for each conversion group in the same order. Each owner then converts its
+    groups and copies the outputs for its file to CPU, so the owners' CPU copies can overlap.
+    """
+    rank = _get_torch_distributed_rank()
+    world_size = _get_torch_distributed_world_size()
+    files = list(plan.state_dict_split.filename_to_tensors)
+    weight_map = plan.state_dict_split.tensor_to_filename
+    input_groups_by_file = plan.input_groups_by_file
+
+    # Wait for the main rank to finish removing stale shards before any rank writes.
+    _distributed_barrier()
+    with torch.no_grad():
+        for round_start in range(0, len(files), world_size):
+            round_files = files[round_start : round_start + world_size]
+            owned_file = round_files[rank] if rank < len(round_files) else None
+            round_groups = [input_groups_by_file[filename] for filename in round_files]
+            state_dict_to_save = {}
+
+            # Gather one group per file in lockstep, skipping files that have run out of groups.
+            for step in zip_longest(*round_groups, fillvalue=()):
+                gathered_inputs = {}
+                for owner_rank, input_names in enumerate(step):
+                    for name in input_names:
+                        tensor = state_dict[name]
+                        tensor = tensor.full_tensor() if is_dtensor(tensor) else tensor
+                        if owner_rank == rank:
+                            gathered_inputs[name] = tensor.detach()
+                        del tensor
+
+                # Defer the blocking CPU copies until after the gathers so the owners can copy concurrently.
+                if gathered_inputs:
+                    [(_, outputs)] = _apply_reverse_weight_conversions(
+                        model, gathered_inputs, plan.reverse_weight_conversions
+                    )
+                    # A conversion can produce weights for more than one file.
+                    for name, tensor in outputs.items():
+                        if weight_map[name] == owned_file:
+                            state_dict_to_save[name] = tensor.contiguous().cpu()
+                    del gathered_inputs, outputs
+
+            if owned_file is not None:
+                safe_save_file(state_dict_to_save, os.path.join(save_directory, owned_file), metadata=metadata)
+            del state_dict_to_save
+
+        # Wait until all ranks have finished.
+        _distributed_barrier()
 
 
 def consolidate_distributed_checkpoint(
