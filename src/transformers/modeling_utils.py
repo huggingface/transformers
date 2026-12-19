@@ -88,6 +88,7 @@ from .modeling_flash_attention_utils import (
     FLASH_ATTENTION_COMPATIBILITY_MATRIX,
     FLASH_ATTN_KERNEL_DEVICES,
     FLASH_ATTN_KERNEL_FALLBACK,
+    find_head_dims_unsupported_by_flash,
     lazy_import_flash_attention,
 )
 from .modeling_rope_utils import ROPE_INIT_FUNCTIONS
@@ -1838,6 +1839,17 @@ class PreTrainedModel(
             # preload flash attention here to allow compile with fullgraph
             if is_flash_attention_requested(requested_attention_implementation=applicable_attn_implementation):
                 lazy_import_flash_attention(applicable_attn_implementation)
+
+        # Flash kernels error out on head dims they do not take: warn at load rather than fail at the first forward
+        if is_flash_attention_requested(requested_attention_implementation=applicable_attn_implementation):
+            text_config = self.config.get_text_config(decoder=True)
+            unsupported_head_dims = find_head_dims_unsupported_by_flash(applicable_attn_implementation, text_config)
+            if unsupported_head_dims:
+                logger.warning_once(
+                    f"{applicable_attn_implementation} does not take the (query, value) head dims "
+                    f"{sorted(unsupported_head_dims)} of {self.__class__.__name__} on this hardware, so its forward "
+                    'may fail. In that case, load the model with `attn_implementation="sdpa"`.'
+                )
 
         return applicable_attn_implementation
 
