@@ -21,6 +21,7 @@ from ..utils import is_scipy_available, is_vision_available, logging
 from .loss_for_object_detection import (
     HungarianMatcher,
     _set_aux_loss,
+    _upcast,
     box_iou,
     dice_loss,
     generalized_box_iou,
@@ -45,18 +46,18 @@ class LwDetrHungarianMatcher(HungarianMatcher):
     def forward(self, outputs, targets, group_detr):
         """
         Differences:
-        - out_prob = outputs["logits"].flatten(0, 1).sigmoid() instead of softmax
+        - Class probabilities use sigmoid instead of softmax.
         - class_cost uses alpha and gamma
         """
         batch_size, num_queries = outputs["logits"].shape[:2]
 
         # We flatten to compute the cost matrices in a batch
-        out_prob = outputs["logits"].flatten(0, 1).sigmoid()  # [batch_size * num_queries, num_classes]
-        out_bbox = outputs["pred_boxes"].flatten(0, 1)  # [batch_size * num_queries, 4]
+        out_prob = _upcast(outputs["logits"].flatten(0, 1)).sigmoid()  # [batch_size * num_queries, num_classes]
+        out_bbox = _upcast(outputs["pred_boxes"].flatten(0, 1))  # [batch_size * num_queries, 4]
 
         # Also concat the target labels and boxes
         target_ids = torch.cat([v["class_labels"] for v in targets])
-        target_bbox = torch.cat([v["boxes"] for v in targets])
+        target_bbox = torch.cat([v["boxes"] for v in targets]).to(out_bbox)
 
         # Compute the classification cost.
         alpha = 0.25
@@ -65,12 +66,8 @@ class LwDetrHungarianMatcher(HungarianMatcher):
         pos_cost_class = alpha * ((1 - out_prob) ** gamma) * (-(out_prob + 1e-8).log())
         class_cost = pos_cost_class[:, target_ids] - neg_cost_class[:, target_ids]
 
-        # Compute the L1 cost between boxes, cdist only supports float32
-        dtype = out_bbox.dtype
-        out_bbox = out_bbox.to(torch.float32)
-        target_bbox = target_bbox.to(torch.float32)
+        # Compute the L1 cost between boxes
         bbox_cost = torch.cdist(out_bbox, target_bbox, p=1)
-        bbox_cost = bbox_cost.to(dtype)
 
         # Compute the giou cost between boxes
         giou_cost = -generalized_box_iou(center_to_corners_format(out_bbox), center_to_corners_format(target_bbox))
