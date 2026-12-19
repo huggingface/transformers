@@ -261,6 +261,33 @@ class TrainerResumeTrainingTest(TestCasePlus, TrainerIntegrationCommon):
             trainer.train(resume_from_checkpoint=True)
         self.assertTrue("No valid checkpoint found in output directory" in str(context.exception))
 
+    def test_resume_from_checkpoint_without_optimizer_state_warns(self):
+        # A checkpoint saved with `save_only_model=True` contains no optimizer/scheduler state.
+        # Resuming from it restores the training state but silently restarts the optimizer and
+        # LR scheduler; make sure the user is warned about it.
+        tmp_dir = self.get_auto_remove_tmp_dir()
+        kwargs = {
+            "output_dir": tmp_dir,
+            "train_len": 32,
+            "max_steps": 6,
+            "save_steps": 2,
+            "save_only_model": True,
+            "disable_tqdm": True,
+        }
+        trainer = get_regression_trainer(**kwargs)
+        trainer.train()
+
+        checkpoint = os.path.join(tmp_dir, "checkpoint-2")
+        self.assertTrue(os.path.isdir(checkpoint))
+        self.assertFalse(os.path.exists(os.path.join(checkpoint, "optimizer.pt")))
+        self.assertFalse(os.path.exists(os.path.join(checkpoint, "scheduler.pt")))
+
+        trainer = get_regression_trainer(**kwargs)
+        with CaptureLogger(logging.get_logger()) as cl:
+            trainer.train(resume_from_checkpoint=checkpoint)
+
+        self.assertIn("No optimizer/scheduler state found in checkpoint", cl.out)
+
     # require_torch_non_multi_accelerator is necessary because this worker blocks runs when using multiple GPUs, making
     # the test slower.
     @require_torch_non_multi_accelerator
