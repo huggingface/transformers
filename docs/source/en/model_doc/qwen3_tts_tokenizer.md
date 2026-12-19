@@ -175,15 +175,14 @@ print("Audio values shape:", output.audio_values.shape)
 
 ## Qwen3TTSTokenizerConfig
 
-Configure non-default quantizers through `quantizer_config`: `num_quantizers` counts all codebooks and the first
-`num_semantic_quantizers` of them are semantic. Quantizer settings are not inferred from legacy fields inside
-`encoder_config` or `decoder_config`.
+The quantizer is configured through `quantizer_config`: `num_quantizers` counts all codebooks and the first
+`num_semantic_quantizers` of them are semantic. The original checkpoint's `config.json` has no `quantizer_config` and
+keeps these settings in `decoder_config` instead; when `quantizer_config` is not given, it is built from them, and the
+saved config stores them in `quantizer_config` only.
 
 [[autodoc]] Qwen3TTSTokenizerConfig
 
 ## Qwen3TTSTokenizerEncoderConfig
-
-The encoder frame rate is derived as `sampling_rate / frame_size`, rather than stored as a separate override.
 
 [[autodoc]] Qwen3TTSTokenizerEncoderConfig
 
@@ -196,6 +195,10 @@ The encoder frame rate is derived as `sampling_rate / frame_size`, rather than s
 [[autodoc]] Qwen3TTSTokenizerQuantizerConfig
 
 ## Qwen3TTSTokenizerModel
+
+Pass `output_hidden_states=True` or `output_attentions=True` to [`~Qwen3TTSTokenizerModel.encode`] or to the forward
+pass to also return the encoder transformer's `hidden_states` and `attentions`. The encoder and decoder halves load on
+their own from the full checkpoint, with [`Qwen3TTSTokenizerEncoderModel`] and [`Qwen3TTSTokenizerDecoderModel`].
 
 [[autodoc]] Qwen3TTSTokenizerModel
     - encode
