@@ -111,58 +111,25 @@ def flash_attention_forward(
     # Instead of relying on the value set in the module directly, we use the is_causal passed in kwargs if it is presented
     is_causal = is_causal if is_causal is not None else module.is_causal
 
-    # In a compile region of continuous batching, the attention is computed by an op: torch.compile cannot trace the
-    # flash kernels, and must not see the block table kernel write the cache (see `compile_regions.py`)
-    if "cb_cache_layout" in kwargs:
-        attn_output = torch.ops.transformers.cb_flash_attention(
-            query,
-            key,
-            value,
-            qv,
-            s_aux.to(query.dtype) if s_aux is not None else None,  # FA only accepts half precision
-            kwargs["cu_seq_lens_q"],
-            kwargs["cu_seq_lens_k"],
-            kwargs["max_length_q"],
-            kwargs["max_length_k"],
-            kwargs.get("block_table"),
-            kwargs["cb_cache_view"],
-            kwargs["cb_layer_position"],
-            is_causal,
-            dropout,
-            scaling,
-            sliding_window,
-            softcap,
-            kwargs.get("deterministic"),
-            target_dtype,
-            attn_implementation,
-        )
-    else:
-        attn_output = _flash_attention_forward(
-            query_states=query,
-            key_states=key,
-            value_states=value,
-            attention_mask=attention_mask,
-            query_length=seq_len,
-            is_causal=is_causal,
-            dropout=dropout,
-            position_ids=kwargs.get("position_ids"),
-            softmax_scale=scaling,
-            sliding_window=sliding_window,
-            use_top_left_mask=_use_top_left_mask,
-            softcap=softcap,
-            deterministic=kwargs.get("deterministic"),
-            cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
-            cu_seq_lens_k=kwargs.get("cu_seq_lens_k"),
-            max_length_q=kwargs.get("max_length_q"),
-            max_length_k=kwargs.get("max_length_k"),
-            target_dtype=target_dtype,
-            attn_implementation=attn_implementation,
-            block_table=kwargs.get("block_table"),
-            k_cache=kwargs.get("k_cache"),
-            v_cache=kwargs.get("v_cache"),
-            qv=qv,
-            s_aux=(s_aux.to(query.dtype) if s_aux is not None else None),  # FA only accepts half precision
-        )
+    attn_output = _flash_attention_forward(
+        query,
+        key,
+        value,
+        attention_mask,
+        query_length=seq_len,
+        is_causal=is_causal,
+        dropout=dropout,
+        softmax_scale=scaling,
+        sliding_window=sliding_window,
+        softcap=softcap,
+        use_top_left_mask=_use_top_left_mask,
+        target_dtype=target_dtype,
+        attn_implementation=attn_implementation,
+        layer_idx=module.layer_idx if hasattr(module, "layer_idx") else None,
+        s_aux=(s_aux.to(query.dtype) if s_aux is not None else None),  # FA only accepts half precision
+        qv=qv,
+        **kwargs,
+    )
 
     # The output of MLA layers is still a latent per head, which needs to be expanded to the original head dim
     if value_weight is not None:

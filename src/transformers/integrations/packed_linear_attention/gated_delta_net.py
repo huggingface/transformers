@@ -20,7 +20,6 @@ import torch
 from torch import nn
 
 from ...generation.continuous_batching import PagedAttentionCache
-from ...generation.continuous_batching.compile_regions import _CacheHandle
 from ...utils import is_torchdynamo_exporting, logging
 from ..hub_kernels import lazy_load_kernel
 from .utils import P, R, get_initial_states, supports_packed_inference, write_states
@@ -79,7 +78,7 @@ def packed_gated_delta_rule_forward(
     value: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
-    cache: PagedAttentionCache | _CacheHandle | None,
+    cache: PagedAttentionCache | None,
     layer_idx: int,
     state_idx: int = 0,
     **kwargs,
@@ -89,48 +88,19 @@ def packed_gated_delta_rule_forward(
     with cache indices. The regular Cache is not supported because it does not plan for packed sequences. Without a
     cache, every sequence starts from a zeroed initial state and its next state is discarded.
     """
-    # In a compile region of continuous batching, the rule is computed by an op, which reads and writes the cache
-    if isinstance(cache, _CacheHandle):
-        return cache.gated_delta_rule(query, key, value, g, beta, kwargs)
+    _, num_tokens, num_v_heads, v_head_dim = value.shape
+    k_head_dim = key.shape[-1]
+
+    max_length_q = kwargs.get("max_length_q", 0)
+    cu_seq_lens_q, cu_seq_lens_q_cpu = kwargs.get("cu_seq_lens_q"), kwargs.get("cu_seq_lens_q_cpu")
     recurrent_state = (
         cache.get_recurrent_state(layer_idx, state_idx=state_idx, kwargs=kwargs) if cache is not None else None
     )
-    cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
+    # For CB, the read and write indices are selected when `get_recurrent_state` is called, so this must come after
+    read_index, write_index = kwargs.get("read_index"), kwargs.get("write_index")
+
     if cu_seq_lens_q is None:
         raise ValueError("`cu_seq_lens_q` is required for the packed-sequence gated delta rule.")
-    # For CB, the read and write indices are selected when `get_recurrent_state` is called, so they must be read after
-    return packed_gated_delta_rule(
-        query,
-        key,
-        value,
-        g,
-        beta,
-        recurrent_state,
-        cu_seq_lens_q,
-        kwargs.get("cu_seq_lens_q_cpu"),
-        kwargs.get("max_length_q", 0),
-        kwargs.get("read_index"),
-        kwargs.get("write_index"),
-    )
-
-
-def packed_gated_delta_rule(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    recurrent_state: torch.Tensor | None,
-    cu_seq_lens_q: torch.Tensor,
-    cu_seq_lens_q_cpu: torch.Tensor | None,
-    max_length_q: int,
-    read_index: torch.Tensor | None,
-    write_index: torch.Tensor | None,
-) -> torch.Tensor:
-    """Same as `packed_gated_delta_rule_forward`, with the recurrent states of the layer instead of the cache: a tensor
-    of shape [cache_size, num_v_heads, k_head_dim, v_head_dim], updated in place, or `None` for no cache."""
-    _, num_tokens, num_v_heads, v_head_dim = value.shape
-    k_head_dim = key.shape[-1]
 
     update_cache = recurrent_state is not None and write_index is not None
     # Use the `fla` kernels if they load, otherwise the PyTorch functions of this file

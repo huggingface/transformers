@@ -21,14 +21,22 @@ traced and compiled once, instead of once per layer. What does not depend on the
 A region cannot take two tensors that share memory, and all the tensors of the cache share the memory of its pool. So a
 layer enters its region with the cache of its allocator as a single view, along with the layout of that view (see
 `CacheAllocator.get_compile_region_view` and `get_compile_region_layout`) and its position in the allocator, as a
-tensor. Inside the region, the cache is replaced by a `_CacheHandle`, which gives the view and the position to the
-custom ops of this file. The ops select the part of the layer in the view.
+tensor. The custom ops of this file get the view and the position, and select the part of the layer in the view.
 
 All the layers of an allocator take the same view, and not a view of their own part of the cache. When torch.compile
 meets a region again, it only reuses what it computed the first time if the inputs look the same, and their offset in
 memory is part of that. With a view per layer, a model of 32 layers compiles about 7 seconds slower. The views of the
 layers were also separate inputs, each with its own dynamic shape, which made the compilation fail when a forward was
 compiled again with a cache of another size.
+
+The code of the models and of the attention functions knows nothing about the regions. A layer reaches the ops in two
+ways:
+
+- Inside the region, the cache is replaced by a `_CacheHandle`, whose `update` calls an op.
+- The functions that read or write the cache themselves (the flash attention call, which writes the cache with a block
+  table, and the packed conv and gated delta rule of linear attention) are substituted: when torch.compile traces a
+  call to one of them in a region, it traces a function of this file instead, which calls an op. The op calls the
+  original function on the part of the layer. See `_substitute_in_regions`.
 
 The ops write to the cache in place without declaring it (`mutates_args=()`). torch.compile cannot handle these writes
 if they are declared: it fails on views of one pool that have different dtypes, and up to torch 2.14 at least, it
@@ -43,6 +51,12 @@ region must follow two rules:
 With other attention implementations, the layers run outside of any region, like without this file.
 """
 
+import inspect
+import threading
+import types
+from collections.abc import Callable
+from typing import Any
+
 import torch
 from torch import nn
 
@@ -54,9 +68,9 @@ from .cache_allocators.sliding_attention import read_then_write
 
 
 class _CacheHandle(nn.Module):
-    """Replaces the cache inside a compile region. It gives the ops the view of the cache that the layer got, with the
-    position of the layer and what they need from the layout to select the part of the layer. It is a module because a
-    region that is reused only takes tensors, constants and modules as inputs."""
+    """Replaces the cache inside a compile region. Its update gives an op the view of the cache that the layer got,
+    with the position of the layer and what the op needs from the layout to select the part of the layer. It is a
+    module because a region that is reused only takes tensors, constants and modules as inputs."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -94,63 +108,18 @@ class _CacheHandle(nn.Module):
         )
         return key_states.transpose(0, 1).unsqueeze(0), value_states.transpose(0, 1).unsqueeze(0)
 
-    def causal_conv1d(
-        self,
-        hidden_states: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor | None,
-        activation: str | None,
-        kwargs: dict,
-    ) -> torch.Tensor:
-        """Same as `packed_causal_conv1d`, on the conv states of the view of the cache that is in the kwargs."""
-        _, bytes_per_page, conv_bytes, state_dtype, state_shape, _, _ = kwargs["cb_cache_layout"]
-        out = torch.ops.transformers.cb_causal_conv1d(
-            hidden_states,
-            weight,
-            bias,
-            kwargs["cb_cache_view"],
-            kwargs["cb_layer_position"],
-            bytes_per_page,
-            conv_bytes,
-            state_dtype,
-            list(state_shape),
-            activation,
-            kwargs["cu_seq_lens_q"],
-            kwargs["max_length_q"],
-            kwargs["read_index"],
-            kwargs["write_index"],
-        )
-        return out.transpose(1, 2)
 
-    def gated_delta_rule(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        kwargs: dict,
-    ) -> torch.Tensor:
-        """Same as `packed_gated_delta_rule`, on the recurrent states of the view of the cache that is in the kwargs."""
-        _, bytes_per_page, conv_bytes, _, _, state_dtype, state_shape = kwargs["cb_cache_layout"]
-        return torch.ops.transformers.cb_gated_delta_rule(
-            query,
-            key,
-            value,
-            g,
-            beta,
-            kwargs["cb_cache_view"],
-            kwargs["cb_layer_position"],
-            bytes_per_page,
-            conv_bytes,
-            state_dtype,
-            list(state_shape),
-            kwargs["cu_seq_lens_q"],
-            kwargs.get("cu_seq_lens_q_cpu"),
-            kwargs["max_length_q"],
-            kwargs["read_index"],
-            kwargs["write_index"],
-        )
+class _LayerStates:
+    """What the linear attention ops give as cache to the functions they call: the states of one layer."""
+
+    def __init__(self, states: torch.Tensor) -> None:
+        self.states = states
+
+    def get_conv_state(self, layer_idx: int, state_idx: int, kwargs: dict) -> torch.Tensor:
+        return self.states
+
+    def get_recurrent_state(self, layer_idx: int, state_idx: int, kwargs: dict) -> torch.Tensor:
+        return self.states
 
 
 # ------------------------------------------------------- OPS -------------------------------------------------------- #
@@ -232,6 +201,7 @@ if REGIONS_SUPPORTED:
         dropout: float,
         softmax_scale: float | None,
         sliding_window: int | None,
+        use_top_left_mask: bool,
         softcap: float | None,
         deterministic: bool | None,
         target_dtype: torch.dtype | None,
@@ -239,7 +209,6 @@ if REGIONS_SUPPORTED:
     ) -> torch.Tensor:
         """Computes the flash attention of packed sequences, with tensors of shape [1, num_tokens, num_heads,
         head_dim]. With a block table, the flash kernel also writes the new KV states of the layer to the cache."""
-        from ...integrations.flash_attention import _use_top_left_mask
         from ...modeling_flash_attention_utils import _flash_attention_forward
 
         k_cache = v_cache = None
@@ -248,7 +217,6 @@ if REGIONS_SUPPORTED:
             # and V to hold the same number of pages.
             pages = cache[2 * int(layer_position) :]
             k_cache, v_cache = pages[:-1], pages[1:]
-
         out = _flash_attention_forward(
             query,
             key,
@@ -259,7 +227,7 @@ if REGIONS_SUPPORTED:
             dropout=dropout,
             softmax_scale=softmax_scale,
             sliding_window=sliding_window,
-            use_top_left_mask=_use_top_left_mask,
+            use_top_left_mask=use_top_left_mask,
             softcap=softcap,
             deterministic=deterministic,
             cu_seq_lens_q=cu_seq_lens_q,
@@ -294,6 +262,7 @@ if REGIONS_SUPPORTED:
         dropout: float,
         softmax_scale: float | None,
         sliding_window: int | None,
+        use_top_left_mask: bool,
         softcap: float | None,
         deterministic: bool | None,
         target_dtype: torch.dtype | None,
@@ -324,14 +293,22 @@ if REGIONS_SUPPORTED:
         torch.compile does not handle views of another dtype well. The output is returned as
         [1, num_tokens, conv_dim], which is how the conv lays it out in memory, so making it contiguous does not copy
         it."""
-        from ...integrations.packed_linear_attention.conv1d import packed_causal_conv1d
+        from ...integrations.packed_linear_attention.conv1d import packed_causal_conv1d_forward
 
         # Same view as `LinearAttentionCacheAllocator`, in the shape expected by the conv (see `get_conv_state`)
         first_byte = int(layer_position) * bytes_per_page
         state_bytes = cache[:, first_byte : first_byte + conv_bytes]
         conv_state = state_bytes.view(state_dtype).unflatten(-1, state_shape).transpose(1, 2)
-        out = packed_causal_conv1d(
-            hidden_states, weight, bias, conv_state, activation, cu_seq_lens_q, max_length_q, read_index, write_index
+        out = packed_causal_conv1d_forward(
+            types.SimpleNamespace(weight=weight, bias=bias),  # all the function reads of the conv
+            hidden_states,
+            _LayerStates(conv_state),
+            layer_idx=0,
+            activation=activation,
+            cu_seq_lens_q=cu_seq_lens_q,
+            max_length_q=max_length_q,
+            read_index=read_index,
+            write_index=write_index,
         )
         return out.transpose(1, 2).contiguous()
 
@@ -361,30 +338,154 @@ if REGIONS_SUPPORTED:
         """Computes the packed gated delta rule of a layer, which reads and writes its recurrent states in the cache.
         Like for the conv, the recurrent states come as the bytes of the cache and are viewed in their dtype and shape
         here."""
-        from ...integrations.packed_linear_attention.gated_delta_net import packed_gated_delta_rule
+        from ...integrations.packed_linear_attention.gated_delta_net import packed_gated_delta_rule_forward
 
         # The recurrent state of a layer comes after its conv state
         first_byte = int(layer_position) * bytes_per_page
         state_bytes = cache[:, first_byte + conv_bytes : first_byte + bytes_per_page]
         recurrent_state = state_bytes.view(state_dtype).unflatten(-1, state_shape)
-        out = packed_gated_delta_rule(
+        out = packed_gated_delta_rule_forward(
             query,
             key,
             value,
             g,
             beta,
-            recurrent_state,
-            cu_seq_lens_q,
-            cu_seq_lens_q_cpu,
-            max_length_q,
-            read_index,
-            write_index,
+            _LayerStates(recurrent_state),
+            layer_idx=0,
+            cu_seq_lens_q=cu_seq_lens_q,
+            cu_seq_lens_q_cpu=cu_seq_lens_q_cpu,
+            max_length_q=max_length_q,
+            read_index=read_index,
+            write_index=write_index,
         )
         return out.contiguous()
 
     @_gated_delta_rule.register_fake
     def _(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *args: object) -> torch.Tensor:
         return value.new_empty(value.shape)
+
+
+# --------------------------------------------------- SUBSTITUTES ---------------------------------------------------- #
+
+# What torch.compile traces in a region in place of the functions that read or write the cache themselves. Each takes
+# the arguments of a call to the function it stands for, by name, and returns `None` if the call is not made in a region.
+
+
+def _region_flash_attention(arguments: dict[str, Any]) -> torch.Tensor | None:
+    """Stands for `_flash_attention_forward`. torch.compile cannot trace all the flash kernels, and must not see the
+    block table kernel write the cache."""
+    if "cb_cache_view" not in arguments:
+        return None
+    return torch.ops.transformers.cb_flash_attention(
+        arguments["query_states"],
+        arguments["key_states"],
+        arguments["value_states"],
+        arguments.get("qv"),
+        arguments.get("s_aux"),
+        arguments["cu_seq_lens_q"],
+        arguments["cu_seq_lens_k"],
+        arguments["max_length_q"],
+        arguments["max_length_k"],
+        arguments.get("block_table"),
+        arguments["cb_cache_view"],
+        arguments["cb_layer_position"],
+        arguments["is_causal"],
+        arguments.get("dropout", 0.0),
+        arguments.get("softmax_scale"),
+        arguments.get("sliding_window"),
+        arguments.get("use_top_left_mask", False),
+        arguments.get("softcap"),
+        arguments.get("deterministic"),
+        arguments.get("target_dtype"),
+        arguments["attn_implementation"],
+    )
+
+
+def _region_causal_conv1d(arguments: dict[str, Any]) -> torch.Tensor | None:
+    """Stands for `packed_causal_conv1d_forward`, which reads and writes the conv states of the layer."""
+    if not isinstance(arguments["cache"], _CacheHandle):
+        return None
+    _, bytes_per_page, conv_bytes, state_dtype, state_shape, _, _ = arguments["cb_cache_layout"]
+    conv1d = arguments["conv1d"]
+    out = torch.ops.transformers.cb_causal_conv1d(
+        arguments["hidden_states"],
+        conv1d.weight,
+        conv1d.bias,
+        arguments["cb_cache_view"],
+        arguments["cb_layer_position"],
+        bytes_per_page,
+        conv_bytes,
+        state_dtype,
+        list(state_shape),
+        arguments.get("activation"),
+        arguments["cu_seq_lens_q"],
+        arguments["max_length_q"],
+        arguments["read_index"],
+        arguments["write_index"],
+    )
+    return out.transpose(1, 2)
+
+
+def _region_gated_delta_rule(arguments: dict[str, Any]) -> torch.Tensor | None:
+    """Stands for `packed_gated_delta_rule_forward`, which reads and writes the recurrent states of the layer."""
+    if not isinstance(arguments["cache"], _CacheHandle):
+        return None
+    _, bytes_per_page, conv_bytes, _, _, state_dtype, state_shape = arguments["cb_cache_layout"]
+    return torch.ops.transformers.cb_gated_delta_rule(
+        arguments["query"],
+        arguments["key"],
+        arguments["value"],
+        arguments["g"],
+        arguments["beta"],
+        arguments["cb_cache_view"],
+        arguments["cb_layer_position"],
+        bytes_per_page,
+        conv_bytes,
+        state_dtype,
+        list(state_shape),
+        arguments["cu_seq_lens_q"],
+        arguments.get("cu_seq_lens_q_cpu"),
+        arguments["max_length_q"],
+        arguments["read_index"],
+        arguments["write_index"],
+    )
+
+
+def _substitute_in_regions(function: Callable, region_function: Callable[[dict[str, Any]], Any]) -> None:
+    """Makes torch.compile trace `region_function` in place of `function`. When `region_function` returns `None`, the
+    call is not made in a region and `function` is traced as usual. Nothing changes for the calls torch.compile does
+    not trace. The substitution lasts as long as the process."""
+    names = tuple(inspect.signature(function).parameters)
+    # A copy of the function, since torch.compile would trace the substitute again in place of the function itself
+    traced_function = types.FunctionType(
+        function.__code__, function.__globals__, function.__name__, function.__defaults__, function.__closure__
+    )
+    traced_function.__kwdefaults__ = function.__kwdefaults__
+
+    @torch.compiler.substitute_in_graph(function)
+    def substitute(*args, **kwargs):
+        out = region_function(dict(zip(names, args)) | kwargs)
+        return traced_function(*args, **kwargs) if out is None else out
+
+
+_substitution_lock = threading.Lock()
+_substituted = False
+
+
+def _substitute_cache_functions() -> None:
+    """Substitutes, once, the functions that read or write the cache themselves (see the top of this file)."""
+    global _substituted
+    with _substitution_lock:
+        if _substituted:
+            return
+        from ...integrations.packed_linear_attention.conv1d import packed_causal_conv1d_forward
+        from ...integrations.packed_linear_attention.gated_delta_net import packed_gated_delta_rule_forward
+        from ...modeling_flash_attention_utils import _flash_attention_forward
+
+        _substitute_in_regions(_flash_attention_forward, _region_flash_attention)
+        _substitute_in_regions(packed_causal_conv1d_forward, _region_causal_conv1d)
+        _substitute_in_regions(packed_gated_delta_rule_forward, _region_gated_delta_rule)
+        _substituted = True
 
 
 # ----------------------------------------------------- REGIONS ------------------------------------------------------ #
@@ -405,6 +506,7 @@ def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> No
         return
     from ...modeling_layers import GradientCheckpointingLayer  # circular import
 
+    _substitute_cache_functions()
     cache._handle = handle = _CacheHandle()
     for layer in model.modules():
         if not isinstance(layer, GradientCheckpointingLayer):

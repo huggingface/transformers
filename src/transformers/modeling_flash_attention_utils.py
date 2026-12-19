@@ -791,7 +791,7 @@ def _flash_attention_forward(
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
     qv: torch.Tensor | None = None,
-    s_aux: torch.Tensor | None = None,
+    **kwargs,
 ):
     """
     Calls the forward method of Flash Attention - if the input hidden states contain at least one padding token
@@ -847,7 +847,7 @@ def _flash_attention_forward(
         use_top_left_mask=use_top_left_mask,
         softcap=softcap,
         deterministic=deterministic,
-        s_aux=s_aux,
+        **kwargs,
     )
 
     # There is a block table: we use the paged flash function to compute attention and update the cache
@@ -879,12 +879,6 @@ def _flash_attention_forward(
     # Padding free (i.e. sequences flattened into one total sequence) and cu_seqlen and max_length are provided
     if is_fa_with_varlen_kwargs:
         q, k, v = (x.reshape(-1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
-        # With GQA and one query token per sequence, FA2 returns a contiguous output whatever the layout of q, but its
-        # fake kernel returns one in the layout of q, and torch.compile checks that they match. So q must be
-        # contiguous, which it is not after a partial rotary embedding that concatenates the rotated dims back (e.g.
-        # Qwen3.5).
-        # TODO: remove this and upstream the fix to the FA2 kernel
-        q = q.contiguous()
         qv = qv.reshape(-1, *qv.shape[-2:]) if qv is not None else None
         flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
         out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
