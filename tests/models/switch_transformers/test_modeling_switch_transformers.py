@@ -66,7 +66,7 @@ class SwitchTransformersModelTester(ModelTesterConfigMixin):
         "hidden_size": 32,
         "num_hidden_layers": 2,
         "num_attention_heads": 4,
-        "d_ff": 37,
+        "d_ff": 40,
         "relative_attention_num_buckets": 8,
         "dropout_rate": 0.1,
         "initializer_factor": 0.002,
@@ -452,8 +452,6 @@ class SwitchTransformersModelTester(ModelTesterConfigMixin):
             "attention_mask": attention_mask,
             "decoder_input_ids": decoder_input_ids,
             "decoder_attention_mask": decoder_attention_mask,
-            "use_cache": False,
-            "output_router_logits": False,
         }
         return config, inputs_dict
 
@@ -620,6 +618,13 @@ class SwitchTransformersModelTest(ModelTesterMixin, GenerationTesterMixin, Pipel
         ):
             self.assertTrue(torch.isfinite(value).all())
 
+    @unittest.skip(
+        reason="Router logits are returned per stack as `encoder_router_logits` and `decoder_router_logits`, checked in "
+        "`test_router_losses_are_computed_from_router_logits`"
+    )
+    def test_moe_models_record_router_logits(self):
+        pass
+
     @unittest.skipIf(torch_device == "cpu", "Can't do half precision")
     def test_model_fp16_forward(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
@@ -660,7 +665,7 @@ class SwitchTransformersEncoderOnlyModelTester(ModelTesterConfigMixin):
         "hidden_size": 32,
         "num_hidden_layers": 2,
         "num_attention_heads": 4,
-        "d_ff": 37,
+        "d_ff": 40,
         "relative_attention_num_buckets": 8,
         "is_training": False,
         "dropout_rate": 0.1,
@@ -668,6 +673,7 @@ class SwitchTransformersEncoderOnlyModelTester(ModelTesterConfigMixin):
         "is_encoder_decoder": False,
         "eos_token_id": 1,
         "pad_token_id": 0,
+        "num_sparse_encoder_layers": 2,
         "scope": None,
     }
 
@@ -708,6 +714,7 @@ class SwitchTransformersEncoderOnlyModelTester(ModelTesterConfigMixin):
             bos_token_id=self.pad_token_id,
             pad_token_id=self.pad_token_id,
             is_encoder_decoder=self.is_encoder_decoder,
+            num_sparse_encoder_layers=self.num_sparse_encoder_layers,
         )
 
     def create_and_check_model(self, config, input_ids, attention_mask):
