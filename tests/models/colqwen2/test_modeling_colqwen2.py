@@ -356,6 +356,7 @@ class ColQwen2ModelIntegrationTest(unittest.TestCase):
                     [12.3125, 17.7500, 12.9375],
                     [15.5625, 13.9375, 22.6250],
                 ],
+                ("tpu", None): [[17.1250, 11.7500, 16.0000], [12.5625, 17.6250, 12.8125], [15.6875, 14.0000, 22.5000]],
             }
         )
         expected_scores = torch.tensor(expectations.get_expectation(), dtype=scores.dtype)
