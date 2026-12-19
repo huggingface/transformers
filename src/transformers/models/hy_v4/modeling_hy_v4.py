@@ -758,6 +758,7 @@ class HYV4HyperConnection(nn.Module):
         return post, out.to(hidden_streams.dtype)
 
 
+@use_kernel_forward_from_hub("ManifoldHyperHead")
 class HYV4HyperHead(nn.Module):
     """Final HC-stream collapse; used by `HYV4Model` before the shared RMSNorm."""
 

@@ -27,7 +27,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
-from ...integrations import use_experts_implementation
+from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import build_selection_mask, create_compression_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
@@ -687,6 +687,7 @@ class DeepseekV4Attention(nn.Module):
         return output, attn_weights
 
 
+@use_kernel_forward_from_hub("ManifoldHyperConnection")
 class DeepseekV4HyperConnection(nn.Module):
     r"""
     Manifold-constrained Hyper-Connections (mHC) replace the conventional residual connection with `hc_mult` streams.
@@ -790,6 +791,7 @@ class DeepseekV4HyperConnection(nn.Module):
         return post, comb, collapsed
 
 
+@use_kernel_forward_from_hub("ManifoldHyperHead")
 class DeepseekV4HyperHead(nn.Module):
     """Final HC-stream collapse; used by `DeepseekV4Model` before the shared RMSNorm."""
 
