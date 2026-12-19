@@ -19,6 +19,8 @@ import pytest
 import typer
 
 from transformers.cli.chat import (
+    Chat,
+    RichInterface,
     get_service_root_url,
     new_chat_history,
     parse_generate_flags,
@@ -41,6 +43,18 @@ def test_save_and_clear_chat():
             data = json.load(f)
             assert data["chat_history"] == [{"role": "user", "content": "hi"}]
             assert data["settings"] == {"foo": "bar"}
+
+
+def test_save_command_with_filename(tmp_path, monkeypatch):
+    user_inputs = iter(["!save my_chat.json", "!exit"])
+    monkeypatch.setattr(RichInterface, "input", lambda self: next(user_inputs))
+    monkeypatch.setattr(RichInterface, "print_model_load", lambda self, model_id: None)
+    monkeypatch.chdir(tmp_path)
+
+    Chat(model_id="test-model", base_url="http://localhost:1/v1", user="user")
+
+    with open("my_chat.json", encoding="utf-8") as f:
+        assert json.load(f)["chat_history"] == []
 
 
 def test_new_chat_history():
