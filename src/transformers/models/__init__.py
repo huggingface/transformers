@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     from .ctrl import *
     from .cvt import *
     from .cwm import *
+    from .czur_doc import *
     from .d_fine import *
     from .dab_detr import *
     from .dac import *
