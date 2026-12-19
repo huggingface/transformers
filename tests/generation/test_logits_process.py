@@ -339,6 +339,19 @@ class LogitsProcessorTest(unittest.TestCase):
         # min_tokens overwrites k: 3 tokens are kept => 2 tokens are nullified
         self.assertListEqual((scores == 0.0).to(torch.long).sum(dim=-1).tolist(), [2, 2])
 
+    def test_top_p_half_tied_leaders_with_positive_tail(self):
+        scores = torch.tensor(
+            [[0.0, 0.0, -20.0], [0.0, 0.0, -float("inf")], [0.0, -20.0, -20.0]],
+            device=torch_device,
+        )
+        kept = TopPLogitsWarper(0.5)(None, scores).isfinite()
+        self.assertEqual(kept[0].tolist(), [True, True, False])
+        # With only two finite tokens their individual masses are exactly one half.
+        self.assertEqual(kept[1].sum().item(), 1)
+        self.assertFalse(kept[1, 2].item())
+        self.assertEqual(kept[2].tolist(), [True, False, False])
+        self.assertEqual(TopPLogitsWarper(0.49)(None, scores)[0].isfinite().sum().item(), 1)
+
     def test_top_p_dist_warper(self):
         input_ids = None
         vocab_size = 10
