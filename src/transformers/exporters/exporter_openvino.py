@@ -1930,16 +1930,19 @@ def _patch_embedding_bag(original):
 def _patch_cumsum(original):
     """Promote integral inputs to `int64` the way torch does before summing.
 
-    OV's ``CumSum`` keeps the input element type, so a bool mask accumulates *as bool*: the running sum
-    saturates at ``True`` and ``cumsum([1, 1, 1, 0, 0])`` comes back ``[1, 1, 1, 1, 1]`` instead of
-    ``[1, 2, 3, 3, 3]``. OPT builds its `position_ids` that way, so every token ends up at position 0.
-    Narrower integer types have the same overflow exposure, so they are widened too.
+    Before OV 2026.5, bool masks accumulated as bool, saturating at ``True`` instead of counting
+    the tokens for OPT position IDs. OV now promotes bool natively, but narrower integer types
+    can still overflow if not widened.
     """
+
+    promote_dtypes = (torch.uint8, torch.int8, torch.int16, torch.int32)
+    if not is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        promote_dtypes += (torch.bool,)
 
     # The axis is passed straight through (positionally, as `dim=`, or as the `axis=` alias longt5
     # uses) — only `dtype` is intercepted.
     def patch(input, *args, dtype=None, **kwargs):
-        if dtype is None and input.dtype in (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32):
+        if dtype is None and input.dtype in promote_dtypes:
             dtype = torch.int64
         return original(input, *args, dtype=dtype, **kwargs)
 
