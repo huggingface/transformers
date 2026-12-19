@@ -29,6 +29,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -97,7 +98,7 @@ class Phi3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Phi3ModelTest(CausalLMModelTest, unittest.TestCase):
+class Phi3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Phi3ModelTester
 
     @parameterized.expand([(None,), (5,)])

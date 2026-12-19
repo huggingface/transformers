@@ -40,14 +40,9 @@ from transformers.utils import (
     is_vision_available,
 )
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -767,6 +762,11 @@ class Siglip2ModelIntegrationTest(unittest.TestCase):
                 [  1.0195,  -0.0280,  -1.4468], [ -4.5395,  -6.2269,  -1.5667], [  4.1757,   5.0358,   3.5159],
                 [  9.4264,  10.1879,   6.3353], [  2.4409,   3.1058,   4.5491], [-12.3230, -13.7355, -13.4632],
                 [  1.1520,   1.1687,  -1.9647]
+            ],
+            ("tpu", None): [
+                [  1.0195,  -0.0280,  -1.4468], [ -4.5395,  -6.2269,  -1.5667], [  4.1757,   5.0358,   3.5159],
+                [  9.4264,  10.1879,   6.3353], [  2.4409,   3.1058,   4.5491], [-12.3230, -13.7355, -13.4632],
+                [  1.1520,   1.1687,  -1.9647],
             ],
         })
         EXPECTED_LOGITS_PER_TEXT = torch.tensor(expected_logits_per_texts.get_expectation()).to(torch_device)

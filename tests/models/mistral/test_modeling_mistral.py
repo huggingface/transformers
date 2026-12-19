@@ -44,6 +44,7 @@ if is_torch_available():
         MistralModel,
     )
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class MistralModelTester(CausalLMModelTester):
@@ -52,7 +53,7 @@ class MistralModelTester(CausalLMModelTester):
 
 
 @require_torch
-class MistralModelTest(CausalLMModelTest, unittest.TestCase):
+class MistralModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = MistralModelTester
 
     # TODO (ydshieh): Check this. See https://app.circleci.com/pipelines/github/huggingface/transformers/79245/workflows/9490ef58-79c2-410d-8f51-e3495156cf9c/jobs/1012146
@@ -104,6 +105,8 @@ class MistralIntegrationTest(unittest.TestCase):
                 ("cuda", 7): torch.tensor([-5.8828, -5.8633, -0.1042, -4.7266, -5.8828, -5.8789, -5.8789, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -1.0801,  1.7598, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828, -5.8828]),
                 ("cuda", 8): torch.tensor([-5.8711, -5.8555, -0.1050, -4.7148, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -1.0781, 1.7559, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711, -5.8711]),
                 ("rocm", 9): torch.tensor([-5.8750, -5.8594, -0.1047, -4.7188, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -1.0781,  1.7578, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750]),
+                ("xpu", 5): torch.tensor([-5.8750, -5.859375, -0.1048584, -4.71875, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -1.078125, 1.7578125, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750]),
+                ("tpu", None): torch.tensor([-5.8750, -5.8594, -0.1049, -4.7188, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -1.0781, 1.7578, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750, -5.8750]),
             }
         )
         # fmt: on
@@ -273,7 +276,7 @@ class MistralIntegrationTest(unittest.TestCase):
         if attn_implementation == "eager":
             input_text = input_text[:1]
 
-        tokenizer = AutoTokenizer.from_pretrained(model_id, padding="left")
+        tokenizer = AutoTokenizer.from_pretrained(model_id, padding_side="left")
         tokenizer.pad_token_id = tokenizer.eos_token_id
         inputs = tokenizer(input_text, padding=True, return_tensors="pt").to(torch_device)
 

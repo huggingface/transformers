@@ -33,7 +33,8 @@ REPO_CONSISTENCY_CHECKERS := \
 	doctest_list, \
 	update_metadata, \
 	add_dates, \
-	deps_table
+	deps_table, \
+	config_defaults
 
 ALL_CHECKERS := $(CODE_QUALITY_CHECKERS), $(REPO_CONSISTENCY_CHECKERS)
 
@@ -66,13 +67,15 @@ fix-repo:
 test:
 	python -m pytest -p random_order -n auto --dist=loadfile -s -v --random-order-bucket=module ./tests/
 
-# Run pinned MIC fixtures against this checkout (MODEL=bert, ALL=1, BASE=origin/main, FLEET=prototypes|control, JOBS=4).
+# Run MIC fixtures against this checkout with the baselines CI uses for it (MODEL=bert, ALL=1, BASE=origin/main,
+# FLEET=prototypes|control, JOBS=4, FLEET_REVISION=<fleet dataset sha>).
 # Opt-in checker (network + model runtimes), deliberately not in any CI checker list above.
 run-mic: export MODEL := $(MODEL)
 run-mic: export ALL := $(ALL)
 run-mic: export BASE := $(BASE)
 run-mic: export FLEET := $(FLEET)
 run-mic: export JOBS := $(JOBS)
+run-mic: export FLEET_REVISION := $(FLEET_REVISION)
 run-mic:
 	@python utils/checkers.py mic
 

@@ -30,11 +30,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTester
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_coco_image, load_test_image
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -225,6 +226,9 @@ class Lfm2VlForConditionalGenerationIntegrationTest(unittest.TestCase):
                 ],
                 ("xpu", 5): [
                     "In this image, we see two cats sleeping on a pink blanket. There are also two remote controls on the blanket.\n\n\n\n"
+                ],
+                ("tpu", None): [
+                    "In this image, we see two cats sleeping on a pink blanket. They are both very relaxed and comfortable. They are both grey"
                 ],
             }
         )

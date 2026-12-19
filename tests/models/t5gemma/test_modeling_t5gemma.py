@@ -29,10 +29,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin, assert_similar_generate_outputs
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -570,7 +572,7 @@ class T5GemmaModelTester:
 
 
 @require_torch
-class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             T5GemmaModel,
@@ -860,6 +862,13 @@ class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
     def test_flash_attn_2_equivalence(self):
         pass
 
+    @unittest.skip(
+        "T5Gemma's encoder builds an attention mask from the padding tokens when none is given "
+        "(`make_default_2d_attention_mask`), and checking it for padding is data-dependent (graph break)"
+    )
+    def test_flash_attn_2_can_compile_with_attention_mask_None_without_graph_break(self):
+        pass
+
     # Based on tests.test_modeling_common.ModelTesterMixin.test_attention_outputs
     # Skip token classification
     @unittest.skip("This was not properly written, submodules need the attribute to be overwritten")
@@ -986,10 +995,6 @@ class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
                     list(self_attentions[0].shape[-3:]),
                     [self.model_tester.num_attention_heads, encoder_seq_length, encoder_key_length],
                 )
-
-    @unittest.skip("Mismatch issue doesn't exist in T5Gemma.")
-    def test_load_with_mismatched_shapes(self):
-        pass
 
     # Based on tests.generation.test_utils.GenerationTesterMixin.test_generate_continue_from_cache
     # Updated decoder_attention_mask to consider the appended bos token
@@ -1409,11 +1414,7 @@ class T5GemmaEncoderOnlyModelTester:
 
         config = self.get_config()
 
-        return (
-            config,
-            input_ids,
-            attention_mask,
-        )
+        return config, input_ids, attention_mask
 
     def create_and_check_model(
         self,
