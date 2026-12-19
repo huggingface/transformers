@@ -814,7 +814,7 @@ def _run_openvino_decompositions(exported_program: ExportedProgram) -> ExportedP
     decompositions it can't convert or that would bloat the graph: SDPA (into device-specific
     `_scaled_dot_product_*_attention` kernels), `rms_norm` (into `_fused_rms_norm` on CUDA),
     `col2im` (into `index_put` with `None` indices), `repeat_interleave` (into its `Tensor`
-    overload) and `linear` (a reshape on each side of its matmul).
+    overload), `fft_fftn` (into `_fft_c2c`) and `linear` (a reshape on each side of its matmul).
     """
     decomp_table = CustomDecompTable()
     if is_openvino_greater_or_equal("2026.5", accept_dev=True):
@@ -824,6 +824,7 @@ def _run_openvino_decompositions(exported_program: ExportedProgram) -> ExportedP
             torch.ops.aten.col2im.default,
             torch.ops.aten.repeat_interleave.self_int,
             torch.ops.aten.repeat_interleave.self_Tensor,
+            torch.ops.aten.fft_fftn.default,
             torch.ops.aten.linear.default,
         ):
             decomp_table.pop(op, None)
@@ -1683,8 +1684,10 @@ def _patch_deepseek_rotary_emb(original):
     representation with the ``[..., 2]`` real-pair one our ``aten.complex`` extension emits
     (via the ``torch.polar`` patch) — the mul can't reconcile the two. Keeping the whole
     rotation in real arithmetic confines traced complex ops to ``complex``/``view_as_real``,
-    which the extensions lower consistently.
+    which the extensions lower consistently. Only below OpenVINO 2026.5, which converts complex tensors itself.
     """
+    if is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        return original
 
     def patch(xq, xk, freqs_cis):
         freqs_pairs = torch.view_as_real(freqs_cis).unsqueeze(1).to(xq.device)
@@ -1696,6 +1699,8 @@ def _patch_deepseek_rotary_emb(original):
 @register_patch("openvino", "transformers.models.llama4.modeling_llama4.apply_rotary_emb")
 def _patch_llama4_rotary_emb(original):
     """Same real-pair rewrite as ``_patch_deepseek_rotary_emb`` for llama4's text RoPE."""
+    if is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        return original
 
     def patch(xq, xk, freqs_cis):
         freqs_pairs = torch.view_as_real(freqs_cis)[:, :, None, :, :]
@@ -1707,6 +1712,8 @@ def _patch_llama4_rotary_emb(original):
 @register_patch("openvino", "transformers.models.llama4.modeling_llama4.vision_apply_rotary_emb")
 def _patch_llama4_vision_rotary_emb(original):
     """Same real-pair rewrite as ``_patch_deepseek_rotary_emb`` for llama4's vision RoPE."""
+    if is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        return original
 
     def patch(query, key, freqs_ci):
         freqs_pairs = torch.view_as_real(freqs_ci)
@@ -2462,10 +2469,6 @@ if is_openvino_available():
             ConversionExtension("aten.empty_permuted.default", _convert_empty_permuted),
             ConversionExtension("aten.index_add.default", _convert_index_add),
             ConversionExtension("aten.bmm.default", _convert_bmm),
-            ConversionExtension("aten.complex.default", _convert_complex),
-            ConversionExtension("aten.view_as_real.default", _convert_view_as_real),
-            ConversionExtension("aten._fft_c2c.default", _convert_fft_c2c),
-            ConversionExtension("aten._conj.default", _convert_conj),
             ConversionExtension("aten._to_copy.default", _convert_to_copy),
             ConversionExtension("aten.layer_norm.default", _convert_layer_norm),
             ConversionExtension("aten.scaled_dot_product_attention.default", _convert_sdpa),
@@ -2487,3 +2490,13 @@ if is_openvino_available():
             ConversionExtension(str(torch.sym_float), _convert_sym_unop(lambda x: ov_ops.convert(x, "f32"))),
         ]
     )
+    # OpenVINO 2026.5 converts complex tensors itself
+    if not is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        _OV_CONVERSION_EXTENSIONS.extend(
+            [
+                ConversionExtension("aten.complex.default", _convert_complex),
+                ConversionExtension("aten.view_as_real.default", _convert_view_as_real),
+                ConversionExtension("aten._fft_c2c.default", _convert_fft_c2c),
+                ConversionExtension("aten._conj.default", _convert_conj),
+            ]
+        )
