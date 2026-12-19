@@ -67,7 +67,7 @@ class Qwen3TTSRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
-class Qwen3TTSMlp(nn.Module):
+class Qwen3TTSMLP(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -200,7 +200,7 @@ def eager_attention_forward(
 
 
 @use_kernelized_func(apply_rotary_pos_emb)
-class Qwen3TTSCodePredictorAttention(nn.Module):
+class Qwen3TTSAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
 
     def __init__(self, config: Qwen3TTSConfig, layer_idx: int):
@@ -277,11 +277,12 @@ class Qwen3TTSDecoderLayer(GradientCheckpointingLayer):
     def __init__(self, config: Qwen3TTSCodePredictorConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
-        self.self_attn = Qwen3TTSCodePredictorAttention(config=config, layer_idx=layer_idx)
-        self.mlp = Qwen3TTSMlp(config)
+
+        self.self_attn = Qwen3TTSAttention(config=config, layer_idx=layer_idx)
+
+        self.mlp = Qwen3TTSMLP(config)
         self.input_layernorm = Qwen3TTSRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = Qwen3TTSRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.attention_type = config.layer_types[layer_idx]
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -674,8 +675,7 @@ class Qwen3TTSPreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
     # The language model and code predictor record their own outputs; the composite models only pass them on.
     _can_record_outputs = {}
-    _supports_cache_class = True
-    _supports_static_cache = False
+    input_modalities = ("text", "audio")
 
 
 @auto_docstring
@@ -683,9 +683,10 @@ class Qwen3TTSCodePredictorModel(Qwen3TTSPreTrainedModel):
     """Code predictor backbone, with one `codec_embedding` per residual codebook instead of `embed_tokens`."""
 
     config: Qwen3TTSCodePredictorConfig
+    _input_embed_layer = "codec_embedding"
     _can_record_outputs = {
         "hidden_states": Qwen3TTSDecoderLayer,
-        "attentions": Qwen3TTSCodePredictorAttention,
+        "attentions": Qwen3TTSAttention,
     }
 
     def __init__(self, config: Qwen3TTSCodePredictorConfig):
@@ -772,18 +773,13 @@ class Qwen3TTSCodePredictorModel(Qwen3TTSPreTrainedModel):
             cache=cache if use_cache else None,
         )
 
-    def get_input_embeddings(self):
-        return self.codec_embedding
-
-    def set_input_embeddings(self, value):
-        self.codec_embedding = value
-
 
 @auto_docstring
 class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin):
     """Wrapper for CodePredictorModel with generation capabilities."""
 
     config: Qwen3TTSCodePredictorConfig
+    _input_embed_layer = "codec_embedding"
 
     def __init__(self, config: Qwen3TTSCodePredictorConfig):
         super().__init__(config)
@@ -799,24 +795,6 @@ class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, Gen
 
         # Initialize weights and apply final processing
         self.post_init()
-
-    def get_input_embeddings(self):
-        return self.model.get_input_embeddings()
-
-    def set_input_embeddings(self, value):
-        self.model.set_input_embeddings(value)
-
-    def get_output_embeddings(self):
-        return self.lm_head
-
-    def set_output_embeddings(self, new_embeddings):
-        self.lm_head = new_embeddings
-
-    def set_decoder(self, decoder):
-        self.model = decoder
-
-    def get_decoder(self):
-        return self.model
 
     @can_return_tuple
     @auto_docstring
@@ -994,7 +972,6 @@ class Qwen3TTSModel(Qwen3TTSPreTrainedModel):
 class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerationMixin):
     """Main Qwen3-TTS model for text-to-acoustic generation."""
 
-    main_input_name = "input_ids"
     accepts_loss_kwargs = False
 
     def __init__(self, config: Qwen3TTSConfig):
@@ -1005,24 +982,8 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         self.code_predictor = Qwen3TTSCodePredictorForConditionalGeneration(config.code_predictor_config)
         self.vocab_size = text_config.vocab_size
 
-        # Model metadata
-        self.supported_speakers = list(config.spk_id.keys()) if config.spk_id is not None else []
-        self.supported_languages = ["auto"]
-        if config.codec_language_id is not None:
-            for language_id in config.codec_language_id.keys():
-                if "dialect" not in language_id:
-                    self.supported_languages.append(language_id)
-
         # Initialize weights and apply final processing
         self.post_init()
-
-    def get_supported_speakers(self):
-        """Get list of supported speakers."""
-        return list(self.supported_speakers)
-
-    def get_supported_languages(self):
-        """Get list of supported languages."""
-        return self.supported_languages
 
     def _prepare_teacher_forcing_inputs(
         self,
