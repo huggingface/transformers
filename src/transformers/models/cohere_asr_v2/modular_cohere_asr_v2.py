@@ -701,16 +701,17 @@ class CohereAsrV2WordBoundaryHeadBlock(nn.Module):
         hidden_size = config.hidden_size
         kernel_size = config.kernel_size
         dilation = config.word_boundary_dilations[layer_idx]
-        self.norm = CohereAsrV2MaskedGroupNorm(num_groups=1, num_channels=hidden_size)
+        self.norm = CohereAsrV2MaskedGroupNorm(num_groups=1, num_channels=hidden_size, dtype=torch.float32)
         self.conv = nn.Conv1d(
             hidden_size,
             hidden_size,
             kernel_size=kernel_size,
             dilation=dilation,
             padding=dilation * (kernel_size // 2),
+            dtype=torch.float32,
         )
         self.activation = ACT2FN[config.hidden_act]
-        self.pointwise_conv = nn.Conv1d(hidden_size, hidden_size, kernel_size=1)
+        self.pointwise_conv = nn.Conv1d(hidden_size, hidden_size, kernel_size=1, dtype=torch.float32)
 
     def forward(self, hidden_states: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
         residual = hidden_states
@@ -730,16 +731,19 @@ class CohereAsrV2AlignmentHeadProjector(nn.Module):
     def __init__(self, config: CohereAsrV2Config):
         super().__init__()
         self.encoder_projection = nn.Linear(
-            config.encoder_config.hidden_size, config.alignment_head_config.hidden_size
+            config.encoder_config.hidden_size, config.alignment_head_config.hidden_size, dtype=torch.float32
         )
         self.subframe_embeddings = nn.Parameter(
-            torch.zeros(config.encoder_config.subsampling_factor, config.alignment_head_config.hidden_size)
+            torch.zeros(
+                config.encoder_config.subsampling_factor, config.alignment_head_config.hidden_size, dtype=torch.float32
+            )
         )
         self.mel_projection = nn.Conv1d(
             config.encoder_config.num_mel_bins,
             config.alignment_head_config.hidden_size,
             kernel_size=5,
             padding=2,
+            dtype=torch.float32,
         )
 
     def forward(self, hidden_states: torch.Tensor, input_features: torch.Tensor) -> torch.Tensor:
@@ -761,7 +765,7 @@ class CohereAsrV2WordBoundaryHead(nn.Module):
             CohereAsrV2WordBoundaryHeadBlock(config, layer_idx)
             for layer_idx in range(len(config.word_boundary_dilations))
         )
-        self.classifier = nn.Conv1d(config.hidden_size, out_channels=2, kernel_size=1)
+        self.classifier = nn.Conv1d(config.hidden_size, out_channels=2, kernel_size=1, dtype=torch.float32)
 
     def forward(self, hidden_states: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
         """
@@ -792,6 +796,7 @@ class CohereAsrV2AlignmentHead(nn.Module):
                     config.encoder_config.hidden_size,
                     self.config.vocab_size,
                     kernel_size=1,
+                    dtype=torch.float32,
                 )
             }
         )
