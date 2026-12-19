@@ -23,15 +23,12 @@ from datasets import load_dataset
 from transformers import UniSpeechConfig, is_torch_available
 from transformers.testing_utils import is_flaky, require_torch, require_torchcodec, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -291,7 +288,7 @@ class UniSpeechRobustModelTester(UniSpeechModelTester):
 
 
 @require_torch
-class UniSpeechRobustModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class UniSpeechRobustModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = UniSpeechRobustModelTester
 
     all_model_classes = (

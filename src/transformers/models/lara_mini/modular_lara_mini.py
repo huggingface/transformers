@@ -29,10 +29,12 @@ from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPas
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
+from ...utils.generic import no_inherit_decorator
 from ..flint.modeling_flint import FlintSparseMoeBlock
 from ..glm5_next.modeling_glm5_next import Glm5NextTextRMSNormGated
-from ..helium.modeling_helium import HeliumRMSNorm
-from ..qwen3.modeling_qwen3 import Qwen3Attention, Qwen3RotaryEmbedding, apply_rotary_pos_emb, eager_attention_forward
+from ..llama.modeling_llama import LlamaRotaryEmbedding
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
+from ..qwen3.modeling_qwen3 import Qwen3Attention, apply_rotary_pos_emb, eager_attention_forward
 from ..qwen3_5.modeling_qwen3_5 import (
     Qwen3_5DecoderLayer,
     Qwen3_5GatedDeltaNet,
@@ -137,7 +139,7 @@ class LaraMiniConfig(Qwen3NextConfig):
             raise ValueError("`linear_num_value_heads` must be a multiple of `linear_num_key_heads`.")
 
 
-class LaraMiniRMSNorm(HeliumRMSNorm):
+class LaraMiniRMSNorm(Olmo2RMSNorm):
     """RMSNorm that applies its weight in float32 and only then casts back to the input dtype."""
 
 
@@ -147,7 +149,7 @@ class LaraMiniRMSNormGated(Glm5NextTextRMSNormGated):
         self.activation = "silu"
 
 
-class LaraMiniRotaryEmbedding(Qwen3RotaryEmbedding):
+class LaraMiniRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
@@ -216,6 +218,7 @@ class LaraMiniExperts(Qwen3NextExperts):
     pass
 
 
+@no_inherit_decorator
 class LaraMiniTopKRouter(Qwen3NextTopKRouter):
     def forward(self, hidden_states):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
