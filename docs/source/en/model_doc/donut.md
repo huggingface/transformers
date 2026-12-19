@@ -116,7 +116,7 @@ print(answer)
     ```py
     import re
     from transformers import DonutProcessor, VisionEncoderDecoderModel
-        from datasets import load_dataset
+    from datasets import load_dataset
     import torch
 
     processor = DonutProcessor.from_pretrained("naver-clova-ix/donut-base-finetuned-rvlcdip")
@@ -156,7 +156,7 @@ print(answer)
 
     ```py
     import re
-        from datasets import load_dataset
+    from datasets import load_dataset
     from transformers import DonutProcessor, VisionEncoderDecoderModel
     import torch
 
