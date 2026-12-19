@@ -19,9 +19,16 @@ traced and compiled once, instead of once per layer. What does not depend on the
 `utils/compile_regions.py`; this file holds what depends on the paged cache.
 
 A region cannot take two tensors that share memory, and all the tensors of the cache share the memory of its pool. So a
-layer enters its region with its part of the cache as a single view, along with the layout of that view (see
-`CacheAllocator.get_compile_region_view` and `get_compile_region_layout`). Inside the region, the cache is replaced by a
-`_CacheHandle`, which splits the view and gives the pieces to the custom ops of this file.
+layer enters its region with the cache of its allocator as a single view, along with the layout of that view (see
+`CacheAllocator.get_compile_region_view` and `get_compile_region_layout`) and its position in the allocator, as a
+tensor. Inside the region, the cache is replaced by a `_CacheHandle`, which gives the view and the position to the
+custom ops of this file. The ops select the part of the layer in the view.
+
+All the layers of an allocator take the same view, and not a view of their own part of the cache. When torch.compile
+meets a region again, it only reuses what it computed the first time if the inputs look the same, and their offset in
+memory is part of that. With a view per layer, a model of 32 layers compiles about 7 seconds slower. The views of the
+layers were also separate inputs, each with its own dynamic shape, which made the compilation fail when a forward was
+compiled again with a cache of another size.
 
 The ops write to the cache in place without declaring it (`mutates_args=()`). torch.compile cannot handle these writes
 if they are declared: it fails on views of one pool that have different dtypes, and up to torch 2.14 at least, it
@@ -29,7 +36,7 @@ rebuilds a slice of a view with the wrong offset, so the write silently lands on
 does not know about these writes, it is free to move or drop what it thinks is not needed. So the code that runs in a
 region must follow two rules:
 
-1. Only the ops read or write the cache. The rest of the code may slice the view of the cache, but not use its values:
+1. Only the ops read or write the cache. The rest of the code must not use the values of the view of the cache:
    torch.compile could move such a read after an op that writes the cache.
 2. An op that writes the cache returns a tensor that the layer uses. Otherwise, torch.compile drops the op.
 
@@ -47,35 +54,43 @@ from .cache_allocators.sliding_attention import read_then_write
 
 
 class _CacheHandle(nn.Module):
-    """Replaces the cache inside a compile region. It splits the view of the cache that the layer got, as told by its
-    layout, and gives the pieces to the ops. It is a module because a region that is reused only takes tensors,
-    constants and modules as inputs."""
+    """Replaces the cache inside a compile region. It gives the ops the view of the cache that the layer got, with the
+    position of the layer and what they need from the layout to select the part of the layer. It is a module because a
+    region that is reused only takes tensors, constants and modules as inputs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        # The position of each layer in its cache allocator, as a tensor on CPU: a layer enters its region with it
+        self.layer_positions: dict[int, torch.Tensor] = {}
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, kwargs: dict
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Same as `PagedAttentionCache.update`, on the view of the cache that is in the kwargs. With a block table,
-        the kwargs get the K and V pages, and the flash attention op writes the cache. Otherwise, an op writes the new
-        states to the cache and returns all the states the attention needs."""
-        view, (kind, *layout) = kwargs["cb_cache_view"], kwargs["cb_cache_layout"]
+        the flash attention op writes the cache. Otherwise, an op writes the new states to the cache and returns all
+        the states the attention needs."""
+        kind, tokens_per_page, *layout = kwargs["cb_cache_layout"]
         if kind == "kv":
-            # The values of a layer are its keys shifted by one page. With a block table, the view is made of pages.
-            tokens_per_page, sentinel_index = layout
+            (sentinel_index,), kv_lora_rank = layout, None
             if kwargs.get("block_table") is not None:
-                kwargs["k_cache"], kwargs["v_cache"] = view[:-1], view[1:]
                 return key_states, value_states
-            caches = (view[:-tokens_per_page], view[tokens_per_page:])
         elif kind == "latents":
-            # The latents of an MLA layer are stored without a head dim
             (kv_lora_rank,), sentinel_index = layout, None
-            caches = (view[:, :kv_lora_rank].unsqueeze(1), view[:, kv_lora_rank:].unsqueeze(1))
         else:
             raise ValueError(f"The layer {layer_idx} cannot update a cache with the layout {kind!r}.")
         # The cache is laid out as [num_tokens, num_heads, head_dim], and the states as [1, num_heads, num_tokens,
         # head_dim]
         key_states, value_states = (x.squeeze(0).transpose(0, 1) for x in (key_states, value_states))
         key_states, value_states = torch.ops.transformers.cb_update_cache(
-            *caches, key_states, value_states, kwargs["read_index"], kwargs["write_index"], sentinel_index
+            kwargs["cb_cache_view"],
+            kwargs["cb_layer_position"],
+            tokens_per_page,
+            kv_lora_rank,
+            key_states,
+            value_states,
+            kwargs["read_index"],
+            kwargs["write_index"],
+            sentinel_index,
         )
         return key_states.transpose(0, 1).unsqueeze(0), value_states.transpose(0, 1).unsqueeze(0)
 
@@ -88,12 +103,15 @@ class _CacheHandle(nn.Module):
         kwargs: dict,
     ) -> torch.Tensor:
         """Same as `packed_causal_conv1d`, on the conv states of the view of the cache that is in the kwargs."""
-        _, conv_bytes, state_dtype, state_shape, _, _ = kwargs["cb_cache_layout"]
+        _, bytes_per_page, conv_bytes, state_dtype, state_shape, _, _ = kwargs["cb_cache_layout"]
         out = torch.ops.transformers.cb_causal_conv1d(
             hidden_states,
             weight,
             bias,
-            kwargs["cb_cache_view"][:, :conv_bytes],
+            kwargs["cb_cache_view"],
+            kwargs["cb_layer_position"],
+            bytes_per_page,
+            conv_bytes,
             state_dtype,
             list(state_shape),
             activation,
@@ -114,14 +132,17 @@ class _CacheHandle(nn.Module):
         kwargs: dict,
     ) -> torch.Tensor:
         """Same as `packed_gated_delta_rule`, on the recurrent states of the view of the cache that is in the kwargs."""
-        _, conv_bytes, _, _, state_dtype, state_shape = kwargs["cb_cache_layout"]
+        _, bytes_per_page, conv_bytes, _, _, state_dtype, state_shape = kwargs["cb_cache_layout"]
         return torch.ops.transformers.cb_gated_delta_rule(
             query,
             key,
             value,
             g,
             beta,
-            kwargs["cb_cache_view"][:, conv_bytes:],
+            kwargs["cb_cache_view"],
+            kwargs["cb_layer_position"],
+            bytes_per_page,
+            conv_bytes,
             state_dtype,
             list(state_shape),
             kwargs["cu_seq_lens_q"],
@@ -134,25 +155,36 @@ class _CacheHandle(nn.Module):
 
 # ------------------------------------------------------- OPS -------------------------------------------------------- #
 
-# The ops below get tensors of the cache as arguments and write them in place without declaring it (see the top of this
-# file). They stay in the graph because their outputs are used. Their outputs are contiguous, like the ones of their
-# fake implementations, and are never one of their inputs, which an op cannot return.
+# The ops below get the view of the cache of an allocator and the position of a layer as arguments. They select the part
+# of the layer in the view, and write it in place without declaring it (see the top of this file). They stay in the graph
+# because their outputs are used. Their outputs are contiguous, like the ones of their fake implementations, and are
+# never one of their inputs, which an op cannot return.
 
 if REGIONS_SUPPORTED:
 
     @torch.library.custom_op("transformers::cb_update_cache", mutates_args=())
     def _update_cache(
-        k_cache: torch.Tensor,
-        v_cache: torch.Tensor,
+        cache: torch.Tensor,
+        layer_position: torch.Tensor,
+        tokens_per_page: int,
+        kv_lora_rank: int | None,
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         read_index: torch.Tensor,
         write_index: torch.Tensor,
         sentinel_index: int | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Writes the new states of a layer to its two cache tensors, and returns all the states its attention needs.
-        This is the index-based update of the cache allocators: the one of sliding attention if there is a sentinel
-        index, the one of full attention otherwise. The first dim of all tensors is the token dim."""
+        """Writes the new states of a layer to the cache, and returns all the states its attention needs. This is the
+        index-based update of the cache allocators: the one of sliding attention if there is a sentinel index, the one
+        of full attention otherwise. The first dim of all tensors is the token dim."""
+        first_token = int(layer_position) * tokens_per_page
+        if kv_lora_rank is None:
+            # The cache is a view of tokens, where a layer has a page of keys then a page of values
+            k_cache, v_cache = cache[2 * first_token :], cache[2 * first_token + tokens_per_page :]
+        else:
+            # The cache has a row per token, which holds the two latents of an MLA layer, without a head dim
+            rows = cache[first_token:]
+            k_cache, v_cache = rows[:, :kv_lora_rank].unsqueeze(1), rows[:, kv_lora_rank:].unsqueeze(1)
         if sentinel_index is None:
             outputs = write_then_read(k_cache, v_cache, key_states, value_states, read_index, write_index)
         else:
@@ -166,8 +198,10 @@ if REGIONS_SUPPORTED:
 
     @_update_cache.register_fake
     def _(
-        k_cache: torch.Tensor,
-        v_cache: torch.Tensor,
+        cache: torch.Tensor,
+        layer_position: torch.Tensor,
+        tokens_per_page: int,
+        kv_lora_rank: int | None,
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         read_index: torch.Tensor,
@@ -192,8 +226,8 @@ if REGIONS_SUPPORTED:
         max_length_q: int,
         max_length_k: int,
         block_table: torch.Tensor | None,
-        k_cache: torch.Tensor | None,
-        v_cache: torch.Tensor | None,
+        cache: torch.Tensor,
+        layer_position: torch.Tensor,
         is_causal: bool,
         dropout: float,
         softmax_scale: float | None,
@@ -204,9 +238,16 @@ if REGIONS_SUPPORTED:
         attn_implementation: str,
     ) -> torch.Tensor:
         """Computes the flash attention of packed sequences, with tensors of shape [1, num_tokens, num_heads,
-        head_dim]. With a block table, the flash kernel also writes the new KV states to `k_cache` and `v_cache`."""
+        head_dim]. With a block table, the flash kernel also writes the new KV states of the layer to the cache."""
         from ...integrations.flash_attention import _use_top_left_mask
         from ...modeling_flash_attention_utils import _flash_attention_forward
+
+        k_cache = v_cache = None
+        if block_table is not None:
+            # The cache is a view of pages, where a layer has a page of keys then a page of values. The kernel needs K
+            # and V to hold the same number of pages.
+            pages = cache[2 * int(layer_position) :]
+            k_cache, v_cache = pages[:-1], pages[1:]
 
         out = _flash_attention_forward(
             query,
@@ -247,8 +288,8 @@ if REGIONS_SUPPORTED:
         max_length_q: int,
         max_length_k: int,
         block_table: torch.Tensor | None,
-        k_cache: torch.Tensor | None,
-        v_cache: torch.Tensor | None,
+        cache: torch.Tensor,
+        layer_position: torch.Tensor,
         is_causal: bool,
         dropout: float,
         softmax_scale: float | None,
@@ -266,7 +307,10 @@ if REGIONS_SUPPORTED:
         hidden_states: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
-        state_bytes: torch.Tensor,
+        cache: torch.Tensor,
+        layer_position: torch.Tensor,
+        bytes_per_page: int,
+        conv_bytes: int,
         state_dtype: torch.dtype,
         state_shape: list[int],
         activation: str | None,
@@ -276,13 +320,15 @@ if REGIONS_SUPPORTED:
         write_index: torch.Tensor,
     ) -> torch.Tensor:
         """Computes the packed causal conv1d of a layer, which reads and writes its conv states in the cache. The conv
-        states come as the bytes of the cache, of shape [num_blocks, num_bytes], and are viewed in their dtype and
-        shape here: torch.compile does not handle views of another dtype well. The output is returned as
+        states come as the bytes of the cache, with a row per block, and are viewed in their dtype and shape here:
+        torch.compile does not handle views of another dtype well. The output is returned as
         [1, num_tokens, conv_dim], which is how the conv lays it out in memory, so making it contiguous does not copy
         it."""
         from ...integrations.packed_linear_attention.conv1d import packed_causal_conv1d
 
         # Same view as `LinearAttentionCacheAllocator`, in the shape expected by the conv (see `get_conv_state`)
+        first_byte = int(layer_position) * bytes_per_page
+        state_bytes = cache[:, first_byte : first_byte + conv_bytes]
         conv_state = state_bytes.view(state_dtype).unflatten(-1, state_shape).transpose(1, 2)
         out = packed_causal_conv1d(
             hidden_states, weight, bias, conv_state, activation, cu_seq_lens_q, max_length_q, read_index, write_index
@@ -300,7 +346,10 @@ if REGIONS_SUPPORTED:
         value: torch.Tensor,
         g: torch.Tensor,
         beta: torch.Tensor,
-        state_bytes: torch.Tensor,
+        cache: torch.Tensor,
+        layer_position: torch.Tensor,
+        bytes_per_page: int,
+        conv_bytes: int,
         state_dtype: torch.dtype,
         state_shape: list[int],
         cu_seq_lens_q: torch.Tensor,
@@ -314,6 +363,9 @@ if REGIONS_SUPPORTED:
         here."""
         from ...integrations.packed_linear_attention.gated_delta_net import packed_gated_delta_rule
 
+        # The recurrent state of a layer comes after its conv state
+        first_byte = int(layer_position) * bytes_per_page
+        state_bytes = cache[:, first_byte + conv_bytes : first_byte + bytes_per_page]
         recurrent_state = state_bytes.view(state_dtype).unflatten(-1, state_shape)
         out = packed_gated_delta_rule(
             query,
@@ -340,8 +392,9 @@ if REGIONS_SUPPORTED:
 
 def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> None:
     """Gives a compile region to the decoder layers of `model`, to run with `cache`, if the model uses flash attention.
-    The cache gets a handle, which replaces it inside the regions. Each layer gets `_cb_region`: its layer index, and
-    the index, the layer type and the layout of its cache allocator. Two layers are of the same kind, and share a
+    The cache gets a handle, which replaces it inside the regions and holds the position of each layer in its cache
+    allocator. Each layer gets `_cb_region`: its layer index, and the index, the layer type and the layout of its
+    cache allocator. Two layers are of the same kind, and share a
     region, if they have the same structure and the same cache allocator. Layers whose submodules do not agree on a
     layer index get no region.
 
@@ -352,7 +405,7 @@ def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> No
         return
     from ...modeling_layers import GradientCheckpointingLayer  # circular import
 
-    cache._handle = _CacheHandle()
+    cache._handle = handle = _CacheHandle()
     for layer in model.modules():
         if not isinstance(layer, GradientCheckpointingLayer):
             continue
@@ -367,15 +420,17 @@ def _prepare_compile_regions(model: nn.Module, cache: PagedAttentionCache) -> No
         if allocator is None:
             continue
         layout = allocator.get_compile_region_layout()
+        handle.layer_positions[layer_idx] = torch.tensor(allocator.layer_indices.index(layer_idx))
         setattr(layer, "_cb_region", (layer_idx, allocator.index, allocator.layer_type, layout))
         set_compile_region(layer, hash((layer_structure(layer), allocator.index, layout)), _get_region_kwargs)
 
 
 def _get_region_kwargs(layer: nn.Module, kwargs: dict) -> dict | None:
     """Returns the keyword arguments a decoder layer enters its compile region with: what belongs to the cache
-    allocator of the layer (its view of the cache, read and write indices, block table and KV lengths), and the handle
-    of the cache instead of the cache. Returns `None` if the cache has no handle, so that the layer runs normally. This
-    is the case of the call made inside the region, where the cache is the handle."""
+    allocator of the layer (its view of the cache, read and write indices, block table and KV lengths), the position of
+    the layer in that allocator, and the handle of the cache instead of the cache. Returns `None` if the cache has no
+    handle, so that the layer runs normally. This is the case of the call made inside the region, where the cache is
+    the handle."""
     handle = getattr(kwargs.get("cache"), "_handle", None)
     if handle is None:
         return None
@@ -384,7 +439,8 @@ def _get_region_kwargs(layer: nn.Module, kwargs: dict) -> dict | None:
     use_block_table = kwargs.get("block_table") is not None
     kwargs = kwargs | {
         "cache": handle,
-        "cb_cache_view": cache.layer_to_allocator[layer_idx].get_compile_region_view(layer_idx, use_block_table),
+        "cb_cache_view": cache.layer_to_allocator[layer_idx].get_compile_region_view(use_block_table),
+        "cb_layer_position": handle.layer_positions[layer_idx],
         "cb_cache_layout": cache_layout,
         "read_index": kwargs["read_index"][allocator_index],
         "write_index": kwargs["write_index"][allocator_index],

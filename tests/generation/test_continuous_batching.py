@@ -1504,25 +1504,56 @@ class ContinuousBatchingCompileRegionsTest(unittest.TestCase):
         # Greedy tokens alone tell little on a tiny random model: a lost cache row can leave the argmax unchanged
         torch.testing.assert_close(torch.tensor(all_logprobs[1]), torch.tensor(all_logprobs[0]), rtol=0, atol=1e-4)
 
+    @require_torch_accelerator
+    def test_compile_regions_second_session(self) -> None:
+        """A forward is compiled again when a second session changes what it returns. The cache of the second session
+        has another size, and the regions must still be reused by all the layers. This needs the default backend,
+        whose checks on reused regions `aot_eager` does not run."""
+        model = self._get_model("full_attention").to(torch_device)
+        generation_config = GenerationConfig(max_new_tokens=4, do_sample=False, pad_token_id=0, eos_token_id=None)
+        with reference_flash_attention(model):
+            for num_blocks, return_logprobs in ((64, False), (96, True)):
+                continuous_batching_config = ContinuousBatchingConfig(
+                    page_size=16,
+                    num_blocks=num_blocks,
+                    max_batch_tokens=32,
+                    use_cuda_graph=False,
+                    return_logprobs=return_logprobs,
+                    decode_compile_config=CompileConfig(fullgraph=True, dynamic=True),
+                )
+                outputs = model.generate_batch(
+                    inputs=[[1, 2, 3, 4, 5]],
+                    generation_config=generation_config,
+                    continuous_batching_config=continuous_batching_config,
+                    warmup=False,
+                )
+                for output in outputs.values():
+                    self.assertIsNone(output.error)
+                    self.assertEqual(len(output.generated_tokens), generation_config.max_new_tokens)
+
     def test_compile_region_views(self) -> None:
-        """The view of the cache a layer takes in its region holds the tensors the layer uses outside of a region,
-        once split as its layout says. The layers of an allocator share a region, so their views have the same shape."""
+        """The view of the cache that the layers of an allocator take in their region holds the tensors each layer uses
+        outside of a region, where the layout says."""
         layer_indices = [0, 1, 2]
 
         full = _make_allocator(FullAttentionCacheAllocator, 8, 2, page_size=4, layer_indices=layer_indices)
         _setup_cache_pool([full], num_sectors=4)
         kind, tokens_per_page, sentinel_index = full.get_compile_region_layout()
         self.assertEqual((kind, tokens_per_page, sentinel_index), ("kv", 4, None))
-        for layer_idx in layer_indices:
-            token_view = full.get_compile_region_view(layer_idx, use_block_table=False)
-            page_view = full.get_compile_region_view(layer_idx, use_block_table=True)
-            self.assertEqual(token_view.shape, full.get_compile_region_view(0, use_block_table=False).shape)
-            self.assertEqual(page_view.shape, full.get_compile_region_view(0, use_block_table=True).shape)
-            region_views = (token_view[:-tokens_per_page], token_view[tokens_per_page:], page_view[:-1], page_view[1:])
+        token_view = full.get_compile_region_view(use_block_table=False)
+        page_view = full.get_compile_region_view(use_block_table=True)
+        for position, layer_idx in enumerate(layer_indices):
+            first_token = 2 * position * tokens_per_page
+            region_views = (
+                token_view[first_token:],
+                token_view[first_token + tokens_per_page :],
+                page_view[2 * position : -1],
+                page_view[2 * position + 1 :],
+            )
             views = (*full._kv_token_views[layer_idx], *full.get_cache_for_block_table(layer_idx))
             for region_view, view in zip(region_views, views):
                 self.assertEqual(region_view.data_ptr(), view.data_ptr())
-                self.assertEqual(region_view.shape[1:], view.shape[1:])
+                self.assertEqual(region_view.shape, view.shape)
 
         sliding = _make_allocator(
             SlidingAttentionCacheAllocator, 8, 2, page_size=4, layer_indices=layer_indices, sliding_window=4
@@ -1544,25 +1575,27 @@ class ContinuousBatchingCompileRegionsTest(unittest.TestCase):
             allow_block_sharing=True,
         )
         _setup_cache_pool([mla], num_sectors=4)
-        kind, kv_lora_rank = mla.get_compile_region_layout()
-        self.assertEqual((kind, kv_lora_rank), ("latents", 6))
-        for layer_idx in layer_indices:
-            row_view = mla.get_compile_region_view(layer_idx, use_block_table=False)
-            self.assertEqual(row_view.shape, mla.get_compile_region_view(0, use_block_table=False).shape)
-            region_views = (row_view[:, :kv_lora_rank], row_view[:, kv_lora_rank:])
+        kind, tokens_per_page, kv_lora_rank = mla.get_compile_region_layout()
+        self.assertEqual((kind, tokens_per_page, kv_lora_rank), ("latents", 4, 6))
+        row_view = mla.get_compile_region_view(use_block_table=False)
+        for position, layer_idx in enumerate(layer_indices):
+            rows = row_view[position * tokens_per_page :]
+            region_views = (rows[:, :kv_lora_rank], rows[:, kv_lora_rank:])
             for region_view, view in zip(region_views, mla._latent_token_views[layer_idx]):
                 self.assertEqual(region_view.data_ptr(), view.data_ptr())
-                self.assertEqual(region_view.shape[1:], view.shape[1:])
+                self.assertEqual(region_view.shape, view.shape)
 
         linear = _make_linear_allocator(layer_indices)
         _setup_cache_pool([linear], num_sectors=4)
-        kind, conv_bytes, conv_dtype, conv_shape, recurrent_dtype, recurrent_shape = linear.get_compile_region_layout()
+        kind, bytes_per_page, conv_bytes, conv_dtype, conv_shape, recurrent_dtype, recurrent_shape = (
+            linear.get_compile_region_layout()
+        )
         self.assertEqual(kind, "states")
-        for layer_idx in layer_indices:
-            byte_view = linear.get_compile_region_view(layer_idx, use_block_table=False)
-            self.assertEqual(byte_view.shape, linear.get_compile_region_view(0, use_block_table=False).shape)
-            conv_state = byte_view[:, :conv_bytes].view(conv_dtype).unflatten(-1, conv_shape)
-            recurrent_state = byte_view[:, conv_bytes:].view(recurrent_dtype).unflatten(-1, recurrent_shape)
+        byte_view = linear.get_compile_region_view(use_block_table=False)
+        for position, layer_idx in enumerate(layer_indices):
+            layer_bytes = byte_view[:, position * bytes_per_page : (position + 1) * bytes_per_page]
+            conv_state = layer_bytes[:, :conv_bytes].view(conv_dtype).unflatten(-1, conv_shape)
+            recurrent_state = layer_bytes[:, conv_bytes:].view(recurrent_dtype).unflatten(-1, recurrent_shape)
             for region_view, view in (
                 (conv_state, linear._conv_state_views),
                 (recurrent_state, linear._recurrent_state_views),
@@ -1592,10 +1625,11 @@ class ContinuousBatchingCompileRegionsTest(unittest.TestCase):
             if num_read and allocator_class is SlidingAttentionCacheAllocator:
                 # Sliding attention reads the old tokens, and marks the slots of the new ones
                 read_index = torch.tensor([4, 5] + [allocator.sentinel_index] * num_new)
-            for layer_idx in layer_indices:
+            for position, layer_idx in enumerate(layer_indices):
                 if use_handle:
                     kwargs = {
-                        "cb_cache_view": allocator.get_compile_region_view(layer_idx, use_block_table=False),
+                        "cb_cache_view": allocator.get_compile_region_view(use_block_table=False),
+                        "cb_layer_position": torch.tensor(position),
                         "cb_cache_layout": allocator.get_compile_region_layout(),
                         "read_index": read_index,
                         "write_index": write_index,

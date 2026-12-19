@@ -194,11 +194,11 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         """Returns the K and V cache views for a block table update."""
         raise NotImplementedError("Not implemented for sliding attention cache allocator")
 
-    def get_compile_region_view(self, layer_idx: int, use_block_table: bool) -> torch.Tensor:
-        """Returns the keys and values of a layer as a single view of tokens, like for full attention."""
+    def get_compile_region_view(self, use_block_table: bool) -> torch.Tensor:
+        """Returns the keys and values of all the layers as a single view of tokens, like for full attention."""
         if use_block_table:
             raise NotImplementedError("Not implemented for sliding attention cache allocator")
-        return self._region_token_views[layer_idx]
+        return self._region_token_view
 
     def get_compile_region_layout(self) -> tuple:
         """Same layout as full attention, with the sentinel index that marks the slots of the new tokens."""

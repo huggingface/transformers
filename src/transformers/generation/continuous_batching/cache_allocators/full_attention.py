@@ -146,16 +146,10 @@ class FullAttentionCacheAllocator(CacheAllocator):
             num_pages = min(k_pages.shape[0], v_pages.shape[0])
             self._kv_page_views[layer_idx] = (k_pages[:num_pages], v_pages[:num_pages])
 
-        # Precompute a single view per layer for compile regions, which cannot take K and V as two tensors that share
-        # memory. The values of a layer are its keys shifted by one page, so K is the view without its last page and V
-        # is the view without its first page. All views have the length of the last layer's, which is the shortest.
-        num_tokens = flattened_view.shape[0] - 2 * (len(self.layer_indices) - 1) * self.tokens_per_page
-        self._region_token_views: dict[int, torch.Tensor] = {}
-        self._region_page_views: dict[int, torch.Tensor] = {}
-        for i, layer_idx in enumerate(self.layer_indices):
-            token_view = flattened_view[2 * i * self.tokens_per_page :][:num_tokens]
-            self._region_token_views[layer_idx] = token_view
-            self._region_page_views[layer_idx] = token_view.view(*page_shape)
+        # Views of the whole cache for compile regions, in tokens and in pages. The layer at position `i` has its keys
+        # in the page `2 * i` of each block and its values in the next page.
+        self._region_token_view = flattened_view
+        self._region_page_view = flattened_view.view(*page_shape)
 
     @classmethod
     def get_bytes_per_page(
@@ -268,11 +262,11 @@ class FullAttentionCacheAllocator(CacheAllocator):
         """Returns the K and V cache views for a block table update."""
         return self._kv_page_views[layer_idx]
 
-    def get_compile_region_view(self, layer_idx: int, use_block_table: bool) -> torch.Tensor:
-        """Returns the keys and values of a layer as a single view. With a block table, it is a view of pages: K is
-        `view[:-1]` and V is `view[1:]`. Otherwise, it is a view of tokens: K is `view[:-tokens_per_page]` and V is
-        `view[tokens_per_page:]`."""
-        return self._region_page_views[layer_idx] if use_block_table else self._region_token_views[layer_idx]
+    def get_compile_region_view(self, use_block_table: bool) -> torch.Tensor:
+        """Returns the keys and values of all the layers as a single view. With a block table, it is a view of pages:
+        for the layer at position `i`, K starts at `view[2 * i]` and V at `view[2 * i + 1]`. Otherwise, it is a view
+        of tokens: K starts at `view[2 * i * tokens_per_page]` and V one page later."""
+        return self._region_page_view if use_block_table else self._region_token_view
 
     def get_compile_region_layout(self) -> tuple:
         """The layout holds the number of tokens per page, and the sentinel index, which only sliding attention has."""

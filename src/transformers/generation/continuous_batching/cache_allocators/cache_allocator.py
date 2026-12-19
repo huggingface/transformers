@@ -369,13 +369,15 @@ class CacheAllocator(ABC):
         """Returns the K and V cache views for a block table update."""
 
     @abstractmethod
-    def get_compile_region_view(self, layer_idx: int, use_block_table: bool) -> torch.Tensor:
-        """Returns the cache of a layer as a single view. A compile region cannot take two tensors that share memory,
-        so the layer gets this view and splits it inside the region (see `compile_regions.py`). The views of all the
-        layers of an allocator have the same shape, so that these layers can share a region."""
+    def get_compile_region_view(self, use_block_table: bool) -> torch.Tensor:
+        """Returns the cache of all the layers of the allocator as a single view. A compile region cannot take two
+        tensors that share memory, so a layer gets this view and the ops of the region select its part of it (see
+        `compile_regions.py`). All the layers get the same view: torch.compile only reuses what it computed for a
+        region when the inputs of the region look the same, and the views of two layers would start at different
+        offsets."""
 
     @abstractmethod
     def get_compile_region_layout(self) -> tuple:
-        """Returns the layout of the views of `get_compile_region_view`: the kind of layout, then the constants needed
-        to split a view into the tensors a layer reads and writes. It is the same for all the layers of the
-        allocator."""
+        """Returns the layout of the view of `get_compile_region_view`: the kind of layout, then the constants needed
+        to select the tensors a layer reads and writes in the view, given the position of the layer in
+        `layer_indices`."""
