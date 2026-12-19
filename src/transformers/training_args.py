@@ -1505,6 +1505,12 @@ class TrainingArguments:
         },
     )
 
+    warmup_ratio: float | None = field(
+        default=None,
+        metadata={
+            "help": "Removed in v5.15.0. Use `warmup_steps` instead: a float in [0, 1) is read as a ratio of the total training steps."
+        },
+    )
     local_rank: int = field(
         default=-1,
         metadata={
@@ -1550,6 +1556,12 @@ class TrainingArguments:
 
         if self.disable_tqdm is None:
             self.disable_tqdm = logger.getEffectiveLevel() > logging.WARN
+
+        if self.warmup_ratio is not None:
+            raise ValueError(
+                f"`warmup_ratio` was removed in v5.15.0. Use `warmup_steps={self.warmup_ratio}` instead: a float in [0, 1) "
+                "is read as a ratio of the total training steps."
+            )
 
         if isinstance(self.include_num_input_tokens_seen, bool):
             self.include_num_input_tokens_seen = "all" if self.include_num_input_tokens_seen else "no"
