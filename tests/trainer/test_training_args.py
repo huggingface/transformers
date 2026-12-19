@@ -214,7 +214,7 @@ class TestTrainingArguments(unittest.TestCase):
         self.assertEqual(args.logging_steps, 0.5)
 
     def test_load_best_model_requires_matching_strategies(self):
-        """Test load_best_model_at_end validation for strategy and step compatibility."""
+        """Test load_best_model_at_end validation for matching strategies."""
         # Mismatched eval/save strategy should raise
         with self.assertRaises(ValueError):
             TrainingArguments(
@@ -226,26 +226,14 @@ class TestTrainingArguments(unittest.TestCase):
                 report_to=None,
             )
 
-        # save_steps not a multiple of eval_steps should raise
-        with self.assertRaises(ValueError):
-            TrainingArguments(
-                output_dir="tmp",
-                load_best_model_at_end=True,
-                eval_strategy="steps",
-                eval_steps=10,
-                save_strategy="steps",
-                save_steps=15,
-                report_to=None,
-            )
-
-        # Valid: matching strategies with compatible steps should not raise
+        # Matching step strategies can use different intervals.
         args = TrainingArguments(
             output_dir="tmp",
             load_best_model_at_end=True,
             eval_strategy="steps",
             eval_steps=10,
             save_strategy="steps",
-            save_steps=20,
+            save_steps=15,
             report_to=None,
         )
         self.assertTrue(args.load_best_model_at_end)
