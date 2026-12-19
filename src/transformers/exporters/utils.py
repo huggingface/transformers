@@ -1327,7 +1327,6 @@ def _patch_cummin(original):
 
 
 @register_fx_node_fix("onnx")
-@register_fx_node_fix("openvino")
 def _fix_scatter_reduce(gm, node):
     """Lower ``aten.scatter_reduce.two`` at the FX level — OV's frontend has no translation,
     and its ``ScatterElementsUpdate`` op can't accept the ``reduce`` string as a constant input.

@@ -54,6 +54,7 @@ from .configs import ExportFormat, OpenVINOConfig
 from .exporter_dynamo import DynamoExporter, is_cache_object
 from .metadata import ExportMetadata, record_output_structure
 from .utils import (
+    _fix_scatter_reduce,
     apply_fx_node_fixes,
     apply_fx_program_fixes,
     apply_patches,
@@ -2098,12 +2099,9 @@ def _patch_irfftn(original):
 
 @register_patch("openvino", "torch.Tensor.scatter_reduce_", "torch.Tensor.scatter_reduce")
 def _patch_scatter_reduce(original):
-    """Decompose ``scatter_reduce_(dim, index, src, reduce)`` into ``scatter_*`` variants OV
-    can lower. ``sum``/``amax``/``amin`` map to ``scatter_add_``/``scatter_reduce(amax)`` /
-    ``scatter_reduce(amin)`` already, but the ``two`` overload OV doesn't recognise has the
-    same algorithmic content — replace with the plain ``scatter_add_`` for ``sum`` (the only
-    reduce mode actually used in the failing model, BLT).
-    """
+    """Lower sum reductions to ``scatter_add_`` on OpenVINO releases without native support."""
+    if is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        return original
 
     def patch(self, dim, index, src, *, reduce="sum", include_self=True):
         if reduce == "sum":
@@ -2113,6 +2111,17 @@ def _patch_scatter_reduce(original):
         return original(self, dim, index, src, reduce=reduce, include_self=include_self)
 
     return patch
+
+
+@register_fx_node_fix("openvino")
+def _fix_openvino_scatter_reduce(gm, node):
+    if (
+        node.target == torch.ops.aten.scatter_reduce.two
+        and node.args[4:5] == ("sum",)
+        and is_openvino_greater_or_equal("2026.5", accept_dev=True)
+    ):
+        return False
+    return _fix_scatter_reduce(gm, node)
 
 
 # ── OpenVINO conversion extensions ──────────────────────────────────────────
