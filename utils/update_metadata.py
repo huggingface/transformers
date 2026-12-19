@@ -30,6 +30,8 @@ python utils/update_metadata.py --check-only
 
 import argparse
 import collections
+import inspect
+import json
 import os
 import re
 import tempfile
@@ -37,6 +39,7 @@ import tempfile
 import pandas as pd
 from datasets import Dataset
 from huggingface_hub import hf_hub_download, upload_folder
+from huggingface_hub.errors import EntryNotFoundError
 
 from transformers.models.auto.modeling_auto import MODEL_FOR_MULTIMODAL_LM_MAPPING_NAMES
 from transformers.utils import direct_transformers_import
@@ -45,9 +48,9 @@ from transformers.utils import direct_transformers_import
 CHECKER_CONFIG = {
     "name": "update_metadata",
     "label": "Model metadata",
-    # Approximate: imports the transformers module and inspects pipeline/auto mappings
+    # Approximate: imports the transformers module and inspects pipeline/auto/quantizer mappings
     # at runtime. Does not iterate over files matching these globs directly.
-    "cache_globs": ["src/transformers/models/**/*.py", "docs/**/*.md"],
+    "cache_globs": ["src/transformers/models/**/*.py", "src/transformers/quantizers/**/*.py", "docs/**/*.md"],
     "check_args": ["--check-only"],
     # No safe local "fix" mode: running without `--check-only` pushes to the
     # `huggingface/transformers-metadata` Hub dataset (requires an auth token).
@@ -245,6 +248,82 @@ def update_pipeline_and_auto_class_table(table: dict[str, tuple[str, str]]) -> d
     return table
 
 
+# Real model parameters that may appear in `serialized_names` so weight converters forward them
+# (e.g. `SinqHfQuantizer` lists `.bias` alongside `.W_q` and `.meta`), never quantization scales.
+NON_AUXILIARY_PARAM_NAMES = {"bias"}
+
+# Known alternative weight names that may appear after index 0 in `serialized_names`
+# (e.g. `CompressedTensorsHfQuantizer` lists both `weight` and `weight_packed` under `"weight"`).
+KNOWN_WEIGHT_NAMES = {"weight_packed"}
+
+
+def _get_static_quantized_element_size(quantizer_cls: type) -> float | None:
+    """Return constant `quantized_element_size` if it doesn't depend on instance/config state."""
+    prop = getattr(quantizer_cls, "quantized_element_size", None)
+    if isinstance(prop, property) and prop.fget is not None:
+        try:
+            prop = prop.fget(object.__new__(quantizer_cls))
+        except Exception:
+            return None
+    return float(prop) if isinstance(prop, (int, float)) else None
+
+
+def _split_weight_and_aux_names(serialized_names: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+    """
+    Split `serialized_names` (`{param: [primary_weight, *auxiliary_tensors]}`) into weight names
+    and auxiliary (scale / zero-point / metadata) names.
+
+    NOTE: to be updated after #50245 is merged, which contains role dicts instead of lists
+    """
+    weight_names: list[str] = []
+    aux_names: list[str] = []
+    for names in serialized_names.values():
+        if not names:
+            continue
+        primary = names[0].lstrip(".")
+        if primary not in weight_names:
+            weight_names.append(primary)
+        for aux in names[1:]:
+            clean = aux.lstrip(".")
+            if clean in NON_AUXILIARY_PARAM_NAMES or clean == primary:
+                continue
+            if clean in KNOWN_WEIGHT_NAMES:
+                if clean not in weight_names:
+                    weight_names.append(clean)
+            elif clean not in aux_names:
+                aux_names.append(clean)
+    return weight_names, aux_names
+
+
+def get_quantization_metadata() -> dict:
+    """
+    Build the quantization metadata dictionary exported to `huggingface/transformers-metadata`
+    (`quantization.json`), derived from `AUTO_QUANTIZER_MAPPING`.
+    """
+    quantizers_out: dict[str, dict] = {}
+    auto_quantizers = transformers_module.quantizers.auto.AUTO_QUANTIZER_MAPPING
+
+    for method, quantizer_cls in sorted(auto_quantizers.items()):
+        entry: dict = {}
+
+        element_size = _get_static_quantized_element_size(quantizer_cls)
+        if element_size is not None:
+            entry["quantized_element_size"] = element_size
+
+        raw_serialized_names = inspect.getattr_static(quantizer_cls, "serialized_names", None)
+        if isinstance(raw_serialized_names, dict) and raw_serialized_names:
+            weights, aux = _split_weight_and_aux_names(raw_serialized_names)
+            if weights:
+                entry["weight_names"] = weights
+            if aux:
+                entry["auxiliary_names"] = aux
+
+        if entry:
+            quantizers_out[method] = entry
+
+    return {"quantizers": quantizers_out}
+
+
 def update_metadata(token: str, commit_sha: str):
     """
     Update the metadata for the Transformers repo in `huggingface/transformers-metadata`.
@@ -295,6 +374,20 @@ def update_metadata(token: str, commit_sha: str):
     with open(hub_pipeline_tags_json, encoding="utf-8") as f:
         hub_pipeline_tags_json = f.read()
 
+    try:
+        hub_quantization_path = hf_hub_download(
+            repo_id="huggingface/transformers-metadata",
+            filename="quantization.json",
+            repo_type="dataset",
+            token=token,
+        )
+        with open(hub_quantization_path, encoding="utf-8") as f:
+            hub_quantization_json = f.read()
+    except EntryNotFoundError:
+        hub_quantization_json = None
+
+    quantization_json = json.dumps(get_quantization_metadata(), indent=2) + "\n"
+
     with tempfile.TemporaryDirectory() as tmp_dir:
         frameworks_dataset.to_json(os.path.join(tmp_dir, "frameworks.json"))
         tags_dataset.to_json(os.path.join(tmp_dir, "pipeline_tags.json"))
@@ -303,11 +396,14 @@ def update_metadata(token: str, commit_sha: str):
             frameworks_json = f.read()
         with open(os.path.join(tmp_dir, "pipeline_tags.json"), encoding="utf-8") as f:
             pipeline_tags_json = f.read()
+        with open(os.path.join(tmp_dir, "quantization.json"), "w", encoding="utf-8") as f:
+            f.write(quantization_json)
 
         frameworks_equal = hub_frameworks_json == frameworks_json
         hub_pipeline_tags_equal = hub_pipeline_tags_json == pipeline_tags_json
+        quantization_equal = hub_quantization_json == quantization_json
 
-        if frameworks_equal and hub_pipeline_tags_equal:
+        if frameworks_equal and hub_pipeline_tags_equal and quantization_equal:
             print("No updates on the Hub, not pushing the metadata files.")
             return
 
@@ -376,6 +472,29 @@ def check_multimodal_auto_class_assignment():
         )
 
 
+def check_quantization_metadata():
+    """
+    Validate that `get_quantization_metadata()` runs cleanly and produces well-formed metadata.
+    """
+    metadata = get_quantization_metadata()
+    quantizers = metadata.get("quantizers")
+    if not isinstance(quantizers, dict) or not quantizers:
+        raise ValueError("`get_quantization_metadata()` returned an empty `quantizers` mapping.")
+
+    for method, entry in quantizers.items():
+        if "quantized_element_size" in entry:
+            size = entry["quantized_element_size"]
+            if not isinstance(size, (int, float)) or size <= 0:
+                raise ValueError(f"Invalid `quantized_element_size` for `{method}`: {size!r}")
+        weights = set(entry.get("weight_names", []))
+        aux = set(entry.get("auxiliary_names", []))
+        overlap = weights & aux
+        if overlap:
+            raise ValueError(f"Quantizer `{method}` has names in both `weight_names` and `auxiliary_names`: {overlap}")
+
+    json.dumps(metadata)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--token", type=str, help="The token to use to push to the transformers-metadata dataset.")
@@ -386,5 +505,6 @@ if __name__ == "__main__":
     if args.check_only:
         check_pipeline_tags()
         check_multimodal_auto_class_assignment()
+        check_quantization_metadata()
     else:
         update_metadata(args.token, args.commit_sha)
