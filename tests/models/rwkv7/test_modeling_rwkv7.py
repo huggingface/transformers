@@ -27,9 +27,10 @@ import unittest
 from transformers import Rwkv7Config, is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -159,19 +160,18 @@ class Rwkv7ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixi
     def test_bc_cache_name_forward(self):
         pass
 
-    # Passing a cache into `generate` makes the prefill call `DynamicCache.get_seq_length()`, which a cache made only of
-    # linear-attention layers cannot answer (they do not track a length). Continuing from a cache through `forward` is
-    # covered by `test_prefill_in_pieces_matches_one_prefill` and `test_generate_matches_a_manual_cached_greedy_loop`.
-    @unittest.skip(
-        reason="generate() cannot take a linear-attention-only DynamicCache (no sequence length to slice by)."
-    )
-    def test_generate_continue_from_cache(self):
+    # Assisted generation rolls the main model's cache back after a rejected draft. A multi-token forward here keeps
+    # only the final WKV state, so there is no earlier state to roll back to.
+    @unittest.skip(reason="Assisted generation needs per-token recurrent states, which RWKV-7 does not record.")
+    def test_assisted_decoding_matches_greedy_search_0_random(self):
         pass
 
-    @unittest.skip(
-        reason="generate() cannot take a linear-attention-only DynamicCache (no sequence length to slice by)."
-    )
-    def test_generate_continue_from_inputs_embeds(self):
+    @unittest.skip(reason="Assisted generation needs per-token recurrent states, which RWKV-7 does not record.")
+    def test_assisted_decoding_matches_greedy_search_1_same(self):
+        pass
+
+    @unittest.skip(reason="Assisted generation needs per-token recurrent states, which RWKV-7 does not record.")
+    def test_assisted_decoding_sample(self):
         pass
 
     def test_reverse_loading_mapping(self, check_keys_were_modified=True, skip_base_model=True):
@@ -463,7 +463,7 @@ class Rwkv7ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixi
             torch.manual_seed(0)  # same weights for every build
             model = _sharpened(Rwkv7ForCausalLM(config)).to(torch_device).train()
             if checkpointing:
-                model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+                model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": reentrant})
             model(input_ids=input_ids, labels=input_ids).loss.backward()
             return {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
 

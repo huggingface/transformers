@@ -81,10 +81,11 @@ def token_shift(hidden_states, cache, layer_idx, state_idx, cu_seqlens=None):
     """Previous token's hidden state (zero at sequence start), carried as a width-1 conv state."""
     seq_len = hidden_states.shape[1]
     hidden_states = hidden_states.transpose(1, 2)
-    if cache is None or not cache.has_previous_state(layer_idx, state_idx):
-        hidden_states = F.pad(hidden_states, (1, 0))
+    is_sequence_start = cache is None or not cache.has_previous_state(layer_idx, state_idx)
     if cache is not None:
         hidden_states = cache.update_conv_state(hidden_states, layer_idx, state_idx, conv_kernel_size=1)
+    if is_sequence_start:
+        hidden_states = F.pad(hidden_states, (1, 0))
     shifted = hidden_states[..., -seq_len - 1 : -1].transpose(1, 2)
     if cu_seqlens is not None:
         # packed sequences: each one starts from a zero shift, not from the previous sequence's last token
@@ -227,7 +228,6 @@ class Rwkv7PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     _no_split_modules = ["Rwkv7DecoderLayer"]
     supports_gradient_checkpointing = True
-    _is_stateful = True
     _can_record_outputs = {"hidden_states": Rwkv7DecoderLayer}
 
     @torch.no_grad()

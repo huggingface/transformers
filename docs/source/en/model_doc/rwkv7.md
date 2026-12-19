@@ -93,10 +93,9 @@ next_token = out.logits[:, -1:].argmax(-1)
 next_out = model(input_ids=next_token, cache=out.cache, use_cache=True)
 ```
 
-Continue from a cache through `forward`, as above. `generate` cannot currently be handed an existing cache:
-its prefill asks the cache for the number of tokens already seen, which linear-attention layers do not track.
-A recurrent state cannot be rolled back to an earlier position either, so assisted generation is not
-available for this model.
+`generate` takes an existing cache too: pass the whole prompt as `input_ids` and the tokens the cache has
+already seen are skipped. Assisted generation is not available for this model: a rejected draft has to be
+rolled back, and a multi-token forward keeps only the final recurrent state.
 
 ### Padded batches
 
