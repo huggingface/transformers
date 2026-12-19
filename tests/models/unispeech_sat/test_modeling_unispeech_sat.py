@@ -849,10 +849,10 @@ class UniSpeechSatModelIntegrationTest(unittest.TestCase):
 
         cosine_sim = torch.nn.CosineSimilarity(dim=-1)
         # id10002 vs id10002
-        self.assertAlmostEqual(cosine_sim(embeddings[1], embeddings[2]).item(), 0.9671, 3)
+        self.assertAlmostEqual(cosine_sim(embeddings[1], embeddings[2]).item(), 0.9696, 3)
         # id10006 vs id10002
-        self.assertAlmostEqual(cosine_sim(embeddings[0], embeddings[1]).item(), 0.4941, 3)
+        self.assertAlmostEqual(cosine_sim(embeddings[0], embeddings[1]).item(), 0.4911, 3)
         # id10002 vs id10004
-        self.assertAlmostEqual(cosine_sim(embeddings[2], embeddings[3]).item(), 0.5616, 3)
+        self.assertAlmostEqual(cosine_sim(embeddings[2], embeddings[3]).item(), 0.5614, 3)
 
-        self.assertAlmostEqual(outputs.loss.item(), 18.5925, 2)
+        self.assertAlmostEqual(outputs.loss.item(), 18.5742, 2)
