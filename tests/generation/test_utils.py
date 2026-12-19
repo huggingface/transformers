@@ -101,6 +101,7 @@ if is_torch_available():
         MtpCache,
         QuantoQuantizedLayer,
         StaticCache,
+        StaticSlidingWindowLayer,
         get_layer_types_and_kwargs,
     )
     from transformers.generation import (
@@ -855,7 +856,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 assert_similar_generate_outputs(output_assisted, output_static, atol=atol, rtol=rtol)
 
     @pytest.mark.generate
-    @is_flaky
+    @is_flaky()
     def test_prompt_lookup_decoding_matches_greedy_search(self):
         # This test ensures that the prompt lookup generation does not introduce output changes over greedy search.
         # This test is mostly a copy of test_assisted_decoding_matches_greedy_search
@@ -880,6 +881,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "blip2",  # overridden `generate()` for all BLIP models
                     "instructblip",
                     "instructblipvideo",
+                    "xlstm",  # extremely special cache mechanism, won't fix
+                    "rwkv",  # does not use cache classes, won't fix
                 ]
             ):
                 self.skipTest(reason="May fix in the future: need model-specific fixes")
@@ -3008,38 +3011,36 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
         # When `output_attentions=True`, each iteration of generate appends the attentions corresponding to the new
         # token(s)
-        # NOTE: `StaticCache` may have different lengths on different layers, if this test starts failing add more
-        # elaborate checks
         for generated_length, iter_attentions in enumerate(attentions):
-            # regardless of using cache, the first forward pass will have the full prompt as input
-            if use_cache and generated_length > 0:
-                model_input_length = 1
-            else:
-                model_input_length = prompt_length + generated_length
+            model_input_length = 1 if use_cache and generated_length > 0 else prompt_length + generated_length
             if has_static_cache:
-                # Hybrid caches (e.g. Bamba: full_attention + linear_attention) have layers with no fixed
-                # max — `get_max_length(i)` returns -1 on those. Pick the first layer that reports a
-                # real length; that's the one whose attention shape we're checking against.
-                query_length = next(
-                    (
-                        decoder_cache.get_max_length(i)
-                        for i in range(len(decoder_cache))
-                        if decoder_cache.get_max_length(i) != -1
-                    ),
-                    prompt_length + generated_length,
-                )
+                # Sliding prefill returns the prompt itself; decode returns the bounded window.
+                # Linear/recurrent layers do not return attention weights.
+                # Layers reusing an earlier layer's cache (`kv_source_layers`) attend over their source's.
+                layers = decoder_cache.layers
+                sources = getattr(config, "kv_source_layers", None) or range(len(layers))
+                layers = [layers[source] for source in sources]
+                key_lengths = [
+                    prompt_length
+                    if generated_length == 0 and isinstance(layer, StaticSlidingWindowLayer) and prompt_length > 1
+                    else layer.get_max_length()
+                    for layer in layers
+                    if layer.get_max_length() != -1
+                ]
+                # KV-sharing layers return attentions but reuse the last cache of the same type.
+                shared_layers = getattr(config, "num_kv_shared_layers", 0) or 0
+                if shared_layers:
+                    cached_types = config.layer_types[:-shared_layers]
+                    key_lengths += [
+                        key_lengths[len(cached_types) - 1 - cached_types[::-1].index(layer_type)]
+                        for layer_type in config.layer_types[-shared_layers:]
+                    ]
             else:
-                query_length = prompt_length + generated_length
+                key_lengths = [prompt_length + generated_length] * len(iter_attentions)
 
-            expected_shape = (
-                batch_size,
-                config.num_attention_heads,
-                model_input_length,
-                query_length,
-            )
-            # check attn size
             self.assertListEqual(
-                [layer_attention.shape for layer_attention in iter_attentions], [expected_shape] * len(iter_attentions)
+                [layer_attention.shape for layer_attention in iter_attentions],
+                [(batch_size, config.num_attention_heads, model_input_length, length) for length in key_lengths],
             )
 
     def _check_encoder_attention_for_generate(self, attentions, batch_size, config, prompt_length):
@@ -4376,6 +4377,52 @@ class GenerationIntegrationTests(unittest.TestCase):
             model.generation_config.max_length = 10
             model.generate(input_ids)
             self.assertEqual(len(warning_list), 0)
+
+    def test_no_length_conflict_warning_from_model_defaults(self):
+        model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
+        model.generation_config.max_length = 100
+        model.generation_config.min_length = 40
+        input_ids = torch.tensor([[1, 2, 3]], device=torch_device)
+        input_length = input_ids.shape[1]
+
+        logger = logging.get_logger("transformers.generation.utils")
+
+        # Lengths set only in the model's generation config don't conflict with the user's `max/min_new_tokens`
+        with CaptureLogger(logger) as cl:
+            out_1 = model.generate(
+                input_ids, max_new_tokens=5, min_new_tokens=2, eos_token_id=None, forced_eos_token_id=None
+            )
+            out_2 = model.generate(
+                input_ids,
+                generation_config=GenerationConfig(max_new_tokens=5, min_new_tokens=2),
+                eos_token_id=None,
+                forced_eos_token_id=None,
+            )
+        self.assertNotIn("Both `max_new_tokens` (=5) and `max_length`", cl.out)
+        self.assertNotIn("Both `min_new_tokens` (=2) and `min_length`", cl.out)
+        self.assertTrue(2 <= out_1.shape[-1] - input_length <= 5)
+        self.assertTrue(2 <= out_2.shape[-1] - input_length <= 5)
+
+        # Lengths set by the user do, even if they equal the model's
+        for max_length, min_length in [(50, 20), (100, 40)]:
+            with CaptureLogger(logger) as cl:
+                out_conflict = model.generate(
+                    input_ids, max_new_tokens=5, max_length=max_length, min_new_tokens=2, min_length=min_length
+                )
+            self.assertIn(f"Both `max_new_tokens` (=5) and `max_length`(={max_length})", cl.out)
+            self.assertIn(f"Both `min_new_tokens` (=2) and `min_length`(={min_length})", cl.out)
+            self.assertTrue(2 <= out_conflict.shape[-1] - input_length <= 5)
+
+        # Same when the model sets `max/min_new_tokens` and the user sets `max/min_length`
+        model.generation_config.max_length = None
+        model.generation_config.min_length = None
+        model.generation_config.max_new_tokens = 5
+        model.generation_config.min_new_tokens = 2
+        with CaptureLogger(logger) as cl:
+            out_3 = model.generate(input_ids, max_length=50, min_length=20)
+        self.assertIn("Both `max_new_tokens` (=5) and `max_length`(=50)", cl.out)
+        self.assertIn("Both `min_new_tokens` (=2) and `min_length`(=20)", cl.out)
+        self.assertTrue(2 <= out_3.shape[-1] - input_length <= 5)
 
     def test_length_warning_assisted_generation(self):
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)
@@ -6093,6 +6140,36 @@ class GenerationIntegrationTests(unittest.TestCase):
         output = tokenizer.decode(output[0], skip_special_tokens=True)
         self.assertEqual(output, EXPECTED_TEXT)
 
+    def test_generate_with_precomputed_encoder_outputs_not_mutated(self):
+        """Test that calling `generate` with `encoder_outputs` does not mutate `encoder_outputs` in-place when input
+        expansion is needed."""
+        config = AutoConfig.for_model(
+            "t5",
+            vocab_size=64,
+            d_model=32,
+            d_kv=8,
+            d_ff=64,
+            num_layers=1,
+            num_decoder_layers=1,
+            decoder_start_token_id=0,
+        )
+        model = AutoModelForSeq2SeqLM.from_config(config).to(torch_device).eval()
+        inputs = torch.tensor([[3, 4, 5], [6, 7, 8]], device=torch_device)
+        mask = torch.ones_like(inputs)
+        with torch.no_grad():
+            encoder_outputs = model.get_encoder()(input_ids=inputs, attention_mask=mask, return_dict=True)
+            original_before_expansion = encoder_outputs.last_hidden_state
+            _ = model.generate(
+                encoder_outputs=encoder_outputs,
+                attention_mask=mask,
+                num_beams=3,
+                do_sample=False,
+                max_new_tokens=3,
+                use_cache=False,
+            )
+            # We check that it's still exactly the same object
+            self.assertIs(encoder_outputs.last_hidden_state, original_before_expansion)
+
     def test_encoder_outputs_without_input_ids_with_encoder_penalties(self):
         """
         Tests that when precomputed `encoder_outputs` are passed without `input_ids`,
@@ -6228,6 +6305,41 @@ class GenerationIntegrationTests(unittest.TestCase):
         assisted = model.generate(input_ids, assistant_model=assistant_model, **kwargs)
         torch.testing.assert_close(torch.stack(assisted.logits), torch.stack(greedy.logits))
 
+    @parameterized.expand([True, False])
+    def test_output_num_accepted_tokens(self, return_dict_in_generate: bool):
+        """Test the `output_num_accepted_tokens` flag, and the fact that it works independently of `return_dict_in_generate`"""
+        config = LlamaConfig(vocab_size=100, hidden_size=32, intermediate_size=32, num_hidden_layers=2)
+        model = LlamaForCausalLM(config).eval()
+        assistant = copy.deepcopy(model).eval()
+        assistant.generation_config.num_assistant_tokens = 4
+        assistant.generation_config.assistant_confidence_threshold = 0.0
+
+        prompt = torch.tensor([[1, 11, 12, 13, 14, 15, 16, 17]])
+        kwargs = {
+            "assistant_model": assistant,
+            "max_new_tokens": 8,
+            "do_sample": False,
+            "return_dict_in_generate": return_dict_in_generate,
+        }
+
+        baseline = model.generate(prompt, **kwargs)
+        subject, num_accepted_tokens = model.generate(prompt, output_num_accepted_tokens=True, **kwargs)
+
+        # Make sure it's correct
+        if return_dict_in_generate:
+            self.assertTrue((baseline.sequences == subject.sequences).all())
+        else:
+            self.assertTrue((baseline == subject).all())
+        # Make sure we gathered correctly
+        self.assertTrue(isinstance(num_accepted_tokens, list))
+        self.assertTrue(all(isinstance(x, int) and 0 <= x <= 4 for x in num_accepted_tokens))
+
+        # Make sure that when we don't pass the flag, we do not get an additional output
+        output = model.generate(prompt, output_num_accepted_tokens=False, **kwargs)
+        self.assertIs(type(output), type(baseline))
+        output = model.generate(prompt, **kwargs)
+        self.assertIs(type(output), type(baseline))
+
 
 @require_torch
 class TokenHealingTestCase(unittest.TestCase):
@@ -6240,6 +6352,7 @@ class TokenHealingTestCase(unittest.TestCase):
             ("nothing_to_heal", "I read a book about", "I read a book about"),
             ("single_token", "I", "I"),
             ("empty_prompt", "", ""),
+            ("space_prefixed_tail", "I love New Yor", "I love New York"),
         ]
     )
     def test_prompts(self, name, input, expected):

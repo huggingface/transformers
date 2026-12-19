@@ -16,6 +16,8 @@ Shared types, constants, and utilities for the serving layer.
 """
 
 import asyncio
+import collections
+import contextvars
 import copy
 import enum
 import gc
@@ -24,6 +26,7 @@ import json
 import multiprocessing
 import os
 import queue
+import secrets
 import signal
 import threading
 import time
@@ -45,7 +48,7 @@ from transformers.utils.import_utils import is_serve_available
 
 if is_serve_available():
     from starlette.datastructures import Headers, MutableHeaders
-    from starlette.responses import StreamingResponse
+    from starlette.responses import JSONResponse, StreamingResponse
 
 
 if TYPE_CHECKING:
@@ -225,8 +228,8 @@ X_REQUEST_ID = "x-request-id"
 
 class RequestIdMiddleware:
     """
-    Gets or sets the request ID in the header. A plain ASGI middleware: `@app.middleware("http")` would pass every
-    chunk of a streamed response through an extra task.
+    Gets or sets the request ID in the header, and records the request's endpoint (see `request_endpoint`). A plain
+    ASGI middleware: `@app.middleware("http")` would pass every chunk of a streamed response through an extra task.
     """
 
     def __init__(self, app):
@@ -237,6 +240,7 @@ class RequestIdMiddleware:
             return await self.app(scope, receive, send)
         request_id = Headers(scope=scope).get(X_REQUEST_ID) or str(uuid.uuid4())
         scope.setdefault("state", {})["request_id"] = request_id
+        request_endpoint.set(scope["path"])
 
         async def send_with_request_id(message) -> None:
             if message["type"] == "http.response.start":
@@ -244,6 +248,26 @@ class RequestIdMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_request_id)
+
+
+class ApiKeyMiddleware:
+    """
+    Answers 401 to a request that doesn't send `Authorization: Bearer <api_key>`, except `/health` and CORS preflights.
+    A plain ASGI middleware, like `RequestIdMiddleware`.
+    """
+
+    def __init__(self, app, api_key: str):
+        self.app = app
+        self.api_key = api_key.encode()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope["method"] == "OPTIONS" or scope["path"] == "/health":
+            return await self.app(scope, receive, send)
+        scheme, _, key = Headers(scope=scope).get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not secrets.compare_digest(key.encode(), self.api_key):
+            response = JSONResponse({"error": "Invalid or missing API key."}, status_code=401)
+            return await response(scope, receive, send)
+        await self.app(scope, receive, send)
 
 
 class CancelOnDisconnect:
@@ -303,6 +327,90 @@ if is_serve_available():
             await self.stream_response(send)
             if self.background is not None:
                 await self.background()
+
+
+# Usage data
+# The path of the request being handled, e.g. "/v1/chat/completions": what `ModelUsage` counts the requests by
+request_endpoint: contextvars.ContextVar[str] = contextvars.ContextVar("request_endpoint", default="other")
+
+
+class ModelUsage:
+    """Reports a model from its process, for as long as it runs: the "model" event once it is ready (its architecture
+    and how it runs, never its id, its path or a custom model's name), then a "heartbeat" event every 10 minutes, with
+    the number of requests the model received from each endpoint in that interval (see `count_request`) and the
+    interval's length. There is no event when the process stops, however it stops: the time between the first and
+    the last event is how long the model was served. `attention` is the attention implementation the server was asked
+    for, if any.
+    """
+
+    def __init__(self, attention: str | None):
+        self.attention = attention
+        self.requests = collections.Counter()
+
+    def count_request(self, endpoint: str) -> None:
+        """Counts a request under its endpoint's name: "/v1/chat/completions" as `chat_completions`."""
+        self.requests[endpoint.removeprefix("/v1/").replace("/", "_")] += 1
+
+    def send(self, event: str, **data) -> None:
+        """Sends anonymous usage data to the Hub, from a background thread, unless `HF_HUB_DISABLE_TELEMETRY=1`
+        or offline mode. `http_user_agent` adds the transformers, Python and torch versions."""
+        from huggingface_hub.utils import send_telemetry
+
+        from transformers import __version__
+        from transformers.utils.hub import http_user_agent
+
+        try:
+            send_telemetry(
+                f"transformers/serve/{event}",
+                library_name="transformers",
+                library_version=__version__,
+                user_agent=http_user_agent({key: value for key, value in data.items() if value is not None}),
+            )
+        except Exception as error:  # one event lost must not end the reporting: the next ones are still sent
+            logger.debug(f"Could not send the usage data of the {event} event: {error}")
+
+    def describe(self, model: "PreTrainedModel") -> dict:
+        """How the model runs: its dtype, its quantization and its devices."""
+        import torch
+
+        # The device's backend, e.g. `torch.cuda`: not all count their devices, and only some name them
+        backend = getattr(torch, model.device.type, None)
+        device_count = getattr(backend, "device_count", None)
+        get_device_name = getattr(backend, "get_device_name", None)
+        quantizer = getattr(model, "hf_quantizer", None)
+        quantization = None if quantizer is None else quantizer.quantization_config.quant_method
+        return {
+            "dtype": str(model.dtype).removeprefix("torch."),
+            "quantization": getattr(quantization, "value", quantization),
+            "device_type": model.device.type,
+            "device_count": None if device_count is None else device_count(),
+            "device_name": None if get_device_name is None else get_device_name(0),
+        }
+
+    def report(self, model: "PreTrainedModel", continuous_batching: bool, api_servers: int) -> None:
+        # Only the library's own classes: a custom model's name can say whose it is
+        is_library_model = type(model).__module__.startswith("transformers.")
+        model_architecture = type(model).__name__ if is_library_model else "other"
+        try:
+            description = self.describe(model)
+        except Exception as error:  # e.g. a backend that can't name its device: the model is reported without these
+            logger.debug(f"Could not describe the model for the usage data: {error}")
+            description = {}
+        self.send(
+            "model",
+            model_architecture=model_architecture,
+            attention=self.attention,
+            continuous_batching=continuous_batching,
+            api_servers=api_servers,
+            **description,
+        )
+        interval_seconds = 600
+        while True:
+            time.sleep(interval_seconds)
+            requests, self.requests = self.requests, collections.Counter()
+            self.send(
+                "heartbeat", model_architecture=model_architecture, interval_seconds=interval_seconds, **requests
+            )
 
 
 # Errors
@@ -1413,6 +1521,9 @@ class BaseHandler:
 
         for message in messages:
             parsed = {"role": message["role"], "content": []}
+            for field in _REASONING_FIELDS:
+                if message.get(field) is not None:
+                    parsed[field] = message[field]
 
             # Parse function.arguments back to a dict — chat templates iterate it as a mapping.
             if message.get("tool_calls"):

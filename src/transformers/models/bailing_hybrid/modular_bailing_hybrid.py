@@ -46,7 +46,6 @@ from ...models.llama.modeling_llama import LlamaRMSNorm, eager_attention_forward
 from ...models.qwen3_next.modeling_qwen3_next import (
     Qwen3NextModel,
     Qwen3NextPreTrainedModel,
-    apply_mask_to_padding_states,
 )
 from ...models.step3p7.modeling_step3p7 import Step3p7Experts, Step3p7MLP
 from ...processing_utils import Unpack
@@ -54,7 +53,7 @@ from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.output_capturing import OutputRecorder
 from ..llama.modeling_llama import LlamaRotaryEmbedding
-from ..mamba.modeling_mamba import causal_conv1d_forward
+from ..mamba.modeling_mamba import apply_mask_to_padding_states, causal_conv1d_forward
 
 
 @auto_docstring(checkpoint="inclusionAI/Ling-3.0-Flash")

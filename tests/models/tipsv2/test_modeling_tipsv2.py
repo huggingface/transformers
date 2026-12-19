@@ -41,6 +41,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -123,7 +124,7 @@ class Tipsv2VisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Tipsv2VisionModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Tipsv2VisionModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     """
     TIPSv2VisionModel is a DINOv2-with-registers vision tower. It does not use token input ids, token embeddings, or
     text attention masks.
@@ -362,7 +363,7 @@ class Tipsv2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Tipsv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Tipsv2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = Tipsv2ModelTester
 
     all_model_classes = (Tipsv2Model,) if is_torch_available() else ()
@@ -468,6 +469,7 @@ class Tipsv2ModelIntegrationTest(unittest.TestCase):
                 ("cuda", None): [0.03267, 0.02216, 0.00546, 0.01890, -0.05426],
                 ("cpu", None): [0.03267, 0.02216, 0.00546, 0.01890, -0.05426],
                 ("xpu", None): [0.03267, 0.02216, 0.00546, 0.01890, -0.05426],
+                ("tpu", None): [0.03267, 0.02216, 0.00546, 0.01890, -0.05426],
             }
         )
         expected_image_embeds = torch.tensor(EXPECTED_IMAGE_EMBEDS.get_expectation(), device=torch_device)
@@ -478,6 +480,7 @@ class Tipsv2ModelIntegrationTest(unittest.TestCase):
                 ("cuda", None): [0.25287, -0.01092, -0.57542, 0.09660, -0.04010],
                 ("cpu", None): [0.25287, -0.01092, -0.57542, 0.09660, -0.04010],
                 ("xpu", None): [0.25287, -0.01092, -0.57542, 0.09660, -0.04010],
+                ("tpu", None): [0.25287, -0.01092, -0.57542, 0.09660, -0.04010],
             }
         )
         expected_patch_tokens = torch.tensor(EXPECTED_PATCH_TOKENS.get_expectation(), device=torch_device)
@@ -488,6 +491,7 @@ class Tipsv2ModelIntegrationTest(unittest.TestCase):
                 ("cuda", None): [0.69319, 0.03710, 0.01194, 0.02136, -0.04281],
                 ("cpu", None): [0.69319, 0.03710, 0.01194, 0.02136, -0.04281],
                 ("xpu", None): [0.69319, 0.03710, 0.01194, 0.02136, -0.04281],
+                ("tpu", None): [0.69319, 0.03710, 0.01194, 0.02136, -0.04281],
             }
         )
         expected_text_embeds = torch.tensor(EXPECTED_TEXT_EMBEDS.get_expectation(), device=torch_device)
@@ -498,6 +502,7 @@ class Tipsv2ModelIntegrationTest(unittest.TestCase):
                 ("cuda", None): [31.12190, 26.99341, 20.26748, 17.55544],
                 ("cpu", None): [31.12190, 26.99341, 20.26748, 17.55544],
                 ("xpu", None): [31.12190, 26.99341, 20.26748, 17.55544],
+                ("tpu", None): [31.12190, 26.99341, 20.26748, 17.55544],
             }
         )
         expected_logits_per_image = torch.tensor(EXPECTED_LOGITS_PER_IMAGE.get_expectation(), device=torch_device)
@@ -508,6 +513,7 @@ class Tipsv2ModelIntegrationTest(unittest.TestCase):
                 ("cuda", None): [31.12190, 26.99341, 20.26748, 17.55544],
                 ("cpu", None): [31.12190, 26.99341, 20.26748, 17.55544],
                 ("xpu", None): [31.12190, 26.99341, 20.26748, 17.55544],
+                ("tpu", None): [31.12190, 26.99341, 20.26748, 17.55544],
             }
         )
         expected_logits_per_text = torch.tensor(EXPECTED_LOGITS_PER_TEXT.get_expectation(), device=torch_device)
@@ -518,6 +524,7 @@ class Tipsv2ModelIntegrationTest(unittest.TestCase):
                 ("cuda", None): [0.22055, 0.14960, 0.03689, 0.12756, -0.36632],
                 ("cpu", None): [0.22055, 0.14960, 0.03689, 0.12756, -0.36632],
                 ("xpu", None): [0.22055, 0.14960, 0.03689, 0.12756, -0.36632],
+                ("tpu", None): [0.22055, 0.14960, 0.03689, 0.12756, -0.36632],
             }
         )
         expected_vision_pooler_output = torch.tensor(
@@ -532,6 +539,7 @@ class Tipsv2ModelIntegrationTest(unittest.TestCase):
                 ("cuda", None): [12.07207, 0.64612, 0.20788, 0.37204, -0.74551],
                 ("cpu", None): [12.07207, 0.64612, 0.20788, 0.37204, -0.74551],
                 ("xpu", None): [12.07207, 0.64612, 0.20788, 0.37204, -0.74551],
+                ("tpu", None): [12.07207, 0.64612, 0.20788, 0.37204, -0.74551],
             }
         )
         expected_text_pooler_output = torch.tensor(EXPECTED_TEXT_POOLER_OUTPUT.get_expectation(), device=torch_device)

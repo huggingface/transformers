@@ -30,6 +30,7 @@ from transformers.testing_utils import (
     require_torch,
     require_torch_accelerator,
     require_torch_large_accelerator,
+    skip_tpu,
     slow,
     torch_device,
 )
@@ -42,6 +43,7 @@ from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -144,7 +146,7 @@ class Cohere2VisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Cohere2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Cohere2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = Cohere2VisionText2TextModelTester
 
     all_model_classes = (
@@ -213,6 +215,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     def test_model_integration_forward(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
         model = self.get_model(dummy=False)
@@ -259,6 +262,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     @require_deterministic_for_xpu
     def test_model_integration_generate_text_only(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
@@ -293,6 +297,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     @require_deterministic_for_xpu
     def test_model_integration_generate_chat_template(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
@@ -333,6 +338,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @slow
     @require_torch_accelerator
+    @skip_tpu("checkpoint is too big for the runner")
     def test_model_integration_batched_generate(self):
         processor = AutoProcessor.from_pretrained(self.model_checkpoint)
         model = self.get_model(dummy=False)

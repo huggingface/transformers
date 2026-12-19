@@ -36,6 +36,7 @@ from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -410,7 +411,7 @@ class LwDetrModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class LwDetrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class LwDetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = LwDetrModelTester
 
     all_model_classes = (LwDetrModel, LwDetrForObjectDetection) if is_torch_available() else ()
@@ -670,6 +671,7 @@ class LwDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [-7.7648, -4.1330, -2.9003, -4.0559, -2.9635],
                 ("cuda", (8, 6)): [-7.7693, -4.1270, -2.9018, -4.0605, -2.9575],
                 ("xpu", (3, 0)): [-7.7693, -4.1270, -2.9018, -4.0605, -2.9575],
+                ("tpu", None): [-7.7693, -4.1270, -2.9018, -4.0605, -2.9575],
             }
         )
         expected_logits = torch.tensor(expectations.get_expectation()).to(torch_device)
@@ -683,6 +685,7 @@ class LwDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [0.1694, 0.1979, 0.2121, 0.0912, 0.2537],
                 ("cuda", (8, 6)): [0.1694, 0.1979, 0.2121, 0.0912, 0.2537],
                 ("xpu", (3, 0)): [0.1694, 0.1979, 0.2121, 0.0912, 0.2537],
+                ("tpu", None): [0.1694, 0.1979, 0.2121, 0.0912, 0.2537],
             }
         )
         expected_boxes = torch.tensor(expectations.get_expectation()).to(torch_device)
@@ -698,6 +701,7 @@ class LwDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [0.8684, 0.7492, 0.7146, 0.4362],
                 ("cuda", (8, 6)): [0.8676, 0.7527, 0.7177, 0.4391],
                 ("xpu", (3, 0)): [0.8676, 0.7527, 0.7177, 0.4391],
+                ("tpu", None): [0.8676, 0.7527, 0.7177, 0.4391],
             }
         )
         expected_scores = torch.tensor(expectations.get_expectation()).to(torch_device)
@@ -719,6 +723,12 @@ class LwDetrModelIntegrationTest(unittest.TestCase):
                     [334.2945, 76.9876, 371.2914, 189.8221],
                 ],
                 ("xpu", (3, 0)): [
+                    [4.8948, 56.5549, 319.8077, 474.7937],
+                    [40.5620, 73.1059, 176.2996, 116.8567],
+                    [340.3327, 25.1026, 640.3193, 368.6754],
+                    [334.2945, 76.9876, 371.2914, 189.8221],
+                ],
+                ("tpu", None): [
                     [4.8948, 56.5549, 319.8077, 474.7937],
                     [40.5620, 73.1059, 176.2996, 116.8567],
                     [340.3327, 25.1026, 640.3193, 368.6754],
@@ -754,6 +764,7 @@ class LwDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [-11.9394, -4.3419, -4.4172, -5.0299, -6.9282],
                 ("cuda", (8, 6)): [-11.9292, -4.3307, -4.4075, -5.0207, -6.9211],
                 ("xpu", (3, 0)): [-11.9292, -4.3307, -4.4075, -5.0207, -6.9211],
+                ("tpu", None): [-11.9292, -4.3307, -4.4075, -5.0207, -6.9211],
             }
         )
 
@@ -768,6 +779,7 @@ class LwDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [0.7689, 0.4107, 0.4617, 0.7244, 0.2526],
                 ("cuda", (8, 6)): [0.7688, 0.4106, 0.4618, 0.7245, 0.2526],
                 ("xpu", (3, 0)): [0.7688, 0.4106, 0.4618, 0.7245, 0.2526],
+                ("tpu", None): [0.7688, 0.4106, 0.4618, 0.7245, 0.2526],
             }
         )
         expected_boxes = torch.tensor(expectations.get_expectation()).to(torch_device)
@@ -783,6 +795,7 @@ class LwDetrModelIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 0)): [0.9746, 0.9717, 0.9344, 0.8182],
                 ("cuda", (8, 6)): [0.9745, 0.9715, 0.9339, 0.8163],
                 ("xpu", (3, 0)): [0.9745, 0.9715, 0.9339, 0.8163],
+                ("tpu", None): [0.9745, 0.9715, 0.9339, 0.8163],
             }
         )
         expected_scores = torch.tensor(expectations.get_expectation()).to(torch_device)
@@ -804,6 +817,12 @@ class LwDetrModelIntegrationTest(unittest.TestCase):
                     [333.9890, 77.1453, 370.4069, 186.1300],
                 ],
                 ("xpu", (3, 0)): [
+                    [7.4487, 54.2931, 315.8945, 474.8726],
+                    [344.2597, 23.2305, 639.8082, 370.9894],
+                    [40.4780, 73.3095, 175.6083, 116.9673],
+                    [333.9890, 77.1453, 370.4069, 186.1300],
+                ],
+                ("tpu", None): [
                     [7.4487, 54.2931, 315.8945, 474.8726],
                     [344.2597, 23.2305, 639.8082, 370.9894],
                     [40.4780, 73.3095, 175.6083, 116.9673],

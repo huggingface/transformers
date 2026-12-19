@@ -35,6 +35,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -145,7 +146,7 @@ class Olmo2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Olmo2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Olmo2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = Olmo2ModelTester
 
     all_model_classes = (Olmo2Model, Olmo2ForCausalLM, Olmo2ForSequenceClassification) if is_torch_available() else ()
@@ -194,6 +195,7 @@ class Olmo2IntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", 8): [[-5.6700, -6.5557, -3.2169, -2.7544, -5.5327, -4.4429, -4.9299, -4.6706]],
+                ("tpu", None): [[-5.5407, -6.5764, -3.2880, -2.7859, -5.5629, -4.4861, -4.9081, -4.6648]],
             }
         )
         EXPECTED_MEAN = torch.tensor(expectations.get_expectation(), device=torch_device)
@@ -203,6 +205,7 @@ class Olmo2IntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", 8): [2.65625, -5.25, -4.9375, -4.53125, -6.5, -3.828125, -4.15625, -4.1875, -7.0625, -4.71875, -3.609375, -3.09375, -4.59375, -2.640625, -5.25, 0.39453125, 1.3828125, 1.2265625, 1.0078125, 0.57421875, 0.330078125, -0.287109375, -0.3671875, 0.1943359375, -0.0732421875, -6.6875, -4.75, -6.4375, -0.625, -2.625],
+                ("tpu", None): [2.5000000000, -5.2500000000, -4.6875000000, -4.3750000000, -6.3125000000, -3.7187500000, -4.1562500000, -4.0937500000, -7.2187500000, -4.6250000000, -3.6250000000, -3.3125000000, -4.5937500000, -2.7656250000, -5.2812500000, 0.4980468750, 1.6015625000, 1.4296875000, 1.1796875000, 0.7578125000, 0.5390625000, -0.0810546875, -0.2070312500, 0.3574218750, 0.1108398438, -6.5937500000, -4.8125000000, -6.2812500000, -0.6796875000, -2.5625000000],
             }
         )  # fmt: skip
         EXPECTED_SLICE = torch.tensor(expectations.get_expectation(), device=torch_device)
@@ -217,6 +220,7 @@ class Olmo2IntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", 8): [[-13.0518, -13.8897, -11.7999, -11.3222, -12.3441, -12.3884, -15.4874, -12.7365]],
+                ("tpu", None): [[-13.0518, -13.8897, -11.7999, -11.3222, -12.3441, -12.3884, -15.4874, -12.7365]],
             }
         )
         EXPECTED_MEAN = torch.tensor(expectations.get_expectation(), device=torch_device)
@@ -225,6 +229,7 @@ class Olmo2IntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", 8): [-5.5, -14.4375, -13.8125, -14.875, -14.125, -13.4375, -13.8125, -12.25, -9.5, -12.9375, -11.6875, -6.09375, -12.1875, -6.5, -11.3125, -7.34375, -6.5625, -6.71875, -7.375, -7.96875, -8.0625, -8.1875, -8.75, -8.75, -8.875, -9.9375, -8.1875, -12.875, -7.84375, -11.625],
+                ("tpu", None): [-5.50000, -14.31250, -13.62500, -14.75000, -14.00000, -13.31250, -13.75000, -12.12500, -9.37500, -12.75000, -11.50000, -6.03125, -12.12500, -6.46875, -11.25000, -7.21875, -6.50000, -6.65625, -7.28125, -7.90625, -8.00000, -8.12500, -8.68750, -8.68750, -8.81250, -9.87500, -8.12500, -12.68750, -7.75000, -11.50000],
             }
         )  # fmt: skip
         EXPECTED_SLICE = torch.tensor(expectations.get_expectation(), device=torch_device)

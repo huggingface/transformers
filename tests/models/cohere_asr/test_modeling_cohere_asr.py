@@ -26,6 +26,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import GenerationTesterMixin, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -152,7 +153,7 @@ class CohereAsrModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = CohereAsrModelTester
 
     all_model_classes = (CohereAsrModel, CohereAsrForConditionalGeneration) if is_torch_available() else ()
@@ -375,6 +376,9 @@ class CohereAsrIntegrationTest(unittest.TestCase):
                 ("cuda", None): [
                     " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees."
                 ],
+                ("tpu", None): [
+                    " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees."
+                ],
             }
         ).get_expectation()
         self.assertEqual(text, EXPECTED_OUTPUT)
@@ -413,6 +417,9 @@ class CohereAsrIntegrationTest(unittest.TestCase):
                 ("cuda", None): [
                     " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees."
                 ],
+                ("tpu", None): [
+                    " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees."
+                ],
             }
         ).get_expectation()
         EXPECTED_OUTPUT_NOPNC = Expectations(
@@ -421,6 +428,9 @@ class CohereAsrIntegrationTest(unittest.TestCase):
                     " yesterday it was 35 degrees in barcelona but today the temperature will go down to minus 20 degrees"
                 ],
                 ("cuda", None): [
+                    " yesterday it was 35 degrees in barcelona but today the temperature will go down to minus 20 degrees"
+                ],
+                ("tpu", None): [
                     " yesterday it was 35 degrees in barcelona but today the temperature will go down to minus 20 degrees"
                 ],
             }
@@ -489,6 +499,10 @@ class CohereAsrIntegrationTest(unittest.TestCase):
                     " This week, I traveled to Chicago to deliver my final farewell address to the nation, following in the tradition of presidents before me. It was an opportunity to say thank you. Whether we've seen eye to eye or rarely agreed at all, my conversations with you, the American people, in living rooms and schools, at farms and on factory floors, at diners and on distant military outposts, all these conversations are what have kept me honest, kept me inspired, and kept me going. Every day I learned from you. You made me a better president and you made me a better man. Over the course of these eight years, I've seen the goodness, the resilience, and the hope of the American.",
                 ],
                 ("cuda", None): [
+                    " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees.",
+                    " This week, I traveled to Chicago to deliver my final farewell address to the nation, following in the tradition of presidents before me. It was an opportunity to say thank you. Whether we've seen eye to eye or rarely agreed at all, my conversations with you, the American people, in living rooms and schools, at farms and on factory floors, at diners and on distant military outposts, all these conversations are what have kept me honest, kept me inspired, and kept me going. Every day I learned from you. You made me a better president and you made me a better man. Over the course of these eight years, I've seen the goodness, the resilience, and the hope of the American."
+                ],
+                ("tpu", None): [
                     " Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees.",
                     " This week, I traveled to Chicago to deliver my final farewell address to the nation, following in the tradition of presidents before me. It was an opportunity to say thank you. Whether we've seen eye to eye or rarely agreed at all, my conversations with you, the American people, in living rooms and schools, at farms and on factory floors, at diners and on distant military outposts, all these conversations are what have kept me honest, kept me inspired, and kept me going. Every day I learned from you. You made me a better president and you made me a better man. Over the course of these eight years, I've seen the goodness, the resilience, and the hope of the American."
                 ],

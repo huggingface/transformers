@@ -260,6 +260,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("nemo_speechlm", "TokenizersBackend" if is_tokenizers_available() else None),
         ("nemotron3_5_asr", "ParakeetTokenizer" if is_tokenizers_available() else None),
         ("nemotron_asr_streaming", "ParakeetTokenizer" if is_tokenizers_available() else None),
+        ("nemotron_parse", "TokenizersBackend" if is_tokenizers_available() else None),
         ("nezha", "BertTokenizer" if is_tokenizers_available() else None),
         ("nllb", "NllbTokenizer" if is_tokenizers_available() else None),
         ("nllb-moe", "NllbTokenizer" if is_tokenizers_available() else None),
@@ -391,6 +392,8 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("xmod", "XLMRobertaTokenizer" if is_tokenizers_available() else None),
         ("yoso", "AlbertTokenizer" if is_tokenizers_available() else None),
         ("zaya", "GemmaTokenizer" if is_tokenizers_available() else None),
+        ("zonos3_mini", "TokenizersBackend" if is_tokenizers_available() else None),
+        ("zonos3_small", "TokenizersBackend" if is_tokenizers_available() else None),
     ]
 )
 
