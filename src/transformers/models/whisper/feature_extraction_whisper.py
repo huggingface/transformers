@@ -306,7 +306,7 @@ class WhisperFeatureExtractor(SequenceFeatureExtractor):
             max_length=max_length if max_length else self.n_samples,
             truncation=truncation,
             pad_to_multiple_of=pad_to_multiple_of,
-            return_attention_mask=return_attention_mask or do_normalize,
+            return_attention_mask=return_attention_mask or bool(do_normalize),
         )
 
         # zero-mean and unit-variance normalization
