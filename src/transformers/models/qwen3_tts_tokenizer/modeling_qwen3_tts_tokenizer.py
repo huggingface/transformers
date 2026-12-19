@@ -610,6 +610,13 @@ class Qwen3TTSTokenizerPreTrainedModel(PreTrainedModel):
             init.ones_(module.initialized)
             init.ones_(module.cluster_usage)
             init.zeros_(module.embed_sum)
+        if isinstance(module, Qwen3TTSTokenizerSnakeBeta):
+            init.zeros_(module.alpha)
+            init.zeros_(module.beta)
+        elif isinstance(module, Qwen3TTSTokenizerConvNeXtBlock):
+            init.constant_(module.gamma, 1e-6)
+        elif isinstance(module, Qwen3TTSTokenizerCode2WavLayerScale):
+            init.constant_(module.scale, self.config.layer_scale_initial_scale)
 
 
 class Qwen3TTSTokenizerSnakeBeta(nn.Module):
@@ -847,6 +854,21 @@ class Qwen3TTSTokenizerSplitResidualVectorQuantizer(nn.Module):
         return quantized_out
 
 
+class Qwen3TTSTokenizerCode2WavLayerScale(nn.Module):
+    """Layer scale from [Touvron et al 2021] (https://huggingface.co/papers/2103.17239).
+    This rescales diagonally the residual outputs close to 0, with a learnt scale.
+    """
+
+    def __init__(self, config):
+        super().__init__()
+        channels = config.hidden_size
+        initial_scale = config.layer_scale_initial_scale
+        self.scale = nn.Parameter(torch.full((channels,), initial_scale, requires_grad=True))
+
+    def forward(self, x: torch.Tensor):
+        return self.scale * x
+
+
 @use_kernelized_func(apply_rotary_pos_emb)
 class Qwen3TTSTokenizerCode2WavAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
@@ -956,21 +978,6 @@ class Qwen3TTSTokenizerCode2WavRMSNorm(nn.Module):
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
-
-
-class Qwen3TTSTokenizerCode2WavLayerScale(nn.Module):
-    """Layer scale from [Touvron et al 2021] (https://huggingface.co/papers/2103.17239).
-    This rescales diagonally the residual outputs close to 0, with a learnt scale.
-    """
-
-    def __init__(self, config):
-        super().__init__()
-        channels = config.hidden_size
-        initial_scale = config.layer_scale_initial_scale
-        self.scale = nn.Parameter(torch.full((channels,), initial_scale, requires_grad=True))
-
-    def forward(self, x: torch.Tensor):
-        return self.scale * x
 
 
 class Qwen3TTSTokenizerCode2WavTransformerLayer(GradientCheckpointingLayer):

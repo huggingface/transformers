@@ -315,13 +315,6 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
             arg_names = [*signature.parameters.keys()]
             self.assertListEqual(arg_names[:2], ["input_values", "padding_mask"])
 
-    @unittest.skip(
-        reason="`_init_weights` does not cover the EuclideanCodebook buffers (`embed_sum`, `cluster_usage`), "
-        "so they cannot be reinitialized from the meta device"
-    )
-    def test_can_init_all_missing_weights(self):
-        pass
-
     @unittest.skip(reason="The codec forward method does not expose submodel capture outputs.")
     def test_capture_outputs_decorator(self):
         pass

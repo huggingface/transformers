@@ -20,6 +20,7 @@ import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
 
+from ... import initialization as init
 from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernel_forward_from_hub
 from ...modeling_utils import PreTrainedAudioTokenizerBase
@@ -42,6 +43,7 @@ from ..qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeCausalConvNet,
     Qwen3OmniMoeCode2WavAttention,
     Qwen3OmniMoeCode2WavDecoderResidualUnit,
+    Qwen3OmniMoeCode2WavLayerScale,
     Qwen3OmniMoeCode2WavTransformerLayer,
     Qwen3OmniMoeCode2WavTransformerModel,
     Qwen3OmniMoeConvNeXtBlock,
@@ -267,6 +269,16 @@ class Qwen3TTSTokenizerPreTrainedModel(MimiPreTrainedModel):
     base_model_prefix = "model"
     _can_compile_fullgraph = False
 
+    def _init_weights(self, module):
+        super()._init_weights(module)
+        if isinstance(module, Qwen3TTSTokenizerSnakeBeta):
+            init.zeros_(module.alpha)
+            init.zeros_(module.beta)
+        elif isinstance(module, Qwen3TTSTokenizerConvNeXtBlock):
+            init.constant_(module.gamma, 1e-6)
+        elif isinstance(module, Qwen3TTSTokenizerCode2WavLayerScale):
+            init.constant_(module.scale, self.config.layer_scale_initial_scale)
+
 
 class Qwen3TTSTokenizerSnakeBeta(Qwen2_5OmniSnakeBeta):
     pass
@@ -325,6 +337,10 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     q_embed = (q * cos) + (rotate_half(q) * sin)
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
+
+
+class Qwen3TTSTokenizerCode2WavLayerScale(Qwen3OmniMoeCode2WavLayerScale):
+    pass
 
 
 class Qwen3TTSTokenizerCode2WavAttention(Qwen3OmniMoeCode2WavAttention):
