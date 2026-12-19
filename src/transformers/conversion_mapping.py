@@ -577,6 +577,8 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"upsample\.(\d+)\.1\.", target_patterns=r"stem.upsample_layers.\1.convnext."
             ),
         ],
+        # Not an alias of `MimiEncoderModel`: its rule is anchored (`^encoder\.layers`), which misses the
+        # `encoder.encoder.layers.*` keys when the encoder loads on its own from the full codec checkpoint.
         "qwen3_tts_tokenizer_encoder": [
             WeightRenaming(source_patterns=r"encoder\.layers\.", target_patterns="encoder_seanet.layers."),
         ],
