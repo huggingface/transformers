@@ -1627,6 +1627,8 @@
         title: PPLCNetV3
       - local: model_doc/pp_lcnet_v4
         title: PPLCNetV4
+      - local: model_doc/praxis
+        title: Praxis-1
       - local: model_doc/qianfan_ocr
         title: QianfanOCR
       - local: model_doc/qwen2_5_omni
