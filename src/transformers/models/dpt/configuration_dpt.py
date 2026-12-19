@@ -66,6 +66,16 @@ class DPTConfig(PreTrainedConfig):
         Dimensionality of the pooler layer. If None, defaults to `hidden_size`.
     pooler_act (`str`, *optional*, defaults to `"tanh"`):
         The activation function to be used by the pooler.
+    depth_estimation_type (`str`, *optional*, defaults to `"relative"`):
+        The type of depth estimation, used to select the depth estimation loss. Can be one of
+        `["relative", "metric"]`. "relative" models predict relative inverse depth (disparity) and "metric" models
+        predict absolute depth.
+    min_depth (`float`, *optional*, defaults to 0.001):
+        The minimum valid ground truth depth for the "metric" depth estimation loss. Pixels with a smaller depth are
+        ignored in the loss.
+    max_depth (`float`, *optional*):
+        The maximum valid ground truth depth for the "metric" depth estimation loss. Pixels with a larger depth are
+        ignored in the loss.
 
     Example:
 
@@ -134,6 +144,13 @@ class DPTConfig(PreTrainedConfig):
     backbone_config: dict | PreTrainedConfig | None = None
     pooler_output_size: int | None = None
     pooler_act: str = "tanh"
+    depth_estimation_type: Literal["relative", "metric"] = "relative"
+    min_depth: float = 0.001
+    max_depth: int | float | None = None
+    silog_loss_lambda: float = 0.5
+    gradient_matching_loss_weight: float = 0.5
+    gradient_matching_loss_scales: int = 4
+    ssi_loss_trim_fraction: float = 0.1
 
     def __post_init__(self, **kwargs):
         # DPT creates backbone depending on model arch (is_hybrid) and on user-provided dict
