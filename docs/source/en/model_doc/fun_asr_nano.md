@@ -38,6 +38,19 @@ Fun-ASR-Nano consists of three components:
 
 ## Usage
 
+### Speech recognition pipeline
+
+The `automatic-speech-recognition` pipeline builds the transcription prompt and returns only the generated text. Pass `language`, `prompt`, or `keywords` to guide the transcription. For a local audio file, install FFmpeg and make it available on your PATH.
+
+```python
+from transformers import pipeline
+
+transcribe = pipeline("automatic-speech-recognition", model="FunAudioLLM/Fun-ASR-Nano-2512-hf")
+print(transcribe("recording.wav", language="en")["text"])
+```
+
+Use the processor directly for different languages or hotwords per recording in a batch. The pipeline does not support chunking, strides, or timestamps for this checkpoint.
+
 ### Single inference
 
 ```python
