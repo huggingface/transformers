@@ -17,7 +17,6 @@ from ...utils.import_utils import define_import_structure
 if TYPE_CHECKING:
     from .configuration_czur_doc import *
     from .image_processing_czur_doc import *
-    from .image_processing_czur_doc copy import *
     from .modeling_czur_doc import *
 else:
     import sys
