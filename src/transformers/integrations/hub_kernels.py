@@ -381,6 +381,7 @@ _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
     "nvfp4": {"repo_id": "kernels-community/nvfp4-gemm", "version": 1},
     "megablocks": {"repo_id": "kernels-community/megablocks", "version": 1},
     "fla": {"repo_id": "kernels-community/fla", "version": 3},
+    "mamba-ssm": {"repo_id": "kernels-community/mamba-ssm", "version": 7},
 }
 
 _KERNEL_MODULE_MAPPING: dict[str, ModuleType | None] = {}

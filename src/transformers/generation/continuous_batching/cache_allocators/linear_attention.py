@@ -146,6 +146,13 @@ class LinearAttentionCacheAllocator(CacheAllocator):
             for i, layer_idx in enumerate(self.layer_indices)
         }
 
+        # Precompute a single view per layer for compile regions, which cannot take the two states as two tensors that
+        # share memory: the bytes of the layer in every block
+        self._region_byte_views: dict[int, torch.Tensor] = {
+            layer_idx: cache_tensor[:, i * self.bytes_per_page : (i + 1) * self.bytes_per_page]
+            for i, layer_idx in enumerate(self.layer_indices)
+        }
+
     # _________________________________________________ BLOCK LEVEL __________________________________________________ #
 
     def needs_new_blocks(self, request_id: str, past_length: int, query_length: int) -> int:
@@ -204,3 +211,23 @@ class LinearAttentionCacheAllocator(CacheAllocator):
 
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("Linear attention does not support block table.")
+
+    def get_compile_region_view(self, layer_idx: int, use_block_table: bool) -> torch.Tensor:
+        """Returns the states of a layer as a single view of bytes, of shape [num_blocks, bytes_per_page]: the conv
+        state is the first `conv_bytes` bytes of each row and the recurrent state is the rest."""
+        if use_block_table:
+            raise NotImplementedError("Linear attention does not support block table.")
+        return self._region_byte_views[layer_idx]
+
+    def get_compile_region_layout(self) -> tuple:
+        """The layout holds the number of bytes of the conv state, then the dtype and the shape of the conv state and
+        of the recurrent state: the bytes are only viewed as states inside the ops of the compile regions."""
+        conv_bytes = self.conv_state_dtype.itemsize * prod(self.conv_state_shape)
+        return (
+            "states",
+            conv_bytes,
+            self.conv_state_dtype,
+            tuple(self.conv_state_shape),
+            self.recurrent_state_dtype,
+            tuple(self.recurrent_state_shape),
+        )

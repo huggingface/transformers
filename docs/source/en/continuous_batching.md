@@ -340,6 +340,8 @@ cb_config = ContinuousBatchingConfig(default_compile_level=1)
 
 The level supplies a default [`CompileConfig`] to varlen and decode batches. It only applies to a batch kind that has no explicit config, so `varlen_compile_config` and `decode_compile_config` take precedence when set. Under FlashAttention, the level doesn't compile varlen batches for now, because their `max_length_k` can trigger frequent recompilation. It always compiles decode batches, with or without the [block table](#block-table), because they are CPU bound.
 
+With FlashAttention and PyTorch 2.13 or later, the decoder layers run in compile regions. A region is traced and compiled once for each kind of layer, then reused by every layer of that kind, instead of compiling each layer on its own. This needs no configuration.
+
 ### Block table
 
 Decode batches (one query token per request) can use the `flash_attn_with_kvcache` kernel instead of the variable-length kernel. This is faster because the kernel reads and writes the paged KV cache in-place through a block table, rather than gathering the KV through indices. A decode batch uses the block table if every request in it fits in the block table. For now, varlen batches never use it. See [Paged attention](./paged_attention) for kernel-level details.

@@ -88,18 +88,18 @@ class ModelRunner:
         else:
             self.mem_pool, self.graph_pool_id = None, None
 
-        # Set up compiled version of the forward pass for varlen batches
+        # Set up compiled versions of the forward pass for varlen and decode batches. Floats are traced as constants,
+        # because the compile regions of the decoder layers need constant norm epsilons.
+        specialize_float = torch._dynamo.config.patch(specialize_float=True)
         self._compiled_varlen = None
         if self.cb_config.varlen_compile_config is not None:
-            self._compiled_varlen = torch.compile(
-                self._forward_process_and_sample, **self.cb_config.varlen_compile_config.to_dict()
+            self._compiled_varlen = specialize_float(
+                torch.compile(self._forward_process_and_sample, **self.cb_config.varlen_compile_config.to_dict())
             )
-
-        # Set up compiled version of the forward pass for decode batches
         self._compiled_decode = None
         if self.cb_config.decode_compile_config is not None:
-            self._compiled_decode = torch.compile(
-                self._forward_process_and_sample, **self.cb_config.decode_compile_config.to_dict()
+            self._compiled_decode = specialize_float(
+                torch.compile(self._forward_process_and_sample, **self.cb_config.decode_compile_config.to_dict())
             )
 
     def maybe_pad_inputs(self, batch: ScheduledBatch, force_padding: bool = False) -> None:

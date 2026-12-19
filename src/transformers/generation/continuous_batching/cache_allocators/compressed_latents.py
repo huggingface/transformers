@@ -16,7 +16,7 @@ import torch
 
 from ....configuration_utils import PreTrainedConfig
 from .cache_pool import CachePool
-from .full_attention import FullAttentionCacheAllocator
+from .full_attention import FullAttentionCacheAllocator, write_then_read
 
 
 class MLACacheAllocator(FullAttentionCacheAllocator):
@@ -81,6 +81,14 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
             rows = self.cache_tensor[i * self.tokens_per_page :]
             self._latent_token_views[layer_idx] = (rows[:, : self.kv_lora_rank], rows[:, self.kv_lora_rank :])
 
+        # Precompute a single view per layer for compile regions, which cannot take the two latents as two tensors that
+        # share memory: the rows of the layer. All views have the length of the last layer's, which is the shortest.
+        num_rows = self.cache_tensor.shape[0] - (len(self.layer_indices) - 1) * self.tokens_per_page
+        self._region_row_views: dict[int, torch.Tensor] = {
+            layer_idx: self.cache_tensor[i * self.tokens_per_page :][:num_rows]
+            for i, layer_idx in enumerate(self.layer_indices)
+        }
+
     def update(
         self,
         key_states: torch.Tensor,  # the KV latents, shape [seqlen_q, 1, kv_lora_rank]
@@ -92,15 +100,23 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
         """Updates the cache with the new latents of a layer, and returns the complete latents (cached + new) for
         expansion to heads. Like in the parent class, the read-back is skipped when the layer's read index is empty."""
         kv_latent_cache, rotated_key_cache = self._latent_token_views[layer_idx]
-        kv_latent_cache.index_copy_(0, write_index, key_states.flatten(1))
-        rotated_key_cache.index_copy_(0, write_index, value_states.flatten(1))
-        if read_index.numel() == 0:
-            return key_states, value_states
         # Each latent is read on its own, so both come back contiguous: some linear layers (fp8) require it
-        kv_latents = torch.index_select(kv_latent_cache, 0, read_index)
-        rotated_keys = torch.index_select(rotated_key_cache, 0, read_index)
+        kv_latents, rotated_keys = write_then_read(
+            kv_latent_cache, rotated_key_cache, key_states.flatten(1), value_states.flatten(1), read_index, write_index
+        )
         return kv_latents.unsqueeze(1), rotated_keys.unsqueeze(1)
 
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the K and V cache views for a block table update."""
         raise NotImplementedError("Not implemented for the MLA cache allocator")
+
+    def get_compile_region_view(self, layer_idx: int, use_block_table: bool) -> torch.Tensor:
+        """Returns the rows of a layer as a single view: the KV latents are `view[:, :kv_lora_rank]` and the rotated
+        keys are `view[:, kv_lora_rank:]`."""
+        if use_block_table:
+            raise NotImplementedError("Not implemented for the MLA cache allocator")
+        return self._region_row_views[layer_idx]
+
+    def get_compile_region_layout(self) -> tuple:
+        """The layout holds the size of the KV latents, which come first in each row."""
+        return ("latents", self.kv_lora_rank)

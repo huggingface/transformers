@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import copy
 import functools
 import gc
@@ -40,8 +41,13 @@ from transformers import (
     DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
+    Qwen2Config,
+    Qwen2ForCausalLM,
+    Qwen3_5ForCausalLM,
+    Qwen3_5TextConfig,
     StaticCache,
 )
+from transformers.generation.continuous_batching import compile_regions, initialization
 from transformers.generation.continuous_batching.cache import (
     PagedAttentionCache,
     group_layers_by_attn_type,
@@ -75,6 +81,7 @@ from transformers.generation.continuous_batching.utils import (
     get_device_and_memory_breakdown,
 )
 from transformers.integrations.packed_linear_attention.conv1d import conv1d_and_update_varlen
+from transformers.modeling_utils import PreTrainedModel
 from transformers.testing_utils import (
     Expectations,
     require_deterministic_for_xpu,
@@ -327,6 +334,80 @@ def _make_linear_allocator(
         layer_indices=layer_indices,
         allow_block_sharing=False,
     )
+
+
+# Pure PyTorch stand-ins for the flash attention kernels, with their signatures. They make the flash attention path of
+# continuous batching, and so its compile regions, run without an accelerator.
+def _reference_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float | None, causal: bool
+) -> torch.Tensor:
+    """Attention of one sequence: q of shape [len_q, num_heads, head_dim], k and v of shape [len_k, num_kv_heads, _].
+    When causal, the queries are the last tokens of the sequence."""
+    q, k, v = q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)
+    k, v = (x.repeat_interleave(q.shape[0] // x.shape[0], dim=0) for x in (k, v))
+    scores = torch.matmul(q, k.transpose(-1, -2)) * (softmax_scale or q.shape[-1] ** -0.5)
+    if causal:
+        len_q, len_k = q.shape[1], k.shape[1]
+        positions_q = torch.arange(len_q, device=q.device) + len_k - len_q
+        scores = scores.masked_fill(torch.arange(len_k, device=q.device) > positions_q[:, None], float("-inf"))
+    return torch.matmul(scores.softmax(-1), v).transpose(0, 1)
+
+
+def _reference_flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False):
+    return torch.stack([_reference_attention(*sequence, softmax_scale, causal) for sequence in zip(q, k, v)])
+
+
+def _reference_flash_attn_varlen_func(
+    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, dropout_p=0.0, softmax_scale=None, causal=False
+):
+    q_bounds, k_bounds = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
+    # Like the kernel, return a row per query token, the padding tokens after the last sequence included
+    out = q.new_zeros(*q.shape[:-1], v.shape[-1])
+    for q_start, q_end, k_start, k_end in zip(q_bounds[:-1], q_bounds[1:], k_bounds[:-1], k_bounds[1:]):
+        if q_end > q_start:
+            out[q_start:q_end] = _reference_attention(
+                q[q_start:q_end], k[k_start:k_end], v[k_start:k_end], softmax_scale, causal
+            )
+    return out
+
+
+def _reference_flash_attn_with_kvcache(
+    q, k_cache, v_cache, k=None, v=None, cache_seqlens=None, block_table=None, softmax_scale=None, causal=False
+):
+    # Like the kernel, write the new token of each sequence in its pages, then attend to the whole sequence
+    page_size = k_cache.shape[1]
+    out = q.new_zeros(*q.shape[:-1], v_cache.shape[-1])
+    for i, length in enumerate(cache_seqlens.tolist()):
+        pages = block_table[i, : length // page_size + 1].long()
+        k_cache[pages[-1], length % page_size] = k[i, 0]
+        v_cache[pages[-1], length % page_size] = v[i, 0]
+        keys, values = (cache[pages].flatten(0, 1)[: length + 1] for cache in (k_cache, v_cache))
+        out[i] = _reference_attention(q[i], keys, values, softmax_scale, causal=False)
+    return out
+
+
+@contextlib.contextmanager
+def reference_flash_attention(model: PreTrainedModel, implementation: str = "flash_attention_2"):
+    """Makes `model` use flash attention, with the reference kernels above. The block table is only offered on some
+    accelerators, so its availability check is skipped."""
+    kernels = {
+        "_flash_fn": _reference_flash_attn_func,
+        "_flash_varlen_fn": _reference_flash_attn_varlen_func,
+        "_flash_with_kvcache_fn": torch.compiler.disable(_reference_flash_attn_with_kvcache),
+        "_process_flash_kwargs_fn": fa_utils._lazy_define_process_function(_reference_flash_attn_varlen_func),
+        "_process_with_kvcache_kwargs_fn": fa_utils._lazy_define_process_function(_reference_flash_attn_with_kvcache),
+        "_loaded_implementation": implementation,
+    }
+    configs = {id(module.config): module.config for module in model.modules() if hasattr(module, "config")}
+    original_implementations = {key: config._attn_implementation_internal for key, config in configs.items()}
+    try:
+        for config in configs.values():
+            config._attn_implementation_internal = implementation
+        with patch.multiple(fa_utils, **kernels), patch.object(initialization, "ensure_block_table_is_available"):
+            yield
+    finally:
+        for key, config in configs.items():
+            config._attn_implementation_internal = original_implementations[key]
 
 
 # Class for all continuous batching tests that do not require any accelerator. Usually those tests are faster to run.
@@ -1326,6 +1407,212 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                 os.environ.pop("WORLD_SIZE", None)
             else:
                 os.environ["WORLD_SIZE"] = original_ws
+
+
+@unittest.skipUnless(compile_regions.REGIONS_SUPPORTED, "Compile regions need a more recent version of PyTorch.")
+class ContinuousBatchingCompileRegionsTest(unittest.TestCase):
+    """Tests for the compile regions of the decoder layers, which are used when a continuous batching forward is
+    compiled with flash attention. They run on CPU, with reference flash attention kernels."""
+
+    def tearDown(self) -> None:
+        flush_memory(flush_compile=True)
+
+    def _get_model(self, kind: str) -> PreTrainedModel:
+        """Returns a tiny random model, with at least two layers of each kind so that a region is reused."""
+        torch.manual_seed(0)
+        sizes = {
+            "vocab_size": 99,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "pad_token_id": 0,
+        }
+        if kind == "mla":
+            config = DeepseekV3ModelTester(self, qk_rope_head_dim=8).get_config()
+            model = DeepseekV3ForCausalLM(config)
+        elif kind == "linear_attention":
+            layer_types = ["linear_attention", "linear_attention", "full_attention", "full_attention"]
+            config = Qwen3_5TextConfig(
+                **sizes,
+                head_dim=8,
+                linear_key_head_dim=8,
+                linear_value_head_dim=8,
+                linear_num_key_heads=2,
+                linear_num_value_heads=4,
+                layer_types=layer_types,
+            )
+            model = Qwen3_5ForCausalLM(config)
+        else:
+            # With a sliding window, the two first layers still use full attention: the cache has two allocators
+            is_sliding = kind == "sliding_attention"
+            config = Qwen2Config(**sizes, use_sliding_window=is_sliding, sliding_window=16, max_window_layers=2)
+            model = Qwen2ForCausalLM(config)
+        return model.eval()
+
+    @parameterized.expand(
+        [
+            ("full_attention", True, 0),
+            ("full_attention", False, 0),
+            ("full_attention", False, 8),  # with the block table, which only decode batches use
+            ("sliding_attention", True, 0),
+            ("mla", True, 0),
+            ("linear_attention", True, 0),
+            ("linear_attention", False, 0),
+        ]
+    )
+    def test_compile_regions_parity(self, kind: str, compile_varlen: bool, max_blocks_per_request: int) -> None:
+        """A forward compiled with regions gives the same logprobs as one that is not compiled. When only the decode
+        batches are compiled, the regions read a cache that was written outside of them."""
+        model = self._get_model(kind)
+        generation_config = GenerationConfig(max_new_tokens=12, do_sample=False, pad_token_id=0, eos_token_id=None)
+        # Prompts both shorter and longer than max_batch_tokens, so the prefill of the long one reads from the cache
+        generator = torch.Generator().manual_seed(0)
+        input_ids = [torch.randint(1, 99, (length,), generator=generator).tolist() for length in (5, 23, 70)]
+        # Without regions, the flash attention path cannot be compiled as a single graph: `fullgraph` makes sure that
+        # the regions are used. The `aot_eager` backend does not need a C++ compiler.
+        compile_config = CompileConfig(backend="aot_eager", fullgraph=True, dynamic=True)
+
+        all_logprobs = []
+        with reference_flash_attention(model):
+            for config in (None, compile_config):
+                continuous_batching_config = ContinuousBatchingConfig(
+                    page_size=16,
+                    num_blocks=64,
+                    max_batch_tokens=32,
+                    max_blocks_per_request=max_blocks_per_request,
+                    q_padding_lower_bound=8,
+                    kv_padding_lower_bound=32,
+                    use_cuda_graph=False,
+                    return_logprobs=True,
+                    varlen_compile_config=config if compile_varlen else None,
+                    decode_compile_config=config,
+                )
+                outputs = model.generate_batch(
+                    inputs=input_ids,
+                    generation_config=generation_config,
+                    continuous_batching_config=continuous_batching_config,
+                    warmup=False,
+                )
+                self.assertEqual(len(outputs), len(input_ids))
+                for output in outputs.values():
+                    self.assertIsNone(output.error)
+                    self.assertEqual(len(output.generated_tokens), generation_config.max_new_tokens)
+                all_logprobs.append([outputs[request_id].logprobs for request_id in sorted(outputs)])
+
+        # Greedy tokens alone tell little on a tiny random model: a lost cache row can leave the argmax unchanged
+        torch.testing.assert_close(torch.tensor(all_logprobs[1]), torch.tensor(all_logprobs[0]), rtol=0, atol=1e-4)
+
+    def test_compile_region_views(self) -> None:
+        """The view of the cache a layer takes in its region holds the tensors the layer uses outside of a region,
+        once split as its layout says. The layers of an allocator share a region, so their views have the same shape."""
+        layer_indices = [0, 1, 2]
+
+        full = _make_allocator(FullAttentionCacheAllocator, 8, 2, page_size=4, layer_indices=layer_indices)
+        _setup_cache_pool([full], num_sectors=4)
+        kind, tokens_per_page, sentinel_index = full.get_compile_region_layout()
+        self.assertEqual((kind, tokens_per_page, sentinel_index), ("kv", 4, None))
+        for layer_idx in layer_indices:
+            token_view = full.get_compile_region_view(layer_idx, use_block_table=False)
+            page_view = full.get_compile_region_view(layer_idx, use_block_table=True)
+            self.assertEqual(token_view.shape, full.get_compile_region_view(0, use_block_table=False).shape)
+            self.assertEqual(page_view.shape, full.get_compile_region_view(0, use_block_table=True).shape)
+            region_views = (token_view[:-tokens_per_page], token_view[tokens_per_page:], page_view[:-1], page_view[1:])
+            views = (*full._kv_token_views[layer_idx], *full.get_cache_for_block_table(layer_idx))
+            for region_view, view in zip(region_views, views):
+                self.assertEqual(region_view.data_ptr(), view.data_ptr())
+                self.assertEqual(region_view.shape[1:], view.shape[1:])
+
+        sliding = _make_allocator(
+            SlidingAttentionCacheAllocator, 8, 2, page_size=4, layer_indices=layer_indices, sliding_window=4
+        )
+        _setup_cache_pool([sliding], num_sectors=4)
+        self.assertEqual(sliding.get_compile_region_layout(), ("kv", 4, sliding.sentinel_index))
+
+        latents_meta = [
+            (torch.Size([1, 1, 1, 6]), torch.float16, torch.device("cpu")),
+            (torch.Size([1, 1, 1, 2]), torch.float16, torch.device("cpu")),
+        ]
+        mla = MLACacheAllocator(
+            index=0,
+            config=SimpleNamespace(),  # type: ignore
+            cached_tensor_meta=dict.fromkeys(layer_indices, latents_meta),
+            cache_dtype=torch.float16,
+            page_size=4,
+            layer_indices=layer_indices,
+            allow_block_sharing=True,
+        )
+        _setup_cache_pool([mla], num_sectors=4)
+        kind, kv_lora_rank = mla.get_compile_region_layout()
+        self.assertEqual((kind, kv_lora_rank), ("latents", 6))
+        for layer_idx in layer_indices:
+            row_view = mla.get_compile_region_view(layer_idx, use_block_table=False)
+            self.assertEqual(row_view.shape, mla.get_compile_region_view(0, use_block_table=False).shape)
+            region_views = (row_view[:, :kv_lora_rank], row_view[:, kv_lora_rank:])
+            for region_view, view in zip(region_views, mla._latent_token_views[layer_idx]):
+                self.assertEqual(region_view.data_ptr(), view.data_ptr())
+                self.assertEqual(region_view.shape[1:], view.shape[1:])
+
+        linear = _make_linear_allocator(layer_indices)
+        _setup_cache_pool([linear], num_sectors=4)
+        kind, conv_bytes, conv_dtype, conv_shape, recurrent_dtype, recurrent_shape = linear.get_compile_region_layout()
+        self.assertEqual(kind, "states")
+        for layer_idx in layer_indices:
+            byte_view = linear.get_compile_region_view(layer_idx, use_block_table=False)
+            self.assertEqual(byte_view.shape, linear.get_compile_region_view(0, use_block_table=False).shape)
+            conv_state = byte_view[:, :conv_bytes].view(conv_dtype).unflatten(-1, conv_shape)
+            recurrent_state = byte_view[:, conv_bytes:].view(recurrent_dtype).unflatten(-1, recurrent_shape)
+            for region_view, view in (
+                (conv_state, linear._conv_state_views),
+                (recurrent_state, linear._recurrent_state_views),
+            ):
+                self.assertEqual(region_view.data_ptr(), view[layer_idx].data_ptr())
+                self.assertEqual(region_view.shape, view[layer_idx].shape)
+
+    @parameterized.expand(
+        [(FullAttentionCacheAllocator, 0), (FullAttentionCacheAllocator, 5), (SlidingAttentionCacheAllocator, 5)]
+    )
+    def test_cache_handle_update(self, allocator_class: type[FullAttentionCacheAllocator], num_read: int) -> None:
+        """The update of the cache handle, which replaces the cache in a region, writes the same cache and returns
+        the same states as the update of the cache allocator."""
+        torch.manual_seed(0)
+        layer_indices, num_new = [0, 1, 2], 3
+        outputs, caches = [], []
+        for use_handle in (False, True):
+            allocator = _make_allocator(
+                allocator_class, 8, 2, page_size=4, layer_indices=layer_indices, sliding_window=4
+            )
+            _setup_cache_pool([allocator], num_sectors=4)
+            generator = torch.Generator().manual_seed(0)
+            allocator.cache_tensor.copy_(torch.randn(allocator.cache_tensor.shape, generator=generator))
+            key_states, value_states = torch.randn(2, 1, 2, num_new, 8, generator=generator).half().unbind(0)
+            write_index = torch.tensor([9, 10, 11])
+            read_index = torch.tensor([4, 5, 9, 10, 11][:num_read])
+            if num_read and allocator_class is SlidingAttentionCacheAllocator:
+                # Sliding attention reads the old tokens, and marks the slots of the new ones
+                read_index = torch.tensor([4, 5] + [allocator.sentinel_index] * num_new)
+            for layer_idx in layer_indices:
+                if use_handle:
+                    kwargs = {
+                        "cb_cache_view": allocator.get_compile_region_view(layer_idx, use_block_table=False),
+                        "cb_cache_layout": allocator.get_compile_region_layout(),
+                        "read_index": read_index,
+                        "write_index": write_index,
+                    }
+                    out = compile_regions._CacheHandle().update(key_states, value_states, layer_idx, kwargs)
+                else:
+                    states = (x.squeeze(0).transpose(0, 1) for x in (key_states, value_states))
+                    out = allocator.update(*states, layer_idx, read_index, write_index)
+                    out = tuple(x.transpose(0, 1).unsqueeze(0) for x in out)
+                outputs.append(out)
+            caches.append(allocator.cache_tensor.clone())
+
+        torch.testing.assert_close(caches[1], caches[0], rtol=0, atol=0)
+        num_calls = len(layer_indices)
+        for (keys, values), (expected_keys, expected_values) in zip(outputs[num_calls:], outputs[:num_calls]):
+            torch.testing.assert_close(keys, expected_keys, rtol=0, atol=0)
+            torch.testing.assert_close(values, expected_values, rtol=0, atol=0)
 
 
 class ContinuousBatchingPauseTest(unittest.TestCase):

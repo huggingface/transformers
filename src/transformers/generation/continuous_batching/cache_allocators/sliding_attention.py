@@ -19,6 +19,40 @@ from ....configuration_utils import PreTrainedConfig
 from .full_attention import FullAttentionCacheAllocator
 
 
+def read_then_write(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    read_index: torch.Tensor,
+    write_index: torch.Tensor,
+    sentinel_index: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns the states of two cache tensors at the read index, with the new states at the slots marked by the
+    sentinel index, then writes the new states to the cache at the write index. The read comes first because the new
+    states might overwrite the ones to read. With an empty read index, the new states are returned as they are. The
+    shape of all tensors is [num_tokens, num_kv_heads, head_dim]."""
+    # Case: write-only, no cache read. The input KV states already contain everything the attention needs.
+    if read_index.numel() == 0:
+        k_cache.index_copy_(0, write_index, key_states)
+        v_cache.index_copy_(0, write_index, value_states)
+        return key_states, value_states
+
+    # Sentinel positions in read_index mark new-token slots; index_select reads garbage there,
+    # then masked_scatter_ overwrites them with the actual new key/value states.
+    mask = (read_index == sentinel_index).unsqueeze(-1).unsqueeze(-1)
+    key_states_with_cache = torch.index_select(k_cache, 0, read_index)
+    key_states_with_cache.masked_scatter_(mask, key_states)
+    value_states_with_cache = torch.index_select(v_cache, 0, read_index)
+    value_states_with_cache.masked_scatter_(mask, value_states)
+    # Write new KV values to the cache (padding slots in write_index point to the trash position)
+    k_cache.index_copy_(0, write_index, key_states)
+    v_cache.index_copy_(0, write_index, value_states)
+
+    # Return the new KV values
+    return key_states_with_cache, value_states_with_cache
+
+
 class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
     """Cache allocator for a group of sliding attention layers.
     The physical cache of a request is a ring buffer over at most `ceil(sliding_window / tokens_per_page)` pages per
@@ -152,27 +186,20 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         """
         # Select the shifted views of this layer's keys and values
         k_cache, v_cache = self._kv_token_views[layer_idx]
-
-        # Case: write-only, no cache read. The input KV states already contain everything the attention needs.
-        if read_index.numel() == 0:
-            k_cache.index_copy_(0, write_index, key_states)
-            v_cache.index_copy_(0, write_index, value_states)
-            return key_states, value_states
-
-        # Sentinel positions in read_index mark new-token slots; index_select reads garbage there,
-        # then masked_scatter_ overwrites them with the actual new key/value states.
-        mask = (read_index == self.sentinel_index).unsqueeze(-1).unsqueeze(-1)
-        key_states_with_cache = torch.index_select(k_cache, 0, read_index)
-        key_states_with_cache.masked_scatter_(mask, key_states)
-        value_states_with_cache = torch.index_select(v_cache, 0, read_index)
-        value_states_with_cache.masked_scatter_(mask, value_states)
-        # Write new KV values to the cache (padding slots in write_index point to the trash position)
-        k_cache.index_copy_(0, write_index, key_states)
-        v_cache.index_copy_(0, write_index, value_states)
-
-        # Return the new KV values
-        return key_states_with_cache, value_states_with_cache
+        return read_then_write(
+            k_cache, v_cache, key_states, value_states, read_index, write_index, self.sentinel_index
+        )
 
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the K and V cache views for a block table update."""
         raise NotImplementedError("Not implemented for sliding attention cache allocator")
+
+    def get_compile_region_view(self, layer_idx: int, use_block_table: bool) -> torch.Tensor:
+        """Returns the keys and values of a layer as a single view of tokens, like for full attention."""
+        if use_block_table:
+            raise NotImplementedError("Not implemented for sliding attention cache allocator")
+        return self._region_token_views[layer_idx]
+
+    def get_compile_region_layout(self) -> tuple:
+        """Same layout as full attention, with the sentinel index that marks the slots of the new tokens."""
+        return ("kv", self.tokens_per_page, self.sentinel_index)

@@ -20,6 +20,30 @@ from .cache_allocator import CacheAllocator
 from .cache_pool import CachePool
 
 
+def write_then_read(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    read_index: torch.Tensor,
+    write_index: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Writes the new states to two cache tensors at the write index, then returns the states at the read index. With
+    an empty read index, the new states are returned as they are. The first dim of all tensors is the token dim."""
+    # Write the newly computed key and value states to the cache
+    k_cache.index_copy_(0, write_index, key_states)
+    v_cache.index_copy_(0, write_index, value_states)
+
+    # If there is no old cache to read, the input KV states already contain everything the attention needs
+    if read_index.numel() == 0:
+        return key_states, value_states
+
+    # Otherwise, read the whole sequence back from the cache
+    key_states_with_cache = torch.index_select(k_cache, 0, read_index)
+    value_states_with_cache = torch.index_select(v_cache, 0, read_index)
+    return key_states_with_cache, value_states_with_cache
+
+
 class FullAttentionCacheAllocator(CacheAllocator):
     """Cache allocator for a group of full attention layers."""
 
@@ -121,6 +145,17 @@ class FullAttentionCacheAllocator(CacheAllocator):
             k_pages, v_pages = k_view.view(*page_shape), v_view.view(*page_shape)
             num_pages = min(k_pages.shape[0], v_pages.shape[0])
             self._kv_page_views[layer_idx] = (k_pages[:num_pages], v_pages[:num_pages])
+
+        # Precompute a single view per layer for compile regions, which cannot take K and V as two tensors that share
+        # memory. The values of a layer are its keys shifted by one page, so K is the view without its last page and V
+        # is the view without its first page. All views have the length of the last layer's, which is the shortest.
+        num_tokens = flattened_view.shape[0] - 2 * (len(self.layer_indices) - 1) * self.tokens_per_page
+        self._region_token_views: dict[int, torch.Tensor] = {}
+        self._region_page_views: dict[int, torch.Tensor] = {}
+        for i, layer_idx in enumerate(self.layer_indices):
+            token_view = flattened_view[2 * i * self.tokens_per_page :][:num_tokens]
+            self._region_token_views[layer_idx] = token_view
+            self._region_page_views[layer_idx] = token_view.view(*page_shape)
 
     @classmethod
     def get_bytes_per_page(
@@ -227,20 +262,18 @@ class FullAttentionCacheAllocator(CacheAllocator):
         """
         # Select the shifted views of this layer's keys and values
         k_cache, v_cache = self._kv_token_views[layer_idx]
-
-        # Write the newly computed key and value states to the cache
-        k_cache.index_copy_(0, write_index, key_states)
-        v_cache.index_copy_(0, write_index, value_states)
-
-        # If there is no old cache to read, the input KV states already contain everything the attention needs
-        if read_index.numel() == 0:
-            return key_states, value_states
-
-        # Otherwise, read the whole sequence back from the cache
-        key_states_with_cache = torch.index_select(k_cache, 0, read_index)
-        value_states_with_cache = torch.index_select(v_cache, 0, read_index)
-        return key_states_with_cache, value_states_with_cache
+        return write_then_read(k_cache, v_cache, key_states, value_states, read_index, write_index)
 
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the K and V cache views for a block table update."""
         return self._kv_page_views[layer_idx]
+
+    def get_compile_region_view(self, layer_idx: int, use_block_table: bool) -> torch.Tensor:
+        """Returns the keys and values of a layer as a single view. With a block table, it is a view of pages: K is
+        `view[:-1]` and V is `view[1:]`. Otherwise, it is a view of tokens: K is `view[:-tokens_per_page]` and V is
+        `view[tokens_per_page:]`."""
+        return self._region_page_views[layer_idx] if use_block_table else self._region_token_views[layer_idx]
+
+    def get_compile_region_layout(self) -> tuple:
+        """The layout holds the number of tokens per page, and the sentinel index, which only sliding attention has."""
+        return ("kv", self.tokens_per_page, None)

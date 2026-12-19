@@ -38,6 +38,7 @@ from .modeling_utils import LoadStateDictConfig, PreTrainedModel, _get_resolved_
 from .models.auto import AutoModel
 from .processing_utils import Unpack
 from .utils import ContextManagers, TransformersKwargs, auto_docstring, can_return_tuple, logging
+from .utils.compile_regions import get_compile_region_kwargs, run_in_compile_region
 from .utils.deprecation import deprecate_kwarg
 from .utils.loading_report import log_state_dict_report
 
@@ -121,6 +122,9 @@ class GradientCheckpointingLayer(nn.Module):
                     logger.warning_once(message)
 
                 return self._gradient_checkpointing_func(partial(forward, self, **kwargs), *args)
+            # In a compiled forward, a layer that has a compile region runs in it (see `utils/compile_regions.py`)
+            if is_outermost and (region_kwargs := get_compile_region_kwargs(self, args, kwargs)) is not None:
+                return run_in_compile_region(self, args[0], **region_kwargs)
             return forward(self, *args, **kwargs)
 
         cls.forward = forward_with_checkpointing

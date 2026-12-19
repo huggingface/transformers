@@ -39,6 +39,7 @@ from ..logits_process import LogitsProcessorList
 from .cache import PagedAttentionCache, group_layers_by_attn_type, hook_cached_tensor_meta
 from .cache_allocators import LINEAR_ATTENTION, SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
+from .compile_regions import _prepare_compile_regions
 from .distributed import DistributedHelper
 from .initialization import resolve_continuous_batching_config
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
@@ -1332,6 +1333,10 @@ class ContinuousBatchingManager:
             safety_margin=continuous_batching_config.safety_margin,
             max_requests_per_batch=continuous_batching_config.max_requests_per_batch,
         )
+
+        # Prepare the decoder layers to run in compile regions, if the forward is compiled
+        if continuous_batching_config.varlen_compile_config or continuous_batching_config.decode_compile_config:
+            _prepare_compile_regions(self.model, paged_attention_cache)
 
         # Create the batch processor
         return ContinuousBatchProcessor(

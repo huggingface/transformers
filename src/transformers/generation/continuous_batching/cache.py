@@ -238,6 +238,8 @@ class PagedAttentionCache:
         self.max_tokens_read = max(ca.tokens_per_page * ca.num_blocks for ca in self.cache_allocators.values())
         # Helper attribute for the model runner and for admitting requests (computed while the cache is empty)
         self.max_single_request_tokens = self._infer_max_single_request_tokens()
+        # Replaces the cache inside compile regions, if the model uses them (see `compile_regions.py`)
+        self._handle: torch.nn.Module | None = None
 
     def _create_allocator(
         self,

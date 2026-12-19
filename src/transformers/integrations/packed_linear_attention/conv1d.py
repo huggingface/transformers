@@ -21,6 +21,7 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation.continuous_batching import PagedAttentionCache
+from ...generation.continuous_batching.compile_regions import _CacheHandle
 from .utils import (
     P,
     R,
@@ -34,7 +35,7 @@ from .utils import (
 def packed_causal_conv1d_forward(
     conv1d: nn.Conv1d,
     hidden_states: torch.Tensor,
-    cache: Cache | PagedAttentionCache | None,
+    cache: Cache | PagedAttentionCache | _CacheHandle | None,
     layer_idx: int,
     activation: str | None = None,
     state_idx: int = 0,
@@ -46,22 +47,51 @@ def packed_causal_conv1d_forward(
     sequences. Without read and write indices, every sequence starts from a zeroed initial state and its next state is
     discarded.
     """
-    max_length_q = kwargs.get("max_length_q", 0)
+    # In a compile region of continuous batching, the conv is computed by an op, which reads and writes the cache
+    if isinstance(cache, _CacheHandle):
+        return cache.causal_conv1d(hidden_states, conv1d.weight, conv1d.bias, activation, kwargs)
     cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
     if cu_seq_lens_q is None:
         raise ValueError("`cu_seq_lens_q` is required for packed-sequence convolution.")
+    # For CB, the read and write indices are selected when `get_conv_state` is called, so they must be read after
     conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx, kwargs=kwargs) if cache is not None else None
+    return packed_causal_conv1d(
+        hidden_states,
+        conv1d.weight,
+        conv1d.bias,
+        conv_state,
+        activation,
+        cu_seq_lens_q,
+        kwargs.get("max_length_q", 0),
+        kwargs.get("read_index"),
+        kwargs.get("write_index"),
+    )
 
+
+def packed_causal_conv1d(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_state: torch.Tensor | None,
+    activation: str | None,
+    cu_seq_lens_q: torch.Tensor,
+    max_length_q: int,
+    read_index: torch.Tensor | None,
+    write_index: torch.Tensor | None,
+) -> torch.Tensor:
+    """Same as `packed_causal_conv1d_forward`, with the weight and bias of the conv instead of the conv module, and the
+    conv states of the layer instead of the cache: a tensor of shape [cache_size, conv_dim, state_len], updated in
+    place, or `None` for no cache."""
     # If some prompts have more than one token, use the varlen path
     if max_length_q != 1:
         out = conv1d_and_update_varlen(
             hidden_states[0],
-            conv1d.weight.squeeze(1),
-            conv1d.bias,
+            weight.squeeze(1),
+            bias,
             conv_state,
             cu_seq_lens_q,
-            read_index=kwargs.get("read_index"),
-            write_index=kwargs.get("write_index"),
+            read_index=read_index,
+            write_index=write_index,
             activation=activation,
         )
 
@@ -69,11 +99,11 @@ def packed_causal_conv1d_forward(
     else:
         out = conv1d_and_update_decode(
             hidden_states[0],
-            conv1d.weight.squeeze(1),
-            conv1d.bias,
+            weight.squeeze(1),
+            bias,
             conv_state,
-            read_index=kwargs.get("read_index"),
-            write_index=kwargs.get("write_index"),
+            read_index=read_index,
+            write_index=write_index,
             activation=activation,
         )
     return out[None]
