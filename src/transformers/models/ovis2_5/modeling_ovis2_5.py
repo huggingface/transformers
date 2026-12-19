@@ -165,6 +165,7 @@ class Ovis2_5VisionEmbeddings(nn.Module):
             mode=self.interpolation_mode,
             align_corners=self.interpolation_align_corners,
             spatial_merge_size=self.spatial_merge_size,
+            num_patches=pixel_values.shape[0],
             kwargs=kwargs,
         )
         pixel_values = pixel_values.view(

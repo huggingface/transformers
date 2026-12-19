@@ -131,6 +131,7 @@ class Kimi_K25VisionPositionEmbeddings(nn.Module):
             self.num_grid_per_side,
             mode=self.interpolation_mode,
             align_corners=self.interpolation_align_corners,
+            num_patches=hidden_states.shape[0],
             kwargs=kwargs,
         )
         pos = F.embedding_bag(interp_indices, table, per_sample_weights=interp_weights.to(table.dtype), mode="sum")

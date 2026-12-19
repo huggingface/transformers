@@ -688,6 +688,7 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
             align_corners=self.interpolation_align_corners,
             spatial_merge_size=1,
             padding=self.interpolation_padding,
+            num_patches=embeddings.shape[0],
             kwargs=kwargs,
         )
         # helper returns `(total_thw, n_taps)`, so sum over the taps axis

@@ -16,6 +16,8 @@
 import os
 import unittest
 
+import pytest
+
 from transformers import (
     AutoModelForMultimodalLM,
     AutoProcessor,
@@ -121,6 +123,17 @@ class MuseSparkVision2TextModelTest(VLMModelTest, unittest.TestCase):
     @unittest.skip("The audio tower is convolutional and has no attention layers")
     def test_get_audio_features_attentions(self):
         pass
+
+    @pytest.mark.torch_compile_test
+    def test_vision_tower_no_repeat_interleave_graph_break(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = MuseSparkModel(config).to(torch_device).eval()
+        with torch.no_grad():
+            explanation = torch._dynamo.explain(model.vision_tower)(
+                inputs_dict["pixel_values"], grid_thw=inputs_dict["image_grid_thw"]
+            )
+        frames = [b.user_stack[-1].name for b in explanation.break_reasons]
+        self.assertNotIn("get_vision_interpolation_indices_and_weights", frames)
 
 
 # Tests with tiny dummy checkpoint (18gb) as the real checkpoint (820B, 1.5tb) is too large for CI.

@@ -15,6 +15,8 @@
 
 import unittest
 
+import pytest
+
 from transformers import (
     AutoProcessor,
     MuseGlimmerConfig,
@@ -92,6 +94,17 @@ class MuseGlimmerVision2TextModelTest(VLMModelTest, unittest.TestCase):
         # The vendor checkpoint layout is defined relative to the `model.` prefix, which the base
         # MuseGlimmerModel serializes without.
         super().test_reverse_loading_mapping(skip_base_model=True)
+
+    @pytest.mark.torch_compile_test
+    def test_vision_tower_no_repeat_interleave_graph_break(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = MuseGlimmerModel(config).to(torch_device).eval()
+        with torch.no_grad():
+            explanation = torch._dynamo.explain(model.vision_tower)(
+                inputs_dict["pixel_values"], grid_thw=inputs_dict["image_grid_thw"]
+            )
+        frames = [b.user_stack[-1].name for b in explanation.break_reasons]
+        self.assertNotIn("get_vision_interpolation_indices_and_weights", frames)
 
 
 # `meta-models/Muse-Glimmer-30B` is 29.8B parameters -- 55.5 GiB of bfloat16 weights, so it does not fit on the
