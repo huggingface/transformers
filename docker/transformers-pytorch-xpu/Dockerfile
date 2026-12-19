@@ -63,7 +63,7 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 RUN uv pip install --upgrade pip wheel
 RUN uv pip install triton==3.9.0
 
-RUN uv pip install torchcodec-xpu==0.17.0 --extra-index-url https://download.pytorch.org/whl/xpu
+RUN uv pip install torchcodec-xpu==0.18.0 --extra-index-url https://download.pytorch.org/whl/xpu
 
 RUN uv pip install torch==2.15.0+xpu torchvision==0.29.2+xpu torchaudio==2.11.1+xpu torchao==0.18.0+xpu --index-url https://download.pytorch.org/whl/xpu --no-cache-dir
 
@@ -73,7 +73,7 @@ RUN uv pip install pytesseract decord scipy scikit-learn sentencepiece sacremose
 RUN uv pip install pretty_midi essentia resampy Levenshtein av phonemizer invisible_watermark schedulefree parameterized mistral-common --no-cache-dir
 
 RUN uv pip install gguf hqq fp-quant compressed_tensors bitsandbytes --no-cache-dir --extra-index-url https://download.pytorch.org/whl/xpu "torch==2.15.0+xpu" "triton==3.9.0"
-RUN uv pip install "git+https://github.com/ModelCloud/GPTQModel.git@1f6ff548d672ba5170d1608975a5c7db91031de9" --no-cache-dir
+RUN uv pip install "git+https://github.com/ModelCloud/GPTQModel.git@b1df872e89b0fb1262c73ec03f7b846246b1cf16" --no-cache-dir
 RUN uv pip install auto-round --no-cache-dir
 RUN uv pip install hf_transfer optimum-quanto optimum hf-doc-builder transformers[dev] diffusers trl sentence_transformers pytorch_msssim peft --no-cache-dir
 RUN uv pip install --upgrade --no-deps diffusers
@@ -88,9 +88,11 @@ RUN uv pip install --no-deps git+https://github.com/arcee-ai/mergekit.git
 # install GaLore with XPU support (https://github.com/jiaweizzhao/GaLore/pull/73)
 RUN uv pip install git+https://github.com/yao-matrix/GaLore.git@5e4cf1d3a7734f514a649cdd0df1e23409a85f63
 
+RUN uv pip install git+https://github.com/muellerzr/import-timer
+
 RUN uv pip install onnxscript onnxruntime --no-cache-dir
 
-RUN uv pip install --no-cache-dir apollo-torch optuna python-multipart evaluate clearml dvclive trackio wandb tuna torchsde pytest-datadir \
+RUN uv pip install --no-cache-dir apollo-torch optuna python-multipart evaluate clearml dvclive trackio wandb tuna torchsde pytest-datadir ftfy matplotlib \
     nvidia-ml-py orjson pwinput pydantic-settings pyecharts "pyroaring<1.0.4" wrapt && \
     uv pip install --no-cache-dir --no-deps swanlab==0.10.6
 
