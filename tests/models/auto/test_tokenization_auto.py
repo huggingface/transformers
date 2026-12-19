@@ -266,6 +266,20 @@ class AutoTokenizerTest(unittest.TestCase):
 
     @require_tokenizers
     @slow
+    def test_custom_tokenizer_with_init_loads_tokenizer_json(self):
+        # A remote fast tokenizer with its own `__init__` must load `tokenizer.json` as-is, like `TokenizersBackend`
+        repo = "kakaocorp/kanana-1.5-v-3b-instruct"
+        revision = "2e00ef13ccec2e99459a8eada18a1bfd05bff44b"
+
+        tokenizer = AutoTokenizer.from_pretrained(repo, trust_remote_code=True, revision=revision)
+        self.assertEqual(type(tokenizer).__name__, "KananaVTokenizerFast")
+
+        loaded = json.loads(tokenizer.backend_tokenizer.to_str())
+        expected = json.loads(TokenizersBackend.from_pretrained(repo, revision=revision).backend_tokenizer.to_str())
+        self.assertEqual([key for key in expected if loaded.get(key) != expected[key]], [])
+
+    @require_tokenizers
+    @slow
     def test_remote_code_imports_removed_fast_submodule(self):
         # BC v5: remote tokenizer code may import from a deprecated tokenization_*_fast
         tokenizer = AutoTokenizer.from_pretrained(
