@@ -16,6 +16,7 @@
 import tempfile
 import unittest
 
+import pytest
 from parameterized import parameterized
 
 from transformers import (
@@ -29,6 +30,7 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    get_graph_break_reasons,
     require_bitsandbytes,
     require_deterministic_for_xpu,
     require_kernels,
@@ -200,6 +202,18 @@ class Inkling2VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     )
     def test_can_set_attention_dynamically_composite_model(self):
         pass
+
+    @pytest.mark.torch_compile_test
+    def test_vision_position_ids_no_graph_break(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Inkling2Model(config).to(torch_device).eval()
+        with torch.no_grad():
+            reasons = get_graph_break_reasons(
+                model.vision_tower,
+                {"pixel_values": inputs_dict["pixel_values"], "image_grid_thw": inputs_dict["image_grid_thw"]},
+                function_name="get_vision_position_ids",
+            )
+        self.assertEqual(reasons, [])
 
     @require_bitsandbytes
     @require_torch_gpu

@@ -82,6 +82,8 @@ def get_vision_position_ids(
     grid_thw: torch.Tensor,
     spatial_merge_size: int | torch.Tensor,
     include_temporal: bool = False,
+    num_patches: int | None = None,
+    *,
     kwargs: dict | None = None,
 ) -> torch.Tensor:
     """Get position IDs for vision rotary embeddings, or pop from `kwargs` if precomputed.
@@ -90,12 +92,13 @@ def get_vision_position_ids(
         grid_thw: `(num_images_or_videos, 3)`
         spatial_merge_size: merge block size — either a single `int` (same for all images)
             or a `(num_images_or_videos,)` tensor (per-image).
-        kwargs: optional caller kwargs — if it contains `"position_ids"` it is popped and returned.
         include_temporal: when ``True``, prepend a temporal-index column and return
             `(total_tokens, 3)` — for encoders whose rotary embedding rotates T/H/W axes
             (minimax_m3_vl). When ``False`` (default), return `(total_tokens, 2)` for the
             2-axis (h, w) case (qwen2_5_vl / qwen3_vl / glm4v / paddleocr_vl); the h/w
             indices are still repeated ``t`` times for video inputs.
+        num_patches: optional total `sum(t * h * w)`.
+        kwargs: optional caller kwargs — if it contains `"position_ids"` it is popped and returned.
 
     Returns:
         `position_ids`: `(total_tokens, 3)` long if ``include_temporal`` else `(total_tokens, 2)`,
@@ -105,26 +108,26 @@ def get_vision_position_ids(
         return position_ids
 
     device = grid_thw.device
-    if isinstance(spatial_merge_size, int):
-        spatial_merge_size = torch.tensor([spatial_merge_size], device=device).expand(len(grid_thw))
+    t, h, w = grid_thw.long().unbind(-1)
+    counts = t * h * w
+    image_idx = torch.repeat_interleave(counts, output_size=num_patches)
+    idx = torch.arange(len(image_idx), device=device) - (counts.cumsum(0) - counts)[image_idx]
+    merge = spatial_merge_size
+    if isinstance(merge, torch.Tensor):
+        merge = merge.to(device)[image_idx]
+    blocks_h = h[image_idx] // merge
+    blocks_w = w[image_idx] // merge
 
-    position_ids = []
-    for (t, h, w), merge_size in zip(grid_thw.tolist(), spatial_merge_size.tolist()):
-        hpos_ids, wpos_ids = torch.meshgrid(
-            torch.arange(h, device=device),
-            torch.arange(w, device=device),
-            indexing="ij",
-        )
-        block_shape = (h // merge_size, merge_size, w // merge_size, merge_size)
-        hpos_ids = hpos_ids.reshape(block_shape).transpose(1, 2).flatten()
-        wpos_ids = wpos_ids.reshape(block_shape).transpose(1, 2).flatten()
-        if include_temporal:
-            tpos_ids = torch.arange(t, device=device).repeat_interleave(h * w)
-            position_ids.append(torch.stack([tpos_ids, hpos_ids.repeat(t), wpos_ids.repeat(t)], dim=-1))
-        else:
-            position_ids.append(torch.stack([hpos_ids, wpos_ids], dim=-1).repeat(t, 1))
+    idx, col_in_block = idx // merge, idx % merge
+    idx, row_in_block = idx // merge, idx % merge
+    idx, block_col = idx // blocks_w, idx % blocks_w
+    frame, block_row = idx // blocks_h, idx % blocks_h
 
-    return torch.cat(position_ids, dim=0)
+    hpos_ids = block_row * merge + row_in_block
+    wpos_ids = block_col * merge + col_in_block
+    if include_temporal:
+        return torch.stack([frame, hpos_ids, wpos_ids], dim=-1)
+    return torch.stack([hpos_ids, wpos_ids], dim=-1)
 
 
 def get_vision_window_index(
