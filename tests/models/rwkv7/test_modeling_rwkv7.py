@@ -174,6 +174,14 @@ class Rwkv7ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixi
     def test_assisted_decoding_sample(self):
         pass
 
+    def test_a_cache_that_must_roll_back_is_refused(self):
+        """A multi-token forward keeps no intermediate states, so a cache that asks for them is refused."""
+        config = _tiny_config()
+        model = _sharpened(Rwkv7ForCausalLM(config)).to(torch_device)
+        prompt = torch.randint(1, config.vocab_size, (1, 6), device=torch_device).repeat(1, 3)
+        with self.assertRaisesRegex(ValueError, "cannot be rolled back"):
+            model.generate(prompt, cache=DynamicCache(config=config), prompt_lookup_num_tokens=3, max_new_tokens=4)
+
     def test_reverse_loading_mapping(self, check_keys_were_modified=True, skip_base_model=True):
         # The renaming adds the `model.` prefix of the head model (`rwkv7.blocks.N` -> `model.layers.N`), so it is not
         # visible on the bare `Rwkv7Model`, which still loads from a head checkpoint through `base_model_prefix`.

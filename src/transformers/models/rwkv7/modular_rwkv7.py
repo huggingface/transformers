@@ -139,6 +139,11 @@ class Rwkv7Attention(nn.Module):
         batch, seq_len, _ = hidden_states.shape
         heads_shape = (batch, seq_len, -1, self.head_dim)
         has_state = cache is not None and cache.has_previous_state(self.layer_idx, 0)
+        if seq_len > 1 and cache is not None and cache.get_recurrent_states_to_keep(self.layer_idx) > 0:
+            raise ValueError(
+                "RWKV-7 keeps only the final recurrent state of a multi-token forward, so its cache cannot be rolled "
+                "back: assisted generation and prompt lookup decoding are not supported."
+            )
 
         cu_seqlens = kwargs.get("cu_seq_lens_q")
         delta = token_shift(hidden_states, cache, self.layer_idx, 0, cu_seqlens) - hidden_states
