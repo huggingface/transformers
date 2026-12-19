@@ -18,9 +18,11 @@ batch size finder, pad/concatenate, collators, and eval loop container.
 """
 
 import copy
+import pickle
 import tempfile
 import unittest
 import warnings
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -97,6 +99,19 @@ class RandomIterableDataset(torch.utils.data.IterableDataset):
 
 
 @require_torch
+def _mutating_pad_collator(features):
+    for feature in features:
+        feature.pop("unused", None)
+    max_len = max(len(feature["input_ids"]) for feature in features)
+    input_ids = torch.zeros((len(features), max_len), dtype=torch.long)
+    labels = torch.full((len(features), max_len), -100, dtype=torch.long)
+    for idx, feature in enumerate(features):
+        seq_len = len(feature["input_ids"])
+        input_ids[idx, :seq_len] = torch.tensor(feature["input_ids"], dtype=torch.long)
+        labels[idx, :seq_len] = torch.tensor(feature["labels"], dtype=torch.long)
+    return {"input_ids": input_ids, "labels": labels}
+
+
 class TrainerDataloaderTest(TestCasePlus):
     """Tests for train/eval dataloaders, drop_last, persistent workers."""
 
@@ -270,6 +285,48 @@ class TrainerDataloaderTest(TestCasePlus):
         trainer = self._build_iterable_trainer(dataloader_num_workers=2, dataloader_in_order=False)
         dataloader = trainer.get_train_dataloader()
         self.assertFalse(dataloader.in_order)
+
+    @require_accelerate
+    def test_iterable_dataset_split_batches_variable_length_remainder(self):
+        import accelerate.data_loader as accelerate_dl
+
+        class VariableLengthIterableDataset(torch.utils.data.IterableDataset):
+            def __iter__(self):
+                for length in [6, 8, 10, 12, 18]:
+                    ids = list(range(1, length + 1))
+                    yield {"input_ids": ids, "labels": list(ids), "unused": length}
+
+        config = GPT2Config(vocab_size=100, n_positions=128, n_embd=32, n_layer=2, n_head=4)
+        shared_state = {"num_processes": 2, "process_index": 0, "local_process_index": 0}
+
+        for drop_last, expected_shapes in [(False, [(2, 12), (1, 18)]), (True, [(2, 12)])]:
+            model = GPT2LMHeadModel(config)
+            args = TrainingArguments(
+                self.get_auto_remove_tmp_dir(),
+                per_device_train_batch_size=4,
+                max_steps=4,
+                dataloader_drop_last=drop_last,
+                report_to="none",
+                accelerator_config={"split_batches": True},
+            )
+            trainer = Trainer(
+                model,
+                args,
+                train_dataset=VariableLengthIterableDataset(),
+                data_collator=_mutating_pad_collator,
+            )
+            with (
+                patch.dict(trainer.accelerator.state._shared_state, shared_state),
+                patch.dict(accelerate_dl.PartialState._shared_state, shared_state),
+                patch.object(accelerate_dl, "broadcast_object_list", side_effect=lambda x, **kw: x),
+                patch.object(accelerate_dl, "broadcast", side_effect=lambda x, **kw: x),
+            ):
+                dataloader = trainer.get_train_dataloader()
+                self.assertEqual(dataloader.base_dataloader.drop_last, drop_last)
+                pickle.loads(pickle.dumps(dataloader.base_dataloader.collate_fn))
+                for _ in range(2):
+                    shapes = [tuple(batch["input_ids"].shape) for batch in dataloader]
+                    self.assertEqual(shapes, expected_shapes)
 
 
 # ---------------------------------------------------------------------------
