@@ -33,8 +33,9 @@ def load_vocab(vocab_file):
     with open(vocab_file, "r", encoding="utf-8") as reader:
         tokens = reader.readlines()
     for index, token in enumerate(tokens):
-        token = token.rstrip("\n")
-        vocab[token] = index
+        token = token.strip()
+        if token:
+            vocab[token] = index
     return vocab
 
 
