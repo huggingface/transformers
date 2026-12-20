@@ -351,6 +351,27 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         with self.assertRaises(ValueError):
             self.render(processor, conversation, speaker="ryan")
 
+    def test_cloned_voice_needs_its_recording_or_embedding(self):
+        processor = self.get_processor()
+        conversation = [
+            {
+                "role": "user",
+                "content": [{"type": "audio", "audio": waveform(4800)}, {"type": "text", "text": "Hello there."}],
+            }
+        ]
+        prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
+        with self.assertRaisesRegex(ValueError, "speaker_embeddings"):
+            processor(text=prompt)
+        # in-context cloning from precomputed reference codes also needs the voice's embedding
+        conversation = [
+            {"role": "user", "content": "This is my voice."},
+            {"role": "assistant", "content": [{"type": "audio", "audio": waveform(4800)}]},
+            {"role": "user", "content": "Hello there."},
+        ]
+        prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
+        with self.assertRaisesRegex(ValueError, "speaker_embeddings"):
+            processor(text=prompt, audio_codes=[torch.randint(0, 8, (5, NUM_CODE_GROUPS))])
+
     @parameterized.expand([(False,), (True,)])
     def test_in_context_cloning(self, non_streaming_mode):
         processor = self.get_processor()

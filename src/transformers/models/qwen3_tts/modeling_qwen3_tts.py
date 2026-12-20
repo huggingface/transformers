@@ -1032,6 +1032,12 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         if speaker_embeddings is not None:
             speaker_mask = self.get_placeholder_mask(input_ids, speaker_embeddings)
             input_ids = input_ids.masked_fill(speaker_mask, self.config.audio_pad_token_id)
+        else:
+            torch_compilable_check(
+                (input_ids != self.config.audio_token_id).all(),
+                "The prompts hold speaker placeholders (`audio_token_id`): pass the reference recordings' "
+                "`input_features` or their `speaker_embeddings`.",
+            )
         inputs_embeds = self.model.embed_text(input_ids)
         if codec_ids is not None:
             inputs_embeds = inputs_embeds + self.embed_audio_frames(codec_ids, codec_mask)
@@ -1086,6 +1092,11 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         """
         if (input_features is not None) and (speaker_embeddings is not None):
             raise ValueError("Pass either `input_features` or `speaker_embeddings`, not both.")
+        if labels is not None and labels.ndim == 3 and codec_ids is None:
+            raise ValueError(
+                "Labels of every codebook are aligned with the codec stream, whose frames the code predictor reads: "
+                "pass the `codec_ids` prepared by `Qwen3TTSProcessor`."
+            )
         if inputs_embeds is None:
             if input_features is not None:
                 speaker_embeddings = self.model.get_speaker_embeddings(input_features, feature_attention_mask)

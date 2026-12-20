@@ -258,6 +258,10 @@ class Qwen3TTSProcessor(ProcessorMixin):
                     generation_prompt=generation_prompt,
                 )
             )
+        if num_cloned_voices and audio is None and speaker_embeddings is None:
+            raise ValueError(
+                "Conversations that clone a voice need its recording (`audio`) or its precomputed `speaker_embeddings`."
+            )
         if speaker_embeddings is not None and len(speaker_embeddings) != num_cloned_voices:
             raise ValueError(
                 f"Got {len(speaker_embeddings)} speaker embeddings for {num_cloned_voices} conversations with a cloned voice."

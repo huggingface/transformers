@@ -55,8 +55,9 @@ if is_torch_available():
 
 FIXTURES = Path(__file__).parent.parent.parent / "fixtures/qwen3_tts"
 
-# The tiny models' text stream tokens and codec tokens, as `Qwen3TTSProcessor` lays them out
-TEXT_PAD, TEXT_BOS, TEXT_EOS, AUDIO_TOKEN = 0, 1, 2, 10
+# The tiny models' text stream tokens and codec tokens, as `Qwen3TTSProcessor` lays them out. The speaker placeholder is
+# an id the common tests' prompts never hold: they pad batches with ids below 5 and build some prompts from ids 10-15.
+TEXT_PAD, TEXT_BOS, TEXT_EOS, AUDIO_TOKEN = 0, 1, 2, 9
 CODEC_EOS, NOTHINK, THINK_BOS, THINK_EOS, CODEC_PAD, CODEC_BOS = 3, 5, 6, 7, 8, 9
 HEADER = [11, 12, 13]
 FIRST_TEXT_TOKEN = 14
@@ -189,6 +190,8 @@ class Qwen3TTSModelTester:
 
     def prepare_config_and_inputs(self):
         input_ids = ids_tensor([self.batch_size, self.seq_length], self.vocab_size)
+        # random text, without the speaker placeholder, which needs a speaker embedding
+        input_ids[input_ids == AUDIO_TOKEN] = FIRST_TEXT_TOKEN
         attention_mask = torch.ones([self.batch_size, self.seq_length], dtype=torch.long, device=torch_device)
         return self.get_config(), input_ids, attention_mask
 
@@ -675,6 +678,21 @@ class Qwen3TTSForwardTest(unittest.TestCase):
             cached = model(input_ids=next_ids, attention_mask=full_mask, cache=prefill.cache, use_cache=True)
             full = model(input_ids=torch.cat([input_ids, next_ids], dim=1), attention_mask=full_mask, use_cache=False)
         torch.testing.assert_close(cached.logits[:, -1], full.logits[:, -1], atol=1e-6, rtol=1e-5)
+
+    def test_missing_inputs_raise_clear_errors(self):
+        model = self.get_model()
+        inputs = build_inputs(random_texts((5,)), clone_voice=True)
+        inputs.pop("trailing_text_ids")
+        # a speaker placeholder without the speaker embedding to add there
+        with self.assertRaisesRegex(ValueError, "speaker_embeddings"):
+            model(**inputs)
+        # labels of every codebook are aligned with the codec stream, whose frames the code predictor reads
+        training = build_inputs(random_texts((3,)), targets=random_frames((2,)))
+        embeds = model.get_inputs_embeds(
+            training["input_ids"], training["attention_mask"], training["codec_ids"], training["codec_mask"]
+        )
+        with self.assertRaisesRegex(ValueError, "codec_ids"):
+            model(inputs_embeds=embeds, attention_mask=training["attention_mask"], labels=training["labels"])
 
     def test_first_codebook_labels_alone_train_the_language_model(self):
         model = self.get_model()
