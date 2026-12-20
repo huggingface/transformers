@@ -636,6 +636,41 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
         self.assertEqual([tuple(frames.shape) for frames in as_list], [(0, 2), (0, 2)])
         self.assertEqual(int(stopped.audio_codes_mask.sum()), 0)
 
+    def test_sampling_from_the_top_token_only_is_greedy(self):
+        model = self.get_model()
+        inputs = self.generate_inputs(lengths=(5,))
+        with torch.no_grad():
+            greedy = model.generate(**inputs).audio_codes
+            # saved sampling settings keeping only the top token, for both stages: the frames are greedy for any seed
+            model.generation_config = GenerationConfig(
+                max_new_tokens=6,
+                do_sample=True,
+                top_k=1,
+                temperature=0.7,
+                subtalker_dosample=True,
+                subtalker_top_k=1,
+                subtalker_temperature=0.6,
+                return_dict_in_generate=True,
+            )
+            for seed in (11, 29):
+                set_seed(seed)
+                torch.testing.assert_close(model.generate(**inputs).audio_codes, greedy)
+            # a code predictor setting passed to `generate` takes precedence over the saved one
+            model.generation_config.subtalker_top_k = 50
+            torch.testing.assert_close(model.generate(**inputs, subtalker_top_k=1).audio_codes, greedy)
+
+    def test_standard_generation_kwargs_reach_the_language_model(self):
+        model = self.get_model()
+        inputs = self.generate_inputs(lengths=(5,))
+        with torch.no_grad():
+            first = int(model.generate(**inputs).audio_codes[0, 0, 0])
+            banned = model.generate(**inputs, bad_words_ids=[[first]], output_scores=True)
+        self.assertNotEqual(int(banned.audio_codes[0, 0, 0]), first)
+        self.assertTrue(torch.isneginf(banned.scores[0][0, first]))
+        # a misspelled argument is reported, not ignored
+        with self.assertRaisesRegex(ValueError, "not used by the model"):
+            model.generate(**inputs, subtalker_temperatur=0.4)
+
     def test_code_predictor_sampling_settings(self):
         model = self.get_model()
         model.generation_config.subtalker_top_k = 7
@@ -696,6 +731,24 @@ class Qwen3TTSForwardTest(unittest.TestCase):
             cached = model(input_ids=next_ids, attention_mask=full_mask, cache=prefill.cache, use_cache=True)
             full = model(input_ids=torch.cat([input_ids, next_ids], dim=1), attention_mask=full_mask, use_cache=False)
         torch.testing.assert_close(cached.logits[:, -1], full.logits[:, -1], atol=1e-6, rtol=1e-5)
+
+    def test_speaker_feature_validation(self):
+        model = self.get_model()
+        inputs = build_inputs(random_texts((5, 3)), clone_voice=True)
+        inputs.pop("trailing_text_ids")
+        features = torch.randn(2, 12, 8, device=torch_device)
+        with self.assertRaisesRegex(ValueError, "not both"):
+            model(**inputs, input_features=features, speaker_embeddings=torch.randn(2, 32, device=torch_device))
+        for mask, message in (
+            (torch.ones(2, 11), "first two dimensions"),
+            (torch.zeros(2, 12), "at least one valid mel frame"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                model(**inputs, input_features=features, feature_attention_mask=mask.to(torch_device))
+        config = Qwen3TTSModelTester(self).get_config(with_speaker_encoder=False)
+        without_encoder = Qwen3TTSForConditionalGeneration(config).to(torch_device)
+        with self.assertRaisesRegex(ValueError, "speaker encoder"):
+            without_encoder(**inputs, input_features=features)
 
     def test_missing_inputs_raise_clear_errors(self):
         model = self.get_model()

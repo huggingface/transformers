@@ -32,7 +32,8 @@ from transformers import (
     is_torch_available,
     pipeline,
 )
-from transformers.testing_utils import require_torch, slow
+from transformers.audio_utils import load_audio
+from transformers.testing_utils import require_librosa, require_soundfile, require_torch, slow
 from transformers.utils import is_soundfile_available
 
 from ...test_processing_common import ProcessorTesterMixin
@@ -371,6 +372,30 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
         with self.assertRaisesRegex(ValueError, "speaker_embeddings"):
             processor(text=prompt, audio_codes=[torch.randint(0, 8, (5, NUM_CODE_GROUPS))])
+
+    @require_librosa
+    @require_soundfile
+    def test_audio_loaded_from_a_path_is_resampled(self):
+        import soundfile as sf
+
+        processor = self.get_processor()
+        sampling_rate = processor.feature_extractor.sampling_rate
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "reference.wav")
+            sf.write(path, waveform(2048), sampling_rate // 2, subtype="FLOAT")
+            expected = processor.feature_extractor(
+                load_audio(path, sampling_rate=sampling_rate, backend="librosa"),
+                sampling_rate=sampling_rate,
+                return_tensors="pt",
+            )
+            conversation = [
+                {"role": "user", "content": [{"type": "audio", "path": path}, {"type": "text", "text": "Hello."}]}
+            ]
+            for kwargs in ({}, {"sampling_rate": sampling_rate}, {"audio_kwargs": {"sampling_rate": sampling_rate}}):
+                with self.subTest(kwargs=kwargs):
+                    inputs = self.render(processor, [conversation], load_audio_backend="librosa", **kwargs)
+                    torch.testing.assert_close(inputs["input_features"], expected["input_features"])
+                    self.assertTrue(inputs["feature_attention_mask"].all())
 
     @parameterized.expand([(False,), (True,)])
     def test_in_context_cloning(self, non_streaming_mode):
