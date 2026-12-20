@@ -24,7 +24,7 @@ from torch.nn import functional as F
 from ...decision import Question
 from ...decision.modeling_utils import DecisionMixin
 from ...modeling_utils import PreTrainedModel
-from ...utils import ModelOutput, auto_docstring, can_return_tuple
+from ...utils import ModelOutput, auto_docstring, can_return_tuple, torch_compilable_check
 from ..auto.modeling_auto import AutoModel
 from .audio_jev import JevAudioAdaptor, JevAudioEncoder, JevTinyAudioEncoder
 from .configuration_qwen_audio_jev import QwenAudioJevConfig
@@ -326,16 +326,21 @@ class QwenAudioJevForAudioDecision(DecisionMixin, PreTrainedModel):
                 raise ValueError("Use marks or decision positions, not both.")
             if not all(t is not None and t.shape == (1, 1) for t in (marks, num_options, question_type_ids)):
                 raise ValueError("Qwen-Audio-Jev expects one mark, option count and question type per prompt.")
-            if not 0 <= question_type_ids.item() < len(Question.questions_types):
-                raise ValueError("Unknown decision question type.")
-            decision_position = marks.item() - 1
-        if (decision_position is None) == (decision_positions is None):
-            raise ValueError("Provide one decision_position or streaming decision_positions")
-        positions = [int(decision_position)] if decision_positions is None else [int(p) for p in decision_positions]
-        if not positions or any(not 0 <= p < input_ids.shape[1] for p in positions):
-            raise ValueError("Decision position is outside the prefix")
-        if decision_positions is not None and (self.config.variant != "tiny" or positions != sorted(set(positions))):
-            raise ValueError("Streaming requires Qwen-Audio-3.1-Jev-Tiny and strictly increasing decision positions")
+            torch_compilable_check((marks > 0) & (marks <= input_ids.shape[1]), "Decision mark is outside the prefix")
+        else:
+            if (decision_position is None) == (decision_positions is None):
+                raise ValueError("Provide one decision_position or streaming decision_positions")
+            positions = (
+                [int(decision_position)] if decision_positions is None else [int(p) for p in decision_positions]
+            )
+            if not positions or any(not 0 <= p < input_ids.shape[1] for p in positions):
+                raise ValueError("Decision position is outside the prefix")
+            if decision_positions is not None and (
+                self.config.variant != "tiny" or positions != sorted(set(positions))
+            ):
+                raise ValueError(
+                    "Streaming requires Qwen-Audio-3.1-Jev-Tiny and strictly increasing decision positions"
+                )
         mask_token = input_ids == -60
         embeds = self.get_input_embeddings()(input_ids.clamp(min=0)).masked_fill(mask_token[..., None], 0)
         acoustic = self.encode_audio(speech)
@@ -349,7 +354,10 @@ class QwenAudioJevForAudioDecision(DecisionMixin, PreTrainedModel):
         hidden = self._decoder(
             inputs_embeds=embeds, attention_mask=attention_mask, position_ids=position_ids, use_cache=False
         ).last_hidden_state
-        state = hidden[:, positions] if decision_positions is not None else hidden[:, positions[0]]
+        if marks is not None:
+            state = hidden.index_select(1, marks[0] - 1).squeeze(1)
+        else:
+            state = hidden[:, positions] if decision_positions is not None else hidden[:, positions[0]]
         heads = self.jev_decision_head
         output = JevModelOutput(
             choice_logits=heads.choice(state),
@@ -358,16 +366,22 @@ class QwenAudioJevForAudioDecision(DecisionMixin, PreTrainedModel):
             decision_state=state,
         )
         if marks is not None:
-            kind = Question.questions_types[question_type_ids.item()]
-            count = num_options.item()
-            if kind == "noul":
-                # Softmax over [logit, 0] gives the binary head's sigmoid probability for true.
-                scores = torch.cat((output.noul_logits, torch.zeros_like(output.noul_logits)))
-            else:
-                scores = output.choice_logits[0] if kind == "choice" else output.score_logits[0]
-            if not 2 <= count <= scores.numel():
-                raise ValueError(f"Invalid number of options for the {kind} head: {count}")
-            output["logits"] = scores[:count]
+            # Softmax over [logit, 0] preserves the binary head's sigmoid probability for true.
+            by_type = {
+                "noul": F.pad(output.noul_logits, (0, 1)),
+                "choice": output.choice_logits[0],
+                "score": output.score_logits[0],
+            }
+            # As in JevForDecision, select the active rows in the shared question type order.
+            groups = [by_type[kind] for kind in Question.questions_types]
+            logits = torch.cat(groups)
+            sizes = torch.tensor([group.numel() for group in groups], device=logits.device)
+            kind, count = question_type_ids[0], num_options[0]
+            torch_compilable_check((kind >= 0) & (kind < len(groups)), "Unknown decision question type.")
+            torch_compilable_check((count >= 2) & (count <= sizes[kind]), "Invalid number of decision options.")
+            start = (sizes.cumsum(0) - sizes)[kind]
+            rows = torch.arange(logits.numel(), device=logits.device)
+            output["logits"] = logits[(rows >= start) & (rows < start + count)]
         return output
 
 
