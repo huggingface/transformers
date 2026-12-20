@@ -30,7 +30,15 @@ if is_torch_available():
 
 
 class Qwen3TTSProcessorKwargs(ProcessingKwargs, total=False):
-    pass
+    """
+    non_streaming_mode (`bool`, *optional*):
+        Whether the prompt holds the whole text to speak, or only its first token, the model reading the rest one token
+        per generated frame. By default, as in the original's modes, prompts with a built-in speaker or an instruction
+        (CustomVoice, VoiceDesign) hold the whole text, and the others (voice cloning) only its first token. Training
+        prompts always hold the whole text.
+    """
+
+    non_streaming_mode: bool
 
 
 @dataclass
@@ -146,7 +154,6 @@ class Qwen3TTSProcessor(ProcessorMixin):
         speaker_embeddings: "torch.Tensor | None" = None,
         speaker: str | list[str | None] | None = None,
         language: str | list[str | None] | None = None,
-        non_streaming_mode: bool | None = None,
         **kwargs: Unpack[Qwen3TTSProcessorKwargs],
     ) -> BatchFeature:
         r"""
@@ -164,10 +171,6 @@ class Qwen3TTSProcessor(ProcessorMixin):
             Built-in speaker of each conversation (a key of `speaker_ids`), for checkpoints that have them.
         language (`str` or `list[str]`, *optional*):
             Language of each conversation (a key of `language_ids`). By default, or with `"auto"`, the model detects it.
-        non_streaming_mode (`bool`, *optional*):
-            Whether the prompt holds the whole text to speak. By default, as in the original, the prompt holds its first
-            token and the model reads the rest one token per generated frame. Training prompts always hold the whole
-            text.
 
         Returns:
             [`BatchFeature`] with the text stream `input_ids` and its `attention_mask`, the codec stream `codec_ids` and
@@ -189,6 +192,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
                 "Pass the recordings either as waveforms (`audio`) or precomputed (`audio_codes`, `speaker_embeddings`)."
             )
 
+        non_streaming_mode = output_kwargs.get("non_streaming_mode")
         prompts = [text] if isinstance(text, str) else list(text)
         speakers = self._per_prompt(speaker, len(prompts), "speaker")
         languages = self._per_prompt(language, len(prompts), "language")
@@ -229,6 +233,11 @@ class Qwen3TTSProcessor(ProcessorMixin):
                     "A conversation clones a voice from a recording or uses a built-in speaker, not both."
                 )
             clones_voice = speaker_name is None and bool(recordings)
+            if non_streaming_mode is None:
+                # the original's defaults: its CustomVoice and VoiceDesign modes hold the whole text, cloning does not
+                holds_whole_text = speaker_name is not None or instruction is not None
+            else:
+                holds_whole_text = non_streaming_mode
             if clones_voice:
                 num_cloned_voices += 1
                 if audio is not None:
@@ -245,7 +254,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
                     speaker=speaker_name,
                     language=language_name,
                     clones_voice=clones_voice,
-                    non_streaming_mode=bool(non_streaming_mode) or has_target,
+                    non_streaming_mode=holds_whole_text or has_target,
                     generation_prompt=generation_prompt,
                 )
             )

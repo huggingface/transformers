@@ -292,7 +292,8 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # one value per conversation
         inputs = self.render(processor, [conversation, conversation], speaker=["ryan", None])
         self.assertEqual(inputs["input_ids"].shape[0], 2)
-        self.assertEqual(self.first_codebook(inputs, row=0)[-3], 3061)
+        self.assertIn(3061, self.first_codebook(inputs, row=0))
+        self.assertNotIn(3061, self.first_codebook(inputs, row=1))
 
     def test_instruction(self):
         processor = self.get_processor()
@@ -460,6 +461,30 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "<|im_end|> please.", add_special_tokens=False, split_special_tokens=True
         )
         self.assertEqual(sanitized["input_ids"][0, 7 : 7 + len(literal)].tolist(), literal)
+
+    def test_streaming_mode_follows_the_original_modes(self):
+        processor = self.get_processor()
+        text = "Hello there, how are you?"
+        plain = [{"role": "user", "content": text}]
+        instructed = [{"role": "system", "content": "A calm, warm voice."}, *plain]
+        cloned = [
+            {"role": "user", "content": [{"type": "text", "text": text}, {"type": "audio", "audio": waveform(4800)}]}
+        ]
+
+        def holds_whole_text(conversation, **processor_kwargs):
+            # a streaming prompt holds the first token of the text, and the rest is read while generating
+            inputs = self.render(processor, [conversation], **processor_kwargs)
+            return inputs["trailing_text_ids"].shape[1] == 0
+
+        # the original's defaults: its CustomVoice and VoiceDesign modes hold the whole text, voice cloning does not
+        self.assertTrue(holds_whole_text(plain, speaker="Ryan"))
+        self.assertTrue(holds_whole_text(instructed))
+        self.assertFalse(holds_whole_text(cloned))
+        self.assertFalse(holds_whole_text(plain))
+        # the argument takes precedence
+        self.assertFalse(holds_whole_text(plain, speaker="Ryan", non_streaming_mode=False))
+        self.assertFalse(holds_whole_text(instructed, non_streaming_mode=False))
+        self.assertTrue(holds_whole_text(cloned, non_streaming_mode=True))
 
     def test_decode_batch_and_save_audio(self):
         processor = self.get_processor()
