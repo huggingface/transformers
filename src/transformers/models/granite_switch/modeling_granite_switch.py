@@ -149,7 +149,9 @@ SWITCH_STATE_LAYER_TYPE = "granite_switch_attention"
 
 def map_switch_state(state: GraniteSwitchState, function: Callable[[torch.Tensor], torch.Tensor]):
     """Apply `function` to every field of `state`, which is how the cache treats it like the K/V."""
-    return replace(state, **{field.name: function(getattr(state, field.name)) for field in fields(state)})
+    return replace(
+        state, **{state_field.name: function(getattr(state, state_field.name)) for state_field in fields(state)}
+    )
 
 
 class GraniteSwitchDynamicLayer(DynamicLayer):
@@ -172,8 +174,10 @@ class GraniteSwitchDynamicLayer(DynamicLayer):
             self.switch_state = replace(
                 new_state,
                 **{
-                    field.name: torch.cat([getattr(self.switch_state, field.name), getattr(new_state, field.name)], 1)
-                    for field in fields(new_state)
+                    state_field.name: torch.cat(
+                        [getattr(self.switch_state, state_field.name), getattr(new_state, state_field.name)], 1
+                    )
+                    for state_field in fields(new_state)
                 },
             )
 
@@ -232,8 +236,8 @@ class GraniteSwitchStaticLayer(StaticLayer):
         self.switch_state_length = self.switch_state_length.to(new_state.adapter_index.device)
         # Prefill is never compiled, and that is where this runs, as for the K/V.
         if not is_torchdynamo_compiling():
-            for field in fields(self.switch_state):
-                torch._dynamo.mark_static_address(getattr(self.switch_state, field.name))
+            for state_field in fields(self.switch_state):
+                torch._dynamo.mark_static_address(getattr(self.switch_state, state_field.name))
             torch._dynamo.mark_static_address(self.switch_state_length)
 
     def update_switch_state(self, new_state: GraniteSwitchState) -> None:
@@ -243,8 +247,10 @@ class GraniteSwitchStaticLayer(StaticLayer):
         seq_len = new_state.adapter_index.shape[1]
         positions = torch.arange(seq_len, device=self.switch_state_length.device) + self.switch_state_length
         self.switch_state_length.add_(seq_len)
-        for field in fields(new_state):
-            getattr(self.switch_state, field.name).index_copy_(1, positions, getattr(new_state, field.name))
+        for state_field in fields(new_state):
+            getattr(self.switch_state, state_field.name).index_copy_(
+                1, positions, getattr(new_state, state_field.name)
+            )
 
     def get_switch_state(self) -> GraniteSwitchState | None:
         """
@@ -264,8 +270,8 @@ class GraniteSwitchStaticLayer(StaticLayer):
     def reset(self) -> None:
         super().reset()
         if self.switch_state is not None:
-            for field in fields(self.switch_state):
-                getattr(self.switch_state, field.name).zero_()
+            for state_field in fields(self.switch_state):
+                getattr(self.switch_state, state_field.name).zero_()
             self.switch_state_length.zero_()
 
     def crop(self, tokens_to_remove: int) -> None:

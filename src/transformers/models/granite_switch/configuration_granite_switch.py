@@ -17,6 +17,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from dataclasses import field
 from typing import Any
 
 from huggingface_hub.dataclasses import strict
@@ -48,14 +49,15 @@ SWITCH_LAYER_SLOTS = 2
 @strict
 class GraniteSwitchConfig(PreTrainedConfig):
     r"""
-    num_hidden_layers (`int`, *optional*, defaults to 32):
+    num_hidden_layers (`int`, *optional*, defaults to 42):
         Number of decoder layers. With adapters, the value in `config.json` also counts the switch's two
         layer slots (a 40-layer checkpoint lists 42); they are removed on load and added back on save.
     layer_types (`list[str]`, *optional*):
         Layer type of each decoder layer, all `"full_attention"` by default. With adapters, the value in
         `config.json` starts with one entry per switch slot, like `num_hidden_layers`.
-    num_adapters (`int`, *optional*, defaults to 0):
+    num_adapters (`int`, *optional*, defaults to 12):
         Number of adapter slots. Each slot holds a LoRA adapter or a probe head. Adapter index 0 is the base model.
+        With `0`, the adapter lists are dropped and the model runs as its base.
     adapter_token_ids (`list[int]`, *optional*):
         Control token of each slot: `adapter_token_ids[i]` selects adapter `i + 1`. Required when
         `num_adapters > 0`.
@@ -64,7 +66,7 @@ class GraniteSwitchConfig(PreTrainedConfig):
         `adapter_token_ids`.
     adapter_names (`list[str]`, *optional*):
         Name of each adapter slot.
-    max_lora_rank (`int`, *optional*, defaults to 8):
+    max_lora_rank (`int`, *optional*, defaults to 32):
         Rank every adapter's weights are zero-padded to.
     adapter_ranks (`list[int]`, *optional*):
         LoRA rank of each adapter. The maximum must equal `max_lora_rank`.
@@ -118,41 +120,59 @@ class GraniteSwitchConfig(PreTrainedConfig):
     base_model_tp_plan = None
     base_model_ep_plan = None
 
-    vocab_size: int = 32000
-    hidden_size: int = 4096
-    intermediate_size: int = 11008
-    num_hidden_layers: int = 32
-    num_attention_heads: int = 32
-    num_key_value_heads: int | None = None
+    # Base model defaults are those of ibm-granite/granite-switch-4.1-3b-preview.
+    vocab_size: int = 100365
+    hidden_size: int = 2560
+    intermediate_size: int = 8192
+    num_hidden_layers: int = 42
+    num_attention_heads: int = 40
+    num_key_value_heads: int | None = 8
     hidden_act: str = "silu"
-    max_position_embeddings: int = 2048
-    initializer_range: float = 0.02
-    rms_norm_eps: float = 1e-6
+    max_position_embeddings: int = 131072
+    initializer_range: float = 0.1
+    rms_norm_eps: float = 1e-5
     use_cache: bool = True
-    pad_token_id: int | None = None
-    bos_token_id: int | None = 1
-    eos_token_id: int | list[int] | None = 2
-    tie_word_embeddings: bool = False
+    pad_token_id: int | None = 100256
+    bos_token_id: int | None = 100257
+    eos_token_id: int | list[int] | None = 100257
+    tie_word_embeddings: bool = True
     rope_parameters: RopeParameters | dict | None = None
     attention_bias: bool = False
     attention_dropout: float | int | None = 0.0
-    embedding_multiplier: int | float | None = 1.0
-    logits_scaling: int | float | None = 1.0
-    residual_multiplier: int | float | None = 1.0
-    attention_multiplier: int | float | None = 1.0
+    embedding_multiplier: int | float | None = 12.0
+    logits_scaling: int | float | None = 10.0
+    residual_multiplier: int | float | None = 0.22
+    attention_multiplier: int | float | None = 0.015625
 
     # The parent's fixed 1024 default is the wrong width for a dense base, so an unset value is
     # resolved to `intermediate_size` in `__post_init__` instead.
     shared_intermediate_size: int | None = None
     position_embedding_type: str | None = "rope"
     layer_types: list[str] | None = None
+    default_theta = 10_000_000.0
 
-    num_adapters: int = 0
-    adapter_token_ids: list[int] | None = None
-    adapter_substitute_token_ids: list[int] | None = None
-    adapter_names: list[str] | None = None
-    max_lora_rank: int = 8
-    adapter_ranks: list[int] | None = None
+    # Adapter defaults are the twelve adapters of the same checkpoint.
+    num_adapters: int = 12
+    adapter_token_ids: list[int] | None = field(default_factory=lambda: list(range(100352, 100364)))
+    adapter_substitute_token_ids: list[int] | None = field(default_factory=lambda: [100264] * 5 + [27] * 6 + [100264])
+    adapter_names: list[str] | None = field(
+        default_factory=lambda: [
+            "citations",
+            "query_rewrite",
+            "query_clarification",
+            "hallucination_detection",
+            "answerability",
+            "factuality-detection",
+            "policy-guardrails",
+            "factuality-correction",
+            "guardian-core",
+            "uncertainty",
+            "requirement-check",
+            "context-attribution",
+        ]
+    )
+    max_lora_rank: int = 32
+    adapter_ranks: list[int] | None = field(default_factory=lambda: [16, 32, 32, 16, 16, 32, 16, 32, 16, 32, 16, 16])
     lora_target_modules: list[str] | None = None
 
     adapter_kinds: list[str] | None = None
@@ -178,6 +198,12 @@ class GraniteSwitchConfig(PreTrainedConfig):
                 "weight layout. Only the fused layout is supported: qkv_proj and shared_mlp.input_linear "
                 "must be single pre-fused tensors. Rebuild the checkpoint."
             )
+
+        if self.num_adapters == 0:
+            # The adapter lists default to the checkpoint's twelve adapters, which a config without adapters must not
+            # carry.
+            self.adapter_token_ids = self.adapter_substitute_token_ids = None
+            self.adapter_names = self.adapter_ranks = None
 
         if self.num_adapters > 0:
             if self.num_hidden_layers <= SWITCH_LAYER_SLOTS:
@@ -218,7 +244,7 @@ class GraniteSwitchConfig(PreTrainedConfig):
 
         if self.lora_target_modules is None:
             self.lora_target_modules = (
-                ["qkv_proj", "o_proj", "shared_input_linear", "shared_output_linear"] if self.num_lora_rows > 0 else []
+                ["o_proj", "qkv_proj", "shared_input_linear", "shared_output_linear"] if self.num_lora_rows > 0 else []
             )
 
         # The hybrid parent's `__post_init__` resolves mamba geometry from fields this config

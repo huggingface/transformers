@@ -15,7 +15,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 import torch
@@ -70,14 +70,15 @@ SWITCH_LAYER_SLOTS = 2
 @strict
 class GraniteSwitchConfig(GraniteMoeHybridConfig):
     r"""
-    num_hidden_layers (`int`, *optional*, defaults to 32):
+    num_hidden_layers (`int`, *optional*, defaults to 42):
         Number of decoder layers. With adapters, the value in `config.json` also counts the switch's two
         layer slots (a 40-layer checkpoint lists 42); they are removed on load and added back on save.
     layer_types (`list[str]`, *optional*):
         Layer type of each decoder layer, all `"full_attention"` by default. With adapters, the value in
         `config.json` starts with one entry per switch slot, like `num_hidden_layers`.
-    num_adapters (`int`, *optional*, defaults to 0):
+    num_adapters (`int`, *optional*, defaults to 12):
         Number of adapter slots. Each slot holds a LoRA adapter or a probe head. Adapter index 0 is the base model.
+        With `0`, the adapter lists are dropped and the model runs as its base.
     adapter_token_ids (`list[int]`, *optional*):
         Control token of each slot: `adapter_token_ids[i]` selects adapter `i + 1`. Required when
         `num_adapters > 0`.
@@ -86,7 +87,7 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
         `adapter_token_ids`.
     adapter_names (`list[str]`, *optional*):
         Name of each adapter slot.
-    max_lora_rank (`int`, *optional*, defaults to 8):
+    max_lora_rank (`int`, *optional*, defaults to 32):
         Rank every adapter's weights are zero-padded to.
     adapter_ranks (`list[int]`, *optional*):
         LoRA rank of each adapter. The maximum must equal `max_lora_rank`.
@@ -141,12 +142,48 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
     # rather than inherited.
     attribute_map = AttributeError()
 
-    num_adapters: int = 0
-    adapter_token_ids: list[int] | None = None
-    adapter_substitute_token_ids: list[int] | None = None
-    adapter_names: list[str] | None = None
-    max_lora_rank: int = 8
-    adapter_ranks: list[int] | None = None
+    # Base model defaults are those of ibm-granite/granite-switch-4.1-3b-preview.
+    vocab_size: int = 100365
+    hidden_size: int = 2560
+    intermediate_size: int = 8192
+    num_hidden_layers: int = 42
+    num_attention_heads: int = 40
+    num_key_value_heads: int | None = 8
+    max_position_embeddings: int = 131072
+    initializer_range: float = 0.1
+    rms_norm_eps: float = 1e-5
+    pad_token_id: int | None = 100256
+    bos_token_id: int | None = 100257
+    eos_token_id: int | list[int] | None = 100257
+    tie_word_embeddings: bool = True
+    embedding_multiplier: int | float | None = 12.0
+    logits_scaling: int | float | None = 10.0
+    residual_multiplier: int | float | None = 0.22
+    attention_multiplier: int | float | None = 0.015625
+    default_theta = 10_000_000.0
+
+    # Adapter defaults are the twelve adapters of the same checkpoint.
+    num_adapters: int = 12
+    adapter_token_ids: list[int] | None = field(default_factory=lambda: list(range(100352, 100364)))
+    adapter_substitute_token_ids: list[int] | None = field(default_factory=lambda: [100264] * 5 + [27] * 6 + [100264])
+    adapter_names: list[str] | None = field(
+        default_factory=lambda: [
+            "citations",
+            "query_rewrite",
+            "query_clarification",
+            "hallucination_detection",
+            "answerability",
+            "factuality-detection",
+            "policy-guardrails",
+            "factuality-correction",
+            "guardian-core",
+            "uncertainty",
+            "requirement-check",
+            "context-attribution",
+        ]
+    )
+    max_lora_rank: int = 32
+    adapter_ranks: list[int] | None = field(default_factory=lambda: [16, 32, 32, 16, 16, 32, 16, 32, 16, 32, 16, 16])
     lora_target_modules: list[str] | None = None
 
     adapter_kinds: list[str] | None = None
@@ -223,6 +260,12 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
                 "must be single pre-fused tensors. Rebuild the checkpoint."
             )
 
+        if self.num_adapters == 0:
+            # The adapter lists default to the checkpoint's twelve adapters, which a config without adapters must not
+            # carry.
+            self.adapter_token_ids = self.adapter_substitute_token_ids = None
+            self.adapter_names = self.adapter_ranks = None
+
         if self.num_adapters > 0:
             if self.num_hidden_layers <= SWITCH_LAYER_SLOTS:
                 raise ValueError(
@@ -262,7 +305,7 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
 
         if self.lora_target_modules is None:
             self.lora_target_modules = (
-                ["qkv_proj", "o_proj", "shared_input_linear", "shared_output_linear"] if self.num_lora_rows > 0 else []
+                ["o_proj", "qkv_proj", "shared_input_linear", "shared_output_linear"] if self.num_lora_rows > 0 else []
             )
 
         # The hybrid parent's `__post_init__` resolves mamba geometry from fields this config
@@ -493,7 +536,9 @@ class GraniteSwitchState:
 
 def map_switch_state(state: GraniteSwitchState, function: Callable[[torch.Tensor], torch.Tensor]):
     """Apply `function` to every field of `state`, which is how the cache treats it like the K/V."""
-    return replace(state, **{field.name: function(getattr(state, field.name)) for field in fields(state)})
+    return replace(
+        state, **{state_field.name: function(getattr(state, state_field.name)) for state_field in fields(state)}
+    )
 
 
 class GraniteSwitchInference(nn.Module, ABC):
@@ -558,8 +603,10 @@ class GraniteSwitchDynamicLayer(DynamicLayer):
             self.switch_state = replace(
                 new_state,
                 **{
-                    field.name: torch.cat([getattr(self.switch_state, field.name), getattr(new_state, field.name)], 1)
-                    for field in fields(new_state)
+                    state_field.name: torch.cat(
+                        [getattr(self.switch_state, state_field.name), getattr(new_state, state_field.name)], 1
+                    )
+                    for state_field in fields(new_state)
                 },
             )
 
@@ -618,8 +665,8 @@ class GraniteSwitchStaticLayer(StaticLayer):
         self.switch_state_length = self.switch_state_length.to(new_state.adapter_index.device)
         # Prefill is never compiled, and that is where this runs, as for the K/V.
         if not is_torchdynamo_compiling():
-            for field in fields(self.switch_state):
-                torch._dynamo.mark_static_address(getattr(self.switch_state, field.name))
+            for state_field in fields(self.switch_state):
+                torch._dynamo.mark_static_address(getattr(self.switch_state, state_field.name))
             torch._dynamo.mark_static_address(self.switch_state_length)
 
     def update_switch_state(self, new_state: GraniteSwitchState) -> None:
@@ -629,8 +676,10 @@ class GraniteSwitchStaticLayer(StaticLayer):
         seq_len = new_state.adapter_index.shape[1]
         positions = torch.arange(seq_len, device=self.switch_state_length.device) + self.switch_state_length
         self.switch_state_length.add_(seq_len)
-        for field in fields(new_state):
-            getattr(self.switch_state, field.name).index_copy_(1, positions, getattr(new_state, field.name))
+        for state_field in fields(new_state):
+            getattr(self.switch_state, state_field.name).index_copy_(
+                1, positions, getattr(new_state, state_field.name)
+            )
 
     def get_switch_state(self) -> GraniteSwitchState | None:
         """
@@ -650,8 +699,8 @@ class GraniteSwitchStaticLayer(StaticLayer):
     def reset(self) -> None:
         super().reset()
         if self.switch_state is not None:
-            for field in fields(self.switch_state):
-                getattr(self.switch_state, field.name).zero_()
+            for state_field in fields(self.switch_state):
+                getattr(self.switch_state, state_field.name).zero_()
             self.switch_state_length.zero_()
 
     def crop(self, tokens_to_remove: int) -> None:
