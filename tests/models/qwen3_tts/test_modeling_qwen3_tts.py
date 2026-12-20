@@ -474,14 +474,17 @@ class Qwen3TTSTrainingTest(unittest.TestCase):
 
     @require_accelerate
     def test_trainer_gradient_accumulation_matches_one_batch(self):
-        inputs = self.training_inputs()
+        # examples of the same length: the mean over one batch of two is the mean of the two micro-batches' means
+        inputs = build_inputs(random_texts([4, 4]), clone_voice=True, targets=random_frames((2, 2)))
+        inputs["speaker_embeddings"] = torch.randn(2, 32, generator=torch.Generator().manual_seed(2)).to(torch_device)
         examples = [{key: value[index].cpu() for key, value in inputs.items()} for index in range(2)]
 
         def collate(batch):
             return {key: torch.stack([example[key] for example in batch]) for key in batch[0]}
 
-        def trained_weights(batch_size, accumulation_steps):
+        def update(batch_size, accumulation_steps):
             model = self.get_model()
+            before = [parameter.detach().clone() for parameter in model.parameters()]
             with tempfile.TemporaryDirectory() as directory:
                 arguments = TrainingArguments(
                     output_dir=directory,
@@ -496,15 +499,16 @@ class Qwen3TTSTrainingTest(unittest.TestCase):
                     remove_unused_columns=False,
                     use_cpu=torch_device == "cpu",
                 )
-                Trainer(model=model, args=arguments, train_dataset=examples, data_collator=collate).train()
-            return model.lm_head.weight.detach().clone()
+                trainer = Trainer(model=model, args=arguments, train_dataset=examples, data_collator=collate)
+                loss = trainer.train().training_loss
+            return loss, [parameter.detach() - start for parameter, start in zip(model.parameters(), before)]
 
-        # the loss averages over the batch's labelled tokens, so two micro-batches of one example match one batch of
-        # two up to how the frames split between them: compare the update directions
-        one_batch, accumulated = trained_weights(2, 1), trained_weights(1, 2)
-        self.assertGreater(
-            torch.nn.functional.cosine_similarity(one_batch.flatten(), accumulated.flatten(), dim=0), 0.9
-        )
+        # the reported loss and the parameter updates
+        (one_batch_loss, one_batch), (accumulated_loss, accumulated) = update(2, 1), update(1, 2)
+        self.assertAlmostEqual(accumulated_loss, one_batch_loss, places=5)
+        self.assertTrue(any(step.abs().sum() > 0 for step in one_batch))
+        for step, accumulated_step in zip(one_batch, accumulated):
+            torch.testing.assert_close(accumulated_step, step)
 
 
 @require_torch
