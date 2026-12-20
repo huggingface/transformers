@@ -194,7 +194,7 @@ class Cosmos3EdgeVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Cosmos3EdgeModelTest(VLMModelTest, unittest.TestCase):
+class Cosmos3EdgeModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Cosmos3EdgeVisionText2TextModelTester
     test_torch_exportable = False  # packed patch spans require data-dependent shape handling
 
