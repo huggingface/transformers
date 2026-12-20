@@ -29,12 +29,10 @@ The model checkpoints can be found [here](https://huggingface.co/collections/Qwe
 
 <!-- TODO: contact Qwen to add checkpoints to their org! -->
 
-Qwen3-TTS generates codes for a separate audio codec, which decodes them to a waveform. That codec is its own
-model, documented in [Qwen3-TTS Tokenizer](./qwen3_tts_tokenizer). Its configuration is stored in
-`model.config.audio_config`, defaulting to [`Qwen3TTSTokenizerConfig`].
-The processor loads the codec alongside the text tokenizer and the feature extractor, so
-[`~Qwen3TTSProcessor.decode`] works without setting it up yourself. Codec weights remain separate from the
-TTS model weights; loading the TTS model does not instantiate a second codec.
+Qwen3-TTS generates codes for a separate audio codec, which decodes them to a waveform. That codec is its own model,
+documented in [Qwen3-TTS Tokenizer](./qwen3_tts_tokenizer). The processor loads it alongside the text tokenizer and
+speaker feature extractor, so [`~Qwen3TTSProcessor.decode`] works without setting it up yourself. The codec weights
+remain separate from the TTS model weights.
 
 [`Qwen3TTSForConditionalGeneration`] is a [`Qwen3TTSModel`] base model plus two heads. The base model holds the
 language model (a [`Qwen3Model`] built from `config.text_config`), the text embedding and its projection, and, for the
@@ -45,194 +43,149 @@ This model was contributed by [Vandit Shah](https://huggingface.co/shahvandit).
 
 ## Usage Tips
 
-### Basic Text-to-Speech
+The processor renders a conversation with the checkpoint's chat template and builds two aligned input streams: text
+tokens and codec tokens. Pass its output to `generate`, then decode the returned audio codes with their mask.
 
-The processor bundles the text tokenizer, the speaker feature extractor, and the audio tokenizer. Build a conversation
-with [`~Qwen3TTSProcessor.apply_chat_template`], generate the speech codes, then decode them to audio with
-[`~Qwen3TTSProcessor.decode`]:
+As in the original, prompts with a built-in speaker or a voice description hold the whole text to speak, and the other
+prompts (voice cloning) hold its first token, the model reading the rest while it generates. Pass `non_streaming_mode`
+in `processor_kwargs` to choose.
+
+### Text-to-Speech
 
 ```python
-from transformers import AutoProcessor, AutoModelForTextToWaveform
+import torch
+from transformers import AutoModelForTextToWaveform, AutoProcessor
 
 model_id = "shahvandit/qwen3-tts-base-hf"
-
 processor = AutoProcessor.from_pretrained(model_id)
 model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
 
-conversation = [
-    {"role": "user", "content": [{"type": "text", "text": "Hello, how are you doing today?"}]},
-]
-inputs = processor.apply_chat_template(conversation)
-
-codes = model.generate(**inputs).sequences
-audio = processor.decode(codes)
+conversation = [{"role": "user", "content": "Hello, how are you doing today?"}]
+inputs = processor.apply_chat_template(
+    conversation, tokenize=True, return_dict=True, add_generation_prompt=True
+).to(model.device)
+with torch.no_grad():
+    outputs = model.generate(**inputs)
+audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
 processor.save_audio(audio, "output.wav")
 ```
 
-### Built-in Voice Presets
-
-CustomVoice models ship with built-in voice presets. Set a `speaker` on the `user` message and a `language`. Use
-`model.get_supported_speakers()` to list available voices for the loaded checkpoint; it is empty on Base
-checkpoints, which have no presets.
+Conversations can also go through the text-to-speech pipeline:
 
 ```python
-from transformers import AutoProcessor, AutoModelForTextToWaveform
+from transformers import pipeline
+
+pipe = pipeline("text-to-speech", model="shahvandit/qwen3-tts-customvoice-hf", device_map="auto")
+conversation = [{"role": "user", "content": "Hello from the pipeline."}]
+result = pipe(conversation, processor_kwargs={"speaker": "Ryan", "language": "English"})
+waveform, sampling_rate = result["audio"], result["sampling_rate"]
+```
+
+### Built-in Voices and Language
+
+CustomVoice checkpoints include named speakers. Pass the speaker and the language through `processor_kwargs`: the
+processor writes them into the prompt.
+
+```python
+from transformers import AutoModelForTextToWaveform, AutoProcessor
 
 model_id = "shahvandit/qwen3-tts-customvoice-hf"
-
 processor = AutoProcessor.from_pretrained(model_id)
 model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
 
-conversation = [
-    {
-        "role": "user",
-        "content": [{"type": "text", "text": "Welcome to the future of voice technology."}],
-        "language": "English",
-        "speaker": "Ryan",
-    },
-]
-inputs = processor.apply_chat_template(conversation)
-
-codes = model.generate(**inputs).sequences
-audio = processor.decode(codes)
+conversation = [{"role": "user", "content": "Welcome to the future of voice technology."}]
+inputs = processor.apply_chat_template(
+    conversation,
+    tokenize=True,
+    return_dict=True,
+    add_generation_prompt=True,
+    processor_kwargs={"speaker": "Ryan", "language": "English"},
+).to(model.device)
+outputs = model.generate(**inputs, do_sample=True, top_p=0.9, subtalker_top_p=0.9)
+audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
 processor.save_audio(audio, "output_ryan.wav")
 ```
 
-### Batch Inference
+### Voice Design
 
-Pass a list of conversations to generate a batch:
-
-```python
-from transformers import AutoProcessor, AutoModelForTextToWaveform
-
-model_id = "shahvandit/qwen3-tts-base-hf"
-
-processor = AutoProcessor.from_pretrained(model_id)
-model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
-
-conversations = [
-    [{"role": "user", "content": [{"type": "text", "text": "The weather is nice today."}]}],
-    [{"role": "user", "content": [{"type": "text", "text": "I enjoy listening to music."}]}],
-]
-inputs = processor.apply_chat_template(conversations)
-
-codes = model.generate(**inputs).sequences
-audios = processor.decode(codes)
-processor.save_audio(audios, ["output_0.wav", "output_1.wav"])
-```
-
-### Voice Design with Natural Language Instructions
-
-VoiceDesign models accept a natural language description of the desired voice as a `system` message.
+VoiceDesign checkpoints take a natural-language description in a `system` message.
 
 ```python
-from transformers import AutoProcessor, AutoModelForTextToWaveform
+from transformers import AutoModelForTextToWaveform, AutoProcessor
 
 model_id = "shahvandit/qwen3-tts-voicedesign-hf"
-
 processor = AutoProcessor.from_pretrained(model_id)
 model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
 
 conversation = [
-    {
-        "role": "system",
-        "content": [{"type": "text", "text": "A warm, friendly female voice with a slight British accent, speaking at a calm pace."}],
-    },
-    {
-        "role": "user",
-        "content": [{"type": "text", "text": "Good morning! Today is a beautiful day."}],
-        "language": "English",
-    },
+    {"role": "system", "content": "A warm, friendly female voice speaking at a calm pace."},
+    {"role": "user", "content": "Good morning! Today is a beautiful day."},
 ]
-inputs = processor.apply_chat_template(conversation)
-
-codes = model.generate(**inputs).sequences
-audio = processor.decode(codes)
+inputs = processor.apply_chat_template(
+    conversation, tokenize=True, return_dict=True, add_generation_prompt=True
+).to(model.device)
+outputs = model.generate(**inputs)
+audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
 processor.save_audio(audio, "output_voice_design.wav")
 ```
 
 ### Voice Cloning
 
-Base checkpoints carry a speaker encoder, which turns a reference recording into speaker conditioning.
-Include mono reference audio at 24 kHz in the conversation. The processor extracts mel features,
-and the model computes the speaker embedding internally.
+For speaker-embedding cloning, include a reference recording in the user message. Pass mono audio sampled at 24 kHz.
 
 ```python
 from datasets import Audio, load_dataset
-
-from transformers import AutoProcessor, AutoModelForTextToWaveform
-
+from transformers import AutoModelForTextToWaveform, AutoProcessor
 
 model_id = "shahvandit/qwen3-tts-base-hf"
-
 processor = AutoProcessor.from_pretrained(model_id)
 model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
 
 dataset = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
-dataset = dataset.cast_column("audio", Audio(sampling_rate=processor.feature_extractor.sampling_rate))
+dataset = dataset.cast_column("audio", Audio(sampling_rate=24000))
 reference_audio = dataset[0]["audio"]["array"]
 
 conversation = [
     {
         "role": "user",
         "content": [
-            {"type": "text", "text": "This sentence is spoken in the voice of the reference clip."},
+            {"type": "text", "text": "Speak this in the reference voice."},
             {"type": "audio", "audio": reference_audio},
         ],
-        "language": "English",
-    },
+    }
 ]
-inputs = processor.apply_chat_template(conversation, tokenize=True, return_dict=True).to(model.device, model.dtype)
-
-codes = model.generate(**inputs).sequences
-audio = processor.decode(codes)
+inputs = processor.apply_chat_template(
+    conversation, tokenize=True, return_dict=True, add_generation_prompt=True
+).to(model.device)
+outputs = model.generate(**inputs)
+audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
 processor.save_audio(audio, "output_cloned.wav")
 ```
 
-Generation options can be supplied to `generate` or stored on `model.generation_config`; call-time values take
-precedence. The residual code predictor has separate `subtalker_dosample`, `subtalker_top_k`, `subtalker_top_p`,
-and `subtalker_temperature` options. For example, `model.generate(**inputs, do_sample=True, top_p=0.9,
-subtalker_top_p=0.9)` samples both stages with nucleus sampling.
-
-### Pipeline usage
-
-Qwen3-TTS is also available through the `text-to-speech` pipeline, which builds the inputs, generates the codes,
-and decodes them to a waveform in a single call. Pass a conversation the same way as
-[`~Qwen3TTSProcessor.apply_chat_template`]. The per-message `language` key selects the spoken language;
-CustomVoice checkpoints additionally support the `speaker` key for built-in voice presets.
+For in-context cloning, put the reference transcript and recording in earlier turns, followed by the text to speak:
 
 ```python
-import soundfile as sf
-from transformers import pipeline
-
-pipe = pipeline("text-to-speech", model="shahvandit/qwen3-tts-customvoice-hf", device_map="auto")
-
 conversation = [
-    {
-        "role": "user",
-        "content": [{"type": "text", "text": "Welcome to the future of voice technology."}],
-        "language": "English",
-        "speaker": "Ryan",
-    },
+    {"role": "user", "content": "The transcript of the reference recording."},
+    {"role": "assistant", "content": [{"type": "audio", "audio": reference_audio}]},
+    {"role": "user", "content": "Text to speak in that voice."},
 ]
-generate_kwargs = {"do_sample": True, "top_p": 0.9, "subtalker_top_p": 0.9}
-output = pipe(conversation, generate_kwargs=generate_kwargs)
-sf.write("output.wav", output["audio"], output["sampling_rate"])
+inputs = processor.apply_chat_template(
+    conversation, tokenize=True, return_dict=True, add_generation_prompt=True
+).to(model.device)
+outputs = model.generate(**inputs)
+audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
 ```
 
 ### Training
 
-Qwen3-TTS Base checkpoints can be trained with the loss returned by the model. Pass the target speech and its
-transcript in a conversation with `output_labels=True`. The processor encodes the target speech into codec
-labels and extracts its speaker features; the model computes the frozen speaker conditioning internally.
-For larger datasets, cache the audio codes and speaker embeddings and pass them to the processor's
-`audio_codes` and `speaker_embeddings` arguments instead of re-encoding the audio at every step.
+For supervised fine-tuning, add the target recording as an `assistant` audio turn after its transcript, with a
+reference recording of the voice. The processor encodes the target into codec labels and extracts the speaker
+features; the model returns the combined first-codebook and residual-codebook loss.
 
 ```python
 from datasets import Audio, load_dataset
-
 from transformers import AutoModelForTextToWaveform, AutoProcessor
-
 
 model_id = "shahvandit/qwen3-tts-base-hf"
 processor = AutoProcessor.from_pretrained(model_id)
@@ -240,62 +193,32 @@ model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
 model.train()
 
 dataset = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
-dataset = dataset.cast_column("audio", Audio(sampling_rate=processor.feature_extractor.sampling_rate))
-example = dataset[0]
+dataset = dataset.cast_column("audio", Audio(sampling_rate=24000))
+reference_audio = dataset[0]["audio"]["array"]
+target = dataset[1]
 
 conversation = [
     {
         "role": "user",
         "content": [
-            {"type": "text", "text": example["text"]},
-            {"type": "audio", "audio": example["audio"]["array"]},
+            {"type": "text", "text": target["text"]},
+            {"type": "audio", "audio": reference_audio},
         ],
     },
+    {"role": "assistant", "content": [{"type": "audio", "audio": target["audio"]["array"]}]},
 ]
-inputs = processor.apply_chat_template(
-    conversation,
-    tokenize=True,
-    return_dict=True,
-    processor_kwargs={"output_labels": True},
-).to(model.device, model.dtype)
-
+inputs = processor.apply_chat_template(conversation, tokenize=True, return_dict=True).to(model.device)
 outputs = model(**inputs)
 outputs.loss.backward()
 ```
 
-Use FP32 or BF16 for training because the released checkpoint's residual predictor can overflow in FP16.
+Train in float32 or bfloat16: some MLP activations of the code predictor exceed the range of float16. For larger
+datasets, pass precomputed `audio_codes` and `speaker_embeddings` to the processor instead of re-encoding the recordings
+at every step.
 
-### Torch compile
-
-Generation is driven by two autoregressive transformers — the language model (`model.model.language_model`) and the code
-predictor (`model.code_predictor.model`). Both can be compiled with `torch.compile`;
-`generate` is then called as usual and uses the compiled graphs. Initial calls include compilation
-overhead, and later calls may trigger recompilation. Benchmark after warmup on your target hardware;
-compilation does not guarantee lower latency.
-
-```python
-import torch
-from transformers import AutoProcessor, AutoModelForTextToWaveform
-
-model_id = "shahvandit/qwen3-tts-base-hf"
-
-processor = AutoProcessor.from_pretrained(model_id)
-model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
-
-# compile the two decoder sub-models the generation loop drives
-model.model.language_model = torch.compile(model.model.language_model)
-model.code_predictor.model = torch.compile(model.code_predictor.model)
-
-conversation = [
-    {"role": "user", "content": [{"type": "text", "text": "Hello, how are you doing today?"}]},
-]
-inputs = processor.apply_chat_template(conversation)
-
-# the first generate() call triggers compilation (slow); later calls reuse the compiled graphs
-codes = model.generate(**inputs).sequences
-audio = processor.decode(codes)
-processor.save_audio(audio, "output.wav")
-```
+Generation options are passed to `generate` or saved in `generation_config.json`; call-time options take precedence.
+Residual-codebook sampling has separate `subtalker_dosample`, `subtalker_top_k`, `subtalker_top_p`, and
+`subtalker_temperature` settings.
 
 ## Qwen3TTSConfig
 
@@ -308,6 +231,14 @@ processor.save_audio(audio, "output.wav")
 ## Qwen3TTSCodePredictorConfig
 
 [[autodoc]] Qwen3TTSCodePredictorConfig
+
+## Qwen3TTSCodePredictorModel
+
+[[autodoc]] Qwen3TTSCodePredictorModel
+
+## Qwen3TTSCodePredictorForConditionalGeneration
+
+[[autodoc]] Qwen3TTSCodePredictorForConditionalGeneration
 
 
 ## Qwen3TTSProcessor
