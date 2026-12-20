@@ -39,7 +39,6 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
-from ...utils.import_utils import is_torchdynamo_compiling
 from ...utils.output_capturing import capture_outputs
 from ..auto import AutoModel
 from .configuration_qwen3_tts import Qwen3TTSCodePredictorConfig, Qwen3TTSConfig, Qwen3TTSSpeakerEncoderConfig
@@ -649,16 +648,17 @@ class Qwen3TTSCodePredictorOutputWithPast(CausalLMOutputWithPast):
 class Qwen3TTSCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     r"""
     talker_loss (`torch.FloatTensor`, *optional*):
-        Causal first-codebook loss, including codec EOS for supervised examples.
+        First-codebook loss over the labelled audio frames and the end-of-audio token.
     code_predictor_loss (`torch.FloatTensor`, *optional*):
-        Teacher-forced residual-codebook loss.
-    past_hidden (`torch.FloatTensor`, *optional*):
-        Last language-model hidden state used to condition the next generation step.
+        Teacher-forced loss of the remaining codebooks of the labelled audio frames.
+    last_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`):
+        Last hidden states of the language model. The code predictor generates the remaining codebooks of each frame
+        from the state that predicted its first codebook.
     """
 
     talker_loss: torch.FloatTensor | None = None
     code_predictor_loss: torch.FloatTensor | None = None
-    past_hidden: torch.FloatTensor | None = None
+    last_hidden_state: torch.FloatTensor | None = None
 
 
 @auto_docstring
@@ -985,126 +985,65 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         # Initialize weights and apply final processing
         self.post_init()
 
-    def _prepare_teacher_forcing_inputs(
-        self,
-        input_ids,
-        attention_mask,
-        audio_codes,
-        audio_attention_mask,
-        speaker_embeddings,
-    ):
-        """Pack the Base/Auto non-streaming prompt and ground-truth audio without padding gaps."""
-        config = self.config
-        if input_ids.ndim != 2 or input_ids.shape[1] < 8:
-            raise ValueError("`input_ids` must include the three-token role prefix and five-token text suffix.")
-        batch_size, text_length = input_ids.shape
-        if (
-            audio_codes.ndim != 3
-            or audio_codes.shape[0] != batch_size
-            or audio_codes.shape[2] != config.num_code_groups
-        ):
-            raise ValueError("`audio_codes` must have shape (batch_size, audio_length, num_code_groups).")
-        if config.num_code_groups != self.code_predictor.config.num_code_groups:
-            raise ValueError("The configuration and code predictor must use the same number of codebooks.")
-        if speaker_embeddings.shape != (batch_size, config.text_config.hidden_size):
-            raise ValueError("`speaker_embeddings` must have shape (batch_size, text_config.hidden_size).")
-        if attention_mask is None:
-            attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
-        if audio_attention_mask is None:
-            audio_attention_mask = torch.ones_like(audio_codes[..., 0], dtype=torch.bool)
-        if attention_mask.shape != input_ids.shape or audio_attention_mask.shape != audio_codes.shape[:2]:
-            raise ValueError("Text and audio attention masks must match their respective input sequence shapes.")
-        attention_mask = attention_mask.bool()
-        audio_attention_mask = audio_attention_mask.bool()
-        text_lengths = attention_mask.sum(-1)
-        audio_lengths = audio_attention_mask.sum(-1)
-        torch_compilable_check(text_lengths >= 8, "Each text prompt must contain its role prefix and text suffix.")
-        torch_compilable_check(audio_lengths > 0, "Each example must contain at least one audio frame.")
+    def embed_audio_frames(
+        self, audio_codes: torch.LongTensor, audio_codes_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """
+        Sums the embeddings of the codebooks of audio frames: the first codebook's from the language model, the others'
+        from the code predictor.
 
-        # Ignore padded IDs before embedding and compact either left- or right-padded text.
-        input_ids = input_ids.masked_fill(~attention_mask, 0)
-        torch_compilable_check(
-            (input_ids >= 0) & (input_ids < config.text_vocab_size), "Text IDs must be in the text vocabulary."
-        )
-        text_order = (~attention_mask).int().argsort(dim=1, stable=True)
-        input_ids = input_ids.gather(1, text_order)
-        text_embeds = self.model.embed_text(input_ids)
-        text_mask = torch.arange(text_length - 8, device=input_ids.device)[None, :] < (text_lengths - 8)[:, None]
-        text_embeds = text_embeds[:, 3:-5]
-
-        special_text = self.model.embed_text(
-            input_ids.new_tensor(
-                [[self.config.audio_pad_token_id, self.config.audio_bos_token_id, self.config.audio_eos_token_id]]
-            )
-        )
-        text_pad, text_bos, text_eos = special_text.chunk(3, dim=1)
-        codec_special = self.get_input_embeddings()(
-            input_ids.new_tensor(
-                [
-                    [
-                        config.codec_nothink_id,
-                        config.codec_think_bos_id,
-                        config.codec_think_eos_id,
-                        config.codec_pad_id,
-                        config.codec_bos_id,
-                        config.codec_eos_token_id,
-                    ]
-                ]
-            )
-        )
-        codec_pad, codec_bos, codec_eos = codec_special[:, 3:].chunk(3, dim=1)
-        codec_prefix = torch.cat(
-            [
-                codec_special[:, :3].expand(batch_size, -1, -1),
-                speaker_embeddings[:, None].to(codec_special),
-                codec_pad.expand(batch_size, -1, -1),
-            ],
-            dim=1,
-        )
-        prefix = codec_prefix + torch.cat([text_pad.expand(1, 4, -1), text_bos], dim=1)
-
-        audio_codes = audio_codes.masked_fill(~audio_attention_mask[..., None], 0)
-        torch_compilable_check(
-            (audio_codes[..., 0] >= 0) & (audio_codes[..., 0] < config.text_config.vocab_size),
-            "Primary audio codes must be in the language model vocabulary.",
-        )
-        torch_compilable_check(
-            (audio_codes[..., 1:] >= 0) & (audio_codes[..., 1:] < self.code_predictor.vocab_size),
-            "Residual audio codes must be in the code predictor vocabulary.",
-        )
-        audio_embeds = self.get_input_embeddings()(audio_codes[..., 0])
+        Args:
+            audio_codes (`torch.LongTensor` of shape `(..., num_code_groups)`):
+                Codes of audio frames.
+            audio_codes_mask (`torch.Tensor` of shape `(..., num_code_groups)`, *optional*):
+                Mask of the codes to embed; the others are left out of the sum.
+        """
+        embeddings = [self.get_input_embeddings()(audio_codes[..., 0])]
         for index, embedding in enumerate(self.code_predictor.get_input_embeddings()):
-            audio_embeds = audio_embeds + embedding(audio_codes[..., index + 1])
+            embeddings.append(embedding(audio_codes[..., index + 1]))
+        embeddings = torch.stack(embeddings, dim=-2)
+        if audio_codes_mask is not None:
+            embeddings = embeddings.masked_fill(~audio_codes_mask.bool()[..., None], 0.0)
+        return embeddings.sum(-2)
 
-        inputs_embeds = torch.cat(
-            [
-                self.model.embed_text(input_ids[:, :3]),
-                prefix,
-                text_embeds + codec_pad,
-                (text_eos + codec_pad).expand(batch_size, -1, -1),
-                (text_pad + codec_bos).expand(batch_size, -1, -1),
-                audio_embeds + text_pad,
-                (text_pad + codec_eos).expand(batch_size, -1, -1),
-            ],
-            dim=1,
+    def get_placeholder_mask(self, input_ids: torch.LongTensor, speaker_embeddings: torch.Tensor) -> torch.BoolTensor:
+        """Positions of the speaker placeholders, checked against the number of speaker embeddings."""
+        speaker_mask = input_ids == self.config.audio_token_id
+        torch_compilable_check(
+            speaker_mask.sum() == speaker_embeddings.shape[0],
+            "The prompts must hold one speaker placeholder (`audio_token_id`) per speaker embedding.",
         )
-        packed_mask = torch.cat(
-            [
-                attention_mask.new_ones(batch_size, 8),
-                text_mask,
-                attention_mask.new_ones(batch_size, 2),
-                audio_attention_mask,
-                attention_mask.new_ones(batch_size, 1),
-            ],
-            dim=1,
-        )
-        order = (~packed_mask).int().argsort(dim=1, stable=True)
-        inputs_embeds = inputs_embeds.gather(1, order[..., None].expand_as(inputs_embeds))
-        packed_mask = packed_mask.gather(1, order)
-        inputs_embeds = inputs_embeds.masked_fill(~packed_mask[..., None], 0)
-        audio_positions = text_lengths[:, None] + 2 + audio_attention_mask.long().cumsum(-1) - 1
-        eos_positions = text_lengths + 2 + audio_lengths
-        return inputs_embeds, packed_mask, audio_positions, eos_positions
+        return speaker_mask
+
+    def get_inputs_embeds(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.Tensor | None = None,
+        codec_ids: torch.LongTensor | None = None,
+        codec_mask: torch.Tensor | None = None,
+        speaker_embeddings: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Embeds the two aligned streams of a [`Qwen3TTSProcessor`] prompt and sums them position by position: the text
+        stream (`input_ids`) and the codec stream (`codec_ids`, where `codec_mask` is set). The speaker embeddings are
+        added at the speaker placeholders, whose text is `audio_pad_token_id`, and padded positions are zero.
+        """
+        speaker_mask = None
+        if speaker_embeddings is not None:
+            speaker_mask = self.get_placeholder_mask(input_ids, speaker_embeddings)
+            input_ids = input_ids.masked_fill(speaker_mask, self.config.audio_pad_token_id)
+        inputs_embeds = self.model.embed_text(input_ids)
+        if codec_ids is not None:
+            inputs_embeds = inputs_embeds + self.embed_audio_frames(codec_ids, codec_mask)
+        if speaker_mask is not None:
+            speaker_embeds = torch.zeros_like(inputs_embeds).masked_scatter(
+                speaker_mask[..., None].expand_as(inputs_embeds), speaker_embeddings.to(inputs_embeds.dtype)
+            )
+            inputs_embeds = inputs_embeds + speaker_embeds
+        if attention_mask is not None and attention_mask.ndim == 2:
+            attention_mask = attention_mask[:, -inputs_embeds.shape[1] :]
+            inputs_embeds = inputs_embeds.masked_fill(~attention_mask.bool()[..., None], 0.0)
+        return inputs_embeds
 
     @can_return_tuple
     @auto_docstring
@@ -1115,58 +1054,46 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         position_ids: torch.LongTensor | None = None,
         cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
-        labels: torch.LongTensor | None = None,
-        use_cache: bool | None = None,
-        audio_codes: torch.LongTensor | None = None,
-        audio_attention_mask: torch.Tensor | None = None,
-        speaker_embeddings: torch.FloatTensor | None = None,
+        codec_ids: torch.LongTensor | None = None,
+        codec_mask: torch.Tensor | None = None,
         input_features: torch.FloatTensor | None = None,
         feature_attention_mask: torch.Tensor | None = None,
+        speaker_embeddings: torch.FloatTensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Qwen3TTSCausalLMOutputWithPast:
         r"""
-        input_ids (`torch.LongTensor` of shape `(batch_size, text_length)`, *optional*):
-            Formatted text prompts, including the three-token role prefix and five-token suffix, when `audio_codes`
-            is supplied. During cached generation, contains the latest primary codec token instead.
-        audio_codes (`torch.LongTensor` of shape `(batch_size, audio_length, num_code_groups)`, *optional*):
-            Ground-truth codec frames for Base/Auto non-streaming teacher forcing.
-        audio_attention_mask (`torch.Tensor` of shape `(batch_size, audio_length)`, *optional*):
-            Mask with 1 for valid audio frames and 0 for padding.
-        speaker_embeddings (`torch.FloatTensor` of shape `(batch_size, hidden_size)`, *optional*):
-            Precomputed speaker conditioning for teacher forcing. Mutually exclusive with `input_features`.
-        input_features (`torch.FloatTensor` of shape `(batch_size, feature_length, mel_dim)`, *optional*):
-            Reference mel features used to extract frozen speaker conditioning for teacher forcing.
-        feature_attention_mask (`torch.Tensor` of shape `(batch_size, feature_length)`, *optional*):
-            Mask with 1 for valid reference mel frames and 0 for padding.
-        labels (`torch.LongTensor`, *optional*):
-            Unshifted targets with `-100` for ignored values. With `audio_codes`, has shape
-            `(batch_size, audio_length, num_code_groups)`; codec EOS is supervised only for examples with at least
-            one supervised primary target, and primary logits follow the packed text/audio sequence. Otherwise,
-            has shape `(batch_size, sequence_length)` for causal primary-code prediction.
+        input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            Text stream of the prompt, as prepared by [`Qwen3TTSProcessor`].
+        codec_ids (`torch.LongTensor` of shape `(batch_size, sequence_length, num_code_groups)`, *optional*):
+            Codec stream of the prompt, aligned with `input_ids`: control tokens in the first codebook, and the codes of
+            the reference or target audio frames in all codebooks.
+        codec_mask (`torch.LongTensor` of shape `(batch_size, sequence_length, num_code_groups)`, *optional*):
+            Mask of the codec stream: 1 for the codes to embed, 0 elsewhere.
+        input_features (`torch.FloatTensor` of shape `(num_speakers, feature_length, mel_dim)`, *optional*):
+            Mel features of the reference recordings, one per speaker placeholder, from which the frozen speaker encoder
+            computes the speaker embeddings.
+        feature_attention_mask (`torch.Tensor` of shape `(num_speakers, feature_length)`, *optional*):
+            Mask of the valid mel frames of `input_features`.
+        speaker_embeddings (`torch.FloatTensor` of shape `(num_speakers, hidden_size)`, *optional*):
+            Precomputed speaker embeddings, instead of `input_features`.
+        labels (`torch.LongTensor` of shape `(batch_size, sequence_length, num_code_groups)`, *optional*):
+            Codes of the audio frames to predict, aligned with the inputs, and the end-of-audio token in the first
+            codebook. `-100` for the positions and codebooks without a target. The first codebook trains the language
+            model, the others the code predictor. Labels of shape `(batch_size, sequence_length)` train the first
+            codebook only.
         """
-        teacher_forcing = audio_codes is not None
-        if input_features is not None:
-            if speaker_embeddings is not None:
-                raise ValueError("Pass either `input_features` or `speaker_embeddings`, not both.")
-            if not teacher_forcing:
-                raise ValueError("`input_features` in forward requires `audio_codes` for teacher forcing.")
-            speaker_embeddings = self.model.get_speaker_embeddings(input_features, feature_attention_mask)
-        elif feature_attention_mask is not None:
-            raise ValueError("`feature_attention_mask` requires `input_features`.")
-        if teacher_forcing:
-            if input_ids is None or speaker_embeddings is None:
-                raise ValueError(
-                    "Teacher forcing requires `input_ids` and either `speaker_embeddings` or `input_features`."
-                )
-            if inputs_embeds is not None or cache is not None:
-                raise ValueError("Teacher forcing cannot be combined with `inputs_embeds` or a generation cache.")
-            inputs_embeds, attention_mask, audio_positions, eos_positions = self._prepare_teacher_forcing_inputs(
-                input_ids, attention_mask, audio_codes, audio_attention_mask, speaker_embeddings
+        if (input_features is not None) and (speaker_embeddings is not None):
+            raise ValueError("Pass either `input_features` or `speaker_embeddings`, not both.")
+        if inputs_embeds is None:
+            if input_features is not None:
+                speaker_embeddings = self.model.get_speaker_embeddings(input_features, feature_attention_mask)
+            inputs_embeds = self.get_inputs_embeds(
+                input_ids, attention_mask, codec_ids, codec_mask, speaker_embeddings
             )
-            use_cache = False if use_cache is None else use_cache
 
         outputs: BaseModelOutputWithPast = self.model(
-            input_ids=None if teacher_forcing else input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
@@ -1179,66 +1106,34 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         logits = self.lm_head(hidden_states)
 
         loss = talker_loss = code_predictor_loss = None
-        if teacher_forcing and labels is not None:
-            if labels.shape != audio_codes.shape:
-                raise ValueError("`labels` must match the shape of `audio_codes`.")
-            if audio_attention_mask is None:
-                audio_attention_mask = torch.ones_like(audio_codes[..., 0], dtype=torch.bool)
-            labels = labels.masked_fill(~audio_attention_mask.bool()[..., None], -100)
-            torch_compilable_check(
-                (labels[..., 0] == -100) | ((labels[..., 0] >= 0) & (labels[..., 0] < self.vocab_size)),
-                "Primary labels must be vocabulary IDs or -100.",
-            )
-            torch_compilable_check(
-                (labels[..., 1:] == -100)
-                | ((labels[..., 1:] >= 0) & (labels[..., 1:] < self.code_predictor.vocab_size)),
-                "Residual labels must be vocabulary IDs or -100.",
-            )
-            primary_labels = labels.new_full(logits.shape[:2], -100)
-            # Padded frames write only to the ignored role prefix, never over a valid target or EOS.
-            frame_positions = audio_positions.masked_fill(~audio_attention_mask.bool(), 0)
-            primary_labels.scatter_(1, frame_positions, labels[..., 0])
-            eos_labels = labels.new_full((labels.shape[0], 1), self.config.codec_eos_token_id)
-            eos_labels = eos_labels.masked_fill(~(labels[..., 0] != -100).any(-1, keepdim=True), -100)
-            primary_labels.scatter_(1, eos_positions[:, None], eos_labels)
+        if labels is not None:
+            primary_labels = labels if labels.ndim == 2 else labels[..., 0]
             talker_loss = self.loss_function(
                 logits=logits,
                 labels=primary_labels,
                 vocab_size=self.vocab_size,
-                num_items_in_batch=(primary_labels != -100).sum().clamp_min(1),
+                num_items_in_batch=(primary_labels[:, 1:] != -100).sum().clamp_min(1),
             )
+            loss = talker_loss
 
-            safe_codes = audio_codes.masked_fill(~audio_attention_mask.bool()[..., None], 0).flatten(0, 1)
-            previous_hidden = hidden_states.gather(
-                1, (audio_positions - 1)[..., None].expand(-1, -1, hidden_states.shape[-1])
-            ).flatten(0, 1)
-            predictor_labels = labels[..., 1:].flatten(0, 1)
-            # Keep fixed frame dimensions under compilation; eager training drops ignored frames.
-            if not is_torchdynamo_compiling():
-                train_mask = (predictor_labels != -100).any(-1)
-                # Retain one ignored frame for an autograd-connected zero loss when all targets are ignored.
-                train_mask[0] |= ~train_mask.any()
-                safe_codes = safe_codes[train_mask]
-                previous_hidden = previous_hidden[train_mask]
-                predictor_labels = predictor_labels[train_mask]
-            predictor_inputs = [previous_hidden, self.get_input_embeddings()(safe_codes[:, 0])]
+        if labels is not None and labels.ndim == 3:
+            # Each labelled frame's remaining codebooks are predicted from the state that predicted its first codebook,
+            # followed by the embeddings of its codes, teacher-forced.
+            frame_mask = (labels[:, 1:, 1:] != -100).any(-1)
+            # Keep one frame when none is labelled, so that the loss stays connected to the graph (as zero).
+            frame_mask[0, 0] |= ~frame_mask.any()
+            previous_hidden = hidden_states[:, :-1][frame_mask]
+            frame_codes = codec_ids[:, 1:][frame_mask]
+            predictor_inputs = [previous_hidden, self.get_input_embeddings()(frame_codes[:, 0])]
             for index in range(self.config.num_code_groups - 2):
-                predictor_inputs.append(self.code_predictor.get_input_embeddings()[index](safe_codes[:, index + 1]))
-            predictor_inputs = torch.stack(predictor_inputs, dim=1)
+                predictor_inputs.append(self.code_predictor.get_input_embeddings()[index](frame_codes[:, index + 1]))
             predictor_output = self.code_predictor(
-                inputs_embeds=predictor_inputs,
-                labels=predictor_labels,
+                inputs_embeds=torch.stack(predictor_inputs, dim=1),
+                labels=labels[:, 1:, 1:][frame_mask],
                 use_cache=False,
             )
             code_predictor_loss = predictor_output.loss
             loss = talker_loss + self.config.code_predictor_loss_weight * code_predictor_loss
-        elif labels is not None:
-            loss = self.loss_function(
-                logits=logits,
-                labels=labels,
-                vocab_size=self.vocab_size,
-                num_items_in_batch=(labels[..., 1:] != -100).sum().clamp_min(1),
-            )
 
         return Qwen3TTSCausalLMOutputWithPast(
             loss=loss,
@@ -1248,7 +1143,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
             attentions=outputs.attentions,
             talker_loss=talker_loss,
             code_predictor_loss=code_predictor_loss,
-            past_hidden=None if teacher_forcing else hidden_states[:, -1:, :],
+            last_hidden_state=hidden_states,
         )
 
 

@@ -30,11 +30,10 @@ python src/transformers/models/qwen3_tts/convert_qwen3_tts_to_hf.py \
     --push_to_hub your-username/Qwen3-TTS-12Hz-0.6B-Base-HF
 ```
 
-The processor saved here uses the original Qwen3-TTS-Tokenizer-12Hz checkpoint to decode generated codes; pass a
-different tokenizer with `--audio_tokenizer_id`.
-
-The processor uses the shared audio-aware Qwen3-TTS chat template. When present, the source
-`generation_config.json` is preserved alongside the converted model.
+The processor saved here uses the original Qwen3-TTS-Tokenizer-12Hz checkpoint to encode reference recordings and
+decode generated codes; pass a different tokenizer with `--audio_tokenizer_id`. It holds the chat template and the
+prompt's codec tokens (languages, built-in speakers). The source `generation_config.json` is kept, with the defaults
+of the original's runtime added.
 """
 
 import argparse
@@ -48,21 +47,62 @@ import torch
 from safetensors.torch import load_file
 
 from transformers import (
-    AutoConfig,
     AutoModel,
     AutoTokenizer,
     GenerationConfig,
-    PreTrainedConfig,
     Qwen3TTSConfig,
     Qwen3TTSFeatureExtractor,
     Qwen3TTSForConditionalGeneration,
     Qwen3TTSProcessor,
 )
-from transformers.models.qwen3_tts.processing_qwen3_tts import QWEN3_TTS_CHAT_TEMPLATE
 
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+# The original's prompt layout. `system` messages give the voice instruction, rendered as the original's instruction
+# turn. Each `user` message is a text to speak, rendered as the original's speech turn, with an optional recording of
+# the voice to clone. An `assistant` message holds a recording: after a first `user` message, the reference whose
+# transcript that message is (voice cloning in context); last, the training target. `<|audio_pad|>` marks each
+# recording, and the processor lays the turns out as the model's two input streams.
+CHAT_TEMPLATE = """
+{%- set ns = namespace(instructions=[], turns='') -%}
+{%- for message in messages -%}
+    {%- set content = message['content'] -%}
+    {%- if content is string -%}
+        {%- set texts = [content] -%}
+        {%- set num_audio = 0 -%}
+    {%- else -%}
+        {%- set texts = content | selectattr('type', 'equalto', 'text') | map(attribute='text') | list -%}
+        {%- set num_audio = content | selectattr('type', 'equalto', 'audio') | list | length -%}
+    {%- endif -%}
+    {%- if message['role'] == 'system' -%}
+        {%- if ns.turns or num_audio -%}
+            {{- raise_exception('`system` messages come first and hold text only: the voice instruction.') -}}
+        {%- endif -%}
+        {%- set ns.instructions = ns.instructions + texts -%}
+    {%- elif message['role'] == 'user' -%}
+        {%- if texts | length != 1 or num_audio > 1 -%}
+            {{- raise_exception('A `user` message holds one `text` item, the text to speak, and at most one `audio` item, the voice to clone.') -}}
+        {%- endif -%}
+        {%- set ns.turns = ns.turns ~ '<|im_start|>assistant\\n' ~ ('<|audio_pad|>' if num_audio else '') ~ texts[0] ~ '<|im_end|>\\n' -%}
+    {%- elif message['role'] == 'assistant' -%}
+        {%- if texts or num_audio != 1 -%}
+            {{- raise_exception('An `assistant` message holds one `audio` item: the reference recording of the previous `user` text, or the training target.') -}}
+        {%- endif -%}
+        {%- set ns.turns = ns.turns ~ '<|audio_pad|>' -%}
+    {%- else -%}
+        {{- raise_exception('Unsupported role for Qwen3-TTS: ' ~ message['role']) -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if ns.instructions -%}
+    {{- '<|im_start|>user\\n' ~ (ns.instructions | join(' ')) ~ '<|im_end|>\\n' -}}
+{%- endif -%}
+{{- ns.turns -}}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\\n' -}}
+{%- endif -%}
+"""
 
 
 def load_original_checkpoint(checkpoint_path: Path) -> dict[str, torch.Tensor]:
@@ -94,22 +134,20 @@ def load_original_checkpoint(checkpoint_path: Path) -> dict[str, torch.Tensor]:
     )
 
 
-def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTrainedConfig) -> Qwen3TTSConfig:
-    """Create HF config from the original checkpoint's config.json."""
-    config_path = checkpoint_path / "config.json"
-
-    if not config_path.exists():
-        logger.warning("No config.json found, using default configuration")
-        return Qwen3TTSConfig(audio_config=audio_config)
-
-    with open(config_path, "r", encoding="utf-8") as f:
+def create_config_from_checkpoint(checkpoint_path: Path) -> tuple[Qwen3TTSConfig, dict]:
+    """
+    Create the HF config from the original checkpoint's config.json, and the processor's prompt settings: the codec
+    tokens of the prompt (control tokens, languages, built-in speakers), which the processor lays out.
+    """
+    with open(checkpoint_path / "config.json", "r", encoding="utf-8") as f:
         original_config = json.load(f)
 
     talker_dict = original_config.get("talker_config", {})
     code_predictor_dict = talker_dict.pop("code_predictor_config", {})
 
     # The original talker config mixes the language model's architecture with codec/speaker metadata. The
-    # architecture becomes a standard Qwen3 `text_config`; the metadata moves to the top-level `Qwen3TTSConfig`.
+    # architecture becomes a standard Qwen3 `text_config`; the metadata the model reads moves to the top-level
+    # `Qwen3TTSConfig`, and the prompt's codec tokens to the processor.
     keys_to_keep_text = {
         "vocab_size",
         "hidden_size",
@@ -131,20 +169,21 @@ def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTraine
         "layer_types",
         "attention_dropout",
     }
-    keys_to_keep_top_level = {
-        "num_code_groups",
-        "text_hidden_size",
-        "codec_eos_token_id",
-        "codec_think_id",
-        "codec_nothink_id",
-        "codec_think_bos_id",
-        "codec_think_eos_id",
-        "codec_pad_id",
-        "codec_bos_id",
-        "spk_id",
-        "spk_is_dialect",
-        "codec_language_id",
-        "text_vocab_size",
+    keys_to_keep_top_level = {"num_code_groups", "text_hidden_size", "codec_eos_token_id", "text_vocab_size"}
+    prompt_settings = {
+        "num_code_groups": talker_dict["num_code_groups"],
+        "language_ids": talker_dict.get("codec_language_id") or {},
+        "speaker_ids": talker_dict.get("spk_id") or {},
+        "speaker_dialects": {
+            speaker: dialect for speaker, dialect in (talker_dict.get("spk_is_dialect") or {}).items() if dialect
+        },
+        "codec_pad_token_id": talker_dict["codec_pad_id"],
+        "codec_bos_token_id": talker_dict["codec_bos_id"],
+        "codec_eos_token_id": talker_dict["codec_eos_token_id"],
+        "codec_think_token_id": talker_dict["codec_think_id"],
+        "codec_nothink_token_id": talker_dict["codec_nothink_id"],
+        "codec_think_bos_token_id": talker_dict["codec_think_bos_id"],
+        "codec_think_eos_token_id": talker_dict["codec_think_eos_id"],
     }
     keys_to_keep_code_predictor = keys_to_keep_text | {"num_code_groups"}
 
@@ -184,34 +223,31 @@ def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTraine
         speaker_encoder_dict = {k: v for k, v in speaker_encoder_dict.items() if k != "sample_rate"}
 
     config = Qwen3TTSConfig(
-        audio_config=audio_config,
         text_config={"model_type": "qwen3", **text_filtered},
         code_predictor_config=code_predictor_filtered,
         speaker_encoder_config=speaker_encoder_dict,
-        audio_pad_token_id=original_config.get("tts_pad_token_id", 151671),
-        audio_bos_token_id=original_config.get("tts_bos_token_id", 151672),
-        audio_eos_token_id=original_config.get("tts_eos_token_id", 151673),
+        audio_pad_token_id=original_config["tts_pad_token_id"],
+        audio_token_id=original_config.get("audio_token_id", 151675),
         **top_level,
     )
 
-    return config
+    return config, prompt_settings
 
 
 def convert_processor(
     checkpoint_path: Path,
     output_path: Path,
     audio_tokenizer_id: str,
-    audio_config: PreTrainedConfig,
+    prompt_settings: dict,
     push_to_hub: str | None,
 ):
-    """Build the processor and record which audio tokenizer decodes the codes this model generates.
+    """Build the processor and record which audio tokenizer encodes and decodes this model's codes.
 
-    The tokenizer's weights are not copied into the checkpoint: saving the processor stores only its class
-    and repository id, and `from_pretrained` loads the tokenizer from there. Without this, `batch_decode`
-    and `save_audio` have no tokenizer to call.
+    The tokenizer's weights are not copied into the checkpoint: saving the processor stores only its class and
+    repository id, and `from_pretrained` loads the tokenizer from there.
     """
     logger.info(f"Loading audio tokenizer from {audio_tokenizer_id}")
-    audio_tokenizer = AutoModel.from_pretrained(audio_tokenizer_id, config=audio_config)
+    audio_tokenizer = AutoModel.from_pretrained(audio_tokenizer_id)
 
     # The original checkpoint carries the padding settings the feature extractor should keep; the rest of its
     # fields fall back to the class defaults.
@@ -219,7 +255,8 @@ def convert_processor(
         feature_extractor=Qwen3TTSFeatureExtractor.from_pretrained(str(checkpoint_path)),
         tokenizer=AutoTokenizer.from_pretrained(str(checkpoint_path)),
         audio_tokenizer=audio_tokenizer,
-        chat_template=QWEN3_TTS_CHAT_TEMPLATE,
+        chat_template=CHAT_TEMPLATE.strip() + "\n",
+        **prompt_settings,
     )
 
     logger.info(f"Saving processor to {output_path}")
@@ -233,11 +270,8 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
-    logger.info(f"Loading audio tokenizer config from {audio_tokenizer_id}")
-    audio_config = AutoConfig.from_pretrained(audio_tokenizer_id)
-
     logger.info("Creating config from checkpoint")
-    config = create_config_from_checkpoint(Path(checkpoint_path), audio_config=audio_config)
+    config, prompt_settings = create_config_from_checkpoint(Path(checkpoint_path))
     config.save_pretrained(str(output_path))
 
     logger.info(f"Loading checkpoint from {checkpoint_path}")
@@ -294,8 +328,26 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
     del converted_state_dict, original_state_dict
     gc.collect()
 
-    if (Path(checkpoint_path) / "generation_config.json").exists():
-        model.generation_config = GenerationConfig.from_pretrained(str(checkpoint_path))
+    # The original's sampling settings, and its runtime's defaults: generation stops at the end-of-audio token after
+    # at least two frames, the codec's control tokens are never generated, and `generate` returns the padded audio codes
+    # with their mask, which `processor.decode` takes as they are.
+    generation_config_path = Path(checkpoint_path) / "generation_config.json"
+    generation_config = (
+        GenerationConfig.from_pretrained(str(checkpoint_path))
+        if generation_config_path.exists()
+        else GenerationConfig()
+    )
+    vocab_size = config.text_config.vocab_size
+    generation_config.update(
+        eos_token_id=config.codec_eos_token_id,
+        pad_token_id=config.codec_eos_token_id,
+        min_new_tokens=2,
+        suppress_tokens=[
+            token for token in range(vocab_size - 1024, vocab_size) if token != config.codec_eos_token_id
+        ],
+        return_dict_in_generate=True,
+    )
+    model.generation_config = generation_config
 
     logger.info(f"Saving model to {output_path}")
     model.save_pretrained(str(output_path), max_shard_size=max_shard_size)
@@ -304,7 +356,7 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
         logger.info(f"Pushing to Hub: {push_to_hub}")
         model.push_to_hub(push_to_hub, max_shard_size=max_shard_size)
 
-    convert_processor(Path(checkpoint_path), output_path, audio_tokenizer_id, config.audio_config, push_to_hub)
+    convert_processor(Path(checkpoint_path), output_path, audio_tokenizer_id, prompt_settings, push_to_hub)
 
     logger.info("Verifying conversion by reloading model")
     del model

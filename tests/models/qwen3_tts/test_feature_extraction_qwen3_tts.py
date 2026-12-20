@@ -22,6 +22,8 @@ import numpy as np
 from transformers import Qwen3TTSFeatureExtractor
 from transformers.testing_utils import require_soundfile, require_torch, require_torchaudio, slow
 
+from ...test_sequence_feature_extraction_common import SequenceFeatureExtractionTestMixin
+
 
 global_rng = np.random.default_rng(0)
 
@@ -36,8 +38,8 @@ class Qwen3TTSFeatureExtractionTester:
         self,
         parent,
         batch_size=7,
-        min_seq_length=4000,
-        max_seq_length=8000,
+        min_seq_length=40,
+        max_seq_length=110,
         feature_size=128,
         padding_value=0.0,
         sampling_rate=24000,
@@ -74,30 +76,28 @@ class Qwen3TTSFeatureExtractionTester:
         }
 
     def prepare_inputs_for_common(self, equal_length=False, numpify=False):
-        def _flatten(list_of_lists):
-            return list(itertools.chain(*list_of_lists))
-
+        """Mel-feature sequences `(num_frames, feature_size)`: what the extractor pads."""
         if equal_length:
-            audio_inputs = floats_list((self.batch_size, self.max_seq_length))
+            features = [floats_list((self.max_seq_length, self.feature_size)) for _ in range(self.batch_size)]
         else:
-            audio_inputs = [
-                _flatten(floats_list((x, 1)))
+            features = [
+                floats_list((x, self.feature_size))
                 for x in range(self.min_seq_length, self.max_seq_length, self.seq_length_diff)
             ]
-
         if numpify:
-            audio_inputs = [np.asarray(x) for x in audio_inputs]
+            features = [np.asarray(x) for x in features]
+        return features
 
-        return audio_inputs
+    def prepare_waveforms(self):
+        """Waveforms of increasing length, between a quarter and a third of a second."""
+        return [
+            np.asarray(list(itertools.chain(*floats_list((x, 1)))), dtype=np.float32) for x in range(6000, 8000, 300)
+        ]
 
 
 @require_torch
-class Qwen3TTSFeatureExtractionTest(unittest.TestCase):
+class Qwen3TTSFeatureExtractionTest(SequenceFeatureExtractionTestMixin, unittest.TestCase):
     """
-    The common sequence tester is not used here: this extractor produces one mel spectrogram per waveform for the
-    speaker encoder and implements no padding or truncation, so that mixin's padding, truncation and
-    attention-mask tests describe behaviour it does not have.
-
     The expected values below come from the original Qwen3-TTS implementation, so they pin the extractor to the
     recipe the speaker encoder was trained on rather than to whatever this code currently produces.
 
@@ -135,7 +135,7 @@ class Qwen3TTSFeatureExtractionTest(unittest.TestCase):
 
     def test_call(self):
         feature_extractor = self.feature_extraction_class(**self.feat_extract_tester.prepare_feat_extract_dict())
-        audio_inputs = self.feat_extract_tester.prepare_inputs_for_common(numpify=True)
+        audio_inputs = self.feat_extract_tester.prepare_waveforms()
         tester = self.feat_extract_tester
 
         # a single waveform yields one `(num_frames, num_mel_bins)` array
@@ -143,17 +143,18 @@ class Qwen3TTSFeatureExtractionTest(unittest.TestCase):
         self.assertEqual(len(features), 1)
         self.assertEqual(features[0].shape[-1], tester.feature_size)
 
-        # a batch keeps one entry per waveform, each with the number of frames its own length implies
-        batched = feature_extractor(audio_inputs, sampling_rate=tester.sampling_rate).input_features
-        self.assertEqual(len(batched), len(audio_inputs))
+        # a batch is padded along time to its longest waveform's frames, with the mask of each one's own frames
+        batched = feature_extractor(audio_inputs, sampling_rate=tester.sampling_rate, return_tensors="np")
         reflect_padding = (tester.n_fft - tester.hop_length) // 2
-        for audio, feature in zip(audio_inputs, batched):
-            expected_frames = (len(audio) + 2 * reflect_padding - tester.n_fft) // tester.hop_length + 1
-            self.assertEqual(feature.shape, (expected_frames, tester.feature_size))
+        num_frames = [
+            (len(audio) + 2 * reflect_padding - tester.n_fft) // tester.hop_length + 1 for audio in audio_inputs
+        ]
+        self.assertEqual(batched.input_features.shape, (len(audio_inputs), max(num_frames), tester.feature_size))
+        self.assertEqual(batched.attention_mask.sum(-1).tolist(), num_frames)
 
-        # batching must not change a waveform's own features
+        # padding the features, not the waveforms, keeps each waveform's own frames unchanged
         alone = feature_extractor(audio_inputs[2], sampling_rate=tester.sampling_rate).input_features[0]
-        np.testing.assert_allclose(batched[2], alone, atol=1e-6)
+        np.testing.assert_allclose(batched.input_features[2, : num_frames[2]], alone, atol=1e-6)
 
         # lists and arrays describing the same audio agree
         as_list = feature_extractor(audio_inputs[0].tolist(), sampling_rate=tester.sampling_rate).input_features

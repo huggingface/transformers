@@ -148,9 +148,6 @@ class Qwen3TTSConfig(PreTrainedConfig):
         Configuration of the code predictor that generates the remaining codebooks of each audio frame.
     speaker_encoder_config (`Union[Qwen3TTSSpeakerEncoderConfig, dict]`, *optional*):
         Configuration for the speaker encoder sub-model (extracts speaker embeddings).
-    audio_config (`Union[AutoConfig, dict]`, *optional*):
-        Configuration of the audio tokenizer used by the processor to encode and decode audio codes.
-        Defaults to [`Qwen3TTSTokenizerConfig`].
     num_code_groups (`int`, *optional*, defaults to 16):
         Number of codebooks per audio frame: the first from the language model, the rest from the code predictor.
     text_vocab_size (`int`, *optional*, defaults to 151936):
@@ -158,31 +155,12 @@ class Qwen3TTSConfig(PreTrainedConfig):
     text_hidden_size (`int`, *optional*, defaults to 2048):
         Dimension of the text embeddings before they are projected to the language model's hidden size.
     codec_eos_token_id (`int`, *optional*, defaults to 2150):
-        The end-of-sequence token ID for codec tokens.
-    codec_think_id (`int`, *optional*, defaults to 2154):
-        Token ID used to signal thinking mode in codec generation.
-    codec_nothink_id (`int`, *optional*, defaults to 2155):
-        Token ID used to signal non-thinking mode in codec generation.
-    codec_think_bos_id (`int`, *optional*, defaults to 2156):
-        Beginning-of-sequence token ID for codec thinking mode.
-    codec_think_eos_id (`int`, *optional*, defaults to 2157):
-        End-of-sequence token ID for codec thinking mode.
-    codec_pad_id (`int`, *optional*, defaults to 2148):
-        The padding token ID for codec tokens.
-    codec_bos_id (`int`, *optional*, defaults to 2149):
-        The beginning-of-sequence token ID for codec tokens.
-    spk_id (`dict[str, int]`, *optional*):
-        Mapping from speaker names to IDs for built-in voice presets.
-    spk_is_dialect (`dict[str, bool | str]`, *optional*):
-        Mapping from speaker names to dialect names, or `False` for speakers without a dialect variant.
-    codec_language_id (`dict[str, int]`, *optional*):
-        Mapping from language names to codec generation IDs.
+        Codec token that ends the generated audio.
     audio_pad_token_id (`int`, *optional*, defaults to 151671):
-        Text token that pads the text stream while the language model keeps generating audio frames.
-    audio_bos_token_id (`int`, *optional*, defaults to 151672):
-        Text token marking the start of the audio segment.
-    audio_eos_token_id (`int`, *optional*, defaults to 151673):
-        Text token marking the end of the text to be spoken.
+        Text token of the text stream where there is no text: at the speaker position, and at every generated frame
+        once the text to speak is used up.
+    audio_token_id (`int`, *optional*, defaults to 151675):
+        Text token marking the position where the speaker embedding of a reference recording is added to the prompt.
     code_predictor_loss_weight (`float`, *optional*, defaults to 0.3):
         Weight of the residual-codebook loss in the combined training objective.
     """
@@ -203,49 +181,26 @@ class Qwen3TTSConfig(PreTrainedConfig):
             },
         ),
         "code_predictor_config": Qwen3TTSCodePredictorConfig,
-        "audio_config": SubConfigSpec(config_class=AutoConfig, model_type="qwen3_tts_tokenizer_12hz"),
         # Only voice-cloning ("base") checkpoints ship a speaker encoder.
         "speaker_encoder_config": SubConfigSpec(config_class=Qwen3TTSSpeakerEncoderConfig, optional=True),
     }
 
     text_config: dict | PreTrainedConfig | None = None
     code_predictor_config: dict | PreTrainedConfig | None = None
-    audio_config: dict | PreTrainedConfig | None = None
     speaker_encoder_config: dict | PreTrainedConfig | None = None
-    num_code_groups: int | None = 16
-    text_vocab_size: int | None = 151936
-    text_hidden_size: int | None = 2048
-    codec_eos_token_id: int | None = 2150
-    codec_think_id: int | None = 2154
-    codec_nothink_id: int | None = 2155
-    codec_think_bos_id: int | None = 2156
-    codec_think_eos_id: int | None = 2157
-    codec_pad_id: int | None = 2148
-    codec_bos_id: int | None = 2149
-    spk_id: dict[str, int] | None = None
-    spk_is_dialect: dict[str, bool | str] | None = None
-    codec_language_id: dict[str, int] | None = None
-    audio_pad_token_id: int | None = 151671
-    audio_bos_token_id: int | None = 151672
-    audio_eos_token_id: int | None = 151673
+    num_code_groups: int = 16
+    text_vocab_size: int = 151936
+    text_hidden_size: int = 2048
+    codec_eos_token_id: int = 2150
+    audio_pad_token_id: int = 151671
+    audio_token_id: int = 151675
     code_predictor_loss_weight: float = 0.3
 
     def __post_init__(self, **kwargs):
         super().__post_init__(**kwargs)
+        # The code predictor reads the language model's states and predicts the remaining codebooks of each frame.
         self.code_predictor_config.input_hidden_size = self.text_config.hidden_size
-
-    def validate_architecture(self):
-        """Part of `@strict`-powered validation. Validates the architecture of the config."""
-        if self.code_predictor_config.num_code_groups != self.num_code_groups:
-            raise ValueError(
-                f"`code_predictor_config.num_code_groups` ({self.code_predictor_config.num_code_groups}) must match "
-                f"`num_code_groups` ({self.num_code_groups})."
-            )
-        if self.code_predictor_config.input_hidden_size != self.text_config.hidden_size:
-            raise ValueError(
-                f"`code_predictor_config.input_hidden_size` ({self.code_predictor_config.input_hidden_size}) must "
-                f"match `text_config.hidden_size` ({self.text_config.hidden_size})."
-            )
+        self.code_predictor_config.num_code_groups = self.num_code_groups
 
 
 __all__ = ["Qwen3TTSConfig", "Qwen3TTSSpeakerEncoderConfig", "Qwen3TTSCodePredictorConfig"]

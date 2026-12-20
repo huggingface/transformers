@@ -1202,8 +1202,6 @@ UNDOCUMENTED_OBJECTS = [
     "Ernie4_5_VL_MoeVisionTransformerPretrainedModel",  # BC Alias
     # FIXME(SunMarc)
     "GemmaQuantizationConfig",  # No docs, going for release
-    "Qwen3TTSCodePredictorModel",  # Internal building block of Qwen3TTS.
-    "Qwen3TTSCodePredictorForConditionalGeneration",  # Internal building block of Qwen3TTS.
 ]
 
 # This list should be empty. Objects in it should get their own doc page.

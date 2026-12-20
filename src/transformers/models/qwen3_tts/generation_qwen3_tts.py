@@ -13,515 +13,322 @@
 # limitations under the License.
 """Generation mixin for Qwen3-TTS."""
 
-import copy
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
+from torch import nn
 
-from ...generation import GenerateDecoderOnlyOutput, GenerationConfig, GenerationMixin
+from ...generation import GenerateDecoderOnlyOutput, GenerationConfig, GenerationMixin, GenerationMode
+from ...generation.logits_process import LogitsProcessorList
+from ...generation.stopping_criteria import StoppingCriteriaList
+from ...generation.utils import ALL_CACHE_NAMES
 from ...utils import logging
 
 
+if TYPE_CHECKING:
+    from ...generation.streamers import BaseStreamer
+
+
 logger = logging.get_logger(__name__)
+
+# Sampling settings of the code predictor, which generates the remaining codebooks of each frame, used when neither the
+# `generate` call nor the generation config sets them. `None` follows the language model's `do_sample`.
+_CODE_PREDICTOR_DEFAULTS = {
+    "subtalker_dosample": None,
+    "subtalker_top_k": 50,
+    "subtalker_top_p": 1.0,
+    "subtalker_temperature": 0.9,
+}
 
 
 @dataclass
 class Qwen3TTSGenerateOutput(GenerateDecoderOnlyOutput):
     """
-    Output of [`Qwen3TTSForConditionalGeneration.generate`].
+    Outputs of [`Qwen3TTSForConditionalGeneration.generate`].
 
     Args:
-        sequences (`list[torch.LongTensor]`):
-            The generated audio codes, one `(codes_length, num_quantizers)` tensor per sample. Decode them to
-            waveforms with [`~Qwen3TTSProcessor.decode`].
+        sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
+            The text stream of the prompt followed by the first codebook of every generated frame. The audio itself is
+            in `audio_codes`.
+        scores (`tuple(torch.FloatTensor)` *optional*, returned when `output_scores=True`):
+            Processed first-codebook scores of every generation step, one tensor of shape `(batch_size, vocab_size)` per
+            step.
+        logits (`tuple(torch.FloatTensor)` *optional*, returned when `output_logits=True`):
+            Unprocessed first-codebook logits of every generation step, one tensor of shape `(batch_size, vocab_size)`
+            per step.
+        attentions (`tuple(tuple(torch.FloatTensor))`, *optional*, returned when `output_attentions=True`):
+            Tuple (one element for each generation step) of tuples (one element for each layer) of `torch.FloatTensor`
+            of shape `(batch_size, num_heads, generated_length, sequence_length)`.
+        hidden_states (`tuple(tuple(torch.FloatTensor))`, *optional*, returned when `output_hidden_states=True`):
+            Tuple (one element for each generation step) of tuples (one element for each layer) of `torch.FloatTensor`
+            of shape `(batch_size, generated_length, hidden_size)`.
+        cache (`Cache`, *optional*, returned when `use_cache=True`):
+            The key/value cache of the language model at the end of generation.
+        audio_codes (`torch.LongTensor` of shape `(batch_size, num_frames, num_code_groups)`):
+            The generated audio frames, right-padded with zeros past each sample's own frames.
+            [`Qwen3TTSProcessor.decode`] turns them into waveforms.
+        audio_codes_mask (`torch.LongTensor` of shape `(batch_size, num_frames)`):
+            Mask of each sample's frames (`1`), as opposed to padding (`0`). A sample's frames end before its end-of-audio
+            token.
     """
+
+    audio_codes: torch.LongTensor | None = None
+    audio_codes_mask: torch.LongTensor | None = None
 
 
 class Qwen3TTSGenerationMixin(GenerationMixin):
     """
-    Generation mixin for Qwen3TTSForConditionalGeneration.
-
-    Contains the TTS-specific generation logic including speaker prompt generation,
-    in-context learning prompt generation, and the main generate method.
+    Generation of Qwen3-TTS: the language model generates the first codebook of each frame, and the code predictor the
+    remaining codebooks from the language model's last state. Each frame's codebook embeddings are summed, plus the next
+    token of the text still to speak, into the language model's next input.
     """
-
-    def _prepare_generation_config(self, generation_config: GenerationConfig | None, **kwargs):
-        """Resolve Qwen sampling defaults without overriding saved or caller-supplied settings."""
-        subtalker_names = ("subtalker_dosample", "subtalker_top_k", "subtalker_top_p", "subtalker_temperature")
-        subtalker_kwargs = {name: kwargs.pop(name) for name in subtalker_names if name in kwargs}
-        generation_config = copy.deepcopy(generation_config) if generation_config is not None else GenerationConfig()
-        generation_config.update(**self.generation_config.to_dict(), defaults_only=True, allow_custom_entries=True)
-        generation_config.update(
-            defaults_only=True,
-            max_new_tokens=4096 if generation_config.max_length is None and kwargs.get("max_length") is None else None,
-            min_new_tokens=2 if not generation_config.min_length and kwargs.get("min_length") is None else None,
-            eos_token_id=self.config.codec_eos_token_id,
-            suppress_tokens=[
-                token_id
-                for token_id in range(self.config.text_config.vocab_size - 1024, self.config.text_config.vocab_size)
-                if token_id != self.config.codec_eos_token_id
-            ],
-            return_dict_in_generate=True,
-        )
-        generation_config, model_kwargs = super()._prepare_generation_config(generation_config, **kwargs)
-        for name, default in zip(subtalker_names, (generation_config.do_sample, 50, 1.0, 0.9)):
-            value = subtalker_kwargs.get(name, getattr(generation_config, name, None))
-            value = default if value is None else value
-            setattr(generation_config, name, value)
-        if generation_config.use_cache is False:
-            raise ValueError(
-                "Qwen3-TTS generation requires `use_cache=True` to retain previous audio frame embeddings."
-            )
-        if generation_config.num_beams != 1 or generation_config.num_return_sequences != 1:
-            raise ValueError("Qwen3-TTS supports only one generated sequence per input and `num_beams=1`.")
-        return generation_config, model_kwargs
-
-    def _sample(self, input_ids, logits_processor, stopping_criteria, generation_config, **model_kwargs):
-        # Pipeline initialization also prepares generation configs; only sampling needs these step-level kwargs.
-        for name in ("subtalker_dosample", "subtalker_top_k", "subtalker_top_p", "subtalker_temperature"):
-            model_kwargs[name] = getattr(generation_config, name)
-        return super()._sample(
-            input_ids,
-            logits_processor,
-            stopping_criteria,
-            generation_config,
-            **model_kwargs,
-        )
-
-    def prepare_inputs_for_generation(
-        self,
-        input_ids,
-        next_sequence_length=None,
-        cache=None,
-        attention_mask=None,
-        inputs_embeds=None,
-        is_first_iteration=False,
-        past_hidden=None,
-        trailing_text_hidden=None,
-        audio_pad_embed=None,
-        generation_step=None,
-        subtalker_dosample=None,
-        subtalker_top_p=None,
-        subtalker_top_k=None,
-        subtalker_temperature=None,
-        codec_frames=None,
-        **kwargs,
-    ):
-        if kwargs.get("use_cache", True) is False:
-            raise ValueError(
-                "Qwen3-TTS generation requires `use_cache=True` to retain previous audio frame embeddings."
-            )
-        model_inputs = super().prepare_inputs_for_generation(
-            input_ids,
-            next_sequence_length=next_sequence_length,
-            cache=cache,
-            attention_mask=attention_mask,
-            inputs_embeds=inputs_embeds,
-            is_first_iteration=is_first_iteration,
-            **kwargs,
-        )
-        if not is_first_iteration:
-            primary_codes = input_ids[:, -1:]
-            primary_embed = self.get_input_embeddings()(primary_codes)
-            predictor_result = self.code_predictor.generate(
-                inputs_embeds=torch.cat((past_hidden, primary_embed), dim=1),
-                max_new_tokens=self.config.num_code_groups - 1,
-                do_sample=subtalker_dosample,
-                top_p=subtalker_top_p,
-                top_k=subtalker_top_k,
-                temperature=subtalker_temperature,
-                output_hidden_states=False,
-                return_dict_in_generate=True,
-            )
-            codec_ids = torch.cat((primary_codes, predictor_result.sequences), dim=-1)
-            if codec_frames is not None:
-                codec_frames.append(codec_ids)
-            codec_embeds = torch.cat(
-                [primary_embed]
-                + [
-                    embedding(predictor_result.sequences[:, index : index + 1])
-                    for index, embedding in enumerate(self.code_predictor.get_input_embeddings())
-                ],
-                dim=1,
-            ).sum(1, keepdim=True)
-            if generation_step < trailing_text_hidden.shape[1]:
-                codec_embeds = codec_embeds + trailing_text_hidden[:, generation_step : generation_step + 1]
-            else:
-                codec_embeds = codec_embeds + audio_pad_embed
-            model_inputs["input_ids"] = None
-            model_inputs["inputs_embeds"] = codec_embeds
-        return model_inputs
-
-    def _update_model_kwargs_for_generation(self, outputs, model_kwargs, is_encoder_decoder=False, num_new_tokens=1):
-        model_kwargs = super()._update_model_kwargs_for_generation(
-            outputs, model_kwargs, is_encoder_decoder, num_new_tokens
-        )
-        model_kwargs["past_hidden"] = outputs.past_hidden
-        generation_step = model_kwargs.get("generation_step")
-        model_kwargs["generation_step"] = 0 if generation_step is None else generation_step + 1
-        return model_kwargs
-
-    def generate_icl_prompt(
-        self,
-        text_id: torch.Tensor,
-        ref_id: torch.Tensor,
-        ref_code: torch.Tensor,
-        audio_pad_embed: torch.Tensor,
-        audio_eos_embed: torch.Tensor,
-        non_streaming_mode: bool,
-    ):
-        # text embed (ref id + text id + eos) 1 T1 D
-        text_embed = self.model.embed_text(torch.cat([ref_id, text_id], dim=-1))
-        text_embed = torch.cat([text_embed, audio_eos_embed], dim=1)
-        # codec embed (codec bos + codec) 1 T2 D
-        codec_embed = []
-        for i in range(self.config.num_code_groups):
-            if i == 0:
-                codec_embed.append(self.get_input_embeddings()(ref_code[:, :1]))
-            else:
-                codec_embed.append(self.code_predictor.get_input_embeddings()[i - 1](ref_code[:, i : i + 1]))
-        codec_embed = torch.cat(codec_embed, dim=1).sum(1).unsqueeze(0)
-        codec_embed = torch.cat(
-            [
-                self.get_input_embeddings()(
-                    torch.tensor(
-                        [[self.config.codec_bos_id]],
-                        device=self.device,
-                        dtype=text_id.dtype,
-                    )
-                ),
-                codec_embed,
-            ],
-            dim=1,
-        )
-        # compute lens
-        text_lens = text_embed.shape[1]
-        codec_lens = codec_embed.shape[1]
-        if non_streaming_mode:
-            icl_input_embed = text_embed + self.get_input_embeddings()(
-                torch.tensor(
-                    [[self.config.codec_pad_id] * text_lens],
-                    device=self.device,
-                    dtype=text_id.dtype,
-                )
-            )
-            icl_input_embed = torch.cat([icl_input_embed, codec_embed + audio_pad_embed], dim=1)
-            return icl_input_embed, audio_pad_embed
-        else:
-            if text_lens > codec_lens:
-                return text_embed[:, :codec_lens] + codec_embed, text_embed[:, codec_lens:]
-            else:
-                text_embed = torch.cat([text_embed] + [audio_pad_embed] * (codec_lens - text_lens), dim=1)
-                return text_embed + codec_embed, audio_pad_embed
 
     @torch.no_grad()
     def generate(
         self,
-        input_ids: list[torch.Tensor] | None = None,
-        instruct_ids: list[torch.Tensor] | None = None,
-        ref_ids: list[torch.Tensor] | None = None,
-        voice_clone_prompt: list[dict] | None = None,
-        languages: list[str] | None = None,
-        speakers: list[str] | None = None,
-        non_streaming_mode: bool = False,
-        max_new_tokens: int | None = None,
-        do_sample: bool | None = None,
-        top_k: int | None = None,
-        top_p: float | None = None,
-        temperature: float | None = None,
-        subtalker_dosample: bool | None = None,
-        subtalker_top_k: int | None = None,
-        subtalker_top_p: float | None = None,
-        subtalker_temperature: float | None = None,
-        eos_token_id: int | None = None,
-        repetition_penalty: float | None = None,
-        input_features: torch.FloatTensor | None = None,
-        feature_attention_mask: torch.Tensor | None = None,
-        generation_config: GenerationConfig | None = None,
+        inputs: torch.Tensor | None = None,
         **kwargs,
-    ):
-        """Generate codec frames from formatted text, optionally conditioned on unpadded reference mel features."""
-        if kwargs.get("speaker_embeddings") is not None:
-            raise ValueError("For generation, pass cached speaker embeddings through `voice_clone_prompt`.")
-        kwargs.update(
-            {
-                name: value
-                for name, value in {
-                    "max_new_tokens": max_new_tokens,
-                    "do_sample": do_sample,
-                    "top_k": top_k,
-                    "top_p": top_p,
-                    "temperature": temperature,
-                    "subtalker_dosample": subtalker_dosample,
-                    "subtalker_top_k": subtalker_top_k,
-                    "subtalker_top_p": subtalker_top_p,
-                    "subtalker_temperature": subtalker_temperature,
-                    "eos_token_id": eos_token_id,
-                    "repetition_penalty": repetition_penalty,
-                }.items()
-                if value is not None
-            }
-        )
-        if input_features is not None:
-            if voice_clone_prompt is not None or any(speakers or []):
-                raise ValueError("`input_features` cannot be combined with `voice_clone_prompt` or named `speakers`.")
-            if input_features.shape[0] != len(input_ids):
-                raise ValueError("`input_features` and `input_ids` must have the same batch size.")
-            speaker_embeddings = self.model.get_speaker_embeddings(input_features, feature_attention_mask)
-            voice_clone_prompt = {
-                "ref_spk_embedding": list(speaker_embeddings),
-                "x_vector_only_mode": [True] * len(input_ids),
-                "icl_mode": [False] * len(input_ids),
-                "ref_code": None,
-            }
-        elif feature_attention_mask is not None:
-            raise ValueError("`feature_attention_mask` requires `input_features`.")
+    ) -> Qwen3TTSGenerateOutput | list[torch.Tensor]:
+        r"""
+        Generates speech. This method overrides [`~generation.utils.GenerationMixin.generate`] to embed the two streams of
+        the prompt (see [`~Qwen3TTSForConditionalGeneration.get_inputs_embeds`]) and to generate from the embeddings, so
+        that the logits processors only see the generated codes. Everything else goes through the regular generation
+        hooks.
 
-        input_ids = [ids.to(self.device) for ids in input_ids]
-        if instruct_ids is not None:
-            instruct_ids = [ids.to(self.device) if ids is not None else None for ids in instruct_ids]
+        Parameters:
+            inputs (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+                The `input_ids` prepared by [`Qwen3TTSProcessor`]. Can also be passed as `input_ids=`.
+            kwargs (`dict[str, Any]`, *optional*):
+                The other outputs of the processor (`attention_mask`, `codec_ids`, `codec_mask`, `trailing_text_ids`
+                and the reference recordings' `input_features` and `feature_attention_mask`, or `speaker_embeddings`),
+                the generation parameters (`do_sample`, `temperature`, `max_new_tokens`, ...), and the code predictor's
+                sampling parameters `subtalker_dosample`, `subtalker_top_k`, `subtalker_top_p` and
+                `subtalker_temperature`, which default to the generation config.
 
-        talker_input_embeds = [[] for _ in range(len(input_ids))]
-
-        voice_clone_spk_embeds = None
-        # voice clone speaker prompt generate
-        if voice_clone_prompt is not None:
-            voice_clone_spk_embeds = [
-                embedding.to(device=self.device, dtype=self.dtype)
-                for embedding in voice_clone_prompt["ref_spk_embedding"]
-            ]
-
-        # instruct text prompt generate
-        if instruct_ids is not None:
-            for index, instruct_id in enumerate(instruct_ids):
-                if instruct_id is not None:
-                    talker_input_embeds[index].append(self.model.embed_text(instruct_id))
-
-        # tts text prompt generate
-        trailing_text_hiddens = []
-        if speakers is None:
-            speakers = [None] * len(input_ids)
-        for index, (input_id, language, speaker) in enumerate(zip(input_ids, languages, speakers)):
-            if voice_clone_spk_embeds is None:
-                if speaker == "" or speaker is None:  # Instruct create speaker
-                    speaker_embed = None
-                else:
-                    if speaker.lower() not in self.config.spk_id:
-                        raise NotImplementedError(f"Speaker {speaker} not implemented")
-                    else:
-                        spk_id = self.config.spk_id[speaker.lower()]
-                        speaker_embed = self.get_input_embeddings()(
-                            torch.tensor(spk_id, device=self.device, dtype=input_id.dtype)
-                        )
-            else:
-                if voice_clone_prompt["x_vector_only_mode"][index] or voice_clone_prompt["icl_mode"][index]:
-                    speaker_embed = voice_clone_spk_embeds[index]
-                else:
-                    speaker_embed = None
-
-            if language is None:
-                raise ValueError("Each input needs a language; pass `languages=['Auto']` to detect it from the text.")
-
-            if language.lower() == "auto":
-                language_id = None
-            else:
-                if language.lower() not in self.config.codec_language_id:
-                    raise NotImplementedError(f"Language {language} not implemented")
-                else:
-                    language_id = self.config.codec_language_id[language.lower()]
-
-            if (
-                language.lower() in ["chinese", "auto"]
-                and speaker != ""
-                and speaker is not None
-                and self.config.spk_is_dialect[speaker.lower()] is not False
-            ):
-                dialect = self.config.spk_is_dialect[speaker.lower()]
-                language_id = self.config.codec_language_id[dialect]
-
-            audio_bos_embed, audio_eos_embed, audio_pad_embed = self.model.embed_text(
-                torch.tensor(
-                    [[self.config.audio_bos_token_id, self.config.audio_eos_token_id, self.config.audio_pad_token_id]],
-                    device=self.device,
-                    dtype=input_id.dtype,
-                )
-            ).chunk(3, dim=1)  # 3 * [1 1 d]
-
-            # codec: tag and speaker
-            if language_id is None:
-                codec_prefill_list = [
-                    [
-                        self.config.codec_nothink_id,
-                        self.config.codec_think_bos_id,
-                        self.config.codec_think_eos_id,
-                    ]
-                ]
-            else:
-                codec_prefill_list = [
-                    [
-                        self.config.codec_think_id,
-                        self.config.codec_think_bos_id,
-                        language_id,
-                        self.config.codec_think_eos_id,
-                    ]
-                ]
-
-            codec_input_emebdding_0 = self.get_input_embeddings()(
-                torch.tensor(codec_prefill_list, device=self.device, dtype=input_id.dtype)
+        Returns:
+            [`~models.qwen3_tts.generation_qwen3_tts.Qwen3TTSGenerateOutput`] when `return_dict_in_generate=True` (the
+            checkpoints' generation config): the padded `audio_codes` and their `audio_codes_mask`, which
+            [`Qwen3TTSProcessor.decode`] decodes as one batch. Otherwise the list of generated frames, one
+            `(num_frames, num_code_groups)` tensor per sample.
+        """
+        input_ids = kwargs.pop("input_ids", inputs)
+        codec_ids = kwargs.pop("codec_ids", None)
+        codec_mask = kwargs.pop("codec_mask", None)
+        input_features = kwargs.pop("input_features", None)
+        feature_attention_mask = kwargs.pop("feature_attention_mask", None)
+        speaker_embeddings = kwargs.pop("speaker_embeddings", None)
+        if kwargs.get("inputs_embeds") is None:
+            if input_ids is None:
+                raise ValueError("Pass the `input_ids` prepared by `Qwen3TTSProcessor`, or `inputs_embeds`.")
+            if input_features is not None:
+                if speaker_embeddings is not None:
+                    raise ValueError("Pass either `input_features` or `speaker_embeddings`, not both.")
+                speaker_embeddings = self.model.get_speaker_embeddings(input_features, feature_attention_mask)
+            kwargs["inputs_embeds"] = self.get_inputs_embeds(
+                input_ids, kwargs.get("attention_mask"), codec_ids, codec_mask, speaker_embeddings
             )
-            codec_input_emebdding_1 = self.get_input_embeddings()(
-                torch.tensor(
-                    [[self.config.codec_pad_id, self.config.codec_bos_id]],
-                    device=self.device,
-                    dtype=input_id.dtype,
-                )
+        outputs = super().generate(**kwargs)
+        if input_ids is not None and isinstance(outputs, Qwen3TTSGenerateOutput):
+            outputs.sequences = torch.cat([input_ids.to(outputs.sequences.device), outputs.sequences], dim=-1)
+        return outputs
+
+    def _prepare_generation_config(
+        self, generation_config: GenerationConfig | None, **kwargs: Any
+    ) -> tuple[GenerationConfig, dict]:
+        """
+        Resolves the code predictor's sampling settings (kwargs, then the generation config, then the released
+        checkpoints' values), keeps the processor's `trailing_text_ids` for `_sample`, and restricts generation to the
+        greedy and sampling modes: every step runs the code predictor, which no other mode accounts for.
+        """
+        code_predictor_kwargs = {name: kwargs.pop(name) for name in _CODE_PREDICTOR_DEFAULTS if name in kwargs}
+        trailing_text_ids = kwargs.pop("trailing_text_ids", None)
+
+        generation_config, model_kwargs = super()._prepare_generation_config(generation_config, **kwargs)
+
+        for name, default in _CODE_PREDICTOR_DEFAULTS.items():
+            value = code_predictor_kwargs.get(name, getattr(generation_config, name, None))
+            if value is None:
+                value = generation_config.do_sample if default is None else default
+            setattr(generation_config, name, value)
+        generation_config.trailing_text_ids = trailing_text_ids
+
+        generation_mode = generation_config.get_generation_mode()
+        if generation_mode not in (GenerationMode.GREEDY_SEARCH, GenerationMode.SAMPLE):
+            raise ValueError(
+                f"Generation mode {generation_mode} is not supported by Qwen3-TTS: each step also generates the "
+                "remaining codebooks of the frame, which only greedy search and sampling account for."
             )
-            if speaker_embed is None:
-                codec_input_emebdding = torch.cat([codec_input_emebdding_0, codec_input_emebdding_1], dim=1)
+        return generation_config, model_kwargs
+
+    def _sample(
+        self,
+        input_ids: torch.LongTensor,
+        logits_processor: LogitsProcessorList,
+        stopping_criteria: StoppingCriteriaList,
+        generation_config: GenerationConfig,
+        synced_gpus: bool = False,
+        streamer: Optional["BaseStreamer"] = None,
+        **model_kwargs,
+    ) -> Qwen3TTSGenerateOutput | list[torch.Tensor]:
+        """
+        This method overrides [~generation.utils.GenerationMixin._sample]. To ease maintenance, modifications are
+        marked with the comment "Qwen3TTS specific".
+
+        Each step, the language model generates the first codebook of a frame; before the next step, the code predictor
+        generates the frame's remaining codebooks from the language model state that predicted the first, and the
+        embeddings of the frame's codebooks, plus the next token of the text still to speak (`trailing_text_ids`),
+        make the language model's next input.
+        """
+        # init values
+        pad_token_id = generation_config._pad_token_tensor
+        output_attentions = generation_config.output_attentions
+        output_hidden_states = generation_config.output_hidden_states
+        output_scores = generation_config.output_scores
+        output_logits = generation_config.output_logits
+        return_dict_in_generate = generation_config.return_dict_in_generate
+        has_eos_stopping_criteria = any(hasattr(criteria, "eos_token_id") for criteria in stopping_criteria)
+        do_sample = generation_config.do_sample
+
+        # init attention / hidden states / scores tuples
+        scores = () if (return_dict_in_generate and output_scores) else None
+        raw_logits = () if (return_dict_in_generate and output_logits) else None
+        decoder_attentions = () if (return_dict_in_generate and output_attentions) else None
+        decoder_hidden_states = () if (return_dict_in_generate and output_hidden_states) else None
+
+        # keep track of which sequences are already finished
+        batch_size = input_ids.shape[0]
+        this_peer_finished = False
+        unfinished_sequences = torch.ones(batch_size, dtype=torch.long, device=input_ids.device)
+        if pad_token_id is not None:
+            pad_token_id = pad_token_id.to(input_ids.device)
+
+        # *************** Qwen3TTS specific ***************
+        if streamer is not None:
+            logger.warning("Qwen3-TTS generates audio frames, not text: the streamer is ignored.")
+        use_cache = model_kwargs.get("use_cache", True)
+        # The text still to speak enters one token per generated frame, then `audio_pad_token_id`.
+        trailing_text_ids = generation_config.trailing_text_ids
+        if trailing_text_ids is None:
+            trailing_text_ids = input_ids.new_zeros(batch_size, 0)
+        audio_pad_ids = input_ids.new_full((batch_size, 1), self.config.audio_pad_token_id)
+        trailing_text_ids = torch.cat([trailing_text_ids.to(input_ids.device), audio_pad_ids], dim=-1)
+        trailing_text_embeds = self.model.embed_text(trailing_text_ids)
+        # Without a cache, every step re-runs the whole sequence: the prompt and the inputs of the steps so far.
+        all_inputs_embeds = model_kwargs.get("inputs_embeds")
+        # The language model state that predicted the last generated token, and the frames generated so far
+        last_hidden_state = None
+        frames = []
+        # ============================================
+
+        prefill_consumed = False
+        outputs = self._prefill(input_ids, generation_config, model_kwargs, is_first_iteration=True)
+        cache = outputs.get("cache")
+        model_forward = self._get_model_forward(
+            self._valid_auto_compile_criteria(model_kwargs, generation_config), cache, generation_config.compile_config
+        )
+
+        while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
+            if prefill_consumed:
+                # *************** Qwen3TTS specific ***************
+                # The remaining codebooks of the frame the last step generated the first codebook of
+                first_codebook = input_ids[:, -1:]
+                predictor_inputs = torch.cat([last_hidden_state, self.get_input_embeddings()(first_codebook)], dim=1)
+                remaining_codebooks = self.code_predictor.generate(
+                    inputs_embeds=predictor_inputs,
+                    max_new_tokens=self.config.num_code_groups - 1,
+                    do_sample=generation_config.subtalker_dosample,
+                    top_k=generation_config.subtalker_top_k,
+                    top_p=generation_config.subtalker_top_p,
+                    temperature=generation_config.subtalker_temperature,
+                    return_dict_in_generate=True,
+                ).sequences
+                frame = torch.cat([first_codebook, remaining_codebooks], dim=-1)
+                frames.append(frame)
+                text_index = min(len(frames) - 1, trailing_text_embeds.shape[1] - 1)
+                step_embeds = (
+                    self.embed_audio_frames(frame[:, None]) + trailing_text_embeds[:, text_index : text_index + 1]
+                )
+                if not use_cache:
+                    all_inputs_embeds = torch.cat([all_inputs_embeds, step_embeds], dim=1)
+                model_inputs = self.prepare_inputs_for_generation(
+                    input_ids, next_sequence_length=1 if use_cache else None, **model_kwargs
+                )
+                model_inputs["input_ids"] = None
+                model_inputs["inputs_embeds"] = step_embeds if use_cache else all_inputs_embeds
+                # ============================================
+                model_inputs.update({"output_attentions": output_attentions} if output_attentions else {})
+                model_inputs.update({"output_hidden_states": output_hidden_states} if output_hidden_states else {})
+                outputs = model_forward(**model_inputs, return_dict=True)
+            prefill_consumed = True
+            model_kwargs = self._update_model_kwargs_for_generation(outputs, model_kwargs)
+            if synced_gpus and this_peer_finished:
+                continue
+
+            # *************** Qwen3TTS specific ***************
+            last_hidden_state = outputs.last_hidden_state[:, -1:]
+            # ============================================
+            next_token_logits = outputs.logits[:, -1].to(copy=True, dtype=torch.float32, device=input_ids.device)
+            next_token_scores = logits_processor(input_ids, next_token_logits)
+
+            # Store scores, attentions and hidden_states when required
+            if return_dict_in_generate:
+                if output_scores:
+                    scores += (next_token_scores,)
+                if output_logits:
+                    raw_logits += (next_token_logits,)
+                if output_attentions:
+                    decoder_attentions += (outputs.attentions,)
+                if output_hidden_states:
+                    decoder_hidden_states += (outputs.hidden_states,)
+
+            # token selection
+            if do_sample:
+                probs = nn.functional.softmax(next_token_scores, dim=-1)
+                next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
             else:
-                codec_input_emebdding = torch.cat(
-                    [codec_input_emebdding_0, speaker_embed.view(1, 1, -1), codec_input_emebdding_1], dim=1
-                )
+                next_tokens = torch.argmax(next_token_scores, dim=-1)
 
-            # <|im_start|>assistant\n
-            _talker_input_embed_role = self.model.embed_text(input_id[:, :3])
+            # finished sentences should have their next token be a padding token
+            if has_eos_stopping_criteria:
+                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
 
-            # audio_pad * N + audio_bos
-            _talker_input_embed = (
-                torch.cat(
-                    (audio_pad_embed.expand(-1, codec_input_emebdding.shape[1] - 2, -1), audio_bos_embed),
-                    dim=1,
-                )
-                + codec_input_emebdding[:, :-1]
-            )
+            # update generated ids, model inputs, and length for next step
+            input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
+            unfinished_sequences = unfinished_sequences & ~stopping_criteria(input_ids, scores)
+            this_peer_finished = unfinished_sequences.max() == 0
 
-            talker_input_embed = torch.cat((_talker_input_embed_role, _talker_input_embed), dim=1)
+            # This is needed to properly delete outputs.logits which may be very large for first iteration
+            del outputs
 
-            if (
-                voice_clone_prompt is not None
-                and voice_clone_prompt["ref_code"] is not None
-                and voice_clone_prompt["icl_mode"][index]
-            ):
-                icl_input_embed, trailing_text_hidden = self.generate_icl_prompt(
-                    text_id=input_id[:, 3:-5],
-                    ref_id=ref_ids[index][:, 3:-2],
-                    ref_code=voice_clone_prompt["ref_code"][index].to(self.device),
-                    audio_pad_embed=audio_pad_embed,
-                    audio_eos_embed=audio_eos_embed,
-                    non_streaming_mode=non_streaming_mode,
-                )
-                talker_input_embed = torch.cat([talker_input_embed, icl_input_embed], dim=1)
-            else:
-                # tts_text_first_token
-                talker_input_embed = torch.cat(
-                    [
-                        talker_input_embed,
-                        self.model.embed_text(input_id[:, 3:4]) + codec_input_emebdding[:, -1:],
-                    ],
-                    dim=1,
-                )
-                if non_streaming_mode:
-                    talker_input_embed = talker_input_embed[:, :-1]
-                    talker_input_embed = torch.cat(
-                        [
-                            talker_input_embed,
-                            torch.cat(
-                                (
-                                    self.model.embed_text(input_id[:, 3:-5]),
-                                    audio_eos_embed,
-                                ),
-                                dim=1,
-                            )
-                            + self.get_input_embeddings()(
-                                torch.tensor(
-                                    [[self.config.codec_pad_id] * (input_id[:, 3:-5].shape[1] + 1)],
-                                    device=self.device,
-                                    dtype=input_id.dtype,
-                                )
-                            ),
-                            audio_pad_embed
-                            + self.get_input_embeddings()(
-                                torch.tensor(
-                                    [[self.config.codec_bos_id]],
-                                    device=self.device,
-                                    dtype=input_id.dtype,
-                                )
-                            ),
-                        ],
-                        dim=1,
-                    )
-                    trailing_text_hidden = audio_pad_embed
-                else:
-                    trailing_text_hidden = torch.cat(
-                        (
-                            self.model.embed_text(input_id[:, 4:-5]),
-                            audio_eos_embed,
-                        ),
-                        dim=1,
-                    )
-            talker_input_embeds[index].append(talker_input_embed)
-            trailing_text_hiddens.append(trailing_text_hidden)
+        # *************** Qwen3TTS specific ***************
+        # The frames of the tokens generated before the last one; a sample's audio ends before its end-of-audio token.
+        if frames:
+            audio_codes = torch.stack(frames, dim=1)
+        else:
+            audio_codes = input_ids.new_zeros(batch_size, 0, self.config.num_code_groups)
+        is_end = audio_codes[..., 0] == self.config.codec_eos_token_id
+        num_frames = torch.where(is_end.any(-1), is_end.int().argmax(-1), audio_codes.shape[1])
+        audio_codes_mask = (torch.arange(audio_codes.shape[1], device=audio_codes.device) < num_frames[:, None]).long()
+        audio_codes = audio_codes * audio_codes_mask[..., None]
+        # ============================================
 
-        for index, talker_input_embed in enumerate(talker_input_embeds):
-            talker_input_embeds[index] = torch.cat([item for item in talker_input_embed if item is not None], dim=1)
-
-        # for batch inference
-        original_lengths = torch.tensor([t.shape[1] for t in talker_input_embeds])
-        # left padding for talker input embeds
-        sequences = [t.squeeze(0) for t in talker_input_embeds]
-        sequences_reversed = [t.flip(dims=[0]) for t in sequences]
-        padded_reversed = torch.nn.utils.rnn.pad_sequence(sequences_reversed, batch_first=True, padding_value=0.0)
-        talker_input_embeds = padded_reversed.flip(dims=[1])
-        # generate mask
-        batch_size, max_len = talker_input_embeds.shape[0], talker_input_embeds.shape[1]
-        indices = torch.arange(max_len).expand(batch_size, -1)
-        num_pads = max_len - original_lengths
-        talker_attention_mask = (indices >= num_pads.unsqueeze(1)).long().to(talker_input_embeds.device)
-        # padding trailing text hiddens
-        pad_embedding_vector = audio_pad_embed.squeeze()
-        sequences_to_pad = [t.squeeze(0) for t in trailing_text_hiddens]
-        trailing_text_original_lengths = [s.shape[0] for s in sequences_to_pad]
-        padded_hiddens = torch.nn.utils.rnn.pad_sequence(sequences_to_pad, batch_first=True, padding_value=0.0)
-        arange_tensor = torch.arange(max(trailing_text_original_lengths), device=padded_hiddens.device).expand(
-            len(trailing_text_original_lengths), -1
-        )
-        lengths_tensor = torch.tensor(trailing_text_original_lengths, device=padded_hiddens.device).unsqueeze(1)
-        padding_mask = arange_tensor >= lengths_tensor
-        padded_hiddens[padding_mask] = pad_embedding_vector
-        trailing_text_hiddens = padded_hiddens
-
-        codec_frames = []
-        talker_result = super().generate(
-            generation_config=generation_config,
-            inputs_embeds=talker_input_embeds,
-            attention_mask=talker_attention_mask,
-            trailing_text_hidden=trailing_text_hiddens,
-            audio_pad_embed=audio_pad_embed,
-            codec_frames=codec_frames,
-            **kwargs,
-        )
-        output_kwargs = (
-            {name: value for name, value in talker_result.items() if name != "sequences"}
-            if not isinstance(talker_result, torch.Tensor)
-            else {}
-        )
-
-        if not codec_frames:
+        if return_dict_in_generate:
+            cache = None
+            if any(cache_key in model_kwargs for cache_key in ALL_CACHE_NAMES):
+                cache_key = next(cache_key for cache_key in ALL_CACHE_NAMES if cache_key in model_kwargs)
+                cache = model_kwargs[cache_key]
+            # *************** Qwen3TTS specific ***************
             return Qwen3TTSGenerateOutput(
-                sequences=[
-                    torch.empty((0, self.config.num_code_groups), dtype=torch.long, device=self.device)
-                    for _ in range(batch_size)
-                ],
-                **output_kwargs,
+                sequences=input_ids,
+                scores=scores,
+                logits=raw_logits,
+                attentions=decoder_attentions,
+                hidden_states=decoder_hidden_states,
+                cache=cache,
+                audio_codes=audio_codes,
+                audio_codes_mask=audio_codes_mask,
             )
-        talker_codes = torch.stack(codec_frames, dim=1)
-
-        first_codebook = talker_codes[:, :, 0]
-        is_stop_token = first_codebook == self.config.codec_eos_token_id
-        stop_indices = torch.argmax(is_stop_token.int(), dim=1)
-        has_stop_token = is_stop_token.any(dim=1)
-        effective_lengths = torch.where(has_stop_token, stop_indices, talker_codes.shape[1])
-
-        talker_codes_list = [talker_codes[i, :length] for i, length in enumerate(effective_lengths)]
-
-        return Qwen3TTSGenerateOutput(sequences=talker_codes_list, **output_kwargs)
+        else:
+            return [audio_codes[index, : num_frames[index]] for index in range(batch_size)]
+            # ============================================

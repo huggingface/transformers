@@ -40,50 +40,46 @@ if is_torch_available():
     from .test_processing_qwen3_tts import _build_tiny_audio_tokenizer
 
 
-# Fields the original checkpoints keep inside `talker_config` and the converter lifts to the top-level config.
-_TALKER_METADATA_KEYS = (
-    "num_code_groups",
-    "text_vocab_size",
-    "text_hidden_size",
-    "codec_eos_token_id",
-    "codec_think_id",
-    "codec_nothink_id",
-    "codec_think_bos_id",
-    "codec_think_eos_id",
-    "codec_pad_id",
-    "codec_bos_id",
-    "spk_id",
-    "spk_is_dialect",
-    "codec_language_id",
-)
-
-
 def _to_original_schema(config_dict):
     """Rebuild the original config layout: one `talker_config` holding the language model, metadata and predictor."""
+    from .test_processing_qwen3_tts import PROMPT_SETTINGS
+
     original = copy.deepcopy(config_dict)
     talker = original.pop("text_config")
     talker.pop("model_type", None)
-    for key in _TALKER_METADATA_KEYS:
-        talker[key] = original.pop(key)
+    talker.update(
+        num_code_groups=original.pop("num_code_groups"),
+        text_vocab_size=original.pop("text_vocab_size"),
+        text_hidden_size=original.pop("text_hidden_size"),
+        codec_eos_token_id=original.pop("codec_eos_token_id"),
+        codec_think_id=PROMPT_SETTINGS["codec_think_token_id"],
+        codec_nothink_id=PROMPT_SETTINGS["codec_nothink_token_id"],
+        codec_think_bos_id=PROMPT_SETTINGS["codec_think_bos_token_id"],
+        codec_think_eos_id=PROMPT_SETTINGS["codec_think_eos_token_id"],
+        codec_pad_id=PROMPT_SETTINGS["codec_pad_token_id"],
+        codec_bos_id=PROMPT_SETTINGS["codec_bos_token_id"],
+        spk_id=PROMPT_SETTINGS["speaker_ids"],
+        spk_is_dialect=PROMPT_SETTINGS["speaker_dialects"],
+        codec_language_id=PROMPT_SETTINGS["language_ids"],
+    )
     talker["code_predictor_config"] = original.pop("code_predictor_config")
     original["talker_config"] = talker
-    for name in ("pad", "bos", "eos"):
-        original[f"tts_{name}_token_id"] = original.pop(f"audio_{name}_token_id")
+    original["tts_pad_token_id"] = original.pop("audio_pad_token_id")
+    original.pop("audio_token_id")
     return original
 
 
 @require_torch
 class Qwen3TTSConversionTest(unittest.TestCase):
-    def _convert_config(self, directory, original, audio_config):
+    def _convert_config(self, directory, original):
         path = Path(directory)
         (path / "config.json").write_text(json.dumps(original), encoding="utf-8")
-        config = create_config_from_checkpoint(path, audio_config)
+        config, _ = create_config_from_checkpoint(path)
         config.save_pretrained(path / "converted")
         return Qwen3TTSConfig.from_pretrained(path / "converted", local_files_only=True)
 
     def test_rotary_parameters_control_effective_frequencies(self):
         base = Qwen3TTSModelTester(self).get_config().to_dict()
-        audio_config = _build_tiny_audio_tokenizer().config
         for case in ("theta_only", "legacy_scaling", "canonical_precedence"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 original = _to_original_schema(base)
@@ -100,7 +96,7 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                     talker["rope_scaling"].update(mrope_section=[4, 2, 2], interleaved=True)
                 if case == "canonical_precedence":
                     talker["rope_parameters"].update(mrope_section=[4, 2, 2], interleaved=True)
-                config = self._convert_config(directory, original, audio_config)
+                config = self._convert_config(directory, original)
                 model = Qwen3TTSForConditionalGeneration(config).eval()
                 theta = 23456.0 if case == "canonical_precedence" else 12345.0
                 for backbone in (model.model.language_model, model.code_predictor.model):
@@ -114,7 +110,6 @@ class Qwen3TTSConversionTest(unittest.TestCase):
 
     def test_attention_layout_and_window_boundary_control_masks(self):
         base = Qwen3TTSModelTester(self).get_config().to_dict()
-        audio_config = _build_tiny_audio_tokenizer().config
         for explicit_layout in (False, True):
             with self.subTest(explicit_layout=explicit_layout), tempfile.TemporaryDirectory() as directory:
                 original = _to_original_schema(base)
@@ -130,7 +125,7 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                     component.pop("layer_types", None)
                     if explicit_layout:
                         component["layer_types"] = expected_types
-                config = self._convert_config(directory, original, audio_config)
+                config = self._convert_config(directory, original)
                 model = Qwen3TTSForConditionalGeneration(config).eval()
                 model.set_attn_implementation("eager")
                 for backbone in (model.model.language_model, model.code_predictor.model):
@@ -212,7 +207,19 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 codec.config.quantizer_config.codebook_size = 2048
                 codec = type(codec)(codec.config).eval()
                 codec.save_pretrained(codec_path)
-                tokens = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|audio|>", "assistant", "Hello", "."]
+                tokens = [
+                    "<|endoftext|>",
+                    "<|im_start|>",
+                    "<|im_end|>",
+                    "<|audio_pad|>",
+                    "<tts_pad>",
+                    "<tts_text_bos>",
+                    "<tts_text_eod>",
+                    "user",
+                    "assistant",
+                    "Hello",
+                    ".",
+                ]
                 backend = Tokenizer(
                     WordLevel({token: index for index, token in enumerate(tokens)}, unk_token=tokens[0])
                 )
@@ -222,23 +229,25 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                     unk_token=tokens[0],
                     eos_token=tokens[0],
                     pad_token=tokens[0],
-                    additional_special_tokens=tokens[1:4],
+                    additional_special_tokens=tokens[1:9],
                 )
                 tokenizer.chat_template = '{{ messages[-1]["content"] }}'
                 tokenizer.save_pretrained(source)
                 feature_extractor = Qwen3TTSFeatureExtractor(feature_size=8, n_fft=64, hop_length=16, win_length=64)
                 feature_extractor.save_pretrained(source)
                 config = Qwen3TTSModelTester(self).get_config(with_speaker_encoder=True)
-                config.audio_config = codec.config
+
                 config.text_vocab_size = len(tokenizer)
                 config.text_config.vocab_size = 3072
+                config.audio_pad_token_id = tokenizer.convert_tokens_to_ids("<tts_pad>")
+                config.audio_token_id = tokenizer.convert_tokens_to_ids("<|audio_pad|>")
                 config.codec_eos_token_id = 2150
                 config.num_code_groups = 4
                 config.code_predictor_config.num_code_groups = 4
                 config.code_predictor_config.vocab_size = 2048
                 reference = Qwen3TTSForConditionalGeneration(config).eval()
                 original_config = _to_original_schema(config.to_dict())
-                original_config.pop("audio_config")
+                original_config["audio_token_id"] = config.audio_token_id
                 talker = original_config["talker_config"]
                 rope = talker.pop("rope_parameters")
                 talker["rope_theta"] = rope.pop("rope_theta")
@@ -280,6 +289,7 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                     tokenize=True,
                     return_dict=True,
                     return_tensors="pt",
+                    add_generation_prompt=True,
                     processor_kwargs={"load_audio_backend": "librosa"},
                 )
                 expected = feature_extractor(
@@ -294,11 +304,15 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                     # Top-k=1 on both generators must reproduce greedy codes for any RNG state.
                     with torch.no_grad():
                         expected_codes = reference.generate(
-                            **inputs, max_new_tokens=4, do_sample=False, subtalker_dosample=False
-                        ).sequences[0]
+                            **inputs,
+                            max_new_tokens=4,
+                            do_sample=False,
+                            subtalker_dosample=False,
+                            return_dict_in_generate=True,
+                        ).audio_codes[0]
                         for seed in (11, 29):
                             torch.manual_seed(seed)
-                            codes = model.generate(**inputs).sequences[0]
+                            codes = model.generate(**inputs).audio_codes[0]
                             torch.testing.assert_close(codes, expected_codes)
                 else:
                     expected_config, _ = reference._prepare_generation_config(None)
@@ -308,9 +322,9 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                     with torch.no_grad():
                         codes = model.generate(
                             **inputs, max_new_tokens=4, do_sample=False, subtalker_dosample=False
-                        ).sequences[0]
+                        ).audio_codes[0]
                 self.assertEqual(tuple(codes.shape), (3, 4))
                 with torch.no_grad():
-                    audio = processor.decode([codes])[0]
+                    audio = processor.decode(codes[None])[0]
                 self.assertTrue(torch.isfinite(audio).all())
                 self.assertGreater(torch.count_nonzero(audio).item(), 0)

@@ -19,7 +19,7 @@ from ... import is_torch_available
 from ...audio_utils import mel_filter_bank
 from ...feature_extraction_sequence_utils import SequenceFeatureExtractor
 from ...feature_extraction_utils import BatchFeature
-from ...utils import TensorType, logging
+from ...utils import PaddingStrategy, TensorType, logging
 
 
 if is_torch_available():
@@ -36,6 +36,8 @@ class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
     most of the main methods. Users should refer to this superclass for more information regarding those methods.
 
     This class extracts mel-filter bank features from raw speech for use in Qwen3TTS speaker embedding extraction.
+    Each waveform is transformed on its own, and the resulting features are padded along time: padding the waveforms
+    instead would change the frames near each clip's end.
 
     Args:
         feature_size (`int`, *optional*, defaults to 128):
@@ -53,9 +55,9 @@ class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
         fmax (`float`, *optional*, defaults to 12000.0):
             Maximum frequency for the mel filter bank.
         padding_value (`float`, *optional*, defaults to 0.0):
-            Padding value used to pad the audio.
-        return_attention_mask (`bool`, *optional*, defaults to `False`):
-            Whether to return the attention mask.
+            Value used to pad the mel features.
+        return_attention_mask (`bool`, *optional*, defaults to `True`):
+            Whether to return the attention mask of the padded mel frames.
     """
 
     model_input_names = ["input_features"]
@@ -70,7 +72,7 @@ class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
         fmin=0.0,
         fmax=12000.0,
         padding_value=0.0,
-        return_attention_mask=False,
+        return_attention_mask=True,
         **kwargs,
     ):
         super().__init__(
@@ -143,6 +145,9 @@ class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
         raw_speech: np.ndarray | list[float] | list[np.ndarray] | list[list[float]],
         return_tensors: str | TensorType | None = None,
         return_attention_mask: bool | None = None,
+        padding: bool | str | PaddingStrategy = "longest",
+        max_length: int | None = None,
+        pad_to_multiple_of: int | None = None,
         sampling_rate: int | None = None,
         device: str | None = "cpu",
         **kwargs,
@@ -161,7 +166,14 @@ class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
                 - `'pt'`: Return PyTorch `torch.Tensor` objects.
                 - `'np'`: Return Numpy `np.ndarray` objects.
             return_attention_mask (`bool`, *optional*):
-                Whether to return the attention mask.
+                Whether to return the attention mask of the padded mel frames. Defaults to
+                `self.return_attention_mask`.
+            padding (`bool`, `str` or [`~utils.PaddingStrategy`], *optional*, defaults to `"longest"`):
+                Padding strategy of the mel features, see [`~SequenceFeatureExtractor.pad`].
+            max_length (`int`, *optional*):
+                Number of mel frames to pad to, with `padding="max_length"`.
+            pad_to_multiple_of (`int`, *optional*):
+                Pad the mel frames to a multiple of this value.
             sampling_rate (`int`, *optional*):
                 The sampling rate at which the `raw_speech` input was sampled. It is strongly recommended to pass
                 `sampling_rate` at the forward call to prevent silent errors.
@@ -192,21 +204,18 @@ class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
         if not is_batched:
             raw_speech = [raw_speech]
 
-        batched_speech = {"input_features": []}
-        for speech in raw_speech:
-            mel_features = self._extract_mel_features(speech, device=device)
-            # Transpose to (time, n_mels) for speaker encoder compatibility
-            batched_speech["input_features"].append(mel_features.squeeze(0).T)
-
-        padded_inputs = BatchFeature(batched_speech)
-
-        if return_attention_mask is None:
-            return_attention_mask = self.return_attention_mask
-
-        if return_tensors is not None:
-            padded_inputs = padded_inputs.convert_to_tensors(return_tensors)
-
-        return padded_inputs
+        # (num_frames, num_mel_bins) per waveform, the speaker encoder's layout
+        features = [self._extract_mel_features(speech, device=device).squeeze(0).T for speech in raw_speech]
+        return self.pad(
+            BatchFeature({"input_features": features}),
+            padding=padding,
+            max_length=max_length,
+            pad_to_multiple_of=pad_to_multiple_of,
+            return_attention_mask=self.return_attention_mask
+            if return_attention_mask is None
+            else return_attention_mask,
+            return_tensors=return_tensors,
+        )
 
 
 __all__ = ["Qwen3TTSFeatureExtractor"]
