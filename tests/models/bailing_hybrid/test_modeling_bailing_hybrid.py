@@ -259,6 +259,16 @@ class BailingHybridModelTest(CausalLMModelTest, unittest.TestCase):
         config.num_mtp_layers = 0
         self.assertFalse(BailingHybridForCausalLM(config)._keys_to_ignore_on_load_unexpected)
 
+    def test_kda_lower_bound_accepts_int(self):
+        config_dict = {**self.model_tester.get_config().to_dict(), "kda_lower_bound": -5}
+        config = BailingHybridConfig(**config_dict)
+        reloaded = BailingHybridConfig.from_dict(config.to_dict())
+
+        self.assertEqual(config.kda_lower_bound, -5)
+        self.assertIs(type(config.kda_lower_bound), int)
+        self.assertEqual(reloaded.kda_lower_bound, -5)
+        self.assertIs(type(reloaded.kda_lower_bound), int)
+
     def test_recurrent_layers_mask_padding_on_continued_forward(self):
         # Ling's MoE and KDA chunk boundaries amplify harmless split-vs-full accumulation differences to roughly
         # 1e-5--1e-4. Keep the threshold well below the ~1e-3 padding-state contamination this regression targets.

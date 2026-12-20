@@ -160,7 +160,7 @@ class BailingHybridConfig(DeepseekV3Config):
     short_conv_kernel_size: int = 4
     layer_group_size: int = 6
     kda_safe_gate: bool = True
-    kda_lower_bound: float = -5.0
+    kda_lower_bound: float | int = -5.0
     layer_types: list[str] | None = None
     mlp_layer_types: list[str] | None = None
     expert_swiglu_limit_list: list[float | int] | None = None
