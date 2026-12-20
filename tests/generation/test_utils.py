@@ -1241,8 +1241,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             for i in range(len(outputs_from_rand_embeds.scores)):
                 self.assertFalse(torch.allclose(outputs_from_embeds.scores[i], outputs_from_rand_embeds.scores[i]))
 
-    @pytest.mark.generate
     @parameterized.expand([("greedy", 1), ("beam search", 2)])
+    @pytest.mark.generate
     def test_generate_from_inputs_embeds(self, _, num_beams):
         """Tests that we can generate from `inputs_embeds` instead of `input_ids` in LLMs, VLMs, etc"""
         # When supported, tests that the decoder model can generate from `inputs_embeds` instead of `input_ids`
@@ -6069,7 +6069,6 @@ class GenerationIntegrationTests(unittest.TestCase):
                 torch.testing.assert_close(cache1.layers[idx].keys, cache2.layers[idx].keys)
                 torch.testing.assert_close(cache1.layers[idx].values, cache2.layers[idx].values)
 
-    @pytest.mark.generate
     @parameterized.expand(
         [
             ("transformers-community/dola", {"dola_layers": "low"}),
@@ -6090,6 +6089,7 @@ class GenerationIntegrationTests(unittest.TestCase):
             ),
         ]
     )
+    @pytest.mark.generate
     def test_hub_gen_strategies(self, custom_generate, extra_kwargs):
         model = AutoModelForCausalLM.from_pretrained(
             "hf-internal-testing/tiny-random-MistralForCausalLM",

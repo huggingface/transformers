@@ -573,10 +573,10 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertTrue(padded_mask[0] is not None)
         self.assertTrue(padded_mask[1] is not None)
 
+    @parameterized.expand([(create_causal_mask,), (create_bidirectional_mask,), (create_sliding_window_causal_mask,)])
     @require_flash_attn
     @require_torch_accelerator
     @pytest.mark.flash_attn_test
-    @parameterized.expand([(create_causal_mask,), (create_bidirectional_mask,), (create_sliding_window_causal_mask,)])
     def test_flash_attention_raises_on_mask_overlay(self, mask_fn):
         # Flash Attention only receives the padding mask, so it would silently drop the overlay
         config = LlamaConfig(sliding_window=4, attn_implementation="flash_attention_2")
