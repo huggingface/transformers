@@ -46,6 +46,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -194,7 +195,7 @@ class GlmImageVisionText2TextModelTester:
 
 
 @require_torch
-class GlmImageModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class GlmImageModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (GlmImageModel, GlmImageForConditionalGeneration) if is_torch_available() else ()
 
     model_split_percents = [0.7, 0.9]  # model too big to split at 0.5

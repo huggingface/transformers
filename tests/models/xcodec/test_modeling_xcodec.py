@@ -26,6 +26,7 @@ from parameterized import parameterized
 from tests._helpers import floats_tensor, ids_tensor
 from tests.test_configuration_common import ConfigTester
 from tests.test_modeling_common import ModelTesterMixin
+from tests.unittest_compat import UnittestCompatMixin
 from tests.utils.test_audio_utils import compute_rmse
 from transformers import AutoFeatureExtractor, XcodecConfig
 from transformers.testing_utils import (
@@ -108,7 +109,7 @@ class XcodecModelTester:
 
 
 @require_torch
-class XcodecModelTest(ModelTesterMixin, unittest.TestCase):
+class XcodecModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (XcodecModel,) if is_torch_available() else ()
     is_encoder_decoder = True
 
