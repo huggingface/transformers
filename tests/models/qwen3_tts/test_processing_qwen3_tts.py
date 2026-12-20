@@ -306,6 +306,25 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(inputs["input_ids"][0, : len(instruction)].tolist(), instruction)
         self.assertEqual(self.first_codebook(inputs)[: len(instruction) + 3], [None] * (len(instruction) + 3))
 
+    def test_text_and_instruction_starting_with_a_newline(self):
+        processor = self.get_processor()
+        pad, bos, eos = processor.text_pad_token_id, processor.text_bos_token_id, processor.text_eos_token_id
+        # a newline the content starts with merges with the header's newline into one token, which the original takes
+        # as the header's last token: it slices a turn's first three tokens as its header
+        ids = self.ids(processor, "<|im_start|>assistant\n\nHello there.<|im_end|>\n")
+        header, text = ids[:3], ids[3:-2]
+        self.assertNotEqual(header, self.ids(processor, "<|im_start|>assistant\n"))
+        inputs = self.render(processor, [{"role": "user", "content": "\nHello there."}], non_streaming_mode=True)
+        self.assertEqual(inputs["input_ids"][0].tolist(), header + [pad] * 3 + [bos] + text + [eos, pad])
+
+        conversation = [
+            {"role": "system", "content": "\nA calm, warm voice."},
+            {"role": "user", "content": "Hello there."},
+        ]
+        inputs = self.render(processor, conversation)
+        instruction = self.ids(processor, "<|im_start|>user\n\nA calm, warm voice.<|im_end|>\n")
+        self.assertEqual(inputs["input_ids"][0, : len(instruction)].tolist(), instruction)
+
     def test_voice_cloning(self):
         processor = self.get_processor()
         voice = waveform(4800)

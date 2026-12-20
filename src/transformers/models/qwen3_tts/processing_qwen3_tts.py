@@ -307,7 +307,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
                 turns[-1].append(token)
 
         instruction = None
-        if turns[0][: len(self.instruction_header)] == self.instruction_header:
+        if self._starts_with_header(turns[0], self.instruction_header):
             instruction = turns.pop(0)
             if self.audio_token_id in instruction or instruction[-2] != self.turn_end_token_id:
                 raise malformed
@@ -318,7 +318,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
         speech_turns = []
         for turn in turns:
             header, body = turn[: len(self.speech_header)], turn[len(self.speech_header) :]
-            if header != self.speech_header or self.turn_end_token_id not in body:
+            if not self._starts_with_header(turn, self.speech_header) or self.turn_end_token_id not in body:
                 raise malformed
             end = body.index(self.turn_end_token_id)
             content, tail = body[:end], body[end + 2 :]
@@ -346,6 +346,19 @@ class Qwen3TTSProcessor(ProcessorMixin):
                 "target (an `assistant` turn holding a recording), not both or neither."
             )
         return (instruction, reference, speech, has_target), generation_prompt
+
+    def _starts_with_header(self, turn: list[int], header: list[int]) -> bool:
+        """
+        Whether a turn starts with a role header: `<|im_start|>`, the role and a newline. A newline the content starts
+        with merges into the header's newline token, which stays the header's: the original slices headers by position.
+        """
+        if len(turn) < len(header) or turn[: len(header) - 1] != header[:-1]:
+            return False
+        last, expected = turn[len(header) - 1], header[-1]
+        if last == expected:
+            return True
+        last_text, expected_text = self.tokenizer.decode([last]), self.tokenizer.decode([expected])
+        return expected_text.isspace() and last_text.isspace() and last_text.startswith(expected_text)
 
     def _next_codes(self, audio_codes):
         if audio_codes is None:
