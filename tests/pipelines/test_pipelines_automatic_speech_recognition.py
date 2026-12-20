@@ -32,10 +32,15 @@ from transformers import (
     CohereAsrV2Config,
     CohereAsrV2ForConditionalGeneration,
     FunAsrNanoForConditionalGeneration,
+    OmniASRForConditionalGeneration,
     ParakeetEncoderConfig,
     ParakeetForTDT,
     ParakeetTDTConfig,
+    Qwen3ASRForConditionalGeneration,
     Speech2TextForConditionalGeneration,
+    VibeVoiceAsrForConditionalGeneration,
+    VoxtralForConditionalGeneration,
+    VoxtralRealtimeForConditionalGeneration,
     Wav2Vec2ForCTC,
     WhisperForConditionalGeneration,
 )
@@ -49,6 +54,8 @@ from transformers.testing_utils import (
     is_torch_available,
     nested_simplify,
     require_librosa,
+    require_mistral_common,
+    require_soundfile,
     require_torch,
     require_torch_accelerator,
     require_torchaudio,
@@ -63,6 +70,11 @@ if is_torch_available():
     import torch
 
     from ..models.fun_asr_nano.test_modeling_fun_asr_nano import FunAsrNanoModelTester
+    from ..models.omniasr.test_modeling_omniasr import OmniASRModelTester
+    from ..models.qwen3_asr.test_modeling_qwen3_asr import Qwen3ASRModelTester
+    from ..models.vibevoice_asr.test_modeling_vibevoice_asr import VibeVoiceAsrModelTester
+    from ..models.voxtral.test_modeling_voxtral import VoxtralModelTester
+    from ..models.voxtral_realtime.test_modeling_voxtral_realtime import VoxtralRealtimeModelTester
 
 
 @is_pipeline_test
@@ -571,6 +583,52 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
         self.assertEqual(generate.call_args.kwargs["max_new_tokens"], 3)
         self.assertNotIn("num_beams", generate.call_args.kwargs)
 
+    def _check_audio_llm_batch(self, model, processor, lengths=(3200, 6400), **request):
+        model.eval()
+        recognizer = pipeline(
+            "automatic-speech-recognition",
+            model=model,
+            processor=processor,
+            tokenizer=processor.tokenizer,
+            feature_extractor=processor.feature_extractor,
+            device="cpu",
+        )
+        audio = [np.zeros(n, dtype=np.float32) for n in lengths]
+        sampling_rate = processor.feature_extractor.sampling_rate
+        if model.config.model_type == "voxtral":
+            inputs = processor.apply_transcription_request(
+                audio,
+                model_id=model.name_or_path,
+                format="wav",
+                sampling_rate=sampling_rate,
+                return_tensors="pt",
+                **request,
+            )
+        elif model.config.model_type == "voxtral_realtime":
+            inputs = processor(audio=audio, return_tensors="pt")
+        else:
+            inputs = processor.apply_transcription_request(audio, return_tensors="pt", **request)
+
+        # VibeVoice samples noise in its audio encoder. Seed generation itself since a DataLoader also consumes RNG.
+        generate = model.generate
+
+        def seeded_generate(**kwargs):
+            torch.manual_seed(42)
+            return generate(**kwargs)
+
+        tokens = seeded_generate(**inputs, max_new_tokens=2)
+        expected = processor.batch_decode(tokens[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)
+        if hasattr(processor, "extract_transcription"):
+            expected = processor.extract_transcription(expected)
+
+        recordings = [{"raw": torch.from_numpy(waveform), "sampling_rate": sampling_rate} for waveform in audio]
+        with patch.object(model, "generate", side_effect=seeded_generate) as run:
+            outputs = recognizer(recordings, batch_size=2, max_new_tokens=2, **request)
+        run.assert_called_once()
+        for name, value in inputs.items():
+            torch.testing.assert_close(run.call_args.kwargs[name], value)
+        self.assertEqual(outputs, [{"text": text} for text in expected])
+
     @require_torch
     @require_torchaudio
     @require_librosa
@@ -582,24 +640,76 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
             audio_token_id=processor.audio_token_id,
             num_stacked_frames=processor.feature_extractor.num_frames_lfr,
         ).get_config()
-        model = FunAsrNanoForConditionalGeneration(config).eval()
-        recognizer = pipeline(
-            "automatic-speech-recognition",
-            model=model,
-            processor=processor,
-            tokenizer=processor.tokenizer,
-            feature_extractor=processor.feature_extractor,
-            device="cpu",
+        self._check_audio_llm_batch(FunAsrNanoForConditionalGeneration(config), processor, keywords=["hello"])
+
+    @require_torch
+    @require_librosa
+    def test_qwen3_asr_transcription_batch(self):
+        processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-processor-qwen3_asr")
+        config = Qwen3ASRModelTester(
+            self,
+            vocab_size=len(processor.tokenizer),
+            audio_token_id=processor.audio_token_id,
+            num_mel_bins=processor.feature_extractor.feature_size,
+        ).get_config()
+        self._check_audio_llm_batch(
+            Qwen3ASRForConditionalGeneration(config), processor, lengths=(3200, 19200), language="en"
         )
 
-        audio = [np.zeros(3200, dtype=np.float32), np.zeros(6400, dtype=np.float32)]
-        inputs = processor.apply_transcription_request(audio, processor_kwargs={"text_kwargs": {"padding": True}})
-        tokens = model.generate(**inputs, max_new_tokens=2)
-        expected = processor.batch_decode(tokens[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)
+    @require_torch
+    @require_librosa
+    def test_omniasr_transcription_batch(self):
+        processor = AutoProcessor.from_pretrained("hf-audio/omniasr-llm-300m-v2")
+        config = OmniASRModelTester(
+            self,
+            vocab_size=len(processor.tokenizer),
+            audio_token_id=processor.audio_token_id,
+            conv_dim=[16] * len(processor.conv_kernel),
+            conv_kernel=processor.conv_kernel,
+            conv_stride=processor.conv_stride,
+        ).get_config()
+        self._check_audio_llm_batch(OmniASRForConditionalGeneration(config), processor, language="eng_Latn")
 
-        recordings = [{"raw": torch.from_numpy(waveform), "sampling_rate": 16000} for waveform in audio]
-        outputs = recognizer(recordings, batch_size=2, max_new_tokens=2)
-        self.assertEqual(outputs, [{"text": text} for text in expected])
+    @require_torch
+    @require_librosa
+    def test_vibevoice_asr_transcription_batch(self):
+        processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-processor-vibevoice_asr")
+        config = VibeVoiceAsrModelTester(self, audio_token_id=processor.audio_token_id).get_config()
+        config.text_config.vocab_size = len(processor.tokenizer)
+        # The tiny audio encoder has a shorter hop length than the published checkpoint.
+        hop_length = config.acoustic_tokenizer_encoder_config.hop_length
+        processor.audio_kwargs = {**processor.audio_kwargs, "pad_to_multiple_of": hop_length}
+        self._check_audio_llm_batch(
+            VibeVoiceAsrForConditionalGeneration(config), processor, lengths=(64, 128), prompt="Hello"
+        )
+
+    @require_torch
+    @require_mistral_common
+    @require_soundfile
+    def test_voxtral_transcription_batch(self):
+        model_id = "mistralai/Voxtral-Mini-3B-2507"
+        processor = AutoProcessor.from_pretrained(model_id)
+        config = VoxtralModelTester(
+            self,
+            vocab_size=len(processor.tokenizer),
+            audio_token_id=processor.audio_token_id,
+            num_mel_bins=processor.feature_extractor.feature_size,
+            max_source_positions=processor.feature_extractor.nb_max_frames // 2,
+        ).get_config()
+        # The processor uses one placeholder per four frames from the audio encoder.
+        config.audio_config.intermediate_size = 4 * config.audio_config.hidden_size
+        config.name_or_path = model_id
+        self._check_audio_llm_batch(VoxtralForConditionalGeneration(config), processor, language="en")
+
+    @require_torch
+    @require_mistral_common
+    @require_soundfile
+    def test_voxtral_realtime_transcription_batch(self):
+        processor = AutoProcessor.from_pretrained("mistralai/Voxtral-Mini-4B-Realtime-2602")
+        config = VoxtralRealtimeModelTester(
+            self, vocab_size=len(processor.tokenizer), num_mel_bins=processor.feature_extractor.feature_size
+        ).get_config()
+        self._check_audio_llm_batch(VoxtralRealtimeForConditionalGeneration(config), processor)
 
     def _get_tiny_cohere_asr_v2(self):
         processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-processor-cohere-transcribe-2.0")

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import inspect
 import sys
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Union
@@ -212,8 +213,15 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             self.type = "seq2seq_whisper"
         elif model.config.model_type == "cohere_asr_v2":
             self.type = "seq2seq_cohere_asr_v2"
-        elif model.config.model_type == "fun_asr_nano":
-            self.type = "seq2seq_fun_asr_nano"
+        elif model.config.model_type in (
+            "fun_asr_nano",
+            "omniasr",
+            "qwen3_asr",
+            "vibevoice_asr",
+            "voxtral",
+            "voxtral_realtime",
+        ):
+            self.type = "audio_llm"
         elif model.__class__.__name__ in MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING_NAMES.values():
             self.type = "seq2seq"
         elif model.config.model_type in ("parakeet_tdt", "parakeet_rnnt", "nemotron_asr_streaming", "nemotron3_5_asr"):
@@ -235,7 +243,7 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             # The pipeline defaults (e.g. beam search) target seq2seq models, transducers decode with their own
             # generation config
             self._generation_defaults = {}
-        elif self.type in {"seq2seq_cohere_asr_v2", "seq2seq_fun_asr_nano"}:
+        elif self.type in {"seq2seq_cohere_asr_v2", "audio_llm"}:
             if self.processor is None:
                 raise ValueError(
                     f"{model.config.model_type} needs its processor to build the decoder prompt. "
@@ -353,10 +361,6 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                 preprocess_params["language"] = postprocess_params["language"] = forward_params.pop("language")
             if "transcript_mode" in forward_params:
                 preprocess_params["transcript_mode"] = forward_params.pop("transcript_mode")
-        elif self.type == "seq2seq_fun_asr_nano":
-            for key in ("language", "prompt", "keywords"):
-                if key in forward_params:
-                    preprocess_params[key] = forward_params.pop(key)
 
         if getattr(self, "assistant_model", None) is not None:
             forward_params["assistant_model"] = self.assistant_model
@@ -381,7 +385,7 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
 
         if return_timestamps is not None:
             # Check whether we have a valid setting for return_timestamps and throw an error before we perform a forward pass
-            if self.type in {"seq2seq", "seq2seq_fun_asr_nano"} and return_timestamps:
+            if self.type in {"seq2seq", "audio_llm"} and return_timestamps:
                 raise ValueError("We cannot return_timestamps yet on non-CTC models apart from Whisper!")
             if self.type == "ctc_with_lm" and return_timestamps != "word":
                 raise ValueError("CTC with LM can only predict word level timestamps, set `return_timestamps='word'`")
@@ -416,16 +420,7 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             align_to *= self.feature_extractor.hop_length
         return align_to
 
-    def preprocess(
-        self,
-        inputs,
-        chunk_length_s=0,
-        stride_length_s=None,
-        language=None,
-        transcript_mode="verbatim",
-        prompt=None,
-        keywords=None,
-    ):
+    def preprocess(self, inputs, chunk_length_s=0, stride_length_s=None, language=None, transcript_mode="verbatim"):
         if isinstance(inputs, str):
             if inputs.startswith("http://") or inputs.startswith("https://"):
                 # We need to actually check for a real protocol, otherwise it's impossible to use a local file
@@ -529,17 +524,16 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                     "audio_chunk_index": index,
                     "is_last": i == len(chunk_indices) - 1,
                 }
-        elif self.type == "seq2seq_fun_asr_nano":
+        elif self.type == "audio_llm":
             if chunk_length_s or stride_length_s or stride is not None:
-                raise ValueError("Fun-ASR-Nano does not support chunked or strided audio inputs.")
+                raise ValueError(
+                    f"The pipeline cannot chunk or stride audio for {self.model.config.model_type}. "
+                    "Try removing `chunk_length_s`, `stride_length_s` and `stride`."
+                )
             if isinstance(inputs, torch.Tensor):
                 inputs = inputs.cpu().numpy()
-            processed = self.processor.apply_transcription_request(
-                inputs, language=language, prompt=prompt, keywords=keywords, return_tensors="pt"
-            )
-            if self.dtype is not None:
-                processed = processed.to(dtype=self.dtype)
-            yield {**extra, **processed, "is_last": True}
+            # Keep waveforms unpadded. Each processor pads text and audio in its own layout in `_forward`.
+            yield {**extra, "audio": inputs, "is_last": True}
         elif chunk_length_s:
             if stride_length_s is None:
                 stride_length_s = chunk_length_s / 6
@@ -600,7 +594,34 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
         if stride is not None and num_frames is not None:
             raise ValueError("num_frames must be used only when stride is None")
 
-        if self.type in {"seq2seq", "seq2seq_whisper", "seq2seq_cohere_asr_v2", "seq2seq_fun_asr_nano"}:
+        if self.type == "audio_llm":
+            audio = model_inputs.pop("audio")
+            audio = audio if isinstance(audio, list) else [audio]
+            if hasattr(self.processor, "apply_transcription_request"):
+                # Split request options after merging the pipeline defaults with the per-call arguments.
+                options = inspect.signature(self.processor.apply_transcription_request).parameters
+                request = {
+                    key: generate_kwargs.pop(key)
+                    for key, param in options.items()
+                    if key in generate_kwargs
+                    and key not in {"audio", "tokenize"}
+                    and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                }
+                if self.model.config.model_type == "voxtral":
+                    # Voxtral needs the model ID and file metadata when given raw waveforms.
+                    request.setdefault("model_id", self.model.name_or_path)
+                    request.setdefault("format", "wav")
+                    request.setdefault("sampling_rate", self.feature_extractor.sampling_rate)
+                inputs = self.processor.apply_transcription_request(audio, **request, return_tensors="pt")
+            else:
+                inputs = self.processor(audio=audio, return_tensors="pt")
+            inputs = inputs.to(self.device, dtype=self.dtype)
+            tokens = self.model.generate(**inputs, **self._prepare_generate_kwargs(generate_kwargs))
+            if isinstance(tokens, dict) and "sequences" in tokens:
+                tokens = tokens["sequences"]
+            # Discard the padded prompt returned by decoder-only models.
+            out = {"tokens": tokens[:, inputs["input_ids"].shape[1] :]}
+        elif self.type in {"seq2seq", "seq2seq_whisper", "seq2seq_cohere_asr_v2"}:
             # Consume values so we can let extra information flow freely through
             # the pipeline (important for `partial` in microphone)
             if "input_features" in model_inputs:
@@ -622,12 +643,6 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                     generate_kwargs["return_segments"] = True
 
             generate_kwargs = self._prepare_generate_kwargs(generate_kwargs)
-
-            if self.type == "seq2seq_fun_asr_nano":
-                # This decoder-only model takes the tokenized prompt as its main input.
-                generate_kwargs["input_features"] = inputs
-                generate_kwargs["input_features_mask"] = model_inputs.pop("input_features_mask")
-                inputs = model_inputs.pop("input_ids")
 
             main_input_name = self.model.main_input_name if hasattr(self.model, "main_input_name") else "inputs"
             generate_kwargs = {
@@ -662,8 +677,6 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                 out = {"tokens": tokens["sequences"]}
             else:
                 out = {"tokens": tokens}
-            if self.type == "seq2seq_fun_asr_nano":
-                out["tokens"] = out["tokens"][:, inputs.shape[1] :]
             if self.type == "seq2seq_cohere_asr_v2" and return_timestamps:
                 out.update(tokens.alignment_logits)
                 out["attention_mask"] = attention_mask
@@ -837,6 +850,8 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             # Parakeet transducers ("tdt") emit each token explicitly and must keep legitimate repeats.
             decode_kwargs = {"group_tokens": False} if self.type == "tdt" else {}
             text = self.tokenizer.decode(items, skip_special_tokens=skip_special_tokens, **decode_kwargs)
+            if self.type == "audio_llm" and hasattr(self.processor, "extract_transcription"):
+                text = self.processor.extract_transcription(text)
             if return_timestamps:
                 offsets = self.tokenizer.decode(
                     items, skip_special_tokens=skip_special_tokens, output_char_offsets=True, **decode_kwargs
