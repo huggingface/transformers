@@ -85,19 +85,82 @@ def get_compile_region_kwargs(layer: nn.Module, args: tuple, kwargs: dict) -> di
     must run normally. A call runs in the region when the forward is being compiled, the layer has a region, the
     hidden states are its only positional argument, and the region accepts the call. The layer is called again inside
     the region: the region must not accept that call, which then runs normally."""
-    if not torch.compiler.is_compiling() or len(args) != 1 or not hasattr(layer, "_compile_region"):
+    # Not `torch.compiler.is_compiling`, which is also True in the other threads while a thread compiles
+    if not torch.compiler.is_dynamo_compiling() or len(args) != 1 or not hasattr(layer, "_compile_region"):
         return None
     return layer._compile_region[1](layer, kwargs)
 
 
-def _layer_body(layer: nn.Module, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
-    return layer.forward(hidden_states, **kwargs)
+def _build(node):
+    """Turns the nodes that `_unflatten` made back into dicts, tuples, lists and leaves."""
+    if isinstance(node, tuple):
+        return node[0]
+    first = next(iter(node))
+    if first[0] in "di":
+        return {(int(key[1:]) if key[0] == "i" else key[1:]): _build(item) for key, item in node.items()}
+    items = [_build(node[f"{first[0]}{index}"]) for index in range(len(node))]
+    return tuple(items) if first[0] == "t" else items
+
+
+def _unflatten(structure: str, leaves: tuple) -> dict:
+    """Rebuilds the keyword arguments that `run_in_compile_region` took apart. `structure` holds the path of each
+    leaf, like "/dposition_embeddings/t0" for the first item of the tuple `position_embeddings`: "d" is a dict key,
+    "i" an integer dict key, "t" a tuple index and "l" a list index. An empty container has a path of its own, that
+    ends with "e" and its kind, and no leaf."""
+    root = {}
+    index = 0
+    for path in structure.split("|"):
+        parts = path.split("/")[1:]
+        if parts[-1] in ("ed", "et", "el"):
+            node = root
+            for part in parts[:-2]:
+                node = node.setdefault(part, {})
+            node[parts[-2]] = ({"ed": {}, "et": (), "el": []}[parts[-1]],)
+            continue
+        node = root
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = (leaves[index],)
+        index += 1
+    return _build(root)
+
+
+def _layer_body(layer: nn.Module, hidden_states: torch.Tensor, structure: str, *leaves) -> torch.Tensor:
+    return layer.forward(hidden_states, **_unflatten(structure, leaves))
 
 
 if REGIONS_SUPPORTED:
     # The region of a kind of layer is traced with the first layer of that kind, then reused as is by the others
-    run_in_compile_region = torch.compiler.nested_compile_region(
-        _layer_body, reuse_hash_fn=lambda layer, *args, **kwargs: layer._compile_region[0]
+    _region = torch.compiler.nested_compile_region(
+        _layer_body, reuse_hash_fn=lambda layer, *args: layer._compile_region[0]
     )
 else:
-    run_in_compile_region = _layer_body
+    _region = _layer_body
+
+
+def run_in_compile_region(layer: nn.Module, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+    """Runs a decoder layer in its compile region. The region gets the keyword arguments as flat positional
+    arguments: torch.compile is much slower to match a call with a region it already traced when the call has keyword
+    or nested arguments."""
+    # No function is called in this loop: each call costs about a millisecond to trace, for every layer
+    paths, leaves = [], []
+    stack = [("", kwargs)]
+    while stack:
+        path, value = stack.pop()
+        if isinstance(value, dict):
+            if value:
+                stack.extend(
+                    [(path + ("/i" if isinstance(key, int) else "/d") + str(key), item) for key, item in value.items()]
+                )
+            else:
+                paths.append(path + "/ed")
+        elif isinstance(value, (tuple, list)):
+            kind = "t" if isinstance(value, tuple) else "l"
+            if value:
+                stack.extend([(path + "/" + kind + str(index), item) for index, item in enumerate(value)])
+            else:
+                paths.append(path + "/e" + kind)
+        else:
+            paths.append(path)
+            leaves.append(value)
+    return _region(layer, hidden_states, "|".join(paths), *leaves)
