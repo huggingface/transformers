@@ -27,6 +27,31 @@ from .content_parsers import CONTENT_PARSERS, validate_transform_strings
 
 logger = logging.get_logger(__name__)
 
+# Published SmolLM3 tokenizers do not ship `response_template`. This matches the
+# `<think>` / `<tool_call>` format used by `HuggingFaceTB/SmolLM3-3B`.
+SMOLLM3_RESPONSE_TEMPLATE = {
+    "defaults": {"role": "assistant"},
+    "start_anchor": "<|im_start|>assistant\n",
+    "fields": {
+        "reasoning_content": {"open": "<think>", "close": "</think>", "content": "text"},
+        "tool_calls": {
+            "open": "<tool_call>",
+            "close": "</tool_call>",
+            "repeats": True,
+            "content": "json",
+            "transform": {"type": "function", "function": "{content}"},
+        },
+        "content": {
+            "close": "<|im_end|>",
+            "content": "text",
+        },
+    },
+}
+
+DEFAULT_RESPONSE_TEMPLATES = {
+    "smollm3": SMOLLM3_RESPONSE_TEMPLATE,
+}
+
 
 @dataclass
 class ResponseTemplateField:
@@ -239,4 +264,10 @@ def load_response_template(spec: dict | ResponseTemplate) -> ResponseTemplate:
     )
 
 
-__all__ = ["ResponseTemplate", "ResponseTemplateField", "load_response_template"]
+__all__ = [
+    "DEFAULT_RESPONSE_TEMPLATES",
+    "ResponseTemplate",
+    "ResponseTemplateField",
+    "SMOLLM3_RESPONSE_TEMPLATE",
+    "load_response_template",
+]
