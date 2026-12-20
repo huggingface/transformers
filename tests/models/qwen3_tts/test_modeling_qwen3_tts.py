@@ -571,14 +571,6 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
         torch.testing.assert_close(repeated.audio_codes_mask, greedy.audio_codes_mask.repeat_interleave(2, dim=0))
         torch.testing.assert_close(repeated.sequences, greedy.sequences.repeat_interleave(2, dim=0))
 
-    def test_generate_without_a_cache_matches_with_one(self):
-        model = self.get_model()
-        inputs = self.generate_inputs()
-        with torch.no_grad():
-            cached = model.generate(**inputs)
-            uncached = model.generate(**inputs, use_cache=False)
-        torch.testing.assert_close(uncached.audio_codes, cached.audio_codes)
-
     def test_speaker_features_match_their_embeddings(self):
         model = self.get_model()
         inputs = self.generate_inputs()

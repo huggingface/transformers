@@ -94,7 +94,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         Generates speech. This method overrides [`~generation.utils.GenerationMixin.generate`] to embed the two streams of
         the prompt (see [`~Qwen3TTSForConditionalGeneration.get_inputs_embeds`]) and to generate from the embeddings, so
         that the logits processors only see the generated codes. Everything else goes through the regular generation
-        hooks.
+        hooks. As for any decoder-only model generating from embeddings, generation always uses a cache.
 
         Parameters:
             inputs (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
@@ -208,7 +208,6 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         # *************** Qwen3TTS specific ***************
         if streamer is not None:
             logger.warning("Qwen3-TTS generates audio frames, not text: the streamer is ignored.")
-        use_cache = model_kwargs.get("use_cache", True)
         # The text still to speak enters one token per generated frame, then `audio_pad_token_id`.
         trailing_text_ids = generation_config.trailing_text_ids
         if trailing_text_ids is None:
@@ -219,8 +218,6 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         audio_pad_ids = input_ids.new_full((batch_size, 1), self.config.audio_pad_token_id)
         trailing_text_ids = torch.cat([trailing_text_ids.to(input_ids.device), audio_pad_ids], dim=-1)
         trailing_text_embeds = self.model.embed_text(trailing_text_ids)
-        # Without a cache, every step re-runs the whole sequence: the prompt and the inputs of the steps so far.
-        all_inputs_embeds = model_kwargs.get("inputs_embeds")
         # The language model state that predicted the last generated token, and the frames generated so far
         last_hidden_state = None
         frames = []
@@ -254,13 +251,9 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                 step_embeds = (
                     self.embed_audio_frames(frame[:, None]) + trailing_text_embeds[:, text_index : text_index + 1]
                 )
-                if not use_cache:
-                    all_inputs_embeds = torch.cat([all_inputs_embeds, step_embeds], dim=1)
-                model_inputs = self.prepare_inputs_for_generation(
-                    input_ids, next_sequence_length=1 if use_cache else None, **model_kwargs
-                )
+                model_inputs = self.prepare_inputs_for_generation(input_ids, next_sequence_length=1, **model_kwargs)
                 model_inputs["input_ids"] = None
-                model_inputs["inputs_embeds"] = step_embeds if use_cache else all_inputs_embeds
+                model_inputs["inputs_embeds"] = step_embeds
                 # ============================================
                 model_inputs.update({"output_attentions": output_attentions} if output_attentions else {})
                 model_inputs.update({"output_hidden_states": output_hidden_states} if output_hidden_states else {})
