@@ -27,6 +27,7 @@ from transformers.utils import is_torch_available
 from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -202,7 +203,7 @@ class PeAudioVideoEncoderTester:
 
 
 @require_torch
-class PeAudioVideoEncoderTest(ModelTesterMixin, unittest.TestCase):
+class PeAudioVideoEncoderTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (PeAudioVideoEncoder,)
     additional_model_inputs = ["pixel_values_videos", "padding_mask_videos"]
     test_resize_embeddings = False
