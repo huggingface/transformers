@@ -261,8 +261,8 @@ class VoxtralRealtimeForConditionalGenerationModelTest(ALMModelTest, unittest.Te
     def test_model_rope_scaling_from_config(self, scaling_type):
         pass
 
-    @pytest.mark.generate
     @parameterized.expand([("dynamic",), ("static",)])
+    @pytest.mark.generate
     def test_generate_with_cache_implementation(self, cache_implementation):
         """Any `cache_implementation` should match the default one, which already uses a `DynamicCache`."""
         config, inputs_dict = self.prepare_config_and_inputs_for_generate()
