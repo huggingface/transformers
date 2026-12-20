@@ -130,6 +130,8 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             )
         outputs = super().generate(**kwargs)
         if input_ids is not None and isinstance(outputs, Qwen3TTSGenerateOutput):
+            # each prompt was repeated `num_return_sequences` times
+            input_ids = input_ids.repeat_interleave(outputs.sequences.shape[0] // input_ids.shape[0], dim=0)
             outputs.sequences = torch.cat([input_ids.to(outputs.sequences.device), outputs.sequences], dim=-1)
         return outputs
 
@@ -211,6 +213,9 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         trailing_text_ids = generation_config.trailing_text_ids
         if trailing_text_ids is None:
             trailing_text_ids = input_ids.new_zeros(batch_size, 0)
+        else:
+            # repeated with the other inputs of each prompt, which `generate` expands
+            trailing_text_ids = trailing_text_ids.repeat_interleave(generation_config.num_return_sequences, dim=0)
         audio_pad_ids = input_ids.new_full((batch_size, 1), self.config.audio_pad_token_id)
         trailing_text_ids = torch.cat([trailing_text_ids.to(input_ids.device), audio_pad_ids], dim=-1)
         trailing_text_embeds = self.model.embed_text(trailing_text_ids)

@@ -560,6 +560,17 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
                 num_frames = int(single.audio_codes_mask.sum())
                 torch.testing.assert_close(batched.audio_codes[row, :num_frames], single.audio_codes[0, :num_frames])
 
+    def test_num_return_sequences_repeats_each_prompt(self):
+        model = self.get_model()
+        inputs = self.generate_inputs(lengths=(5, 2))
+        with torch.no_grad():
+            greedy = model.generate(**inputs)
+            # sampling from the top token only is greedy: each copy of a prompt is that prompt's greedy output
+            repeated = model.generate(**inputs, do_sample=True, top_k=1, num_return_sequences=2)
+        torch.testing.assert_close(repeated.audio_codes, greedy.audio_codes.repeat_interleave(2, dim=0))
+        torch.testing.assert_close(repeated.audio_codes_mask, greedy.audio_codes_mask.repeat_interleave(2, dim=0))
+        torch.testing.assert_close(repeated.sequences, greedy.sequences.repeat_interleave(2, dim=0))
+
     def test_generate_without_a_cache_matches_with_one(self):
         model = self.get_model()
         inputs = self.generate_inputs()
