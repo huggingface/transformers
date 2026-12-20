@@ -141,6 +141,7 @@ if TYPE_CHECKING:
     from .dots3_note import *
     from .dpr import *
     from .dpt import *
+    from .dyhead import *
     from .edgetam import *
     from .edgetam_video import *
     from .efficientloftr import *
