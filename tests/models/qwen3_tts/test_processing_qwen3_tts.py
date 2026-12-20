@@ -23,7 +23,15 @@ import numpy as np
 from jinja2.exceptions import TemplateError
 from parameterized import parameterized
 
-from transformers import AutoProcessor, AutoTokenizer, Qwen3TTSFeatureExtractor, Qwen3TTSProcessor, is_torch_available
+from transformers import (
+    AutoProcessor,
+    AutoTokenizer,
+    GenerationConfig,
+    Qwen3TTSFeatureExtractor,
+    Qwen3TTSProcessor,
+    is_torch_available,
+    pipeline,
+)
 from transformers.testing_utils import require_torch, slow
 from transformers.utils import is_soundfile_available
 
@@ -33,7 +41,12 @@ from ...test_processing_common import ProcessorTesterMixin
 if is_torch_available():
     import torch
 
-    from transformers import Qwen3TTSTokenizerConfig, Qwen3TTSTokenizerModel
+    from transformers import (
+        Qwen3TTSConfig,
+        Qwen3TTSForConditionalGeneration,
+        Qwen3TTSTokenizerConfig,
+        Qwen3TTSTokenizerModel,
+    )
 
 
 # The chat template the converter writes (`convert_qwen3_tts_to_hf.py`)
@@ -476,6 +489,75 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(len(processor.decode(torch.zeros(0, NUM_CODE_GROUPS, dtype=torch.long))), 0)
         codes = torch.randint(0, 8, (2, 3, NUM_CODE_GROUPS))
         self.assertEqual(len(processor.decode(codes, torch.tensor([[1, 1, 1], [0, 0, 0]]))[1]), 0)
+
+    def test_text_to_speech_pipeline(self):
+        processor = self.get_processor()
+        # a codec with as many codes per codebook as the checkpoints, so that any generated code decodes
+        codec_config = processor.audio_tokenizer.config
+        codec_config.quantizer_config.codebook_size = 2048
+        torch.manual_seed(0)
+        processor.audio_tokenizer = Qwen3TTSTokenizerModel(codec_config).eval()
+        config = Qwen3TTSConfig(
+            text_config={
+                "model_type": "qwen3",
+                "vocab_size": 3072,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+            },
+            code_predictor_config={
+                "vocab_size": 2048,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+            },
+            speaker_encoder_config=None,
+            num_code_groups=NUM_CODE_GROUPS,
+            text_vocab_size=len(processor.tokenizer),
+            text_hidden_size=32,
+            codec_eos_token_id=PROMPT_SETTINGS["codec_eos_token_id"],
+            audio_pad_token_id=processor.text_pad_token_id,
+            audio_token_id=processor.audio_token_id,
+        )
+        model = Qwen3TTSForConditionalGeneration(config).eval()
+        # the converted checkpoints' generation settings: the control tokens are never generated
+        eos = PROMPT_SETTINGS["codec_eos_token_id"]
+        model.generation_config = GenerationConfig(
+            max_new_tokens=5,
+            min_new_tokens=2,
+            do_sample=False,
+            subtalker_dosample=False,
+            eos_token_id=eos,
+            pad_token_id=eos,
+            suppress_tokens=[token for token in range(2048, 3072) if token != eos],
+            return_dict_in_generate=True,
+        )
+        conversation = [{"role": "user", "content": "Hello there."}]
+        prompt_options = {"speaker": "Ryan", "language": "English"}
+
+        inputs = self.render(processor, [conversation], **prompt_options)
+        with torch.no_grad():
+            output = model.generate(**inputs)
+        expected = processor.decode(output.audio_codes, output.audio_codes_mask)[0].numpy()
+        self.assertGreater(len(expected), 0)
+
+        speech_pipeline = pipeline(
+            "text-to-speech",
+            model=model,
+            processor=processor,
+            tokenizer=processor.tokenizer,
+            feature_extractor=processor.feature_extractor,
+            device="cpu",
+        )
+        result = speech_pipeline(conversation, processor_kwargs=prompt_options)
+        np.testing.assert_array_equal(result["audio"], expected)
+        self.assertEqual(result["sampling_rate"], processor.feature_extractor.sampling_rate)
 
     def test_save_load_keeps_prompt_settings_and_audio_tokenizer_reference(self):
         processor = self.get_processor()
