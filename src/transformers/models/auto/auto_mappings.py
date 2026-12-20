@@ -104,6 +104,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("clvp", "ClvpConfig"),
         ("clvp_decoder", "ClvpDecoderConfig"),
         ("clvp_encoder", "ClvpEncoderConfig"),
+        ("code_reviewer", "CodeReviewerConfig"),
         ("codegen", "CodeGenConfig"),
         ("cohere", "CohereConfig"),
         ("cohere2", "Cohere2Config"),

@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from .clipseg import *
     from .clvp import *
     from .code_llama import *
+    from .code_reviewer import *
     from .codegen import *
     from .cohere import *
     from .cohere2 import *
