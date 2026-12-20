@@ -14,7 +14,6 @@
 """Tests for the PyTorch Qwen4 model."""
 
 import copy
-import unittest
 
 from transformers import is_torch_available
 from transformers.testing_utils import require_torch, torch_device
@@ -219,7 +218,7 @@ class Qwen4VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Qwen4VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
+class Qwen4VisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen4VisionText2TextModelTester
     model_split_percents = [0.5, 0.8, 0.9]
     test_all_params_have_gradient = False

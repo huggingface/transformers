@@ -32,6 +32,7 @@ from transformers.testing_utils import (
 from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -146,7 +147,7 @@ class MiniCPMOcrVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class MiniCPMOcrModelTest(VLMModelTest, unittest.TestCase):
+class MiniCPMOcrModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = MiniCPMOcrVisionText2TextModelTester
     # The default `downsample_mode="4x"` bypasses the ViT insert merger, so `vision_tower.vit_merger`
     # gets no gradient. Its weights are still loaded and used when running with `downsample_mode="16x"`.

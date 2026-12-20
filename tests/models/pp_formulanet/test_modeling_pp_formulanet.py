@@ -37,6 +37,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -117,7 +118,7 @@ class PPFormulaNetModelTester(VLMModelTester):
 
 
 @require_torch
-class PPFormulaNetModelTest(VLMModelTest, unittest.TestCase):
+class PPFormulaNetModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = PPFormulaNetModelTester
     all_model_classes = (PPFormulaNetForConditionalGeneration,) if is_torch_available() else ()
     pipeline_model_mapping = (

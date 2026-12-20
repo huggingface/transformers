@@ -408,7 +408,7 @@ class HubertModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
 
 
 @require_torch
-class HubertRobustModelTest(ModelTesterMixin, unittest.TestCase):
+class HubertRobustModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (HubertForCTC, HubertForSequenceClassification, HubertModel) if is_torch_available() else ()
 
     def setUp(self):
