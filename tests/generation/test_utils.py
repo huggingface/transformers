@@ -126,6 +126,7 @@ if is_torch_available():
         AssistedCandidateGeneratorDifferentTokenizers,
         DFlashTokenCandidateGenerator,
     )
+    from transformers.generation.logits_process import TemperatureLogitsWarper
     from transformers.generation.utils import ALL_CACHE_NAMES, DeferredStopCheck, _speculative_sampling
     from transformers.modeling_layers import MtpModel
 
@@ -3933,7 +3934,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         with CaptureLogger(logger) as cl:
             bart_model.generate(input_ids, stopping_criteria=stopping_criteria)
         self.assertTrue(
-            "custom stopping criteria of type <class 'transformers.generation.stopping_criteria.MaxLengthCriteria'> has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
+            "custom stopping criteria of type MaxLengthCriteria has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
             in cl.out
         )
 
@@ -3941,7 +3942,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         with CaptureLogger(logger) as cl:
             bart_model.generate(input_ids, stopping_criteria=stopping_criteria, max_length=32)
         self.assertTrue(
-            "custom stopping criteria of type <class 'transformers.generation.stopping_criteria.MaxLengthCriteria'> has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
+            "custom stopping criteria of type MaxLengthCriteria has been passed to `.generate()`, but it was also created in `.generate()`, given its parameterization"
             in cl.out
         )
 
@@ -5411,7 +5412,7 @@ class GenerationIntegrationTests(unittest.TestCase):
         with CaptureLogger(logger) as cl:
             bart_model.generate(input_ids, logits_processor=logits_processor, min_length=10)
         self.assertTrue(
-            "custom logits processor of type <class 'transformers.generation.logits_process.MinLengthLogitsProcessor'> has been passed to `.generate()`, but it was also created in `.generate()"
+            "custom logits processor of type MinLengthLogitsProcessor has been passed to `.generate()`, but it was also created in `.generate()"
             in cl.out
         )
 
@@ -6339,6 +6340,41 @@ class GenerationIntegrationTests(unittest.TestCase):
         self.assertIs(type(output), type(baseline))
         output = model.generate(prompt, **kwargs)
         self.assertIs(type(output), type(baseline))
+
+    def test_generate_does_not_duplicate_processors(self):
+        """With `do_sample=True` and user-provided `logits_processors`, `generate` must never duplicate the processors
+        it recreates from the generation_config."""
+        config = LlamaConfig(vocab_size=32, hidden_size=32, intermediate_size=32, num_hidden_layers=1)
+        model = LlamaForCausalLM(config)
+
+        # Keep everything default except temperature to only create TemperatureLogitsWarper automatically
+        generation_config = GenerationConfig(do_sample=True, temperature=0.8)
+        user_provided_processors = LogitsProcessorList([TemperatureLogitsWarper(0.8)])
+
+        logger = logging.get_logger("transformers.generation.utils")
+        with CaptureLogger(logger) as cl:
+            created_processors = model._get_logits_processor(
+                generation_config, logits_processor=user_provided_processors
+            )
+        # It must not have been duplicated, and must be the same object without warning
+        self.assertEqual(len(created_processors), 1)
+        self.assertIs(created_processors[0], user_provided_processors[0])
+        # No warnings
+        self.assertEqual(len(cl.out), 0)
+
+        # Now, if we provided the same processor, but with a different temperature than the generation_config, it must
+        # still be used but with a warning
+        new_temperature_processors = LogitsProcessorList([TemperatureLogitsWarper(0.9)])
+        with CaptureLogger(logger) as cl:
+            created_processors = model._get_logits_processor(
+                generation_config, logits_processor=new_temperature_processors
+            )
+        self.assertEqual(len(created_processors), 1)
+        self.assertIs(created_processors[0], new_temperature_processors[0])
+        # The warning about the different temperatures must have triggered
+        self.assertTrue(
+            "A custom logits processor of type TemperatureLogitsWarper has been passed to `.generate()`, but" in cl.out
+        )
 
 
 @require_torch
