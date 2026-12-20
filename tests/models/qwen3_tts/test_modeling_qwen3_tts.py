@@ -205,6 +205,8 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, GenerationTest
     all_model_classes = (Qwen3TTSForConditionalGeneration, Qwen3TTSModel) if is_torch_available() else ()
     _is_composite = True
     test_resize_embeddings = False
+    # the speaker encoder is never trained: it runs without gradients, as in the original
+    test_all_params_have_gradient = False
 
     def setUp(self):
         self.model_tester = Qwen3TTSModelTester(self)
@@ -212,43 +214,55 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, GenerationTest
         self.skip_unsupported_generate()
 
     def skip_unsupported_generate(self):
-        # Each generation step also generates the remaining codebooks of the frame with the code predictor, and the
-        # next input is the sum of the frame's codebook embeddings, not the embedding of the generated token: the
-        # strategies built on re-feeding tokens (beam search, assisted, contrastive, prompt lookup, ...) and the tests
-        # that rebuild inputs from the generated tokens do not apply. Greedy search and sampling, with and without a
-        # cache, are covered by `Qwen3TTSGenerationTest`.
-        skippable_tests = [
-            "test_assisted",
-            "test_beam",
-            "test_contrastive_generate",
-            "test_dola_decoding",
-            "test_prompt_lookup_decoding",
-            "test_model_parallel_beam_search",
-            "test_generate_continue_from_cache",
-            "test_generate_continue_from_inputs_embeds",
-            "test_generate_from_random_inputs_embeds",
-            "test_generate_from_inputs_embeds",
-            "test_generate_with_and_without_position_ids",
-            "test_generate_methods_with_logits_to_keep",
-            "test_flash_attention_2_continue_generate_with_position_ids",
-            "test_greedy_generate",
-            "test_sample_generate",
-            "test_greedy_generate_dict_outputs",
-            "test_greedy_generate_dict_outputs_use_cache",
-            "test_sample_generate_dict_output",
-            "test_training",
-            "test_static_cache_no_recompile_with_smaller_length",
-            "test_generate_compile_model_forward_fullgraph",
-            "test_generate_compilation_all_outputs",
-        ]
-        for test in skippable_tests:
-            if self._testMethodName.startswith(test):
-                self.skipTest(
-                    reason=(
-                        "Qwen3-TTS feeds back whole-frame embeddings and returns audio codes; generic token-generation "
-                        "and generic language-model training tests do not apply."
-                    )
-                )
+        reasons = {
+            # each step also generates the remaining codebooks of the frame, which only these two modes account for
+            "Qwen3-TTS generates with greedy search or sampling only.": (
+                "test_assisted_decoding_matches_greedy_search_0_random",
+                "test_assisted_decoding_matches_greedy_search_1_same",
+                "test_assisted_decoding_sample",
+                "test_beam_sample_generate",
+                "test_beam_sample_generate_dict_output",
+                "test_beam_search_generate",
+                "test_beam_search_generate_dict_output",
+                "test_beam_search_generate_dict_outputs_use_cache",
+                "test_generate_from_inputs_embeds_1_beam_search",
+                "test_model_parallel_beam_search",
+                "test_prompt_lookup_decoding_matches_greedy_search",
+            ),
+            "Each next input is the sum of the frame's codebook embeddings and the next text token, not the embedding "
+            "of the generated token: generation cannot continue from the generated tokens.": (
+                "test_generate_continue_from_cache",
+                "test_generate_continue_from_inputs_embeds",
+                "test_flash_attention_2_continue_generate_with_position_ids",
+            ),
+            "The text stream of a prompt is embedded with the text embedding and projection, not with the input "
+            "embedding this test embeds the prompt with.": ("test_generate_from_inputs_embeds_0_greedy",),
+            "Without `return_dict_in_generate`, generate returns the frames of each sample, one tensor each.": (
+                "test_greedy_generate",
+                "test_sample_generate",
+                "test_generate_with_and_without_position_ids",
+            ),
+            "Generation starts from embeddings, for which `GenerationMixin` always uses a cache: these tests expect the "
+            "hidden states of uncached steps.": (
+                "test_greedy_generate_dict_outputs",
+                "test_sample_generate_dict_output",
+            ),
+        }
+        for reason, tests in reasons.items():
+            if self._testMethodName in tests:
+                self.skipTest(reason=reason)
+
+    def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
+        inputs_dict = super()._prepare_for_class(inputs_dict, model_class, return_labels=return_labels)
+        if return_labels and model_class is Qwen3TTSForConditionalGeneration:
+            # teacher-forced audio frames in the codec stream, which the labels hold, as the processor lays out training;
+            # derived from the prompt, so that preparing the same inputs twice gives the same frames
+            input_ids = inputs_dict["input_ids"]
+            frames = torch.stack([input_ids % 16, (input_ids + 1) % 16], dim=-1)
+            inputs_dict["codec_ids"] = frames
+            inputs_dict["codec_mask"] = torch.ones_like(frames)
+            inputs_dict["labels"] = frames
+        return inputs_dict
 
     def test_config(self):
         self.config_tester.run_common_tests()
