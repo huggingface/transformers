@@ -47,8 +47,11 @@ from ..d_fine.modeling_d_fine import (
     DFinePreTrainedModel,
     DFineRepVggBlock,
     DFineSCDown,
+    distance2bbox,
     get_contrastive_denoising_training_group,
+    inverse_sigmoid,
     replace_batch_norm,
+    weighting_function,
 )
 from ..llama.modeling_llama import LlamaMLP, LlamaRMSNorm
 
@@ -320,7 +323,11 @@ class Deimv2EncoderLayer(DFineEncoderLayer):
 
 
 class Deimv2AIFILayer(DFineAIFILayer):
-    pass
+    def __init__(self, config: Deimv2Config):
+        super().__init__(config)
+        # DEIMv2 checkpoints set `eval_size`, but the original model still applies the position embedding at that
+        # size. Clearing it keeps the embedding in eval mode instead of dropping it.
+        self.eval_size = None
 
 
 class Deimv2SpatialTuningAdapter(nn.Module):
@@ -354,7 +361,15 @@ class Deimv2Integral(DFineIntegral):
 
 
 class Deimv2LQE(DFineLQE):
-    pass
+    def __init__(self, config: Deimv2Config):
+        super().__init__(config)
+        self.reg_conf = Deimv2MLP(
+            4 * (self.top_prob_values + 1),
+            config.lqe_hidden_dim,
+            1,
+            config.lqe_layers,
+            config.decoder_activation_function,
+        )
 
 
 class Deimv2DecoderLayer(DFineDecoderLayer):
@@ -423,6 +438,7 @@ class Deimv2DecoderLayer(DFineDecoderLayer):
 
 class Deimv2PreTrainedModel(DFinePreTrainedModel):
     _no_split_modules = [r"Deimv2HybridEncoder", r"Deimv2LiteEncoder", r"Deimv2DecoderLayer"]
+    _keys_to_ignore_on_load_unexpected = [r"model\.enc_output\.", r"conv_encoder\.backbone\.norm\."]
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -469,6 +485,9 @@ class Deimv2DINOv3ConvEncoder(Deimv2PreTrainedModel):
     def __init__(self, config: Deimv2Config):
         super().__init__(config)
         self.backbone = load_backbone(config)
+        if not config.backbone_config.apply_layernorm:
+            # The distilled ViT backbones of DEIMv2 have no final LayerNorm, which DINOv3 applies to the last stage
+            self.backbone.norm = nn.Identity()
 
         self.spatial_tuning_adapter = Deimv2SpatialTuningAdapter(config)
 
@@ -650,6 +669,103 @@ class Deimv2Decoder(DFineDecoder):
     def __init__(self, config: Deimv2Config):
         super().__init__(config=config)
         self.query_pos_head = Deimv2MLP(4, config.d_model, config.d_model, 3, config.decoder_activation_function)
+        self.pre_bbox_head = Deimv2MLP(
+            config.hidden_size, config.hidden_size, 4, 3, config.decoder_activation_function
+        )
+
+    def forward(
+        self,
+        encoder_hidden_states: torch.Tensor,
+        reference_points: torch.Tensor,
+        inputs_embeds: torch.Tensor,
+        spatial_shapes,
+        level_start_index=None,
+        spatial_shapes_list=None,
+        encoder_attention_mask=None,
+        memory_mask=None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> Deimv2DecoderOutput:
+        if inputs_embeds is not None:
+            hidden_states = inputs_embeds
+
+        # decoder layers
+        intermediate = ()
+        intermediate_reference_points = ()
+        intermediate_logits = ()
+        intermediate_predicted_corners = ()
+        initial_reference_points = ()
+
+        output_detach = pred_corners_undetach = 0
+
+        project = weighting_function(self.max_num_bins, self.up, self.reg_scale)
+        ref_points_detach = F.sigmoid(reference_points)
+
+        # Unlike D-FINE, DEIMv2 computes the query position embedding once, from the initial reference points
+        query_pos_embed = self.query_pos_head(ref_points_detach).clamp(min=-10, max=10)
+
+        for i, decoder_layer in enumerate(self.layers):
+            ref_points_input = ref_points_detach.unsqueeze(2)
+
+            hidden_states = decoder_layer(
+                hidden_states,
+                position_embeddings=query_pos_embed,
+                reference_points=ref_points_input,
+                spatial_shapes=spatial_shapes,
+                spatial_shapes_list=spatial_shapes_list,
+                encoder_hidden_states=encoder_hidden_states,
+                encoder_attention_mask=encoder_attention_mask,
+                **kwargs,
+            )
+
+            if i == 0:
+                # Initial bounding box predictions with inverse sigmoid refinement
+                new_reference_points = F.sigmoid(
+                    self.pre_bbox_head(hidden_states) + inverse_sigmoid(ref_points_detach)
+                )
+                ref_points_initial = new_reference_points.detach()
+
+            # Refine bounding box corners using FDR, integrating previous layer's corrections
+            if self.bbox_embed is not None:
+                pred_corners = self.bbox_embed[i](hidden_states + output_detach) + pred_corners_undetach
+                inter_ref_bbox = distance2bbox(
+                    ref_points_initial, self.integral(pred_corners, project), self.reg_scale
+                )
+                pred_corners_undetach = pred_corners
+                ref_points_detach = inter_ref_bbox.detach()
+
+            output_detach = hidden_states.detach()
+
+            intermediate += (hidden_states,)
+
+            if self.class_embed is not None and (self.training or i == self.eval_idx):
+                scores = self.class_embed[i](hidden_states)
+                # Add initial logits and reference points with pre-bbox head
+                if i == 0:
+                    intermediate_logits += (scores,)
+                    intermediate_reference_points += (new_reference_points,)
+                # Lqe does not affect the performance here.
+                scores = self.lqe_layers[i](scores, pred_corners)
+                intermediate_logits += (scores,)
+                intermediate_reference_points += (inter_ref_bbox,)
+                initial_reference_points += (ref_points_initial,)
+                intermediate_predicted_corners += (pred_corners,)
+
+        # Keep batch_size as first dimension
+        intermediate = torch.stack(intermediate)
+        if self.class_embed is not None and self.bbox_embed is not None:
+            intermediate_logits = torch.stack(intermediate_logits, dim=1)
+            intermediate_predicted_corners = torch.stack(intermediate_predicted_corners, dim=1)
+            initial_reference_points = torch.stack(initial_reference_points, dim=1)
+            intermediate_reference_points = torch.stack(intermediate_reference_points, dim=1)
+
+        return Deimv2DecoderOutput(
+            last_hidden_state=hidden_states,
+            intermediate_hidden_states=intermediate,
+            intermediate_logits=intermediate_logits,
+            intermediate_reference_points=intermediate_reference_points,
+            intermediate_predicted_corners=intermediate_predicted_corners,
+            initial_reference_points=initial_reference_points,
+        )
 
 
 class Deimv2Model(DFineModel):
@@ -670,12 +786,8 @@ class Deimv2Model(DFineModel):
         if config.learn_initial_query:
             self.weight_embedding = nn.Embedding(config.num_queries, config.d_model)
 
-        self.enc_output = nn.Sequential(
-            nn.Linear(config.d_model, config.d_model),
-            nn.LayerNorm(config.d_model, eps=config.layer_norm_eps),
-        )
         self.enc_score_head = nn.Linear(config.d_model, config.num_labels)
-        self.enc_bbox_head = Deimv2MLP(config.d_model, config.d_model, 4, 3)
+        self.enc_bbox_head = Deimv2MLP(config.d_model, config.d_model, 4, 3, config.decoder_activation_function)
 
         if config.anchor_image_size:
             self.anchors, self.valid_mask = self.generate_anchors(dtype=self.dtype)
@@ -795,10 +907,9 @@ class Deimv2Model(DFineModel):
         # use the valid_mask to selectively retain values in the feature map where the mask is True
         memory = valid_mask.to(source_flatten.dtype) * source_flatten
 
-        output_memory = self.enc_output(memory)
-
-        enc_outputs_class = self.enc_score_head(output_memory)
-        enc_outputs_coord_logits = self.enc_bbox_head(output_memory) + anchors
+        # Unlike D-FINE, DEIMv2 has no `enc_output` projection before the encoder heads
+        enc_outputs_class = self.enc_score_head(memory)
+        enc_outputs_coord_logits = self.enc_bbox_head(memory) + anchors
 
         _, topk_ind = torch.topk(enc_outputs_class.max(-1).values, self.config.num_queries, dim=1)
 
@@ -818,7 +929,7 @@ class Deimv2Model(DFineModel):
         if self.config.learn_initial_query:
             target = self.weight_embedding.tile([batch_size, 1, 1])
         else:
-            target = output_memory.gather(dim=1, index=topk_ind.unsqueeze(-1).repeat(1, 1, output_memory.shape[-1]))
+            target = memory.gather(dim=1, index=topk_ind.unsqueeze(-1).repeat(1, 1, memory.shape[-1]))
             target = target.detach()
 
         if denoising_class is not None:
@@ -883,17 +994,24 @@ class Deimv2ForObjectDetection(DFineForObjectDetection):
         scaled_dim = round(config.layer_scale * config.hidden_size)
         num_pred = config.decoder_layers
         self.class_embed = nn.ModuleList([nn.Linear(config.d_model, config.num_labels) for _ in range(num_pred)])
+        act = config.decoder_activation_function
         if config.share_bbox_head:
-            shared_bbox = Deimv2MLP(config.hidden_size, config.hidden_size, 4 * (config.max_num_bins + 1), 3)
-            self.bbox_embed = nn.ModuleList([shared_bbox] * num_pred)
+            # Separate modules tied through `_tied_weights_keys`, so the shared head is loaded from whichever
+            # index the checkpoint stores it under (the PICO checkpoint only has the last one)
+            self.bbox_embed = nn.ModuleList(
+                [
+                    Deimv2MLP(config.hidden_size, config.hidden_size, 4 * (config.max_num_bins + 1), 3, act)
+                    for _ in range(num_pred)
+                ]
+            )
         else:
             self.bbox_embed = nn.ModuleList(
                 [
-                    Deimv2MLP(config.hidden_size, config.hidden_size, 4 * (config.max_num_bins + 1), 3)
+                    Deimv2MLP(config.hidden_size, config.hidden_size, 4 * (config.max_num_bins + 1), 3, act)
                     for _ in range(self.eval_idx + 1)
                 ]
                 + [
-                    Deimv2MLP(scaled_dim, scaled_dim, 4 * (config.max_num_bins + 1), 3)
+                    Deimv2MLP(scaled_dim, scaled_dim, 4 * (config.max_num_bins + 1), 3, act)
                     for _ in range(config.decoder_layers - self.eval_idx - 1)
                 ]
             )

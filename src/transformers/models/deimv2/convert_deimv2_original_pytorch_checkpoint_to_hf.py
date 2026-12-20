@@ -197,7 +197,7 @@ def get_deimv2_config(model_name: str) -> Deimv2Config:
                 "layerscale_value": 1.0,
                 "num_register_tokens": 0,
                 "pos_embed_rescale": None,
-                "key_bias": False,
+                "key_bias": True,
             },
             "vit_tinyplus": {
                 "ffn_ratio": 4,
@@ -205,7 +205,7 @@ def get_deimv2_config(model_name: str) -> Deimv2Config:
                 "layerscale_value": 1.0,
                 "num_register_tokens": 0,
                 "pos_embed_rescale": None,
-                "key_bias": False,
+                "key_bias": True,
             },
             "dinov3_vits16": {
                 "vit_hidden_size": 384,
@@ -259,6 +259,7 @@ def get_deimv2_config(model_name: str) -> Deimv2Config:
             rope_theta=100.0,
             out_indices=out_indices,
             apply_layernorm=is_dinov3,
+            layer_norm_eps=1e-5 if is_dinov3 else 1e-6,
             reshape_hidden_states=True,
         )
         config.encoder_has_trailing_conv = False
@@ -381,9 +382,7 @@ ORIGINAL_TO_CONVERTED_KEY_MAPPING = {
     r"decoder\.dec_bbox_head\.(\d+)\.layers\.(\d+)\.(weight|bias)": r"model.decoder.bbox_embed.\1.layers.\2.\3",
     r"decoder\.pre_bbox_head\.layers\.(\d+)\.(weight|bias)": r"model.decoder.pre_bbox_head.layers.\1.\2",
     r"decoder\.query_pos_head\.layers\.(\d+)\.(weight|bias)": r"model.decoder.query_pos_head.layers.\1.\2",
-    # Encoder output and score heads
-    r"decoder\.enc_output\.proj\.(weight|bias)": r"model.enc_output.0.\1",
-    r"decoder\.enc_output\.norm\.(weight|bias)": r"model.enc_output.1.\1",
+    # Encoder score heads
     r"decoder\.enc_score_head\.(weight|bias)": r"model.enc_score_head.\1",
     r"decoder\.enc_bbox_head\.layers\.(\d+)\.(weight|bias)": r"model.enc_bbox_head.layers.\1.\2",
     # Denoising class embed
@@ -671,13 +670,6 @@ def convert_deimv2_checkpoint(model_name, pytorch_dump_folder_path, push_to_hub,
         if mask_key in state_dict and state_dict[mask_key].dim() == 2:
             state_dict[mask_key] = state_dict[mask_key].unsqueeze(1)
 
-    if "model.enc_output.0.weight" not in state_dict:
-        d_model = config.d_model
-        state_dict["model.enc_output.0.weight"] = torch.eye(d_model)
-        state_dict["model.enc_output.0.bias"] = torch.zeros(d_model)
-        state_dict["model.enc_output.1.weight"] = torch.ones(d_model)
-        state_dict["model.enc_output.1.bias"] = torch.zeros(d_model)
-
     if config.share_bbox_head:
         num_decoder_layers = config.decoder_layers
         for key in list(state_dict.keys()):
@@ -697,7 +689,7 @@ def convert_deimv2_checkpoint(model_name, pytorch_dump_folder_path, push_to_hub,
     model = Deimv2ForObjectDetection(config)
     missing, unexpected = model.load_state_dict(state_dict, strict=False)
 
-    expected_missing = {"mask_token", "register_tokens", "layer_scale1", "layer_scale2", "backbone.norm"}
+    expected_missing = {"mask_token", "register_tokens", "layer_scale1", "layer_scale2"}
     unexpected_missing = [k for k in missing if not any(e in k for e in expected_missing)]
     if unexpected_missing:
         logger.warning(f"Missing keys ({len(unexpected_missing)}): {unexpected_missing[:10]}...")
