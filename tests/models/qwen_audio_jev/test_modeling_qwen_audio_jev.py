@@ -1,10 +1,25 @@
 import tempfile
 import unittest
+import wave
+from pathlib import Path
 
+import numpy as np
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
 from tests.test_modeling_common import ModelTesterMixin
-from transformers import AutoConfig, AutoModel, AutoModelForDecision, QwenAudioJevForAudioDecision
+from transformers import (
+    AutoConfig,
+    AutoModel,
+    AutoModelForDecision,
+    DecisionConfig,
+    PreTrainedTokenizerFast,
+    QwenAudioJevForAudioDecision,
+    QwenAudioJevProcessor,
+    pipeline,
+)
+from transformers.testing_utils import require_av
 
 
 class QwenAudioJevTest(unittest.TestCase):
@@ -135,3 +150,57 @@ class QwenAudioJevTest(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, "Streaming"):
                         loaded(**args, decision_positions=[4, 6])
+
+    @require_av
+    @torch.inference_mode()
+    def test_decision_pipeline(self):
+        backend = Tokenizer(WordLevel({"[UNK]": 0, "<decide>": 1}, unk_token="[UNK]"))
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+        tokenizer.add_special_tokens({"additional_special_tokens": ["<decide>"]})
+        config = self.config("tiny")
+        config.audio_config["input_size"] = 128
+        model = AutoModelForDecision.from_config(config).eval()
+        with tempfile.TemporaryDirectory() as root:
+            filters = Path(root) / "mel_filters.npz"
+            np.savez(filters, mel_128=np.eye(128, 201, dtype=np.float32))
+            processor = QwenAudioJevProcessor(tokenizer, filters, audio_downsample=16)
+            audio = str(Path(root) / "tone.wav")
+            with wave.open(audio, "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", "PCM"))
+                wav.writeframes(np.arange(5120, dtype="<i2").tobytes())
+
+            model.save_pretrained(root)
+            processor.save_pretrained(root)
+            custom = DecisionConfig(temperature={"choice": 2.0})
+            loaded, info = QwenAudioJevForAudioDecision.from_pretrained(
+                root, decision_config=custom, output_loading_info=True
+            )
+            self.assertIs(loaded.decision_config, custom)
+            self.assertFalse(info["missing_keys"])
+            decide = pipeline("decision", model=root, device="cpu")
+            questions = {
+                "sound": {
+                    "type": "choice",
+                    "instructions": "Which sound?",
+                    "criteria": {"speech": None, "music": None},
+                },
+                "speech": {"type": "noul", "instructions": "Is this speech?"},
+                "level": {"type": "score", "instructions": "How loud?", "criteria": ["low", "medium", "high"]},
+            }
+            answers = decide({"state": "clip", "assets": {"clip": audio}, "questions": questions})
+            for name, question in questions.items():
+                inputs = processor({"audio": audio, "question_id": name, **question})
+                output = model(**inputs)
+                answer = answers[name]
+                self.assertEqual(answer["type"], question["type"])
+                if question["type"] == "noul":
+                    self.assertAlmostEqual(answer["noul"], output.noul_logits.sigmoid().item(), places=6)
+                else:
+                    n = len(question["criteria"])
+                    expected = output[question["type"] + "_logits"][0, :n].softmax(-1)
+                    self.assertEqual(
+                        list(answer["probabilities"]), ["speech", "music"] if name == "sound" else ["0", "1", "2"]
+                    )
+                    torch.testing.assert_close(torch.tensor(list(answer["probabilities"].values())), expected)
+            with self.assertRaisesRegex(ValueError, "local audio assets"):
+                decide({"state": "missing", "assets": {"clip": audio}, "questions": questions})

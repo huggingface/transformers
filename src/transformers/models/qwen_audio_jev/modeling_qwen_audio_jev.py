@@ -21,8 +21,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ...decision import Question
+from ...decision.modeling_utils import DecisionMixin
 from ...modeling_utils import PreTrainedModel
-from ...utils import ModelOutput, auto_docstring
+from ...utils import ModelOutput, auto_docstring, can_return_tuple
 from ..auto.modeling_auto import AutoModel
 from .audio_jev import JevAudioAdaptor, JevAudioEncoder, JevTinyAudioEncoder
 from .configuration_qwen_audio_jev import QwenAudioJevConfig
@@ -172,6 +174,8 @@ class JevDecisionHeads(nn.Module):
 @dataclass
 class JevModelOutput(ModelOutput):
     r"""
+    logits (`torch.FloatTensor`, *optional*):
+        Active option scores in question order when called by `decide`.
     choice_logits (`torch.FloatTensor`):
         Unnormalized scores over choice options.
     noul_logits (`torch.FloatTensor`):
@@ -186,10 +190,11 @@ class JevModelOutput(ModelOutput):
     noul_logits: torch.Tensor | None = None
     score_logits: torch.Tensor | None = None
     decision_state: torch.Tensor | None = None
+    logits: torch.Tensor | None = None
 
 
 @auto_docstring(custom_intro="Frozen Jev audio decision model with choice, binary and ordinal heads.")
-class QwenAudioJevForAudioDecision(PreTrainedModel):
+class QwenAudioJevForAudioDecision(DecisionMixin, PreTrainedModel):
     config: QwenAudioJevConfig
     base_model_prefix = "language_model"
     _no_split_modules = ["JevGatedDeltaNet", "JevRoutedExperts"]
@@ -277,6 +282,7 @@ class QwenAudioJevForAudioDecision(PreTrainedModel):
             torch.cat([outputs[key] for key in sorted(outputs) if key[0] == index]) for index in range(len(speech))
         ]
 
+    @can_return_tuple
     @auto_docstring
     def forward(
         self,
@@ -288,6 +294,9 @@ class QwenAudioJevForAudioDecision(PreTrainedModel):
         attention_mask=None,
         position_ids=None,
         decision_positions=None,
+        marks=None,
+        num_options=None,
+        question_type_ids=None,
         **kwargs,
     ) -> JevModelOutput:
         r"""
@@ -301,11 +310,25 @@ class QwenAudioJevForAudioDecision(PreTrainedModel):
             Token index of a single offline decision.
         decision_positions (`list[int]`, *optional*):
             Increasing decision marker indices for Tiny streaming, instead of `decision_position`.
+        marks (`torch.LongTensor` of shape `(1, 1)`, *optional*):
+            Position immediately after the decision token when using the decision pipeline.
+        num_options (`torch.LongTensor` of shape `(1, 1)`, *optional*):
+            Number of active options for the question.
+        question_type_ids (`torch.LongTensor` of shape `(1, 1)`, *optional*):
+            Index of the decision head in the shared question type order.
         """
         if self.training or torch.is_grad_enabled():
             raise RuntimeError("Jev inference requires eval() and disabled gradients")
         if kwargs or input_ids.ndim != 2 or input_ids.shape[0] != 1:
             raise ValueError("Jev accepts one inference question, without target labels")
+        if marks is not None or num_options is not None or question_type_ids is not None:
+            if decision_position is not None or decision_positions is not None:
+                raise ValueError("Use marks or decision positions, not both.")
+            if not all(t is not None and t.shape == (1, 1) for t in (marks, num_options, question_type_ids)):
+                raise ValueError("Qwen-Audio-Jev expects one mark, option count and question type per prompt.")
+            if not 0 <= question_type_ids.item() < len(Question.questions_types):
+                raise ValueError("Unknown decision question type.")
+            decision_position = marks.item() - 1
         if (decision_position is None) == (decision_positions is None):
             raise ValueError("Provide one decision_position or streaming decision_positions")
         positions = [int(decision_position)] if decision_positions is None else [int(p) for p in decision_positions]
@@ -328,12 +351,24 @@ class QwenAudioJevForAudioDecision(PreTrainedModel):
         ).last_hidden_state
         state = hidden[:, positions] if decision_positions is not None else hidden[:, positions[0]]
         heads = self.jev_decision_head
-        return JevModelOutput(
+        output = JevModelOutput(
             choice_logits=heads.choice(state),
             noul_logits=heads.noul(state).squeeze(-1),
             score_logits=heads.score(state),
             decision_state=state,
         )
+        if marks is not None:
+            kind = Question.questions_types[question_type_ids.item()]
+            count = num_options.item()
+            if kind == "noul":
+                # Softmax over [logit, 0] gives the binary head's sigmoid probability for true.
+                scores = torch.cat((output.noul_logits, torch.zeros_like(output.noul_logits)))
+            else:
+                scores = output.choice_logits[0] if kind == "choice" else output.score_logits[0]
+            if not 2 <= count <= scores.numel():
+                raise ValueError(f"Invalid number of options for the {kind} head: {count}")
+            output["logits"] = scores[:count]
+        return output
 
 
 __all__ = ["QwenAudioJevForAudioDecision"]

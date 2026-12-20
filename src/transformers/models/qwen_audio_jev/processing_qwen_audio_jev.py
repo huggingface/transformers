@@ -19,8 +19,10 @@ import json
 import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
+from ...decision import parse_questions
 from ...feature_extraction_utils import BatchFeature
 from ...processing_utils import ProcessorMixin
 from ...utils import auto_docstring
@@ -99,6 +101,55 @@ class QwenAudioJevProcessor(ProcessorMixin):
             "max_length": self.max_length,
         }
         (root / "processor_config.json").write_text(json.dumps(settings, indent=2) + "\n")
+
+    def prepare_decision_inputs(self, request, decision_config):
+        """Use the checkpoint's audio prompt and one trained <decide> token per question."""
+        import torch
+
+        if isinstance(request, str):
+            request = json.loads(request)
+        if not isinstance(request, dict):
+            raise ValueError("Expected a decision request with state, questions and audio assets.")
+        state = request.get("state")
+        # A single asset name is shorthand for one input clip. The full state can identify a reference pair.
+        if isinstance(state, str):
+            state = {"audio": [{"id": state}]}
+        clips = state.get("audio") if isinstance(state, dict) else None
+        assets = request.get("assets")
+        if not (
+            isinstance(assets, dict)
+            and isinstance(clips, list)
+            and 1 <= len(clips) <= 2
+            and all(
+                isinstance(clip, dict) and isinstance(clip.get("id"), str) and clip["id"] in assets for clip in clips
+            )
+        ):
+            raise ValueError("Qwen-Audio-Jev state must name one or two local audio assets.")
+        audio = [assets[clip["id"]] for clip in clips]
+        roles = [clip.get("role", "input") for clip in clips]
+
+        # The choice head has 64 rows, independent of the tokenizer's A-Z labels. The binary head predicts true.
+        config = replace(
+            decision_config, labels={"choice": [str(i) for i in range(64)]}, noul_options=["true", "false"]
+        )
+        prompts = []
+        for question in parse_questions(request.get("questions"), config):
+            criteria = request["questions"][question.name].get("criteria")
+            inputs = dict(
+                self(
+                    {
+                        "question_id": question.name,
+                        "type": question.type,
+                        "instructions": question.instructions,
+                        "criteria": [0, 1] if criteria is None else criteria,
+                        "audio": audio,
+                        "audio_roles": roles,
+                    }
+                )
+            )
+            inputs["marks"] = torch.tensor([inputs.pop("decision_position") + 1])
+            prompts.append((inputs, [question]))
+        return prompts
 
     def _prepare_frontend(self):
         if self.frontend is not None:

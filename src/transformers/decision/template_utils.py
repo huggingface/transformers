@@ -315,6 +315,9 @@ def prepare_inputs(
     `assets` map placeholders in the strings of the request to images: a System One asset (`{"data_base64": ...}`), or
     anything [`~image_utils.load_image`] takes.
     """
+    if hasattr(processor, "prepare_decision_inputs"):
+        return processor.prepare_decision_inputs(request, config)
+
     tokenizer = getattr(processor, "tokenizer", processor)
     if MARK not in tokenizer.get_vocab():  # special: they split the text they're in, and requests can't write them
         tokenizer.add_tokens([AddedToken(token, special=True, normalized=False) for token in (MARK, SPLIT)])

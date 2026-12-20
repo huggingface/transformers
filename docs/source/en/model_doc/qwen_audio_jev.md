@@ -46,6 +46,33 @@ streaming_inputs from the model's streaming_jev module; it returns packed inputs
 and the original sample count. Each step covers 2560 mono samples at 16 kHz;
 the final partial step is rejected unless padding is explicitly enabled.
 
+## Decision pipeline
+
+Use the same local checkpoint and processor with the [decision pipeline](../main_classes/pipelines#transformers.DecisionPipeline).
+Name the clip in `state` and put its local path in `assets`. Each question gets its own audio prompt.
+The pipeline returns answers keyed by question name.
+
+```python
+from transformers import pipeline
+
+decide = pipeline("decision", model=model, processor=processor, tokenizer=processor.tokenizer)
+answers = decide({
+    "state": "clip",
+    "assets": {"clip": os.environ["JEV_AUDIO"]},
+    "questions": {
+        "sound": {"type": "choice", "instructions": "Which sound is present?",
+                  "criteria": {"speech": "speech", "music": "music"}},
+        "speech": {"type": "noul", "instructions": "Is speech present?"},
+    },
+})
+print(answers["sound"]["probabilities"])
+print(answers["speech"]["noul"])
+```
+
+For two recordings, supply both paths in `assets` and set `state` to
+`{"audio": [{"id": "first", "role": "reference"}, {"id": "second", "role": "comparison"}]}`.
+The prompt refers to the clips as `audio_0` and `audio_1` in this order.
+
 ## QwenAudioJevConfig
 
 [[autodoc]] QwenAudioJevConfig
