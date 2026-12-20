@@ -319,7 +319,7 @@ class SpeechT5ForSpeechToTextTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class SpeechT5ForSpeechToTextTest(ModelTesterMixin, UnittestCompatMixin, GenerationTesterMixin):
+class SpeechT5ForSpeechToTextTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = SpeechT5ForSpeechToTextTester
 
     all_model_classes = (SpeechT5ForSpeechToText,) if is_torch_available() else ()
