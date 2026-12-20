@@ -235,6 +235,29 @@ class WeatherNext2ModelTest(ModelTesterMixin, unittest.TestCase):
         torch.testing.assert_close(accumulated, loss)
         torch.testing.assert_close(actual_gradient, expected_gradient)
 
+    @with_grad
+    def test_loss_partially_missing_ensemble_targets(self):
+        config = self.model_tester.get_config()
+        config.vars_with_nan_targets = [config.target_channel_layout[0][0]]
+        labels = torch.zeros(
+            1, 2, config.num_output_channels, config.grid_latitudes, config.grid_longitudes, device=torch_device
+        )
+        labels[0, 0, 0] = float("nan")
+        prediction = torch.randn(
+            2,
+            config.num_output_channels,
+            config.grid_latitudes,
+            config.grid_longitudes,
+            device=torch_device,
+            requires_grad=True,
+        )
+        loss = WeatherNext2ForWeatherForecastingLoss(prediction, labels, config)
+        grad = torch.autograd.grad(loss, prediction)[0]
+
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue(torch.isfinite(grad).all())
+        self.assertEqual(grad[0, 0].abs().sum().item(), 0.0)
+
     @require_torch_accelerator
     @slow
     def test_sdpa_can_compile_dynamic(self):

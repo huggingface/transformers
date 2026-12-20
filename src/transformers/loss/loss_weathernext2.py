@@ -86,7 +86,7 @@ def WeatherNext2ForWeatherForecastingLoss(
     )
 
     def weighted_mae(predicted, target):
-        valid = ~(mask_nan & target.isnan())
+        valid = ~(mask_nan & (predicted.isnan() | target.isnan()))
         error = (predicted.masked_fill(~valid, 0) - target.masked_fill(~valid, 0)).abs()
         weighted = error * latitude * level * variable
         return weighted.sum(dim=2).mean(dim=(1, 2, 3))
