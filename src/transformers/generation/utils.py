@@ -1622,6 +1622,10 @@ class GenerationMixin(ContinuousMixin):
                 )
             )
 
+        # Record the index before adding logits warpers, watermarking and normalization as those should always be applied
+        # last if any custom processors are present
+        custom_insert_idx = len(processors) if len(logits_processor) > 0 else None
+
         # Processors previously known as `LogitsWarpers`, only applied with sampling strategies
         if generation_config.do_sample:
             # In beam methods, we need to keep at least one non-eos token to explore continuations that might have a
@@ -1685,7 +1689,9 @@ class GenerationMixin(ContinuousMixin):
 
         # Note: it's very important to merge with the user-provided `logits_processor` at the very end, to avoid adding the same
         # processors twice
-        processors = self._merge_criteria_processor_list(processors, logits_processor)
+        processors = self._merge_criteria_processor_list(
+            processors, logits_processor, custom_insert_idx=custom_insert_idx
+        )
         return processors
 
     def _get_stopping_criteria(
@@ -1730,17 +1736,19 @@ class GenerationMixin(ContinuousMixin):
         self,
         default_list: LogitsProcessorList | StoppingCriteriaList,
         custom_list: LogitsProcessorList | StoppingCriteriaList,
+        custom_insert_idx: int | None = None,
     ) -> LogitsProcessorList | StoppingCriteriaList:
         """
         Merge user-defined processors/criteria with the ones instantiated inside `generate`. In case the same
-        processor/criteria is present on both lists, use the user-defined one.
+        processor/criteria is present on both lists, use the user-defined one. If `custom_insert_idx`, any `custom_list`
+        entry that does not match an entry in `default_list` will be added at index `custom_insert_idx` instead of the end.
 
         (Note: up to v4.49.0, this function threw an exception is the same logit processor was found twice.)
         """
         if len(custom_list) == 0:
             return default_list
 
-        final_list = type(default_list)()
+        final_list = []
         for default in default_list:
             using_custom = False
             for custom in custom_list:
@@ -1762,10 +1770,15 @@ class GenerationMixin(ContinuousMixin):
             if not using_custom:
                 final_list.append(default)
 
-        for custom in custom_list:
-            if custom not in final_list:
-                final_list.append(custom)
-        return final_list
+        # Any custom that did not match a default one
+        extra_customs = [x for x in custom_list if x not in final_list]
+        # Maybe add them at a specific index to avoid issues with other processors
+        if custom_insert_idx is not None:
+            final_list = final_list[:custom_insert_idx] + extra_customs + final_list[custom_insert_idx:]
+        else:
+            final_list = final_list + extra_customs
+        # Recast to the correct type
+        return type(default_list)(final_list)
 
     def compute_transition_scores(
         self: "GenerativePreTrainedModel",
