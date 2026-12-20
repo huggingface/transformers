@@ -220,9 +220,12 @@ class WeatherNext2ModelTest(ModelTesterMixin, unittest.TestCase):
         self.model_tester.batch_size = 6
         config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
         labels = self._prepare_for_class(inputs, WeatherNext2ForWeatherForecasting, return_labels=True)["labels"]
+        config.vars_with_nan_targets = [config.target_channel_layout[0][0]]
+        labels[0, 0, 0] = float("nan")
         prediction = floats_tensor([labels.shape[0] * labels.shape[1], *labels.shape[2:]]).requires_grad_()
         loss = WeatherNext2ForWeatherForecastingLoss(prediction, labels, config)
         expected_gradient = torch.autograd.grad(loss, prediction)[0]
+        self.assertTrue(torch.isfinite(loss))
 
         num_items = labels.ne(-100).sum()
         first = WeatherNext2ForWeatherForecastingLoss(prediction[:2], labels[:1], config, num_items_in_batch=num_items)
@@ -234,29 +237,11 @@ class WeatherNext2ModelTest(ModelTesterMixin, unittest.TestCase):
 
         torch.testing.assert_close(accumulated, loss)
         torch.testing.assert_close(actual_gradient, expected_gradient)
+        self.assertEqual(expected_gradient[0, 0].abs().sum().item(), 0.0)
 
-    @with_grad
-    def test_loss_partially_missing_ensemble_targets(self):
-        config = self.model_tester.get_config()
-        config.vars_with_nan_targets = [config.target_channel_layout[0][0]]
-        labels = torch.zeros(
-            1, 2, config.num_output_channels, config.grid_latitudes, config.grid_longitudes, device=torch_device
-        )
-        labels[0, 0, 0] = float("nan")
-        prediction = torch.randn(
-            2,
-            config.num_output_channels,
-            config.grid_latitudes,
-            config.grid_longitudes,
-            device=torch_device,
-            requires_grad=True,
-        )
-        loss = WeatherNext2ForWeatherForecastingLoss(prediction, labels, config)
-        grad = torch.autograd.grad(loss, prediction)[0]
-
-        self.assertTrue(torch.isfinite(loss))
-        self.assertTrue(torch.isfinite(grad).all())
-        self.assertEqual(grad[0, 0].abs().sum().item(), 0.0)
+        prediction = prediction.detach().clone()
+        prediction[1, 0] = float("nan")
+        self.assertTrue(WeatherNext2ForWeatherForecastingLoss(prediction, labels, config).isnan())
 
     @require_torch_accelerator
     @slow

@@ -85,8 +85,8 @@ def WeatherNext2ForWeatherForecastingLoss(
         weights.view(1, 1, -1, 1, 1) for weights in channel_weights(config, prediction.device)
     )
 
-    def weighted_mae(predicted, target):
-        valid = ~(mask_nan & (predicted.isnan() | target.isnan()))
+    def weighted_mae(predicted, target, missing):
+        valid = ~(mask_nan & (missing | target.isnan()))
         error = (predicted.masked_fill(~valid, 0) - target.masked_fill(~valid, 0)).abs()
         weighted = error * latitude * level * variable
         return weighted.sum(dim=2).mean(dim=(1, 2, 3))
@@ -94,10 +94,12 @@ def WeatherNext2ForWeatherForecastingLoss(
     absolute_error = prediction.new_zeros(prediction.shape[0])
     absolute_difference = prediction.new_zeros(prediction.shape[0])
     for i in range(num_members):
-        absolute_error = absolute_error + weighted_mae(prediction[:, i : i + 1], targets)
+        absolute_error = absolute_error + weighted_mae(
+            prediction[:, i : i + 1], targets, targets[:, i : i + 1].isnan()
+        )
         for j in range(i):
             absolute_difference = absolute_difference + weighted_mae(
-                prediction[:, j : j + 1], prediction[:, i : i + 1]
+                prediction[:, j : j + 1], prediction[:, i : i + 1], targets[:, j : j + 1].isnan()
             )
 
     crps = absolute_error / num_members - absolute_difference / (num_members * (num_members - 1))
