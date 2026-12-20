@@ -1,5 +1,9 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
+from collections import UserDict, defaultdict
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -10,13 +14,20 @@ from .utils import (
     is_quanto_greater,
     is_torch_greater_or_equal,
     is_torchdynamo_compiling,
+    logging,
 )
+from .utils.deprecation import deprecate_kwarg
 
 
 if is_hqq_available():
     from hqq.core.quantize import Quantizer as HQQQuantizer
 
+if TYPE_CHECKING:
+    from .generation import CompileConfig
+
 _is_torch_greater_or_equal_than_2_7 = is_torch_greater_or_equal("2.7", accept_dev=True)
+_is_torch_greater_or_equal_than_2_13 = is_torch_greater_or_equal("2.13")
+logger = logging.get_logger(__name__)
 
 
 class CacheLayerMixin(ABC):
@@ -110,9 +121,9 @@ class DynamicLayer(CacheLayerMixin):
     is_croppable = True
 
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
-        self.dtype, self.device = key_states.dtype, key_states.device
-        self.keys = torch.tensor([], dtype=self.dtype, device=self.device)
-        self.values = torch.tensor([], dtype=self.dtype, device=self.device)
+        self.device = key_states.device
+        self.keys = torch.tensor([], dtype=key_states.dtype, device=self.device)
+        self.values = torch.tensor([], dtype=value_states.dtype, device=self.device)
         self.is_initialized = True
 
     def update(
@@ -171,8 +182,8 @@ class DynamicLayer(CacheLayerMixin):
                 "Please use a negative integer to remove that number of tokens from the cache instead."
             )
 
-        # Nothing to do in this case
-        if tokens_to_remove == 0:
+        # Nothing to do in these cases: 0 tokens to crop or the layer is not initialized (can happen with KV sharing)
+        if tokens_to_remove == 0 or not self.is_initialized:
             return
 
         # Crop the cache
@@ -207,7 +218,7 @@ class DynamicSlidingWindowLayer(DynamicLayer):
         self._sliding_window_tensor = torch.tensor(self.sliding_window, dtype=torch.long)
         self.record_past = False
 
-    def activate_past_recording(self):
+    def activate_past_recording(self, **kwargs):
         """
         Calling this function will activate past state recording, meaning that a call to `update` will wait for a call to `crop`
         before restricting the size of the `k/v_states` to `sliding_window`, to be able to retrieve previous full states.
@@ -312,83 +323,165 @@ class DynamicSlidingWindowLayer(DynamicLayer):
             self.cumulative_length = self.keys.shape[-2]
 
 
-class DynamicIndexedLayer(DynamicLayer):
+class DynamicCompressedLayer(DynamicLayer):
     """
-    A cache layer that extends `DynamicLayer` with an extra indexer key cache for Dynamic Sparse Attention (DSA)
-    models (e.g. GLM MoE DSA, DeepSeek V32).
+    Dynamic KV cache with compressed state streams. Note that a state is not necessarily only the key but
+    also anything needed to compress the groups afterwards, e.g. qwen4's RoPE cos/sin, glm 5 next's gates, etc.
 
-    The main K/V cache stores tensors of shape `[batch_size, num_heads, seq_len, head_dim]` (inherited).
-    The indexer key cache stores a tensor of shape `[batch_size, seq_len, index_head_dim]` (3D, single-head).
+    Each stream can have compressed states, and the remaining tail. On subsequent updates, the tail can become
+    new groups and we store the new tail.
+
+    Example with group_size=4:
+        Tokens:      A B C D E F
+        Compressed:  [pool(ABCD), pool(EF00)]
+        Tail:        [E, F, 0, 0]
+
+    With overlap_groups=1 (dsv4):
+        Tail:        [A, B, C, D, E, F, 0, 0]
+
+    Note that an incomplete pool as in the first case will not be selected at the end.
     """
 
     def __init__(self, **kwargs):
-        super().__init__()
-        self.indexer_keys: torch.Tensor | None = None
-        self.is_indexer_initialized: bool = False
+        super().__init__(**kwargs)
+        self.compressed_states = {}
+        self.compression_tails = {}
+        self.record_past = False
+        self.compression_history = defaultdict(list)
 
-    def lazy_initialization_indexer(self, indexer_key_states: torch.Tensor) -> None:
-        self.indexer_dtype, self.indexer_device = indexer_key_states.dtype, indexer_key_states.device
-        self.indexer_keys = torch.tensor([], dtype=self.indexer_dtype, device=self.indexer_device)
-        self.is_indexer_initialized = True
+    def activate_past_recording(self, **kwargs):
+        """Retain raw compression candidates until the next crop."""
+        self.record_past = True
 
-    def update_indexer(self, indexer_key_states: torch.Tensor) -> torch.Tensor:
+    def update_compressed_states(
+        self,
+        states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        query_length: int,
+        group_size: int = 1,
+        name: str = "indexer",
+        tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
-        Update the indexer key cache by concatenation, and return the full indexer keys.
+        Store compressed candidates after the previously completed groups and retain the new tail.
 
-        Args:
-            indexer_key_states (`torch.Tensor`): New indexer keys, shape `[batch_size, seq_len, index_head_dim]`.
+        Example with group_size=4:
+            Previous states: [pool(ABCD), pool(EF00)]
+            New candidates:  [pool(EFGH)]
+            Updated states:  [pool(ABCD), pool(EFGH), 0]
+            New tail:        [I, 0, 0, 0]
 
-        Returns:
-            `torch.Tensor`: The full cached indexer keys, shape `[batch_size, total_len, index_head_dim]`.
+        Note that incomplete groups can be overwritten, but completed groups are never overwritten.
+        If no tail is provided, the previous tail is left unchanged.
+        When recording the past, `groups` contains the raw candidates before pooling.
         """
-        if not self.is_indexer_initialized:
-            self.lazy_initialization_indexer(indexer_key_states)
-        self.indexer_keys = torch.cat([self.indexer_keys, indexer_key_states], dim=1)
-        return self.indexer_keys
 
-    def offload(self):
-        super().offload()
-        if self.is_indexer_initialized:
-            self.indexer_keys = self.indexer_keys.to("cpu", non_blocking=True)
+        if self.record_past and tail is not None:
+            counts = attention_mask[:, -(query_length + 1) :].clone()
+            raw_groups = torch.cat((groups, tail[:, None]), dim=1)
+            self.compression_history[name].append((group_size, counts, raw_groups))
 
-    def prefetch(self):
-        super().prefetch()
-        if self.is_indexer_initialized and self.indexer_keys.device != self.device:
-            self.indexer_keys = self.indexer_keys.to(self.device, non_blocking=True)
+        if tail is not None:
+            self.compression_tails[name] = tail
 
-    def reset(self) -> None:
-        super().reset()
-        # Dropped rather than zeroed, as `update_indexer` grows them by concatenation, like the main states
-        self.indexer_keys = None
-        self.is_indexer_initialized = False
+        compressed = self.compressed_states.get(name)
 
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        super().reorder_cache(beam_idx)
-        if self.is_indexer_initialized and self.indexer_keys.numel() > 0:
-            self.indexer_keys = self.indexer_keys.index_select(0, beam_idx.to(self.indexer_keys.device))
+        if compressed is None:
+            self.compressed_states[name] = states.contiguous()
+            self.device = states.device
+            return self.compressed_states[name]
+
+        capacity = (attention_mask.shape[1] + group_size - 2) // group_size
+
+        # Pre-allocate storage for next groups
+        if capacity > compressed.shape[1]:
+            compressed = torch.nn.functional.pad(compressed, (0, 0, 0, capacity - compressed.shape[1]))
+
+        past_groups = attention_mask[:, -(query_length + 1) : -query_length] // group_size
+
+        batch_indices = torch.arange(states.shape[0], device=states.device)[:, None]
+        group_indices = past_groups + torch.arange(states.shape[1], device=states.device)
+
+        compressed[batch_indices, group_indices] = states
+        self.compressed_states[name] = compressed
+
+        return compressed
 
     def crop(self, tokens_to_remove: int) -> None:
+        """Roll back speculative tokens and restore the incomplete group."""
+        if tokens_to_remove >= 0:
+            super().crop(tokens_to_remove)
+            self.compression_history.clear()
+            return
+
+        length = max(self.get_seq_length() + tokens_to_remove, 0)
+        for name, compressed in self.compressed_states.items():
+            if name not in self.compression_tails:
+                self.compressed_states[name] = compressed[:, :length]
+                continue
+
+            # Find the forward containing the accepted boundary.
+            remaining = abs(tokens_to_remove)
+            for group_size, counts, raw_groups in reversed(self.compression_history[name]):
+                if remaining < counts.shape[1]:
+                    break
+                remaining -= counts.shape[1] - 1
+            else:
+                raise RuntimeError("Cannot crop compressed states beyond the recorded history.")
+
+            accepted_counts = counts[:, -remaining - 1]
+            group_indices = accepted_counts // group_size - counts[:, 0] // group_size
+            batch_indices = torch.arange(counts.shape[0], device=counts.device)
+            tail = raw_groups[batch_indices, group_indices]
+
+            # Preserve overlapping history and clear rejected tokens.
+            slots = torch.arange(group_size - tail.shape[1], group_size, device=tail.device)
+            rejected = slots >= (accepted_counts % group_size)[:, None]
+            self.compression_tails[name] = tail.masked_fill(rejected[..., None], 0)
+
+            capacity = (length + group_size - 1) // group_size
+            self.compressed_states[name] = compressed[:, :capacity]
+
         super().crop(tokens_to_remove)
-        if not self.is_indexer_initialized or self.indexer_keys.numel() == 0:
-            return
-        if tokens_to_remove == 0:
-            return
-        self.indexer_keys = self.indexer_keys[:, : -abs(tokens_to_remove), :]
+        self.compression_history.clear()
 
-    def batch_repeat_interleave(self, repeats: int) -> None:
+    def reset(self):
+        super().reset()
+        self.compression_history.clear()
+        self.compressed_states.clear()
+        self.compression_tails.clear()
+
+    def reorder_cache(self, beam_idx):
+        super().reorder_cache(beam_idx)
+
+        for stream in (self.compressed_states, self.compression_tails):
+            for name, tensor in stream.items():
+                stream[name] = tensor.index_select(0, beam_idx.to(tensor.device))
+
+    def batch_repeat_interleave(self, repeats):
         super().batch_repeat_interleave(repeats)
-        if self.is_indexer_initialized and self.indexer_keys.numel() > 0:
-            self.indexer_keys = self.indexer_keys.repeat_interleave(repeats, dim=0)
 
-    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        for stream in (self.compressed_states, self.compression_tails):
+            for name, tensor in stream.items():
+                stream[name] = tensor.repeat_interleave(repeats, dim=0)
+
+    def batch_select_indices(self, indices):
         super().batch_select_indices(indices)
-        if self.is_indexer_initialized and self.indexer_keys.numel() > 0:
-            self.indexer_keys = self.indexer_keys[indices, ...]
+
+        for stream in (self.compressed_states, self.compression_tails):
+            for name, tensor in stream.items():
+                stream[name] = tensor[indices]
+
+
+# Compression and sliding-window methods compose through cooperative super() calls
+class DynamicSlidingWindowCompressedLayer(DynamicCompressedLayer, DynamicSlidingWindowLayer):
+    """Sliding-window KV storage with full-context compressed streams."""
 
 
 class StaticLayer(CacheLayerMixin):
     """
-    A static cache layer that stores the key and value states as static tensors of shape `[batch_size, num_heads, max_cache_len), head_dim]`.
+    A static cache layer that stores the key and value states as static tensors of shape `[batch_size, num_heads, max_cache_len, head_dim]`.
     It lazily allocates its full backing tensors, and then mutates them in-place. Built for `torch.compile` support.
 
     Args:
@@ -397,7 +490,9 @@ class StaticLayer(CacheLayerMixin):
     """
 
     is_compileable = True
+    is_croppable = True
     is_sliding = False
+    cumulative_length: torch.Tensor
 
     def __init__(self, max_cache_len: int, **kwargs):
         super().__init__()
@@ -415,19 +510,19 @@ class StaticLayer(CacheLayerMixin):
         function ahead-of-time (this is required for `torch.export` for example). It is also required whenever the
         prefill itself ends up in a compiled region (with chunked prefill for instance).
         """
-        self.dtype, self.device = key_states.dtype, key_states.device
+        self.device = key_states.device
         self.batch_size, self.num_heads = key_states.shape[:2]
         self.v_head_dim = value_states.shape[-1]
         self.k_head_dim = key_states.shape[-1]
 
         self.keys = torch.zeros(
             (self.batch_size, self.num_heads, self.max_cache_len, self.k_head_dim),
-            dtype=self.dtype,
+            dtype=key_states.dtype,
             device=self.device,
         )
         self.values = torch.zeros(
             (self.batch_size, self.num_heads, self.max_cache_len, self.v_head_dim),
-            dtype=self.dtype,
+            dtype=value_states.dtype,
             device=self.device,
         )
         self.cumulative_length = self.cumulative_length.to(self.device)
@@ -491,12 +586,29 @@ class StaticLayer(CacheLayerMixin):
         """Return the maximum cache shape of the cache"""
         return self.max_cache_len
 
+    def crop(self, tokens_to_remove: int) -> None:
+        """
+        Remove `tokens_to_remove` tokens from the current cache layer.
+        """
+        if tokens_to_remove > 0:
+            raise RuntimeError(
+                "Static layers can only be cropped by passing a negative int, to specify how many tokens to remove"
+            )
+        # Note that we do not touch the actual `keys` and `values` tensors, we simply take care of updating `cumulative_length` so that
+        # the next `update` will overwrite the stale states
+        # Note that has to be performed in-place, as we have a static address that we need to keep
+        self.cumulative_length.sub_(abs(tokens_to_remove))
+
 
 class StaticSlidingWindowLayer(StaticLayer):
     """
     A static cache layer that stores the key and value states as static tensors of shape
     `[batch_size, num_heads, min(max_cache_len, sliding_window), head_dim]`. It lazily allocates its full backing
     tensors, and then mutates them in-place. Built for `torch.compile` support.
+
+    The tensors are a ring buffer: the states of position `p` are written in slot `p % sliding_window`, and nothing
+    else moves. When decoding, the attention mask maps every slot back to its position (see `get_mask_sizes`), so the
+    keys are read in slot order: attention does not depend on the order of the keys.
 
     Args:
         max_cache_len (`int`):
@@ -508,10 +620,19 @@ class StaticSlidingWindowLayer(StaticLayer):
     is_sliding = True
 
     def __init__(self, max_cache_len: int, sliding_window: int, **kwargs):
-        effective_max_cache_len = min(sliding_window, max_cache_len)
-        super().__init__(max_cache_len=effective_max_cache_len)
-        # Here, to avoid data-dependent control flows, we also need to use a python int to keep track of the cumulative length
-        self.cumulative_length_int = 0
+        super().__init__(max_cache_len=min(sliding_window, max_cache_len))
+        # This needs to be checked dynamically, as it's only True if we never go beyond the window
+        self._is_croppable = max_cache_len <= sliding_window
+        self.slots = torch.arange(self.max_cache_len)
+        # Due to a bug with `compile` with cudagraph (pytorch/pytorch#210059) we need this as a Tensor version for the slot arithmetic
+        # as otherwise the int is dropped from cudagraph inputs when triggering a new recompile for a new run with a different length
+        self.max_cache_len_tensor = torch.tensor(self.max_cache_len)
+        self.is_empty = True
+
+    def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        super().lazy_initialization(key_states, value_states)
+        self.slots = self.slots.to(self.device)
+        self.max_cache_len_tensor = self.max_cache_len_tensor.to(self.device)
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
@@ -531,165 +652,305 @@ class StaticSlidingWindowLayer(StaticLayer):
             self.lazy_initialization(key_states, value_states)
 
         kv_length = key_states.shape[-2]
-        current_length = self.cumulative_length_int
-        is_full = current_length >= self.max_cache_len
-        # Update it now that we saved the value above
-        self.cumulative_length_int += kv_length
-
-        if is_full:
-            # In general, we should use a much simpler `cat` here as well, independently of the states size. However,
-            # dynamo is currently bugged when doing it - see https://github.com/pytorch/pytorch/issues/159855 for more details
-            if key_states.shape[-2] == 1:
-                # Roll all values to the left by 1 position
-                new_keys = self.keys.roll(-1, dims=-2)
-                new_values = self.values.roll(-1, dims=-2)
-                # Overwrite the last position with new states
-                # (note: very important to use a tensor to index here, see https://github.com/pytorch/pytorch/issues/159855)
-                index = torch.tensor([-1], dtype=int, device=self.device)
-                new_keys[:, :, index] = key_states
-                new_values[:, :, index] = value_states
-
-                # Copy back into `self` (do not just assign again) in order to keep the static dynamo address
-                self.keys.copy_(new_keys)
-                self.values.copy_(new_values)
-
-                # Very important to return the `self` tensors here, as they have the static dynamo address
-                return self.keys, self.values
-            # Already full but using more than 1 new token (e.g. prefill caching, chat continuation, etc...)
+        # Several tokens attend to the window before they overwrite it, so they get the window followed by their states,
+        # in order so that attention kernels can apply their own causal and sliding window
+        if kv_length > 1:
+            if self.is_empty:
+                full_key_states, full_value_states = key_states, value_states
             else:
-                full_key_states = torch.cat((self.keys[:, :, 1:, :], key_states), dim=-2)
-                full_value_states = torch.cat((self.values[:, :, 1:, :], value_states), dim=-2)
-        # Not yet full, but becoming full on this update
-        elif current_length + kv_length > self.max_cache_len:
-            # Fast prefill path, no need to cat() in this case, as the cache is currently empty
-            if current_length == 0:
-                full_key_states = key_states
-                full_value_states = value_states
-            else:
-                full_key_states = torch.cat((self.keys[:, :, :current_length, :], key_states), dim=-2)
-                full_value_states = torch.cat((self.values[:, :, :current_length, :], value_states), dim=-2)
-        else:
-            # Note: very important to use the tensor version of the cumulative length here, as otherwise cudagraphs
-            # (triggered by mode="reduced_overhead") will lead to random crashes, as the int would be overwritten
-            cache_position = torch.arange(kv_length, device=self.device) + self.cumulative_length
-            try:
-                self.keys.index_copy_(2, cache_position, key_states)
-                self.values.index_copy_(2, cache_position, value_states)
-            except NotImplementedError:
-                self.keys[:, :, cache_position] = key_states
-                self.values[:, :, cache_position] = value_states
+                full_key_states = torch.cat((self.in_order(self.keys), key_states), dim=-2)
+                full_value_states = torch.cat((self.in_order(self.values), value_states), dim=-2)
 
-            # Update the tensor version of the length in-place (we don't need to update it if we are already outside
-            # of this branch, as we don't need the tensor anymore)
-            self.cumulative_length.add_(kv_length)
-
-            # Very important to return the `self` tensors here, as they have the static dynamo address
-            return self.keys, self.values
-
-        # We only cache the last `sliding_window` tokens
-        self.keys.copy_(full_key_states[:, :, -self.max_cache_len :, :])
-        self.values.copy_(full_value_states[:, :, -self.max_cache_len :, :])
-        # we should return the whole states instead of `self.keys/values` here, as otherwise we lose some context
-        return full_key_states, full_value_states
-
-    def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
-        """Return the length and offset of the cache, used to generate the attention mask"""
-        sliding_window = self.max_cache_len
-        is_full = self.cumulative_length_int >= self.max_cache_len
-
-        kv_offset = max(self.cumulative_length_int - sliding_window + 1, 0)
-        # The cache is already full
-        if is_full:
-            kv_length = sliding_window + query_length - 1
-        # Not yet full, but becoming full on this update
-        elif self.cumulative_length_int + query_length > sliding_window:
-            kv_length = self.cumulative_length_int + query_length
-        # Here the Cache is still smaller than the local size, but we return the local size as it's static
-        else:
-            kv_length = sliding_window
-
-        return kv_length, kv_offset
-
-    def get_seq_length(self) -> int:
-        """Returns the sequence length of the cached states."""
-        return self.cumulative_length_int
-
-    def reset(self):
-        super().reset()
-        self.cumulative_length_int = 0
-
-
-class StaticIndexedLayer(StaticLayer):
-    """
-    A `StaticLayer` with an additional statically-allocated indexer key cache for Dynamic Sparse
-    Attention (DSA) models (e.g. GLM MoE DSA, DeepSeek V32). This is the static, `torch.compile`-friendly
-    counterpart of `DynamicIndexedLayer`: the indexer key buffer is preallocated once and mutated in-place.
-
-    The main K/V cache is inherited from `StaticLayer` (`[batch_size, num_heads, max_cache_len, head_dim]`).
-    The indexer key cache stores a tensor of shape `[batch_size, max_cache_len, index_head_dim]` (3D, single-head).
-    """
-
-    def __init__(self, max_cache_len: int, **kwargs):
-        super().__init__(max_cache_len=max_cache_len)
-        self.indexer_keys: torch.Tensor | None = None
-        self.indexer_cumulative_length: torch.Tensor | None = None
-        self.is_indexer_initialized: bool = False
-
-    def lazy_initialization_indexer(self, indexer_key_states: torch.Tensor) -> None:
-        self.indexer_dtype, self.indexer_device = indexer_key_states.dtype, indexer_key_states.device
-        batch_size, _, index_head_dim = indexer_key_states.shape
-        self.indexer_keys = torch.zeros(
-            (batch_size, self.max_cache_len, index_head_dim),
-            dtype=self.indexer_dtype,
-            device=self.indexer_device,
-        )
-        self.indexer_cumulative_length = torch.zeros((), dtype=torch.long, device=self.indexer_device)
-        # Tag as static addresses for cudagraphs / compile, mirroring the main K/V buffers.
-        if not is_torchdynamo_compiling():
-            torch._dynamo.mark_static_address(self.indexer_keys)
-            torch._dynamo.mark_static_address(self.indexer_cumulative_length)
-        self.is_indexer_initialized = True
-
-    def update_indexer(self, indexer_key_states: torch.Tensor) -> torch.Tensor:
-        """
-        Update the indexer key cache in-place at the current positions, and return the full static buffer.
-
-        Args:
-            indexer_key_states (`torch.Tensor`): New indexer keys, shape `[batch_size, seq_len, index_head_dim]`.
-
-        Returns:
-            `torch.Tensor`: The full static indexer key cache, shape `[batch_size, max_cache_len, index_head_dim]`.
-                Unfilled positions are masked out downstream by the indexer's attention mask, exactly as the
-                main `StaticLayer` returns its full preallocated K/V.
-        """
-        if not self.is_indexer_initialized:
-            self.lazy_initialization_indexer(indexer_key_states)
-
-        seq_len = indexer_key_states.shape[1]
-        cache_position = torch.arange(seq_len, device=self.indexer_device) + self.indexer_cumulative_length
-        # In-place to preserve the static data pointer (required for cudagraphs).
-        self.indexer_cumulative_length.add_(seq_len)
+        # Only the last `max_cache_len` states are kept if we have more than that, each in the slot of its position
+        cache_position = torch.arange(kv_length, device=self.device)[-self.max_cache_len :] + self.cumulative_length
+        cache_position = cache_position % self.max_cache_len_tensor
         try:
-            self.indexer_keys.index_copy_(1, cache_position, indexer_key_states)
+            self.keys.index_copy_(2, cache_position, key_states[..., -self.max_cache_len :, :])
+            self.values.index_copy_(2, cache_position, value_states[..., -self.max_cache_len :, :])
         except NotImplementedError:
             # Fallback for devices like MPS where index_copy_ might not be supported.
-            self.indexer_keys[:, cache_position] = indexer_key_states
+            self.keys[:, :, cache_position] = key_states[..., -self.max_cache_len :, :]
+            self.values[:, :, cache_position] = value_states[..., -self.max_cache_len :, :]
 
-        return self.indexer_keys
+        self.is_empty = False
+        self.cumulative_length.add_(kv_length)
+
+        # Very important to return the `self` tensors when we can, as they have the static dynamo address
+        return (full_key_states, full_value_states) if kv_length > 1 else (self.keys, self.values)
+
+    def get_mask_sizes(self, query_length: int) -> tuple[int, int | torch.Tensor]:
+        """
+        Return the length and offset of the cache, used to generate the attention mask. The offset is a tensor of size `kv_length`
+        where `kv_idx + kv_offset[kv_idx]` is the actual key position, negative for the slots not written yet.
+        """
+        if query_length > 1:
+            if self.is_empty:
+                return query_length, 0
+            # Several tokens get the window in order (see `update`), from position `cumulative_length - max_cache_len` on
+            else:
+                kv_length = self.max_cache_len + query_length
+                return kv_length, (self.cumulative_length - self.max_cache_len).expand(kv_length)
+
+        # The offset for each key is `cumulative_length - slots` rounded to the nearest multiple of `max_cache_len`
+        kv_offsets = (self.cumulative_length - self.slots) // self.max_cache_len_tensor * self.max_cache_len_tensor
+        return self.max_cache_len, kv_offsets
+
+    def in_order(self, states: torch.Tensor) -> torch.Tensor:
+        """The cached `states` (keys or values) from the oldest to the newest, i.e. the ring buffer rolled. Invalid
+        positions (i.e. positions not yet filled if the buffer is not full) go on the left."""
+        slots = (self.slots + self.cumulative_length) % self.max_cache_len_tensor
+        return states.index_select(-2, slots)
 
     def reset(self) -> None:
         super().reset()
-        if self.is_indexer_initialized:
-            self.indexer_keys.zero_()
-            self.indexer_cumulative_length.zero_()
+        self.is_empty = True
 
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        super().reorder_cache(beam_idx)
-        if self.is_indexer_initialized and self.indexer_keys.numel() > 0:
-            self.indexer_keys = self.indexer_keys.index_select(0, beam_idx.to(self.indexer_keys.device))
+    @property
+    def is_croppable(self) -> bool:
+        """Whether `crop` can put this layer back as it was."""
+        # Note: since LinearAttention layers have this as a `property`, we also need to access it as a `property` here for mixed classes
+        # such as `LinearAttentionAndStaticSlidingWindowAttentionLayer`, otherwise they complain if we try to set `self.is_croppable` directly
+        # in the `__init__`
+        return self._is_croppable
 
 
-class QuantizedLayer(DynamicLayer):
+class StaticCompressedLayer(StaticLayer):
+    """
+    Static KV cache with compressed state streams. Note that a state is not necessarily only the key but
+    also anything needed to compress the groups afterwards, e.g. qwen4's RoPE cos/sin, glm 5 next's gates, etc.
+
+    Each stream can have compressed states, and the remaining tail. On subsequent updates, the tail can become
+    new groups and we store the new tail.
+
+    Unlike the dynamic cache, compressed states and tails are allocated once and updated in-place to preserve
+    their storage addresses.
+
+    Example with capacity=128 and group_size=4:
+        Compressed capacity: 32
+        Tail capacity:       4
+
+    With overlap_groups=1 (dsv4):
+        Tail capacity:       8
+
+    Note that incomplete pools and unoccupied entries will not be selected at the end.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.compressed_states = {}
+        self.compression_tails = {}
+        self.record_past = False
+        self.compression_history = defaultdict(list)
+
+    def activate_past_recording(self, **kwargs):
+        """Retain raw compression candidates until the next crop."""
+        self.record_past = True
+
+    def update_compressed_states(
+        self,
+        states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        query_length: int,
+        group_size: int = 1,
+        name: str = "indexer",
+        tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Store compressed candidates after the previously completed groups and retain the new tail.
+
+        Example with max_cache_len=16 and group_size=4:
+            Previous states: [pool(ABCD), pool(EF00), 0, 0]
+            New candidates:  [pool(EFGH)]
+            Updated states:  [pool(ABCD), pool(EFGH), 0, 0]
+            New tail:        [I, 0, 0, 0]
+
+        Both compressed states and tails are updated in-place once initialized to preserve static addresses.
+        If no tail is provided, the previous tail is left unchanged.
+        When recording the past, `groups` contains the raw candidates before pooling.
+        """
+
+        if self.record_past and tail is not None:
+            counts = attention_mask[:, -(query_length + 1) :].clone()
+            raw_groups = torch.cat((groups, tail[:, None]), dim=1)
+            self.compression_history[name].append((group_size, counts, raw_groups))
+
+        if tail is not None:
+            if name not in self.compression_tails:
+                self.compression_tails[name] = tail
+
+                if not is_torchdynamo_compiling():
+                    torch._dynamo.mark_static_address(tail)
+            else:
+                self.compression_tails[name].copy_(tail)
+
+        compressed = self.compressed_states.get(name)
+
+        if compressed is None:
+            capacity = (attention_mask.shape[1] + group_size - 2) // group_size
+
+            # Pre-allocate storage for next groups
+            compressed = states.new_zeros(states.shape[0], capacity, states.shape[-1])
+            self.compressed_states[name] = compressed
+            self.device = states.device
+
+            if not is_torchdynamo_compiling():
+                torch._dynamo.mark_static_address(compressed)
+
+        past_groups = attention_mask[:, -(query_length + 1) : -query_length] // group_size
+
+        batch_indices = torch.arange(states.shape[0], device=states.device)[:, None]
+        group_indices = past_groups + torch.arange(states.shape[1], device=states.device)
+
+        compressed[batch_indices, group_indices] = states
+
+        return compressed
+
+    def crop(self, tokens_to_remove: int) -> None:
+        """Roll back speculative tokens and restore the incomplete group."""
+        if tokens_to_remove >= 0:
+            super().crop(tokens_to_remove)
+            self.compression_history.clear()
+            return
+
+        # Streams without a tail do not need to be restored, as stale states
+        # are masked out and overwritten on the next update.
+        for name in self.compression_tails:
+            # Find the forward containing the accepted boundary.
+            remaining = -tokens_to_remove
+            for group_size, counts, raw_groups in reversed(self.compression_history[name]):
+                if remaining < counts.shape[1]:
+                    break
+                remaining -= counts.shape[1] - 1
+            else:
+                raise RuntimeError("Cannot crop compressed states beyond the recorded history.")
+
+            accepted_counts = counts[:, -remaining - 1]
+            group_indices = accepted_counts // group_size - counts[:, 0] // group_size
+            batch_indices = torch.arange(counts.shape[0], device=counts.device)
+            tail = raw_groups[batch_indices, group_indices]
+
+            # Preserve overlapping history and clear rejected tokens.
+            slots = torch.arange(group_size - tail.shape[1], group_size, device=tail.device)
+            rejected = slots >= (accepted_counts % group_size)[:, None]
+            self.compression_tails[name].copy_(tail.masked_fill(rejected[..., None], 0))
+
+        super().crop(tokens_to_remove)
+        self.compression_history.clear()
+
+    def reset(self):
+        super().reset()
+        self.compression_history.clear()
+
+        for stream in (self.compressed_states, self.compression_tails):
+            for tensor in stream.values():
+                tensor.zero_()
+
+    def reorder_cache(self, beam_idx):
+        if self.is_initialized:
+            self.keys.copy_(self.keys.index_select(0, beam_idx.to(self.keys.device)))
+            self.values.copy_(self.values.index_select(0, beam_idx.to(self.values.device)))
+
+        for stream in (self.compressed_states, self.compression_tails):
+            for tensor in stream.values():
+                tensor.copy_(tensor.index_select(0, beam_idx.to(tensor.device)))
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} does not support cudagraphs when `activate_past_recording` was called. We overrode the "
+                    "compile_config with `mode=None`"
+                )
+            compile_config.mode = None
+        return compile_config
+
+
+# Compression and sliding-window methods compose through cooperative super() calls
+class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
+    """Fixed-capacity sliding KV and full-context compressed streams."""
+
+    def __init__(self, max_cache_len, **kwargs):
+        super().__init__(max_cache_len=max_cache_len, **kwargs)
+        self._is_croppable = True  # Override SWA flag
+        self.max_compression_len = max_cache_len
+        self.keys_history = []
+        self.values_history = []
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.record_past:
+            # Keep the initial window and all subsequent states until crop
+            if not self.keys_history and self.is_initialized:
+                length = min(int(self.cumulative_length), self.max_cache_len)
+                self.keys_history.append(self.in_order(self.keys)[..., self.max_cache_len - length :, :])
+                self.values_history.append(self.in_order(self.values)[..., self.max_cache_len - length :, :])
+
+            self.keys_history.append(key_states.clone())
+            self.values_history.append(value_states.clone())
+
+        return super().update(key_states, value_states, *args, **kwargs)
+
+    def crop(self, tokens_to_remove: int) -> None:
+        """Roll back speculative tokens and restore the sliding window."""
+        length = int(self.cumulative_length)
+        kv_length = min(length + tokens_to_remove, self.max_cache_len)
+        restore = tokens_to_remove < 0 and length > self.max_cache_len and kv_length > 0
+        if restore:
+            start = tokens_to_remove - kv_length
+            if sum(keys.shape[-2] for keys in self.keys_history) < -start:
+                raise RuntimeError("Cannot crop sliding window states beyond the recorded history.")
+
+        super().crop(tokens_to_remove)
+
+        # The rejected states overwrote slots that are in the window again: write them back from the history
+        if restore:
+            slots = (torch.arange(-kv_length, 0, device=self.device) + self.cumulative_length) % self.max_cache_len
+            self.keys.index_copy_(-2, slots, torch.cat(self.keys_history, dim=-2)[..., start:tokens_to_remove, :])
+            self.values.index_copy_(-2, slots, torch.cat(self.values_history, dim=-2)[..., start:tokens_to_remove, :])
+
+        self.keys_history.clear()
+        self.values_history.clear()
+
+    def reset(self):
+        super().reset()
+        self.keys_history.clear()
+        self.values_history.clear()
+
+
+class BaseQuantizedLayer(DynamicLayer):
+    """
+    Base class for the cache layers that store their key and value states in a quantized form, in
+    `_quantized_keys` and `_quantized_values`. Their layout is left to the backend, so the sequence length is
+    tracked separately, in `cumulative_length`.
+    """
+
+    is_croppable = False
+
+    def __init__(self):
+        super().__init__()
+        self.cumulative_length = 0
+        self._quantized_keys = self._quantized_values = None
+
+    @abstractmethod
+    def _quantize(self, tensor): ...
+
+    @abstractmethod
+    def _dequantize(self, q_tensor): ...
+
+    def reset(self) -> None:
+        """Resets the cache values while preserving the objects."""
+        super().reset()
+        # The quantized states are dropped instead of zeroed, so that the next `update` quantizes from scratch
+        self._quantized_keys = self._quantized_values = None
+
+    def get_seq_length(self) -> int:
+        """Returns the sequence length of the cached states."""
+        return self.cumulative_length
+
+
+class QuantizedLayer(BaseQuantizedLayer):
     """
     A quantized layer similar to what is described in the [KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache paper](https://huggingface.co/papers/2402.02750).
     It allows the model to generate longer sequence length without allocating too much memory for the key and value caches by
@@ -702,6 +963,9 @@ class QuantizedLayer(DynamicLayer):
 
     Note that a beam reordering is only applied to the quantized states on the next `update`, so they may be left in a
     stale batch order in between, see `reorder_cache`.
+
+    What is shared here is the residual window, not the grouping itself: a backend whose quantized states can be
+    appended to, as FP8 does, has no use for it and subclasses `BaseQuantizedLayer` directly instead.
     """
 
     def __init__(
@@ -718,9 +982,11 @@ class QuantizedLayer(DynamicLayer):
         self.axis_value = axis_value
         self.q_group_size = q_group_size
         self.residual_length = residual_length
-        self.cumulative_length = 0
         # Beam reordering of the quantized states is deferred until the next `update`, see `reorder_cache`
         self._pending_beam_idx = None
+
+    @abstractmethod
+    def _quantize(self, tensor, axis): ...
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
@@ -765,12 +1031,6 @@ class QuantizedLayer(DynamicLayer):
 
         return keys_to_return, values_to_return
 
-    @abstractmethod
-    def _quantize(self, tensor, axis): ...
-
-    @abstractmethod
-    def _dequantize(self, q_tensor): ...
-
     def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
         """Reorders this layer's cache for beam search."""
         if not self.is_initialized:
@@ -798,13 +1058,7 @@ class QuantizedLayer(DynamicLayer):
     def reset(self) -> None:
         """Resets the cache values while preserving the objects."""
         super().reset()
-        # The quantized states are dropped instead of zeroed, so that the next `update` quantizes from scratch
-        self._quantized_keys = self._quantized_values = None
         self._pending_beam_idx = None
-
-    def get_seq_length(self) -> int:
-        """Returns the sequence length of the cached states."""
-        return self.cumulative_length
 
 
 class QuantoQuantizedLayer(QuantizedLayer):
@@ -919,10 +1173,85 @@ class HQQQuantizedLayer(QuantizedLayer):
         return tensor
 
 
+class Fp8QuantizedLayer(BaseQuantizedLayer):
+    """
+    A quantized layer storing the key and value states in 8-bit floating point. The per-tensor scale is frozen
+    after the first `update`, so new states are appended as-is: no residual cache, no re-quantization.
+
+    A finer-grained variant belongs here rather than under `QuantizedLayer`, as grouping along the head
+    dimension keeps states appendable and only turns the stored scale into a tensor.
+    """
+
+    fp8_dtype = torch.float8_e4m3fn
+    fp8_max = torch.finfo(fp8_dtype).max
+
+    def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
+        super().lazy_initialization(key_states, value_states)
+        self._quantized_keys = self._quantize(key_states)
+        self._quantized_values = self._quantize(value_states)
+
+    def _quantize(self, tensor, scale=None):
+        """Quantize `tensor` to FP8, calibrating the scale on its amplitude if it is not provided."""
+        has_scale = scale is not None
+        if not has_scale:
+            # `clamp` guards against an all-zeros tensor, which would give a null scale
+            scale = (tensor.abs().amax().float() / self.fp8_max).clamp(min=torch.finfo(torch.float32).tiny)
+        scaled = tensor.float() / scale
+        # PyTorch 2.13 added saturating E4M3 casts on CPU and CUDA (pytorch/pytorch#178817).
+        if has_scale and (not _is_torch_greater_or_equal_than_2_13 or tensor.device.type not in ("cpu", "cuda")):
+            scaled.clamp_(-self.fp8_max, self.fp8_max)
+        return scaled.to(self.fp8_dtype), scale
+
+    def _dequantize(self, qtensor):
+        quant_tensor, scale = qtensor
+        return (quant_tensor.float() * scale).to(self.keys.dtype)
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Update the key and value caches in-place, and return the necessary keys and value states.
+
+        Args:
+            key_states (`torch.Tensor`): The new key states to cache.
+            value_states (`torch.Tensor`): The new value states to cache.
+
+        Returns:
+            tuple[`torch.Tensor`, `torch.Tensor`]: The key and value states.
+        """
+        self.cumulative_length += key_states.shape[-2]
+
+        if not self.is_initialized:
+            self.lazy_initialization(key_states, value_states)
+            return key_states, value_states
+
+        quantized_keys, key_scale = self._quantized_keys
+        quantized_values, value_scale = self._quantized_values
+        new_keys, _ = self._quantize(key_states, scale=key_scale)
+        new_values, _ = self._quantize(value_states, scale=value_scale)
+        self._quantized_keys = (torch.cat([quantized_keys, new_keys], dim=-2), key_scale)
+        self._quantized_values = (torch.cat([quantized_values, new_values], dim=-2), value_scale)
+
+        keys_to_return = self._dequantize(self._quantized_keys)
+        values_to_return = self._dequantize(self._quantized_values)
+        return keys_to_return, values_to_return
+
+    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        """Reorders the cache for beam search. The per-tensor scale lets the FP8 states be reordered as-is."""
+        if not self.is_initialized:
+            return
+
+        quantized_keys, key_scale = self._quantized_keys
+        quantized_values, value_scale = self._quantized_values
+        beam_idx = beam_idx.to(quantized_keys.device)
+        self._quantized_keys = (quantized_keys.index_select(0, beam_idx), key_scale)
+        self._quantized_values = (quantized_values.index_select(0, beam_idx), value_scale)
+
+
 class LinearAttentionCacheLayerMixin(ABC):
     """Base, abstract class for a linear attention single layer's cache."""
 
-    # All shapes are static by essence in a LinearAttention layer, so it is compilable
+    is_croppable = True
     is_compileable = True
     # Linear attention layers track their own conv/recurrent states; they don't use the key/value early-init path.
     supports_early_init = False
@@ -936,6 +1265,8 @@ class LinearAttentionCacheLayerMixin(ABC):
         self.is_recurrent_states_initialized = dict.fromkeys(range(number_of_states), False)
         self.has_previous_state = dict.fromkeys(range(number_of_states), False)
         self.conv_kernel_size = dict.fromkeys(range(number_of_states))
+        # We name it differently than attention cache so that hybrid linear+full attention layers do not collide on it
+        self.cumulative_length_linear = torch.tensor(0, dtype=int)
         self.device = None
         self.dtype = None
         self.record_past = False
@@ -957,24 +1288,9 @@ class LinearAttentionCacheLayerMixin(ABC):
     @abstractmethod
     def update_recurrent_state(self, recurrent_states: torch.Tensor, state_idx: int = 0) -> torch.Tensor: ...
 
-    def offload(self):
-        """Offload this layer's data to CPU device."""
-        for i in range(self.number_of_states):
-            if self.is_conv_states_initialized[i]:
-                self.conv_states[i] = self.conv_states[i].to("cpu", non_blocking=True)
-            if self.is_recurrent_states_initialized[i]:
-                self.recurrent_states[i] = self.recurrent_states[i].to("cpu", non_blocking=True)
-
-    def prefetch(self):
-        """In case of layer offloading, this allows to move the data back to the layer's device ahead of time."""
-        for i in range(self.number_of_states):
-            if self.is_conv_states_initialized[i] and self.conv_states[i].device != self.device:
-                self.conv_states[i] = self.conv_states[i].to(self.device, non_blocking=True)
-            if self.is_recurrent_states_initialized[i] and self.recurrent_states[i].device != self.device:
-                self.recurrent_states[i] = self.recurrent_states[i].to(self.device, non_blocking=True)
-
     def reset(self) -> None:
         """Resets the cache values while preserving the objects"""
+        self.cumulative_length_linear.zero_()
         for i in range(self.number_of_states):
             if self.is_conv_states_initialized[i]:
                 self.conv_states[i].zero_()
@@ -991,25 +1307,16 @@ class LinearAttentionCacheLayerMixin(ABC):
             if self.is_recurrent_states_initialized[i]:
                 self.recurrent_states[i] = self.recurrent_states[i].index_select(0, beam_idx.to(self.device))
 
-    @property
-    def is_croppable(self) -> bool:
-        """
-        Whether `crop` can put this layer back as it was. This is only supported when there are no recurrent states.
-        """
-        if any(self.is_recurrent_states_initialized.values()):
-            return False
-        # If nothing is initialized, return False as we don't yet know whether we will have any recurrent states or no, so let's be
-        # extra careful. If a conv states is initialized but no recurrent states are, then we return True as we know that we will never
-        # have any recurrent state (they are updated in the same forward)
-        return any(self.is_conv_states_initialized.values())
-
-    def activate_past_recording(self):
+    def activate_past_recording(self, recurrent_states_to_keep: int = 0):
         """
         Calling this function will activate past state recording, meaning that a call to `update_conv_states` will
         wait for a call to `crop` before restricting the size of the `conv_states` to `conv_kernel_size`, to be able
         to retrieve previous full states.
+        If `recurrent_states_to_keep` is provided, the recurrent states for the last `recurrent_states_to_keep` steps will be recorded.
         """
         self.record_past = True
+        self.recurrent_states_to_keep = recurrent_states_to_keep
+        self.recurrent_states_history = {i: [] for i in range(self.number_of_states)}
 
     def crop(self, tokens_to_remove: int):
         """
@@ -1026,34 +1333,70 @@ class LinearAttentionCacheLayerMixin(ABC):
             raise RuntimeError(
                 "Linear attention layers can only be cropped by passing a negative int, to specify how many tokens to remove"
             )
+        tokens_to_remove = abs(tokens_to_remove)
+        # Update the length
+        self.cumulative_length_linear.sub_(tokens_to_remove)
         for i in range(self.number_of_states):
-            tokens_to_remove = abs(tokens_to_remove)
-            # In this case, simply restrict the size back to `conv_kernel_size` without cropping
-            if tokens_to_remove == 0:
-                self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
-            # This both crop the last `tokens_to_remove`, as well as resize the conv states to `conv_kernel_size` as we never
-            # need more for the next forward
-            else:
-                self.conv_states[i] = self.conv_states[i][
-                    ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
-                ]
+            if self.is_conv_states_initialized[i]:
+                # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
+                if tokens_to_remove == 0:
+                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :].contiguous()
+                # This both crops the last `tokens_to_remove`, as well as resizes the conv states to `conv_kernel_size` as we never
+                # need more for the next forward
+                else:
+                    self.conv_states[i] = self.conv_states[i][
+                        ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
+                    ].contiguous()
+
+            # Reassign the recurrent states (if they exist, as recurrent state is optional)
+            if tokens_to_remove != 0 and self.is_recurrent_states_initialized[i]:
+                self.recurrent_states[i] = self.recurrent_states_history[i][-tokens_to_remove]
+            # Drop all the history
+            if self.is_recurrent_states_initialized[i]:
+                self.recurrent_states_history[i] = []
 
     def get_max_length(self) -> int:
         # LinearAttention layer have no sequence length dimension, so simply return -1 here
         return -1
+
+    def get_seq_length(self) -> int:
+        return self.cumulative_length_linear
+
+    def increase_count(self, state_idx: int):
+        """
+        Since the conv states are sometimes updated in-place without any call to the cache, we need this helper to keep the token
+        count correct.
+        """
+        if state_idx == 0:
+            self.cumulative_length_linear.add_(1)
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} does not support cudagraphs when `activate_past_recording` was called. We overrode the "
+                    "compile_config with `mode=None`"
+                )
+            compile_config.mode = None
+        return compile_config
 
 
 class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
     def lazy_initialization(
         self,
         conv_states: torch.Tensor | None = None,
-        recurrent_states: torch.Tensor | None = None,
+        recurrent_states: torch.Tensor | list[torch.Tensor] | None = None,
         state_idx: int = 0,
         conv_kernel_size: int | None = None,
     ) -> None:
         if conv_states is not None:
             if self.device is None:
                 self.dtype, self.device = conv_states.dtype, conv_states.device
+            if state_idx == 0:
+                # Move to the same device
+                self.cumulative_length_linear = self.cumulative_length_linear.to(self.device)
+                if not is_torchdynamo_compiling():
+                    torch._dynamo.mark_static_address(self.cumulative_length_linear)
             # Even if prefill is larger/shorter than the conv_size, the tensor is usually either padded or truncated, except if
             # self.record_past is true and conv_kernel_size is provided explicitly
             conv_kernel_size = conv_states.shape[-1] if conv_kernel_size is None else conv_kernel_size
@@ -1071,7 +1414,9 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
 
         if recurrent_states is not None:
             # The shape is always static, so we init as such
-            self.recurrent_states[state_idx] = torch.zeros_like(recurrent_states)
+            self.recurrent_states[state_idx] = torch.zeros_like(
+                recurrent_states if isinstance(recurrent_states, torch.Tensor) else recurrent_states[0]
+            )
             # Mark as static address to be able to use cudagraphs
             if not is_torchdynamo_compiling():
                 torch._dynamo.mark_static_address(self.recurrent_states[state_idx])
@@ -1092,6 +1437,10 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         # Lazy initialization
         if not self.is_conv_states_initialized[state_idx]:
             self.lazy_initialization(conv_states=conv_states, state_idx=state_idx, conv_kernel_size=conv_kernel_size)
+
+        # Add the current sequence length
+        if state_idx == 0:
+            self.cumulative_length_linear.add_(conv_states.shape[-1])
 
         # This is prefill, simply pad the conv_states if necessary
         if not self.has_previous_state[state_idx]:
@@ -1117,20 +1466,38 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         # Return full states no matter what
         return full_conv_states
 
-    def update_recurrent_state(self, recurrent_states: torch.Tensor, state_idx: int = 0, **kwargs) -> torch.Tensor:
+    def update_recurrent_state(
+        self, recurrent_states: torch.Tensor | list[torch.Tensor], state_idx: int = 0, **kwargs
+    ) -> torch.Tensor:
         """
-        Update the linear attention cache in-place, and return the necessary ssm states.
+        Update the linear attention cache in-place, and return the necessary recurrent states.
 
         Args:
-            smm_states (`torch.Tensor`): The new ssm states to cache.
+            recurrent_states (`torch.Tensor` or `list[torch.Tensor]`): If a single Tensor, the last recurrent state to cache.
+            If a list of torch.Tensor, corresponds to the last `N = len(recurrent_states)` recurrent states during a `forward`
+            with several tokens (usually prefill), to be able to correctly `crop` this layer later on.
 
         Returns:
-            `torch.Tensor`: The updated ssm states.
+            `torch.Tensor`: The updated last recurrent states.
         """
         if not self.is_recurrent_states_initialized[state_idx]:
             self.lazy_initialization(recurrent_states=recurrent_states, state_idx=state_idx)
+
+        # It can either be a Tensor or a list, independently of `record_past`
+        history, last_state = [], recurrent_states
+        if not isinstance(recurrent_states, torch.Tensor):
+            history, last_state = recurrent_states[:-1], recurrent_states[-1]
+
+        # In this case, save the history
+        if self.record_past:
+            # In the history, we keep the current one + the new one, otherwise we cannot roll back all the tokens if needed
+            # Note that we need to clone since the recurrent state will be updated in-place
+            history = [self.recurrent_states[state_idx].clone()] + history
+            # Note that we extend instead of assigning, as some assisted decoding methods may call several `forward` in a row before `crop`
+            self.recurrent_states_history[state_idx].extend(history)
+
         # Note that we copy instead of assigning, to preserve the static address for cudagraphs
-        self.recurrent_states[state_idx].copy_(recurrent_states)
+        self.recurrent_states[state_idx].copy_(last_state)
         return self.recurrent_states[state_idx]
 
 
@@ -1151,14 +1518,6 @@ class LinearAttentionAndFullAttentionLayer(LinearAttentionLayer, DynamicLayer):
         if len(args) == 0 and len(kwargs) in (1, 2, 3):
             LinearAttentionLayer.lazy_initialization(self, **kwargs)
 
-    def offload(self):
-        DynamicLayer.offload(self)
-        LinearAttentionLayer.offload(self)
-
-    def prefetch(self):
-        DynamicLayer.prefetch(self)
-        LinearAttentionLayer.prefetch(self)
-
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
         DynamicLayer.reset(self)
@@ -1171,6 +1530,9 @@ class LinearAttentionAndFullAttentionLayer(LinearAttentionLayer, DynamicLayer):
     def crop(self, tokens_to_remove: int) -> None:
         LinearAttentionLayer.crop(self, tokens_to_remove)
         DynamicLayer.crop(self, tokens_to_remove)
+
+    def get_seq_length(self) -> int:
+        return DynamicLayer.get_seq_length(self)
 
 
 class LinearAttentionAndSlidingWindowAttentionLayer(LinearAttentionLayer, DynamicSlidingWindowLayer):
@@ -1203,6 +1565,9 @@ class LinearAttentionAndSlidingWindowAttentionLayer(LinearAttentionLayer, Dynami
         LinearAttentionLayer.crop(self, tokens_to_remove)
         DynamicSlidingWindowLayer.crop(self, tokens_to_remove)
 
+    def get_seq_length(self) -> int:
+        return DynamicSlidingWindowLayer.get_seq_length(self)
+
 
 class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLayer):
     def __init__(self, max_cache_len: int, number_of_states: int = 1, **kwargs):
@@ -1218,22 +1583,21 @@ class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLay
         if len(args) == 0 and len(kwargs) in (1, 2, 3):
             LinearAttentionLayer.lazy_initialization(self, **kwargs)
 
-    def offload(self):
-        StaticLayer.offload(self)
-        LinearAttentionLayer.offload(self)
-
-    def prefetch(self):
-        StaticLayer.prefetch(self)
-        LinearAttentionLayer.prefetch(self)
-
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
         StaticLayer.reset(self)
+
+    def crop(self, tokens_to_remove: int) -> None:
+        LinearAttentionLayer.crop(self, tokens_to_remove)
+        StaticLayer.crop(self, tokens_to_remove)
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorders the cache for beam search, given the selected beam indices."""
         LinearAttentionLayer.reorder_cache(self, beam_idx)
         StaticLayer.reorder_cache(self, beam_idx)
+
+    def get_seq_length(self) -> int:
+        return StaticLayer.get_seq_length(self)
 
 
 class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, StaticSlidingWindowLayer):
@@ -1254,10 +1618,58 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
         LinearAttentionLayer.reset(self)
         StaticSlidingWindowLayer.reset(self)
 
+    def crop(self, tokens_to_remove: int) -> None:
+        LinearAttentionLayer.crop(self, tokens_to_remove)
+        StaticSlidingWindowLayer.crop(self, tokens_to_remove)
+
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorders the cache for beam search, given the selected beam indices."""
         LinearAttentionLayer.reorder_cache(self, beam_idx)
         StaticSlidingWindowLayer.reorder_cache(self, beam_idx)
+
+    def get_seq_length(self) -> int:
+        return StaticSlidingWindowLayer.get_seq_length(self)
+
+
+class DummyLayer:
+    """
+    A dummy cache layer that does not store any cache. It is used either for layers that do not need any cache (e.g. layers without any
+    attention mechanism but only MoE/mlp), or for shared-cache layers that consume cache producer by other layers.
+    This is mostly syntactic sugar to keep a Cache as a container of `num_hidden_layers` CacheLayer instead of setting the dummy layers
+    to None, as we otherwise have to perform a `is not None` check everywhere.
+    """
+
+    supports_early_init = False  # added so that DummyLayer are properly skipped during `early_initialization`
+    # DunnyLayer does not hold any data, so it's both compileable and croppable
+    is_compileable = True
+    is_croppable = True
+
+    def __init__(self, **kwargs):
+        self.is_initialized = True
+        # Setting keys and values to None avoids issues with exporters and multi-GPU gather
+        self.keys = None
+        self.values = None
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Tolerate updates with None, None so that reconstruction of DynamicCache works well in DDP
+        if key_states is None and value_states is None:
+            return None, None
+        raise NotImplementedError("Dummy layer don't store cache: they cannot be updated.")
+
+    # Dummy methods - just do nothing when called as the layer does not hold any data by design
+    def offload(self): ...
+    def prefetch(self): ...
+    def reset(self): ...
+    def crop(self, tokens_to_remove: int): ...
+    def reorder_cache(self, beam_idx: torch.LongTensor): ...
+    def batch_repeat_interleave(self, repeats: int): ...
+    def batch_select_indices(self, indices: torch.Tensor): ...
+
+    def get_max_length(self):
+        # DummyLayer does not have a max length, so return -1
+        return -1
 
 
 # Mappings from layer_type to layer cache class
@@ -1266,7 +1678,9 @@ DYNAMIC_LAYER_TYPE_MAPPING = {
     # From a cache point of view, sliding and chunked are the same in how they should behave, only the mask differs
     "sliding_attention": DynamicSlidingWindowLayer,
     "chunked_attention": DynamicSlidingWindowLayer,
-    "indexed_attention": DynamicIndexedLayer,
+    "indexed_attention": DynamicCompressedLayer,
+    "compressed_sparse_attention": DynamicSlidingWindowCompressedLayer,
+    "heavily_compressed_attention": DynamicSlidingWindowCompressedLayer,
     # Linear-attention-shaped placeholders (no per-token KV; recurrent state only).
     # "conv" reuses the same cache shape as linear attention but stores a conv state buffer rather than recurrent SSM state
     "conv": LinearAttentionLayer,
@@ -1274,12 +1688,8 @@ DYNAMIC_LAYER_TYPE_MAPPING = {
     # Hybrid layers carry both a linear-attention state and a dynamic-attention state.
     "hybrid": LinearAttentionAndFullAttentionLayer,
     "hybrid_sliding": LinearAttentionAndSlidingWindowAttentionLayer,
-    # Note: we want `moe` and `mlp` layers to be LinearAttentionLayer, so that we can correctly grab sequence length etc from
-    # attention layers. Since they will stay empty (they don't need any cache), we don't want them to collide for mask creation etc
-    # TODO: maybe use a dummy layer in those cases, or a dictionary {idx: Layer} for self.layers, so that we can skipthe indices
-    # we don't need
-    "moe": LinearAttentionLayer,
-    "mlp": LinearAttentionLayer,
+    # Dummy layer type for shared KV layers, or layers with legacy name such as "moe" or "mlp" without attention
+    "dummy": DummyLayer,
 }
 # Same but for StaticCache
 STATIC_LAYER_TYPE_MAPPING = {
@@ -1287,20 +1697,20 @@ STATIC_LAYER_TYPE_MAPPING = {
     # From a cache point of view, sliding and chunked are the same in how they should behave, only the mask differs
     "sliding_attention": StaticSlidingWindowLayer,
     "chunked_attention": StaticSlidingWindowLayer,
-    "indexed_attention": StaticIndexedLayer,
+    "indexed_attention": StaticCompressedLayer,
+    "compressed_sparse_attention": StaticSlidingWindowCompressedLayer,
+    "heavily_compressed_attention": StaticSlidingWindowCompressedLayer,
     # LinearAttention layers are considered both static and dynamic (they are static, but are used as-is for any cache type)
     "conv": LinearAttentionLayer,
     "linear_attention": LinearAttentionLayer,
     # Hybrid layers carry both a linear-attention state and a dynamic-attention state.
     "hybrid": LinearAttentionAndStaticFullAttentionLayer,
     "hybrid_sliding": LinearAttentionAndStaticSlidingWindowAttentionLayer,
-    # Note: we want `moe` and `mlp` layers to be LinearAttentionLayer, so that we can correctly grab sequence length etc from
-    # attention layers. Since they will stay empty (they don't need any cache), we don't want them to collide for mask creation etc
-    # TODO: maybe use a dummy layer in those cases, or a dictionary {idx: Layer} for self.layers, so that we can skipthe indices
-    # we don't need
-    "moe": LinearAttentionLayer,
-    "mlp": LinearAttentionLayer,
+    # Dummy layer type for shared KV layers, or layers with legacy name such as "moe" or "mlp" without attention
+    "dummy": DummyLayer,
 }
+# All caches that use some sort of compression or indexing
+ALL_COMPRESSED_CACHES = {"indexed_attention", "compressed_sparse_attention", "heavily_compressed_attention"}
 
 
 class Cache:
@@ -1309,13 +1719,10 @@ class Cache:
     the Cache of each layer.
 
     Args:
-        layers (`Optional`, *optional*):
-            A list of pre-created `CacheLayerMixin` or `LinearAttentionCacheLayerMixin`. If omitted (`None`), then `layer_class_to_replicate`
-            will be used.
-        layer_class_to_replicate (`type[CacheLayerMixin | LinearAttentionCacheLayerMixin]`, *optional*):
-            Only used if `layers` is omitted (`None`), in which case it will be used as the base class for each layer,
-            and the layers will be added lazily as soon as `update` is called with a `layer_idx` greater than the current
-            list of layers.
+        layers (`list[CacheLayerMixin | LinearAttentionCacheLayerMixin | DummyLayer]`, *optional*):
+            A list of pre-created `CacheLayerMixin` or `LinearAttentionCacheLayerMixin`.
+        layer_class_to_replicate (`type[CacheLayerMixin | LinearAttentionCacheLayerMixin] | None`, *optional*):
+            Deprecated - should not be used.
         offloading (`bool`, *optional*, defaults to `False`):
             Whether to perform offloading of the layers to `cpu`, to save GPU memory.
         offload_only_non_sliding (`bool`, *optional*, defaults to `True`):
@@ -1323,9 +1730,10 @@ class Cache:
             usually the sliding layers are small in size, so there is no need to offload them, and skipping it is faster).
     """
 
+    @deprecate_kwarg("layer_class_to_replicate", version="5.32.0")
     def __init__(
         self,
-        layers: list[CacheLayerMixin | LinearAttentionCacheLayerMixin] | None = None,
+        layers: list[CacheLayerMixin | LinearAttentionCacheLayerMixin | DummyLayer] | None = None,
         layer_class_to_replicate: type[CacheLayerMixin | LinearAttentionCacheLayerMixin] | None = None,
         offloading: bool = False,
         offload_only_non_sliding: bool = True,
@@ -1367,9 +1775,12 @@ class Cache:
         # Whether each layer is offloaded, hence worth prefetching: linear-attention layers never go through the
         # offloading `update` path, and sliding layers are skipped when `only_non_sliding` (kept resident).
         is_offloaded = [
-            not is_linear and not (only_non_sliding and is_sliding)
-            for is_linear, is_sliding in zip(self.is_linear, self.is_sliding)
+            not (is_dummy or is_linear or (is_sliding and only_non_sliding))
+            for is_linear, is_sliding, is_dummy in zip(self.is_linear, self.is_sliding, self.is_dummy)
         ]
+        if not any(is_offloaded):
+            return
+
         try:
             # Try to find the next offloaded layer, starting at `layer_idx`
             layer_idx = layer_idx + is_offloaded[layer_idx:].index(True)
@@ -1387,7 +1798,11 @@ class Cache:
         non-sliding layer. Note that we do it on the default stream, so that we ensure all earlier
         computation in the layer's `update` methods are finished.
         """
-        if not (only_non_sliding and self.is_sliding[layer_idx]):
+        is_offloaded = [
+            not (is_dummy or is_linear or (is_sliding and only_non_sliding))
+            for is_linear, is_sliding, is_dummy in zip(self.is_linear, self.is_sliding, self.is_dummy)
+        ]
+        if is_offloaded[layer_idx]:
             self.layers[layer_idx].offload()
 
     def update(
@@ -1427,6 +1842,45 @@ class Cache:
 
         return keys, values
 
+    def get_compression_tail(self, layer_idx: int, name: str = "indexer") -> torch.Tensor | None:
+        """Returns the compression tail for the given layer and stream, or None if not allocated."""
+        layer = self.layers[layer_idx]
+        if not isinstance(layer, (DynamicCompressedLayer, StaticCompressedLayer)):
+            raise ValueError(f"Cannot get compression tail for non-compressed layer {layer_idx}.")
+        return layer.compression_tails.get(name)
+
+    def update_compressed_states(
+        self,
+        states: torch.Tensor,
+        layer_idx: int,
+        attention_mask: torch.Tensor,
+        query_length: int,
+        group_size: int = 1,
+        name: str = "indexer",
+        tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Updates the compressed states and optional tail for the given layer and stream."""
+        layer = self.layers[layer_idx]
+        if not isinstance(layer, (DynamicCompressedLayer, StaticCompressedLayer)):
+            raise ValueError(f"Cannot update compressed states for non-compressed layer {layer_idx}.")
+        return layer.update_compressed_states(states, attention_mask, query_length, group_size, name, tail, groups)
+
+    def get_conv_state(self, layer_idx: int, state_idx: int = 0) -> torch.Tensor | None:
+        """Returns the conv state `state_idx` for the layer `layer_idx`, or None if the layer is not initialized.
+        Raises if the layer is not a linear attention layer."""
+        layer = self.layers[layer_idx]
+        if not isinstance(layer, LinearAttentionCacheLayerMixin):
+            raise ValueError(
+                f"Cannot get conv state for non linear attention layer {layer_idx} of type {type(layer).__name__}."
+            )
+        # After __init__ and before the first update, the conv_state is None, so this branch is redundant. But after a
+        # reset, the conv_state is still a tensor, only zeroed. To have consistent behavior where returning None means
+        # there is no previous state, we need this branch.
+        if layer.has_previous_state[state_idx]:
+            return layer.conv_states[state_idx]
+        return None
+
     def update_conv_state(
         self, conv_states: torch.Tensor, layer_idx: int, state_idx: int = 0, **kwargs
     ) -> torch.Tensor:
@@ -1449,6 +1903,19 @@ class Cache:
         conv_states = self.layers[layer_idx].update_conv_state(conv_states, state_idx, **kwargs)
         return conv_states
 
+    def get_recurrent_state(self, layer_idx: int, state_idx: int = 0) -> torch.Tensor | None:
+        """Returns the recurrent state `state_idx` for the layer `layer_idx`, or None if the layer is not initialized.
+        Raises an error if the layer is not a linear attention layer."""
+        layer = self.layers[layer_idx]
+        if not isinstance(layer, LinearAttentionCacheLayerMixin):
+            raise ValueError(
+                f"Cannot get recurrent state for non linear attention layer {layer_idx} of type {type(layer).__name__}."
+            )
+        # Same as in `get_conv_state`: this is needed so that returning None means there is no previous state.
+        if layer.has_previous_state[state_idx]:
+            return layer.recurrent_states[state_idx]
+        return None
+
     def update_recurrent_state(
         self, recurrent_states: torch.Tensor, layer_idx: int, state_idx: int = 0, **kwargs
     ) -> torch.Tensor:
@@ -1470,27 +1937,6 @@ class Cache:
             raise ValueError("Cannot call `update_conv_state` on a non-LinearAttention layer!")
         recurrent_states = self.layers[layer_idx].update_recurrent_state(recurrent_states, state_idx, **kwargs)
         return recurrent_states
-
-    def update_indexer(self, indexer_key_states: torch.Tensor, layer_idx: int) -> torch.Tensor:
-        """
-        Updates the indexer key cache for layer `layer_idx`.
-
-        Parameters:
-            indexer_key_states (`torch.Tensor`):
-                The new indexer key states to cache, shape `[batch_size, seq_len, index_head_dim]`.
-            layer_idx (`int`):
-                The index of the layer to cache the states for.
-
-        Return:
-            `torch.Tensor`: The updated indexer key states (full cache).
-        """
-        if not hasattr(self.layers[layer_idx], "update_indexer"):
-            raise ValueError(
-                f"Cannot call `update_indexer` on layer {layer_idx} which is a "
-                f"{type(self.layers[layer_idx]).__name__}; it has no indexer key cache "
-                f"(expected a `DynamicIndexedLayer` or `StaticIndexedLayer`)."
-            )
-        return self.layers[layer_idx].update_indexer(indexer_key_states)
 
     def early_initialization(
         self,
@@ -1533,24 +1979,6 @@ class Cache:
         """Returns the sequence length of the cache for the given layer."""
         if layer_idx >= len(self.layers):
             return 0
-
-        # For alternating attention/linear attention  caches, `get_seq_length` needs to use attention layer idx when called with default layer_idx
-        if not isinstance(self.layers[layer_idx], CacheLayerMixin):
-            # If this is called with non-default arg, raise
-            if layer_idx != 0:
-                raise ValueError(
-                    f"You called `get_seq_length` on layer index {layer_idx}, but this layer is a LinearAttention layer, which "
-                    "does not track sequence length."
-                )
-            try:
-                # Use the first attention layer
-                layer_idx = next(idx for idx in range(len(self)) if isinstance(self.layers[idx], CacheLayerMixin))
-            except StopIteration:
-                raise ValueError(
-                    "`get_seq_length` can only be called on Attention layers, and the current Cache seem to only contain "
-                    "LinearAttention layers."
-                )
-
         return self.layers[layer_idx].get_seq_length()
 
     def get_max_length(self, layer_idx: int | None = None) -> int:
@@ -1589,8 +2017,8 @@ class Cache:
                 )
         elif not isinstance(self.layers[layer_idx], LinearAttentionCacheLayerMixin):
             raise ValueError(
-                f"You called `has_previous_state` on layer index {layer_idx}, but this layer is an Attention layer, which "
-                "does not support calling it."
+                f"You called `has_previous_state` on layer index {layer_idx}, but this layer is an {type(self.layers[layer_idx]).__name__} "
+                "layer, which does not support calling it."
             )
 
         # We may have several conv/recurrent states in the same layers. In this case, if `state_idx` is not provided, check if all
@@ -1615,8 +2043,8 @@ class Cache:
             # If this is called with non-default arg, raise
             if layer_idx != 0:
                 raise ValueError(
-                    f"You called `get_mask_sizes` on layer index {layer_idx}, but this layer is a LinearAttention layer, which "
-                    "does not track sequence length."
+                    f"You called `get_mask_sizes` on layer index {layer_idx}, but this layer is a {type(self.layers[layer_idx]).__name__} "
+                    "layer, which does not track sequence length."
                 )
             try:
                 # Use the first attention layer
@@ -1666,14 +2094,49 @@ class Cache:
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].batch_select_indices(indices)
 
-    def activate_past_recording(self):
+    def activate_past_recording(self, **kwargs):
         """
         Calling this function will activate past state recording, meaning that cache with fixed size such as a linear cache will
         wait for a call to `crop` before restricting the size of its cached states, in order to be able to retrieve previous full states.
         """
         for layer_idx in range(len(self.layers)):
             if hasattr(self.layers[layer_idx], "activate_past_recording"):
-                self.layers[layer_idx].activate_past_recording()
+                self.layers[layer_idx].activate_past_recording(**kwargs)
+
+    def is_recording_past(self, layer_idx: int) -> bool:
+        """Returns a boolean indicating if the layer at index `layer_idx` is recording past states. If the layer cannot
+        record past states and is missing the `record_past` attribute, this returns False."""
+        return getattr(self.layers[layer_idx], "record_past", False)
+
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        """Returns the number of intermediate recurrent states to compute for layer `layer_idx`, if it is a linear layer with recurrent
+        states and we are recording the past. If `layer_idx` is `None`, this returns the maximum of all the layers."""
+        if layer_idx is not None:
+            if not self.is_recording_past(layer_idx):
+                return 0
+            return getattr(self.layers[layer_idx], "recurrent_states_to_keep", 0)
+
+        # If the layer_idx is None, return the max accross all layers
+        return max(
+            getattr(self.layers[i], "recurrent_states_to_keep", 0) if self.is_recording_past(i) else 0
+            for i in range(len(self.layers))
+        )
+
+    def increase_count(self, layer_idx: int, state_idx: int):
+        """
+        Since the conv states are sometimes updated in-place without any call to the cache, we need this helper to keep the token
+        count correct.
+        """
+        self.layers[layer_idx].increase_count(state_idx)
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        """
+        Update the `compile_config` by overwriting any arguments that are incompatible with the current Cache object.
+        """
+        for layer in self.layers:
+            if hasattr(layer, "restrict_compile_config"):
+                compile_config = layer.restrict_compile_config(compile_config, warnings)
+        return compile_config
 
     @property
     def batch_size(self) -> int:
@@ -1717,10 +2180,14 @@ class Cache:
         """Return whether the layers of the cache are linear attention (Mamba/SSM) layers. Note that layers containing
         both linear and full attention states will return False by this function"""
         return [
-            isinstance(layer, LinearAttentionCacheLayerMixin)
-            and not isinstance(layer, LinearAttentionAndFullAttentionLayer)
+            isinstance(layer, LinearAttentionCacheLayerMixin) and not isinstance(layer, CacheLayerMixin)
             for layer in self.layers
         ]
+
+    @property
+    def is_dummy(self) -> list[bool]:
+        """Return whether the layers of the cache are dummy layers."""
+        return [isinstance(layer, DummyLayer) for layer in self.layers]
 
 
 def get_layer_types_and_kwargs(config: PreTrainedConfig) -> tuple[list[str], list[dict]]:
@@ -1743,22 +2210,31 @@ def get_layer_types_and_kwargs(config: PreTrainedConfig) -> tuple[list[str], lis
             else:
                 layer_types.append("full_attention")
 
-    # Some models have shared layers thus no cache is needed for them (e.g. Gemma3n)
-    num_kv_shared_layers = getattr(config, "num_kv_shared_layers", None)
-    if num_kv_shared_layers is not None and num_kv_shared_layers > 0:
-        layer_types = layer_types[:-num_kv_shared_layers]
+    # Some models implement KV cache sharing between layers (e.g. Gemma4): for layers that consume other layers' KV
+    # cache, we replace their layer type with a "dummy" layer that will never store any cache
+    kv_sharing_modes = getattr(config, "kv_sharing_modes", None)
+    if kv_sharing_modes is not None:
+        layer_types = [
+            "dummy" if mode == "reuse" else layer_type for layer_type, mode in zip(layer_types, kv_sharing_modes)
+        ]
+
+    # Some models may have "moe" or "mlp" as layer_type, for layer that do not need any attention - replace them with "dummy"
+    layer_types = ["dummy" if layer_type in ("moe", "mlp") else layer_type for layer_type in layer_types]
 
     # Prepare additional kwargs that may be needed to __init__ each cache layer
     per_layer_kwargs = []
     for layer_type, layer_config in zip(layer_types, layer_configs):
         layer_kwargs = {}
-        if layer_type in ("sliding_attention", "hybrid_sliding", "reference_sliding_attention"):
+        if layer_type in (
+            "sliding_attention",
+            "hybrid_sliding",
+            "reference_sliding_attention",
+            "compressed_sparse_attention",
+            "heavily_compressed_attention",
+        ):
             layer_kwargs["sliding_window"] = layer_config.sliding_window
         elif layer_type == "chunked_attention":
             layer_kwargs["sliding_window"] = layer_config.attention_chunk_size
-        # In this case, we need to pass the config as well to properly __init__ the layer classes
-        elif layer_type in ("heavily_compressed_attention", "compressed_sparse_attention"):
-            layer_kwargs["config"] = layer_config
         # We may need more than 1 conv/recurrent state
         if layer_type in ("conv", "linear_attention", "hybrid", "hybrid_sliding"):
             layer_kwargs["number_of_states"] = getattr(layer_config, "number_of_conv_states", 1)
@@ -1804,9 +2280,9 @@ class DynamicCache(Cache):
     >>> inputs = tokenizer(text="My name is Qwen2", return_tensors="pt")
 
     >>> # Prepare a cache class and pass it to model's forward
-    >>> past_key_values = DynamicCache(config=model.config)
-    >>> outputs = model(**inputs, past_key_values=past_key_values, use_cache=True)
-    >>> outputs.past_key_values # access cache filled with key/values from generation
+    >>> cache = DynamicCache(config=model.config)
+    >>> outputs = model(**inputs, cache=cache, use_cache=True)
+    >>> outputs.cache # access cache filled with key/values from generation
     ```
     """
 
@@ -1840,15 +2316,22 @@ class DynamicCache(Cache):
                 if config is None:
                     # If there is a sliding window tensor, use it to initialize the layer
                     if sliding_window_tensor is not None:
-                        layers.append(DynamicSlidingWindowLayer(sliding_window=sliding_window_tensor.item()))
+                        # DataParallel gathers one sliding window per replica and cat them - it's the same value so take the 1st one
+                        layers.append(DynamicSlidingWindowLayer(sliding_window=sliding_window_tensor[0].item()))
                     else:
                         layers.append(DynamicLayer())
-                # Update the layer with the data if any
+                # Update the layer with the data if any. Without a config, layers without data (uninitialized layers
+                # or KV-sharing consumers) are kept as empty `DynamicLayer`
                 if key_states is not None and value_states is not None:
                     _, _ = layers[layer_idx].update(key_states, value_states)
 
         # If neither of config nor ddp_data was passed, then simply lazy init a full cache of DynamicLayer
         if len(layers) == 0:
+            # TODO: raise here after deprecation cycle
+            logger.warning(
+                "Initialiazing a `DynamicCache` without `config` nor `ddp_cache_data` is deprecated and will raise an error "
+                "starting from v5.32.0. Please use `DynamicCache(config=config)` to avoid ambiguous layer construction."
+            )
             super().__init__(
                 layer_class_to_replicate=DynamicLayer,
                 offloading=offloading,
@@ -1894,9 +2377,9 @@ class StaticCache(Cache):
     >>> # Prepare a cache class and pass it to model's forward
     >>> # Leave empty space for 10 new tokens, which can be used when calling forward iteratively 10 times to generate
     >>> max_generated_length = inputs.input_ids.shape[1] + 10
-    >>> past_key_values = StaticCache(config=model.config, max_cache_len=max_generated_length)
-    >>> outputs = model(**inputs, past_key_values=past_key_values, use_cache=True)
-    >>> outputs.past_key_values # access cache filled with key/values from generation
+    >>> cache = StaticCache(config=model.config, max_cache_len=max_generated_length)
+    >>> outputs = model(**inputs, cache=cache, use_cache=True)
+    >>> outputs.cache # access cache filled with key/values from generation
     StaticCache()
     ```
     """
@@ -1935,7 +2418,7 @@ class QuantizedCache(Cache):
 
     Args:
         backend (`str`):
-            The quantization backend to use. One of `("quanto", "hqq").
+            The quantization backend to use. One of `("quanto", "hqq", "fp8")`.
         config (`PreTrainedConfig`):
             The config of the model for which this Cache will be used.
         nbits (`int`, *optional*, defaults to 4):
@@ -1947,25 +2430,51 @@ class QuantizedCache(Cache):
         q_group_size (`int`, *optional*, defaults to 64):
             Quantization is done per-channel according to a set `q_group_size` for both keys and values.
         residual_length (`int`, *optional*, defaults to 128):
-            Maximum capacity for the original precision cache
+            Maximum capacity for the original precision cache.
+
+    The last five arguments configure the group-wise integer backends. The `fp8` backend quantizes per-tensor and
+    rejects them.
     """
 
     def __init__(
         self,
         backend: str,
         config: PreTrainedConfig,
-        nbits: int = 4,
-        axis_key: int = 0,
-        axis_value: int = 0,
-        q_group_size: int = 64,
-        residual_length: int = 128,
+        nbits: int | None = None,
+        axis_key: int | None = None,
+        axis_value: int | None = None,
+        q_group_size: int | None = None,
+        residual_length: int | None = None,
     ):
+        group_wise_kwargs = {
+            "nbits": nbits,
+            "axis_key": axis_key,
+            "axis_value": axis_value,
+            "q_group_size": q_group_size,
+            "residual_length": residual_length,
+        }
         if backend == "quanto":
             layer_class = QuantoQuantizedLayer
         elif backend == "hqq":
             layer_class = HQQQuantizedLayer
+        elif backend == "fp8":
+            layer_class = Fp8QuantizedLayer
         else:
             raise ValueError(f"Unknown quantization backend `{backend}`")
+
+        # A backend either takes all of the group-wise options or none of them. A future group-wise fp8 variant
+        # would need this to be per-backend instead.
+        if backend == "fp8":
+            unsupported = [name for name, value in group_wise_kwargs.items() if value is not None]
+            if len(unsupported) > 0:
+                raise ValueError(
+                    f"The `fp8` backend quantizes per-tensor and does not support {unsupported}. Use the `quanto` or "
+                    "`hqq` backend to quantize group-wise."
+                )
+            layer_kwargs = {}
+        else:
+            # The unset ones are left out, so that the layer's own defaults apply
+            layer_kwargs = {name: value for name, value in group_wise_kwargs.items() if value is not None}
 
         config = config.get_text_config(decoder=True)
         layer_types, _ = get_layer_types_and_kwargs(config)
@@ -1975,10 +2484,7 @@ class QuantizedCache(Cache):
                 "`QuantizedCache` is only supported for models with only full attention layers. We found the following invalid layer "
                 f"types: {invalid_layer_types}"
             )
-        layers = [
-            layer_class(nbits, axis_key, axis_value, q_group_size, residual_length)
-            for _ in range(config.num_hidden_layers)
-        ]
+        layers = [layer_class(**layer_kwargs) for _ in range(config.num_hidden_layers)]
         super().__init__(layers=layers)
 
 
@@ -2008,9 +2514,9 @@ class EncoderDecoderCache(Cache):
     >>> # Prepare cache classes for encoder and decoder and pass it to model's forward
     >>> self_attention_cache = DynamicCache(config=self.config)
     >>> cross_attention_cache = DynamicCache(config=self.config)
-    >>> past_key_values = EncoderDecoderCache(self_attention_cache, cross_attention_cache)
-    >>> outputs = model(**inputs, past_key_values=past_key_values, use_cache=True)
-    >>> outputs.past_key_values # access cache filled with key/values from generation
+    >>> cache = EncoderDecoderCache(self_attention_cache, cross_attention_cache)
+    >>> outputs = model(**inputs, cache=cache, use_cache=True)
+    >>> outputs.cache # access cache filled with key/values from generation
     EncoderDecoderCache()
     ```
     """
@@ -2058,7 +2564,7 @@ class EncoderDecoderCache(Cache):
 
     def __len__(self):
         """
-        Support for backwards-compatible `past_key_values` length, e.g. `len(past_key_values)`. This value corresponds
+        Support for backwards-compatible `cache` length, e.g. `len(cache)`. This value corresponds
         to the number of layers in the model.
         """
         return len(self.self_attention_cache)
@@ -2096,7 +2602,6 @@ class EncoderDecoderCache(Cache):
         """
         Remove `tokens_to_remove` tokens from the current cache layer.
         """
-        self.check_dynamic_cache(self.crop.__name__)
         self.self_attention_cache.crop(tokens_to_remove)
 
     def batch_repeat_interleave(self, repeats: int):
@@ -2119,6 +2624,14 @@ class EncoderDecoderCache(Cache):
         return self.self_attention_cache.is_sliding
 
     @property
+    def is_linear(self):
+        return self.self_attention_cache.is_linear
+
+    @property
+    def is_dummy(self):
+        return self.self_attention_cache.is_dummy
+
+    @property
     def is_compileable(self) -> bool:
         return self.self_attention_cache.is_compileable
 
@@ -2126,8 +2639,14 @@ class EncoderDecoderCache(Cache):
     def is_croppable(self) -> bool:
         return self.self_attention_cache.is_croppable
 
-    def activate_past_recording(self):
-        self.self_attention_cache.activate_past_recording()
+    def activate_past_recording(self, **kwargs):
+        self.self_attention_cache.activate_past_recording(**kwargs)
+
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        return self.self_attention_cache.get_recurrent_states_to_keep(layer_idx)
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        return self.self_attention_cache.restrict_compile_config(compile_config, warnings)
 
 
 # Deprecated alias: SlidingWindowCache was removed in transformers v5. StaticCache is the replacement.
@@ -2164,3 +2683,19 @@ class DFlashCache(DynamicCache):
         # all the kv length is shifted by the previous number of accepted tokens, that will be added to k/v inside the Attention
         kv_length, kv_offset = super().get_mask_sizes(query_length, layer_idx)
         return kv_length + self._previous_number_of_accepted_tokens, kv_offset
+
+
+class KVSharingDict(UserDict[str, tuple[torch.Tensor, ...]]):
+    """
+    A lightweight dict-like container used to share the KV cache between layers. Maps key -> tuple of cache tensors.
+    Inherits from UserDict so it won't trip isinstance(..., dict) and thus it won't be altered by torch's FSDP2 helpers,
+    which would be an issue. It also has a .to() method so that accelerate's `send_to_device` can move it from device to
+    device. Because the device map usually maps contiguous layers to the same device, the .to() method is in-place: this
+    means that once we enter a new layer group on a new device, the shared KV states don't need to be moved again.
+    """
+
+    def to(self, device: torch.device, non_blocking: bool = False) -> KVSharingDict:
+        keys = list(self.keys())
+        for key in keys:
+            self[key] = tuple(v.to(device, non_blocking=non_blocking) for v in self[key])
+        return self

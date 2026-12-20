@@ -7,6 +7,7 @@ from ..generation import GenerationConfig
 from ..utils import (
     add_end_docstrings,
     is_torch_available,
+    logging,
     requires_backends,
 )
 from .base import ArgumentHandler, Dataset, Pipeline, PipelineException, build_pipeline_init_args
@@ -19,6 +20,9 @@ if is_torch_available():
         MODEL_FOR_SEQ_TO_SEQ_CAUSAL_LM_MAPPING_NAMES,
         MODEL_FOR_TABLE_QUESTION_ANSWERING_MAPPING_NAMES,
     )
+
+
+logger = logging.get_logger(__name__)
 
 
 class TableQuestionAnsweringArgumentHandler(ArgumentHandler):
@@ -134,6 +138,15 @@ class TableQuestionAnsweringPipeline(Pipeline):
             self.model.config, "num_aggregation_labels", None
         )
         self.type = "tapas" if hasattr(self.model.config, "aggregation_labels") else None
+
+    def get_iterator(
+        self, inputs, num_workers: int, batch_size: int, preprocess_params, forward_params, postprocess_params
+    ):
+        if batch_size > 1:
+            logger.warning_once(
+                "The table-question-answering pipeline processes one table at a time, so `batch_size` is ignored."
+            )
+        return super().get_iterator(inputs, num_workers, 1, preprocess_params, forward_params, postprocess_params)
 
     def batch_inference(self, **inputs):
         return self.model(**inputs)

@@ -16,7 +16,8 @@ from abc import ABC, abstractmethod
 from collections import deque
 
 from .cache import PagedAttentionCache
-from .requests import FutureRequestState, RequestState, RequestStatus, logger
+from .requests import FutureRequestState, RequestState, RequestStatus, ScheduledBatch
+from .utils import logger
 
 
 class Scheduler(ABC):
@@ -54,21 +55,17 @@ class Scheduler(ABC):
         # Active requests that failed cache allocation in the last scheduled batch w/ the length that was denied
         self.starved_requests: list[tuple[RequestState, int]] = []
 
-    def add_waiting_request(self, state: RequestState):
+    def add_waiting_request(self, state: RequestState) -> None:
         """Adds a request to the waiting list."""
         self.waiting_requests[state.request_id] = state
         self.waiting_requests_order.append(state.request_id)
 
     @abstractmethod
-    def schedule_batch(
-        self, token_budget: int, cache_budget: int
-    ) -> tuple[list[FutureRequestState] | None, bool, int, int]:
+    def schedule_batch(self, token_budget: int, cache_budget: int) -> ScheduledBatch | None:
         """Schedules requests for the next batch based on available token and cache budgets. This method selects which
         requests should be processed in the current batch, considering the budgets and the scheduler's prioritization
         rules. The token_budget is the maximum number of tokens that can be processed in a batch, and the cache_budget
-        is the maximum number of KV cache entries that can be read in a batch.
-        Returns the list of scheduled requests in their "FutureRequestState" form, a boolean indicating if the decode
-        fast path can be used, the total number of query tokens and the maximum number of kv tokens read."""
+        is the maximum number of KV cache entries that can be read in a batch. Returns a ScheduledBatch object."""
 
     def has_pending_requests(self) -> bool:
         """Checks if there are requests ready to be processed."""
@@ -102,6 +99,8 @@ class Scheduler(ABC):
                 # Invariant: a request is never in both queues; state_a or state_w picks the one it was in
                 state = state_a or state_w
                 if state is not None:
+                    # In async mode the request can still be in the in-flight batch: FINISHED makes its update skip it
+                    state.status = RequestStatus.FINISHED
                     cancelled_states.append(state)
                 if request_id in self.waiting_requests_order:
                     self.waiting_requests_order.remove(request_id)
@@ -120,6 +119,7 @@ class Scheduler(ABC):
         pending, this is where we look for a prefix match and split the request if found."""
         # If prefix sharing is enabled, we look for a prefix match and split the request if found
         if self.cache.use_prefix_sharing and state.status == RequestStatus.PENDING and not state.is_cpu_offloaded:
+            state._hash_root = self.cache.hash_root
             prefill_length = self.cache.search_prefix_match(state.request_id, state.remaining_prefill_tokens)
             if prefill_length > 0:
                 self.active_requests[state.request_id] = state
@@ -196,10 +196,10 @@ class Scheduler(ABC):
     def _process_candidates(
         self,
         candidates: list[RequestState],
-        token_budget: int,
-        cache_budget: int,
+        initial_token_budget: int,
+        initial_cache_budget: int,
         request_ids_to_remove_from_waiting: set[str],
-    ) -> tuple[list[FutureRequestState], bool, bool, int, int]:
+    ) -> tuple[ScheduledBatch, bool]:
         """Schedules candidate requests for the current batch.
 
         This method contains the common logic shared by all schedulers: it checks token and cache budgets, allocates
@@ -207,11 +207,13 @@ class Scheduler(ABC):
         waiting queue.
         """
         scheduled_requests = []
-        one_allocation_failed = False
-        self.starved_requests = []
-        decode_fast_path = self.cache.max_blocks_per_request > 0  # zeroed at resolution when the path is unavailable
-        original_token_budget, original_cache_budget = token_budget, cache_budget
+        token_budget = initial_token_budget
+        cache_budget = initial_cache_budget
         request_budget = self.max_requests_per_batch
+        use_block_table = self.cache.max_blocks_per_request > 0  # zeroed when the block table is unavailable
+        one_allocation_failed = False
+
+        self.starved_requests = []
 
         # Check safety margin
         in_safety_margin = self._try_to_meet_safety_margin()
@@ -226,15 +228,15 @@ class Scheduler(ABC):
             # Account for token budget
             request_len = min(len(request_tokens), token_budget)
 
-            # This block checks cache budget: decode batches have infinite budget, but varlen batches don't, because KV
-            # cache is read through a fixed-sized index tensor. We keep track of the current budget in case the batch
-            # goes from decode to varlen
-            is_decode_eligible = request_len == 1 and state.position_offset < self.cache.max_decode_fast_path_length
+            # This block checks cache budget: batches using the block table have infinite budget, but others don't,
+            # because KV cache is read through a fixed-sized index tensor. We keep track of the current budget in case
+            # the batch stops using the block table
+            can_use_block_table = request_len == 1 and state.position_offset < self.cache.max_block_table_length
             read_cache_needed = state.current_len()
             if self.cache.read_cache_limit is not None:
                 read_cache_needed = min(read_cache_needed, self.cache.read_cache_limit)
-            # A request that would change the batch from decode to varlen is rejected if the cache budget is too low
-            if not (decode_fast_path and is_decode_eligible) and cache_budget < read_cache_needed:
+            # A request that would stop the batch from using the block table is rejected if the cache budget is too low
+            if not (use_block_table and can_use_block_table) and cache_budget < read_cache_needed:
                 continue
 
             # Final check before we schedule the request: can the cache handle it, or is the request starved?
@@ -250,8 +252,8 @@ class Scheduler(ABC):
             self._schedule_request(state, request_tokens, token_budget, request_ids_to_remove_from_waiting)
             request_len = len(state.tokens_to_process)  # it may change after scheduling
 
-            # The decode fast path is only used if the request is a single token and its length is less than the max blocks per request
-            decode_fast_path &= request_len == 1 and state.position_offset < self.cache.max_decode_fast_path_length
+            # For now, only decode batches use the block table: every request has a single token and fits in it
+            use_block_table &= request_len == 1 and state.position_offset < self.cache.max_block_table_length
 
             # Update the token and cache budgets
             token_budget -= request_len
@@ -272,12 +274,16 @@ class Scheduler(ABC):
                 request_ids_to_remove_from_waiting.add(req_id)
 
             # Early exit of the loop if we have no budget left
-            if token_budget == 0 or (cache_budget <= 0 and not decode_fast_path) or request_budget <= 0:
+            if token_budget == 0 or (cache_budget <= 0 and not use_block_table) or request_budget <= 0:
                 break
 
-        num_q_tokens = original_token_budget - token_budget
-        max_kv_read = original_cache_budget - cache_budget
-        return scheduled_requests, one_allocation_failed, decode_fast_path, num_q_tokens, max_kv_read
+        scheduled_batch = ScheduledBatch(
+            requests=scheduled_requests,
+            use_block_table=use_block_table,
+            num_q_tokens=initial_token_budget - token_budget,
+            max_kv_read=initial_cache_budget - cache_budget,
+        )
+        return scheduled_batch, one_allocation_failed
 
     def _get_waiting_candidates(self) -> list[RequestState]:
         """Returns waiting requests in priority order. Since CPU-offloaded requests are cheaper to restore than fresh
@@ -314,9 +320,7 @@ class FIFOScheduler(Scheduler):
             safety_margin = 0.15
         super().__init__(cache, safety_margin, max_requests_per_batch)
 
-    def schedule_batch(
-        self, token_budget: int, cache_budget: int
-    ) -> tuple[list[FutureRequestState] | None, bool, int, int]:
+    def schedule_batch(self, token_budget: int, cache_budget: int) -> ScheduledBatch | None:
         priority_states: list[RequestState] = []
         second_priority_states: list[RequestState] = []
 
@@ -332,23 +336,20 @@ class FIFOScheduler(Scheduler):
 
         candidates = priority_states + second_priority_states
         request_ids_to_remove_from_waiting = set()
-        scheduled_requests, one_allocation_failed, decode_fast_path, num_q_tokens, max_kv_read = (
-            self._process_candidates(
-                candidates,
-                token_budget,
-                cache_budget,
-                request_ids_to_remove_from_waiting,
-            )
+        scheduled_batch, one_allocation_failed = self._process_candidates(
+            candidates,
+            token_budget,
+            cache_budget,
+            request_ids_to_remove_from_waiting,
         )
 
         # We remove waiting requests before checking requests were scheduled, because there might have been prefill matches
         self._cleanup_waiting_queue(request_ids_to_remove_from_waiting)
 
         # If no requests were scheduled and the cache is full, we signal it by returning None
-        if not scheduled_requests and one_allocation_failed:
-            return None, decode_fast_path, 0, 0
-
-        return scheduled_requests, decode_fast_path, num_q_tokens, max_kv_read
+        if scheduled_batch.is_empty and one_allocation_failed:
+            return None
+        return scheduled_batch
 
 
 # FIXME: prioritize adding from waiting reqs before scheduling `RequestStatus.DECODING` when cache space allows it
@@ -364,9 +365,7 @@ class PrefillFirstScheduler(Scheduler):
             safety_margin = 0.0
         super().__init__(cache, safety_margin, max_requests_per_batch)
 
-    def schedule_batch(
-        self, token_budget: int, cache_budget: int
-    ) -> tuple[list[FutureRequestState] | None, bool, int, int]:
+    def schedule_batch(self, token_budget: int, cache_budget: int) -> ScheduledBatch | None:
         priority_states: list[RequestState] = []
         second_priority_states: list[RequestState] = []
 
@@ -383,23 +382,21 @@ class PrefillFirstScheduler(Scheduler):
 
         candidates = priority_states + second_priority_states
         request_ids_to_remove_from_waiting = set()
-        scheduled_requests, one_allocation_failed, decode_fast_path, num_q_tokens, max_kv_read = (
-            self._process_candidates(
-                candidates,
-                token_budget,
-                cache_budget,
-                request_ids_to_remove_from_waiting,
-            )
+        scheduled_batch, one_allocation_failed = self._process_candidates(
+            candidates,
+            token_budget,
+            cache_budget,
+            request_ids_to_remove_from_waiting,
         )
 
         # We remove waiting requests before checking requests were scheduled, because there might have been prefill matches
         self._cleanup_waiting_queue(request_ids_to_remove_from_waiting)
 
         # If no requests were scheduled and the cache is full, we signal it by returning None
-        if not scheduled_requests and one_allocation_failed:
-            return None, decode_fast_path, 0, 0
+        if scheduled_batch.is_empty and one_allocation_failed:
+            return None
 
-        return scheduled_requests, decode_fast_path, num_q_tokens, max_kv_read
+        return scheduled_batch
 
 
 SCHEDULER_MAPPING = {

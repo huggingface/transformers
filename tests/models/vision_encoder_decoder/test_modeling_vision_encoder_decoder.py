@@ -37,7 +37,7 @@ from transformers.utils import (
     is_vision_available,
 )
 
-from ...test_modeling_common import floats_tensor, ids_tensor, random_attention_mask
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ..bart.test_modeling_bart import BartModelTester
 from ..bert.test_modeling_bert import BertModelTester
 from ..deit.test_modeling_deit import DeiTModelTester
@@ -359,7 +359,7 @@ class EncoderDecoderMixin:
         model = VisionEncoderDecoderModel(encoder=encoder_model, decoder=decoder_model)
         model.to(torch_device)
         model.train()
-        model.gradient_checkpointing_enable()
+        model.activation_checkpointing_enable()
         model.config.decoder_start_token_id = 0
         model.config.pad_token_id = 0
 
