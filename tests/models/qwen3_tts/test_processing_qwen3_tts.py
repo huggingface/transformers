@@ -468,6 +468,15 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             processor.save_audio(waveforms, paths)
             self.assertTrue(all(os.path.isfile(path) for path in paths))
 
+    def test_decode_without_frames(self):
+        processor = self.get_processor()
+        # what `generate` returns when it stops before the first frame
+        empty = processor.decode(torch.zeros(2, 0, NUM_CODE_GROUPS, dtype=torch.long), torch.zeros(2, 0))
+        self.assertEqual([len(waveform) for waveform in empty], [0, 0])
+        self.assertEqual(len(processor.decode(torch.zeros(0, NUM_CODE_GROUPS, dtype=torch.long))), 0)
+        codes = torch.randint(0, 8, (2, 3, NUM_CODE_GROUPS))
+        self.assertEqual(len(processor.decode(codes, torch.tensor([[1, 1, 1], [0, 0, 0]]))[1]), 0)
+
     def test_save_load_keeps_prompt_settings_and_audio_tokenizer_reference(self):
         processor = self.get_processor()
         with tempfile.TemporaryDirectory() as directory:

@@ -527,6 +527,11 @@ class Qwen3TTSProcessor(ProcessorMixin):
         if audio_codes_mask is None:
             audio_codes_mask = torch.ones(audio_codes.shape[:2], dtype=torch.long)
 
+        if audio_codes.shape[1] == 0:
+            # nothing was generated, and the codec's convolutions need at least one frame
+            waveforms = [torch.zeros(0) for _ in range(audio_codes.shape[0])]
+            return waveforms[0] if is_single else waveforms
+
         decoder_config = audio_tokenizer.config.decoder_config
         samples_per_frame = math.prod(decoder_config.upsample_rates) * math.prod(decoder_config.upsampling_ratios)
         waveforms = []

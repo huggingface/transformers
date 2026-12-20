@@ -607,6 +607,22 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
         self.assertIsInstance(as_list, list)
         torch.testing.assert_close(as_list[0], stopped.audio_codes[0, :first_end])
 
+    def test_generation_without_any_frame(self):
+        model = self.get_model()
+        inputs = self.generate_inputs()
+        with torch.no_grad():
+            # the only generated token has no frame: a frame's other codebooks come with the next step
+            output = model.generate(**inputs, max_new_tokens=1)
+            as_list = model.generate(**inputs, max_new_tokens=1, return_dict_in_generate=False)
+            # the end-of-audio token as the first generated token
+            first_token = int(model.generate(**inputs).sequences[0, inputs["input_ids"].shape[1]])
+            single = {key: value[:1] for key, value in inputs.items()}
+            stopped = model.generate(**single, eos_token_id=first_token, pad_token_id=first_token)
+        self.assertEqual(tuple(output.audio_codes.shape), (2, 0, 2))
+        self.assertEqual(tuple(output.audio_codes_mask.shape), (2, 0))
+        self.assertEqual([tuple(frames.shape) for frames in as_list], [(0, 2), (0, 2)])
+        self.assertEqual(int(stopped.audio_codes_mask.sum()), 0)
+
     def test_code_predictor_sampling_settings(self):
         model = self.get_model()
         model.generation_config.subtalker_top_k = 7

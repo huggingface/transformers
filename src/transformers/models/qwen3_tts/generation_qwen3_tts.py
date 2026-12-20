@@ -312,8 +312,9 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             audio_codes = torch.stack(frames, dim=1)
         else:
             audio_codes = input_ids.new_zeros(batch_size, 0, self.config.num_code_groups)
+        # the frames before the first end-of-audio token, possibly none
         is_end = audio_codes[..., 0] == self.config.codec_eos_token_id
-        num_frames = torch.where(is_end.any(-1), is_end.int().argmax(-1), audio_codes.shape[1])
+        num_frames = (~is_end).long().cumprod(-1).sum(-1)
         audio_codes_mask = (torch.arange(audio_codes.shape[1], device=audio_codes.device) < num_frames[:, None]).long()
         audio_codes = audio_codes * audio_codes_mask[..., None]
         # ============================================
