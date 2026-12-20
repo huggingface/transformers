@@ -94,6 +94,19 @@ class GraniteSwitchModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = GraniteSwitchModel
 
+    # The config defaults are those of a 3B checkpoint. Its multipliers, init range and rope theta are tuned for that
+    # width, and leave this tiny model unable to overfit or to see rope scaling on short inputs.
+    small_config_overrides = {
+        "initializer_range": 0.02,
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": False,
+        "embedding_multiplier": 1.0,
+        "logits_scaling": 1.0,
+        "residual_multiplier": 1.0,
+        "attention_multiplier": 1.0,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+    }
+
     def __init__(self, parent, num_adapters=2, dual_stream=False, lora_rank=8, **kwargs):
         super().__init__(parent=parent, **kwargs)
         self.layer_types = ["full_attention"] * self.num_hidden_layers
