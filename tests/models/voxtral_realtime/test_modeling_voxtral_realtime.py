@@ -43,6 +43,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_datasets_available():
@@ -127,7 +128,7 @@ class VoxtralRealtimeModelTester(ALMModelTester):
 
 
 @require_torch
-class VoxtralRealtimeForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class VoxtralRealtimeForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `VoxtralRealtimeForConditionalGeneration`.
     """

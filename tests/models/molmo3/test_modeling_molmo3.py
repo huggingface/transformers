@@ -36,6 +36,7 @@ from transformers.testing_utils import (
 from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -130,7 +131,7 @@ class Molmo3VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
+class Molmo3ModelTest(VLMModelTest, UnittestCompatMixin):
     """
     Model tester for `Molmo3ForConditionalGeneration`.
     """
