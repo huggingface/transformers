@@ -512,6 +512,16 @@ class LogitsProcessorTest(unittest.TestCase):
         # first batch should keep two tokens, second batch would keep only 1, but due to `min_tokens_to_keep=2` keeps 2.
         self.assertListEqual((filtered_dist != 0.0).to(torch.long).sum(dim=-1).tolist(), [2, 2])
 
+    def test_min_p_keeps_finite_logits_after_softmax_underflow(self):
+        # Both rows have probabilities [1, 0, 0] but different valid tokens.
+        scores = torch.tensor(
+            [[0.0, -120.0, -float("inf")], [0.0, -float("inf"), -120.0]],
+            dtype=torch.float32,
+            device=torch_device,
+        )
+        warper = MinPLogitsWarper(min_p=0.1, min_tokens_to_keep=2)
+        torch.testing.assert_close(warper(None, scores), scores)
+
     def test_typical_dist_warper(self):
         input_ids = None
         vocab_size = 10
