@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import Unigram
 
 from transformers import VideoPrismTokenizer
-from transformers.testing_utils import require_tokenizers
+from transformers.testing_utils import get_tests_dir, require_sentencepiece, require_tokenizers
 
 from ...test_tokenization_common import TokenizerTesterMixin
 
@@ -36,8 +40,10 @@ VIDEO_PRISM_DEMO_TEXT = [PROMPT_TEMPLATE.format(t) for t in TEXT_QUERY_CSV.split
 
 
 @require_tokenizers
+@require_sentencepiece
 class VideoPrismTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
     tokenizer_class = VideoPrismTokenizer
+    sample_vocab = get_tests_dir("fixtures/test_sentencepiece.model")
     from_pretrained_id = "google/videoprism-lvt-base-f16r288"
     from_pretrained_kwargs = {"revision": "refs/pr/2"}
 
@@ -72,3 +78,46 @@ class VideoPrismTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
             dtype=torch.long,
         )
         self.assertTrue(torch.equal(encoded, expected))
+
+    def test_vocab_file_is_loaded(self):
+        import sentencepiece as spm
+
+        tokenizer = self.tokenizer_class(vocab_file=self.sample_vocab)
+        sentencepiece_vocab_size = spm.SentencePieceProcessor(model_file=self.sample_vocab).vocab_size()
+
+        self.assertEqual(tokenizer.vocab_size, sentencepiece_vocab_size + tokenizer._extra_ids)
+
+    def test_vocab_file_missing(self):
+        with self.assertRaisesRegex(OSError, "Could not find the SentencePiece vocabulary file"):
+            self.tokenizer_class(vocab_file="does-not-exist.model")
+
+    def test_vocab_file_invalid(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            invalid_vocab = Path(tmpdir) / "invalid.model"
+            invalid_vocab.write_bytes(b"not a SentencePiece model")
+
+            with self.assertRaisesRegex(ValueError, "Could not load the SentencePiece vocabulary file"):
+                self.tokenizer_class(vocab_file=str(invalid_vocab))
+
+    def test_tokenizer_object_does_not_require_vocab_file(self):
+        tokenizer_object = Tokenizer(Unigram([("<unk>", 0.0), ("hello", -1.0)], unk_id=0))
+
+        tokenizer = self.tokenizer_class(
+            tokenizer_object=tokenizer_object,
+            vocab_file="does-not-exist.model",
+        )
+
+        self.assertEqual(tokenizer.encode("hello", add_special_tokens=False), [1])
+
+    def test_tokenizer_file_does_not_require_vocab_file(self):
+        tokenizer_object = Tokenizer(Unigram([("<unk>", 0.0), ("hello", -1.0)], unk_id=0))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tokenizer_file = Path(tmpdir) / "tokenizer.json"
+            tokenizer_object.save(str(tokenizer_file))
+
+            tokenizer = self.tokenizer_class(
+                tokenizer_file=str(tokenizer_file),
+                vocab_file="does-not-exist.model",
+            )
+
+        self.assertEqual(tokenizer.encode("hello", add_special_tokens=False), [1])

@@ -158,6 +158,7 @@ class VideoPrismTokenizer(T5Tokenizer):
         _spm_precompiled_charsmap=None,
         extra_ids=100,
         additional_special_tokens=None,
+        vocab_file=None,
         **kwargs,
     ):
         super().__init__(
@@ -168,6 +169,7 @@ class VideoPrismTokenizer(T5Tokenizer):
             _spm_precompiled_charsmap=_spm_precompiled_charsmap,
             extra_ids=extra_ids,
             additional_special_tokens=additional_special_tokens,
+            vocab_file=vocab_file,
             **kwargs,
         )
         # VideoPrism does not append an EOS token by default

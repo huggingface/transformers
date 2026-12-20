@@ -86,7 +86,13 @@ class T5Tokenizer(TokenizersBackend):
 
         # Direct construction bypasses TokenizersBackend's SentencePiece conversion.
         # Load the supplied model here instead of silently using the fallback vocabulary.
-        if vocab is None and vocab_file is not None:
+        tokenizer_object = kwargs.get("tokenizer_object")
+        tokenizer_file = kwargs.get("tokenizer_file")
+        has_tokenizer_backend = tokenizer_object is not None or (
+            isinstance(tokenizer_file, str) and os.path.isfile(tokenizer_file)
+        )
+
+        if vocab is None and vocab_file is not None and not has_tokenizer_backend:
             if not os.path.isfile(vocab_file):
                 raise OSError(
                     f"Could not find the SentencePiece vocabulary file at '{vocab_file}'. "

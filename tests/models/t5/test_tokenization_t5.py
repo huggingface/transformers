@@ -15,6 +15,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tokenizers import Tokenizer
+from tokenizers.models import Unigram
+
 from transformers import T5Tokenizer
 from transformers.testing_utils import get_tests_dir, require_sentencepiece, require_tokenizers
 
@@ -50,6 +53,29 @@ class T5TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "Could not load the SentencePiece vocabulary file"):
                 self.tokenizer_class(vocab_file=str(invalid_vocab))
+
+    def test_tokenizer_object_does_not_require_vocab_file(self):
+        tokenizer_object = Tokenizer(Unigram([("<unk>", 0.0), ("hello", -1.0)], unk_id=0))
+
+        tokenizer = self.tokenizer_class(
+            tokenizer_object=tokenizer_object,
+            vocab_file="does-not-exist.model",
+        )
+
+        self.assertEqual(tokenizer.encode("hello", add_special_tokens=False), [1])
+
+    def test_tokenizer_file_does_not_require_vocab_file(self):
+        tokenizer_object = Tokenizer(Unigram([("<unk>", 0.0), ("hello", -1.0)], unk_id=0))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tokenizer_file = Path(tmpdir) / "tokenizer.json"
+            tokenizer_object.save(str(tokenizer_file))
+
+            tokenizer = self.tokenizer_class(
+                tokenizer_file=str(tokenizer_file),
+                vocab_file="does-not-exist.model",
+            )
+
+        self.assertEqual(tokenizer.encode("hello", add_special_tokens=False), [1])
 
     integration_expected_tokens = ['▁This', '▁is', '▁', 'a', '▁test', '▁', '😊', '▁I', '▁was', '▁born', '▁in', '▁9', '2000', ',', '▁and', '▁this', '▁is', '▁fal', 's', 'é', '.', '▁', '生活的真谛是', '▁Hi', '▁Hello', '▁Hi', '▁Hello', '▁Hello', '▁', '<', 's', '>', '▁hi', '<', 's', '>', 'there', '▁The', '▁following', '▁string', '▁should', '▁be', '▁properly', '▁encode', 'd', ':', '▁Hello', '.', '▁But', '▁', 'i', 'r', 'd', '▁and', '▁', 'ปี', '▁', 'i', 'r', 'd', '▁', 'ด', '▁Hey', '▁how', '▁are', '▁you', '▁doing']  # fmt: skip
     integration_expected_token_ids = [100, 19, 3, 9, 794, 3, 2, 27, 47, 2170, 16, 668, 13527, 6, 11, 48, 19, 12553, 7, 154, 5, 3, 2, 2018, 8774, 2018, 8774, 8774, 3, 2, 7, 3155, 7102, 2, 7, 3155, 12137, 37, 826, 6108, 225, 36, 3085, 23734, 26, 10, 8774, 5, 299, 3, 23, 52, 26, 11, 3, 2, 3, 23, 52, 26, 3, 2, 9459, 149, 33, 25, 692]  # fmt: skip
