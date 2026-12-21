@@ -49,7 +49,12 @@ from collections.abc import Mapping, MutableMapping
 from typing import Any
 
 from ..utils import logging
-from ..utils.import_utils import is_openvino_available, is_openvino_greater_or_equal, is_torch_available
+from ..utils.import_utils import (
+    is_openvino_available,
+    is_openvino_greater_or_equal,
+    is_torch_available,
+    is_torch_greater_or_equal,
+)
 from .configs import ExportFormat, OpenVINOConfig
 from .exporter_dynamo import DynamoExporter, is_cache_object
 from .metadata import ExportMetadata, record_output_structure
@@ -1951,12 +1956,10 @@ def _patch_cumsum(original):
 
 @register_patch("openvino", "torch.bincount", "torch.Tensor.bincount")
 def _patch_bincount(original):
-    """Replace ``torch.bincount`` with ``zeros + scatter_add_`` of size ``minlength`` (or input max+1
-    when unknown).
-
-    OV's PyTorch frontend has no ``aten.bincount`` lowering — same shape of fix as
-    ``_patch_histc``. The static output shape ``minlength`` keeps shape inference happy.
-    """
+    """Lower ``bincount`` through scatter-add on older OpenVINO or PyTorch releases."""
+    # OpenVINO 2026.5 can lower the exported ATen op. PyTorch 2.13 fixes its fake tensor output dtype.
+    if is_openvino_greater_or_equal("2026.5", accept_dev=True) and is_torch_greater_or_equal("2.13"):
+        return original
 
     from torch.fx.experimental.symbolic_shapes import guard_or_true
 
