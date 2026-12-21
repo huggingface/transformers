@@ -193,6 +193,8 @@ class Qwen3TTSConfig(PreTrainedConfig):
 
     def __post_init__(self, **kwargs):
         super().__post_init__(**kwargs)
+        # The code predictor's residual-codebook embeddings are the base model's (`_tied_weights_keys`)
+        self.tie_word_embeddings = True
         # The code predictor reads the language model's states and predicts the remaining codebooks of each frame.
         self.code_predictor_config.input_hidden_size = self.text_config.hidden_size
         self.code_predictor_config.num_code_groups = self.num_code_groups

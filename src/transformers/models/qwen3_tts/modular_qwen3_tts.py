@@ -27,6 +27,7 @@ from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
     CausalLMOutputWithPast,
+    MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
 )
 from ...processing_utils import Unpack
@@ -192,6 +193,8 @@ class Qwen3TTSConfig(PreTrainedConfig):
 
     def __post_init__(self, **kwargs):
         super().__post_init__(**kwargs)
+        # The code predictor's residual-codebook embeddings are the base model's (`_tied_weights_keys`)
+        self.tie_word_embeddings = True
         # The code predictor reads the language model's states and predicts the remaining codebooks of each frame.
         self.code_predictor_config.input_hidden_size = self.text_config.hidden_size
         self.code_predictor_config.num_code_groups = self.num_code_groups
@@ -408,6 +411,14 @@ class Qwen3TTSModel(Qwen3TTSPreTrainedModel):
         self.language_model = AutoModel.from_config(config.text_config)
         self.text_embedding = nn.Embedding(config.text_vocab_size, config.text_hidden_size)
         self.text_projection = Qwen3TTSTextProjection(config)
+        # The embeddings of the codec stream's residual codebooks (the first codebook's is the language model's input
+        # embedding). The code predictor reads them too: `Qwen3TTSForConditionalGeneration` ties its copy to these.
+        self.codec_embedding = nn.ModuleList(
+            [
+                nn.Embedding(config.code_predictor_config.vocab_size, config.text_config.hidden_size)
+                for _ in range(config.num_code_groups - 1)
+            ]
+        )
         # CODEPATH: base checkpoints only; CustomVoice and VoiceDesign ship no speaker encoder
         if config.speaker_encoder_config is not None:
             self.speaker_encoder = Qwen3TTSSpeakerEncoder(config.speaker_encoder_config)
@@ -420,6 +431,27 @@ class Qwen3TTSModel(Qwen3TTSPreTrainedModel):
     def embed_text(self, input_ids: torch.LongTensor) -> torch.Tensor:
         """Embed text-vocabulary IDs and project them to the language model's hidden size."""
         return self.text_projection(self.text_embedding(input_ids))
+
+    def embed_audio_frames(
+        self, audio_codes: torch.LongTensor, audio_codes_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """
+        Sums the embeddings of the codebooks of audio frames: the first codebook's from the language model, the others'
+        from `codec_embedding`.
+
+        Args:
+            audio_codes (`torch.LongTensor` of shape `(..., num_code_groups)`):
+                Codes of audio frames.
+            audio_codes_mask (`torch.Tensor` of shape `(..., num_code_groups)`, *optional*):
+                Mask of the codes to embed; the others are left out of the sum.
+        """
+        embeddings = [self.get_input_embeddings()(audio_codes[..., 0])]
+        for index, embedding in enumerate(self.codec_embedding):
+            embeddings.append(embedding(audio_codes[..., index + 1]))
+        embeddings = torch.stack(embeddings, dim=-2)
+        if audio_codes_mask is not None:
+            embeddings = embeddings.masked_fill(~audio_codes_mask.bool()[..., None], 0.0)
+        return embeddings.sum(-2)
 
     @can_return_tuple
     @auto_docstring(
@@ -465,78 +497,6 @@ class Qwen3TTSModel(Qwen3TTSPreTrainedModel):
             )
         return BaseModelOutputWithPooling(pooler_output=speaker_embeddings)
 
-    @can_return_tuple
-    @auto_docstring
-    def forward(
-        self,
-        input_ids: torch.LongTensor | None = None,
-        attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        cache: Cache | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        use_cache: bool | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
-        r"""
-        input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            First-codebook codec IDs. Text enters through `inputs_embeds` (see [`~Qwen3TTSModel.embed_text`]).
-        """
-        if inputs_embeds is None:
-            inputs_embeds = self.get_input_embeddings()(input_ids)
-
-        if position_ids is None and isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
-            position_ids = attention_mask.long().cumsum(-1) - 1
-            position_ids.masked_fill_(attention_mask == 0, 1)
-            position_ids = position_ids[:, -inputs_embeds.shape[1] :]
-
-        return self.language_model(
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            **kwargs,
-        )
-
-
-@auto_docstring
-class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerationMixin):
-    """Main Qwen3-TTS model for text-to-acoustic generation."""
-
-    accepts_loss_kwargs = False
-
-    def __init__(self, config: Qwen3TTSConfig):
-        super().__init__(config)
-        text_config = config.text_config
-        self.model = Qwen3TTSModel(config)
-        self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
-        self.code_predictor = Qwen3TTSCodePredictorForConditionalGeneration(config.code_predictor_config)
-        self.vocab_size = text_config.vocab_size
-
-        # Initialize weights and apply final processing
-        self.post_init()
-
-    def embed_audio_frames(
-        self, audio_codes: torch.LongTensor, audio_codes_mask: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """
-        Sums the embeddings of the codebooks of audio frames: the first codebook's from the language model, the others'
-        from the code predictor.
-
-        Args:
-            audio_codes (`torch.LongTensor` of shape `(..., num_code_groups)`):
-                Codes of audio frames.
-            audio_codes_mask (`torch.Tensor` of shape `(..., num_code_groups)`, *optional*):
-                Mask of the codes to embed; the others are left out of the sum.
-        """
-        embeddings = [self.get_input_embeddings()(audio_codes[..., 0])]
-        for index, embedding in enumerate(self.code_predictor.get_input_embeddings()):
-            embeddings.append(embedding(audio_codes[..., index + 1]))
-        embeddings = torch.stack(embeddings, dim=-2)
-        if audio_codes_mask is not None:
-            embeddings = embeddings.masked_fill(~audio_codes_mask.bool()[..., None], 0.0)
-        return embeddings.sum(-2)
-
     def get_placeholder_mask(self, input_ids: torch.LongTensor, speaker_embeddings: torch.Tensor) -> torch.BoolTensor:
         """Positions of the speaker placeholders, checked against the number of speaker embeddings."""
         speaker_mask = input_ids == self.config.audio_token_id
@@ -569,7 +529,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
                 "The prompts hold speaker placeholders (`audio_token_id`): pass the reference recordings' "
                 "`input_features` or their `speaker_embeddings`.",
             )
-        inputs_embeds = self.model.embed_text(input_ids)
+        inputs_embeds = self.embed_text(input_ids)
         if codec_ids is not None:
             inputs_embeds = inputs_embeds + self.embed_audio_frames(codec_ids, codec_mask)
         if speaker_mask is not None:
@@ -581,6 +541,85 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
             attention_mask = attention_mask[:, -inputs_embeds.shape[1] :]
             inputs_embeds = inputs_embeds.masked_fill(~attention_mask.bool()[..., None], 0.0)
         return inputs_embeds
+
+    @can_return_tuple
+    @auto_docstring
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache: Cache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        codec_ids: torch.LongTensor | None = None,
+        codec_mask: torch.Tensor | None = None,
+        input_features: torch.FloatTensor | None = None,
+        feature_attention_mask: torch.Tensor | None = None,
+        speaker_embeddings: torch.FloatTensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> MultimodalBaseModelOutputWithPast:
+        r"""
+        input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            Text stream of the prompt, as prepared by [`Qwen3TTSProcessor`].
+        codec_ids (`torch.LongTensor` of shape `(batch_size, sequence_length, num_code_groups)`, *optional*):
+            Codec stream of the prompt, aligned with `input_ids`: control tokens in the first codebook, and the codes of
+            the reference or target audio frames in all codebooks.
+        codec_mask (`torch.LongTensor` of shape `(batch_size, sequence_length, num_code_groups)`, *optional*):
+            Mask of the codec stream: 1 for the codes to embed, 0 elsewhere.
+        input_features (`torch.FloatTensor` of shape `(num_speakers, feature_length, mel_dim)`, *optional*):
+            Mel features of the reference recordings, one per speaker placeholder, from which the frozen speaker encoder
+            computes the speaker embeddings.
+        feature_attention_mask (`torch.Tensor` of shape `(num_speakers, feature_length)`, *optional*):
+            Mask of the valid mel frames of `input_features`.
+        speaker_embeddings (`torch.FloatTensor` of shape `(num_speakers, hidden_size)`, *optional*):
+            Precomputed speaker embeddings, instead of `input_features`.
+        """
+        if (input_features is not None) and (speaker_embeddings is not None):
+            raise ValueError("Pass either `input_features` or `speaker_embeddings`, not both.")
+        audio_outputs = None
+        if inputs_embeds is None:
+            if input_features is not None:
+                audio_outputs = self.get_audio_features(input_features, feature_attention_mask, return_dict=True)
+                speaker_embeddings = audio_outputs.pooler_output
+            inputs_embeds = self.get_inputs_embeds(
+                input_ids, attention_mask, codec_ids, codec_mask, speaker_embeddings
+            )
+
+        if position_ids is None and isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
+            position_ids = attention_mask.long().cumsum(-1) - 1
+            position_ids.masked_fill_(attention_mask == 0, 1)
+            position_ids = position_ids[:, -inputs_embeds.shape[1] :]
+
+        outputs = self.language_model(
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+        return MultimodalBaseModelOutputWithPast(audio_outputs=audio_outputs, **outputs)
+
+
+@auto_docstring
+class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerationMixin):
+    """Main Qwen3-TTS model for text-to-acoustic generation."""
+
+    # The code predictor reads the residual-codebook embeddings of the base model's codec stream
+    _tied_weights_keys = {"code_predictor.model.codec_embedding": "model.codec_embedding"}
+    accepts_loss_kwargs = False
+
+    def __init__(self, config: Qwen3TTSConfig):
+        super().__init__(config)
+        text_config = config.text_config
+        self.model = Qwen3TTSModel(config)
+        self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
+        self.code_predictor = Qwen3TTSCodePredictorForConditionalGeneration(config.code_predictor_config)
+        self.vocab_size = text_config.vocab_size
+
+        # Initialize weights and apply final processing
+        self.post_init()
 
     @can_return_tuple
     @auto_docstring
@@ -621,26 +660,23 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
             model, the others the code predictor. Labels of shape `(batch_size, sequence_length)` train the first
             codebook only.
         """
-        if (input_features is not None) and (speaker_embeddings is not None):
-            raise ValueError("Pass either `input_features` or `speaker_embeddings`, not both.")
         if labels is not None and labels.ndim == 3 and codec_ids is None:
             raise ValueError(
                 "Labels of every codebook are aligned with the codec stream, whose frames the code predictor reads: "
                 "pass the `codec_ids` prepared by `Qwen3TTSProcessor`."
             )
-        if inputs_embeds is None:
-            if input_features is not None:
-                audio_outputs = self.model.get_audio_features(input_features, feature_attention_mask, return_dict=True)
-                speaker_embeddings = audio_outputs.pooler_output
-            inputs_embeds = self.get_inputs_embeds(
-                input_ids, attention_mask, codec_ids, codec_mask, speaker_embeddings
-            )
 
-        outputs: BaseModelOutputWithPast = self.model(
+        outputs: MultimodalBaseModelOutputWithPast = self.model(
+            input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
+            codec_ids=codec_ids,
+            codec_mask=codec_mask,
+            input_features=input_features,
+            feature_attention_mask=feature_attention_mask,
+            speaker_embeddings=speaker_embeddings,
             use_cache=use_cache,
             **kwargs,
         )
@@ -684,6 +720,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            audio_outputs=outputs.audio_outputs,
             talker_loss=talker_loss,
             code_predictor_loss=code_predictor_loss,
             last_hidden_state=hidden_states,

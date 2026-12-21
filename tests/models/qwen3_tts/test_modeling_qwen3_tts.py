@@ -23,6 +23,7 @@ import numpy as np
 from parameterized import parameterized
 
 from transformers import (
+    AutoModel,
     AutoProcessor,
     GenerationConfig,
     Qwen3TTSCodePredictorForConditionalGeneration,
@@ -49,15 +50,19 @@ from ...test_modeling_common import ModelTesterMixin, ids_tensor
 
 if is_torch_available():
     import torch
+    from safetensors.torch import load_file
 
-    from transformers import Trainer, TrainingArguments
+    from transformers import StaticCache, Trainer, TrainingArguments
 
 
 FIXTURES = Path(__file__).parent.parent.parent / "fixtures/qwen3_tts"
 
-# The tiny models' text stream tokens and codec tokens, as `Qwen3TTSProcessor` lays them out. The speaker placeholder is
-# an id the common tests' prompts never hold: they pad batches with ids below 5 and build some prompts from ids 10-15.
-TEXT_PAD, TEXT_BOS, TEXT_EOS, AUDIO_TOKEN = 0, 1, 2, 9
+# The tiny models' text stream tokens and codec tokens, as `Qwen3TTSProcessor` lays them out. As in every checkpoint, the
+# text vocabulary is larger than the codec vocabulary, so that text embedded with the codec embedding fails instead of
+# passing unnoticed, and the speaker placeholder is a text id past the codec vocabulary: the random texts are drawn below
+# it, and the common tests' prompts of codec-vocabulary ids never hold it.
+TEXT_VOCAB_SIZE, CODEC_VOCAB_SIZE = 99, 64
+TEXT_PAD, TEXT_BOS, TEXT_EOS, AUDIO_TOKEN = 0, 1, 2, TEXT_VOCAB_SIZE - 1
 CODEC_EOS, NOTHINK, THINK_BOS, THINK_EOS, CODEC_PAD, CODEC_BOS = 3, 5, 6, 7, 8, 9
 HEADER = [11, 12, 13]
 FIRST_TEXT_TOKEN = 14
@@ -123,7 +128,9 @@ def build_inputs(texts, num_code_groups=2, clone_voice=False, targets=None, stre
 
 def random_texts(lengths, seed=0):
     generator = torch.Generator().manual_seed(seed)
-    return [torch.randint(FIRST_TEXT_TOKEN, 64, (length,), generator=generator).tolist() for length in lengths]
+    return [
+        torch.randint(FIRST_TEXT_TOKEN, AUDIO_TOKEN, (length,), generator=generator).tolist() for length in lengths
+    ]
 
 
 def random_frames(num_frames, num_code_groups=2, seed=1):
@@ -141,7 +148,7 @@ class Qwen3TTSModelTester:
         self.is_training = is_training
         self.text_config = {
             "model_type": "qwen3",
-            "vocab_size": 64,
+            "vocab_size": CODEC_VOCAB_SIZE,
             "hidden_size": 32,
             "intermediate_size": 64,
             "num_hidden_layers": 2,
@@ -152,7 +159,7 @@ class Qwen3TTSModelTester:
             "rope_parameters": {"rope_type": "default", "rope_theta": 500000.0},
         }
         self.code_predictor_config = {
-            "vocab_size": 64,
+            "vocab_size": CODEC_VOCAB_SIZE,
             "hidden_size": 16,
             "intermediate_size": 32,
             "num_hidden_layers": 2,
@@ -170,7 +177,9 @@ class Qwen3TTSModelTester:
             "enc_res2net_scale": 2,
             "enc_se_channels": 8,
         }
-        self.vocab_size = 64
+        # the logits are over the codec vocabulary, the prompts' `input_ids` over the text vocabulary
+        self.vocab_size = CODEC_VOCAB_SIZE
+        self.text_vocab_size = TEXT_VOCAB_SIZE
         self.hidden_size = self.text_config["hidden_size"]
         self.num_hidden_layers = self.text_config["num_hidden_layers"]
         self.num_attention_heads = self.text_config["num_attention_heads"]
@@ -181,7 +190,7 @@ class Qwen3TTSModelTester:
             code_predictor_config=self.code_predictor_config,
             speaker_encoder_config=self.speaker_encoder_config if with_speaker_encoder else None,
             num_code_groups=2,
-            text_vocab_size=64,
+            text_vocab_size=TEXT_VOCAB_SIZE,
             text_hidden_size=32,
             codec_eos_token_id=CODEC_EOS,
             audio_pad_token_id=TEXT_PAD,
@@ -189,7 +198,7 @@ class Qwen3TTSModelTester:
         )
 
     def prepare_config_and_inputs(self):
-        input_ids = ids_tensor([self.batch_size, self.seq_length], self.vocab_size)
+        input_ids = ids_tensor([self.batch_size, self.seq_length], self.text_vocab_size)
         # random text, without the speaker placeholder, which needs a speaker embedding
         input_ids[input_ids == AUDIO_TOKEN] = FIRST_TEXT_TOKEN
         attention_mask = torch.ones([self.batch_size, self.seq_length], dtype=torch.long, device=torch_device)
@@ -239,7 +248,10 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, GenerationTest
                 "test_flash_attention_2_continue_generate_with_position_ids",
             ),
             "The text stream of a prompt is embedded with the text embedding and projection, not with the input "
-            "embedding this test embeds the prompt with.": ("test_generate_from_inputs_embeds_0_greedy",),
+            "embedding this test embeds the prompt with.": (
+                "test_generate_from_inputs_embeds_0_greedy",
+                "test_generate_from_random_inputs_embeds",
+            ),
             "Without `return_dict_in_generate`, generate returns the frames of each sample, one tensor each.": (
                 "test_greedy_generate",
                 "test_sample_generate",
@@ -279,6 +291,46 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, GenerationTest
         feature_attention_mask[1, 12:] = 0
         input_features = torch.randn(2, 20, config.speaker_encoder_config.mel_dim, device=torch_device)
         return config, {"input_features": input_features, "feature_attention_mask": feature_attention_mask}
+
+    def test_inputs_embeds_matches_input_ids(self):
+        # the prompt's embeddings are those of its text stream (`get_inputs_embeds`): `get_input_embeddings` embeds the
+        # first codebook of the codec stream
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        for model_class in self.all_model_classes:
+            model = model_class(config).to(torch_device).eval()
+            inputs = self._prepare_for_class(inputs_dict, model_class)
+            input_ids = inputs.pop("input_ids")
+            with torch.no_grad():
+                inputs_embeds = model.base_model.get_inputs_embeds(input_ids, inputs["attention_mask"])
+                out_ids = model(input_ids=input_ids, **inputs)[0]
+                out_embeds = model(inputs_embeds=inputs_embeds, **inputs)[0]
+            torch.testing.assert_close(out_embeds, out_ids)
+
+    @unittest.skip(
+        "The prompt is embedded with `get_inputs_embeds`, not `get_input_embeddings` (the first codebook's embedding): "
+        "see `test_inputs_embeds_matches_input_ids`."
+    )
+    def test_inputs_embeds(self):
+        pass
+
+    def test_generate_from_inputs_embeds_with_static_cache(self):
+        # as the common test, with the prompt embedded by `get_inputs_embeds`
+        config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+        model = Qwen3TTSForConditionalGeneration(config).to(torch_device).eval()
+        input_ids = inputs_dict.pop("input_ids")
+        model.generation_config.eos_token_id = -1
+        inputs_embeds = model.model.get_inputs_embeds(input_ids, inputs_dict["attention_mask"])
+        outputs = model.generate(
+            inputs_embeds=inputs_embeds,
+            max_new_tokens=10,
+            cache_implementation="static",
+            return_dict_in_generate=True,
+            **inputs_dict,
+        )
+        self.assertIsInstance(outputs.cache, StaticCache)
+        # `max_length - 1`: the last generated token isn't in the cache yet
+        max_length = 10 + inputs_embeds.shape[1] - 1
+        self._check_cache_for_generate(input_ids.shape[0], outputs.cache, max_length, config.get_text_config())
 
     def test_config(self):
         self.config_tester.run_common_tests()
@@ -560,7 +612,7 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
 
             # the prompt, then one frame per step: its first codebook from the language model, the others from the code
             # predictor, and their embeddings plus the next token of the text to speak as the next input
-            embeds = model.get_inputs_embeds(
+            embeds = model.model.get_inputs_embeds(
                 inputs["input_ids"],
                 inputs["attention_mask"],
                 inputs["codec_ids"],
@@ -580,7 +632,7 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
                 frame = torch.cat([first, remaining[:, -1:]], dim=-1)
                 frames.append(frame)
                 text = trailing[:, min(index, trailing.shape[1] - 1)]
-                next_embeds = model.embed_audio_frames(frame[:, None]) + model.model.embed_text(text[:, None])
+                next_embeds = model.model.embed_audio_frames(frame[:, None]) + model.model.embed_text(text[:, None])
                 mask = torch.ones(1, embeds.shape[1] + index + 1, dtype=torch.long, device=torch_device)
                 step = model(inputs_embeds=next_embeds, attention_mask=mask, cache=cache, use_cache=True)
                 cache = step.cache
@@ -746,6 +798,44 @@ class Qwen3TTSForwardTest(unittest.TestCase):
         config = Qwen3TTSModelTester(self).get_config()
         return Qwen3TTSForConditionalGeneration(config).to(torch_device).eval()
 
+    def test_base_model_takes_the_processor_outputs(self):
+        model = self.get_model()
+        # every output of the processor: both streams, with reference frames in every codebook, and the references'
+        # mel features
+        inputs = build_inputs(random_texts((5, 3)), clone_voice=True, targets=random_frames((2, 3)))
+        inputs.pop("labels")
+        inputs["input_features"] = torch.randn(2, 20, 8, device=torch_device)
+        inputs["feature_attention_mask"] = torch.ones(2, 20, dtype=torch.long, device=torch_device)
+        inputs["feature_attention_mask"][1, 12:] = 0
+        base = AutoModel.from_config(model.config).to(torch_device).eval()
+        self.assertIsInstance(base, Qwen3TTSModel)
+        base.load_state_dict(model.model.state_dict())
+        with torch.no_grad():
+            base_output = base(**inputs)
+            output = model(**inputs)
+        torch.testing.assert_close(base_output.last_hidden_state, output.last_hidden_state)
+        torch.testing.assert_close(model.lm_head(base_output.last_hidden_state), output.logits)
+        torch.testing.assert_close(
+            base_output.audio_outputs.pooler_output,
+            base.get_audio_features(inputs["input_features"], inputs["feature_attention_mask"]).pooler_output,
+        )
+
+    def test_residual_codebook_embeddings_are_saved_once_and_shared(self):
+        model = self.get_model()
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            saved = load_file(Path(directory) / "model.safetensors")
+            reloaded = Qwen3TTSForConditionalGeneration.from_pretrained(directory)
+            base = AutoModel.from_pretrained(directory)
+        # stored once, as the base model's: `AutoModel` loads them from a full checkpoint
+        self.assertIn("model.codec_embedding.0.weight", saved)
+        self.assertNotIn("code_predictor.model.codec_embedding.0.weight", saved)
+        torch.testing.assert_close(base.codec_embedding[0].weight, model.model.codec_embedding[0].weight.cpu())
+        # the code predictor reads the same parameter
+        self.assertIs(
+            reloaded.code_predictor.model.codec_embedding[0].weight, reloaded.model.codec_embedding[0].weight
+        )
+
     def test_explicit_position_ids_are_honored(self):
         model = self.get_model()
         input_ids = torch.tensor([[14, 15, 16, 17]], device=torch_device)
@@ -798,7 +888,7 @@ class Qwen3TTSForwardTest(unittest.TestCase):
             model(**inputs)
         # labels of every codebook are aligned with the codec stream, whose frames the code predictor reads
         training = build_inputs(random_texts((3,)), targets=random_frames((2,)))
-        embeds = model.get_inputs_embeds(
+        embeds = model.model.get_inputs_embeds(
             training["input_ids"], training["attention_mask"], training["codec_ids"], training["codec_mask"]
         )
         with self.assertRaisesRegex(ValueError, "codec_ids"):

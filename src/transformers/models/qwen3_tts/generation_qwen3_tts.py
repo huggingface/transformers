@@ -92,7 +92,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
     ) -> Qwen3TTSGenerateOutput | list[torch.Tensor]:
         r"""
         Generates speech. This method overrides [`~generation.utils.GenerationMixin.generate`] to embed the two streams of
-        the prompt (see [`~Qwen3TTSForConditionalGeneration.get_inputs_embeds`]) and to generate from the embeddings, so
+        the prompt (see [`~Qwen3TTSModel.get_inputs_embeds`]) and to generate from the embeddings, so
         that the logits processors only see the generated codes. Everything else goes through the regular generation
         hooks. As for any decoder-only model generating from embeddings, generation always uses a cache.
 
@@ -131,7 +131,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                     raise ValueError("Pass either `input_features` or `speaker_embeddings`, not both.")
                 audio_outputs = self.model.get_audio_features(input_features, feature_attention_mask, return_dict=True)
                 speaker_embeddings = audio_outputs.pooler_output
-            kwargs["inputs_embeds"] = self.get_inputs_embeds(
+            kwargs["inputs_embeds"] = self.model.get_inputs_embeds(
                 input_ids, kwargs.get("attention_mask"), codec_ids, codec_mask, speaker_embeddings
             )
         outputs = super().generate(**kwargs)
@@ -274,7 +274,8 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                 frames.append(frame)
                 text_index = min(len(frames) - 1, trailing_text_embeds.shape[1] - 1)
                 step_embeds = (
-                    self.embed_audio_frames(frame[:, None]) + trailing_text_embeds[:, text_index : text_index + 1]
+                    self.model.embed_audio_frames(frame[:, None])
+                    + trailing_text_embeds[:, text_index : text_index + 1]
                 )
                 model_inputs = self.prepare_inputs_for_generation(input_ids, next_sequence_length=1, **model_kwargs)
                 model_inputs["input_ids"] = None

@@ -273,7 +273,9 @@ Residual-codebook sampling has separate `subtalker_dosample`, `subtalker_top_k`,
 [[autodoc]] Qwen3TTSModel
     - forward
     - embed_text
-    - get_speaker_embeddings
+    - embed_audio_frames
+    - get_audio_features
+    - get_inputs_embeds
 
 ## Qwen3TTSForConditionalGeneration
 
