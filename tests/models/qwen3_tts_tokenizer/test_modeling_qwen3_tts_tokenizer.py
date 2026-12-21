@@ -37,76 +37,76 @@ from transformers.testing_utils import (
 )
 from transformers.trainer_utils import set_seed
 
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin, ids_tensor
 
 
-class Qwen3TTSTokenizerModelTester:
-    """
-    Builds a tiny Qwen3TTSTokenizer config and synthetic inputs for unit testing.
-    """
+class Qwen3TTSTokenizerModelTester(ModelTesterConfigMixin):
+    defaults = {}
 
-    def __init__(
-        self,
-        parent,
-        batch_size=2,
-        num_quantizers=4,
-        audio_samples=960,
-        is_training=False,
-    ):
-        self.parent = parent
-        self.batch_size = batch_size
-        self.num_quantizers = num_quantizers
-        self.audio_samples = audio_samples
-        self.is_training = is_training
+    small_config_overrides = {
+        "batch_size": 2,
+        "audio_samples": 960,
+        "is_training": False,
+        "encoder_config": {
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "intermediate_size": 32,
+            "num_filters": 8,
+            "kernel_size": 7,
+            "residual_kernel_size": 3,
+            "last_kernel_size": 3,
+            "num_residual_layers": 1,
+            "upsampling_ratios": [8, 6],
+        },
+        "decoder_config": {
+            "hidden_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 32,
+            "codebook_dim": 16,
+            "latent_dim": 16,
+            "decoder_dim": 32,
+            # decoder hop 2 * 6 * 2 * 4 = 96 samples per frame, the encoder's frame size (8 * 6 * downsampling 2)
+            "upsample_rates": [2, 6],
+            "upsampling_ratios": [2, 4],
+        },
+        "quantizer_config": {
+            "codebook_size": 8,
+            "codebook_dim": 8,
+            "vector_quantization_hidden_dimension": 8,
+            "hidden_size": 16,
+            "num_quantizers": 4,
+            "num_semantic_quantizers": 1,
+        },
+    }
 
-        self.config_kwargs = {
-            "encoder_config": {
-                "hidden_size": 16,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 2,
-                "num_key_value_heads": 2,
-                "intermediate_size": 32,
-                "num_filters": 8,
-                "kernel_size": 7,
-                "residual_kernel_size": 3,
-                "last_kernel_size": 3,
-                "num_residual_layers": 1,
-                "upsampling_ratios": [8, 6],
-            },
-            "decoder_config": {
-                "hidden_size": 16,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 2,
-                "num_key_value_heads": 2,
-                "head_dim": 8,
-                "intermediate_size": 32,
-                "codebook_dim": 16,
-                "latent_dim": 16,
-                "decoder_dim": 32,
-                # decoder hop 2 * 6 * 2 * 4 = 96 samples per frame, the encoder's frame size (8 * 6 * downsampling 2)
-                "upsample_rates": [2, 6],
-                "upsampling_ratios": [2, 4],
-            },
-            "quantizer_config": {
-                "codebook_size": 8,
-                "codebook_dim": 8,
-                "vector_quantization_hidden_dimension": 8,
-                "hidden_size": 16,
-                "num_quantizers": num_quantizers,
-                "num_semantic_quantizers": 1,
-            },
-        }
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
         # read by the common hidden-states/attentions tests, which check the encoder transformer's outputs: it runs
         # at the SEANet rate, before the encoder's downsampling to the codes' frame rate
-        encoder_config = self.config_kwargs["encoder_config"]
-        self.hidden_size = encoder_config["hidden_size"]
-        self.num_hidden_layers = encoder_config["num_hidden_layers"]
-        self.num_attention_heads = encoder_config["num_attention_heads"]
-        self.seq_length = audio_samples // math.prod(encoder_config["upsampling_ratios"])
+        encoder_config = values["encoder_config"]
+        values["hidden_size"] = encoder_config["hidden_size"]
+        values["num_hidden_layers"] = encoder_config["num_hidden_layers"]
+        values["num_attention_heads"] = encoder_config["num_attention_heads"]
+        values["seq_length"] = values["audio_samples"] // math.prod(encoder_config["upsampling_ratios"])
+        return values
+
+    def __init__(self, parent, **kwargs):
+        self.parent = parent
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def get_config(self, **overrides):
-        config_kwargs = copy.deepcopy(self.config_kwargs)
+        config_kwargs = {
+            key: copy.deepcopy(getattr(self, key)) for key in ("encoder_config", "decoder_config", "quantizer_config")
+        }
         for key, value in overrides.items():
             if isinstance(value, dict) and isinstance(config_kwargs.get(key), dict):
                 config_kwargs[key].update(value)
@@ -134,6 +134,8 @@ class Qwen3TTSTokenizerModelTester:
 
 @require_torch
 class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
+    model_tester_class = Qwen3TTSTokenizerModelTester
+
     all_model_classes = (Qwen3TTSTokenizerModel,) if is_torch_available() else ()
     _is_composite = True
     test_resize_embeddings = False
