@@ -432,8 +432,8 @@ class HiggsAudioV2Model(HiggsAudioV2PreTrainedModel):
         >>> from transformers import AutoProcessor, HiggsAudioV2Model
         >>> import torch
         >>> device = "cuda" if torch.cuda.is_available() else "cpu"
-        >>> processor = AutoProcessor.from_pretrained("eustlb/higgs-audio-v2-generation-3B-base", device_map=device)
-        >>> model = HiggsAudioV2Model.from_pretrained("eustlb/higgs-audio-v2-generation-3B-base", device_map=device)
+        >>> processor = AutoProcessor.from_pretrained("bosonai/higgs-tts-2-3b-base", device_map=device)
+        >>> model = HiggsAudioV2Model.from_pretrained("bosonai/higgs-tts-2-3b-base", device_map=device)
         >>> conversation = [
         ...     {
         ...         "role": "system",
@@ -467,7 +467,7 @@ class HiggsAudioV2Model(HiggsAudioV2PreTrainedModel):
         ...         "content": [
         ...             {
         ...                 "type": "audio",
-        ...                 "url": "https://huggingface.co/datasets/eustlb/dummy-audio-samples-higgs/resolve/main/belinda.wav"
+        ...                 "url": "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/belinda.wav"
         ...             }
         ...         ]
         ...     },
@@ -668,7 +668,7 @@ class HiggsAudioV2ForConditionalGeneration(HiggsAudioV2PreTrainedModel, HiggsAud
 
         ```python
         >>> from transformers import AutoProcessor, HiggsAudioV2ForConditionalGeneration
-        >>> model_id = "eustlb/higgs-audio-v2-generation-3B-base"
+        >>> model_id = "bosonai/higgs-tts-2-3b-base"
         >>> processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
         >>> model = HiggsAudioV2ForConditionalGeneration.from_pretrained(model_id, device_map="auto")
         >>> conversation = [
@@ -704,7 +704,7 @@ class HiggsAudioV2ForConditionalGeneration(HiggsAudioV2PreTrainedModel, HiggsAud
         ...         "content": [
         ...             {
         ...                 "type": "audio",
-        ...                 "url": "https://huggingface.co/datasets/eustlb/dummy-audio-samples-higgs/resolve/main/belinda.wav"
+        ...                 "url": "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/belinda.wav"
         ...             }
         ...         ]
         ...     },
