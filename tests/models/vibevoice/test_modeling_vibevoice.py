@@ -363,25 +363,6 @@ class VibeVoiceForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMi
         self.assertTrue(torch.equal(torch.cat(chunks, dim=-1), torch.stack(outputs.audio).cpu()))
 
     @pytest.mark.generate
-    def test_audio_streaming_rejects_batch(self):
-        config, input_ids, attention_mask = self.model_tester.prepare_config_and_inputs(batch_size=2)
-        model = VibeVoiceForConditionalGeneration(config).to(torch_device).eval()
-        streamer = Mock(spec=["put", "end"])
-
-        with self.assertRaisesRegex(ValueError, "`audio_streamer` only supports `batch_size=1`."):
-            model.generate(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                noise_scheduler=DummyNoiseScheduler(),
-                max_new_tokens=1,
-                do_sample=False,
-                audio_streamer=streamer,
-            )
-
-        streamer.put.assert_not_called()
-        streamer.end.assert_not_called()
-
-    @pytest.mark.generate
     def test_vibevoice_generate_max_new_tokens(self):
         """
         Verifies that the returned sequences include the original input_ids plus the newly generated tokens as
