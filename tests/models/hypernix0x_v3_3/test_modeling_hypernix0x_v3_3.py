@@ -93,6 +93,13 @@ class HyperNix0xV33ModelTest(CausalLMModelTest, unittest.TestCase):
     def test_assisted_decoding_sample(self):
         pass
 
+    @unittest.skip(
+        "HyperNix0xV33Cache compresses what it stores and cannot be cropped back, which prompt lookup "
+        "(assisted decoding) needs"
+    )
+    def test_prompt_lookup_decoding_matches_greedy_search(self):
+        pass
+
     @unittest.skip("HyperNix0xV33 refuses padded batches: its chunk summaries would pool padding")
     def test_left_padding_compatibility(self):
         pass
