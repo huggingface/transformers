@@ -31,17 +31,6 @@ if is_soundfile_available():
     import soundfile as sf
 
 
-class Qwen3TTSProcessorKwargs(ProcessingKwargs, total=False):
-    """
-    non_streaming_mode (`bool`, *optional*):
-        Whether the prompt holds the whole text to speak, or only its first token, the model reading the rest one token
-        per generated frame. Defaults to the processor's `non_streaming_mode`. Training prompts always hold the whole
-        text.
-    """
-
-    non_streaming_mode: bool
-
-
 @dataclass
 class _Turn:
     """A turn of a rendered prompt: `<|im_start|>`, its role and `\\n` (the header), its text, and the audio after it."""
@@ -56,7 +45,6 @@ class _Turn:
 @auto_docstring
 class Qwen3TTSProcessor(ProcessorMixin):
     audio_tokenizer_class = "Qwen3TTSTokenizerModel"
-    valid_processor_kwargs = Qwen3TTSProcessorKwargs
 
     text_kwargs = {"padding": True, "padding_side": "left", "return_tensors": "pt"}
 
@@ -113,9 +101,9 @@ class Qwen3TTSProcessor(ProcessorMixin):
         codec_think_eos_token_id (`int`, *optional*, defaults to 2157):
             Codec token closing the language section of the prompt.
         non_streaming_mode (`bool`, *optional*, defaults to `False`):
-            Default of the call's `non_streaming_mode`: whether prompts hold the whole text to speak, or only its first
-            token, the model reading the rest one token per generated frame. The CustomVoice and VoiceDesign checkpoints
-            set it to `True` and the Base (voice cloning) checkpoints to `False`, as the original's modes do.
+            Whether prompts hold the whole text to speak, or only its first token, the model reading the rest one token
+            per generated frame. The CustomVoice and VoiceDesign checkpoints set it to `True` and the Base (voice
+            cloning) checkpoints to `False`, as the original's modes do. Training prompts always hold the whole text.
         """
         self.language_ids = language_ids or {}
         self.speaker_ids = speaker_ids or {}
@@ -163,7 +151,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
         speaker_embeddings: "torch.Tensor | None" = None,
         speaker: str | list[str | None] | None = None,
         language: str | list[str | None] | None = None,
-        **kwargs: Unpack[Qwen3TTSProcessorKwargs],
+        **kwargs: Unpack[ProcessingKwargs],
     ) -> BatchFeature:
         r"""
         text (`str` or `list[str]`):
@@ -187,9 +175,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
             reference recordings' mel features `input_features` and `feature_attention_mask` (or `speaker_embeddings`);
             in training, the `labels`.
         """
-        output_kwargs = self._merge_kwargs(
-            Qwen3TTSProcessorKwargs, tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs
-        )
+        output_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)
         text_kwargs = output_kwargs["text_kwargs"]
         if text_kwargs.get("return_tensors") != "pt":
             raise ValueError(f"{self.__class__.__name__} only supports `return_tensors='pt'`.")
@@ -202,7 +188,6 @@ class Qwen3TTSProcessor(ProcessorMixin):
                 "Pass the recordings either as waveforms (`audio`) or precomputed (`audio_codes`, `speaker_embeddings`)."
             )
 
-        non_streaming_mode = output_kwargs["non_streaming_mode"]
         prompts = [text] if isinstance(text, str) else list(text)
         speakers = self._per_prompt(speaker, len(prompts), "speaker")
         languages = self._per_prompt(language, len(prompts), "language")
@@ -259,7 +244,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
                     speaker=speaker_name,
                     language=language_name,
                     clones_voice=clones_voice,
-                    non_streaming_mode=non_streaming_mode or has_target,
+                    non_streaming_mode=self.non_streaming_mode or has_target,
                     generation_prompt=generation_prompt,
                 )
             )

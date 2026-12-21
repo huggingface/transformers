@@ -48,9 +48,10 @@ This model was contributed by [Vandit Shah](https://huggingface.co/shahvandit).
 The processor renders a conversation with the checkpoint's chat template and builds two aligned input streams: text
 tokens and codec tokens. Pass its output to `generate`, then decode the returned audio codes with their mask.
 
-By default, as in the original's `generate`, the prompt holds only the first token of the text to speak, and the model
-reads the rest while it generates. The original's CustomVoice and VoiceDesign modes put the whole text in the prompt
-instead: pass `non_streaming_mode=True` in `processor_kwargs` to do the same, as the examples below do.
+With the Base checkpoints, as in the original's voice cloning, the prompt holds only the first token of the text to
+speak, and the model reads the rest while it generates. The CustomVoice and VoiceDesign checkpoints put the whole text
+in the prompt instead, as the original's modes do. To change it, load the processor with
+`AutoProcessor.from_pretrained(model_id, non_streaming_mode=...)`.
 
 ### Text-to-Speech
 
@@ -79,7 +80,7 @@ from transformers import pipeline
 
 pipe = pipeline("text-to-speech", model="shahvandit/qwen3-tts-customvoice-hf", device_map="auto")
 conversation = [{"role": "user", "content": "Hello from the pipeline."}]
-result = pipe(conversation, processor_kwargs={"speaker": "Ryan", "language": "English", "non_streaming_mode": True})
+result = pipe(conversation, processor_kwargs={"speaker": "Ryan", "language": "English"})
 waveform, sampling_rate = result["audio"], result["sampling_rate"]
 ```
 
@@ -101,7 +102,7 @@ inputs = processor.apply_chat_template(
     tokenize=True,
     return_dict=True,
     add_generation_prompt=True,
-    processor_kwargs={"speaker": "Ryan", "language": "English", "non_streaming_mode": True},
+    processor_kwargs={"speaker": "Ryan", "language": "English"},
 ).to(model.device)
 outputs = model.generate(**inputs, do_sample=True, top_p=0.9, subtalker_top_p=0.9)
 audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
@@ -128,7 +129,6 @@ inputs = processor.apply_chat_template(
     tokenize=True,
     return_dict=True,
     add_generation_prompt=True,
-    processor_kwargs={"non_streaming_mode": True},
 ).to(model.device)
 outputs = model.generate(**inputs)
 audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)

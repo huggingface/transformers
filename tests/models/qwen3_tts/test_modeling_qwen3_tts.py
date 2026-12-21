@@ -845,8 +845,8 @@ class Qwen3TTSForConditionalGenerationIntegrationTest(unittest.TestCase):
     def tearDown(self):
         cleanup(torch_device, gc_collect=True)
 
-    def load(self, checkpoint):
-        processor = AutoProcessor.from_pretrained(checkpoint)
+    def load(self, checkpoint, **processor_kwargs):
+        processor = AutoProcessor.from_pretrained(checkpoint, **processor_kwargs)
         model = Qwen3TTSForConditionalGeneration.from_pretrained(
             checkpoint, device_map=torch_device, dtype=torch.float32
         )
@@ -880,7 +880,7 @@ class Qwen3TTSForConditionalGenerationIntegrationTest(unittest.TestCase):
     @parameterized.expand([("streaming",), ("non_streaming",)])
     def test_voice_cloning_in_context(self, mode):
         expected = json.loads((FIXTURES / "expected_results_icl.json").read_text(encoding="utf-8"))
-        model, processor = self.load("shahvandit/qwen3-tts-base-hf")
+        model, processor = self.load("shahvandit/qwen3-tts-base-hf", non_streaming_mode=mode == "non_streaming")
         recording = reference_recording()
         conversation = [
             {"role": "user", "content": expected["ref_text"]},
@@ -891,7 +891,7 @@ class Qwen3TTSForConditionalGenerationIntegrationTest(unittest.TestCase):
         with torch.no_grad():
             reference_codes = processor.audio_tokenizer.encode(torch.tensor(recording)[None, None]).audio_codes[0]
         self.assertEqual(reference_codes.tolist(), expected["reference_codes"])
-        codes = self.generate(model, processor, [conversation], non_streaming_mode=mode == "non_streaming")
+        codes = self.generate(model, processor, [conversation])
         self.assertEqual(codes, [expected["generated_codes"][mode]])
 
     @parameterized.expand([("single",), ("batch",)])
@@ -899,8 +899,8 @@ class Qwen3TTSForConditionalGenerationIntegrationTest(unittest.TestCase):
         expected = json.loads((FIXTURES / "expected_results_customvoice.json").read_text(encoding="utf-8"))[case]
         model, processor = self.load("shahvandit/qwen3-tts-customvoice-hf")
         conversations = [[{"role": "user", "content": text}] for text in expected["texts"]]
-        # the original's `generate_custom_voice` defaults
-        codes = self.generate(model, processor, conversations, speaker=expected["speakers"], non_streaming_mode=True)
+        # the checkpoint's processor puts the whole text in the prompt, as the original's `generate_custom_voice`
+        codes = self.generate(model, processor, conversations, speaker=expected["speakers"])
         self.assertEqual(codes, expected["generated_codes"])
 
     @parameterized.expand([("single",), ("batch",)])
@@ -911,8 +911,8 @@ class Qwen3TTSForConditionalGenerationIntegrationTest(unittest.TestCase):
             [{"role": "system", "content": instruct}, {"role": "user", "content": text}]
             for text, instruct in zip(expected["texts"], expected["instructs"])
         ]
-        # the original's `generate_voice_design` defaults
-        codes = self.generate(model, processor, conversations, non_streaming_mode=True)
+        # the checkpoint's processor puts the whole text in the prompt, as the original's `generate_voice_design`
+        codes = self.generate(model, processor, conversations)
         self.assertEqual(codes, expected["generated_codes"])
 
     # The checkpoint's residual MLP activations overflow float16, so training uses float32 or bfloat16.

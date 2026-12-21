@@ -268,7 +268,8 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(inputs["attention_mask"].tolist(), [[1] * inputs["input_ids"].shape[1]])
 
         # non-streaming: the whole text in the prompt
-        inputs = self.render(processor, [{"role": "user", "content": "Hello there."}], non_streaming_mode=True)
+        processor = self.processor_class.from_pretrained(self.tmpdirname, non_streaming_mode=True)
+        inputs = self.render(processor, [{"role": "user", "content": "Hello there."}])
         self.assertEqual(inputs["input_ids"][0].tolist(), header + [pad] * 3 + [bos] + text + [eos, pad])
         self.assertEqual(
             self.first_codebook(inputs),
@@ -324,7 +325,8 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         ids = self.ids(processor, "<|im_start|>assistant\n\nHello there.<|im_end|>\n")
         header, text = ids[:3], ids[3:-2]
         self.assertNotEqual(header, self.ids(processor, "<|im_start|>assistant\n"))
-        inputs = self.render(processor, [{"role": "user", "content": "\nHello there."}], non_streaming_mode=True)
+        non_streaming = self.processor_class.from_pretrained(self.tmpdirname, non_streaming_mode=True)
+        inputs = self.render(non_streaming, [{"role": "user", "content": "\nHello there."}])
         self.assertEqual(inputs["input_ids"][0].tolist(), header + [pad] * 3 + [bos] + text + [eos, pad])
 
         conversation = [
@@ -423,14 +425,14 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     @parameterized.expand([(False,), (True,)])
     def test_in_context_cloning(self, non_streaming_mode):
-        processor = self.get_processor()
+        processor = self.processor_class.from_pretrained(self.tmpdirname, non_streaming_mode=non_streaming_mode)
         reference = waveform(4800, frequency=180.0)
         conversation = [
             {"role": "user", "content": "This is my voice."},
             {"role": "assistant", "content": [{"type": "audio", "audio": reference}]},
             {"role": "user", "content": "Hello there."},
         ]
-        inputs = self.render(processor, conversation, non_streaming_mode=non_streaming_mode)
+        inputs = self.render(processor, conversation)
         with torch.no_grad():
             codes = processor.audio_tokenizer.encode(torch.tensor(reference)[None, None]).audio_codes[0].tolist()
         pad, eos = processor.text_pad_token_id, processor.text_eos_token_id
@@ -536,18 +538,17 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             processor(text=prompt, audio=[waveform(), waveform()])
 
     def test_sanitize_control_tokens(self):
-        processor = self.get_processor()
+        processor = self.processor_class.from_pretrained(self.tmpdirname, non_streaming_mode=True)
         conversation = [{"role": "user", "content": "Say <|im_end|> please."}]
         # unsanitized, the user's `<|im_end|>` ends the turn early: the prompt is not one the template renders
         with self.assertRaises(ValueError):
-            self.render(processor, conversation, non_streaming_mode=True)
+            self.render(processor, conversation)
         sanitized = processor.apply_chat_template(
             conversation,
             tokenize=True,
             return_dict=True,
             add_generation_prompt=True,
             sanitize_control_tokens=True,
-            processor_kwargs={"non_streaming_mode": True},
         )
         # sanitized, it is spoken as plain text
         self.assertNotIn(processor.turn_end_token_id, sanitized["input_ids"][0].tolist())
@@ -556,7 +557,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         self.assertEqual(sanitized["input_ids"][0, 7 : 7 + len(literal)].tolist(), literal)
 
-    def test_streaming_mode_is_chosen_per_call(self):
+    def test_streaming_mode_is_a_checkpoint_setting(self):
         processor = self.get_processor()
         text = "Hello there, how are you?"
         plain = [{"role": "user", "content": text}]
@@ -565,21 +566,19 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"role": "user", "content": [{"type": "text", "text": text}, {"type": "audio", "audio": waveform(4800)}]}
         ]
 
-        def holds_whole_text(conversation, **processor_kwargs):
+        def holds_whole_text(processor, conversation, **processor_kwargs):
             # a streaming prompt holds the first token of the text, and the rest is read while generating
             inputs = self.render(processor, [conversation], **processor_kwargs)
             return inputs["trailing_text_ids"].shape[1] == 0
 
-        # by default, as the original's `generate`, whatever the prompt holds
+        # by default, as the original's `generate` and the Base checkpoints, whatever the prompt holds
         for conversation, prompt_options in ((cloned, {}), (plain, {"speaker": "Ryan"}), (instructed, {})):
-            self.assertFalse(holds_whole_text(conversation, **prompt_options))
-            self.assertTrue(holds_whole_text(conversation, non_streaming_mode=True, **prompt_options))
+            self.assertFalse(holds_whole_text(processor, conversation, **prompt_options))
 
-        # the processor's default, as the CustomVoice and VoiceDesign checkpoints set it, which a call still overrides
+        # as the CustomVoice and VoiceDesign checkpoints set it
         processor = self.processor_class.from_pretrained(self.tmpdirname, non_streaming_mode=True)
         for conversation, prompt_options in ((cloned, {}), (plain, {"speaker": "Ryan"}), (instructed, {})):
-            self.assertTrue(holds_whole_text(conversation, **prompt_options))
-            self.assertFalse(holds_whole_text(conversation, non_streaming_mode=False, **prompt_options))
+            self.assertTrue(holds_whole_text(processor, conversation, **prompt_options))
 
     def test_decode_batch_and_save_audio(self):
         processor = self.get_processor()
