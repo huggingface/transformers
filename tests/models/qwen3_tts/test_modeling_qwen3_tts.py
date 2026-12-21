@@ -572,12 +572,15 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
         model = self.get_model()
         lengths = (5, 2)
         batch = self.generate_inputs(lengths, streaming=streaming)
+        # with a repetition penalty, which only sees generated codes: a padded prompt generates what it does alone (long
+        # enough for the tiny model to repeat a code)
+        penalty = {"repetition_penalty": 1.3, "max_new_tokens": 12}
         with torch.no_grad():
-            batched = model.generate(**batch)
+            batched = model.generate(**batch, **penalty)
             for row in range(len(lengths)):
                 single_inputs = build_inputs([random_texts(lengths)[row]], clone_voice=True, streaming=streaming)
                 single_inputs["speaker_embeddings"] = batch["speaker_embeddings"][row : row + 1]
-                single = model.generate(**single_inputs)
+                single = model.generate(**single_inputs, **penalty)
                 num_frames = int(single.audio_codes_mask.sum())
                 torch.testing.assert_close(batched.audio_codes[row, :num_frames], single.audio_codes[0, :num_frames])
 
@@ -605,20 +608,27 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
 
     def test_audio_ends_before_the_end_of_audio_token(self):
         model = self.get_model()
-        inputs = self.generate_inputs(lengths=(5,))
+        inputs = self.generate_inputs(lengths=(5, 3))
         with torch.no_grad():
             free = model.generate(**inputs)
-            # stop at the third generated token: its frame and the ones after it are not audio
+            # an end token passed to `generate`: the one the first prompt generates third
             end_token = int(free.audio_codes[0, 2, 0])
             stopped = model.generate(**inputs, eos_token_id=end_token, pad_token_id=end_token)
             as_list = model.generate(
                 **inputs, eos_token_id=end_token, pad_token_id=end_token, return_dict_in_generate=False
             )
-        first_end = int((free.audio_codes[0, :, 0] == end_token).int().argmax())
-        self.assertEqual(int(stopped.audio_codes_mask.sum()), first_end)
-        torch.testing.assert_close(stopped.audio_codes[0, :first_end], free.audio_codes[0, :first_end])
         self.assertIsInstance(as_list, list)
-        torch.testing.assert_close(as_list[0], stopped.audio_codes[0, :first_end])
+        first_ends = []
+        for row in range(2):
+            # a sample's audio is its frames before its first end token
+            ends = (free.audio_codes[row, :, 0] == end_token).nonzero()
+            first_end = int(ends[0]) if len(ends) else free.audio_codes.shape[1]
+            first_ends.append(first_end)
+            self.assertEqual(int(stopped.audio_codes_mask[row].sum()), first_end)
+            torch.testing.assert_close(stopped.audio_codes[row, :first_end], free.audio_codes[row, :first_end])
+            torch.testing.assert_close(as_list[row], stopped.audio_codes[row, :first_end])
+        # the other prompt went on generating: the first prompt's end token has a frame, which its mask leaves out
+        self.assertGreater(stopped.audio_codes.shape[1], first_ends[0])
 
     def test_generation_without_any_frame(self):
         model = self.get_model()
@@ -697,8 +707,13 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
 
     def test_unsupported_generation_modes_raise(self):
         model = self.get_model()
+        inputs = self.generate_inputs()
         with self.assertRaises(ValueError):
-            model.generate(**self.generate_inputs(), num_beams=2)
+            model.generate(**inputs, num_beams=2)
+        with self.assertRaises(ValueError):
+            model.generate(**inputs, prompt_lookup_num_tokens=2)
+        with self.assertRaisesRegex(ValueError, "Assisted generation"):
+            model.generate(**inputs, assistant_model=self.get_model())
 
 
 @require_torch

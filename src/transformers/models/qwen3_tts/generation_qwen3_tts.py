@@ -112,6 +112,11 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             [`Qwen3TTSProcessor.decode`] decodes as one batch. Otherwise the list of generated frames, one
             `(num_frames, num_code_groups)` tensor per sample.
         """
+        if kwargs.get("assistant_model") is not None:
+            raise ValueError(
+                "Assisted generation is not supported by Qwen3-TTS: each step also generates the remaining codebooks "
+                "of the frame, which only greedy search and sampling account for."
+            )
         input_ids = kwargs.pop("input_ids", inputs)
         codec_ids = kwargs.pop("codec_ids", None)
         codec_mask = kwargs.pop("codec_mask", None)
@@ -134,6 +139,17 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             input_ids = input_ids.repeat_interleave(outputs.sequences.shape[0] // input_ids.shape[0], dim=0)
             outputs.sequences = torch.cat([input_ids.to(outputs.sequences.device), outputs.sequences], dim=-1)
         return outputs
+
+    def _get_logits_processor(
+        self, *args, model_kwargs: dict[str, Any] | None = None, **kwargs
+    ) -> LogitsProcessorList:
+        """
+        The prompt is embedded, so the logits processors only see generated codes, none of them padding: without the
+        prompt's attention mask, the repetition penalty does not skip a left-padded prompt's first generated codes, and
+        a padded prompt generates what it generates alone, as in the original.
+        """
+        model_kwargs = {key: value for key, value in (model_kwargs or {}).items() if key != "attention_mask"}
+        return super()._get_logits_processor(*args, model_kwargs=model_kwargs, **kwargs)
 
     def _prepare_generation_config(
         self, generation_config: GenerationConfig | None, **kwargs: Any
@@ -306,7 +322,11 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         else:
             audio_codes = input_ids.new_zeros(batch_size, 0, self.config.num_code_groups)
         # the frames before the first end-of-audio token, possibly none
-        is_end = audio_codes[..., 0] == self.config.codec_eos_token_id
+        eos_token_ids = generation_config._eos_token_tensor
+        if eos_token_ids is None:
+            is_end = torch.zeros_like(audio_codes[..., 0], dtype=torch.bool)
+        else:
+            is_end = torch.isin(audio_codes[..., 0], eos_token_ids.to(audio_codes.device))
         num_frames = (~is_end).long().cumprod(-1).sum(-1)
         audio_codes_mask = (torch.arange(audio_codes.shape[1], device=audio_codes.device) < num_frames[:, None]).long()
         audio_codes = audio_codes * audio_codes_mask[..., None]
