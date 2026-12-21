@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
@@ -202,13 +203,11 @@ class VibeVoiceGenerationMixin(GenerationMixin):
             "input_ids": torch.full((batch_size, 1), self.config.audio_bos_token_id, dtype=torch.long, device=device),
             "attention_mask": torch.ones((batch_size, 1), dtype=torch.long, device=device),
         }
-        # Reuse the standard config prep to resolve generation defaults for the negative branch
-        negative_generation_config, negative_model_kwargs = self._prepare_generation_config(
-            generation_config, **negative_kwargs
-        )
+        # The positive branch already resolved the generation config
+        negative_generation_config = copy.deepcopy(generation_config)
         # Build the remaining model kwargs (e.g. attention mask) expected by generation
         _, _, negative_model_kwargs = self._prepare_model_inputs(
-            None, model_kwargs=negative_model_kwargs, bos_token_id=self.config.audio_bos_token_id
+            None, model_kwargs=dict(negative_kwargs), bos_token_id=self.config.audio_bos_token_id
         )
         # Prepare generation config for the negative branch
         self._prepare_special_tokens(negative_generation_config, True, device=device)
@@ -263,7 +262,7 @@ class VibeVoiceGenerationMixin(GenerationMixin):
         not over-allocated to the positive branch's length. Only the code paths exercised by VibeVoice are kept:
         decoder-only dynamic and static caches.
         """
-        cache_name = "past_key_values"
+        cache_name = "cache"
 
         # Quick escape route 1: if the user specifies a cache, we only need to check for conflicting arguments.
         user_defined_cache = model_kwargs.get(cache_name)
@@ -274,9 +273,7 @@ class VibeVoiceGenerationMixin(GenerationMixin):
                     "Cache object) is unsupported. Please use only one of the two."
                 )
             if isinstance(user_defined_cache, tuple):
-                raise ValueError(
-                    "Passing a tuple of `past_key_values` is not supported anymore. Please use a `Cache` instance."
-                )
+                raise ValueError("Passing a tuple of `cache` is not supported anymore. Please use a `Cache` instance.")
             return
 
         # Quick escape route 2: if the user specifies no cache is to be used.
@@ -395,10 +392,10 @@ class VibeVoiceGenerationMixin(GenerationMixin):
         negative_input_ids[:, -1] = torch.where(
             diffusion_start_mask, torch.full_like(last_input_id, self.config.audio_bos_token_id), last_input_id
         )
-        if negative_model_kwargs.get("past_key_values") is not None:
+        if negative_model_kwargs.get("cache") is not None:
             mask_4d = diffusion_start_mask.view(-1, 1, 1, 1)
             # Reset the KV cache
-            for layer in negative_model_kwargs["past_key_values"].layers:
+            for layer in negative_model_kwargs["cache"].layers:
                 if isinstance(layer, BaseQuantizedLayer):
                     continue
                 if layer.keys is not None and layer.values is not None:
@@ -615,8 +612,7 @@ class VibeVoiceGenerationMixin(GenerationMixin):
                 model_inputs.pop("padding_mask", None)
                 model_inputs["inputs_embeds"] = inputs_embeds
                 # ============================================
-                with self._optimize_model_for_decode():
-                    outputs = model_forward(**model_inputs, return_dict=True)
+                outputs = model_forward(**model_inputs, return_dict=True)
             prefill_consumed = True
             model_kwargs = self._update_model_kwargs_for_generation(
                 outputs,
@@ -739,7 +735,7 @@ class VibeVoiceGenerationMixin(GenerationMixin):
                 logits=raw_logits,
                 attentions=decoder_attentions,
                 hidden_states=decoder_hidden_states,
-                past_key_values=cache,
+                cache=cache,
                 audio=generated_audio,
             )
         else:

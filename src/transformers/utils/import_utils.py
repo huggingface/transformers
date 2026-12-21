@@ -146,9 +146,9 @@ def resolve_internal_import(module: ModuleType | None, chained_path: str) -> Cal
     return final_module
 
 
-def is_env_variable_true(env_variable: str) -> bool:
+def is_env_variable_true(env_variable: str, default: str | None = None) -> bool:
     """Detect whether `env_variable` has been set to a true value in the environment"""
-    return os.getenv(env_variable, "false").lower() in ("true", "1", "y", "yes", "on")
+    return os.getenv(env_variable, default or "false").lower() in ("true", "1", "y", "yes", "on")
 
 
 def is_env_variable_false(env_variable: str) -> bool:
@@ -174,8 +174,8 @@ TORCHAO_MIN_VERSION = "0.15.0"
 COMPRESSED_TENSORS_MIN_VERSION = "0.15.0"
 AUTOROUND_MIN_VERSION = "0.5.0"
 TRITON_MIN_VERSION = "1.0.0"
-KERNELS_MIN_VERSION = "0.18.0"
-KERNELS_MAX_VERSION = "0.19.0"
+KERNELS_MIN_VERSION = "0.19.1"
+KERNELS_MAX_VERSION = "0.20.0"
 MISTRAL_COMMON_MIN_VERSION = "1.11.5"
 
 
@@ -350,13 +350,13 @@ def get_current_accelerator() -> "torch.device | None":
         return None
 
 
-def get_device_type(device: "torch.device | str | None" = None) -> str:
+def get_device_type(device: "torch.device | str | int | None" = None) -> str:
     """Type of a device (the current accelerator by default, else cpu), with AMD GPUs reported as rocm."""
     import torch
 
     if device is None:
         device = get_current_accelerator() or torch.device("cpu")
-    device_type = torch.device(device).type if isinstance(device, str) else device.type
+    device_type = torch.device(device).type if isinstance(device, (str, int)) else device.type
     return "rocm" if device_type == "cuda" and is_rocm_platform() else device_type
 
 
@@ -640,12 +640,27 @@ def is_torch_tpu_available(check_device: bool = False) -> bool:
 
 @lru_cache
 @_make_compile_constant
+def is_torch_supa_available(check_device: bool = False) -> bool:
+    """Check whether the current PyTorch accelerator is an available Biren  SUPA device."""
+    if not is_torch_available() or not _is_package_available("torch_supa")[0]:
+        return False
+
+    import torch
+
+    accelerator = get_current_accelerator()
+    return accelerator is not None and accelerator.type == "supa" and torch.accelerator.is_available()
+
+
+@lru_cache
+@_make_compile_constant
 def is_torch_bf16_gpu_available() -> bool:
     if not is_torch_available():
         return False
 
     import torch
 
+    if is_torch_supa_available():
+        return torch.supa.is_bf16_supported()  # ty: ignore
     if torch.cuda.is_available():
         return torch.cuda.is_bf16_supported()
     if is_torch_xpu_available():
@@ -730,6 +745,8 @@ def is_torch_tf32_available() -> bool:
         if f"{device_info.major}{device_info.minor}" >= "22":
             return True
         return False
+    if is_torch_supa_available():
+        return is_torch_greater_or_equal("2.9")
     torch_version = getattr(torch, "version")
     if not torch.cuda.is_available() or torch_version.cuda is None:
         return False
@@ -807,6 +824,12 @@ def is_cv2_available() -> bool:
 @_make_compile_constant
 def is_yt_dlp_available() -> bool:
     return _is_package_available("yt_dlp")[0]
+
+
+@lru_cache
+@_make_compile_constant
+def is_zyphra_textnorm_available() -> bool:
+    return _is_package_available("zyphra_textnorm")[0]
 
 
 @lru_cache
@@ -934,7 +957,8 @@ def is_soynlp_available() -> bool:
 @lru_cache
 @_make_compile_constant
 def is_multipart_available() -> bool:
-    return _is_package_available("multipart")[0]
+    # `python-multipart` >= 0.0.13 ships `python_multipart` and deprecates the legacy `multipart` import shim.
+    return _is_package_available("python_multipart")[0] or _is_package_available("multipart")[0]
 
 
 @lru_cache
@@ -1091,8 +1115,9 @@ def is_nncf_available() -> bool:
 
 @lru_cache
 @_make_compile_constant
-def is_onnxruntime_available() -> bool:
-    return _is_package_available("onnxruntime")[0] or _is_package_available("onnxruntime-gpu")[0]
+def is_onnxruntime_available(min_version: str | None = None) -> bool:
+    available, onnxruntime_version = _is_package_available("onnxruntime", return_version=True)
+    return available and (min_version is None or version.parse(onnxruntime_version) >= version.parse(min_version))
 
 
 @lru_cache
@@ -1615,7 +1640,13 @@ def is_soundfile_available() -> bool:
 @lru_cache
 @_make_compile_constant
 def is_timm_available() -> bool:
-    return is_vision_available() and is_torch_available() and _is_package_available("timm")[0]
+    # timm requires PIL/torchvision under the hood so we check all of deps here once
+    return (
+        is_vision_available()
+        and is_torchvision_available()
+        and is_torch_available()
+        and _is_package_available("timm")[0]
+    )
 
 
 @lru_cache
@@ -1654,6 +1685,19 @@ def is_torchao_available(min_version: str = TORCHAO_MIN_VERSION) -> bool:
         return False
     is_available, torchao_version = _is_package_available("torchao", return_version=True)
     return is_available and version.parse(torchao_version) >= version.parse(min_version)
+
+
+@lru_cache
+@_make_compile_constant
+def is_soxr_available() -> bool:
+    return _is_package_available("soxr")[0]
+
+
+@lru_cache
+@_make_compile_constant
+def is_audio_available() -> bool:
+    """The audio core's dependencies, installed with `transformers[audio]`: soundfile to decode, soxr to resample."""
+    return is_soundfile_available() and is_soxr_available()
 
 
 @lru_cache
@@ -1893,7 +1937,8 @@ def is_cuda_stream_capturing() -> bool:
     try:
         import torch
 
-        return torch.cuda.is_current_stream_capturing()
+        # Dynamo can't trace the query, and captures a compiled graph only after tracing it
+        return not is_torchdynamo_compiling() and torch.cuda.is_current_stream_capturing()
     except Exception:
         return False
 
@@ -1922,6 +1967,19 @@ def is_tracing(tensor=None) -> bool:
         _is_tracing |= is_jax_jitting(tensor)
 
     return _is_tracing
+
+
+def is_exporting(tensor=None) -> bool:
+    """Checks whether we are tracing a graph for export: `torch.export`, `torch.jit` or `torch.fx`. Unlike
+    [`is_tracing`], not when compiling or capturing a CUDA graph"""
+    return is_torchdynamo_exporting() or is_jit_tracing() or (tensor is not None and is_torch_fx_proxy(tensor))
+
+
+def is_training(*tensors) -> bool:
+    """Checks whether autograd records the ops on these tensors"""
+    import torch
+
+    return torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors)
 
 
 def torch_compilable_check(cond: Any, msg: str | Callable[[], str], error_type: type[Exception] = ValueError) -> None:
@@ -2045,6 +2103,12 @@ def is_sagemaker_mp_enabled() -> bool:
 def is_training_run_on_sagemaker() -> bool:
     return "SAGEMAKER_JOB_NAME" in os.environ
 
+
+# docstyle-ignore
+AUDIO_IMPORT_ERROR = """
+{0} requires soundfile and soxr, which were not found in your environment. You can install them with pip:
+`pip install transformers[audio]`. Please note that you may need to restart your runtime after installation.
+"""
 
 # docstyle-ignore
 AV_IMPORT_ERROR = """
@@ -2213,6 +2277,13 @@ runtime.
 """
 
 # docstyle-ignore
+SOXR_IMPORT_ERROR = """
+{0} requires the soxr library but it was not found in your environment. You can install it with pip:
+`pip install transformers[audio]`
+Please note that you may need to restart your runtime after installation.
+"""
+
+# docstyle-ignore
 PANDAS_IMPORT_ERROR = """
 {0} requires the pandas library but it was not found in your environment. You can install it with pip as
 explained here: https://pandas.pydata.org/pandas-docs/stable/getting_started/install.html.
@@ -2223,12 +2294,20 @@ Please note that you may need to restart your runtime after installation.
 # docstyle-ignore
 PHONEMIZER_IMPORT_ERROR = """
 {0} requires the phonemizer library but it was not found in your environment. You can install it with pip:
-`pip install phonemizer`. Please note that you may need to restart your runtime after installation.
+`pip install phonemizer`. phonemizer also needs the `espeak-ng` system library, which pip cannot install (e.g.
+`apt install espeak-ng` on Debian/Ubuntu, `brew install espeak-ng` on macOS).
 """
 # docstyle-ignore
 UROMAN_IMPORT_ERROR = """
 {0} requires the uroman library but it was not found in your environment. You can install it with pip:
 `pip install uroman`. Please note that you may need to restart your runtime after installation.
+"""
+
+# docstyle-ignore
+ZYPHRA_TEXTNORM_IMPORT_ERROR = """
+{0} requires the zyphra-textnorm library to normalize the text but it was not found in your environment. You can
+install it with pip: `pip install zyphra-textnorm`. If the text is already in spoken form, pass
+`text_normalization=False` instead.
 """
 
 
@@ -2393,6 +2472,7 @@ MISTRAL_COMMON_IMPORT_ERROR = """
 
 BACKENDS_MAPPING = OrderedDict(
     [
+        ("audio", (is_audio_available, AUDIO_IMPORT_ERROR)),
         ("av", (is_av_available, AV_IMPORT_ERROR)),
         ("bs4", (is_bs4_available, BS4_IMPORT_ERROR)),
         ("cv2", (is_cv2_available, CV2_IMPORT_ERROR)),
@@ -2406,6 +2486,7 @@ BACKENDS_MAPPING = OrderedDict(
         ("pandas", (is_pandas_available, PANDAS_IMPORT_ERROR)),
         ("phonemizer", (is_phonemizer_available, PHONEMIZER_IMPORT_ERROR)),
         ("uroman", (is_uroman_available, UROMAN_IMPORT_ERROR)),
+        ("zyphra_textnorm", (is_zyphra_textnorm_available, ZYPHRA_TEXTNORM_IMPORT_ERROR)),
         ("pretty_midi", (is_pretty_midi_available, PRETTY_MIDI_IMPORT_ERROR)),
         ("levenshtein", (is_levenshtein_available, LEVENSHTEIN_IMPORT_ERROR)),
         ("librosa", (is_librosa_available, LIBROSA_IMPORT_ERROR)),
@@ -2417,6 +2498,7 @@ BACKENDS_MAPPING = OrderedDict(
         ("pytorch_quantization", (is_pytorch_quantization_available, PYTORCH_QUANTIZATION_IMPORT_ERROR)),
         ("sentencepiece", (is_sentencepiece_available, SENTENCEPIECE_IMPORT_ERROR)),
         ("sklearn", (is_sklearn_available, SKLEARN_IMPORT_ERROR)),
+        ("soxr", (is_soxr_available, SOXR_IMPORT_ERROR)),
         ("speech", (is_speech_available, SPEECH_IMPORT_ERROR)),
         ("timm", (is_timm_available, TIMM_IMPORT_ERROR)),
         ("torchaudio", (is_torchaudio_available, TORCHAUDIO_IMPORT_ERROR)),

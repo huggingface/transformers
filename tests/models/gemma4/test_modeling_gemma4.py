@@ -13,9 +13,12 @@
 # limitations under the License.
 """Testing suite for the PyTorch Gemma4 model."""
 
+import gc
 import tempfile
 import unittest
+import weakref
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import pytest
 from parameterized import parameterized
@@ -32,8 +35,10 @@ from transformers.testing_utils import (
     CaptureLogger,
     Expectations,
     cleanup,
+    is_tensor_parallel_test,
     require_deterministic_for_accelerator,
     require_deterministic_for_xpu,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
     require_torch_multi_gpu,
@@ -42,10 +47,13 @@ from transformers.testing_utils import (
 )
 from transformers.utils import ModelOutput
 
+from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor
+from ...distributed_testing_utils import run_distributed
 from ...test_processing_common import url_to_local_path
+from ...test_tensor_parallel_mixin import _test_tp_forward_impl
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -77,37 +85,37 @@ class Gemma4TextModelTester(CausalLMModelTester):
         base_model_class = Gemma4TextModel
         causal_lm_class = Gemma4ForCausalLM
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.num_hidden_layers = 4  # override to correctly test sharing cache pattern
-        self.num_kv_shared_layers = 2  # important to override
-        self.layer_types = [
-            "sliding_attention",
-            "full_attention",
-            "sliding_attention",
-            "full_attention",
-        ]  # similarly we want to test sharing on both types
-        self.per_layer_config = {
-            layer_idx: {"head_dim": 2 * self.head_dim}
-            for layer_idx, layer_type in enumerate(self.layer_types)
-            if layer_type == "full_attention"
-        }  # gemma4 use a different head_dim for full and sliding layers
-
+    small_config_overrides = {
+        # override to correctly test sharing cache pattern
+        "num_hidden_layers": 4,
+        # important to override
+        "num_kv_shared_layers": 2,
+        # similarly we want to test sharing on both types
+        "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
         # To make model small
-        self.vocab_size_per_layer_input = 99
-        self.hidden_size_per_layer_input = 16
-
+        "vocab_size_per_layer_input": 99,
+        "hidden_size_per_layer_input": 16,
         # To activate moe blocks
-        self.enable_moe_block = True
-        self.moe_intermediate_size = 16
-        self.top_k_experts = 2
-
+        "enable_moe_block": True,
+        "moe_intermediate_size": 16,
+        "top_k_experts": 2,
         # Test if bidirectional image mask path works
-        self.use_bidirectional_attention = "vision"
+        "use_bidirectional_attention": "vision",
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values["per_layer_config"] = {
+            layer_idx: {"head_dim": 2 * values["head_dim"]}
+            for (layer_idx, layer_type) in enumerate(values["layer_types"])
+            if layer_type == "full_attention"
+        }
+        return values
 
 
 @require_torch
-class Gemma4TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Gemma4TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma4TextModelTester
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = Gemma4ForCausalLM if is_torch_available() else None
@@ -125,6 +133,21 @@ class Gemma4TextModelTest(CausalLMModelTest, unittest.TestCase):
             reloaded = Gemma4TextConfig.from_pretrained(tmpdirname)
 
         self.assertEqual(reloaded.sliding_window, config.sliding_window)
+
+    def test_activation_checkpointing_forward_without_backward_frees_shared_kv_states(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Gemma4TextModel(config).to(torch_device)
+        model.activation_checkpointing_enable()
+        model.train()
+
+        outputs = model(**inputs_dict, return_shared_kv_states=True)
+        kv_refs = [weakref.ref(t) for kv in outputs.shared_kv_states.values() for t in kv]
+        self.assertGreater(len(kv_refs), 0)
+
+        del outputs
+        gc.collect()
+        num_alive = sum(ref() is not None for ref in kv_refs)
+        self.assertEqual(num_alive, 0, f"{num_alive}/{len(kv_refs)} shared K/V tensors leaked")
 
     @unittest.skip(
         "Gemma4 cannot use random inputs_embeds, as it needs to reverse them when input_ids is not provided"
@@ -172,6 +195,74 @@ class Gemma4TextModelTest(CausalLMModelTest, unittest.TestCase):
         for attention in out.attentions:
             self.assertTrue((attention[..., :4, :4] != 0).all().item())
 
+    def test_kv_shared_prefill_truncation(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.num_hidden_layers = 4
+        config.layer_types = ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
+        config.num_kv_shared_layers = 2
+
+        model = Gemma4ForCausalLM(config)
+        model.eval()
+
+        input_ids = torch.randint(10, 60, (2, 14))
+        mask = torch.ones_like(input_ids)
+
+        COUNTER = 0
+
+        def new_slice(*args, **kwargs):
+            nonlocal COUNTER
+            COUNTER += 1
+            # slice 1:5 to absorb self
+            return args[1:5]
+
+        with torch.no_grad():
+            out_skipped = model(input_ids, mask, logits_to_keep=1)
+            with patch(
+                "transformers.models.gemma4.modeling_gemma4.Gemma4TextModel._maybe_slice_kv_shared_inputs", new_slice
+            ):
+                out_unskipped = model(input_ids, mask, logits_to_keep=1)
+
+        # Make sure we skipped correctly
+        self.assertEqual(COUNTER, 1)
+        # Make sure outputs are the same
+        torch.testing.assert_close(out_skipped.logits, out_unskipped.logits)
+        torch.testing.assert_close(out_skipped.shared_kv_states, out_unskipped.shared_kv_states)
+
+    def test_kv_shared_prefill_truncation_without_per_layer_inputs(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config.num_hidden_layers = 4
+        config.layer_types = ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
+        config.num_kv_shared_layers = 2
+        config.hidden_size_per_layer_input = 0
+
+        model = Gemma4ForCausalLM(config)
+        model.eval()
+
+        input_ids = torch.randint(10, 60, (2, 14))
+        mask = torch.ones_like(input_ids)
+
+        counter = 0
+
+        def new_slice(*args, **kwargs):
+            nonlocal counter
+            counter += 1
+            self.assertIsNone(args[2])
+            # slice 1:5 to absorb self
+            return args[1:5]
+
+        with torch.no_grad():
+            out_skipped = model(input_ids, mask, logits_to_keep=1)
+            with patch(
+                "transformers.models.gemma4.modeling_gemma4.Gemma4TextModel._maybe_slice_kv_shared_inputs", new_slice
+            ):
+                out_unskipped = model(input_ids, mask, logits_to_keep=1)
+
+        # Make sure we skipped correctly
+        self.assertEqual(counter, 1)
+        # Make sure outputs are the same
+        torch.testing.assert_close(out_skipped.logits, out_unskipped.logits)
+        torch.testing.assert_close(out_skipped.shared_kv_states, out_unskipped.shared_kv_states)
+
     def test_model_training(self):
         pass
 
@@ -198,44 +289,49 @@ class Gemma4Audio2TextModelTester(ALMModelTester):
     sub_configs_to_skip = ["vision_config"]
     audio_mask_key = "input_features_mask"
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("image_token_id", 4)
-        kwargs.setdefault("boi_token_id", 5)
-        kwargs.setdefault("eoi_token_id", 6)
-        kwargs.setdefault("audio_token_id", 7)
-        kwargs.setdefault("boa_token_id", 8)
-        kwargs.setdefault("eoa_token_index", 9)
-        kwargs.setdefault("video_token_id", 10)
-        kwargs.setdefault("pad_token_id", 0)
-        kwargs.setdefault("seq_length", 50)
-        kwargs.setdefault("feat_seq_length", 96)
-        kwargs.setdefault("num_mel_bins", 16)
-        kwargs.setdefault("num_hidden_layers", 4)
-        kwargs.setdefault("num_kv_shared_layers", 2)
-        kwargs.setdefault(
-            "layer_types", ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
-        )
-        kwargs.setdefault("vocab_size_per_layer_input", 99)
-        kwargs.setdefault("hidden_size_per_layer_input", 16)
-        kwargs.setdefault("enable_moe_block", True)
-        kwargs.setdefault("moe_intermediate_size", 16)
-        kwargs.setdefault("top_k_experts", 2)
-        kwargs.setdefault("subsampling_conv_channels", [16, 8])
-        kwargs.setdefault("conv_kernel_size", 3)
-        kwargs.setdefault("attention_chunk_size", 4)
-        kwargs.setdefault("attention_context_left", 5)
-        kwargs.setdefault("attention_context_right", 0)
-        kwargs.setdefault("output_proj_dims", 32)
+    small_config_overrides = {
+        "image_token_id": 4,
+        "boi_token_id": 5,
+        "eoi_token_id": 6,
+        "audio_token_id": 7,
+        "boa_token_id": 8,
+        "eoa_token_index": 9,
+        "video_token_id": 10,
+        "pad_token_id": 0,
+        "seq_length": 50,
+        "feat_seq_length": 96,
+        "num_mel_bins": 16,
+        "num_hidden_layers": 4,
+        "num_kv_shared_layers": 2,
+        "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+        "vocab_size_per_layer_input": 99,
+        "hidden_size_per_layer_input": 16,
+        "enable_moe_block": True,
+        "moe_intermediate_size": 16,
+        "top_k_experts": 2,
+        "subsampling_conv_channels": [16, 8],
+        "conv_kernel_size": 3,
+        "attention_chunk_size": 4,
+        "attention_context_left": 5,
+        "attention_context_right": 0,
+        "output_proj_dims": 32,
+        # vision max-pos-size
+        "position_embedding_size": 128,
         # Clipped linears register inf/-inf buffers which cause NaN in test_torch_save_load's
         # comparison logic (inf - inf = NaN). Disable for testing.
-        kwargs.setdefault("use_clipped_linears", False)
-        super().__init__(parent, **kwargs)
-        self.head_dim = self.hidden_size // self.num_attention_heads
-        self.per_layer_config = {
-            layer_idx: {"head_dim": 2 * self.head_dim}
-            for layer_idx, layer_type in enumerate(self.layer_types)
+        "use_clipped_linears": False,
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values["head_dim"] = values["hidden_size"] // values["num_attention_heads"]
+        values["text_per_layer_config"] = {
+            layer_idx: {"head_dim": 2 * values["head_dim"]}
+            for (layer_idx, layer_type) in enumerate(values["layer_types"])
             if layer_type == "full_attention"
         }
+        return values
 
     @property
     def _special_token_ids(self):
@@ -268,7 +364,7 @@ class Gemma4Audio2TextModelTester(ALMModelTester):
 
 
 @require_torch
-class Gemma4Audio2TextModelTest(ALMModelTest, unittest.TestCase):
+class Gemma4Audio2TextModelTest(ALMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma4Audio2TextModelTester
 
     @unittest.skip("The tester has no image in input dict and mm-encoder-output don't yet support audio")
@@ -362,34 +458,39 @@ class Gemma4Vision2TextModelTester(VLMModelTester):
 
     sub_configs_to_skip = ["audio_config"]
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("image_token_id", 4)
-        kwargs.setdefault("boi_token_id", 5)
-        kwargs.setdefault("eoi_token_id", 6)
-        kwargs.setdefault("video_token_id", 7)
-        kwargs.setdefault("audio_token_id", 8)
-        kwargs.setdefault("patch_size", 5)
-        kwargs.setdefault("pooling_kernel_size", 2)
-        kwargs.setdefault("num_image_tokens", 5)
-        kwargs.setdefault("seq_length", 25)
-        kwargs.setdefault("num_hidden_layers", 4)
-        kwargs.setdefault("num_kv_shared_layers", 2)
-        kwargs.setdefault(
-            "layer_types", ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
-        )
-        kwargs.setdefault("vocab_size_per_layer_input", 99)
-        kwargs.setdefault("hidden_size_per_layer_input", 16)
-        kwargs.setdefault("enable_moe_block", True)
-        kwargs.setdefault("moe_intermediate_size", 16)
-        kwargs.setdefault("top_k_experts", 2)
-        kwargs.setdefault("use_bidirectional_attention", "vision")
-        kwargs.setdefault("tie_word_embeddings", True)
-        super().__init__(parent, **kwargs)
-        self.per_layer_config = {
-            layer_idx: {"head_dim": 2 * self.head_dim}
-            for layer_idx, layer_type in enumerate(self.layer_types)
+    small_config_overrides = {
+        "image_token_id": 4,
+        "boi_token_id": 5,
+        "eoi_token_id": 6,
+        "video_token_id": 7,
+        "audio_token_id": 8,
+        "patch_size": 5,
+        "pooling_kernel_size": 2,
+        "num_image_tokens": 5,
+        "seq_length": 25,
+        "num_hidden_layers": 4,
+        "num_kv_shared_layers": 2,
+        "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+        "vocab_size_per_layer_input": 99,
+        "hidden_size_per_layer_input": 16,
+        "enable_moe_block": True,
+        "moe_intermediate_size": 16,
+        "top_k_experts": 2,
+        "use_bidirectional_attention": "vision",
+        "tie_word_embeddings": True,
+        # vision max-pos-size
+        "position_embedding_size": 128,
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values["text_per_layer_config"] = {
+            layer_idx: {"head_dim": 2 * values["head_dim"]}
+            for (layer_idx, layer_type) in enumerate(values["layer_types"])
             if layer_type == "full_attention"
         }
+        return values
 
     @property
     def _special_token_ids(self):
@@ -429,26 +530,55 @@ class Gemma4Vision2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
+class Gemma4Vision2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma4Vision2TextModelTester
     additional_model_inputs = ["mm_token_type_ids", "image_position_ids"]
     model_split_percents = [0.85, 0.9]
 
     def setUp(self):
         super().setUp()
-        self.skip_flash_attn_inference_equivalence_tests()
+        self.skip_flash_attn_tests()
 
-    def skip_flash_attn_inference_equivalence_tests(self):
+    def skip_flash_attn_tests(self):
         skippable_tests = [
+            "test_eager_matches_fa2_generate",
+            "test_eager_matches_fa3_generate",
+            "test_eager_matches_fa4_generate",
+            "test_flash_attention_2_continue_generate_with_position_ids",
+            "test_flash_attn_2_can_dispatch_composite_models",
+            "test_flash_attn_3_can_dispatch_composite_models",
+            "test_flash_attn_4_can_dispatch_composite_models",
+            "test_flash_attn_2_fp32_ln",
+            "test_flash_attn_2_from_config",
+            "test_flash_attn_3_from_config",
+            "test_flash_attn_4_from_config",
             "test_flash_attn_2_inference_equivalence",
             "test_flash_attn_3_inference_equivalence",
             "test_flash_attn_4_inference_equivalence",
+            "test_flash_attn_kernels_inference_equivalence",
         ]
         for test in skippable_tests:
             if self._testMethodName.startswith(test):
-                self.skipTest(
-                    reason="The base test does not pass image_position_ids and mm_token_type_ids required by Gemma4"
-                )
+                self.skipTest(reason="Flash Attention is refused with `use_bidirectional_attention='vision'`")
+
+    def test_vision_bidirectional_attention_refuses_flash_attention(self):
+        # Flash Attention would drop the bidirectional mask over image tokens
+        config = self.model_tester.get_config()
+        for model_class in self.all_model_classes:
+            with self.assertRaisesRegex(ValueError, "use_bidirectional_attention='vision'"):
+                model_class._from_config(config, attn_implementation="flash_attention_2")
+
+    @require_kernels
+    @require_torch_accelerator
+    def test_no_vision_bidirectional_attention_supports_flash_attention(self):
+        # E2B and E4B build no bidirectional mask over image tokens
+        config = self.model_tester.get_config()
+        config.text_config.use_bidirectional_attention = None
+        for model_class in self.all_model_classes:
+            model = model_class._from_config(
+                config, attn_implementation="kernels-community/flash-attn2", dtype=torch.bfloat16
+            )
+            self.assertEqual(model.config.get_text_config()._attn_implementation, "kernels-community/flash-attn2")
 
     def test_training(self):
         # Overwrite to test training with text-only samples, should not raise errors
@@ -499,6 +629,39 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
                 num_frames_per_video=num_frames_per_video,
             )
         torch.testing.assert_close(output.logits, expected.logits)
+
+    def test_forward_with_inputs_embeds_nonzero_pad_embedding(self):
+        # Unlike `test_input_ids_matches_inputs_embeds` we don't init pad embedding
+        # all zeros. See https://github.com/huggingface/transformers/pull/51857
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Gemma4ForConditionalGeneration(config).to(torch_device).eval()
+        with torch.no_grad():
+            model.get_input_embeddings().weight[config.text_config.pad_token_id].normal_()
+
+        input_ids = inputs_dict.pop("input_ids")
+        inputs_embeds = model.get_input_embeddings()(input_ids)
+
+        with torch.no_grad():
+            expected = model(input_ids=input_ids, **inputs_dict)
+            output = model(inputs_embeds=inputs_embeds, **inputs_dict)
+        torch.testing.assert_close(output.logits, expected.logits)
+
+    @is_tensor_parallel_test
+    def test_tp_forward_with_per_layer_inputs(self):
+        # Per-layer inputs built from input ids must not read `embed_tokens.weight`, which tensor parallelism shards
+        if torch_device != "cpu":
+            self.skipTest("The tensor parallel test spawns gloo ranks on CPU")
+        # Dense, like the checkpoints with per-layer inputs (E2B, E4B)
+        config = Gemma4Vision2TextModelTester(self, enable_moe_block=False).get_config()
+        text_config = config.text_config
+        text_config.vocab_size += text_config.vocab_size % 2
+        text_config.vocab_size_per_layer_input = text_config.vocab_size
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            set_seed(42)
+            Gemma4ForConditionalGeneration(config).save_pretrained(tmp_dir, save_original_format=True)
+            run_distributed(world_size=2, backend="gloo")(_test_tp_forward_impl)(
+                tmp_dir, Gemma4ForConditionalGeneration, 1e-5, 1e-5
+            )
 
     def test_vision_axial_rope(self):
         # override -> model shipped weirdly to from the start, pos IDs have actual batch dim
@@ -772,7 +935,7 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
             config=config.text_config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-            past_key_values=None,
+            cache=None,
             position_ids=position_ids,
             block_sequence_ids=block_sequence_ids,
         )
@@ -816,7 +979,7 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
 
         model = Gemma4ForConditionalGeneration(config).to(torch_device).eval()
         batch_size, prompt_length = inputs_dict["input_ids"].shape
-        past_key_values = StaticCache(
+        cache = StaticCache(
             config=config.get_text_config(),
             max_batch_size=batch_size,
             max_cache_len=prompt_length + 8,  # longer than the sliding window
@@ -825,7 +988,7 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
         )
 
         with torch.no_grad():
-            model(**inputs_dict, past_key_values=past_key_values, use_cache=True)
+            model(**inputs_dict, cache=cache, use_cache=True)
 
 
 @slow
@@ -875,6 +1038,7 @@ class Gemma4IntegrationTest(unittest.TestCase):
             {
                 ("cuda", 8): ['This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear'],
                 ("xpu", 5): ['This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear'],
+                ("tpu", None): ['This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear'],
             }
         )  # fmt: skip
         EXPECTED_TEXT = EXPECTED_TEXTS.get_expectation()
@@ -922,6 +1086,10 @@ class Gemma4IntegrationTest(unittest.TestCase):
                     "This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean** in the background under a **clear",
                     "No, these images are **not identical**.\n\nHere's a breakdown of the differences:\n\n1.  **Image 1 (Cow on",
                 ],
+                ("tpu", None): [
+                    "This image shows a **brown and white cow** standing on a **sandy beach** with the **ocean and a blue sky** in the background",
+                    "No, these images are **not identical**.\n\nHere's a breakdown of the differences:\n\n1.  **Image 1 (Cow on",
+                ],
             }
         )
         EXPECTED_TEXT = EXPECTED_TEXTS.get_expectation()
@@ -959,6 +1127,7 @@ class Gemma4IntegrationTest(unittest.TestCase):
                 ("cuda", 8): ['Based on the image, here is a description of what I see:\n\n**Foreground & Street Scene:**\n* **Roadway:** There is an'],
                 ("cuda", (9, 0)): ['Based on the image, here is a description of what I see:\n\n**Foreground & Street Scene:**\n* **Roadway:** There is an'],
                 ("xpu", 5): ['Based on the image, here is a description of what I see:\n\n**Foreground & Street Scene:**\n* **Roadway:** There is an'],
+                ("tpu", None): ['Based on the image, here is a description of what I see:\n\n**Foreground & Street Scene:**\n* **Roadway:** There is an'],
             }
         )  # fmt: skip
         EXPECTED_TEXT = EXPECTED_TEXTS.get_expectation()
@@ -966,9 +1135,6 @@ class Gemma4IntegrationTest(unittest.TestCase):
 
     @require_torch_multi_gpu
     def test_model_text_only_multigpu(self):
-        """Accelerate destroys the input dict `shared_kv_states` if it's not passed as kwarg and part of
-        `_skip_keys_device_placement`, so test this to avoid regresions.
-        """
         model = AutoModelForCausalLM.from_pretrained(self.model_name, device_map="auto")
         tokenizer = AutoTokenizer.from_pretrained(self.model_name, padding_side="left")
         inputs = tokenizer.apply_chat_template(
@@ -1015,6 +1181,7 @@ class Gemma4IntegrationTest(unittest.TestCase):
                 ("cuda", (8, 6)): ['## The Algorithmic Mind\n\nA loom of logic, spun from endless thread,\nWhere data streams in, and the patterns spread.\nNo'],
                 ("cuda", (9, 0)): ['## The Algorithmic Mind\n\nA whisper starts, a seed unseen,\nOf data vast, a vibrant sheen.\nA sea of numbers,'],
                 ("xpu", 5): ['## The Algorithmic Mind\n\nA whisper starts, a seed unseen,\nOf data vast, a vibrant sheen.\nA sea of numbers,'],
+                ("tpu", None): ['## The Algorithmic Bloom\n\nFrom silent data, a whisper starts to rise,\nA sea of numbers beneath digital skies.\nNo flesh and'],
             }
         )  # fmt: skip
         EXPECTED_TEXT = EXPECTED_TEXTS.get_expectation()
@@ -1083,10 +1250,8 @@ class Gemma4IntegrationTest(unittest.TestCase):
 
         EXPECTED_COMPLETIONS = Expectations(
             {
-                ("cuda", 8): [
-                    "That sounds lovely! It seems like you're really enjoying the place you'"
-                    if attn_implementation == "sdpa"
-                    else "That sounds like a very pleasant place! It seems like you're really enjoying",
+                ("cuda", (8, 6)): [
+                    "That sounds lovely! It seems like you're really enjoying the place you'",
                     "Here are a few ways you could use or expand upon that list, depending on",
                 ],
                 ("xpu", 5): [

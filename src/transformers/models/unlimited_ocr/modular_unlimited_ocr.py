@@ -26,10 +26,11 @@ from ...cache_utils import (
     DynamicCache,
     DynamicLayer,
     DynamicSlidingWindowLayer,
-    StaticSlidingWindowLayer,
+    StaticLayer,
 )
 from ...configuration_utils import PreTrainedConfig
 from ...feature_extraction_utils import BatchFeature
+from ...generation import CompileConfig
 from ...image_transforms import group_images_by_shape, reorder_images
 from ...image_utils import PILImageResampling, SizeDict
 from ...masking_utils import (
@@ -42,7 +43,7 @@ from ...masking_utils import (
 )
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import slice_logits_to_keep
-from ...processing_utils import ProcessorMixin, Unpack
+from ...processing_utils import MultiModalData, ProcessorMixin, Unpack
 from ...tokenization_utils_base import TextInput
 from ...utils import (
     TensorType,
@@ -53,7 +54,8 @@ from ...utils import (
     logging,
     torch_int,
 )
-from ...utils.generic import merge_with_config_defaults
+from ...utils.deprecation import deprecate_kwarg
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..clip.configuration_clip import CLIPVisionConfig
 from ..clip.modeling_clip import CLIPAttention, CLIPEncoderLayer, CLIPVisionEmbeddings, CLIPVisionModel
@@ -212,7 +214,7 @@ class UnlimitedOcrImageProcessor(DeepseekOcr2ImageProcessor):
 
 
 class UnlimitedOcrProcessor(DeepseekOcr2Processor):
-    valid_processor_kwargs = AttributeError()
+    images_kwargs = AttributeError()
     skip_tensor_conversion = ["video_metadata", "text_replacement_offsets", "num_local_patches", "patches_grid"]
 
     def __init__(
@@ -238,18 +240,59 @@ class UnlimitedOcrProcessor(DeepseekOcr2Processor):
         )
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> TextInput:
-        image_size = kwargs.get("size") or self.image_processor.size
-        tile_size = kwargs.get("tile_size") or self.image_processor.tile_size
+        patches_grid = (
+            image_inputs["patches_grid"][image_idx] if image_inputs["num_local_patches"][image_idx] else None
+        )
+        return self.image_token * self._get_num_image_tokens(patches_grid, **kwargs)
+
+    def _get_num_image_tokens(self, patches_grid, size=None, tile_size=None, **kwargs) -> int:
+        image_size = size or self.image_processor.size
+        tile_size = tile_size or self.image_processor.tile_size
         size = max(image_size["height"], image_size["width"])
 
         num_queries_global = math.ceil(size // self.patch_size / self.downsample_ratio)
         num_queries_local = math.ceil(tile_size // self.patch_size / self.downsample_ratio)
 
-        num_columns, num_rows = image_inputs["patches_grid"][image_idx]
         num_tokens = num_queries_global * (num_queries_global + 1) + 1
-        if image_inputs["num_local_patches"][image_idx] > 0:
+        if patches_grid is not None:
+            num_columns, num_rows = patches_grid
             num_tokens += (num_rows * num_queries_local) * (num_columns * num_queries_local + 1)
-        return self.image_token * num_tokens
+        return num_tokens
+
+    def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+        """
+        Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
+
+        Args:
+            image_sizes (`list[list[int]]`, *optional*):
+                The input sizes formatted as (height, width) per each image.
+
+        Returns:
+            `MultiModalData`: A `MultiModalData` object holding number of tokens per each of the provided
+            input modalities, along with other useful data.
+        """
+        vision_data = {}
+        if image_sizes is not None:
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["images_kwargs"]
+            )
+            min_patches = images_kwargs["min_patches"]
+            max_patches = images_kwargs["max_patches"]
+            tile_size = images_kwargs["tile_size"]
+            crop_to_patches = images_kwargs["crop_to_patches"]
+
+            num_image_tokens = []
+            for height, width in image_sizes:
+                # Images larger than a tile are also cropped into a grid of local patches
+                patches_grid = None
+                if crop_to_patches and max(height, width) > tile_size:
+                    patches_grid = get_optimal_tiled_canvas(
+                        (height, width), (tile_size, tile_size), min_patches, max_patches
+                    )
+                num_image_tokens.append(self._get_num_image_tokens(patches_grid, **images_kwargs))
+            num_image_patches = [1] * len(image_sizes)
+            vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
+        return MultiModalData(**vision_data)
 
     def batch_decode(self, *args, return_detections: bool = False, **kwargs):
         """
@@ -819,7 +862,7 @@ class UnlimitedOcrDynamicReferenceSlidingWindowLayer(DynamicSlidingWindowLayer):
             self.prefill_cumulative_length = new_prefill_length
 
 
-class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
+class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticLayer):
     """
     A static cache layer that stores the key and value states as static tensors of shape
     `[batch_size, num_heads, min(max_cache_len, prefill_length + sliding_window), head_dim]`.
@@ -842,11 +885,12 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
     """
 
     _layer_type = "reference_sliding_attention"
+    is_sliding = True
 
     def __init__(self, max_cache_len: int, sliding_window: int, **kwargs):
-        super().__init__(max_cache_len=max_cache_len, sliding_window=sliding_window, **kwargs)
-        # Effective sliding window length is determined by max_cache_len in parent
+        super().__init__(max_cache_len=min(max_cache_len, sliding_window))
         self.sliding_window = self.max_cache_len
+        self.cumulative_length_int = 0
         self.prefill_max_cache_len = max_cache_len - self.sliding_window
         self.prefill_length: int | None = None
         self.prefill_cumulative_length: int = 0
@@ -911,7 +955,7 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
             value_states = value_states[..., prefill_kv_length:, :]
 
         # Decode
-        sliding_keys, sliding_values = super().update(key_states, value_states, *args, **kwargs)
+        sliding_keys, sliding_values = self._update_sliding_states(key_states, value_states)
 
         # The parent returned the original buffers
         if sliding_keys is self.keys:
@@ -922,6 +966,37 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
             torch.cat((self.prefill_keys, sliding_keys), dim=-2),
             torch.cat((self.prefill_values, sliding_values), dim=-2),
         )
+
+    def _update_sliding_states(self, key_states, value_states):
+        # Reference slots and decode slots share a buffer. Keep decode states left-aligned so their
+        # offset never shifts the permanent reference slots into negative (unwritten) mask positions.
+        length = key_states.shape[-2]
+        current_length = self.cumulative_length_int
+        self.cumulative_length_int += length
+        if current_length + length <= self.max_cache_len:
+            positions = torch.arange(length, device=self.device) + self.cumulative_length
+            self.keys[:, :, positions] = key_states
+            self.values[:, :, positions] = value_states
+            self.cumulative_length.add_(length)
+            return self.keys, self.values
+
+        if current_length >= self.max_cache_len and length == 1:
+            # Tensor indexing prevents unsafe shift/copy fusion (pytorch/pytorch#159855).
+            keys, values = self.keys.roll(-1, dims=-2), self.values.roll(-1, dims=-2)
+            index = torch.tensor([-1], dtype=torch.long, device=self.device)
+            keys[:, :, index] = key_states
+            values[:, :, index] = value_states
+            self.keys.copy_(keys)
+            self.values.copy_(values)
+            return self.keys, self.values
+
+        start = 1 if current_length >= self.max_cache_len else 0
+        end = min(current_length, self.max_cache_len)
+        keys = torch.cat((self.keys[:, :, start:end, :], key_states), dim=-2)
+        values = torch.cat((self.values[:, :, start:end, :], value_states), dim=-2)
+        self.keys.copy_(keys[:, :, -self.max_cache_len :, :])
+        self.values.copy_(values[:, :, -self.max_cache_len :, :])
+        return keys, values
 
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
         """Return the length and offset of the cache, used to generate the attention mask"""
@@ -936,11 +1011,15 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
             kv_length = max(
                 prefill_length + self.sliding_window,
                 # Query exceeds prefill and maybe also sliding window
-                self.prefill_cumulative_length + super().get_seq_length() + query_length,
+                self.prefill_cumulative_length + self.cumulative_length_int + query_length,
             )
         # Decode
         else:
-            kv_length, kv_offset = super().get_mask_sizes(query_length)
+            kv_offset = max(self.cumulative_length_int - self.sliding_window + 1, 0)
+            if self.cumulative_length_int >= self.sliding_window:
+                kv_length = self.sliding_window + query_length - 1
+            else:
+                kv_length = max(self.sliding_window, self.cumulative_length_int + query_length)
             kv_length += self.prefill_length
 
         # Returned kv_offset is with respect to sliding window keys.
@@ -955,15 +1034,27 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
         return min(max_cache_len, self.prefill_length + self.sliding_window)
 
     def get_seq_length(self) -> int:
-        return self.prefill_cumulative_length + super().get_seq_length()
+        return self.prefill_cumulative_length + self.cumulative_length_int
 
     def set_prefill_length(self, prefill_length: int) -> None:  # trf-ignore: TRF033
         """Declare how many leading tokens are prefill states, before they are cached."""
         if self.prefill_length is None:
             self.prefill_length = min(prefill_length, self.prefill_max_cache_len)
 
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        # The window is tracked with a python int, so a static graph would be re-compiled every forward
+        if compile_config.dynamic is False:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} will re-compile every forward with `dynamic=False`. We overrode the compile_config with "
+                    "`dynamic=True`"
+                )
+            compile_config.dynamic = True
+        return compile_config
+
     def reset(self) -> None:
         super().reset()
+        self.cumulative_length_int = 0
         if self.is_initialized:
             # This also zeros the self.prefill_keys, self.keys, etc. views
             self.all_keys.zero_()
@@ -1016,12 +1107,22 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
             torch._dynamo.mark_static_address(self.keys)
             torch._dynamo.mark_static_address(self.values)
 
+    @property
+    def is_croppable(self) -> bool:
+        """
+        Whether `crop` can put this layer back as it was.
+        """
+        # We don't know yet, so let's be extra careful
+        if self.prefill_length is None:
+            return False
+        return self.prefill_max_cache_len <= self.prefill_length
+
 
 def create_reference_sliding_window_causal_mask(
     config: PreTrainedConfig,
     inputs_embeds: torch.Tensor,
     attention_mask: torch.Tensor | None,
-    past_key_values: Cache | None,
+    cache: Cache | None,
     position_ids: torch.Tensor | None = None,
     or_mask_function: Callable | None = None,
     and_mask_function: Callable | None = None,
@@ -1030,10 +1131,8 @@ def create_reference_sliding_window_causal_mask(
     allow_is_causal_skip: bool = False,
 ) -> torch.Tensor | BlockMask | None:
     layer = None
-    if past_key_values is not None:
-        layer = next(
-            (layer for layer in past_key_values.layers if layer._layer_type == "reference_sliding_attention"), None
-        )
+    if cache is not None:
+        layer = next((layer for layer in cache.layers if layer._layer_type == "reference_sliding_attention"), None)
 
     if layer is None:
         prefill_length = float("inf")
@@ -1054,11 +1153,18 @@ def create_reference_sliding_window_causal_mask(
     if or_mask_function is not None:
         prefill_mask_function = or_masks(prefill_mask_function, or_mask_function)
 
+    # Flash Attention attends to the whole cache (the prefill and the last window), which is right unless several
+    # tokens follow the prefill in one forward: the overlay is kept then, so that Flash Attention raises
+    prefill_cumulative_length = 0 if layer is None else layer.prefill_cumulative_length
+    num_tokens_after_prefill = inputs_embeds.shape[1] - (prefill_length - prefill_cumulative_length)
+    if is_flash_attention_requested(config) and num_tokens_after_prefill <= 1:
+        prefill_mask_function = or_mask_function
+
     return create_sliding_window_causal_mask(
         config=config,
         inputs_embeds=inputs_embeds,
         attention_mask=attention_mask,
-        past_key_values=past_key_values,
+        cache=cache,
         position_ids=position_ids,
         or_mask_function=prefill_mask_function,
         and_mask_function=and_mask_function,
@@ -1069,12 +1175,13 @@ def create_reference_sliding_window_causal_mask(
 
 
 class UnlimitedOcrTextModel(DeepseekOcr2TextModel):
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -1085,12 +1192,12 @@ class UnlimitedOcrTextModel(DeepseekOcr2TextModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
 
         # It may already have been prepared by, e.g., `generate`
         if position_ids is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
@@ -1099,7 +1206,7 @@ class UnlimitedOcrTextModel(DeepseekOcr2TextModel):
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
-                "past_key_values": past_key_values,
+                "cache": cache,
                 "position_ids": position_ids,
             }
 
@@ -1117,7 +1224,7 @@ class UnlimitedOcrTextModel(DeepseekOcr2TextModel):
                 attention_mask=causal_mask_mapping[self.config.layer_types[layer_idx]],
                 position_embeddings=position_embeddings,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 use_cache=use_cache,
                 **kwargs,
             )
@@ -1125,7 +1232,7 @@ class UnlimitedOcrTextModel(DeepseekOcr2TextModel):
         hidden_states = self.norm(hidden_states)
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
+            cache=cache,
         )
 
 
@@ -1215,6 +1322,7 @@ class UnlimitedOcrModel(DeepseekOcr2Model):
             **local_outputs,
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -1224,7 +1332,7 @@ class UnlimitedOcrModel(DeepseekOcr2Model):
         patches_grid: list[list[int]] | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
@@ -1261,19 +1369,12 @@ class UnlimitedOcrModel(DeepseekOcr2Model):
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             use_cache=use_cache,
             **kwargs,
         )
 
-        return UnlimitedOcrModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            past_key_values=outputs.past_key_values,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            image_hidden_states=mm_encoder_outputs["image"].pooler_output if mm_encoder_outputs.get("image") else None,
-            router_logits=outputs.router_logits,
-        )
+        return UnlimitedOcrModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
 
 # Cannot inherit from XYZForConditionalGeneration as this results in MRO clashes between GenerationMixin
@@ -1319,6 +1420,7 @@ class UnlimitedOcrForConditionalGeneration(UnlimitedOcrPreTrainedModel, Unlimite
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -1328,7 +1430,7 @@ class UnlimitedOcrForConditionalGeneration(UnlimitedOcrPreTrainedModel, Unlimite
         patches_grid: list[list[int]] | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -1410,7 +1512,7 @@ class UnlimitedOcrForConditionalGeneration(UnlimitedOcrPreTrainedModel, Unlimite
             patches_grid=patches_grid,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             mm_encoder_outputs=mm_encoder_outputs,
@@ -1433,10 +1535,10 @@ class UnlimitedOcrForConditionalGeneration(UnlimitedOcrPreTrainedModel, Unlimite
         return UnlimitedOcrCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            image_hidden_states=outputs.image_hidden_states,
+            image_outputs=outputs.image_outputs,
             router_logits=outputs.router_logits,
         )
 

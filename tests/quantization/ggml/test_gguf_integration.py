@@ -27,6 +27,7 @@ from transformers import (
     Lfm2ForCausalLM,
     Qwen3_5ForCausalLM,
     Qwen3_5MoeForCausalLM,
+    Qwen3ForCausalLM,
 )
 from transformers.testing_utils import (
     require_gguf,
@@ -498,6 +499,19 @@ class Lfm2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
     quantized_gguf_file = "LFM2.5-230M-Q4_K_M.gguf"
     reference_repo = "LiquidAI/LFM2.5-230M"
     model_class = Lfm2ForCausalLM
+
+    prompt = "The capital of France is Paris. The capital of Germany is"
+    expected_completion = " Berlin"
+
+
+@require_torch_accelerator
+@slow
+class Qwen3GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
+    gguf_repo = "unsloth/Qwen3-0.6B-GGUF"
+    gguf_file = "Qwen3-0.6B-BF16.gguf"
+    quantized_gguf_file = "Qwen3-0.6B-Q4_K_M.gguf"
+    reference_repo = "Qwen/Qwen3-0.6B"
+    model_class = Qwen3ForCausalLM
 
     prompt = "The capital of France is Paris. The capital of Germany is"
     expected_completion = " Berlin"

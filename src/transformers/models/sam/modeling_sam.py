@@ -998,11 +998,10 @@ class SamPreTrainedModel(PreTrainedModel):
     base_model_prefix = "sam"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    _no_split_modules = ["SamVisionLayer"]
+    _no_split_modules = ["SamVisionLayer", "SamTwoWayAttentionBlock"]
     supports_gradient_checkpointing = True
     _supports_sdpa = True
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Module):
         super()._init_weights(module)
         if isinstance(module, SamVisionAttention):

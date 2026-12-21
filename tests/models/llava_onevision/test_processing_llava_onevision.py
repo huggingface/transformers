@@ -109,3 +109,54 @@ class LlavaOnevisionProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         image_tokens = (inputs["input_ids"] == image_token_index).sum().item()
         self.assertEqual(expected_image_tokens, image_tokens)
+
+    def _check_num_image_tokens_match_processor_call(self, processor, **kwargs):
+        # overwrite because processor treats nested-images differently at call and
+        # the helper-fn has no way to infer if inputs are nested or flat!
+        if processor.tokenizer.pad_token_id is None:
+            processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
+
+        # Generate random sized images in every run so we check different sizes in each CI-run
+        # Flakiness will be our friend in catching edge cases
+        image_inputs = self.prepare_images_inputs(
+            batch_size=4,
+            min_resolution=30,
+            max_resolution=500,
+            numpify=True,
+            nested=False,  # DIFF from the mixin!
+        )
+        image_sizes = [
+            image.shape[:2] if not isinstance(image, list) else image[0].shape[:2] for image in image_inputs
+        ]
+        text = self.prepare_text_inputs(batch_size=len(image_sizes), modalities=["image"])
+        inputs = processor(
+            text=text,
+            images=image_inputs,
+            **kwargs,
+            padding=True,
+            return_text_replacement_offsets=True,
+            return_tensors="pt",
+        )
+
+        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
+        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes, **kwargs)
+        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
+
+        # Test with two images per single text
+        text = self.prepare_text_inputs(batch_size=len(image_sizes), modalities=["image"], num_mm_per_sample=2)
+        image_inputs = [
+            item for image in image_inputs for item in ([image * 2] if isinstance(image, list) else [image, image])
+        ]
+        image_sizes = [size for size in image_sizes for _ in range(2)]
+        inputs = processor(
+            text=text,
+            images=image_inputs,
+            **kwargs,
+            padding=True,
+            return_text_replacement_offsets=True,
+            return_tensors="pt",
+        )
+
+        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
+        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes, **kwargs)
+        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])

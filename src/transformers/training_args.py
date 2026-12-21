@@ -343,7 +343,7 @@ class TrainingArguments:
         > Additional Optimizations
 
         use_cache (`bool`, *optional*, defaults to `False`):
-            Whether or not to enable cache for the model. For training, this is usually not needed apart from some PEFT methods that uses `past_key_values`.
+            Whether or not to enable cache for the model. For training, this is usually not needed apart from some PEFT methods that uses `cache`.
         neftune_noise_alpha (`Optional[float]`):
             If not `None`, this will activate NEFTune noise embeddings. This can drastically improve model performance
             for instruction fine-tuning. Check out the [original paper](https://huggingface.co/papers/2310.05914) and the
@@ -971,7 +971,7 @@ class TrainingArguments:
     use_cache: bool = field(
         default=False,
         metadata={
-            "help": "Whether or not to use cache for the model For training, this is usually not needed apart from some PEFT methods that uses `past_key_values`."
+            "help": "Whether or not to use cache for the model For training, this is usually not needed apart from some PEFT methods that uses `cache`."
         },
     )
     neftune_noise_alpha: float | None = field(
@@ -1247,6 +1247,25 @@ class TrainingArguments:
         default=None,
         metadata={
             "help": "The revision to use when pushing to the Hub. Can be a branch name, a tag, or a commit hash."
+        },
+    )
+    push_to_bucket: bool = field(
+        default=False,
+        metadata={
+            "help": "Whether to sync intermediate checkpoints to a Hub bucket (mutable object storage, no git "
+            "history, chunk-level xet dedup) instead of committing them to the model repo. Independent of "
+            "`push_to_hub`; if both are set to `True`, the final checkpoint is also committed to the repo at the end of "
+            "training, even with `hub_strategy='end'`."
+        },
+    )
+    bucket_id: str | None = field(
+        default=None,
+        metadata={
+            "help": "Bucket id ('namespace/name') used when `push_to_bucket=True`. Defaults to `hub_model_id` if set, "
+            "otherwise the `output_dir` name under your namespace. Extra path components form a prefix inside the "
+            "bucket ('namespace/name/expt-1' syncs checkpoints under 'expt-1/'), so several runs can share one "
+            "bucket. Resume with `resume_from_checkpoint='hf://buckets/<bucket_id>'` (latest checkpoint) or "
+            "`'hf://buckets/<bucket_id>/checkpoint-<step>'`."
         },
     )
 
@@ -1548,6 +1567,10 @@ class TrainingArguments:
         if self.output_dir is not None:
             self.output_dir = os.path.expanduser(self.output_dir)
 
+        # Default the checkpoint bucket to the model repo id, else the output_dir name.
+        if self.push_to_bucket and self.bucket_id is None:
+            self.bucket_id = self.hub_model_id or os.path.basename(self.output_dir.rstrip("/"))
+
         if self.disable_tqdm is None:
             self.disable_tqdm = logger.getEffectiveLevel() > logging.WARN
 
@@ -1798,7 +1821,7 @@ class TrainingArguments:
                 raise ValueError("lr_scheduler_type greedy requires an eval strategy")
 
         if self.warmup_steps < 0:
-            raise ValueError("warmup_steps must be an integer or a float")
+            raise ValueError(f"Got warmup_steps = {self.warmup_steps}, Expected value warmup_steps >= 0")
 
         if self.dataloader_num_workers == 0 and self.dataloader_prefetch_factor is not None:
             raise ValueError(

@@ -207,21 +207,9 @@ class TableTransformerConvEncoder(nn.Module):
 
         # We used to load with timm library directly instead of the AutoBackbone API
         # so we need to unwrap the `backbone._backbone` module to load weights without mismatch
-        is_timm_model = False
         if hasattr(backbone, "_backbone"):
             backbone = backbone._backbone
-            is_timm_model = True
         self.model = backbone
-
-        backbone_model_type = config.backbone_config.model_type
-        if "resnet" in backbone_model_type:
-            for name, parameter in self.model.named_parameters():
-                if is_timm_model:
-                    if "layer2" not in name and "layer3" not in name and "layer4" not in name:
-                        parameter.requires_grad_(False)
-                else:
-                    if "stage.1" not in name and "stage.2" not in name and "stage.3" not in name:
-                        parameter.requires_grad_(False)
 
     def forward(self, pixel_values: torch.Tensor, pixel_mask: torch.Tensor):
         # send pixel_values through the model to get list of feature maps
@@ -661,7 +649,6 @@ class TableTransformerPreTrainedModel(PreTrainedModel):
         r"TableTransformerDecoderLayer",
     ]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
 
@@ -688,7 +675,6 @@ class TableTransformerEncoder(TableTransformerPreTrainedModel):
     def __init__(self, config: TableTransformerConfig):
         super().__init__(config)
 
-        self.dropout = config.dropout
         self.layerdrop = config.encoder_layerdrop
 
         self.layers = nn.ModuleList([TableTransformerEncoderLayer(config) for _ in range(config.encoder_layers)])
@@ -740,7 +726,6 @@ class TableTransformerEncoder(TableTransformerPreTrainedModel):
         return_dict = return_dict if return_dict is not None else self.config.return_dict
 
         hidden_states = inputs_embeds
-        hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         # expand attention_mask
         if attention_mask is not None:
@@ -757,7 +742,7 @@ class TableTransformerEncoder(TableTransformerPreTrainedModel):
                 encoder_states = encoder_states + (hidden_states,)
             # add LayerDrop (see https://huggingface.co/papers/1909.11556 for description)
             to_drop = False
-            if self.training:
+            if self.training and self.layerdrop > 0.0:
                 dropout_probability = torch.rand([])
                 if dropout_probability < self.layerdrop:  # skip the layer
                     to_drop = True
@@ -905,7 +890,7 @@ class TableTransformerDecoder(TableTransformerPreTrainedModel):
             # add LayerDrop (see https://huggingface.co/papers/1909.11556 for description)
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
-            if self.training:
+            if self.training and self.layerdrop > 0.0:
                 dropout_probability = torch.rand([])
                 if dropout_probability < self.layerdrop:
                     continue

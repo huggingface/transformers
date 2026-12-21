@@ -28,7 +28,7 @@ class Qwen2VLVisionConfig(PreTrainedConfig):
     model_type = "qwen2_vl_vision"
     base_config_key = "vision_config"
     default_rope_type = "axial"
-    attribute_map = {"num_attention_heads": "num_heads"}
+    attribute_map = {"num_attention_heads": "num_heads", "num_hidden_layers": "depth"}
 
     depth: int = 32
     embed_dim: int = 1280
@@ -64,7 +64,6 @@ class Qwen2VLTextConfig(PreTrainedConfig):
 
     model_type = "qwen2_vl_text"
     base_config_key = "text_config"
-    keys_to_ignore_at_inference = ["past_key_values"]
     default_theta = 1000000.0
     # Default tensor parallel plan for base model `Qwen2VL`
     base_model_tp_plan = {
@@ -158,7 +157,6 @@ class Qwen2VLConfig(PreTrainedConfig):
         "vision_config": Qwen2VLVisionConfig,
         "text_config": Qwen2VLTextConfig,
     }
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     text_config: dict | PreTrainedConfig | None = None
     vision_config: dict | PreTrainedConfig | None = None
@@ -169,13 +167,15 @@ class Qwen2VLConfig(PreTrainedConfig):
     tie_word_embeddings: bool = False
 
     def __post_init__(self, **kwargs):
-        # Hub configs are saved as flat dicts so we pop some of kwargs to init `TextConfig`
+        # Hub configs are saved as flat dicts so we pop some of kwargs to init `TextConfig`. Configs saved with v4 have
+        # both `text_config` and the flat keys: these are popped too, as they are not used
+        text_params = inspect.signature(
+            self.sub_configs_defaults["text_config"].config_class.__init__
+        ).parameters.keys()
+        text_params = list(text_params) + ["rope_parameters", "rope_scaling", "rope_theta"]
+        text_kwargs = {key: kwargs.pop(key) for key in text_params if key in kwargs}
         if self.text_config is None:
-            text_params = inspect.signature(
-                self.sub_configs_defaults["text_config"].config_class.__init__
-            ).parameters.keys()
-            text_params = list(text_params) + ["rope_parameters", "rope_scaling", "rope_theta"]
-            self.text_config = {key: kwargs.pop(key) for key in text_params if key in kwargs}
+            self.text_config = text_kwargs
             self.text_config["dtype"] = kwargs.get("torch_dtype", kwargs.get("dtype"))  # don't pop the dtype
 
         if isinstance(self.vision_config, dict) and self.vision_config.get("model_type") == "qwen2_vl":

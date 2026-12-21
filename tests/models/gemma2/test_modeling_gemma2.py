@@ -29,6 +29,7 @@ from transformers.testing_utils import (
     is_kernels_available,
     is_torch_xpu_available,
     require_flash_attn,
+    require_flex_attention,
     require_large_cpu_ram,
     require_torch,
     require_torch_accelerator,
@@ -39,6 +40,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -55,8 +57,7 @@ class Gemma2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma2ModelTest(CausalLMModelTest, unittest.TestCase):
-    _is_stateful = True
+class Gemma2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = Gemma2ModelTester
 
@@ -139,6 +140,7 @@ class Gemma2IntegrationTest(unittest.TestCase):
 
     # TODO: run_test_using_subprocess was added because of an issue in torch 2.9, which is already fixed in nightly
     # We can remove this once we upgrade to torch 2.10
+    @require_flex_attention
     @run_test_using_subprocess
     def test_model_2b_pipeline_bf16_flex_attention(self):
         # See https://github.com/huggingface/transformers/pull/31747 -- pipeline was broken for Gemma2 before this PR
@@ -221,6 +223,9 @@ class Gemma2IntegrationTest(unittest.TestCase):
                     "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
                 ],
                 ("rocm", (9, 5)): [
+                    "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
+                ],
+                ("tpu", None): [
                     "Hello I am doing a project for my school and I need to know how to make a program that will take a number"
                 ],
             }
@@ -419,7 +424,7 @@ class Gemma2IntegrationTest(unittest.TestCase):
         self.assertEqual(output_text, EXPECTED_COMPLETIONS)
 
         # Let's check that the dynamic cache has hybrid layers!
-        dynamic_cache = out.past_key_values
+        dynamic_cache = out.cache
         self.assertTrue(isinstance(dynamic_cache, DynamicCache))
         for layer, layer_type in zip(dynamic_cache.layers, model.config.layer_types):
             if layer_type == "sliding_attention":

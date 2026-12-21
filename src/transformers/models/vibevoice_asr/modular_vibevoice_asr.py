@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from dataclasses import dataclass
 
 import torch
 from huggingface_hub.dataclasses import strict
@@ -22,18 +21,18 @@ from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...generation import GenerationMixin
 from ...modeling_outputs import (
-    BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    ModelOutput,
 )
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
+from ...utils.deprecation import deprecate_kwarg
 from ..auto import AutoConfig, AutoModel
-from ..qwen2.modeling_qwen2 import Qwen2RMSNorm
+from ..llama.modeling_llama import LlamaRMSNorm
 from ..vibevoice_acoustic_tokenizer.modeling_vibevoice_acoustic_tokenizer import (
     VibeVoiceAcousticTokenizerPreTrainedModel,
 )
+from ..voxtral.modeling_voxtral import VoxtralCausalLMOutputWithPast, VoxtralModelOutputWithPast
 
 
 logger = logging.get_logger(__name__)
@@ -119,7 +118,7 @@ class VibeVoiceAsrConfig(PreTrainedConfig):
         self.acoustic_tokenizer_chunk_size = int(value) * hop_length
 
 
-class VibeVoiceAsrRMSNorm(Qwen2RMSNorm):
+class VibeVoiceAsrRMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -160,53 +159,15 @@ class VibeVoiceAsrPreTrainedModel(VibeVoiceAcousticTokenizerPreTrainedModel):
     _no_split_modules = None
     input_modalities = ("audio", "text")
     supports_gradient_checkpointing = True
-    _skip_keys_device_placement = ["past_key_values"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_attention_backend = True
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for VibeVoice ASR outputs, with hidden states and attentions.
-    """
-)
-@dataclass
-class VibeVoiceAsrModelOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    past_key_values (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance.
-    audio_hidden_states (`torch.Tensor`, *optional*):
-        Projected audio hidden states.
-    """
-
-    audio_hidden_states: torch.Tensor | None = None
+class VibeVoiceAsrModelOutputWithPast(VoxtralModelOutputWithPast): ...
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for VibeVoice ASR causal language model outputs.
-    """
-)
-@dataclass
-class VibeVoiceAsrCausalLMOutputWithPast(ModelOutput):
-    r"""
-    loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
-        Language modeling loss.
-    logits (`torch.Tensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-        Prediction scores.
-    past_key_values (`Cache`, *optional*):
-        Cache instance.
-    audio_hidden_states (`torch.Tensor`, *optional*):
-        Projected audio hidden states.
-    """
-
-    loss: torch.Tensor | None = None
-    logits: torch.Tensor | None = None
-    past_key_values: Cache | None = None
-    hidden_states: tuple[torch.Tensor] | None = None
-    attentions: tuple[torch.Tensor] | None = None
-    audio_hidden_states: torch.Tensor | None = None
+class VibeVoiceAsrCausalLMOutputWithPast(VoxtralCausalLMOutputWithPast): ...
 
 
 @auto_docstring(
@@ -292,11 +253,12 @@ class VibeVoiceAsrModel(VibeVoiceAsrPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         input_values: torch.Tensor | None = None,
         padding_mask: torch.BoolTensor | None = None,
@@ -314,30 +276,29 @@ class VibeVoiceAsrModel(VibeVoiceAsrPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        audio_embeds = None
+        audio_outputs = None
         if input_values is not None and input_ids is not None:
-            audio_embeds = self.get_audio_features(
+            audio_outputs = self.get_audio_features(
                 input_values=input_values, padding_mask=padding_mask, sample=sample
-            ).pooler_output
+            )
+            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
 
             audio_token_mask = (input_ids == self.config.audio_token_id).unsqueeze(-1)
-            inputs_embeds = inputs_embeds.masked_scatter(
-                audio_token_mask.to(inputs_embeds.device), audio_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-            )
+            inputs_embeds = inputs_embeds.masked_scatter(audio_token_mask.to(inputs_embeds.device), audio_embeds)
 
         outputs = self.language_model(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             **kwargs,
         )
 
         return VibeVoiceAsrModelOutputWithPast(
             last_hidden_state=outputs.last_hidden_state,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            audio_hidden_states=audio_embeds,
+            audio_outputs=audio_outputs,
         )
 
 
@@ -358,11 +319,12 @@ class VibeVoiceAsrForConditionalGeneration(VibeVoiceAsrPreTrainedModel, Generati
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         input_values: torch.Tensor | None = None,
         padding_mask: torch.BoolTensor | None = None,
@@ -391,7 +353,7 @@ class VibeVoiceAsrForConditionalGeneration(VibeVoiceAsrPreTrainedModel, Generati
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             input_values=input_values,
             padding_mask=padding_mask,
@@ -412,23 +374,19 @@ class VibeVoiceAsrForConditionalGeneration(VibeVoiceAsrPreTrainedModel, Generati
         return VibeVoiceAsrCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            audio_hidden_states=outputs.audio_hidden_states,
+            audio_outputs=outputs.audio_outputs,
         )
 
     def prepare_inputs_for_generation(self, *args, is_first_iteration=False, **kwargs):
-        input_values = kwargs.pop("input_values", None)
-        padding_mask = kwargs.pop("padding_mask", None)
+        acoustic_tokenizer_chunk_size = kwargs.pop("acoustic_tokenizer_chunk_size", None)
 
-        model_inputs = super().prepare_inputs_for_generation(*args, **kwargs)
+        model_inputs = super().prepare_inputs_for_generation(*args, is_first_iteration=is_first_iteration, **kwargs)
 
-        if is_first_iteration or not kwargs.get("use_cache", True):
-            if input_values is not None:
-                model_inputs["input_values"] = input_values
-            if padding_mask is not None:
-                model_inputs["padding_mask"] = padding_mask
+        if (is_first_iteration or not kwargs.get("use_cache", True)) and acoustic_tokenizer_chunk_size is not None:
+            model_inputs["acoustic_tokenizer_chunk_size"] = acoustic_tokenizer_chunk_size
 
         return model_inputs
 

@@ -17,6 +17,10 @@ rendered properly in your Markdown viewer.
 
 # Kolibri1
 
+> [!WARNING]
+> Kolibri 1 is now called [Bienenelfe 1](./bienenelfe1). The Kolibri classes remain so that the
+> checkpoints published as Kolibri 1 keep loading.
+
 [Kolibri 1](https://huggingface.co/Aleph-Alpha/Kolibri-1) is Aleph Alpha's mixture-of-experts reasoning model with a focus on German and English. Each of its 50 layers routes every token to 6 of 384 experts with sigmoid routing and adds one shared expert. Four sliding-window attention layers alternate with one full-attention layer, and RoPE is applied only in the sliding-window layers.
 
 ```python

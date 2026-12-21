@@ -112,11 +112,10 @@ class EsmRotaryEmbedding(nn.Module):
         super().__init__()
 
         self.config = config
-        self.rope_type = {}
+        self.rope_type = "default"
 
-        curr_inv_freq, curr_attention_scaling = self.compute_default_rope_parameters(self.config)
-        self.inv_freq = nn.Buffer(curr_inv_freq)
-        setattr(self, "attention_scaling", curr_attention_scaling)
+        inv_freq, self.attention_scaling = self.compute_default_rope_parameters(self.config)
+        self.inv_freq = nn.Buffer(inv_freq)
 
     @staticmethod
     def compute_default_rope_parameters(config: EsmConfig, **kwargs) -> tuple[torch.Tensor, float]:
@@ -138,16 +137,12 @@ class EsmRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
-    def forward(self, x, position_ids, layer_type=None):
-        inv_freq = getattr(self, "inv_freq")
-        attention_scaling = getattr(self, "attention_scaling")
-
-        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
+    def forward(self, x, position_ids):
+        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * attention_scaling
-        sin = emb.sin() * attention_scaling
+        cos = emb.cos() * self.attention_scaling
+        sin = emb.sin() * self.attention_scaling
 
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
@@ -584,7 +579,6 @@ class EsmPreTrainedModel(PreTrainedModel):
         ],
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -593,8 +587,8 @@ class EsmPreTrainedModel(PreTrainedModel):
         elif isinstance(module, EsmEmbeddings):
             init.copy_(module.position_ids, torch.arange(module.position_ids.shape[-1]).expand((1, -1)))
         elif isinstance(module, EsmRotaryEmbedding):
-            curr_inv_freq, _ = module.compute_default_rope_parameters(module.config)
-            init.copy_(getattr(module, "inv_freq"), curr_inv_freq)
+            inv_freq, _ = module.compute_default_rope_parameters(module.config)
+            init.copy_(module.inv_freq, inv_freq)
 
     def get_output_embeddings(self):
         # NOTE: get_output_embeddings() must return None to prevent accidental weight tying.
@@ -626,10 +620,10 @@ class EsmModel(EsmPreTrainedModel):
 
         self.embeddings = EsmEmbeddings(config)
 
-        self.rotary_embeddings = None
+        self.rotary_emb = None
         self.position_embedding_type = getattr(config, "position_embedding_type", "absolute")
         if self.position_embedding_type == "rotary":
-            self.rotary_embeddings = EsmRotaryEmbedding(config=config)
+            self.rotary_emb = EsmRotaryEmbedding(config=config)
 
         self.encoder = EsmEncoder(config)
 
@@ -649,11 +643,15 @@ class EsmModel(EsmPreTrainedModel):
         Old checkpoints stored inv_freq per attention layer at:
             {prefix}encoder.layer.{i}.attention.self.rotary_embeddings.inv_freq
         New code stores a single shared inv_freq at:
-            {prefix}rotary_embeddings.inv_freq
+            {prefix}rotary_emb.inv_freq
+        (previously saved at {prefix}rotary_embeddings.inv_freq)
         The old checkpoint values must be preserved (not recomputed) because they may
         have been saved in float16, matching the precision used during training.
         """
-        new_key = f"{prefix}rotary_embeddings.inv_freq"
+        new_key = f"{prefix}rotary_emb.inv_freq"
+        legacy_key = f"{prefix}rotary_embeddings.inv_freq"
+        if new_key not in state_dict and legacy_key in state_dict:
+            state_dict[new_key] = state_dict.pop(legacy_key)
         if new_key not in state_dict:
             old_keys = sorted(
                 k
@@ -719,14 +717,15 @@ class EsmModel(EsmPreTrainedModel):
             encoder_attention_mask=encoder_attention_mask,
             embedding_output=inputs_embeds,
             encoder_hidden_states=encoder_hidden_states,
-            past_key_values=None,
+            cache=None,
+            position_ids=position_ids,
         )
 
         if self.position_embedding_type == "rotary":
             if position_ids is None:
                 seq_len = inputs_embeds.shape[1]
                 position_ids = torch.arange(seq_len, device=inputs_embeds.device).unsqueeze(0)
-            position_embeddings = self.rotary_embeddings(inputs_embeds, position_ids)
+            position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
         else:
             position_embeddings = None
 
@@ -753,20 +752,23 @@ class EsmModel(EsmPreTrainedModel):
         encoder_attention_mask,
         embedding_output,
         encoder_hidden_states,
-        past_key_values,
+        cache,
+        position_ids,
     ):
         if self.config.is_decoder:
             attention_mask = create_causal_mask(
                 config=self.config,
                 inputs_embeds=embedding_output,
                 attention_mask=attention_mask,
-                past_key_values=past_key_values,
+                cache=cache,
+                position_ids=position_ids,
             )
         else:
             attention_mask = create_bidirectional_mask(
                 config=self.config,
                 inputs_embeds=embedding_output,
                 attention_mask=attention_mask,
+                position_ids=position_ids,
             )
 
         if encoder_attention_mask is not None:

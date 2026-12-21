@@ -164,6 +164,10 @@ class TorchvisionBackend(BaseImageProcessor):
         image = tvF.grayscale_to_rgb(image)
 
         if image.shape[0] == 4:
+            if image.is_floating_point() and (image.min() < 0.0 or image.max() > 1.0):
+                raise ValueError(
+                    f"The image to be converted to RGB contains values outside the range [0, 1], got [{image.min().item()}, {image.max().item()}]."
+                )
             if input_data_format is None:
                 input_data_format = infer_channel_dimension_format(image, num_channels=(4,))
 
@@ -357,7 +361,11 @@ class TorchvisionBackend(BaseImageProcessor):
             device=images.device,
         )
         if do_normalize:
-            inplace = images.dtype != torch.float32  # Convert copied tensors inplace for speed
+            # Mean and std dims must match image channels for in place conversion
+            inplace_mean = torch.as_tensor(image_mean).numel() in (1, images.shape[-3])
+            inplace_std = torch.as_tensor(image_std).numel() in (1, images.shape[-3])
+            # Convert copied tensors inplace for speed
+            inplace = images.dtype != torch.float32 and inplace_mean and inplace_std
             images = self.normalize(images.to(torch.float32), image_mean, image_std, inplace=inplace)
         elif do_rescale:
             images = self.rescale(images, rescale_factor)

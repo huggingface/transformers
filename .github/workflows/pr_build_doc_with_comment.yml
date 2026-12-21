@@ -122,7 +122,7 @@ jobs:
     name: Build doc
     needs: [get-pr-number, get-pr-info, verify_pr_commit, python-version]
     if: ${{ needs.get-pr-number.outputs.PR_NUMBER != '' && needs.verify_pr_commit.result == 'success' }}
-    uses: huggingface/doc-builder/.github/workflows/build_pr_documentation.yml@145b9d4f6ab65ad3af87c66773b2c43294e52446 # main
+    uses: huggingface/doc-builder/.github/workflows/build_pr_documentation.yml@d26805ec5ec7ff41528e68d4fccbafe495388713 # main
     with:
       commit_sha: ${{ needs.get-pr-info.outputs.PR_HEAD_SHA }}
       pr_number: ${{ needs.get-pr-number.outputs.PR_NUMBER }}
