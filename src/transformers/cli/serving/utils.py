@@ -1040,6 +1040,21 @@ class CBGenerateRunner(GenerateRunner):
         self.send_results([], [], [(request_id, error)])
         return True
 
+    def _sampling_generation_config(self, model: "PreTrainedModel") -> "GenerationConfig":
+        """The model's generation config, set to sample with a temperature, a top-k and a top-p: the batching manager
+        only samples, and only lets a request set the three, if the config it starts with has them. The values here
+        are never used, as every request sends its own (see `_build_continuous_batching_kwargs`), but the manager
+        skips the ones that change nothing (a temperature of 1, a top-k of 0, a top-p of 1).
+
+        TODO: remove once the batching manager has the three for every request, whatever its generation config.
+        """
+        generation_config = copy.deepcopy(model.generation_config)
+        generation_config.do_sample = True
+        generation_config.temperature = 0.5
+        generation_config.top_k = 50
+        generation_config.top_p = 0.5
+        return generation_config
+
     def _start_continuous_batching(
         self, model: "PreTrainedModel", cb_config: "ContinuousBatchingConfig | None", context_length: int | None
     ) -> "ContinuousBatchingManager":
@@ -1050,17 +1065,11 @@ class CBGenerateRunner(GenerateRunner):
         if cb_config is None:
             cb_config = ContinuousBatchingConfig()
         cb_config.per_request_processors = True  # each request sets its own temperature, top-k and top-p
-        # The manager only samples, and only has a temperature, a top-k and a top-p for the requests to set, if its
-        # generation config does: whatever the model's has. The values aren't used, as every request sends its own
-        # (see `_build_continuous_batching_kwargs`), but ones that change nothing (1, 0 and 1) would be skipped.
-        generation_config = copy.deepcopy(model.generation_config)
-        generation_config.do_sample = True
-        generation_config.temperature = 0.5
-        generation_config.top_k = 50
-        generation_config.top_p = 0.5
         hints = WorkloadHints(max_prompt_length=context_length) if context_length else None
         manager = model.init_continuous_batching(
-            generation_config=generation_config, continuous_batching_config=cb_config, workload_hints=hints
+            generation_config=self._sampling_generation_config(model),
+            continuous_batching_config=cb_config,
+            workload_hints=hints,
         )
         manager.warmup()
         manager.start()
