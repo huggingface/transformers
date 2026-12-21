@@ -13,7 +13,6 @@
 # limitations under the License.
 """Processor for Qwen3-TTS."""
 
-import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -567,15 +566,13 @@ class Qwen3TTSProcessor(ProcessorMixin):
             waveforms = [torch.zeros(0) for _ in range(audio_codes.shape[0])]
             return waveforms[0] if is_single else waveforms
 
-        decoder_config = audio_tokenizer.config.decoder_config
-        samples_per_frame = math.prod(decoder_config.upsample_rates) * math.prod(decoder_config.upsampling_ratios)
         waveforms = []
         with torch.no_grad():
             audio_values = audio_tokenizer.decode(
                 audio_codes.to(audio_tokenizer.device), return_dict=True
             ).audio_values
         for waveform, num_frames in zip(audio_values, audio_codes_mask.sum(-1).tolist()):
-            waveforms.append(waveform[: num_frames * samples_per_frame].float().cpu())
+            waveforms.append(waveform[: num_frames * audio_tokenizer.config.frame_size].float().cpu())
         return waveforms[0] if is_single else waveforms
 
     def save_audio(
