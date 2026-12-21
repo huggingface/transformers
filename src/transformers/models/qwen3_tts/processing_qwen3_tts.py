@@ -353,7 +353,10 @@ class Qwen3TTSProcessor(ProcessorMixin):
         into that token.
         """
         role = header[: len(header) - len(self.newline)]
-        return len(turn) >= len(header) and turn[: len(role)] == role
+        if len(turn) < len(header) or turn[: len(role)] != role:
+            return False
+        newline = self.tokenizer.decode(turn[len(role) : len(header)])
+        return newline.startswith(self.tokenizer.decode(self.newline))
 
     def _next_codes(self, audio_codes):
         if audio_codes is None:

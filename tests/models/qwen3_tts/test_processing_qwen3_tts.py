@@ -507,6 +507,9 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # a generation prompt is needed, or a training target
         with self.assertRaises(ValueError):
             processor(text="<|im_start|>assistant\nHello there.<|im_end|>\n")
+        # a role header ends with a newline: the text is not taken as the header
+        with self.assertRaises(ValueError):
+            processor(text="<|im_start|>assistant Hello there.<|im_end|>\n<|im_start|>assistant\n")
         with self.assertRaises(TemplateError):
             processor.apply_chat_template([{"role": "tool", "content": "Hello"}])
         # one recording per placeholder
