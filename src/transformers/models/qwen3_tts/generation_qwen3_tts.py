@@ -24,6 +24,7 @@ from ...generation.logits_process import LogitsProcessorList
 from ...generation.stopping_criteria import StoppingCriteriaList
 from ...generation.utils import ALL_CACHE_NAMES
 from ...utils import logging
+from ...utils.deprecation import deprecate_kwarg
 
 
 if TYPE_CHECKING:
@@ -85,6 +86,8 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
     """
 
     @torch.no_grad()
+    @deprecate_kwarg("past_key_values", "6.0.0", new_name="cache")
+    @deprecate_kwarg("cache_params", "6.0.0", new_name="cache")
     def generate(
         self,
         inputs: torch.Tensor | None = None,
@@ -243,6 +246,14 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         audio_pad_ids = input_ids.new_full((batch_size, 1), self.config.audio_pad_token_id)
         trailing_text_ids = torch.cat([trailing_text_ids.to(input_ids.device), audio_pad_ids], dim=-1)
         trailing_text_embeds = self.model.embed_text(trailing_text_ids)
+        # The code predictor's sampling settings, passed only when it samples: greedy decoding would warn about them
+        subtalker_sampling = {}
+        if generation_config.subtalker_dosample:
+            subtalker_sampling = {
+                "top_k": generation_config.subtalker_top_k,
+                "top_p": generation_config.subtalker_top_p,
+                "temperature": generation_config.subtalker_temperature,
+            }
         # The language model state that predicted the last generated token, and the frames generated so far
         last_hidden_state = None
         frames = []
@@ -265,10 +276,8 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                     inputs_embeds=predictor_inputs,
                     max_new_tokens=self.config.num_code_groups - 1,
                     do_sample=generation_config.subtalker_dosample,
-                    top_k=generation_config.subtalker_top_k,
-                    top_p=generation_config.subtalker_top_p,
-                    temperature=generation_config.subtalker_temperature,
                     return_dict_in_generate=True,
+                    **subtalker_sampling,
                 ).sequences
                 frame = torch.cat([first_codebook, remaining_codebooks], dim=-1)
                 frames.append(frame)

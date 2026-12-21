@@ -149,8 +149,6 @@ class Qwen3TTSConfig(PreTrainedConfig):
         Vocabulary size of the text tokenizer.
     text_hidden_size (`int`, *optional*, defaults to 2048):
         Dimension of the text embeddings before they are projected to the language model's hidden size.
-    codec_eos_token_id (`int`, *optional*, defaults to 2150):
-        Codec token that ends the generated audio.
     audio_pad_token_id (`int`, *optional*, defaults to 151671):
         Text token of the text stream where there is no text: at the speaker position, and at every generated frame
         once the text to speak is used up.
@@ -186,7 +184,6 @@ class Qwen3TTSConfig(PreTrainedConfig):
     num_code_groups: int = 16
     text_vocab_size: int = 151936
     text_hidden_size: int = 2048
-    codec_eos_token_id: int = 2150
     audio_pad_token_id: int = 151671
     audio_token_id: int = 151675
     code_predictor_loss_weight: float = 0.3

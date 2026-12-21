@@ -20,9 +20,10 @@ from huggingface_hub.dataclasses import strict
 from torch import nn
 
 from ...activations import ACT2FN
-from ...cache_utils import Cache
+from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...generation import GenerationMixin
+from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -30,8 +31,12 @@ from ...modeling_outputs import (
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
 )
+from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
+from ...utils.deprecation import deprecate_kwarg
+from ...utils.generic import merge_with_config_defaults
+from ...utils.output_capturing import capture_outputs
 from ..auto import AutoConfig, AutoModel
 from ..qwen2_5_omni.configuration_qwen2_5_omni import Qwen2_5OmniDiTConfig
 from ..qwen2_5_omni.modeling_qwen2_5_omni import ECAPA_TimeDelayNet
@@ -149,8 +154,6 @@ class Qwen3TTSConfig(PreTrainedConfig):
         Vocabulary size of the text tokenizer.
     text_hidden_size (`int`, *optional*, defaults to 2048):
         Dimension of the text embeddings before they are projected to the language model's hidden size.
-    codec_eos_token_id (`int`, *optional*, defaults to 2150):
-        Codec token that ends the generated audio.
     audio_pad_token_id (`int`, *optional*, defaults to 151671):
         Text token of the text stream where there is no text: at the speaker position, and at every generated frame
         once the text to speak is used up.
@@ -186,7 +189,6 @@ class Qwen3TTSConfig(PreTrainedConfig):
     num_code_groups: int = 16
     text_vocab_size: int = 151936
     text_hidden_size: int = 2048
-    codec_eos_token_id: int = 2150
     audio_pad_token_id: int = 151671
     audio_token_id: int = 151675
     code_predictor_loss_weight: float = 0.3
@@ -291,6 +293,72 @@ class Qwen3TTSCodePredictorModel(Qwen3Model):
             [nn.Embedding(config.vocab_size, config.input_hidden_size) for _ in range(config.num_code_groups - 1)]
         )
 
+    @merge_with_config_defaults
+    @capture_outputs
+    @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache: Cache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithPast:
+        r"""
+        inputs_embeds (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`):
+            Embeddings of the inputs, required: each residual codebook has its own embedding (see
+            [`Qwen3TTSCodePredictorForConditionalGeneration`]), so the backbone cannot embed `input_ids` on its own.
+        """
+        if input_ids is not None:
+            raise ValueError(
+                "`Qwen3TTSCodePredictorModel` takes `inputs_embeds`: each residual codebook has its own embedding (see "
+                "`Qwen3TTSCodePredictorForConditionalGeneration`)."
+            )
+
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
+
+        if position_ids is None:
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+            position_ids = position_ids.unsqueeze(0)
+
+        # It may already have been prepared by e.g. `generate`
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {"full_attention": create_causal_mask(**mask_kwargs)}
+            if self.has_sliding_layers:
+                causal_mask_mapping["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
+
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            hidden_states = decoder_layer(
+                hidden_states,
+                attention_mask=causal_mask_mapping[self.config.layer_types[i]],
+                position_embeddings=position_embeddings,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        hidden_states = self.norm(hidden_states)
+        return BaseModelOutputWithPast(
+            last_hidden_state=hidden_states,
+            cache=cache if use_cache else None,
+        )
+
 
 @auto_docstring
 class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin):
@@ -316,6 +384,7 @@ class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, Gen
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -544,6 +613,7 @@ class Qwen3TTSModel(Qwen3TTSPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -623,6 +693,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -637,6 +708,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         speaker_embeddings: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Qwen3TTSCausalLMOutputWithPast:
         r"""
@@ -682,7 +754,8 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         )
 
         hidden_states = outputs.last_hidden_state
-        logits = self.lm_head(hidden_states)
+        # only the logits are sliced: the code predictor's loss reads the states of every position
+        logits = self.lm_head(slice_logits_to_keep(hidden_states, logits_to_keep))
 
         loss = talker_loss = code_predictor_loss = None
         if labels is not None:
@@ -732,7 +805,6 @@ __all__ = [
     "Qwen3TTSSpeakerEncoderConfig",
     "Qwen3TTSCodePredictorConfig",
     "Qwen3TTSPreTrainedModel",
-    "Qwen3TTSSpeakerEncoder",
     "Qwen3TTSCodePredictorModel",
     "Qwen3TTSCodePredictorForConditionalGeneration",
     "Qwen3TTSModel",

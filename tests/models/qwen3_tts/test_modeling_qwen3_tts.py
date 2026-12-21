@@ -209,7 +209,6 @@ class Qwen3TTSModelTester(ModelTesterConfigMixin):
             num_code_groups=self.num_code_groups,
             text_vocab_size=self.text_vocab_size,
             text_hidden_size=self.text_hidden_size,
-            codec_eos_token_id=CODEC_EOS,
             audio_pad_token_id=TEXT_PAD,
             audio_token_id=AUDIO_TOKEN,
         )
@@ -349,12 +348,18 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, GenerationTest
         max_length = 10 + inputs_embeds.shape[1] - 1
         self._check_cache_for_generate(input_ids.shape[0], outputs.cache, max_length, config.get_text_config())
 
+    def test_generate_methods_with_logits_to_keep(self):
+        # as the common test, comparing the generated frames: without `return_dict_in_generate`, `generate` returns a list
+        config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+        model = Qwen3TTSForConditionalGeneration(config).to(torch_device).eval()
+        generation_kwargs = {"max_new_tokens": 10, "do_sample": False, "return_dict_in_generate": True}
+        with_all_logits = model.generate(**generation_kwargs, **inputs_dict, logits_to_keep=0)
+        # by default, `generate` sets `logits_to_keep=1`
+        without_all_logits = model.generate(**generation_kwargs, **inputs_dict)
+        self.assertEqual(with_all_logits.audio_codes.tolist(), without_all_logits.audio_codes.tolist())
+
     def test_config(self):
         self.config_tester.run_common_tests()
-
-    @unittest.skip("New model: `cache` only, no `past_key_values` BC")
-    def test_bc_cache_name_forward(self):
-        pass
 
     def test_config_derives_the_code_predictor_settings(self):
         config = Qwen3TTSConfig(num_code_groups=4, code_predictor_config={"num_code_groups": 2}).to_dict()
@@ -776,22 +781,26 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
 
     def test_code_predictor_sampling_settings(self):
         model = self.get_model()
+        model.generation_config.subtalker_dosample = True
         model.generation_config.subtalker_top_k = 7
         inputs = self.generate_inputs(lengths=(5,))
         calls = []
         original = model.code_predictor.generate
 
         def record(*args, **kwargs):
-            calls.append({key: kwargs[key] for key in ("do_sample", "top_k", "top_p", "temperature")})
+            calls.append({key: kwargs[key] for key in ("do_sample", "top_k", "top_p", "temperature") if key in kwargs})
             return original(*args, **kwargs)
 
         with patch.object(model.code_predictor, "generate", side_effect=record), torch.no_grad():
             model.generate(**inputs)
             model.generate(**inputs, subtalker_top_p=0.5, subtalker_temperature=0.7)
-            model.generate(**inputs, do_sample=True)
-        # the generation config, then the call's kwargs; `subtalker_dosample` follows `do_sample` when unset
-        self.assertEqual(calls[0], {"do_sample": False, "top_k": 7, "top_p": 1.0, "temperature": 0.9})
-        self.assertEqual(calls[5], {"do_sample": False, "top_k": 7, "top_p": 0.5, "temperature": 0.7})
+            model.generate(**inputs, subtalker_dosample=False)
+        # the generation config, then the call's kwargs
+        self.assertEqual(calls[0], {"do_sample": True, "top_k": 7, "top_p": 1.0, "temperature": 0.9})
+        self.assertEqual(calls[5], {"do_sample": True, "top_k": 7, "top_p": 0.5, "temperature": 0.7})
+        # greedy decoding gets no sampling settings, which it would warn about
+        self.assertEqual(calls[-1], {"do_sample": False})
+        # `subtalker_dosample` follows `do_sample` when unset
         model.generation_config.subtalker_dosample = None
         calls.clear()
         with patch.object(model.code_predictor, "generate", side_effect=record), torch.no_grad():
@@ -852,6 +861,22 @@ class Qwen3TTSForwardTest(unittest.TestCase):
         self.assertIs(
             reloaded.code_predictor.model.codec_embedding[0].weight, reloaded.model.codec_embedding[0].weight
         )
+
+    def test_logits_to_keep(self):
+        model = self.get_model()
+        inputs = build_inputs(random_texts((5, 3)))
+        inputs.pop("trailing_text_ids")
+        with torch.no_grad():
+            logits = model(**inputs).logits
+            last_logits = model(**inputs, logits_to_keep=1).logits
+        self.assertEqual(last_logits.shape[1], 1)
+        torch.testing.assert_close(last_logits, logits[:, -1:])
+
+    def test_code_predictor_backbone_takes_embeddings_only(self):
+        model = self.get_model()
+        # each residual codebook has its own embedding: the backbone has none to embed ids with
+        with self.assertRaisesRegex(ValueError, "inputs_embeds"):
+            model.code_predictor.model(input_ids=torch.tensor([[1, 2]], device=torch_device))
 
     def test_explicit_position_ids_are_honored(self):
         model = self.get_model()
