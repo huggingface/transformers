@@ -1934,7 +1934,7 @@ def _patch_cumsum(original):
 def _patch_bincount(original):
     """Lower ``bincount`` through scatter-add on older OpenVINO or PyTorch releases."""
     # OpenVINO 2026.5 can lower the exported ATen op. PyTorch 2.13 fixes its fake tensor output dtype.
-    if is_openvino_greater_or_equal("2026.5") and is_torch_greater_or_equal("2.13"):
+    if is_openvino_greater_or_equal("2026.5", accept_dev=True) and is_torch_greater_or_equal("2.13"):
         return original
 
     from torch.fx.experimental.symbolic_shapes import guard_or_true
