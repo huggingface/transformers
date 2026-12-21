@@ -4572,15 +4572,17 @@ def _split_model_outputs(outputs, new_outputs, cur_len, added_len, is_decoder_at
     Given the (decoder/cross attentions)/(decoder hidden states) for multiple generated tokens, splits it into a tuple
     where each member corresponds to a single generated token.
     """
-    # Retrocompatibility: in our generation functions, the first iteration includes the attention/hidden states for the
-    # prompt.
+    # The first output includes the full prompt. Skip those queries when splitting the accepted draft tokens.
+    query_offset = 0
     if len(outputs) == 0:
+        query_offset = cur_len
         new_tuple = ()
         for layer in new_outputs:
             if is_decoder_attention:
                 new_tuple += (layer[..., :cur_len, :cur_len],)
             else:
-                dim = 1 if input_shape is None else _get_seq_len_dim(layer, input_shape)
+                # The query axis is -2 for both encoder-decoder hidden states and cross-attentions.
+                dim = -2 if input_shape is None else _get_seq_len_dim(layer, input_shape)
                 new_tuple += (layer.narrow(dim, 0, cur_len),)
         outputs += (new_tuple,)
         # The first iteration contains the prompt + 1 generated token, let's update the length variables accordingly
@@ -4588,12 +4590,13 @@ def _split_model_outputs(outputs, new_outputs, cur_len, added_len, is_decoder_at
         added_len -= cur_len
 
     for i in range(added_len):
+        query_idx = query_offset + i
         new_tuple = ()
         for layer in new_outputs:
             if is_decoder_attention:
-                new_tuple += (layer[..., i : i + 1, : cur_len + i],)
+                new_tuple += (layer[..., query_idx : query_idx + 1, : cur_len + i],)
             else:
-                dim = 1 if input_shape is None else _get_seq_len_dim(layer, input_shape)
-                new_tuple += (layer.narrow(dim, i, 1),)
+                dim = -2 if input_shape is None else _get_seq_len_dim(layer, input_shape)
+                new_tuple += (layer.narrow(dim, query_idx, 1),)
         outputs += (new_tuple,)
     return outputs
