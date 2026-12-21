@@ -1043,7 +1043,6 @@ class CBGenerateRunner(GenerateRunner):
 
         if cb_config is None:
             cb_config = ContinuousBatchingConfig()
-        cb_config.per_request_processors = True  # each request sets its own temperature, top-k and top-p
         hints = WorkloadHints(max_prompt_length=context_length) if context_length else None
         manager = model.init_continuous_batching(continuous_batching_config=cb_config, workload_hints=hints)
         manager.warmup()
