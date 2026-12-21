@@ -37,6 +37,7 @@ from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -237,7 +238,7 @@ class ModernVBertModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class ModernVBertModelTest(ModelTesterMixin, unittest.TestCase):
+class ModernVBertModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `ModernVBertForMaskedLM`.
     """

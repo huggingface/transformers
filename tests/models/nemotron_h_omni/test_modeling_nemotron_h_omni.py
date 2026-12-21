@@ -45,6 +45,7 @@ from transformers.video_utils import load_video
 
 from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 from ..nemotron_h import test_modeling_nemotron_h
 
@@ -139,10 +140,11 @@ class NemotronHOmniVision2TextModelTester(VLMModelTester):
     def pipeline_model_mapping(self):
         return {"image-text-to-text": self.conditional_generation_class}
 
-    def _prepare_modality_inputs(self, input_ids, config):
+    def _prepare_modality_inputs(self, input_ids, config, batch_size: int | None = None):
+        batch_size = batch_size if batch_size is not None else self.batch_size
         grid_size = self.image_size // self.patch_size
-        pixel_values = floats_tensor([self.batch_size * grid_size**2, self.num_channels * self.patch_size**2])
-        image_grid_hw = torch.tensor([[grid_size, grid_size]] * self.batch_size, device=torch_device)
+        pixel_values = floats_tensor([batch_size * grid_size**2, self.num_channels * self.patch_size**2])
+        image_grid_hw = torch.tensor([[grid_size, grid_size]] * batch_size, device=torch_device)
         input_ids = self.place_image_tokens(input_ids, config)
         return input_ids, {"pixel_values": pixel_values, "image_grid_hw": image_grid_hw}
 
@@ -354,7 +356,7 @@ class NemotronHOmniModelTestMixin:
 
 
 @require_torch
-class NemotronHOmniVision2TextModelTest(NemotronHOmniModelTestMixin, VLMModelTest, unittest.TestCase):
+class NemotronHOmniVision2TextModelTest(NemotronHOmniModelTestMixin, VLMModelTest, UnittestCompatMixin):
     model_tester_class = NemotronHOmniVision2TextModelTester
     test_torch_exportable = False  # packed image patches use data-dependent shapes in RadioModel._forward_packed
 
@@ -476,7 +478,7 @@ class NemotronHOmniVision2TextModelTest(NemotronHOmniModelTestMixin, VLMModelTes
 
 
 @require_torch
-class NemotronHOmniAudio2TextModelTest(NemotronHOmniModelTestMixin, ALMModelTest, unittest.TestCase):
+class NemotronHOmniAudio2TextModelTest(NemotronHOmniModelTestMixin, ALMModelTest, UnittestCompatMixin):
     model_tester_class = NemotronHOmniAudio2TextModelTester
 
     # FIXME: @eustlb, config `__post_init__` keeps `model_type: parakeet` (pops it from a copy), and RADIO's

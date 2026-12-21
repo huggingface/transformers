@@ -185,6 +185,7 @@ from .utils import (
     is_triton_available,
     is_vision_available,
     is_vptq_available,
+    is_zyphra_textnorm_available,
     strtobool,
 )
 
@@ -603,6 +604,14 @@ def require_g2p_en(test_case):
     Decorator marking a test that requires g2p_en. These tests are skipped when SentencePiece isn't installed.
     """
     return unittest.skipUnless(is_g2p_en_available(), "test requires g2p_en")(test_case)
+
+
+def require_zyphra_textnorm(test_case):
+    """
+    Decorator marking a test that requires zyphra_textnorm. These tests are skipped when zyphra_textnorm isn't
+    installed.
+    """
+    return unittest.skipUnless(is_zyphra_textnorm_available(), "test requires zyphra_textnorm")(test_case)
 
 
 def require_rjieba(test_case):

@@ -2257,6 +2257,7 @@ class SetupSanityTesterMixin(ModelTesterHost):
             "LaraMiniModelTest": 3,  # One layer per token mixer: ["linear_attention", "sliding_attention", "full_attention"]
             "BambaModelTest": 4,  # Fix for SDPA tests, force at least 4 layers
             "GraniteMoeHybridModelTest": 4,  # Fix for SDPA tests, force at least 4 layers
+            "Zonos3SmallForConditionalGenerationTest": 4,  # linear and full attention layers with dense and sparse MLPs, attention residual blocks spanning layers
         }
         target_num_hidden_layers = exceptional_num_hidden_layers.get(type(self).__name__, 2)
 

@@ -702,6 +702,10 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("zamba", "ZambaModel"),
         ("zamba2", "Zamba2Model"),
         ("zaya", "ZayaModel"),
+        ("zonos3_mini", "Zonos3MiniModel"),
+        ("zonos3_mini_speaker_encoder", "Zonos3MiniSpeakerEncoderModel"),
+        ("zonos3_small", "Zonos3SmallModel"),
+        ("zonos3_small_audio_encoder", "Zonos3SmallAudioEncoder"),
     ]
 )
 
@@ -2077,6 +2081,8 @@ MODEL_FOR_TEXT_TO_WAVEFORM_MAPPING_NAMES = OrderedDict(
         ("seamless_m4t_v2", "SeamlessM4Tv2ForTextToSpeech"),
         ("vibevoice", "VibeVoiceForConditionalGeneration"),
         ("vits", "VitsModel"),
+        ("zonos3_mini", "Zonos3MiniForConditionalGeneration"),
+        ("zonos3_small", "Zonos3SmallForConditionalGeneration"),
     ]
 )
 
