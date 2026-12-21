@@ -30,7 +30,6 @@ import time
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
-from concurrent import futures
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -2122,11 +2121,6 @@ class Trainer:
 
         # Wait for the checkpoint to be uploaded.
         self._finish_current_push()
-        # A save is skipped while a previous push is still running, so the last checkpoints may not be in the
-        # bucket yet. The sync only transfers what is missing.
-        if self.args.push_to_bucket and self.is_world_process_zero():
-            self.push_in_progress = PushInProgress([self._sync_output_dir_to_bucket()])
-            self._finish_current_push()
 
         # After training we make sure to retrieve back the original forward pass method
         # for the embedding layer by removing the forward post hook.
@@ -4533,14 +4527,17 @@ class Trainer:
         """Push model files to the repo and/or sync the checkpoint to the bucket, from a checkpoint folder."""
         if not self.is_world_process_zero():
             return
+        # With a bucket, the last save is always pushed: nothing else uploads the final checkpoint.
+        is_last_bucket_save = self.args.push_to_bucket and self.control.should_training_stop
         # If we haven't finished the last push, we don't do this one unless args.hub_always_push=True.
-        if not self.args.hub_always_push and self.push_in_progress is not None and not self.push_in_progress.is_done():
+        push_is_running = self.push_in_progress is not None and not self.push_in_progress.is_done()
+        if push_is_running and not self.args.hub_always_push and not is_last_bucket_save:
             return
 
         push_to_repo = self.args.push_to_hub and self.args.hub_strategy != HubStrategy.END
         # The bucket holds the checkpoints, so with a bucket the repo still gets the final checkpoint
         # even when `hub_strategy="end"`.
-        if self.args.push_to_hub and self.args.push_to_bucket and self.control.should_training_stop:
+        if self.args.push_to_hub and is_last_bucket_save:
             push_to_repo = True
         if not push_to_repo and not self.args.push_to_bucket:
             return
@@ -4613,7 +4610,19 @@ class Trainer:
 
         # Sync output_dir (model snapshot + checkpoints), under the bucket prefix when one was given
         if self.args.push_to_bucket:
-            push_jobs.append(self._sync_output_dir_to_bucket())
+            bucket_dest = f"hf://buckets/{self._bucket_id}"
+            if self._bucket_prefix:
+                bucket_dest = f"{bucket_dest}/{self._bucket_prefix}"
+            push_jobs.append(
+                hf_api().run_as_future(
+                    hf_api().sync_bucket,
+                    self.args.output_dir,
+                    bucket_dest,
+                    delete=False,
+                    token=self.args.hub_token,
+                    quiet=True,
+                )
+            )
 
         if not push_jobs:
             return
@@ -4621,30 +4630,6 @@ class Trainer:
             self.push_in_progress = PushInProgress(push_jobs)
         else:
             self.push_in_progress.jobs.extend(push_jobs)
-
-    def _sync_output_dir_to_bucket(self) -> futures.Future:
-        """Start a background sync of `output_dir` to the bucket and return its job."""
-        bucket_dest = f"hf://buckets/{self._bucket_id}"
-        if self._bucket_prefix:
-            bucket_dest = f"{bucket_dest}/{self._bucket_prefix}"
-        sync_job = hf_api().run_as_future(
-            hf_api().sync_bucket,
-            self.args.output_dir,
-            bucket_dest,
-            delete=False,
-            token=self.args.hub_token,
-            quiet=True,
-        )
-        sync_job.add_done_callback(self._warn_if_bucket_sync_failed)
-        return sync_job
-
-    @staticmethod
-    def _warn_if_bucket_sync_failed(sync_job: futures.Future) -> None:
-        if sync_job.cancelled():
-            return
-        error = sync_job.exception()
-        if error is not None:
-            logger.warning(f"Syncing checkpoints to the bucket failed: {error!r}. The next save retries the sync.")
 
     def _finish_current_push(self) -> None:
         """Wait for any in-progress push to the Hub to complete."""
