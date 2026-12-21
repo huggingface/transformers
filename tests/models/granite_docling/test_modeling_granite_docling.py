@@ -37,6 +37,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor, ids_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -110,7 +111,7 @@ class GraniteDoclingModelTester(VLMModelTester):
 
 
 @require_torch
-class GraniteDoclingModelTest(VLMModelTest, unittest.TestCase):
+class GraniteDoclingModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = GraniteDoclingModelTester
     additional_model_inputs = ["pixel_attention_mask"]  # needed for e.g. FA tests
     # Image tokens of all tiles come flattened in tile order, not one row per image

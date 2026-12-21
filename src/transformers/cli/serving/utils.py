@@ -23,6 +23,7 @@ import enum
 import gc
 import itertools
 import json
+import math
 import multiprocessing
 import os
 import queue
@@ -1040,7 +1041,7 @@ class CBGenerateRunner(GenerateRunner):
     A `GenerateRunner` that generates text with continuous batching: each request joins the running batch as it
     arrives, and leaves it once it ends. The batching manager starts with the runner, with the model's generation
     config. Each request has its own ``max_new_tokens`` and end of sequence tokens, and its own temperature, top-k and
-    top-p when the model's config sets them. The other settings are the model's.
+    top-p. The other settings are the model's.
     """
 
     def __init__(
@@ -1085,10 +1086,15 @@ class CBGenerateRunner(GenerateRunner):
 
     def _build_continuous_batching_kwargs(self, generation_kwargs: dict) -> dict:
         """What the batching manager takes from a request's `generation_kwargs`."""
-        if generation_kwargs["do_sample"] and generation_kwargs["temperature"] != 0:
-            sampling = {name: generation_kwargs[name] for name in ("temperature", "top_k", "top_p")}
+        if generation_kwargs["do_sample"]:
+            # Every request sends the three: without a top-k or a top-p, what `generate` samples with
+            sampling = {
+                "temperature": generation_kwargs["temperature"],
+                "top_k": 50 if generation_kwargs["top_k"] is None else generation_kwargs["top_k"],
+                "top_p": 1.0 if generation_kwargs["top_p"] is None else generation_kwargs["top_p"],
+            }
         else:
-            sampling = {"top_k": 1}
+            sampling = {"temperature": 1.0, "top_k": 1, "top_p": 1.0}  # greedy: only the most likely token is left
         # Only the sampling settings the manager can set per request (those of the model's config), with its types
         supported = self.manager.logit_processor.supported_keys
         ignored = [name for name, value in sampling.items() if name not in supported and value is not None]
@@ -1121,6 +1127,21 @@ class CBGenerateRunner(GenerateRunner):
         self.send_results([], [], [(request_id, error)])
         return True
 
+    def _sampling_generation_config(self, model: "PreTrainedModel") -> "GenerationConfig":
+        """The model's generation config, set to sample with a temperature, a top-k and a top-p: the batching manager
+        only samples, and only lets a request set the three, if the config it starts with has them. The values here
+        are never used, as every request sends its own (see `_build_continuous_batching_kwargs`), but the manager
+        skips the ones that change nothing (a temperature of 1, a top-k of 0, a top-p of 1).
+
+        TODO: remove once the batching manager has the three for every request, whatever its generation config.
+        """
+        generation_config = copy.deepcopy(model.generation_config)
+        generation_config.do_sample = True
+        generation_config.temperature = 0.5
+        generation_config.top_k = 50
+        generation_config.top_p = 0.5
+        return generation_config
+
     def _start_continuous_batching(
         self, model: "PreTrainedModel", cb_config: "ContinuousBatchingConfig | None", context_length: int | None
     ) -> "ContinuousBatchingManager":
@@ -1132,7 +1153,11 @@ class CBGenerateRunner(GenerateRunner):
             cb_config = ContinuousBatchingConfig()
         cb_config.per_request_processors = True  # each request sets its own temperature, top-k and top-p
         hints = WorkloadHints(max_prompt_length=context_length) if context_length else None
-        manager = model.init_continuous_batching(continuous_batching_config=cb_config, workload_hints=hints)
+        manager = model.init_continuous_batching(
+            generation_config=self._sampling_generation_config(model),
+            continuous_batching_config=cb_config,
+            workload_hints=hints,
+        )
         manager.warmup()
         manager.start()
 
@@ -1430,7 +1455,7 @@ class BaseHandler:
         What the request generates with, on top of `model_generation_config` (see `GenerateRunner.generate`). It
         always has ``max_new_tokens`` (at least 1024), ``eos_token_id``, ``do_sample``, ``temperature``, ``top_k`` and
         ``top_p``. Here, the params all the endpoints take (temperature, top_p, seed, and `generation_config`, a JSON
-        of generation settings).
+        of generation settings). It samples unless the temperature is 0.
 
         Subclasses call ``super()._build_generation_kwargs(...)`` then add theirs (``max_tokens``, ``stop``, etc.).
         """
@@ -1447,10 +1472,18 @@ class BaseHandler:
                 raise HTTPException(status_code=422, detail="`trust_remote_code` can't be set by a request.")
             generation_kwargs.update(requested)
 
-        if body.get("temperature") is not None:
-            generation_kwargs["temperature"] = float(body["temperature"])
-            if generation_kwargs["temperature"] == 0.0:
-                generation_kwargs["do_sample"] = False
+        # Which temperature: the request's, else the model's generation config's, else 1.0
+        temperature = body.get("temperature")
+        if temperature is None:
+            temperature = generation_kwargs["temperature"]
+        if temperature is None:
+            temperature = 1.0
+        temperature = float(temperature)
+        if not math.isfinite(temperature) or temperature < 0:
+            raise HTTPException(status_code=422, detail="`temperature` must be a finite number, 0 or more.")
+        generation_kwargs["temperature"] = temperature
+        # Sample unless the temperature is 0. `generate` ignores the temperature when `do_sample` is off.
+        generation_kwargs["do_sample"] = temperature > 0
         if body.get("top_p") is not None:
             generation_kwargs["top_p"] = float(body["top_p"])
         if body.get("seed") is not None:
