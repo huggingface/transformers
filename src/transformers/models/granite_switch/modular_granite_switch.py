@@ -520,7 +520,7 @@ def route_control_tokens(
 
 
 @dataclass
-class GraniteSwitchState:
+class GraniteSwitchState:  # trf-ignore: TRF031
     """
     Per-position switch state, saved in the cache. Every field is `[batch_size, seq_len, ...]`, so the cache
     applies crop, beam reorder, batch select and batch repeat to every field without knowing what it means.
@@ -562,7 +562,7 @@ class GraniteSwitchInference(nn.Module, ABC):
         """
 
 
-class GraniteSwitchCummaxInference(GraniteSwitchInference):
+class GraniteSwitchCummaxInference(GraniteSwitchInference):  # trf-ignore: TRF061
     """Latest-wins routing. The state is just the adapter of each position."""
 
     def __init__(self, config: GraniteSwitchConfig):

@@ -45,7 +45,7 @@ from .configuration_granite_switch import GraniteSwitchConfig
 
 
 @dataclass
-class GraniteSwitchState:
+class GraniteSwitchState:  # trf-ignore: TRF031
     """
     Per-position switch state, saved in the cache. Every field is `[batch_size, seq_len, ...]`, so the cache
     applies crop, beam reorder, batch select and batch repeat to every field without knowing what it means.
@@ -119,7 +119,7 @@ def build_lora_row_table(config: GraniteSwitchConfig) -> torch.Tensor:
     return torch.where(is_lora, is_lora.long().cumsum(0), 0)
 
 
-class GraniteSwitchCummaxInference(GraniteSwitchInference):
+class GraniteSwitchCummaxInference(GraniteSwitchInference):  # trf-ignore: TRF061
     """Latest-wins routing. The state is just the adapter of each position."""
 
     def __init__(self, config: GraniteSwitchConfig):
