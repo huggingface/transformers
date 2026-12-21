@@ -39,7 +39,7 @@ class CZURDocDewarpUVConfig(PreTrainedConfig):
         Token dimension emitted by the encoder.
     decoder_embed_dim (`int`, *optional*, defaults to 512):
         Embedding dimension used by the UV decoder.
-    decoder_depth (`int`, *optional*, defaults to 4):
+    decoder_depth (`int`, *optional*, defaults to 2):
         Number of decoder blocks.
     decoder_num_heads (`int`, *optional*, defaults to 16):
         Number of attention heads in each decoder block.
@@ -47,13 +47,13 @@ class CZURDocDewarpUVConfig(PreTrainedConfig):
         Patch size used by the decoder.
     normalize_input (`bool`, *optional*, defaults to `True`):
         Whether to normalize the UV network input.
-    backbone_depths (`list[int]` or `tuple[int, ...]`, *optional*):
+    backbone_depths (`list[int]` or `tuple[int, ...]`, *optional*, defaults to `(3, 3, 9, 3)`):
         Optional depths to use when constructing the backbone.
-    backbone_dims (`list[int]` or `tuple[int, ...]`, *optional*):
+    backbone_dims (`list[int]` or `tuple[int, ...]`, *optional*, defaults to `(68, 136, 272, 544)`):
         Optional channel dimensions to use when constructing the backbone.
-    decoder_local_kernel (`int`, *optional*, defaults to 0):
+    decoder_local_kernel (`int`, *optional*, defaults to 3):
         Kernel size for the decoder's local attention branch.
-    decoder_document_token (`bool`, *optional*, defaults to `True`):
+    decoder_document_token (`bool`, *optional*, defaults to `False`):
         Whether to add a document token to the decoder input.
     """
 
@@ -65,14 +65,14 @@ class CZURDocDewarpUVConfig(PreTrainedConfig):
     unet_channels: list[int] | tuple[int, ...] = (96, 192, 384, 384)
     encoder_token_dim: int = 768
     decoder_embed_dim: int = 512
-    decoder_depth: int = 4
+    decoder_depth: int = 2
     decoder_num_heads: int = 16
     patch_size: int = 16
     normalize_input: bool = True
-    backbone_depths: list[int] | tuple[int, ...] | None = None
-    backbone_dims: list[int] | tuple[int, ...] | None = None
-    decoder_local_kernel: int = 0
-    decoder_document_token: bool = True
+    backbone_depths: list[int] | tuple[int, ...] | None = (3, 3, 9, 3)
+    backbone_dims: list[int] | tuple[int, ...] | None = (68, 136, 272, 544)
+    decoder_local_kernel: int = 3
+    decoder_document_token: bool = False
 
     def __post_init__(self, **kwargs):
         self.unet_channels = tuple(self.unet_channels)
@@ -94,35 +94,22 @@ class CZURDocDewarpConfig(PreTrainedConfig):
     """
 
     model_type = "czur_doc_dewarp"
-    sub_configs_defaults = {
-        "uv_config": SubConfigSpec(
-            CZURDocDewarpUVConfig,
-            init_kwargs={
-                "backbone_depths": (3, 3, 9, 3),
-                "backbone_dims": (68, 136, 272, 544),
-                "decoder_depth": 2,
-                "decoder_local_kernel": 3,
-                "decoder_document_token": False,
-            },
-        ),
-    }
+    sub_configs_defaults = {"uv_config": SubConfigSpec(CZURDocDewarpUVConfig)}
 
     uv_config: CZURDocDewarpUVConfig | dict | None = None
     blur_uv: bool = True
 
     @classmethod
     def from_dict(cls, config_dict, **kwargs):
-        """Load serialized settings without changing the defaults of existing checkpoints."""
+        """Load serialized settings, discarding the legacy detector configuration."""
         config_dict = dict(config_dict)
         # Older combined checkpoints serialized a detector that is no longer part of the model.
         config_dict.pop("crop_config", None)
-        if config_dict.get("uv_config") is None:
-            config_dict["uv_config"] = {}
         return super().from_dict(config_dict, **kwargs)
 
     @classmethod
     def from_json_file(cls, json_file):
-        """Read a configuration JSON, including legacy UV defaults."""
+        """Read a configuration JSON, ignoring legacy detector settings."""
         return cls.from_dict(cls._dict_from_json_file(json_file))
 
 

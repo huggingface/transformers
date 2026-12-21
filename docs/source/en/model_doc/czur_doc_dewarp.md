@@ -87,8 +87,8 @@ model.save_pretrained("czur_doc_dewarp")
 processor.save_pretrained("czur_doc_dewarp")
 
 device = "cuda:0" if torch.cuda.is_available() else "cpu"
-model = AutoModel.from_pretrained("czur_doc_dewarp", low_cpu_mem_usage=False).to(device).eval()
-processor = AutoImageProcessor.from_pretrained("czur_doc_dewarp")
+model = AutoModel.from_pretrained("czur_doc_dewarp").to(device).eval()
+processor = AutoImageProcessor.from_pretrained("czur_doc_dewarp", backend="pil")
 ```
 
 Use `from_czur_pretrained()` for original schema-3 bundles and
@@ -113,8 +113,8 @@ from PIL import Image
 from transformers import AutoImageProcessor, AutoModel
 
 device = "cuda:0" if torch.cuda.is_available() else "cpu"
-model = AutoModel.from_pretrained("czur_doc_dewarp", low_cpu_mem_usage=False).to(device).eval()
-processor = AutoImageProcessor.from_pretrained("czur_doc_dewarp")
+model = AutoModel.from_pretrained("czur_doc_dewarp").to(device).eval()
+processor = AutoImageProcessor.from_pretrained("czur_doc_dewarp", backend="pil")
 with Image.open("cropped_document.png") as source:
     image = source.convert("RGB")
 

@@ -59,22 +59,39 @@ class CZURDocDewarpGeometryTest(unittest.TestCase):
     def test_default_config_and_legacy_detector_flag(self):
         default = CZURDocDewarpConfig()
         self.assertNotIn("crop_config", default.to_dict())
-        self.assertEqual(default.uv_config.backbone_dims, (68, 136, 272, 544))
-        self.assertEqual(default.uv_config.decoder_depth, 2)
-        self.assertEqual(default.uv_config.decoder_local_kernel, 3)
-        self.assertFalse(default.uv_config.decoder_document_token)
+
+        expected = {
+            "backbone_depths": (3, 3, 9, 3),
+            "backbone_dims": (68, 136, 272, 544),
+            "decoder_depth": 2,
+            "decoder_local_kernel": 3,
+            "decoder_document_token": False,
+        }
 
         legacy = CZURDocDewarpConfig.from_dict({"crop_config": {"input_size": 64}})
         self.assertNotIn("crop_config", legacy.to_dict())
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "config.json"
-            CZURDocDewarpConfig().save_pretrained(folder)
+            default.save_pretrained(folder)
             restored = CZURDocDewarpConfig.from_json_file(path)
-            self.assertEqual(restored.uv_config.decoder_depth, 2)
-            path.write_text('{"model_type": "czur_doc_dewarp"}')
-            old = CZURDocDewarpConfig.from_json_file(path)
-            self.assertEqual(old.uv_config.decoder_depth, 4)
+            path.write_text('{"model_type": "czur_doc_dewarp"}', encoding="utf-8")
+            minimal = CZURDocDewarpConfig.from_json_file(path)
+
+        for label, config in {
+            "standalone": CZURDocDewarpUVConfig(),
+            "nested": default.uv_config,
+            "reloaded": restored.uv_config,
+            "omitted": minimal.uv_config,
+            "null": CZURDocDewarpConfig.from_dict({"uv_config": None}).uv_config,
+            "empty": CZURDocDewarpConfig.from_dict({"uv_config": {}}).uv_config,
+        }.items():
+            with self.subTest(config=label):
+                self.assertEqual({name: getattr(config, name) for name in expected}, expected)
+
+        explicit = CZURDocDewarpConfig.from_dict({"uv_config": {"decoder_depth": 4}}).uv_config
+        self.assertEqual(explicit.decoder_depth, 4)
+        self.assertEqual(explicit.backbone_dims, expected["backbone_dims"])
 
     def test_legacy_uv_config_and_no_detector(self):
         fields = {
