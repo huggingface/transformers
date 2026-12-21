@@ -41,6 +41,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import GenerationTesterMixin, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -126,7 +127,7 @@ class CohereAsrV2EncoderModelTester:
 
 
 @require_torch
-class CohereAsrV2EncoderModelTest(ModelTesterMixin, unittest.TestCase):
+class CohereAsrV2EncoderModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (CohereAsrV2Encoder,) if is_torch_available() else ()
     test_resize_embeddings = False
 
@@ -258,7 +259,7 @@ class CohereAsrV2ModelTester:
 
 
 @require_torch
-class CohereAsrV2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class CohereAsrV2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (CohereAsrV2Model, CohereAsrV2ForConditionalGeneration) if is_torch_available() else ()
     all_generative_model_classes = (CohereAsrV2ForConditionalGeneration,) if is_torch_available() else ()
     pipeline_model_mapping = (

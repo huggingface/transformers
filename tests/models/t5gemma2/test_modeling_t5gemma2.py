@@ -42,6 +42,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -681,7 +682,7 @@ class T5Gemma2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class T5Gemma2ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class T5Gemma2ModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = T5Gemma2ModelTester
 
     all_model_classes = (
@@ -867,10 +868,6 @@ class T5Gemma2ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCa
 
     @unittest.skip("This was not properly written, submodules need the attribute to be overwritten")
     def test_attention_outputs(self):
-        pass
-
-    @unittest.skip("Mismatch issue doesn't exist in T5Gemma2.")
-    def test_load_with_mismatched_shapes(self):
         pass
 
     # Based on tests.generation.test_utils.GenerationTesterMixin.test_generate_continue_from_cache
@@ -1076,6 +1073,7 @@ class T5Gemma2IntegrationTest(unittest.TestCase):
         expected_texts = Expectations(
             {
                 ("cuda", (8, 6)): [" a bumble bee in a flower bed.", " you can see a bumble bee in the garden.\n\nThe bumble bee is a very common species in the UK. It is a very common species in"],
+                ("xpu", 5): [" a bumble bee in a flower bed.", " you can see a bumble bee in the flower of a cosmos.\n\nThe bumble bee is a very common species in the UK. It is a very"],
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()

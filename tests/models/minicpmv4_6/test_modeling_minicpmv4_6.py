@@ -31,6 +31,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -100,7 +101,7 @@ class MiniCPMV4_6VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class MiniCPMV4_6ModelTest(VLMModelTest, unittest.TestCase):
+class MiniCPMV4_6ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = MiniCPMV4_6VisionText2TextModelTester
 
     def _image_features_prepare_config_and_inputs(self):
@@ -292,6 +293,8 @@ class MiniCPMV4_6IntegrationTest(unittest.TestCase):
                 ("cuda", (10, 0)): "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
                 ("cuda", (8, 0)): "The animal in the image is a Pystylus, also known as the Eurasian pystylus or snow leopard cat. It's a",
                 ("rocm", (9, 4)): "The animal in the image is a Pystylus, also known as a Pystylus cat or Eurasian pystylus. It",
+                ("xpu", 5): "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
+                ("tpu", None): "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
             }
         ).get_expectation()
         # fmt: on
@@ -334,6 +337,8 @@ class MiniCPMV4_6IntegrationTest(unittest.TestCase):
             {
                 ("cuda", (8, 6)): "The video shows two tennis players engaged in a match or practice session inside an indoor tennis court. The player in the foreground is positioned at the net,",
                 ("rocm", (9, 4)): "The video shows two tennis players engaged in a match or practice session inside an indoor tennis court. The player in the foreground is positioned at the net,",
+                ("xpu", 5): "The video shows two tennis players engaged in a match or practice session inside an indoor tennis court. The player in the foreground is positioned at the net,",
+                ("tpu", None): "The video shows two tennis players engaged in a match or practice session on an indoor tennis court. The player in the foreground is positioned at the net,",
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()
@@ -388,6 +393,13 @@ class MiniCPMV4_6IntegrationTest(unittest.TestCase):
                     "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
                     "The animal in the image is a Pystylus, also known as the Eurasian pystylus or snow leopard cat. It's a",
                 ],
+                ("xpu", 5): [
+                    "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
+                    "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
+                ],
+                ("tpu", None): [
+                    "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
+                ] * 2,
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()
@@ -446,6 +458,14 @@ class MiniCPMV4_6IntegrationTest(unittest.TestCase):
                 ],
                 ("rocm", (9, 4)): [
                     "The animal in the image is a Pystylus, also known as a Pystylus cat or Eurasian pystylus. It",
+                    "I'm a model from the MiniCPM series, developed by Modelbest and OpenBMB. For more details, you can visit https://github",
+                ],
+                ("xpu", 5): [
+                    "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
+                    "I'm a model from the MiniCPM series, developed by Modelbest and OpenBMB. For more details, you can visit https://github",
+                ],
+                ("tpu", None): [
+                    "The animal in the image is a Pystylus, also known as a Eurasian pystylus or snow leopard cat. It's a",
                     "I'm a model from the MiniCPM series, developed by Modelbest and OpenBMB. For more details, you can visit https://github",
                 ],
             }

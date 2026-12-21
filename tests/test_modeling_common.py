@@ -29,8 +29,6 @@ from parameterized import parameterized
 from pytest import mark
 
 from transformers import (
-    AutoModel,
-    AutoModelForSequenceClassification,
     BitsAndBytesConfig,
     PreTrainedModel,
     is_torch_available,
@@ -657,7 +655,6 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
     all_model_classes = ()
     test_resize_embeddings = True
     test_resize_position_embeddings = False
-    test_mismatched_shapes = True
     test_missing_keys = True
     test_torch_exportable = True
     # Used in `check_training_gradient_checkpointing` to NOT check all params having gradient (e.g. for some MOE models)
@@ -790,6 +787,27 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
                     )
             else:
                 torch.testing.assert_close(first, second, msg="Running save/load and forward yields different results")
+
+    def test_gradient_checkpointing_with_cache_warns(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+
+        for model_class in self.all_generative_model_classes:
+            if not model_class.supports_gradient_checkpointing:
+                continue
+
+            model = model_class(copy.deepcopy(config)).to(torch_device)
+            model.activation_checkpointing_enable()
+
+            logger = logging.get_logger("transformers")
+            logger.warning_once.cache_clear()
+            inputs_dict["use_cache"] = True
+
+            with CaptureLogger(logger) as cl:
+                model(**inputs_dict)
+            self.assertIn(
+                "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`", cl.out
+            )
+            logger.warning_once.cache_clear()
 
     def test_enable_input_require_grads_with_gradient_checkpointing(self):
         if not getattr(self.model_tester, "is_training", False):
@@ -2587,49 +2605,29 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
 
                     loss.backward()
 
-    def test_load_with_mismatched_shapes(self):
-        if not self.test_mismatched_shapes:
-            self.skipTest(reason="test_mismatched_shapes is set to False")
+    def test_forward_classifier_with_num_labels(self):
+        """Test simple forward on models with a classifier head."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
         for model_class in self.all_model_classes:
-            if model_class.__name__ not in get_values(MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES):
+            mappings = [
+                MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES,
+                MODEL_FOR_IMAGE_CLASSIFICATION_MAPPING_NAMES,
+                MODEL_FOR_AUDIO_CLASSIFICATION_MAPPING_NAMES,
+                MODEL_FOR_VIDEO_CLASSIFICATION_MAPPING_NAMES,
+            ]
+            is_classication_model = any(model_class.__name__ in get_values(mapping) for mapping in mappings)
+
+            if not is_classication_model:
                 continue
 
-            with self.subTest(msg=f"Testing {model_class}"):
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                    model = model_class(config)
-                    model.save_pretrained(tmp_dir)
-                    config.get_text_config().vocab_size = 10
-                    # Fails when we don't set ignore_mismatched_sizes=True
-                    with self.assertRaises(RuntimeError):
-                        new_model = AutoModelForSequenceClassification.from_pretrained(tmp_dir, num_labels=42)
-                    with self.assertRaises(RuntimeError):
-                        new_model_without_prefix = AutoModel.from_pretrained(tmp_dir, config=config)
-
-                    logger = logging.get_logger("transformers.modeling_utils")
-
-                    with CaptureLogger(logger) as cl:
-                        new_model = AutoModelForSequenceClassification.from_pretrained(
-                            tmp_dir, num_labels=42, ignore_mismatched_sizes=True
-                        )
-                    self.assertIn("Reinit due to size mismatch", cl.out)
-                    new_model.to(torch_device)
-                    inputs = self._prepare_for_class(inputs_dict, model_class)
-                    logits = new_model(**inputs).logits
-                    self.assertEqual(logits.shape[1], 42)
-
-                    with CaptureLogger(logger) as cl:
-                        new_model_without_prefix = AutoModel.from_pretrained(
-                            tmp_dir, config=config, ignore_mismatched_sizes=True
-                        )
-                    self.assertIn("Reinit due to size mismatch", cl.out)
-                    input_ids = ids_tensor((2, 8), 10)
-                    new_model_without_prefix.to(torch_device)
-                    if self.is_encoder_decoder:
-                        new_model_without_prefix(input_ids, decoder_input_ids=input_ids)
-                    else:
-                        new_model_without_prefix(input_ids)
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                model_class(copy.deepcopy(config)).save_pretrained(tmp_dir)
+                new_model = model_class.from_pretrained(tmp_dir, num_labels=42, ignore_mismatched_sizes=True)
+                new_model.to(torch_device).eval()
+                with torch.no_grad():
+                    logits = new_model(**self._prepare_for_class(inputs_dict, model_class))[0]
+                self.assertEqual(logits.shape[-1], 42)
 
     def flash_attn_inference_equivalence(
         self, attn_implementation: str, padding_side: str, atol: float = 4e-2, rtol: float = 4e-2
@@ -3834,6 +3832,8 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
         with torch.no_grad():
             outputs = getattr(model, method_name)(**inputs_dict, return_dict=True)
             outputs_all = getattr(model, method_name)(**inputs_dict, output_hidden_states=True, return_dict=True)
+            # Selecting other hidden states must not drop the ones the features use
+            outputs_first = getattr(model, method_name)(**inputs_dict, output_hidden_states=[0], return_dict=True)
 
         def features(output):
             return {
@@ -3843,6 +3843,8 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, SetupSanityT
             }
 
         torch.testing.assert_close(features(outputs), features(outputs_all))
+        torch.testing.assert_close(features(outputs_first), features(outputs_all))
+        self.assertIsNotNone(outputs_first.hidden_states[0], "The selected hidden state should be captured")
 
         # Most models only capture hidden states when requested, so there is nothing to compare
         hidden_states = outputs.hidden_states

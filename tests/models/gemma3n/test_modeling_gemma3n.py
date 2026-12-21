@@ -60,6 +60,7 @@ from ...test_modeling_common import (
     _test_eager_matches_sdpa_inference,
 )
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -143,7 +144,7 @@ class Gemma3nAudioModelTester(ModelTesterConfigMixin):
 
 @unittest.skip("Skipped for now!")
 @require_torch
-class Gemma3nAudioModelTest(ModelTesterMixin, unittest.TestCase):
+class Gemma3nAudioModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Gemma3nAudioModelTester
 
     all_model_classes = (Gemma3nAudioEncoder,) if is_torch_available() else ()
@@ -301,7 +302,7 @@ class Gemma3nTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma3nTextModelTest(CausalLMModelTest, unittest.TestCase):
+class Gemma3nTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma3nTextModelTester
     model_split_percents = [0.5, 0.6]
     training_overfit_steps = 400

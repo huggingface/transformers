@@ -33,6 +33,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -261,7 +262,7 @@ class XGLMModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class XGLMModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class XGLMModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = XGLMModelTester
 
     all_model_classes = (XGLMModel, XGLMForCausalLM) if is_torch_available() else ()
@@ -408,6 +409,7 @@ class XGLMModelLanguageGenerationTest(unittest.TestCase):
                     "This is an extremely long sentence that only exists to test the ability of the model to cope with left-padding, such as in batched generation. The output for the sequence below should be the same regardless of whether left padding is applied or not. When left padding is applied, the sequence will be a single",
                     "Hello, my dog is a little bit of a shy one, but he is very friendly",
                 ],
+                ("tpu", None): ["This is an extremely long sentence that only exists to test the ability of the model to cope with left-padding, such as in batched generation. The output for the sequence below should be the same regardless of whether left padding is applied or not. When left padding is applied, the model will not be able", "Hello, my dog is a little bit of a shy one, but he is very friendly"],
             }
         )
         #  fmt: on
@@ -447,6 +449,7 @@ class XGLMModelLanguageGenerationTest(unittest.TestCase):
                 ("xpu", None): "Today is a nice day and the sun is shining. A nice day with warm rainy and windy weather today.",
                 ("rocm", (9, 5)): "Today is a nice day and the sun is shining. A nice day with warm rainy and windy weather today.",
                 ("cuda", None): cuda_expectation,
+                ("tpu", None): cuda_expectation,
             }
         )  # fmt: skip
         EXPECTED_OUTPUT_STR = expected_output_strings.get_expectation()

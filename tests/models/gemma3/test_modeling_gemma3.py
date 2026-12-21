@@ -42,6 +42,7 @@ from transformers.trainer_utils import set_seed
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -78,7 +79,7 @@ class Gemma3TextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Gemma3TextModelTest(CausalLMModelTest, unittest.TestCase):
+class Gemma3TextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma3TextModelTester
     model_split_percents = [0.5, 0.6]
 
@@ -197,7 +198,7 @@ class Gemma3Vision2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Gemma3Vision2TextModelTest(VLMModelTest, unittest.TestCase):
+class Gemma3Vision2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma3Vision2TextModelTester
 
     test_missing_keys = False

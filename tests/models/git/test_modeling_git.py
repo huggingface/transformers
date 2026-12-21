@@ -28,6 +28,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -115,7 +116,7 @@ class GitVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class GitVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class GitVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as GIT does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -349,7 +350,7 @@ class GitModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class GitModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class GitModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = GitModelTester
 
     all_model_classes = (GitModel, GitForCausalLM) if is_torch_available() else ()

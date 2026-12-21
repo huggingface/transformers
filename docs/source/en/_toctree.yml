@@ -82,8 +82,6 @@
       title: Pipeline
     - local: pipeline_gradio
       title: Machine learning apps
-    - local: pipeline_webserver
-      title: Web server inference
     - local: add_new_pipeline
       title: Adding a new pipeline
     title: Pipeline API
@@ -1327,6 +1325,14 @@
         title: XLS-R
       - local: model_doc/xlsr_wav2vec2
         title: XLSR-Wav2Vec2
+      - local: model_doc/yue2_acoustic_tokenizer
+        title: YuE2 Acoustic Tokenizer
+      - local: model_doc/zac
+        title: ZAC-1
+      - local: model_doc/zonos3_mini
+        title: ZONOS3-Mini
+      - local: model_doc/zonos3_small
+        title: ZONOS3-Small
       title: Audio models
     - sections:
       - local: model_doc/pe_video
@@ -1551,6 +1557,8 @@
         title: Molmo3
       - local: model_doc/musicflamingo
         title: MusicFlamingo
+      - local: model_doc/nemotron_parse
+        title: Nemotron-Parse
       - local: model_doc/neomme
         title: NeoMME
       - local: model_doc/nougat

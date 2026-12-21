@@ -31,6 +31,7 @@ from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -105,7 +106,7 @@ class VideomtForUniversalSegmentationTester:
 
 
 @require_torch
-class VideomtForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class VideomtForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (VideomtForUniversalSegmentation,) if is_torch_available() else ()
     pipeline_model_mapping = {}
     is_encoder_decoder = False
@@ -272,6 +273,23 @@ class VideomtForUniversalSegmentationIntegrationTest(unittest.TestCase):
                     ],
                     device=results[0]["segmentation"].device,
                 ),
+                ("tpu", None): torch.tensor(
+                    [
+                        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                        [-1, -1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                    ],
+                    device=results[0]["segmentation"].device,
+                ),
             }
         ).get_expectation()
         torch.testing.assert_close(results[0]["segmentation"][24:36, 473:485], expected_slice)
@@ -329,6 +347,23 @@ class VideomtForUniversalSegmentationIntegrationTest(unittest.TestCase):
                     ],
                     device=results[1]["segmentation"].device,
                 ),
+                ("tpu", None): torch.tensor(
+                    [
+                        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                        [-1, -1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                    ],
+                    device=results[1]["segmentation"].device,
+                ),
             }
         ).get_expectation()
         torch.testing.assert_close(results[1]["segmentation"][24:36, 472:484], expected_slice)
@@ -365,6 +400,23 @@ class VideomtForUniversalSegmentationIntegrationTest(unittest.TestCase):
                     device=semantic_results[0].device,
                 ),
                 ("xpu", None): torch.tensor(
+                    [
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 13, 13, 13, 13, 13, 13, 13, 0, 0, 0],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 0],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 0],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13],
+                    ],
+                    device=semantic_results[0].device,
+                ),
+                ("tpu", None): torch.tensor(
                     [
                         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -438,6 +490,23 @@ class VideomtForUniversalSegmentationIntegrationTest(unittest.TestCase):
                     ],
                     device=semantic_results[1].device,
                 ),
+                ("tpu", None): torch.tensor(
+                    [
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 13, 13, 13, 13, 13, 13, 0, 0, 0, 0],
+                        [0, 13, 13, 13, 13, 13, 13, 13, 13, 0, 0, 0],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 0, 0, 0],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 0, 0],
+                        [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 0, 0],
+                        [0, 0, 13, 13, 13, 13, 13, 13, 13, 13, 0, 0],
+                        [0, 0, 0, 0, 13, 13, 13, 13, 13, 13, 13, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 13, 13, 13, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 13, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    ],
+                    device=semantic_results[1].device,
+                ),
             }
         ).get_expectation()
         torch.testing.assert_close(semantic_results[1][2:14, 488:500], expected_slice)
@@ -472,6 +541,23 @@ class VideomtForUniversalSegmentationIntegrationTest(unittest.TestCase):
                     device=panoptic_results[1]["segmentation"].device,
                 ),
                 ("xpu", None): torch.tensor(
+                    [
+                        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                        [-1, -1, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    ],
+                    device=panoptic_results[1]["segmentation"].device,
+                ),
+                ("tpu", None): torch.tensor(
                     [
                         [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
                         [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
@@ -529,6 +615,23 @@ class VideomtForUniversalSegmentationIntegrationTest(unittest.TestCase):
                     device=panoptic_results[1]["segmentation"].device,
                 ),
                 ("xpu", None): torch.tensor(
+                    [
+                        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                        [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+                        [-1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    ],
+                    device=panoptic_results[1]["segmentation"].device,
+                ),
+                ("tpu", None): torch.tensor(
                     [
                         [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
                         [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],

@@ -72,6 +72,20 @@ SPECIAL_CASES_TO_ALLOW = {
         "num_stacked_frames",
     ],  # Used via the `input_size` property
     "NemotronAsrStreamingEncoderConfig": ["num_mel_bins"],  # Used via the `subsampling_out_hidden_size` property
+    "ZacConfig": ["frame_rate"],  # Read through the `hop_length` property
+    # Read through the `input_sizes` and `internal_sampling_rate` properties; `mlp_ratio` through `per_layer_config`
+    "ZacDecoderConfig": ["latent_size", "frame_rate", "mlp_ratio"],
+    "ZacEncoderConfig": ["mlp_ratio"],  # Read through `per_layer_config`
+    "Zonos3MiniConfig": [
+        "codebook_size",  # Used via the `audio_vocab_size` property
+        # Read by the generation mixin (`generation_zonos3_mini.py`), not by the modeling file
+        "audio_stream_bos_id",
+        "audio_stream_eos_id",
+        "condition_bucket_counts",
+        "silence_frame",
+    ],
+    # Read by the generation mixins (`generation_zonos3_small.py`, `generation_zonos3_mini.py`)
+    "Zonos3SmallConfig": ["audio_stream_eos_id", "silence_frame"],
     "Gemma4UnifiedAudioConfig": ["audio_embed_dim"],  # Used as meta data for other attributes/properties
     "Gemma4UnifiedVisionConfig": [
         "patch_size",
