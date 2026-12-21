@@ -19,7 +19,7 @@ rendered properly in your Markdown viewer.
 
 ## Overview
 
-The multi-codebook tokenizer is the audio codec behind [Qwen3-TTS](./qwen3_tts): the talker predicts codes in this
+This tokenizer is the audio codec behind [Qwen3-TTS](./qwen3_tts): the talker predicts codes in this
 codec's space, and this model turns them back into a waveform. It can also be used on its own to tokenize audio.
 
 - **Low frame rate**: audio is encoded at 12.5 frames per second (24 kHz input, a downsampling rate of 1920 samples per
@@ -175,11 +175,6 @@ print("Audio values shape:", output.audio_values.shape)
 
 ## Qwen3TTSTokenizerConfig
 
-The quantizer is configured through `quantizer_config`: `num_quantizers` counts all codebooks and the first
-`num_semantic_quantizers` of them are semantic. The original checkpoint's `config.json` has no `quantizer_config` and
-keeps these settings in `decoder_config` instead; when `quantizer_config` is not given, it is built from them, and the
-saved config stores them in `quantizer_config` only.
-
 [[autodoc]] Qwen3TTSTokenizerConfig
 
 ## Qwen3TTSTokenizerEncoderConfig
@@ -195,10 +190,6 @@ saved config stores them in `quantizer_config` only.
 [[autodoc]] Qwen3TTSTokenizerQuantizerConfig
 
 ## Qwen3TTSTokenizerModel
-
-Pass `output_hidden_states=True` or `output_attentions=True` to [`~Qwen3TTSTokenizerModel.encode`] or to the forward
-pass to also return the encoder transformer's `hidden_states` and `attentions`. The encoder and decoder halves load on
-their own from the full checkpoint, with [`Qwen3TTSTokenizerEncoderModel`] and [`Qwen3TTSTokenizerDecoderModel`].
 
 [[autodoc]] Qwen3TTSTokenizerModel
     - encode

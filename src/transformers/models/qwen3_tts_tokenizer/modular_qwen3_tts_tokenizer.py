@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PyTorch Qwen3TTS Multi-Codebook Tokenizer model."""
+"""PyTorch Qwen3-TTS audio tokenizer (codec) model."""
 
 import math
 from dataclasses import dataclass
@@ -372,7 +372,8 @@ class Qwen3TTSTokenizerEuclideanCodebook(MimiEuclideanCodebook):
 
 
 class Qwen3TTSTokenizerVectorQuantization(MimiVectorQuantization):
-    pass
+    def __init__(self, config: Qwen3TTSTokenizerQuantizerConfig):
+        super().__init__(config)
 
 
 class Qwen3TTSTokenizerResidualVectorQuantizer(MimiResidualVectorQuantizer):
@@ -531,12 +532,12 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    def forward(self, quantized_representation) -> tuple | Qwen3TTSTokenizerDecoderOutput:
+    def forward(self, latents) -> tuple | Qwen3TTSTokenizerDecoderOutput:
         r"""
-        quantized_representation (`torch.FloatTensor` of shape `(batch_size, codebook_dim, sequence_length)`):
+        latents (`torch.FloatTensor` of shape `(batch_size, codebook_dim, sequence_length)`):
             Quantized continuous representation to decode into waveform values.
         """
-        hidden_states = self.stem(quantized_representation)
+        hidden_states = self.stem(latents)
         for layer in self.conv_layers:
             hidden_states = layer(hidden_states)
         return Qwen3TTSTokenizerDecoderOutput(audio_values=self.head(hidden_states).squeeze(1))
@@ -554,7 +555,6 @@ class Qwen3TTSTokenizerEncoderModel(MimiEncoderModel):
 @auto_docstring
 class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTokenizerBase):
     config: Qwen3TTSTokenizerConfig
-    main_input_name = "input_values"
     _no_split_modules = ["Qwen3TTSTokenizerSplitResidualVectorQuantizer", "Qwen3TTSTokenizerTransformerLayer"]
     # The original checkpoint also stores the encoder's own copy of the quantizer, identical to `quantizer`.
     _keys_to_ignore_on_load_unexpected = [r"^encoder\.quantizer\."]

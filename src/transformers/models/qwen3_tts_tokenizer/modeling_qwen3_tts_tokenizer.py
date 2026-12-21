@@ -48,6 +48,7 @@ from .configuration_qwen3_tts_tokenizer import (
     Qwen3TTSTokenizerConfig,
     Qwen3TTSTokenizerDecoderConfig,
     Qwen3TTSTokenizerEncoderConfig,
+    Qwen3TTSTokenizerQuantizerConfig,
 )
 
 
@@ -739,7 +740,7 @@ class Qwen3TTSTokenizerVectorQuantization(nn.Module):
     Vector quantization implementation. Currently supports only euclidean distance.
     """
 
-    def __init__(self, config: Qwen3TTSTokenizerConfig):
+    def __init__(self, config: Qwen3TTSTokenizerQuantizerConfig):
         super().__init__()
         self.codebook = Qwen3TTSTokenizerEuclideanCodebook(config)
 
@@ -1311,12 +1312,12 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    def forward(self, quantized_representation) -> tuple | Qwen3TTSTokenizerDecoderOutput:
+    def forward(self, latents) -> tuple | Qwen3TTSTokenizerDecoderOutput:
         r"""
-        quantized_representation (`torch.FloatTensor` of shape `(batch_size, codebook_dim, sequence_length)`):
+        latents (`torch.FloatTensor` of shape `(batch_size, codebook_dim, sequence_length)`):
             Quantized continuous representation to decode into waveform values.
         """
-        hidden_states = self.stem(quantized_representation)
+        hidden_states = self.stem(latents)
         for layer in self.conv_layers:
             hidden_states = layer(hidden_states)
         return Qwen3TTSTokenizerDecoderOutput(audio_values=self.head(hidden_states).squeeze(1))
@@ -1756,7 +1757,6 @@ class Qwen3TTSTokenizerEncoderModel(Qwen3TTSTokenizerPreTrainedModel):
 @auto_docstring
 class Qwen3TTSTokenizerModel(Qwen3TTSTokenizerPreTrainedModel, PreTrainedAudioTokenizerBase):
     config: Qwen3TTSTokenizerConfig
-    main_input_name = "input_values"
     _no_split_modules = ["Qwen3TTSTokenizerSplitResidualVectorQuantizer", "Qwen3TTSTokenizerTransformerLayer"]
     # The original checkpoint also stores the encoder's own copy of the quantizer, identical to `quantizer`.
     _keys_to_ignore_on_load_unexpected = [r"^encoder\.quantizer\."]

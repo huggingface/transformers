@@ -537,24 +537,26 @@ def _build_checkpoint_conversion_mapping():
         ],
         "qwen3_tts_tokenizer_12hz": [
             WeightRenaming(
-                source_patterns=r"decoder\.quantizer\.rvq_first\.vq\.layers\.",
+                source_patterns=r"^decoder\.quantizer\.rvq_first\.vq\.layers\.",
                 target_patterns="decoder.quantizer.rvq_first.layers.",
             ),
             WeightRenaming(
-                source_patterns=r"decoder\.quantizer\.rvq_rest\.vq\.layers\.",
+                source_patterns=r"^decoder\.quantizer\.rvq_rest\.vq\.layers\.",
                 target_patterns="decoder.quantizer.rvq_rest.layers.",
             ),
             WeightRenaming(
-                source_patterns=r"decoder\.quantizer\.rvq_first\.",
+                source_patterns=r"^decoder\.quantizer\.rvq_first\.",
                 target_patterns="quantizer.semantic_residual_vector_quantizer.",
             ),
             WeightRenaming(
-                source_patterns=r"decoder\.quantizer\.rvq_rest\.",
+                source_patterns=r"^decoder\.quantizer\.rvq_rest\.",
                 target_patterns="quantizer.acoustic_residual_vector_quantizer.",
             ),
             WeightRenaming(source_patterns=r"\._codebook\.", target_patterns=".codebook."),
             WeightRenaming(source_patterns=r"\.embedding_sum", target_patterns=".embed_sum"),
         ],
+        # Unanchored: when the decoder loads on its own from the full codec checkpoint, its keys keep the `decoder.`
+        # prefix (`decoder.decoder.*`), as for the encoder below.
         "qwen3_tts_tokenizer_decoder": [
             WeightRenaming(source_patterns=r"block\.0\.", target_patterns="activation."),
             WeightRenaming(source_patterns=r"block\.1\.conv\.", target_patterns="convtr.convtr."),
