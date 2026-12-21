@@ -282,7 +282,7 @@ class Qwen3_5MoeVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Qwen3_5MoeModelTest(VLMModelTest, unittest.TestCase):
+class Qwen3_5MoeModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3_5MoeVisionText2TextModelTester
 
     @parameterized.expand([("from_pretrained",), ("from_config",)])

@@ -42,6 +42,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -681,7 +682,7 @@ class T5Gemma2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class T5Gemma2ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class T5Gemma2ModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = T5Gemma2ModelTester
 
     all_model_classes = (

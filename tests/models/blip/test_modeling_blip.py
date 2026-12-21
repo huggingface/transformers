@@ -133,7 +133,7 @@ class BlipVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class BlipVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class BlipVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as Blip does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -283,7 +283,7 @@ class BlipTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class BlipTextModelTest(ModelTesterMixin, unittest.TestCase):
+class BlipTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = BlipTextModelTester
 
     all_model_classes = (BlipTextModel,) if is_torch_available() else ()
@@ -698,7 +698,7 @@ class BlipVQAModelTester(ModelTesterConfigMixin):
 
 @require_torch
 @require_vision
-class BlipVQAModelTest(ModelTesterMixin, unittest.TestCase):
+class BlipVQAModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = BlipVQAModelTester
 
     all_model_classes = (BlipForQuestionAnswering,) if is_torch_available() else ()
@@ -778,7 +778,7 @@ class BlipVQAModelTest(ModelTesterMixin, unittest.TestCase):
 
 
 @require_torch
-class BlipTextRetrievalModelTest(ModelTesterMixin, unittest.TestCase):
+class BlipTextRetrievalModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = BlipTextRetrievalModelTester
 
     all_model_classes = (BlipForImageTextRetrieval,) if is_torch_available() else ()
@@ -894,7 +894,7 @@ class BlipTextRetrievalModelTest(ModelTesterMixin, unittest.TestCase):
 
 
 @require_torch
-class BlipTextImageModelTest(ModelTesterMixin, unittest.TestCase):
+class BlipTextImageModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = BlipTextImageModelsModelTester
 
     all_model_classes = (BlipForConditionalGeneration,) if is_torch_available() else ()

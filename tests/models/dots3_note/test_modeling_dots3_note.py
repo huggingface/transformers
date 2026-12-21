@@ -237,7 +237,7 @@ class Dots3NoteAudio2TextModelTester(ALMModelTester):
 
 
 @require_torch
-class Dots3NoteVision2TextModelTest(VLMModelTest, unittest.TestCase):
+class Dots3NoteVision2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Dots3NoteVision2TextModelTester
     test_all_params_have_gradient = False
     is_compression_based = True
@@ -270,7 +270,7 @@ class Dots3NoteVision2TextModelTest(VLMModelTest, unittest.TestCase):
 
 
 @require_torch
-class Dots3NoteAudio2TextModelTest(ALMModelTest, unittest.TestCase):
+class Dots3NoteAudio2TextModelTest(ALMModelTest, UnittestCompatMixin):
     model_tester_class = Dots3NoteAudio2TextModelTester
     is_compression_based = True
     test_all_params_have_gradient = False

@@ -171,7 +171,7 @@ class Inkling2VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Inkling2VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
+class Inkling2VisionText2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Inkling2VisionText2TextModelTester
     # `last_hidden_state` holds `spatial_merge_size**2` patch states per `pixel_values` row plus a class token per image,
     # but the common test expects one state per `pixel_values` row

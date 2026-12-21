@@ -364,7 +364,7 @@ class Gemma4Audio2TextModelTester(ALMModelTester):
 
 
 @require_torch
-class Gemma4Audio2TextModelTest(ALMModelTest, unittest.TestCase):
+class Gemma4Audio2TextModelTest(ALMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma4Audio2TextModelTester
 
     @unittest.skip("The tester has no image in input dict and mm-encoder-output don't yet support audio")
@@ -530,7 +530,7 @@ class Gemma4Vision2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
+class Gemma4Vision2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Gemma4Vision2TextModelTester
     additional_model_inputs = ["mm_token_type_ids", "image_position_ids"]
     model_split_percents = [0.85, 0.9]

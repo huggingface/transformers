@@ -30,6 +30,7 @@ from transformers.testing_utils import Expectations, require_torch, slow, torch_
 from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -129,7 +130,7 @@ class HYV4VLVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
+class HYV4VLModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = HYV4VLVisionText2TextModelTester
     # HYV4 routes each token to a subset of experts, so not every expert receives a gradient.
     test_all_params_have_gradient = False

@@ -144,7 +144,7 @@ class Gemma3nAudioModelTester(ModelTesterConfigMixin):
 
 @unittest.skip("Skipped for now!")
 @require_torch
-class Gemma3nAudioModelTest(ModelTesterMixin, unittest.TestCase):
+class Gemma3nAudioModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Gemma3nAudioModelTester
 
     all_model_classes = (Gemma3nAudioEncoder,) if is_torch_available() else ()

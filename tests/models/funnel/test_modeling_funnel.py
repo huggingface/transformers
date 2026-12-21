@@ -421,7 +421,7 @@ class FunnelModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin
 
 
 @require_torch
-class FunnelBaseModelTest(ModelTesterMixin, unittest.TestCase):
+class FunnelBaseModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = FunnelBaseModelTester
 
     all_model_classes = (
