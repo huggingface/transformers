@@ -44,6 +44,7 @@ from transformers.testing_utils import (
 from transformers.trainer_utils import set_seed
 
 from ...generation.test_utils import GenerationTesterMixin
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin, ids_tensor
 
@@ -138,17 +139,22 @@ def random_frames(num_frames, num_code_groups=2, seed=1):
     return [torch.randint(0, 16, (frames, num_code_groups), generator=generator).tolist() for frames in num_frames]
 
 
-class Qwen3TTSModelTester:
+class Qwen3TTSModelTester(ModelTesterConfigMixin):
     """Builds a tiny Qwen3TTS config, with a speaker encoder and a code predictor narrower than the language model."""
 
-    def __init__(self, parent, batch_size=2, seq_length=10, is_training=True):
-        self.parent = parent
-        self.batch_size = batch_size
-        self.seq_length = seq_length
-        self.is_training = is_training
-        self.text_config = {
+    defaults = {}
+    # literal sizes, read without importing the file: the text vocabulary is `TEXT_VOCAB_SIZE`, the codec vocabularies
+    # (`text_config` and `code_predictor_config`) `CODEC_VOCAB_SIZE`
+    small_config_overrides = {
+        "batch_size": 2,
+        "seq_length": 10,
+        "is_training": True,
+        "num_code_groups": 2,
+        "text_vocab_size": 99,
+        "text_hidden_size": 32,
+        "text_config": {
             "model_type": "qwen3",
-            "vocab_size": CODEC_VOCAB_SIZE,
+            "vocab_size": 64,
             "hidden_size": 32,
             "intermediate_size": 64,
             "num_hidden_layers": 2,
@@ -157,17 +163,17 @@ class Qwen3TTSModelTester:
             "head_dim": 16,
             "max_position_embeddings": 512,
             "rope_parameters": {"rope_type": "default", "rope_theta": 500000.0},
-        }
-        self.code_predictor_config = {
-            "vocab_size": CODEC_VOCAB_SIZE,
+        },
+        "code_predictor_config": {
+            "vocab_size": 64,
             "hidden_size": 16,
             "intermediate_size": 32,
             "num_hidden_layers": 2,
             "num_attention_heads": 2,
             "num_key_value_heads": 2,
             "head_dim": 8,
-        }
-        self.speaker_encoder_config = {
+        },
+        "speaker_encoder_config": {
             "mel_dim": 8,
             "enc_dim": 32,
             "enc_channels": [8, 8, 8, 8, 24],
@@ -176,22 +182,33 @@ class Qwen3TTSModelTester:
             "enc_attention_channels": 8,
             "enc_res2net_scale": 2,
             "enc_se_channels": 8,
-        }
-        # the logits are over the codec vocabulary, the prompts' `input_ids` over the text vocabulary
-        self.vocab_size = CODEC_VOCAB_SIZE
-        self.text_vocab_size = TEXT_VOCAB_SIZE
-        self.hidden_size = self.text_config["hidden_size"]
-        self.num_hidden_layers = self.text_config["num_hidden_layers"]
-        self.num_attention_heads = self.text_config["num_attention_heads"]
+        },
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        # the logits are over the codec vocabulary (the language model's), the prompts' `input_ids` over the text one
+        text_config = values["text_config"]
+        values["vocab_size"] = text_config["vocab_size"]
+        values["hidden_size"] = text_config["hidden_size"]
+        values["num_hidden_layers"] = text_config["num_hidden_layers"]
+        values["num_attention_heads"] = text_config["num_attention_heads"]
+        return values
+
+    def __init__(self, parent, **kwargs):
+        self.parent = parent
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def get_config(self, with_speaker_encoder=True):
         return Qwen3TTSConfig(
             text_config=self.text_config,
             code_predictor_config=self.code_predictor_config,
             speaker_encoder_config=self.speaker_encoder_config if with_speaker_encoder else None,
-            num_code_groups=2,
-            text_vocab_size=TEXT_VOCAB_SIZE,
-            text_hidden_size=32,
+            num_code_groups=self.num_code_groups,
+            text_vocab_size=self.text_vocab_size,
+            text_hidden_size=self.text_hidden_size,
             codec_eos_token_id=CODEC_EOS,
             audio_pad_token_id=TEXT_PAD,
             audio_token_id=AUDIO_TOKEN,
