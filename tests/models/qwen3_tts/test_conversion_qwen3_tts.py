@@ -203,9 +203,7 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 source, output, codec_path = root / "source", root / "output", root / "codec"
                 source.mkdir()
                 # Generation reserves the top 1024 talker IDs; real codec IDs occupy the lower 2048.
-                codec = _build_tiny_audio_tokenizer(num_quantizers=4)
-                codec.config.quantizer_config.codebook_size = 2048
-                codec = type(codec)(codec.config).eval()
+                codec = _build_tiny_audio_tokenizer(num_quantizers=4, codebook_size=2048)
                 codec.save_pretrained(codec_path)
                 tokens = [
                     "<|endoftext|>",

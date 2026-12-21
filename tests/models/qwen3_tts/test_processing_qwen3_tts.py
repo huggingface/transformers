@@ -104,8 +104,8 @@ PROMPT_SETTINGS = {
 }
 
 
-def _build_tiny_audio_tokenizer(num_quantizers=NUM_CODE_GROUPS):
-    """A tiny random codec with `num_quantizers` codebooks."""
+def _build_tiny_audio_tokenizer(num_quantizers=NUM_CODE_GROUPS, codebook_size=8):
+    """A tiny random codec with `num_quantizers` codebooks of `codebook_size` codes."""
     config = Qwen3TTSTokenizerConfig(
         encoder_config={
             "hidden_size": 16,
@@ -134,7 +134,7 @@ def _build_tiny_audio_tokenizer(num_quantizers=NUM_CODE_GROUPS):
             "upsampling_ratios": [2, 4],
         },
         quantizer_config={
-            "codebook_size": 8,
+            "codebook_size": codebook_size,
             "codebook_dim": 8,
             "num_quantizers": num_quantizers,
             "num_semantic_quantizers": 1,
@@ -143,7 +143,13 @@ def _build_tiny_audio_tokenizer(num_quantizers=NUM_CODE_GROUPS):
         },
     )
     torch.manual_seed(0)
-    return Qwen3TTSTokenizerModel(config).eval()
+    codec = Qwen3TTSTokenizerModel(config).eval()
+    # a new codec's codebooks are zeros, so that every code decodes alike: random ones make the audio depend on the codes
+    with torch.no_grad():
+        for module in codec.modules():
+            if hasattr(module, "embed_sum"):
+                module.embed_sum.normal_()
+    return codec
 
 
 def waveform(num_samples=2400, frequency=220.0):
@@ -579,10 +585,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_text_to_speech_pipeline(self):
         processor = self.get_processor()
         # a codec with as many codes per codebook as the checkpoints, so that any generated code decodes
-        codec_config = processor.audio_tokenizer.config
-        codec_config.quantizer_config.codebook_size = 2048
-        torch.manual_seed(0)
-        processor.audio_tokenizer = Qwen3TTSTokenizerModel(codec_config).eval()
+        processor.audio_tokenizer = _build_tiny_audio_tokenizer(codebook_size=2048)
         config = Qwen3TTSConfig(
             text_config={
                 "model_type": "qwen3",
