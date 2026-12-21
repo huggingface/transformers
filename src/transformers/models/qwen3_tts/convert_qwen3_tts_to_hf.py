@@ -134,11 +134,14 @@ def load_original_checkpoint(checkpoint_path: Path) -> dict[str, torch.Tensor]:
     )
 
 
-def create_config_from_checkpoint(checkpoint_path: Path, audio_token_id: int) -> tuple[Qwen3TTSConfig, dict]:
+def create_config_from_checkpoint(
+    checkpoint_path: Path, audio_token_id: int, audio_pad_token_id: int
+) -> tuple[Qwen3TTSConfig, dict]:
     """
     Create the HF config from the original checkpoint's config.json, and the processor's prompt settings: the codec
     tokens of the prompt (control tokens, languages, built-in speakers), which the processor lays out.
-    `audio_token_id` is the tokenizer's id of the speaker placeholder, which the original config does not hold.
+    `audio_token_id` and `audio_pad_token_id` are the tokenizer's ids of the speaker placeholder (which the original
+    config does not hold) and of the text stream's padding: the processor takes them from the tokenizer too.
     """
     with open(checkpoint_path / "config.json", "r", encoding="utf-8") as f:
         original_config = json.load(f)
@@ -227,7 +230,7 @@ def create_config_from_checkpoint(checkpoint_path: Path, audio_token_id: int) ->
         text_config={"model_type": "qwen3", **text_filtered},
         code_predictor_config=code_predictor_filtered,
         speaker_encoder_config=speaker_encoder_dict,
-        audio_pad_token_id=original_config["tts_pad_token_id"],
+        audio_pad_token_id=audio_pad_token_id,
         audio_token_id=audio_token_id,
         **top_level,
     )
@@ -276,7 +279,8 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
     # prompts are left-padded for generation, also when a pipeline batches them
     tokenizer = AutoTokenizer.from_pretrained(str(checkpoint_path), padding_side="left")
     audio_token_id = tokenizer.convert_tokens_to_ids(Qwen3TTSProcessor.audio_token)
-    config, prompt_settings = create_config_from_checkpoint(Path(checkpoint_path), audio_token_id)
+    audio_pad_token_id = tokenizer.convert_tokens_to_ids(Qwen3TTSProcessor.text_pad_token)
+    config, prompt_settings = create_config_from_checkpoint(Path(checkpoint_path), audio_token_id, audio_pad_token_id)
     config.save_pretrained(str(output_path))
 
     logger.info(f"Loading checkpoint from {checkpoint_path}")

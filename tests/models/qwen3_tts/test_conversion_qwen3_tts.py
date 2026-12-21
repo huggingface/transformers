@@ -36,7 +36,7 @@ if is_torch_available():
         create_config_from_checkpoint,
     )
 
-    from .test_modeling_qwen3_tts import AUDIO_TOKEN, Qwen3TTSModelTester
+    from .test_modeling_qwen3_tts import AUDIO_TOKEN, TEXT_PAD, Qwen3TTSModelTester
     from .test_processing_qwen3_tts import _build_tiny_audio_tokenizer
 
 
@@ -74,7 +74,7 @@ class Qwen3TTSConversionTest(unittest.TestCase):
     def _convert_config(self, directory, original):
         path = Path(directory)
         (path / "config.json").write_text(json.dumps(original), encoding="utf-8")
-        config, _ = create_config_from_checkpoint(path, audio_token_id=AUDIO_TOKEN)
+        config, _ = create_config_from_checkpoint(path, audio_token_id=AUDIO_TOKEN, audio_pad_token_id=TEXT_PAD)
         config.save_pretrained(path / "converted")
         return Qwen3TTSConfig.from_pretrained(path / "converted", local_files_only=True)
 
@@ -270,8 +270,9 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 convert_checkpoint(str(source), str(output), None, bfloat16, "20MB", str(codec_path))
                 model = Qwen3TTSForConditionalGeneration.from_pretrained(output, local_files_only=True).eval()
                 processor = AutoProcessor.from_pretrained(output, local_files_only=True)
-                # the original config has no id for the speaker placeholder: it is the tokenizer's
-                self.assertEqual(model.config.audio_token_id, tokenizer.convert_tokens_to_ids("<|audio_pad|>"))
+                # the speaker placeholder and the text stream's padding are the tokenizer's, as for the processor
+                self.assertEqual(model.config.audio_token_id, processor.audio_token_id)
+                self.assertEqual(model.config.audio_pad_token_id, processor.text_pad_token_id)
                 # prompts are left-padded for generation, also when a pipeline batches them
                 self.assertEqual(processor.tokenizer.padding_side, "left")
                 dtype = torch.bfloat16 if bfloat16 else torch.float32
