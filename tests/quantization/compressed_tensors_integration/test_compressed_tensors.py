@@ -399,6 +399,7 @@ class CompressedTensorsTest(unittest.TestCase):
             values, scales = quantize(x)
             expected = torch.tensor([[2, 3, 3, 3]], dtype=torch.uint8) + (127 - offset)
             torch.testing.assert_close(scales[:, :4], expected)
+            self.assertEqual(scales[0, -1].item(), 127)
             zero_block = values.view(torch.uint8).unflatten(-1, (5, -1))[:, -1]
             self.assertFalse(zero_block.any())
 

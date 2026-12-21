@@ -441,6 +441,8 @@ _MX_BLOCK_SIZE = 32
 
 def _pack_e2m1(x: torch.Tensor) -> torch.Tensor:
     """Round to nearest even and pack two signed E2M1 codes per byte, low nibble first."""
+    # Compute codes directly to avoid the (M, K, 8) lookup temporary used by compressed-tensors 0.17's
+    # pack_fp4_to_uint8 on every activation quantization.
     magnitude = x.abs().clamp(max=6.0)
     # E2M1 spacing is 0.5 up to 2, 1 up to 4, then 2. Each interval starts on an even code.
     codes = torch.where(magnitude < 2, (magnitude * 2).round(), magnitude.round() + 2)
@@ -449,15 +451,16 @@ def _pack_e2m1(x: torch.Tensor) -> torch.Tensor:
     return codes[..., 0::2] | (codes[..., 1::2] << 4)
 
 
-def _quantize_mx_blocks(x: torch.Tensor, offset: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _quantize_mx_blocks(x: torch.Tensor, num_bits: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize 32-element blocks and return their biased E8M0 exponents."""
+    from compressed_tensors.quantization.utils.mxfp_utils import generate_mx_scales
+
     blocks = x.to(torch.float32).unflatten(-1, (-1, _MX_BLOCK_SIZE))
     amax = blocks.abs().amax(dim=-1, keepdim=True)
-    # Match compressed-tensors' round_to_power_2: add half a one-bit mantissa ULP before
-    # extracting the biased float32 exponent. This carries into the exponent at 1.75 * 2**e.
-    biased = ((amax.view(torch.int32) + (1 << 21)) >> 23) - offset
+    biased = generate_mx_scales(amax, num_bits=num_bits)
+    # Use a unit scale for all-zero blocks (log2(0) is -inf). E8M0 reserves 255 for NaN.
     biased = torch.where(amax > 0, biased.clamp(0, 254), 127)
-    scaled = blocks / torch.exp2((biased - 127).float())
+    scaled = blocks / torch.exp2(biased - 127)
     return scaled, biased.squeeze(-1).to(torch.uint8)
 
 
@@ -478,7 +481,7 @@ def quantize_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         Tuple of (packed, scale): uint8 tensor of shape (M, K // 2) with two E2M1 values per
         byte (low nibble first) and uint8 E8M0 exponents of shape (M, K // 32).
     """
-    scaled, scale = _quantize_mx_blocks(x, offset=2)
+    scaled, scale = _quantize_mx_blocks(x, num_bits=4)
     return _pack_e2m1(scaled), scale
 
 
@@ -538,7 +541,7 @@ def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     Returns:
         Tuple of (x_fp8, scale): float8_e4m3fn tensor of shape (M, K) and uint8 E8M0 exponents of shape (M, K // 32).
     """
-    scaled, scale = _quantize_mx_blocks(x, offset=8)
+    scaled, scale = _quantize_mx_blocks(x, num_bits=8)
     x_fp8 = scaled.clamp(min=_FP8_MIN, max=_FP8_MAX).flatten(-2).to(_FP8_DTYPE)
     return x_fp8, scale
 
