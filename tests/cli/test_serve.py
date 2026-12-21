@@ -511,11 +511,29 @@ class TestBuildGenerationConfig(unittest.TestCase):
         )
         self.assertEqual(result["max_new_tokens"], 7)
 
-    def test_temperature_zero_disables_sampling(self):
+    def test_temperature_sets_sampling(self):
+        """A request samples unless its temperature is 0: the request's, else the model's, else 1.0."""
+        from fastapi import HTTPException
+
         from transformers import GenerationConfig
 
-        result = self._make_handler()._build_generation_kwargs({"temperature": 0.0}, GenerationConfig(do_sample=True))
-        self.assertFalse(result["do_sample"])
+        # the request, the model's generation config, then the expected `do_sample` and temperature
+        cases = [
+            ({"temperature": 0.0}, GenerationConfig(do_sample=True), False, 0.0),
+            ({"temperature": 0.5}, GenerationConfig(), True, 0.5),
+            ({"temperature": 0.5}, GenerationConfig(do_sample=False), True, 0.5),
+            ({}, GenerationConfig(), True, 1.0),
+            ({}, GenerationConfig(do_sample=False, temperature=0.6), True, 0.6),
+        ]
+        for body, model_generation_config, do_sample, temperature in cases:
+            result = self._make_handler()._build_generation_kwargs(body, model_generation_config)
+            self.assertEqual(result["do_sample"], do_sample)
+            self.assertEqual(result["temperature"], temperature)
+
+        for temperature in (-1, float("nan"), float("inf")):
+            with self.assertRaises(HTTPException) as raised:
+                self._make_handler()._build_generation_kwargs({"temperature": temperature}, GenerationConfig())
+            self.assertEqual(raised.exception.status_code, 422)
 
     def test_frequency_penalty(self):
         from transformers import GenerationConfig
@@ -538,12 +556,12 @@ class TestBuildGenerationConfig(unittest.TestCase):
     def test_generation_config_json_overrides(self):
         from transformers import GenerationConfig
 
-        custom = GenerationConfig(max_new_tokens=5, do_sample=False)
+        custom = GenerationConfig(max_new_tokens=5, top_k=3)
         result = self._make_handler()._build_generation_kwargs(
             {"generation_config": custom.to_json_string()}, GenerationConfig(max_new_tokens=100)
         )
         self.assertEqual(result["max_new_tokens"], 5)
-        self.assertFalse(result["do_sample"])
+        self.assertEqual(result["top_k"], 3)
 
     def test_generation_config_json_no_defaults_applied(self):
         """When generation_config JSON is passed, serving defaults should NOT be applied."""
