@@ -100,11 +100,11 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             inputs (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
                 The `input_ids` prepared by [`Qwen3TTSProcessor`]. Can also be passed as `input_ids=`.
             kwargs (`dict[str, Any]`, *optional*):
-                The other outputs of the processor (`attention_mask`, `codec_ids`, `codec_mask`, `trailing_text_ids`
-                and the reference recordings' `input_features` and `feature_attention_mask`, or `speaker_embeddings`),
-                the generation parameters (`do_sample`, `temperature`, `max_new_tokens`, ...), and the code predictor's
-                sampling parameters `subtalker_dosample`, `subtalker_top_k`, `subtalker_top_p` and
-                `subtalker_temperature`, which default to the generation config.
+                The other outputs of the processor (`attention_mask`, `codec_ids`, `codec_mask`, `trailing_text_ids`,
+                `trailing_text_mask` and the reference recordings' `input_features` and `feature_attention_mask`, or
+                `speaker_embeddings`), the generation parameters (`do_sample`, `temperature`, `max_new_tokens`, ...),
+                and the code predictor's sampling parameters `subtalker_dosample`, `subtalker_top_k`, `subtalker_top_p`
+                and `subtalker_temperature`, which default to the generation config.
 
         Returns:
             [`~models.qwen3_tts.generation_qwen3_tts.Qwen3TTSGenerateOutput`] when `return_dict_in_generate=True` (the
@@ -161,6 +161,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         """
         code_predictor_kwargs = {name: kwargs.pop(name) for name in _CODE_PREDICTOR_DEFAULTS if name in kwargs}
         trailing_text_ids = kwargs.pop("trailing_text_ids", None)
+        trailing_text_mask = kwargs.pop("trailing_text_mask", None)
 
         generation_config, model_kwargs = super()._prepare_generation_config(generation_config, **kwargs)
 
@@ -169,6 +170,13 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             if value is None:
                 value = generation_config.do_sample if default is None else default
             setattr(generation_config, name, value)
+        if trailing_text_mask is not None:
+            # each row's text first, then `audio_pad_token_id`: batched by other means than the processor, e.g. by a
+            # pipeline, the text's padding can be on either side and hold any id
+            order = (trailing_text_mask == 0).long().argsort(dim=-1, stable=True)
+            trailing_text_ids = trailing_text_ids.gather(-1, order).masked_fill(
+                trailing_text_mask.gather(-1, order) == 0, self.config.audio_pad_token_id
+            )
         generation_config.trailing_text_ids = trailing_text_ids
 
         generation_mode = generation_config.get_generation_mode()

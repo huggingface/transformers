@@ -272,6 +272,8 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 processor = AutoProcessor.from_pretrained(output, local_files_only=True)
                 # the original config has no id for the speaker placeholder: it is the tokenizer's
                 self.assertEqual(model.config.audio_token_id, tokenizer.convert_tokens_to_ids("<|audio_pad|>"))
+                # prompts are left-padded for generation, also when a pipeline batches them
+                self.assertEqual(processor.tokenizer.padding_side, "left")
                 dtype = torch.bfloat16 if bfloat16 else torch.float32
                 self.assertEqual(model.dtype, dtype)
                 for name, value in model.state_dict().items():

@@ -141,6 +141,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
             "codec_ids",
             "codec_mask",
             "trailing_text_ids",
+            "trailing_text_mask",
             "input_features",
             "feature_attention_mask",
         ]
@@ -174,8 +175,9 @@ class Qwen3TTSProcessor(ProcessorMixin):
 
         Returns:
             [`BatchFeature`] with the text stream `input_ids` and its `attention_mask`, the codec stream `codec_ids` and
-            its `codec_mask`, the text still to speak `trailing_text_ids`, and the reference recordings' mel features
-            `input_features` and `feature_attention_mask` (or `speaker_embeddings`); in training, the `labels`.
+            its `codec_mask`, the text still to speak `trailing_text_ids` and its `trailing_text_mask`, and the
+            reference recordings' mel features `input_features` and `feature_attention_mask` (or `speaker_embeddings`);
+            in training, the `labels`.
         """
         output_kwargs = self._merge_kwargs(
             Qwen3TTSProcessorKwargs, tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs
@@ -502,8 +504,10 @@ class Qwen3TTSProcessor(ProcessorMixin):
 
         num_trailing = max(len(sample["trailing"]) for sample in samples)
         trailing_text_ids = torch.full((batch_size, num_trailing), self.text_pad_token_id, dtype=torch.long)
+        trailing_text_mask = torch.zeros(batch_size, num_trailing, dtype=torch.long)
         for row, sample in enumerate(samples):
             trailing_text_ids[row, : len(sample["trailing"])] = torch.tensor(sample["trailing"], dtype=torch.long)
+            trailing_text_mask[row, : len(sample["trailing"])] = 1
 
         data = {
             "input_ids": input_ids,
@@ -511,6 +515,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
             "codec_ids": codec_ids,
             "codec_mask": codec_mask,
             "trailing_text_ids": trailing_text_ids,
+            "trailing_text_mask": trailing_text_mask,
         }
         if labels is not None:
             data["labels"] = labels

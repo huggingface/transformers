@@ -273,7 +273,8 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
     output_path.mkdir(parents=True, exist_ok=True)
 
     logger.info("Creating config from checkpoint")
-    tokenizer = AutoTokenizer.from_pretrained(str(checkpoint_path))
+    # prompts are left-padded for generation, also when a pipeline batches them
+    tokenizer = AutoTokenizer.from_pretrained(str(checkpoint_path), padding_side="left")
     audio_token_id = tokenizer.convert_tokens_to_ids(Qwen3TTSProcessor.audio_token)
     config, prompt_settings = create_config_from_checkpoint(Path(checkpoint_path), audio_token_id)
     config.save_pretrained(str(output_path))

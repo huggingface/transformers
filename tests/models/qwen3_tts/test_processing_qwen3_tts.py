@@ -491,10 +491,12 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 torch.testing.assert_close(inputs[key][row, length - size :], single[key][0])
             self.assertEqual(inputs["attention_mask"][row].sum(), size)
             self.assertEqual(inputs["codec_mask"][row, : length - size].sum(), 0)
-            # the text still to speak is right-padded with the text stream's padding
+            # the text still to speak is right-padded with the text stream's padding, which its mask leaves out
             trailing = single["trailing_text_ids"][0].tolist()
             self.assertEqual(inputs["trailing_text_ids"][row, : len(trailing)].tolist(), trailing)
             self.assertTrue((inputs["trailing_text_ids"][row, len(trailing) :] == processor.text_pad_token_id).all())
+            num_padding = inputs["trailing_text_mask"].shape[1] - len(trailing)
+            self.assertEqual(inputs["trailing_text_mask"][row].tolist(), [1] * len(trailing) + [0] * num_padding)
 
     def test_rejects_prompts_not_rendered_by_the_template(self):
         processor = self.get_processor()
@@ -614,7 +616,12 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             audio_pad_token_id=processor.text_pad_token_id,
             audio_token_id=processor.audio_token_id,
         )
+        torch.manual_seed(0)
         model = Qwen3TTSForConditionalGeneration(config).eval()
+        # text embeddings as large as the audio frames', so that the text still to speak steers what is generated
+        for parameter in model.model.text_projection.parameters():
+            parameter.data.normal_(std=0.05)
+        model.model.text_embedding.weight.data.normal_(std=1.0)
         # the converted checkpoints' generation settings: the control tokens are never generated
         eos = PROMPT_SETTINGS["codec_eos_token_id"]
         model.generation_config = GenerationConfig(
@@ -647,6 +654,18 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         result = speech_pipeline(conversation, processor_kwargs=prompt_options)
         np.testing.assert_array_equal(result["audio"], expected)
         self.assertEqual(result["sampling_rate"], processor.feature_extractor.sampling_rate)
+
+        # batched by the pipeline's own padding, with the converted checkpoints' left-padding tokenizer: each
+        # conversation's audio is the one it gets alone, whatever the length of its text still to speak
+        processor.tokenizer.padding_side = "left"
+        conversations = [conversation, [{"role": "user", "content": "A much longer sentence to say than the first."}]]
+        # enough frames to read the text still to speak, which only steers the frames after the first
+        options = {"processor_kwargs": prompt_options, "generate_kwargs": {"min_new_tokens": 6, "max_new_tokens": 6}}
+        alone = [speech_pipeline(c, **options)["audio"] for c in conversations]
+        batched = speech_pipeline(conversations, batch_size=2, **options)
+        # compared exactly: each conversation's codes are decoded alone
+        for result, audio in zip(batched, alone):
+            np.testing.assert_array_equal(result["audio"], audio)
 
     def test_save_load_keeps_prompt_settings_and_audio_tokenizer_reference(self):
         processor = self.get_processor()
@@ -683,4 +702,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor.apply_chat_template(
             [{"role": "user", "content": "Hello there."}], tokenize=True, return_dict=True, add_generation_prompt=True
         )
-        self.assertEqual(set(inputs), {"input_ids", "attention_mask", "codec_ids", "codec_mask", "trailing_text_ids"})
+        self.assertEqual(
+            set(inputs),
+            {"input_ids", "attention_mask", "codec_ids", "codec_mask", "trailing_text_ids", "trailing_text_mask"},
+        )
