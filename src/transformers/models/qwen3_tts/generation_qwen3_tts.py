@@ -129,7 +129,8 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             if input_features is not None:
                 if speaker_embeddings is not None:
                     raise ValueError("Pass either `input_features` or `speaker_embeddings`, not both.")
-                speaker_embeddings = self.model.get_speaker_embeddings(input_features, feature_attention_mask)
+                audio_outputs = self.model.get_audio_features(input_features, feature_attention_mask, return_dict=True)
+                speaker_embeddings = audio_outputs.pooler_output
             kwargs["inputs_embeds"] = self.get_inputs_embeds(
                 input_ids, kwargs.get("attention_mask"), codec_ids, codec_mask, speaker_embeddings
             )

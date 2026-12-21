@@ -207,6 +207,9 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, GenerationTest
     test_resize_embeddings = False
     # the speaker encoder is never trained: it runs without gradients, as in the original
     test_all_params_have_gradient = False
+    # the speaker encoder pools each reference recording into one speaker embedding (`pooler_output`), with no
+    # frame-level `last_hidden_state`
+    skip_test_audio_features_output_shape = True
 
     def setUp(self):
         self.model_tester = Qwen3TTSModelTester(self)
@@ -247,6 +250,11 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, GenerationTest
                 "test_greedy_generate_dict_outputs",
                 "test_sample_generate_dict_output",
             ),
+            "The speaker encoder (ECAPA-TDNN, convolutional) returns the pooled speaker embedding only, with no "
+            "per-layer hidden states or attentions.": (
+                "test_get_audio_features_hidden_states",
+                "test_get_audio_features_attentions",
+            ),
         }
         for reason, tests in reasons.items():
             if self._testMethodName in tests:
@@ -263,6 +271,14 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, GenerationTest
             inputs_dict["codec_mask"] = torch.ones_like(frames)
             inputs_dict["labels"] = frames
         return inputs_dict
+
+    def _audio_features_prepare_config_and_inputs(self):
+        # the reference recordings' mel features, the second one padded
+        config = self.model_tester.get_config()
+        feature_attention_mask = torch.ones(2, 20, dtype=torch.long, device=torch_device)
+        feature_attention_mask[1, 12:] = 0
+        input_features = torch.randn(2, 20, config.speaker_encoder_config.mel_dim, device=torch_device)
+        return config, {"input_features": input_features, "feature_attention_mask": feature_attention_mask}
 
     def test_config(self):
         self.config_tester.run_common_tests()
@@ -410,9 +426,11 @@ class Qwen3TTSTrainingTest(unittest.TestCase):
         feature_mask = torch.ones(2, 20, dtype=torch.long, device=torch_device)
         feature_mask[1, 12:] = 0
         output = model(**inputs, input_features=features, feature_attention_mask=feature_mask)
-        speaker_embeddings = model.model.get_speaker_embeddings(features, feature_mask)
+        speaker_embeddings = model.model.get_audio_features(features, feature_mask).pooler_output
         # each reference is encoded on its own frames: padding is never pooled
-        torch.testing.assert_close(speaker_embeddings[1:], model.model.get_speaker_embeddings(features[1:, :12]))
+        torch.testing.assert_close(
+            speaker_embeddings[1:], model.model.get_audio_features(features[1:, :12]).pooler_output
+        )
         reference = model(**inputs, speaker_embeddings=speaker_embeddings)
         torch.testing.assert_close(output.loss, reference.loss)
         output.loss.backward()
@@ -608,7 +626,7 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
         features = torch.randn(2, 20, 8, device=torch_device)
         with torch.no_grad():
             from_features = model.generate(**inputs, input_features=features)
-            embeddings = model.model.get_speaker_embeddings(features)
+            embeddings = model.model.get_audio_features(features).pooler_output
             from_embeddings = model.generate(**inputs, speaker_embeddings=embeddings)
         torch.testing.assert_close(from_features.audio_codes, from_embeddings.audio_codes)
 

@@ -32,7 +32,12 @@ from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast, MultimodalCausalLMOutputWithPast
+from ...modeling_outputs import (
+    BaseModelOutputWithPast,
+    BaseModelOutputWithPooling,
+    CausalLMOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -906,11 +911,23 @@ class Qwen3TTSModel(Qwen3TTSPreTrainedModel):
         """Embed text-vocabulary IDs and project them to the language model's hidden size."""
         return self.text_projection(self.text_embedding(input_ids))
 
-    @torch.no_grad()
-    def get_speaker_embeddings(
-        self, input_features: torch.Tensor, feature_attention_mask: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """Encode each unpadded reference independently: pooling must never see padded mel frames."""
+    @can_return_tuple
+    @auto_docstring(
+        custom_intro="Computes the speaker embeddings of the reference recordings (as `pooler_output`), which replace the "
+        "speaker placeholders of the prompts."
+    )
+    def get_audio_features(
+        self,
+        input_features: torch.FloatTensor,
+        feature_attention_mask: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | BaseModelOutputWithPooling:
+        r"""
+        input_features (`torch.FloatTensor` of shape `(num_speakers, feature_length, mel_dim)`):
+            Mel features of the reference recordings, one per speaker placeholder.
+        feature_attention_mask (`torch.Tensor` of shape `(num_speakers, feature_length)`, *optional*):
+            Mask of the valid mel frames of `input_features`.
+        """
         if self.speaker_encoder is None:
             raise ValueError("`input_features` requires a checkpoint with a speaker encoder.")
         if input_features.ndim != 3 or input_features.shape[-1] != self.config.speaker_encoder_config.mel_dim:
@@ -926,13 +943,17 @@ class Qwen3TTSModel(Qwen3TTSPreTrainedModel):
         encoder_weight = next(self.speaker_encoder.parameters())
         input_features = input_features.to(device=encoder_weight.device, dtype=encoder_weight.dtype)
         feature_attention_mask = feature_attention_mask.to(device=encoder_weight.device, dtype=torch.bool)
-        return torch.cat(
-            [
-                self.speaker_encoder(features[mask].unsqueeze(0))
-                for features, mask in zip(input_features, feature_attention_mask)
-            ],
-            dim=0,
-        )
+        # The speaker encoder is frozen, as in the original. Each reference is encoded on its own frames: its pooling
+        # has no mask, so it must never see padded mel frames.
+        with torch.no_grad():
+            speaker_embeddings = torch.cat(
+                [
+                    self.speaker_encoder(features[mask].unsqueeze(0))
+                    for features, mask in zip(input_features, feature_attention_mask)
+                ],
+                dim=0,
+            )
+        return BaseModelOutputWithPooling(pooler_output=speaker_embeddings)
 
     @can_return_tuple
     @auto_docstring
@@ -1099,7 +1120,8 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
             )
         if inputs_embeds is None:
             if input_features is not None:
-                speaker_embeddings = self.model.get_speaker_embeddings(input_features, feature_attention_mask)
+                audio_outputs = self.model.get_audio_features(input_features, feature_attention_mask, return_dict=True)
+                speaker_embeddings = audio_outputs.pooler_output
             inputs_embeds = self.get_inputs_embeds(
                 input_ids, attention_mask, codec_ids, codec_mask, speaker_embeddings
             )
