@@ -66,11 +66,9 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
     row-wise FP8 kernels (`torch.nn.functional.scaled_mm`) via `CompressedTensorsFP8Linear`, when FP8 matmul
     hardware is available (CUDA SM89+, XPU, or MPS with torch >= 2.15). This is opt-in and inference only.
     FP8 layers quantized with the block strategy (`block_structure=[128, 128]`, W8A8) run through block-wise
-    `scaled_mm` via `CompressedTensorsFP8BlockLinear` on CUDA SM90 (cuBLASLt >= 12.9) or XPU.
-    Likewise, W4A4 MXFP4 layers run through block-scaled MXFP4 `scaled_mm` via `CompressedTensorsMXFP4Linear`
-    on Intel XPU with native MXFP4 support (Xe3P+) and torch >= 2.15, W4A4 NVFP4 layers via
-    `CompressedTensorsNVFP4Linear` on the same hardware, and W8A8 MXFP8 layers via
-    `CompressedTensorsMXFP8Linear` on Intel XPU with torch >= 2.15.
+    `scaled_mm` via `CompressedTensorsFP8BlockLinear` on CUDA SM90 (cuBLASLt >= 12.9, torch >= 2.10) or XPU.
+    On Intel XPU, block-wise FP8, MXFP4, NVFP4 and MXFP8 optimized inference requires Xe3P+ (GMD IP major
+    version >= 35) and torch >= 2.15.
 
     Otherwise the model goes through the regular compressed-tensors route: `dequantize=True`
     dequantizes the weights at load time, while `dequantize=False` leaves them compressed and lets
@@ -139,7 +137,7 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
         if self.use_mxfp8_kernel and not has_mxfp8_kernel():
             logger.warning_once(
                 "Ignoring `use_optimized_inference=True` for MXFP8 layers: the MXFP8 matmul kernel needs an Intel XPU "
-                "and torch >= 2.15, and none was found."
+                "with GMD IP major version >= 35 (Xe3P+) and torch >= 2.15, and none was found."
             )
             self.use_mxfp8_kernel = False
 
@@ -180,7 +178,8 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
                 logger.warning_once(
                     "Ignoring `use_optimized_inference=True` for block-wise FP8 layers: the block-wise FP8 matmul "
                     "kernel needs `block_structure=[128, 128]`, FP8 input activations, and a CUDA GPU with compute "
-                    "capability 9.x (e.g. H100) and CUDA >= 12.9 or an Intel XPU, with torch >= 2.10."
+                    "capability 9.x (e.g. H100), CUDA >= 12.9 and torch >= 2.10, or an Intel XPU with GMD IP major "
+                    "version >= 35 (Xe3P+) and torch >= 2.15."
                 )
                 fp8_groups = {name: group for name, group in fp8_groups.items() if name not in block_groups}
                 block_groups = {}

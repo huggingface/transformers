@@ -296,13 +296,20 @@ class CompressedTensorsFP8Linear(nn.Linear):
 _FP8_BLOCK_SIZE = 128
 
 
+def _is_xpu_xe3p_or_newer() -> bool:
+    """Whether the current Intel XPU is Xe3P or newer (GMD IP major version >= 35)."""
+    if not torch.xpu.is_available():
+        return False
+    ip_version = torch.xpu.get_device_capability().get("version", "0")
+    return int(ip_version.split(".")[0]) >= 35
+
+
 def has_fp8_block_kernel() -> bool:
-    """Whether `torch.nn.functional.scaled_mm` can run a block-wise (1x128 x 128x128) FP8 GEMM: Intel XPU, or
-    CUDA SM90 (Hopper) with cuBLASLt >= 12.9."""
+    """Whether to use block-wise FP8 GEMM on Xe3P+ or CUDA SM90 (Hopper) with cuBLASLt >= 12.9."""
+    if torch.xpu.is_available():
+        return is_torch_greater_or_equal("2.15", accept_dev=True) and _is_xpu_xe3p_or_newer()
     if not is_torch_greater_or_equal("2.10", accept_dev=True):
         return False
-    if torch.xpu.is_available():
-        return True
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
         return False
     return tuple(int(v) for v in torch.version.cuda.split(".")[:2]) >= (12, 9)
@@ -382,60 +389,6 @@ class CompressedTensorsFP8BlockLinear(nn.Linear):
         return output.reshape(output_shape)
 
 
-def replace_with_compressed_tensors_linear(
-    model, targets=None, ignore=None, modules_to_not_convert=None, linear_cls=CompressedTensorsFP8Linear
-):
-    """Replace matching nn.Linear modules with the requested compressed-tensors linear class.
-
-    Quantization may only cover part of the model: `targets` / `ignore` are the
-    compressed-tensors patterns (class names or `re:` regexes) from the config — only
-    matching modules are replaced, everything else keeps its dense weights.
-    `modules_to_not_convert` holds additional transformers-side exclusions
-    (e.g. `_keep_in_fp32_modules`). `linear_cls` is the replacement class:
-    `CompressedTensorsFP8Linear` (channel / tensor strategy), `CompressedTensorsFP8BlockLinear`
-    (block strategy), `CompressedTensorsMXFP8Linear` (MXFP8), `CompressedTensorsMXFP4Linear` (MXFP4)
-    or `CompressedTensorsNVFP4Linear` (NVFP4).
-    """
-    from compressed_tensors.utils.match import match_named_modules
-
-    # Imported here to avoid a circular import (quantizers/__init__ imports the
-    # compressed-tensors quantizer, which imports this module).
-    from ..quantizers.quantizers_utils import should_convert_module
-
-    matched = None
-    if targets is not None:
-        matched = {name for name, _ in match_named_modules(model, targets, ignore=ignore)}
-
-    replaced_names = []
-    for module_name, module in model.named_modules():
-        if matched is not None and module_name not in matched:
-            continue
-        if not should_convert_module(module_name, modules_to_not_convert):
-            continue
-
-        if isinstance(module, nn.Linear):
-            # This method already runs under a `torch.device("meta")` context manager,
-            # so the new module is created on meta automatically.
-            new_module = linear_cls(
-                in_features=module.in_features,
-                out_features=module.out_features,
-                has_bias=module.bias is not None,
-            )
-            model.set_submodule(module_name, new_module)
-            replaced_names.append(module_name)
-
-    if not replaced_names:
-        logger.warning(
-            f"No linear modules were found to replace with {linear_cls.__name__}. "
-            "Please double check your model architecture."
-        )
-    return replaced_names
-
-
-# BC, the function only handled `CompressedTensorsFP8Linear` at first.
-replace_with_compressed_tensors_fp8_linear = replace_with_compressed_tensors_linear
-
-
 _MX_BLOCK_SIZE = 32
 
 
@@ -467,10 +420,7 @@ def _quantize_mx_blocks(x: torch.Tensor, num_bits: int) -> tuple[torch.Tensor, t
 def has_mxfp4_kernel() -> bool:
     """Whether `torch.nn.functional.scaled_mm` can run a native MXFP4 x MXFP4 GEMM with unswizzled E8M0 block scales.
     Only Intel XPU with native MXFP4 DPAS (Xe3P, GMD IP version >= 35) is supported."""
-    if not (torch.xpu.is_available() and is_torch_greater_or_equal("2.15", accept_dev=True)):
-        return False
-    ip_version = torch.xpu.get_device_capability().get("version", "0")
-    return int(ip_version.split(".")[0]) >= 35
+    return is_torch_greater_or_equal("2.15", accept_dev=True) and _is_xpu_xe3p_or_newer()
 
 
 def quantize_mxfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -530,8 +480,8 @@ class CompressedTensorsMXFP4Linear(nn.Module):
 
 def has_mxfp8_kernel() -> bool:
     """Whether `torch.nn.functional.scaled_mm` can run an MXFP8 x MXFP8 GEMM with unswizzled E8M0 block scales.
-    Only Intel XPU is supported."""
-    return torch.xpu.is_available() and is_torch_greater_or_equal("2.15", accept_dev=True)
+    Enabled only on Intel Xe3P+ with torch >= 2.15."""
+    return is_torch_greater_or_equal("2.15", accept_dev=True) and _is_xpu_xe3p_or_newer()
 
 
 def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -591,8 +541,8 @@ _NVFP4_BLOCK_SIZE = 16
 
 def has_nvfp4_kernel() -> bool:
     """Whether `torch.nn.functional.scaled_mm` can run a two-level-scaled NVFP4 x NVFP4 GEMM with unswizzled FP8
-    block scales. Only Intel XPU with native FP4 support (see `has_mxfp4_kernel`) is supported."""
-    return has_mxfp4_kernel()
+    block scales. Enabled only on Intel Xe3P+ with torch >= 2.15."""
+    return is_torch_greater_or_equal("2.15", accept_dev=True) and _is_xpu_xe3p_or_newer()
 
 
 def quantize_nvfp4(x: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -663,6 +613,60 @@ class CompressedTensorsNVFP4Linear(nn.Module):
         if self.bias is not None:
             output = output + self.bias
         return output.reshape(output_shape)
+
+
+def replace_with_compressed_tensors_linear(
+    model, targets=None, ignore=None, modules_to_not_convert=None, linear_cls=CompressedTensorsFP8Linear
+):
+    """Replace matching nn.Linear modules with the requested compressed-tensors linear class.
+
+    Quantization may only cover part of the model: `targets` / `ignore` are the
+    compressed-tensors patterns (class names or `re:` regexes) from the config — only
+    matching modules are replaced, everything else keeps its dense weights.
+    `modules_to_not_convert` holds additional transformers-side exclusions
+    (e.g. `_keep_in_fp32_modules`). `linear_cls` is the replacement class:
+    `CompressedTensorsFP8Linear` (channel / tensor strategy), `CompressedTensorsFP8BlockLinear`
+    (block strategy), `CompressedTensorsMXFP8Linear` (MXFP8), `CompressedTensorsMXFP4Linear` (MXFP4)
+    or `CompressedTensorsNVFP4Linear` (NVFP4).
+    """
+    from compressed_tensors.utils.match import match_named_modules
+
+    # Imported here to avoid a circular import (quantizers/__init__ imports the
+    # compressed-tensors quantizer, which imports this module).
+    from ..quantizers.quantizers_utils import should_convert_module
+
+    matched = None
+    if targets is not None:
+        matched = {name for name, _ in match_named_modules(model, targets, ignore=ignore)}
+
+    replaced_names = []
+    for module_name, module in model.named_modules():
+        if matched is not None and module_name not in matched:
+            continue
+        if not should_convert_module(module_name, modules_to_not_convert):
+            continue
+
+        if isinstance(module, nn.Linear):
+            # This method already runs under a `torch.device("meta")` context manager,
+            # so the new module is created on meta automatically.
+            new_module = linear_cls(
+                in_features=module.in_features,
+                out_features=module.out_features,
+                has_bias=module.bias is not None,
+            )
+            model.set_submodule(module_name, new_module)
+            replaced_names.append(module_name)
+
+    if not replaced_names:
+        logger.warning(
+            f"No linear modules were found to replace with {linear_cls.__name__} using compressed-tensors."
+            "Please double check your model architecture."
+        )
+    return replaced_names
+
+
+# BC, the function only handled `CompressedTensorsFP8Linear` at first.
+replace_with_compressed_tensors_fp8_linear = replace_with_compressed_tensors_linear
 
 
 def _get_fp8_linear(model, full_layer_name):
