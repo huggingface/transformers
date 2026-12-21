@@ -1,0 +1,73 @@
+name: HyperNix CI
+
+# The fork's own CI. Upstream's PR CI runs on Hugging Face's runner groups and
+# its docs and metadata workflows need Hugging Face's secrets, so on this fork
+# they are skipped (`if: github.repository == 'huggingface/transformers'`) and
+# this workflow checks what the fork adds: the HyperNix models.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hypernix-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # torch 2.16 refuses to load a legacy-format checkpoint with weights_only=True,
+  # which fails the shared test_torch_save_load for every model (Llama's too).
+  TORCH_SPEC: "torch==2.10.*"
+  TORCH_INDEX: https://download.pytorch.org/whl/cpu
+
+jobs:
+  quality:
+    name: Lint and format
+    if: github.repository != 'huggingface/transformers'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version-file: .python-version
+      - run: pip install "ruff==0.14.10"
+      - run: ruff check .
+      - name: Format of the files the fork changes
+        run: |
+          ruff format --check src/transformers/models/hypernix0x_* tests/models/hypernix0x_* \
+            src/transformers/conversion_mapping.py src/transformers/models/__init__.py src/transformers/models/auto
+
+  consistency:
+    name: Repository consistency
+    if: github.repository != 'huggingface/transformers'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version-file: .python-version
+      - run: pip install "$TORCH_SPEC" --index-url "$TORCH_INDEX"
+      - run: pip install -e . libcst rich "ruff==0.14.10"
+      - run: python utils/checkers.py modular_conversion,copies,inits,doc_toc,auto_mappings,dummies,repo
+
+  tests:
+    name: HyperNix model tests
+    if: github.repository != 'huggingface/transformers'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version-file: .python-version
+      - run: pip install "$TORCH_SPEC" --index-url "$TORCH_INDEX"
+      - run: pip install -e . pytest pytest-xdist pytest-timeout parameterized accelerate
+      - run: python -m pytest -n auto -p no:cacheprovider tests/models/hypernix0x_*
