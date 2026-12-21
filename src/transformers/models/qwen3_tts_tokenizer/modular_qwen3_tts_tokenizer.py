@@ -27,6 +27,7 @@ from ...modeling_utils import PreTrainedAudioTokenizerBase
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.type_validators import positive_int_field
+from ..auto import AutoModel
 from ..dac.modeling_dac import DacDecoderOutput
 from ..mimi.configuration_mimi import MimiConfig
 from ..mimi.modeling_mimi import (
@@ -51,7 +52,6 @@ from ..qwen3_omni_moe.modeling_qwen3_omni_moe import (
 )
 from ..vibevoice_acoustic_tokenizer.modeling_vibevoice_acoustic_tokenizer import (
     VibeVoiceAcousticTokenizerCausalConvTranspose1d,
-    VibeVoiceAcousticTokenizerModel,
 )
 
 
@@ -137,8 +137,9 @@ class Qwen3TTSTokenizerEncoderConfig(MimiConfig):
     upsample_groups = AttributeError()
     use_cache = AttributeError()
     tie_word_embeddings = AttributeError()
-    encoder_config = AttributeError()
-    decoder_config = AttributeError()
+    # a half has no halves, as for `MimiEncoderConfig`
+    encoder_config = None
+    decoder_config = None
 
     def __post_init__(self, **kwargs):
         self.upsampling_ratios = self.upsampling_ratios if self.upsampling_ratios else [8, 6, 5, 4]
@@ -553,7 +554,7 @@ class Qwen3TTSTokenizerEncoderModel(MimiEncoderModel):
 
 
 @auto_docstring
-class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTokenizerBase):
+class Qwen3TTSTokenizerModel(Qwen3TTSTokenizerPreTrainedModel, PreTrainedAudioTokenizerBase):
     config: Qwen3TTSTokenizerConfig
     _no_split_modules = ["Qwen3TTSTokenizerSplitResidualVectorQuantizer", "Qwen3TTSTokenizerTransformerLayer"]
     # The original checkpoint also stores the encoder's own copy of the quantizer, identical to `quantizer`.
@@ -561,7 +562,10 @@ class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTok
 
     def __init__(self, config: Qwen3TTSTokenizerConfig):
         super().__init__(config)
+        self.encoder = AutoModel.from_config(config.encoder_config)
+        self.decoder = AutoModel.from_config(config.decoder_config)
         self.quantizer = Qwen3TTSTokenizerSplitResidualVectorQuantizer(config.quantizer_config)
+        self.post_init()
 
     @can_return_tuple
     @auto_docstring

@@ -127,6 +127,9 @@ class Qwen3TTSTokenizerEncoderConfig(PreTrainedConfig):
     layer_scale_initial_scale: float = 0.01
     attention_bias: bool = False
     base_config_key = "encoder_config"
+    # a half has no halves, as for `MimiEncoderConfig`
+    encoder_config = None
+    decoder_config = None
 
     def __post_init__(self, **kwargs):
         self.upsampling_ratios = self.upsampling_ratios if self.upsampling_ratios else [8, 6, 5, 4]
