@@ -1446,8 +1446,8 @@ class ProcessorTesterMixin:
         for prompt in continue_prompt:
             self.assertTrue(prompt.endswith("It is the sound of"))  # no `eos` token at the end
 
-    @require_librosa
     @parameterized.expand([(1, "np"), (1, "pt"), (2, "np"), (2, "pt")])
+    @require_librosa
     def test_apply_chat_template_audio(self, batch_size: int, return_tensors: str):
         if "feature_extractor" in self.processor_class.get_attributes():
             self._test_apply_chat_template(
@@ -1518,8 +1518,8 @@ class ProcessorTesterMixin:
             self.assertEqual(passed_sampling_rate, sampling_rate)
             self.assertIn(self.audio_input_name, out_dict)
 
-    @require_torchcodec
     @parameterized.expand([(1, "pt"), (2, "pt")])  # video processor supports only torchvision
+    @require_torchcodec
     def test_apply_chat_template_video(self, batch_size: int, return_tensors: str):
         self._test_apply_chat_template(
             "video", batch_size, return_tensors, "videos_input_name", "video_processor", MODALITY_INPUT_DATA["videos"]

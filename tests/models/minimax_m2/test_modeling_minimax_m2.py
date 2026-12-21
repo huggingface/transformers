@@ -133,6 +133,7 @@ class MiniMaxM2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", 8): [[1.1123, -1.5371, -1.5811], [1.9395, 0.1532, -1.5596], [1.7783, 0.2524, -0.4392]],
                 ("xpu", 3): [[1.1094, -1.5342, -1.5831], [1.9414, 0.1533, -1.5566], [1.7793, 0.2546, -0.4331]],
+                ("tpu", None): [[1.1133, -1.5391, -1.5713], [1.9443, 0.1479, -1.5479], [1.7871, 0.2542, -0.4280]],
             }
         )
         expected_left_unpadded = torch.tensor(EXPECTED_LOGITS_LEFT_UNPADDED.get_expectation(), device=torch_device)
@@ -141,6 +142,7 @@ class MiniMaxM2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", 8): [[0.8105, -1.8174, -1.5908], [0.0727, -1.3408, -0.5449], [0.5444, 0.3308, -1.7598]],
                 ("xpu", 3): [[0.8140, -1.8174, -1.5898], [0.0706, -1.3359, -0.5435], [0.5464, 0.3320, -1.7539]],
+                ("tpu", None): [[0.8105, -1.8174, -1.5879], [0.0794, -1.3340, -0.5371], [0.5396, 0.3352, -1.7588]],
             }
         )
         expected_right_unpadded = torch.tensor(EXPECTED_LOGITS_RIGHT_UNPADDED.get_expectation(), device=torch_device)
@@ -166,6 +168,7 @@ class MiniMaxM2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cuda", 8): 'Tell me about the french revolution. Pemkab Pemkab المتاحة/journal blinded blindedébé抓算不上 blinded blinded healthiest.Clébé Bronx开启了 Bronx Bronx抽样ikat糜 BronxSources TODOSources parfum Bronx parfum donde donde donde او',
                 ("xpu", 3): 'Tell me about the french revolution. Pemkab Pemkab المتاحة/journal blinded blindedébé抓算不上 blinded blinded healthiest.Clébé Bronx开启了 Bronx Bronx抽样ikat糜 BronxSources TODOSources parfum Bronx parfum donde donde donde او',
+                ("tpu", None): 'Tell me about the french revolution. Pemkab Pemkab المتاحة/journal\ufffd Pemkab心惊 Legends壁 зébé deliberations OH asing з comunicação\ufffdNonce渝\ufffd explos余人(C点击\ufffd То explos segmento Monk，对了-feat з',
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()

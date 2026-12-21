@@ -477,7 +477,7 @@ class MoshiTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MoshiTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class MoshiTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = MoshiTester
 
     all_model_classes = (MoshiForConditionalGeneration,) if is_torch_available() else ()

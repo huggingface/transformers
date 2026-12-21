@@ -35,6 +35,7 @@ from transformers.testing_utils import (
 from transformers.utils import is_soundfile_available
 
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -70,7 +71,7 @@ class VoxtralModelTester(ALMModelTester):
 
 
 @require_torch
-class VoxtralForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class VoxtralForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `VoxtralForConditionalGeneration`.
     """
