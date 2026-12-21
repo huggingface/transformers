@@ -10,19 +10,21 @@ from transformers.testing_utils import (
     slow,
 )
 
-CZURDOC_AVAILABLE = all((is_torch_available(), is_torchvision_available(), is_timm_available(), is_vision_available()))
-if not CZURDOC_AVAILABLE:
-    raise unittest.SkipTest("CZUR Doc tests require PyTorch, torchvision, timm, and Pillow")
+CZURDOCDEWARP_AVAILABLE = all(
+    (is_torch_available(), is_torchvision_available(), is_timm_available(), is_vision_available())
+)
+if not CZURDOCDEWARP_AVAILABLE:
+    raise unittest.SkipTest("CZUR Doc Dewarp tests require PyTorch, torchvision, timm, and Pillow")
 
 from ...test_modeling_common import ModelTesterMixin  # noqa: E402
 from ...test_processing_common import url_to_local_path  # noqa: E402
 
 
-if CZURDOC_AVAILABLE:
-    from transformers import CZURDocModel
+if CZURDOCDEWARP_AVAILABLE:
+    from transformers import CZURDocDewarpModel
 
 
-class CZURDocModelTester:
+class CZURDocDewarpModelTester:
     batch_size = 2
     is_training = False
 
@@ -36,9 +38,9 @@ class CZURDocModelTester:
         return config, {"pixel_values": torch.rand(self.batch_size, 3, 32, 32)}
 
     def get_config(self):
-        from transformers import CZURDocConfig
+        from transformers import CZURDocDewarpConfig
 
-        return CZURDocConfig(
+        return CZURDocDewarpConfig(
             uv_config={
                 "input_size": 32,
                 "uv_size": 8,
@@ -54,11 +56,11 @@ class CZURDocModelTester:
         )
 
 
-@unittest.skipUnless(CZURDOC_AVAILABLE, "CZUR Doc dependencies are unavailable")
-class CZURDocModelTest(ModelTesterMixin, unittest.TestCase):
+@unittest.skipUnless(CZURDOCDEWARP_AVAILABLE, "CZUR Doc Dewarp dependencies are unavailable")
+class CZURDocDewarpModelTest(ModelTesterMixin, unittest.TestCase):
     """Standard model-test entry point; end-to-end Hub coverage is below."""
 
-    all_model_classes = (CZURDocModel,) if CZURDOC_AVAILABLE else ()
+    all_model_classes = (CZURDocDewarpModel,) if CZURDOCDEWARP_AVAILABLE else ()
     has_attentions = False
     test_resize_embeddings = False
 
@@ -75,12 +77,12 @@ class CZURDocModelTest(ModelTesterMixin, unittest.TestCase):
         pass
 
     def setUp(self):
-        self.model_tester = CZURDocModelTester(self)
+        self.model_tester = CZURDocDewarpModelTester(self)
 
     def test_predict_uses_configured_input_size(self):
         import numpy as np
 
-        model = CZURDocModel(self.model_tester.get_config()).eval()
+        model = CZURDocDewarpModel(self.model_tester.get_config()).eval()
         image = np.zeros((14, 21, 3), dtype=np.uint8)
         output = model.predict(image)
         self.assertEqual(output.images[0].shape, image.shape)
@@ -89,16 +91,16 @@ class CZURDocModelTest(ModelTesterMixin, unittest.TestCase):
             model.predict(image, document_corners=None)
 
 
-class CZURDocHubIntegrationTest(unittest.TestCase):
+class CZURDocDewarpHubIntegrationTest(unittest.TestCase):
     @slow
-    @unittest.skipUnless(CZURDOC_AVAILABLE, "CZUR Doc dependencies are unavailable")
+    @unittest.skipUnless(CZURDOCDEWARP_AVAILABLE, "CZUR Doc Dewarp dependencies are unavailable")
     def test_auto_model_dewarps_pre_cropped_image(self):
         import torch
 
         from transformers import AutoImageProcessor, AutoModel
         from transformers.image_utils import load_image
 
-        checkpoint = "CZUR-Research/czur_doc_small_hf"
+        checkpoint = "CZUR-Research/czur_doc_dewarp"
         model = AutoModel.from_pretrained(checkpoint, use_kernels=False)
         processor = AutoImageProcessor.from_pretrained(checkpoint, backend="pil")
         image_path = url_to_local_path(

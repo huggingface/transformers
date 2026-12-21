@@ -42,9 +42,9 @@ from ...utils import ModelOutput, auto_docstring, can_return_tuple
 from ...utils.import_utils import requires
 
 
-@auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
+@auto_docstring(checkpoint="CZUR-Research/czur_doc_dewarp")
 @strict
-class CZURDocUVConfig(PreTrainedConfig):
+class CZURDocDewarpUVConfig(PreTrainedConfig):
     r"""
     input_size (`int`, *optional*, defaults to 512):
         Spatial size of the image passed to the UV network.
@@ -76,7 +76,7 @@ class CZURDocUVConfig(PreTrainedConfig):
         Whether to add a document token to the decoder input.
     """
 
-    model_type = "czur_doc_uv"
+    model_type = "czur_doc_dewarp_uv"
 
     input_size: int = 512
     uv_size: int = 128
@@ -102,20 +102,20 @@ class CZURDocUVConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-@auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
+@auto_docstring(checkpoint="CZUR-Research/czur_doc_dewarp")
 @strict
-class CZURDocConfig(PreTrainedConfig):
+class CZURDocDewarpConfig(PreTrainedConfig):
     r"""
-    uv_config (`CZURDocUVConfig` or `dict`, *optional*):
+    uv_config (`CZURDocDewarpUVConfig` or `dict`, *optional*):
         Configuration for the inverse-UV geometry network. If omitted, use the values from the default checkpoint.
     blur_uv (`bool`, *optional*, defaults to `True`):
         Whether to blur the predicted UV grid during rectification.
     """
 
-    model_type = "czur_doc"
+    model_type = "czur_doc_dewarp"
     sub_configs_defaults = {
         "uv_config": SubConfigSpec(
-            CZURDocUVConfig,
+            CZURDocDewarpUVConfig,
             init_kwargs={
                 "backbone_depths": (3, 3, 9, 3),
                 "backbone_dims": (68, 136, 272, 544),
@@ -126,7 +126,7 @@ class CZURDocConfig(PreTrainedConfig):
         ),
     }
 
-    uv_config: CZURDocUVConfig | dict | None = None
+    uv_config: CZURDocDewarpUVConfig | dict | None = None
     blur_uv: bool = True
 
     @classmethod
@@ -339,7 +339,7 @@ def _sample_rectified_page(image, grid, fill):
     return output.numpy()
 
 
-class CZURDocImageProcessorKwargs(ImagesKwargs, total=False):
+class CZURDocDewarpImageProcessorKwargs(ImagesKwargs, total=False):
     r"""
     blur_uv (`bool`, *optional*, defaults to `True`):
         Whether to smooth the UV displacement before rectification.
@@ -350,10 +350,10 @@ class CZURDocImageProcessorKwargs(ImagesKwargs, total=False):
 
 @requires(backends=("torch",))
 @auto_docstring
-class CZURDocImageProcessor(PilBackend):
+class CZURDocDewarpImageProcessor(PilBackend):
     """Preprocess already-cropped pages and dewarp them using a predicted inverse UV grid."""
 
-    valid_kwargs = CZURDocImageProcessorKwargs
+    valid_kwargs = CZURDocDewarpImageProcessorKwargs
     size = {"height": 512, "width": 512}
     blur_uv = True
     model_input_names = ["pixel_values"]
@@ -445,7 +445,7 @@ class Mlp(nn.Module):
         return x
 
 
-class CZURDocUVAttention(nn.Module):
+class CZURDocDewarpUVAttention(nn.Module):
     def __init__(self, dim: int, num_heads: int):
         super().__init__()
         if dim % num_heads != 0:
@@ -476,7 +476,7 @@ class Block(nn.Module):
     def __init__(self, dim: int, num_heads: int, mlp_ratio: float = 4.0, drop_path: float = 0.0):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
-        self.attn = CZURDocUVAttention(dim=dim, num_heads=num_heads)
+        self.attn = CZURDocDewarpUVAttention(dim=dim, num_heads=num_heads)
         self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
         self.mlp = Mlp(dim, int(dim * mlp_ratio), dim)
@@ -556,7 +556,7 @@ class SpatialDecoderBlock(nn.Module):
     def __init__(self, dim: int, num_heads: int, grid_size: int, kernel_size: int, document_token: bool = True):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
-        self.attn = CZURDocUVAttention(dim=dim, num_heads=num_heads)
+        self.attn = CZURDocDewarpUVAttention(dim=dim, num_heads=num_heads)
         self.drop_path = nn.Identity()
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
         self.mlp = Mlp(dim, dim * 4, dim)
@@ -860,7 +860,7 @@ class ConvNeXtV2TinyUNetDewarpModel(nn.Module):
 @auto_docstring
 @dataclass
 @requires(backends=("timm", "torchvision", "vision"))
-class CZURDocOutput(ModelOutput):
+class CZURDocDewarpOutput(ModelOutput):
     r"""
     last_hidden_state (`torch.Tensor`, *optional*):
         Inverse UV grid of shape `(batch_size, height, width, 2)`, in normalized pixel-center coordinates.
@@ -873,17 +873,17 @@ class CZURDocOutput(ModelOutput):
 
 
 @requires(backends=("timm", "torchvision", "vision"))
-@auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
-class CZURDocModel(PreTrainedModel):
-    """CZUR Doc UV geometry network for dewarping already-cropped pages."""
+@auto_docstring(checkpoint="CZUR-Research/czur_doc_dewarp")
+class CZURDocDewarpModel(PreTrainedModel):
+    """CZUR Doc Dewarp UV geometry network for dewarping already-cropped pages."""
 
-    config: CZURDocConfig
-    base_model_prefix = "czur_doc"
+    config: CZURDocDewarpConfig
+    base_model_prefix = "czur_doc_dewarp"
     main_input_name = "pixel_values"
     # Combined legacy checkpoints may include an unused detector state.
     _keys_to_ignore_on_load_unexpected = [r"^detector\."]
 
-    def __init__(self, config: CZURDocConfig):
+    def __init__(self, config: CZURDocDewarpConfig):
         super().__init__(config)
         uv_config = config.uv_config
         self.geometry = ConvNeXtV2TinyUNetDewarpModel(
@@ -933,20 +933,20 @@ class CZURDocModel(PreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
-    def forward(self, pixel_values: torch.Tensor, **kwargs) -> CZURDocOutput:
+    def forward(self, pixel_values: torch.Tensor, **kwargs) -> CZURDocDewarpOutput:
         r"""
         pixel_values (`torch.Tensor`):
             Cropped and resized RGB floats in `[0, 1]`, shaped `(batch_size, 3, height, width)`.
             Do not apply ImageNet normalization; the UV network handles it when configured.
         """
         prediction = self.geometry(pixel_values.float())
-        return CZURDocOutput(last_hidden_state=prediction["grid_small"])
+        return CZURDocDewarpOutput(last_hidden_state=prediction["grid_small"])
 
     @torch.inference_mode()
     def predict(self, images, *, max_side=None, fill="white", return_images=True):
         """Dewarp pre-cropped pages without detecting corners or applying another perspective transform."""
         size = self.config.uv_config.input_size
-        processor = CZURDocImageProcessor(size={"height": size, "width": size}, blur_uv=self.config.blur_uv)
+        processor = CZURDocDewarpImageProcessor(size={"height": size, "width": size}, blur_uv=self.config.blur_uv)
         inputs = processor.preprocess(images, return_tensors="pt")
         outputs = self.forward(inputs.pixel_values.to(self.device), return_dict=True)
         images_out = None
@@ -954,7 +954,7 @@ class CZURDocModel(PreTrainedModel):
             images_out = processor.post_process_document_rectification(
                 outputs.last_hidden_state, inputs.original_images, max_side=max_side, fill=fill
             )
-        return CZURDocOutput(last_hidden_state=outputs.last_hidden_state, images=images_out)
+        return CZURDocDewarpOutput(last_hidden_state=outputs.last_hidden_state, images=images_out)
 
     @classmethod
     def from_czur_pretrained(
@@ -990,7 +990,7 @@ class CZURDocModel(PreTrainedModel):
         manifest = json.loads((root / "config.json").read_text())
         if manifest.get("schema") != 3 or manifest.get("weight_format") != "safetensors":
             raise ValueError("Expected CZUR schema-3 Safetensors bundle")
-        config = CZURDocConfig(
+        config = CZURDocDewarpConfig(
             uv_config=manifest["models"]["stage1"]["uv_config"],
             blur_uv=manifest.get("blur_uv", True),
         )
@@ -1022,9 +1022,9 @@ class CZURDocModel(PreTrainedModel):
 
 
 __all__ = [
-    "CZURDocConfig",
-    "CZURDocUVConfig",
-    "CZURDocImageProcessor",
-    "CZURDocModel",
-    "CZURDocOutput",
+    "CZURDocDewarpConfig",
+    "CZURDocDewarpUVConfig",
+    "CZURDocDewarpImageProcessor",
+    "CZURDocDewarpModel",
+    "CZURDocDewarpOutput",
 ]

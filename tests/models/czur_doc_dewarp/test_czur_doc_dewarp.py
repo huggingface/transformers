@@ -1,7 +1,7 @@
 """Parity checks against the native CZUR geometry checkpoint.
 
-Run with CZUR_DOC_BUNDLE=/path/to/czur_doc python -m unittest
-tests.models.czur_doc.test_czur_doc. The native package must be importable for parity.
+Run with CZUR_DOC_DEWARP_BUNDLE=/path/to/czur_doc_dewarp python -m unittest
+tests.models.czur_doc_dewarp.test_czur_doc_dewarp. The native package must be importable for parity.
 """
 # ruff: noqa: E402, I001
 
@@ -22,31 +22,33 @@ from transformers.testing_utils import (
 )
 
 
-CZURDOC_AVAILABLE = all((is_torch_available(), is_torchvision_available(), is_timm_available(), is_vision_available()))
-if not CZURDOC_AVAILABLE:
-    raise unittest.SkipTest("CZUR Doc tests require PyTorch, torchvision, timm, and Pillow")
+CZURDOCDEWARP_AVAILABLE = all(
+    (is_torch_available(), is_torchvision_available(), is_timm_available(), is_vision_available())
+)
+if not CZURDOCDEWARP_AVAILABLE:
+    raise unittest.SkipTest("CZUR Doc Dewarp tests require PyTorch, torchvision, timm, and Pillow")
 
 import torch  # noqa: E402
 from PIL import Image  # noqa: E402
 
-if CZURDOC_AVAILABLE:
-    from transformers.models.czur_doc import (
-        CZURDocConfig,
-        CZURDocImageProcessor,
-        CZURDocModel,
-        CZURDocUVConfig,
+if CZURDOCDEWARP_AVAILABLE:
+    from transformers.models.czur_doc_dewarp import (
+        CZURDocDewarpConfig,
+        CZURDocDewarpImageProcessor,
+        CZURDocDewarpModel,
+        CZURDocDewarpUVConfig,
     )
 
 
-@unittest.skipUnless(CZURDOC_AVAILABLE, "CZUR Doc dependencies are unavailable")
-class CZURDocGeometryTest(unittest.TestCase):
+@unittest.skipUnless(CZURDOCDEWARP_AVAILABLE, "CZUR Doc Dewarp dependencies are unavailable")
+class CZURDocDewarpGeometryTest(unittest.TestCase):
     def test_config_round_trip(self):
-        config = CZURDocConfig(uv_config={"uv_size": 16}, blur_uv=False)
+        config = CZURDocDewarpConfig(uv_config={"uv_size": 16}, blur_uv=False)
         with tempfile.TemporaryDirectory() as folder:
             config.save_pretrained(folder)
-            restored = CZURDocConfig.from_pretrained(folder)
-        self.assertEqual(restored.model_type, "czur_doc")
-        self.assertIsInstance(restored.uv_config, CZURDocUVConfig)
+            restored = CZURDocDewarpConfig.from_pretrained(folder)
+        self.assertEqual(restored.model_type, "czur_doc_dewarp")
+        self.assertIsInstance(restored.uv_config, CZURDocDewarpUVConfig)
         self.assertEqual(restored.uv_config.uv_size, 16)
         self.assertEqual(
             json.dumps(restored.uv_config.to_dict(), sort_keys=True),
@@ -55,23 +57,23 @@ class CZURDocGeometryTest(unittest.TestCase):
         self.assertFalse(restored.blur_uv)
 
     def test_default_config_and_legacy_detector_flag(self):
-        default = CZURDocConfig()
+        default = CZURDocDewarpConfig()
         self.assertNotIn("crop_config", default.to_dict())
         self.assertEqual(default.uv_config.backbone_dims, (68, 136, 272, 544))
         self.assertEqual(default.uv_config.decoder_depth, 2)
         self.assertEqual(default.uv_config.decoder_local_kernel, 3)
         self.assertFalse(default.uv_config.decoder_document_token)
 
-        legacy = CZURDocConfig.from_dict({"crop_config": {"input_size": 64}})
+        legacy = CZURDocDewarpConfig.from_dict({"crop_config": {"input_size": 64}})
         self.assertNotIn("crop_config", legacy.to_dict())
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "config.json"
-            CZURDocConfig().save_pretrained(folder)
-            restored = CZURDocConfig.from_json_file(path)
+            CZURDocDewarpConfig().save_pretrained(folder)
+            restored = CZURDocDewarpConfig.from_json_file(path)
             self.assertEqual(restored.uv_config.decoder_depth, 2)
-            path.write_text('{"model_type": "czur_doc"}')
-            old = CZURDocConfig.from_json_file(path)
+            path.write_text('{"model_type": "czur_doc_dewarp"}')
+            old = CZURDocDewarpConfig.from_json_file(path)
             self.assertEqual(old.uv_config.decoder_depth, 4)
 
     def test_legacy_uv_config_and_no_detector(self):
@@ -87,12 +89,12 @@ class CZURDocGeometryTest(unittest.TestCase):
             "backbone_depths": [1, 1, 1, 1],
             "backbone_dims": [8, 16, 24, 32],
         }
-        legacy_config = CZURDocConfig.from_dict({"model_type": "czur_doc", "uv_config": fields})
-        typed_config = CZURDocConfig(uv_config=CZURDocUVConfig(**fields))
-        legacy = CZURDocModel(legacy_config)
+        legacy_config = CZURDocDewarpConfig.from_dict({"model_type": "czur_doc_dewarp", "uv_config": fields})
+        typed_config = CZURDocDewarpConfig(uv_config=CZURDocDewarpUVConfig(**fields))
+        legacy = CZURDocDewarpModel(legacy_config)
         with tempfile.TemporaryDirectory() as folder:
             typed_config.save_pretrained(folder)
-            reloaded = CZURDocModel(CZURDocConfig.from_pretrained(folder))
+            reloaded = CZURDocDewarpModel(CZURDocDewarpConfig.from_pretrained(folder))
         self.assertFalse(hasattr(reloaded, "detector"))
         self.assertEqual(
             {k: v.shape for k, v in legacy.state_dict().items()},
@@ -100,20 +102,20 @@ class CZURDocGeometryTest(unittest.TestCase):
         )
 
     @unittest.skipUnless(is_cv2_available(), "Requires the native OpenCV implementation")
-    @unittest.skipUnless(os.environ.get("CZUR_DOC_BUNDLE"), "Requires original CZUR bundle")
+    @unittest.skipUnless(os.environ.get("CZUR_DOC_DEWARP_BUNDLE"), "Requires original CZUR bundle")
     def test_native_geometry_parity_on_pre_cropped_input(self):
         import cv2
         from czur_doc.geometry import rectify_heads
         from czur_doc.weights import load_component
 
         torch.set_num_threads(2)
-        root = Path(os.environ["CZUR_DOC_BUNDLE"])
-        model = CZURDocModel.from_czur_pretrained(root)
+        root = Path(os.environ["CZUR_DOC_DEWARP_BUNDLE"])
+        model = CZURDocDewarpModel.from_czur_pretrained(root)
         cfg = json.loads((root / "config.json").read_text())
         for entry in cfg["weights"].values():
             entry["path"] = str(root / entry["path"])
         native = load_component(cfg, "stage1")
-        processor = CZURDocImageProcessor(blur_uv=model.config.blur_uv)
+        processor = CZURDocDewarpImageProcessor(blur_uv=model.config.blur_uv)
         image = Image.open(root / "data/document.jpg").convert("RGB")
         source = np.asarray(image.crop((8, 8, image.width - 8, image.height - 8)))
         inputs = processor(source)
@@ -155,7 +157,7 @@ class CZURDocGeometryTest(unittest.TestCase):
             restored = AutoModel.from_pretrained(folder, use_kernels=False)
             restored_processor = AutoImageProcessor.from_pretrained(folder, backend="pil")
             self.assertFalse(any(key.startswith("detector.") for key in restored.state_dict()))
-            self.assertIsInstance(restored_processor, CZURDocImageProcessor)
+            self.assertIsInstance(restored_processor, CZURDocDewarpImageProcessor)
             with torch.inference_mode():
                 reloaded = restored(expected).last_hidden_state
             torch.testing.assert_close(reloaded, actual, rtol=0, atol=0)
