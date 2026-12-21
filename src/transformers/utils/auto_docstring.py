@@ -87,6 +87,7 @@ HARDCODED_CONFIG_FOR_MODELS = {
     "radio": "RADIOConfig",
     "cosmos3-edge": "Cosmos3EdgeConfig",
     "qwen3-tts-tokenizer": "Qwen3TTSTokenizerConfig",
+    "yue2-acoustic-tokenizer": "YuE2AcousticTokenizerConfig",  # to use model type of the original checkpoint (`yue2_vae`)
 }
 
 _re_checkpoint = re.compile(r"\[(.+?)\]\((https://huggingface\.co/.+?)\)")

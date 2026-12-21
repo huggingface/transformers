@@ -31,6 +31,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -123,7 +124,7 @@ class PocketTTSAudioTokenizerModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PocketTTSAudioTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
+class PocketTTSAudioTokenizerModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = PocketTTSAudioTokenizerModelTester
 
     all_model_classes = (PocketTTSAudioTokenizerModel,) if is_torch_available() else ()

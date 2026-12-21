@@ -52,6 +52,7 @@ from transformers.cli.serving.utils import (
     GenerationState,
     Modality,
     ModelNotServedError,
+    ModelUsage,
     ToolCall,
     answer_questions,
     build_response_parser,
@@ -106,7 +107,9 @@ def _start_serve(**kwargs) -> tuple[multiprocessing.process.BaseProcess, int]:
     port = _find_free_port()
     spawn = multiprocessing.get_context("spawn")
     server = spawn.Process(target=Serve, kwargs={"port": port, **kwargs})
-    server.start()
+    # A test server is not usage: its processes read the opt-out when they start
+    with patch.dict("os.environ", {"HF_HUB_DISABLE_TELEMETRY": "1"}):
+        server.start()
     atexit.register(_stop_serve, server)  # if the tests are interrupted
     for _ in range(300):
         try:
@@ -742,6 +745,12 @@ class TestModelLoader(unittest.TestCase):
     def test_quantization_config_none(self):
         self.assertIsNone(ModelLoader().get_quantization_config())
 
+    @require_torch
+    def test_loads_a_model_of_the_repo_code_with_trust_remote_code(self):
+        loader = ModelLoader(device="cpu", trust_remote_code=True)
+        model = loader._load_model("hf-internal-testing/test_dynamic_model")
+        self.assertEqual(type(model).__name__, "NewModel")
+
     def test_metal_flash_attn_default_only_with_continuous_batching(self):
         resolve = ModelLoader._resolve_attn_implementation
         with patch("transformers.utils.import_utils.is_kernels_available", return_value=True):
@@ -1015,6 +1024,74 @@ class TestAppRoutes(unittest.TestCase):
         self.assertEqual(asyncio.run(get("/health")).status_code, 200)
 
 
+@require_serve
+@require_torch
+class TestModelUsage(unittest.TestCase):
+    def test_reports_the_model_then_its_requests_per_endpoint(self):
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+
+        model = Qwen2ForCausalLM(
+            Qwen2Config(vocab_size=8, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2)
+        )
+        usage = ModelUsage(attention="sdpa")
+        for endpoint in ["/v1/chat/completions", "/v1/chat/completions", "/v1/audio/transcriptions"]:
+            usage.count_request(endpoint)
+
+        # The report never ends: stopped here at its second wait
+        with (
+            patch.object(ModelUsage, "send") as send,
+            patch("transformers.cli.serving.utils.time.sleep", side_effect=[None, InterruptedError]),
+            self.assertRaises(InterruptedError),
+        ):
+            usage.report(model, continuous_batching=False, api_servers=1)
+
+        model_event, heartbeat = send.call_args_list
+        self.assertEqual(model_event.args, ("model",))
+        # Nothing that names the model or the machine's user: no model id, no path
+        self.assertEqual(
+            set(model_event.kwargs),
+            {
+                "model_architecture",
+                "dtype",
+                "attention",
+                "quantization",
+                "continuous_batching",
+                "api_servers",
+                "device_type",
+                "device_count",
+                "device_name",
+            },
+        )
+        self.assertEqual(model_event.kwargs["model_architecture"], "Qwen2ForCausalLM")
+        self.assertEqual(model_event.kwargs["dtype"], "float32")
+        self.assertEqual(model_event.kwargs["attention"], "sdpa")
+        self.assertEqual(model_event.kwargs["device_type"], "cpu")
+        self.assertEqual(heartbeat.args, ("heartbeat",))
+        self.assertEqual(
+            heartbeat.kwargs,
+            {
+                "model_architecture": "Qwen2ForCausalLM",
+                "interval_seconds": 600,
+                "chat_completions": 2,
+                "audio_transcriptions": 1,
+            },
+        )
+        self.assertEqual(usage.requests, {})
+
+        # A custom model's class is not reported: its name can say whose model it is
+        class AcmeInternalModel(Qwen2ForCausalLM):
+            pass
+
+        model.__class__ = AcmeInternalModel
+        with (
+            patch.object(ModelUsage, "send") as send,
+            patch("transformers.cli.serving.utils.time.sleep", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            usage.report(model, continuous_batching=False, api_servers=1)
+        self.assertEqual(send.call_args.kwargs["model_architecture"], "other")
+
+
 @slow
 @require_serve
 class TestSystemOneEndpoint(ServeIntegrationTestCase):
@@ -1101,6 +1178,23 @@ class TestSystemOneDecisionConfig(unittest.TestCase):
             pipe = decision_pipeline(model, tokenizer, None)
         self.assertEqual(pipe.decision_config.temperature, {"noul": 2.0})
         self.assertEqual(pipe.decision_config.chat_template, template)
+
+    @require_torch
+    def test_loads_a_custom_decision_model_with_trust_remote_code(self):
+        from transformers import ByT5Tokenizer
+
+        with tempfile.TemporaryDirectory() as repo:
+            model = tiny_qwen2(ByT5Tokenizer())
+            model.save_pretrained(repo)
+            model.config.architectures = ["CustomForDecision"]
+            model.config.auto_map = {"AutoModelForDecision": "modeling_custom.CustomForDecision"}
+            model.config.save_pretrained(repo)
+            Path(repo, "modeling_custom.py").write_text(
+                "from transformers import Qwen2ForCausalLM\n\nclass CustomForDecision(Qwen2ForCausalLM):\n    pass\n",
+                encoding="utf-8",
+            )
+            loaded = ModelLoader(device="cpu", trust_remote_code=True)._load_model(canonical_model_id(repo))
+        self.assertEqual(type(loaded).__name__, "CustomForDecision")
 
     @require_torch
     def test_loads_a_decision_checkpoint_as_the_pipeline_does(self):

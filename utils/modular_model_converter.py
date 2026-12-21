@@ -1109,7 +1109,10 @@ def replace_class_node(
     for node in modular_class_node.body.body:
         target_node = get_assign_target(node)
         if target_node is not None:
-            if hasattr(node.body[0].value, "func") and node.body[0].value.func.value == "AttributeError":
+            if (
+                isinstance(getattr(node.body[0].value, "func", None), cst.Name)
+                and node.body[0].value.func.value == "AttributeError"
+            ):
                 # Delete an unnecessary cls attribute (especially in configs), or an inherited property and its setter
                 original_modeling_class_attributes.pop(target_node.value, None)
                 removed_names.add(target_node.value)

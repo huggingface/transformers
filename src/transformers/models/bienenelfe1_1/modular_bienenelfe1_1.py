@@ -38,12 +38,12 @@ from ..bienenelfe1.modeling_bienenelfe1 import (
     Bienenelfe1MLP,
     Bienenelfe1Model,
     Bienenelfe1PreTrainedModel,
-    Bienenelfe1RMSNorm,
     Bienenelfe1SparseMoeBlock,
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
 from ..deepseek_v32.modeling_deepseek_v32 import select_topk_indices
+from ..llama.modeling_llama import LlamaRMSNorm
 
 
 @auto_docstring(checkpoint="Aleph-Alpha/Bienenelfe-1.1")
@@ -482,7 +482,7 @@ class Bienenelfe1_1MLP(Bienenelfe1MLP):
     pass
 
 
-class Bienenelfe1_1RMSNorm(Bienenelfe1RMSNorm):
+class Bienenelfe1_1RMSNorm(LlamaRMSNorm):
     pass
 
 

@@ -481,6 +481,8 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "UnlimitedOcrTextModel",  # Building part of bigger (tested) model
         "UnlimitedOcrVisionModel",  # Building part of bigger (tested) model
         "VibeVoiceModel",  # Building part of a bigger model
+        "Zonos3MiniForConditionalGeneration",  # no auto class: its `generate` output is decoded by the processor
+        "Zonos3SmallForConditionalGeneration",  # no auto class: its `generate` output is decoded by the processor
     ]
 )
 
@@ -503,6 +505,7 @@ MODEL_TYPE_TO_DOC_MAPPING = OrderedDict(
         ("inkling2_vision", "inkling2"),
         ("inkling2_loop_text", "inkling2_loop"),
         ("nemo_speechlm", "nemotron3_5_transcribe"),
+        ("yue2_vae", "yue2_acoustic_tokenizer"),
     ]
 )
 
