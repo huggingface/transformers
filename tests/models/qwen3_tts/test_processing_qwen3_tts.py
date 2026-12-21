@@ -293,7 +293,8 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # one value per conversation
         inputs = self.render(processor, [conversation, conversation], speaker=["ryan", None])
         self.assertEqual(inputs["input_ids"].shape[0], 2)
-        self.assertIn(3061, self.first_codebook(inputs, row=0))
+        # left-padded, both prompts end with the speaker (or the text's padding), the speech start and the first token
+        self.assertEqual(self.first_codebook(inputs, row=0)[-3], 3061)
         self.assertNotIn(3061, self.first_codebook(inputs, row=1))
 
     def test_instruction(self):

@@ -130,6 +130,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
         self.turn_end_token_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
         self.instruction_header = tokenizer.encode("<|im_start|>user\n", add_special_tokens=False)
         self.speech_header = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
+        self.newline = tokenizer.encode("\n", add_special_tokens=False)
         super().__init__(feature_extractor, tokenizer, audio_tokenizer=audio_tokenizer, chat_template=chat_template)
 
     @property
@@ -320,9 +321,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
                 raise malformed
             end = body.index(self.turn_end_token_id)
             content, tail = body[:end], body[end + 2 :]
-            if body[end + 1 : end + 2] != self.tokenizer.encode("\n", add_special_tokens=False) or any(
-                token != self.audio_token_id for token in tail
-            ):
+            if body[end + 1 : end + 2] != self.newline or any(token != self.audio_token_id for token in tail):
                 raise malformed
             text = [token for token in content if token != self.audio_token_id]
             speech_turns.append(
@@ -347,16 +346,12 @@ class Qwen3TTSProcessor(ProcessorMixin):
 
     def _starts_with_header(self, turn: list[int], header: list[int]) -> bool:
         """
-        Whether a turn starts with a role header: `<|im_start|>`, the role and a newline. A newline the content starts
-        with merges into the header's newline token, which stays the header's: the original slices headers by position.
+        Whether a turn starts with a role header: `<|im_start|>`, the role and a newline. As in the original, which slices
+        headers by position, the newline's position is the header's, also when the content's own leading newline merges
+        into that token.
         """
-        if len(turn) < len(header) or turn[: len(header) - 1] != header[:-1]:
-            return False
-        last, expected = turn[len(header) - 1], header[-1]
-        if last == expected:
-            return True
-        last_text, expected_text = self.tokenizer.decode([last]), self.tokenizer.decode([expected])
-        return expected_text.isspace() and last_text.isspace() and last_text.startswith(expected_text)
+        role = header[: len(header) - len(self.newline)]
+        return len(turn) >= len(header) and turn[: len(role)] == role
 
     def _next_codes(self, audio_codes):
         if audio_codes is None:
