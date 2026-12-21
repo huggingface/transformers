@@ -5,11 +5,6 @@
 #                          modular_czur_doc.py file directly. One of our CI enforces this.
 #                🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨
 # Copyright 2026 The CZUR contributors.
-# Includes Apache-2.0 code and AGPL-3.0-only detector code.
-# The YOLO detector sections retain their AGPL-3.0-only license.
-# See LICENSE and LICENSES/README.md for provenance and terms.
-# The following notice applies only to the Apache-licensed portions.
-#
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -47,10 +42,8 @@ class CZURDocImageProcessorKwargs(ImagesKwargs, total=False):
     blur_uv: bool
 
 
-# Processor provenance carried over from image_processing_czur_doc.py:
-# Integrated from sampling.py and crop_geometry.py.
-# Original processor also cites yolo_blocks.py (Ultralytics YOLO, AGPL-3.0).
-# The attribution is retained pending a provenance audit.
+# RGB conversion and UV resampling adapted from the CZUR geometry pipeline
+# (czur_doc/geometry.py and czur_doc/sampling.py).
 def _read_rgb_image(processor, image):
     """Use the PIL backend's standard channel conversion, preserving Exif orientation."""
     if isinstance(image, Image.Image):
@@ -68,54 +61,6 @@ def _read_rgb_image(processor, image):
         raise ValueError("Array/tensor inputs must be uint8 RGB in [0,255]")
     image = np.ascontiguousarray(channels_first.transpose(1, 2, 0))
     return image if image.flags.writeable else image.copy()
-
-
-def _order_corners(corners):
-    center = (corners.amin(dim=0) + corners.amax(dim=0)) * 0.5
-    offsets = corners - center
-    angles = torch.atan2(offsets[:, 1].double(), offsets[:, 0].double()).float()
-    return corners[torch.argsort(angles, stable=True)]
-
-
-def _crop_size(corners):
-    top, right, bottom, left = ((corners - corners.roll(-1, 0)).square().sum(-1).sqrt()).unbind()
-    row_ratio = min(top, bottom) / min(left, right)
-    if not torch.isfinite(row_ratio) or row_ratio <= 0:
-        raise ValueError("Degenerate page corners")
-    if abs(top - bottom) > abs(left - right):
-        width = int(max(top, bottom))
-        height = int(float(width / row_ratio) + 0.5)
-    else:
-        height = int(max(left, right))
-        width = int(float(height * row_ratio) + 0.5)
-    width = (width + 3) // 4 * 4
-    height = (height + 3) // 4 * 4
-    if width / max(top, bottom) > 2.5 or height / max(left, right) > 2.5:
-        width, height = int((top + bottom) * 0.5), int((left + right) * 0.5)
-    if min(width, height) < 2:
-        raise ValueError(f"Degenerate output dimensions {(height, width)}")
-    return height, width
-
-
-def _crop_inverse_homographies(corners, sizes):
-    """Solve all four-point correspondences together in float64."""
-    source = torch.stack(corners).double()
-    height_width = torch.tensor(sizes, dtype=torch.float64)
-    height, width = height_width.unbind(dim=1)
-    zero = torch.zeros_like(width)
-    x = torch.stack((zero, width, width, zero), -1)
-    y = torch.stack((zero, zero, height, height), -1)
-    target = torch.stack((x, y, torch.ones_like(x)), -1)
-    target_x, target_y = source.unbind(dim=-1)
-    zeros = torch.zeros_like(target)
-    coordinates_x = torch.cat((target, zeros, -target_x[..., None] * target[..., :2]), -1)
-    coordinates_y = torch.cat((zeros, target, -target_y[..., None] * target[..., :2]), -1)
-    matrix = torch.stack((coordinates_x, coordinates_y), dim=2).flatten(1, 2)
-    rhs = source.flatten(1)
-    solution, info = torch.linalg.solve_ex(matrix, rhs)
-    if (info != 0).any() or not torch.isfinite(solution).all():
-        raise ValueError("Cannot solve crop homography")
-    return torch.cat((solution, torch.ones_like(solution[:, :1])), dim=-1).reshape(-1, 3, 3)
 
 
 def _area_axis_weights(source_size, target_size):
@@ -205,16 +150,8 @@ def _area_resize(image, size):
     return values.round().clamp_(0, 255).to(torch.uint8)
 
 
-def _reflect_pixel_indices(indices, size):
-    if size == 1:
-        return torch.zeros_like(indices)
-    period = 2 * (size - 1)
-    indices = indices.remainder(period)
-    return torch.minimum(indices, period - indices)
-
-
 def _sample_quantized_bilinear(image, source_x, source_y, border):
-    """1/32-pixel remap in pixel space, including OpenCV REFLECT_101."""
+    """1/32-pixel remap in pixel space, with constant or replicate borders."""
     height, width = image.shape[:2]
     quantized_x = (source_x.double() * 32).round().to(torch.int64)
     quantized_y = (source_y.double() * 32).round().to(torch.int64)
@@ -223,8 +160,6 @@ def _sample_quantized_bilinear(image, source_x, source_y, border):
     fraction_y = ((quantized_y & 31).float() / 32)[..., None]
 
     def get_pixel(x, y):
-        if border == "reflect101":
-            return image[_reflect_pixel_indices(y, height), _reflect_pixel_indices(x, width)].float()
         value = image[y.clamp(0, height - 1), x.clamp(0, width - 1)].float()
         if border == "constant":
             valid = (x >= 0) & (x < width) & (y >= 0) & (y < height)
@@ -237,61 +172,6 @@ def _sample_quantized_bilinear(image, source_x, source_y, border):
         + get_pixel(left, top + 1) * ((1 - fraction_x) * fraction_y)
         + get_pixel(left + 1, top + 1) * (fraction_x * fraction_y)
     )
-
-
-def _project_pixels(x, y, inverse):
-    denominator = inverse[2, 0] * x + inverse[2, 1] * y + inverse[2, 2]
-    if not torch.isfinite(denominator).all() or (denominator.abs() < 1e-8).any():
-        raise ValueError("Degenerate projective UV sampling coordinates")
-    source_x = (inverse[0, 0] * x + inverse[0, 1] * y + inverse[0, 2]) / denominator
-    source_y = (inverse[1, 0] * x + inverse[1, 1] * y + inverse[1, 2]) / denominator
-    if not (torch.isfinite(source_x).all() and torch.isfinite(source_y).all()):
-        raise ValueError("Invalid source sampling coordinates")
-    if (source_x.abs() > 1e7).any() or (source_y.abs() > 1e7).any():
-        raise ValueError("Extreme source sampling coordinates")
-    return source_x, source_y
-
-
-def _crop_page(image, inverse, size):
-    height, width = size
-    source_height, source_width = image.shape[:2]
-    # Cap the full-image float64 copy. The tiled integer gather also supports
-    # extremely long images without allocating a dense coordinate grid.
-    source = None
-    if source_height * source_width <= 8_000_000 and max(source_height, source_width) < 32767:
-        source = image.permute(2, 0, 1).unsqueeze(0).to(torch.float64)
-    output = torch.empty((height, width, 3), dtype=torch.uint8)
-
-    def normalized_reflection(coordinates, source_size):
-        # Quantize before reflecting about the edge pixel centers; Torch's
-        # built-in reflection with align_corners=False reflects about the edges.
-        coordinates = (coordinates * 32).round() / 32
-        if source_size == 1:
-            return torch.zeros_like(coordinates)
-        period = 2 * (source_size - 1)
-        coordinates = coordinates.remainder(period)
-        reflected = torch.minimum(coordinates, period - coordinates)
-        return (reflected + 0.5) * 2 / source_size - 1
-
-    for row in range(0, height, 128):
-        bottom = min(row + 128, height)
-        sample_y = torch.arange(row, bottom, dtype=torch.float64)[:, None]
-        for column in range(0, width, 2048):
-            right = min(column + 2048, width)
-            sample_x = torch.arange(column, right, dtype=torch.float64)[None, :]
-            source_x, source_y = _project_pixels(sample_x, sample_y, inverse)
-            if source is None:
-                samples = _sample_quantized_bilinear(image, source_x, source_y, "reflect101")
-            else:
-                grid = torch.stack(
-                    (normalized_reflection(source_x, source_width), normalized_reflection(source_y, source_height)),
-                    dim=-1,
-                ).unsqueeze(0)
-                samples = F.grid_sample(source, grid, padding_mode="border", align_corners=False)[0].permute(1, 2, 0)
-            # Remove normalization roundoff at exact .5 ties. The underlying
-            # quantized bilinear interpolation has a step of at least 1/1024.
-            output[row:bottom, column:right] = (samples + 0.5000001).floor().clamp(0, 255).to(torch.uint8)
-    return output
 
 
 def _identity_uv(size, dtype=torch.float32):
@@ -326,11 +206,9 @@ def _limited_size(size, max_side):
     return tuple(max(1, round(value * scale)) for value in size)
 
 
-def _sample_rectified_page(image, grid, crop_size, inverse, fill):
+def _sample_rectified_page(image, grid, fill):
     source = torch.from_numpy(image).float() / 255
-    inverse = torch.as_tensor(inverse, dtype=torch.float64)
     source_height, source_width = source.shape[:2]
-    crop_height, crop_width = crop_size
     height, width = grid.shape[:2]
     output = torch.empty((height, width, 3), dtype=torch.uint8)
     tolerance = max(source_height, source_width) * 2e-7
@@ -340,9 +218,10 @@ def _sample_rectified_page(image, grid, crop_size, inverse, fill):
         for column in range(0, width, 2048):
             right = min(column + 2048, width)
             tile = grid[row:bottom, column:right].double()
-            x = (tile[..., 0] + 1) * crop_width / 2 - 0.5
-            y = (tile[..., 1] + 1) * crop_height / 2 - 0.5
-            source_x, source_y = _project_pixels(x, y, inverse)
+            source_x = (tile[..., 0] + 1) * source_width / 2 - 0.5
+            source_y = (tile[..., 1] + 1) * source_height / 2 - 0.5
+            if not (source_x.abs() <= 1e7).all() or not (source_y.abs() <= 1e7).all():
+                raise ValueError("Invalid or extreme source sampling coordinates")
             source_x, source_y = source_x.float(), source_y.float()
             samples = _sample_quantized_bilinear(source, source_x, source_y, border)
             if fill != "replicate":
@@ -360,130 +239,55 @@ def _sample_rectified_page(image, grid, crop_size, inverse, fill):
 @requires(backends=("torch",))
 @auto_docstring
 class CZURDocImageProcessor(PilBackend):
-    """Crop images using caller-supplied corner coordinates and rectify their original pixels."""
+    """Preprocess already-cropped pages and dewarp them using a predicted inverse UV grid."""
 
     valid_kwargs = CZURDocImageProcessorKwargs
     size = {"height": 512, "width": 512}
     blur_uv = True
     model_input_names = ["pixel_values"]
 
-    def prepare_rgb_image(self, image):
-        return _read_rgb_image(self, image)
-
     @torch.inference_mode()
     @auto_docstring
-    def preprocess(
-        self,
-        images,
-        document_corners=None,
-        crop=True,
-        on_no_document="keep",
-        return_tensors="pt",
-        **kwargs,
-    ):
-        r"""
-        document_corners (`list`, *optional*):
-            Source-space coordinates of the four corners for each image. A `None` item marks a missing detection.
-        crop (`bool`, *optional*, defaults to `True`):
-            Apply perspective cropping using the supplied corners. Disable this for already cropped inputs.
-        on_no_document (`str`, *optional*, defaults to `"keep"`):
-            Keep the full image or raise an exception when corners are missing for an image.
-        """
-        if on_no_document not in ("keep", "error"):
-            raise ValueError("on_no_document must be keep or error")
-        if crop and document_corners is None:
-            raise ValueError("Cropping requires document_corners; use crop=False to skip")
+    def preprocess(self, images, return_tensors="pt", **kwargs):
+        if kwargs:
+            raise ValueError(f"Unsupported preprocess arguments: {', '.join(sorted(kwargs))}")
         images = self._prepare_images_structure(images)
         if not images:
             raise ValueError("Expected at least one image")
-        if document_corners is not None and len(document_corners) != len(images):
-            raise ValueError("Expected one corner array per image")
-
-        originals = [self.prepare_rgb_image(image) for image in images]
-        inverses = list(torch.eye(3, dtype=torch.float64).repeat(len(images), 1, 1).unbind())
-        crop_sizes = [image.shape[:2] for image in originals]
-        ordered_corners = [None] * len(images)
-        statuses = ["skipped"] * len(images)
-        crop_indices = []
-        if crop:
-            for index, corners in enumerate(document_corners):
-                if corners is None:
-                    if on_no_document == "error":
-                        raise ValueError("No reliable document corners")
-                    statuses[index] = "no_detection_full_image"
-                    continue
-                corners = torch.as_tensor(corners, dtype=torch.float32, device="cpu")
-                if corners.shape != (4, 2) or not torch.isfinite(corners).all():
-                    raise ValueError("Expected finite (4,2) document corners")
-                ordered_corners[index] = _order_corners(corners)
-                crop_sizes[index] = _crop_size(ordered_corners[index])
-                statuses[index] = "detected"
-                crop_indices.append(index)
-        if crop_indices:
-            transforms = _crop_inverse_homographies(
-                [ordered_corners[index] for index in crop_indices], [crop_sizes[index] for index in crop_indices]
-            )
-            for index, inverse in zip(crop_indices, transforms):
-                inverses[index] = inverse
-
-        metadata, resized_images = [], []
-        for source, corners, inverse, crop_size, status in zip(
-            originals, ordered_corners, inverses, crop_sizes, statuses
-        ):
-            source = torch.from_numpy(source)
-            cropped = _crop_page(source, inverse, crop_size) if corners is not None else source
-            resized_images.append(_area_resize(cropped, self.size))
-            metadata.append(
-                {
-                    "crop_hw": crop_size,
-                    "inverse": inverse.numpy(),
-                    "corners": None if corners is None else corners.numpy(),
-                    "confidence": None,
-                    "crop_status": status,
-                }
-            )
-        pixel_values = torch.stack(resized_images).permute(0, 3, 1, 2).contiguous().float().div_(255)
+        originals = [_read_rgb_image(self, image) for image in images]
+        resized = [_area_resize(torch.from_numpy(image), self.size) for image in originals]
+        pixel_values = torch.stack(resized).permute(0, 3, 1, 2).contiguous().float().div_(255)
         return BatchFeature(
-            {"pixel_values": pixel_values, "original_images": originals, "crop_metadata": metadata},
+            {"pixel_values": pixel_values, "original_images": originals},
             tensor_type=return_tensors,
-            skip_tensor_conversion=["original_images", "crop_metadata"],
+            skip_tensor_conversion=["original_images"],
         )
 
     @torch.inference_mode()
-    def post_process_document_rectification(
-        self, prediction, original_images, crop_metadata, max_side=None, fill="white", dewarp=True
-    ):
-        """Return RGB uint8 HWC images; no deshadowing or enhancement is applied."""
+    def post_process_document_rectification(self, prediction, original_images, max_side=None, fill="white"):
+        """Apply inverse UV grids to the input pages and return RGB uint8 HWC arrays in input order."""
         if fill not in ("white", "black", "replicate"):
             raise ValueError("fill must be white, black or replicate")
-        if len(prediction) != len(original_images) or len(prediction) != len(crop_metadata):
-            raise ValueError("Predictions, originals and crop metadata must have equal lengths")
+        if len(prediction) != len(original_images):
+            raise ValueError("Predictions and input images must have equal lengths")
+        if max_side is not None and max_side < 0:
+            raise ValueError("max_side must be nonnegative")
         grouped_indices = defaultdict(list)
-        for index, metadata in enumerate(crop_metadata):
-            grouped_indices[_limited_size(metadata["crop_hw"], max_side)].append(index)
-        results = [None] * len(crop_metadata)
+        for index, image in enumerate(original_images):
+            grouped_indices[_limited_size(image.shape[:2], max_side)].append(index)
+        results = [None] * len(original_images)
         for size, indices in grouped_indices.items():
-            # UV expansion can batch on equal outputs, but full-resolution grids
-            # would otherwise grow linearly in the number of high-resolution pages.
+            # Bound the number of equal-size dense grids allocated at once.
             batch_size = max(1, 1_000_000 // (size[0] * size[1]))
-            identity_grid = None if dewarp else _identity_uv(size, dtype=torch.float64)
             for offset in range(0, len(indices), batch_size):
                 chunk_indices = indices[offset : offset + batch_size]
-                grids = (
-                    _expand_uv(
-                        torch.stack([prediction[index].detach().float().cpu() for index in chunk_indices]),
-                        size,
-                        self.blur_uv,
-                    )
-                    if dewarp
-                    else [identity_grid] * len(chunk_indices)
+                grids = _expand_uv(
+                    torch.stack([prediction[index].detach().float().cpu() for index in chunk_indices]),
+                    size,
+                    self.blur_uv,
                 )
                 for index, grid in zip(chunk_indices, grids):
-                    metadata = crop_metadata[index]
-                    image = _sample_rectified_page(
-                        original_images[index], grid, metadata["crop_hw"], metadata["inverse"], fill
-                    )
-                    results[index] = {"images": image, "crop_metadata": metadata}
+                    results[index] = _sample_rectified_page(original_images[index], grid, fill)
         return results
 
 

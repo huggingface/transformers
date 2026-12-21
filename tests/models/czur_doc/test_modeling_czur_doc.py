@@ -3,7 +3,6 @@
 import unittest
 
 from transformers.testing_utils import (
-    is_cv2_available,
     is_timm_available,
     is_torch_available,
     is_torchvision_available,
@@ -11,11 +10,9 @@ from transformers.testing_utils import (
     slow,
 )
 
-CZURDOC_AVAILABLE = all(
-    (is_torch_available(), is_torchvision_available(), is_timm_available(), is_cv2_available(), is_vision_available())
-)
+CZURDOC_AVAILABLE = all((is_torch_available(), is_torchvision_available(), is_timm_available(), is_vision_available()))
 if not CZURDOC_AVAILABLE:
-    raise unittest.SkipTest("CZUR Doc tests require PyTorch, torchvision, timm, OpenCV, and Pillow")
+    raise unittest.SkipTest("CZUR Doc tests require PyTorch, torchvision, timm, and Pillow")
 
 from ...test_modeling_common import ModelTesterMixin  # noqa: E402
 from ...test_processing_common import url_to_local_path  # noqa: E402
@@ -42,7 +39,6 @@ class CZURDocModelTester:
         from transformers import CZURDocConfig
 
         return CZURDocConfig(
-            crop_config=None,
             uv_config={
                 "input_size": 32,
                 "uv_size": 8,
@@ -81,20 +77,41 @@ class CZURDocModelTest(ModelTesterMixin, unittest.TestCase):
     def setUp(self):
         self.model_tester = CZURDocModelTester(self)
 
+    def test_predict_uses_configured_input_size(self):
+        import numpy as np
+
+        model = CZURDocModel(self.model_tester.get_config()).eval()
+        image = np.zeros((14, 21, 3), dtype=np.uint8)
+        output = model.predict(image)
+        self.assertEqual(output.images[0].shape, image.shape)
+        self.assertEqual(tuple(output.last_hidden_state.shape), (1, 8, 8, 2))
+        with self.assertRaises(TypeError):
+            model.predict(image, document_corners=None)
+
 
 class CZURDocHubIntegrationTest(unittest.TestCase):
     @slow
     @unittest.skipUnless(CZURDOC_AVAILABLE, "CZUR Doc dependencies are unavailable")
-    def test_auto_model_predict_runs_detector(self):
-        from transformers import AutoModel
+    def test_auto_model_dewarps_pre_cropped_image(self):
+        import torch
+
+        from transformers import AutoImageProcessor, AutoModel
         from transformers.image_utils import load_image
 
-        model = AutoModel.from_pretrained("CZUR-Research/czur_doc_small_hf", use_kernels=False)
+        checkpoint = "CZUR-Research/czur_doc_small_hf"
+        model = AutoModel.from_pretrained(checkpoint, use_kernels=False)
+        processor = AutoImageProcessor.from_pretrained(checkpoint, backend="pil")
         image_path = url_to_local_path(
             "https://raw.githubusercontent.com/CZUR-Developer/czur_doc/"
             "32cc6c9468ce8712035685e2c4362b3ab16f2c7e/data/document.jpg"
         )
         image = load_image(image_path)
-        outputs = model.predict(image, on_no_document="error")
-        self.assertEqual(outputs.document_corners[0].shape, (4, 2))
-        self.assertEqual(outputs.crop_metadata[0]["crop_status"], "detected")
+        # The crop is prepared by the caller, not by the model.
+        image = image.crop((8, 8, image.width - 8, image.height - 8))
+        outputs = model.predict(image, max_side=128)
+        self.assertEqual(max(outputs.images[0].shape[:2]), 128)
+        self.assertEqual(tuple(outputs.last_hidden_state.shape[-1:]), (2,))
+        self.assertFalse(any(key.startswith("detector.") for key in model.state_dict()))
+        with torch.inference_mode():
+            direct = model(processor(image).pixel_values).last_hidden_state
+        torch.testing.assert_close(outputs.last_hidden_state, direct, rtol=0, atol=0)

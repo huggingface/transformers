@@ -83,7 +83,6 @@ else:
             ("cosmos3_omni", {"torchvision": "Qwen2VLImageProcessor", "pil": "Qwen2VLImageProcessorPil"}),
             ("cvt", {"torchvision": "ConvNextImageProcessor", "pil": "ConvNextImageProcessorPil"}),
             ("czur_doc", {"pil": "CZURDocImageProcessor"}),
-            ("czur_doc_crop", {"pil": "CZURDocImageProcessor"}),
             ("czur_doc_uv", {"pil": "CZURDocImageProcessor"}),
             ("data2vec-vision", {"torchvision": "BeitImageProcessor", "pil": "BeitImageProcessorPil"}),
             ("deimv2", {"torchvision": "RTDetrImageProcessor", "pil": "RTDetrImageProcessorPil"}),

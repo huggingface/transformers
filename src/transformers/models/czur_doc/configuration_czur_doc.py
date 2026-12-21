@@ -5,11 +5,6 @@
 #                          modular_czur_doc.py file directly. One of our CI enforces this.
 #                🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨
 # Copyright 2026 The CZUR contributors.
-# Includes Apache-2.0 code and AGPL-3.0-only detector code.
-# The YOLO detector sections retain their AGPL-3.0-only license.
-# See LICENSE and LICENSES/README.md for provenance and terms.
-# The following notice applies only to the Apache-licensed portions.
-#
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -21,8 +16,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-from dataclasses import field
 
 from huggingface_hub.dataclasses import strict
 
@@ -92,87 +85,8 @@ class CZURDocUVConfig(PreTrainedConfig):
 
 @auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
 @strict
-class CZURDocCropConfig(PreTrainedConfig):
-    r"""
-    graph (`dict`, *optional*):
-        Serialized detector graph used to construct the corner detector.
-    strides (`list[float]` or `tuple[float, ...]`, *optional*, defaults to `(8.0, 16.0, 32.0)`):
-        Feature-map strides used by the detector heads.
-    batch_norm_eps (`float`, *optional*, defaults to 0.001):
-        Epsilon used by detector batch-normalization layers.
-    inference_head (`str`, *optional*):
-        Name of the detector head used during inference.
-    fused (`bool`, *optional*, defaults to `False`):
-        Whether the detector graph is already fused.
-    input_size (`int`, *optional*):
-        Input size expected by the corner detector.
-    """
-
-    model_type = "czur_doc_crop"
-
-    graph: dict | None = None
-    strides: list[float] | tuple[float, ...] = (8.0, 16.0, 32.0)
-    batch_norm_eps: float = 0.001
-    inference_head: str | None = None
-    fused: bool = False
-    input_size: int | None = None
-
-    def __post_init__(self, **kwargs):
-        # Schema-3 bundles and the original Hub config can include this
-        # conversion hint, which is not a Transformers runtime setting.
-        kwargs.pop("fuse_for_inference", None)
-        self.strides = tuple(self.strides)
-        super().__post_init__(**kwargs)
-
-
-def _default_crop_config():
-    # Architecture metadata from CZUR-Research/czur_doc_small_hf.
-    return CZURDocCropConfig(
-        inference_head="one2one_only",
-        graph={
-            "backbone": [
-                [-1, 1, "Conv", [64, 3, 2]],
-                [-1, 1, "Conv", [128, 3, 2]],
-                [-1, 3, "C2f", [128, True]],
-                [-1, 1, "Conv", [256, 3, 2]],
-                [-1, 6, "C2f", [256, True]],
-                [-1, 1, "SCDown", [512, 3, 2]],
-                [-1, 6, "C2f", [512, True]],
-                [-1, 1, "SCDown", [1024, 3, 2]],
-                [-1, 3, "C2fCIB", [1024, True, True]],
-                [-1, 1, "SPPF", [1024, 5]],
-                [-1, 1, "PSA", [1024]],
-            ],
-            "head": [
-                [-1, 1, "nn.Upsample", ["None", 2, "nearest"]],
-                [[-1, 6], 1, "Concat", [1]],
-                [-1, 3, "C2f", [512]],
-                [-1, 1, "nn.Upsample", ["None", 2, "nearest"]],
-                [[-1, 4], 1, "Concat", [1]],
-                [-1, 3, "C2f", [256]],
-                [-1, 1, "Conv", [256, 3, 2]],
-                [[-1, 13], 1, "Concat", [1]],
-                [-1, 3, "C2f", [512]],
-                [-1, 1, "SCDown", [512, 3, 2]],
-                [[-1, 10], 1, "Concat", [1]],
-                [-1, 3, "C2fCIB", [1024, True, True]],
-                [[16, 19, 22], 1, "v10Pose", ["nc", "kpt_shape"]],
-            ],
-            "kpt_shape": [4, 3],
-            "nc": 1,
-            "scale": "s",
-            "scales": {"s": [0.33, 0.5, 1024]},
-        },
-    )
-
-
-@auto_docstring(checkpoint="CZUR-Research/czur_doc_small_hf")
-@strict
 class CZURDocConfig(PreTrainedConfig):
     r"""
-    crop_config (`CZURDocCropConfig` or `dict`, *optional*):
-        Configuration for the document-corner detector. If omitted in the constructor, use the detector from the
-        default checkpoint. Pass `None` for a geometry-only model.
     uv_config (`CZURDocUVConfig` or `dict`, *optional*):
         Configuration for the inverse-UV geometry network. If omitted, use the values from the default checkpoint.
     blur_uv (`bool`, *optional*, defaults to `True`):
@@ -181,7 +95,6 @@ class CZURDocConfig(PreTrainedConfig):
 
     model_type = "czur_doc"
     sub_configs_defaults = {
-        "crop_config": SubConfigSpec(CZURDocCropConfig, optional=True),
         "uv_config": SubConfigSpec(
             CZURDocUVConfig,
             init_kwargs={
@@ -194,7 +107,6 @@ class CZURDocConfig(PreTrainedConfig):
         ),
     }
 
-    crop_config: CZURDocCropConfig | dict | None = field(default_factory=_default_crop_config)
     uv_config: CZURDocUVConfig | dict | None = None
     blur_uv: bool = True
 
@@ -202,16 +114,16 @@ class CZURDocConfig(PreTrainedConfig):
     def from_dict(cls, config_dict, **kwargs):
         """Load serialized settings without changing the defaults of existing checkpoints."""
         config_dict = dict(config_dict)
-        if "crop_config" not in config_dict:
-            config_dict["crop_config"] = kwargs.pop("crop_config", None)
+        # Older combined checkpoints serialized a detector that is no longer part of the model.
+        config_dict.pop("crop_config", None)
         if config_dict.get("uv_config") is None:
             config_dict["uv_config"] = {}
         return super().from_dict(config_dict, **kwargs)
 
     @classmethod
     def from_json_file(cls, json_file):
-        """Read a configuration JSON, including legacy files without detector settings."""
+        """Read a configuration JSON, including legacy UV defaults."""
         return cls.from_dict(cls._dict_from_json_file(json_file))
 
 
-__all__ = ["CZURDocConfig", "CZURDocCropConfig", "CZURDocUVConfig"]
+__all__ = ["CZURDocConfig", "CZURDocUVConfig"]
