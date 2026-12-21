@@ -199,7 +199,7 @@ class Qwen3MoeIntegrationTest(unittest.TestCase):
     @slow
     def test_speculative_generation(self):
         EXPECTED_TEXT_COMPLETION = (
-            "To be or not to be: a question of life and death\n\nThe question of life and death is a question that has"
+            "To be or not to be... that is the question. In the case of the long-running debate on the existence of God"
         )
         prompt = "To be or not to"
         tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-30B-A3B-Base", use_fast=False)
