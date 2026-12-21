@@ -4769,8 +4769,8 @@ class Trainer:
                 )
                 continue
             old_attr = getattr(self.args, key, None)
-            # Casting value to the proper type
-            if old_attr is not None:
+            # Casting value to the proper type, unless it already has it (e.g. a `GenerationConfig`)
+            if old_attr is not None and not isinstance(value, type(old_attr)):
                 value = type(old_attr)(value)
 
             setattr(self.args, key, value)
