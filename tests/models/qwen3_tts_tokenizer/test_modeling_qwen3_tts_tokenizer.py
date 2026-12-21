@@ -23,6 +23,7 @@ import torch
 from huggingface_hub.errors import StrictDataclassClassValidationError, StrictDataclassFieldValidationError
 
 from transformers import (
+    AutoFeatureExtractor,
     AutoModel,
     Qwen3TTSTokenizerConfig,
     Qwen3TTSTokenizerModel,
@@ -475,27 +476,19 @@ class Qwen3TTSTokenizerIntegrationTest(unittest.TestCase):
         set_seed(42)
         expected = self._load_fixture("expected_results_single.json")
 
-        model = Qwen3TTSTokenizerModel.from_pretrained(
-            self.checkpoint, dtype=torch.float32, device_map=torch_device
-        ).eval()
-
+        model = AutoModel.from_pretrained(self.checkpoint, dtype=torch.float32, device_map=torch_device)
+        feature_extractor = AutoFeatureExtractor.from_pretrained(self.checkpoint)
         samples = self._load_datasamples(1)
-        input_values = torch.tensor(samples[0])[None, None].to(model.device)
-        padding_mask = torch.ones(1, input_values.shape[-1], dtype=torch.bool, device=model.device)
-
-        with torch.no_grad():
-            encoded = model.encode(input_values, padding_mask=padding_mask)
-            codes = encoded.audio_codes[0]  # [time, num_quantizers]
-
-        torch.testing.assert_close(
-            codes.cpu().long(),
-            torch.tensor(expected["audio_codes"][0], dtype=torch.long),
+        inputs = feature_extractor(samples[0], sampling_rate=self.TARGET_SAMPLE_RATE, return_tensors="pt").to(
+            torch_device
         )
 
         with torch.no_grad():
-            decoded = model.decode(codes.unsqueeze(0))
+            audio_codes = model.encode(**inputs).audio_codes
+            audio_values = model.decode(audio_codes).audio_values
 
-        self._check_audio(decoded.audio_values[0].cpu().float(), expected["audio_values_slice"][0], 0)
+        torch.testing.assert_close(audio_codes[0].cpu(), torch.tensor(expected["audio_codes"][0], dtype=torch.long))
+        self._check_audio(audio_values[0].cpu(), expected["audio_values_slice"][0], 0)
 
     @slow
     def test_batch(self):
@@ -504,40 +497,26 @@ class Qwen3TTSTokenizerIntegrationTest(unittest.TestCase):
 
         reproducer: https://gist.github.com/ShahVandit/cab13f3b7232c52b4ff93cce592950c4#file-reproducer_qwen3_tts_multicodebook_tokenizer-py
         """
-        import numpy as np
-
         set_seed(42)
         expected = self._load_fixture("expected_results_batch.json")
 
-        model = Qwen3TTSTokenizerModel.from_pretrained(
-            self.checkpoint, dtype=torch.float32, device_map=torch_device
-        ).eval()
-
+        model = AutoModel.from_pretrained(self.checkpoint, dtype=torch.float32, device_map=torch_device)
+        feature_extractor = AutoFeatureExtractor.from_pretrained(self.checkpoint)
         samples = self._load_datasamples(2)
-        max_len = max(len(sample) for sample in samples)
-        input_values = (
-            torch.stack([torch.tensor(np.pad(sample, (0, max_len - len(sample)))) for sample in samples])
-            .unsqueeze(1)
-            .to(model.device)
+        inputs = feature_extractor(samples, sampling_rate=self.TARGET_SAMPLE_RATE, return_tensors="pt").to(
+            torch_device
         )
-        padding_mask = torch.stack(
-            [
-                torch.tensor(np.concatenate([np.ones(len(sample)), np.zeros(max_len - len(sample))]).astype(bool))
-                for sample in samples
-            ]
-        ).to(model.device)
 
         with torch.no_grad():
-            encoded = model.encode(input_values, padding_mask=padding_mask)
-        codes_list = [codes[mask.bool()] for codes, mask in zip(encoded.audio_codes, encoded.audio_codes_mask)]
+            encoded = model.encode(**inputs)
+            audio_values = model.decode(encoded.audio_codes).audio_values
 
-        for i, exp_codes in enumerate(expected["audio_codes"]):
+        for row, (expected_codes, expected_slice) in enumerate(
+            zip(expected["audio_codes"], expected["audio_values_slice"])
+        ):
+            num_frames = int(encoded.audio_codes_mask[row].sum())
             torch.testing.assert_close(
-                codes_list[i].cpu().long(),
-                torch.tensor(exp_codes, dtype=torch.long),
+                encoded.audio_codes[row, :num_frames].cpu(), torch.tensor(expected_codes, dtype=torch.long)
             )
-
-        for i, (codes, exp_slice) in enumerate(zip(codes_list, expected["audio_values_slice"])):
-            with torch.no_grad():
-                decoded = model.decode(codes.unsqueeze(0))
-            self._check_audio(decoded.audio_values[0].cpu().float(), exp_slice, i)
+            # the decoder is causal: the padded codes after the row's frames do not change its samples
+            self._check_audio(audio_values[row, : num_frames * model.config.frame_size].cpu(), expected_slice, row)
