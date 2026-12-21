@@ -268,10 +268,10 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
         with torch.no_grad():
             chunked = model.decode(audio_codes).audio_values
             unchunked = model.decoder(model.quantizer.decode(audio_codes.transpose(1, 2))).audio_values
-        hop_length = model.decoder.total_upsample
-        self.assertEqual(chunked.shape, (2, num_frames * hop_length))
+        frame_size = config.frame_size
+        self.assertEqual(chunked.shape, (2, num_frames * frame_size))
         # The decoder is causal: the first chunk sees exactly the frames of the unchunked pass.
-        torch.testing.assert_close(chunked[:, : 4 * hop_length], unchunked[:, : 4 * hop_length])
+        torch.testing.assert_close(chunked[:, : 4 * frame_size], unchunked[:, : 4 * frame_size])
 
     def test_semantic_quantizer_save_load_preserves_outputs(self):
         with tempfile.TemporaryDirectory() as directory:

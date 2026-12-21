@@ -193,6 +193,11 @@ class Qwen3TTSTokenizerDecoderConfig(Qwen3OmniMoeCode2WavConfig):
     codebook_size = AttributeError()
     num_quantizers = AttributeError()
 
+    @property
+    def frame_size(self) -> int:
+        """Number of audio samples per code frame."""
+        return math.prod(self.upsample_rates) * math.prod(self.upsampling_ratios)
+
 
 @auto_docstring(checkpoint="Qwen/Qwen3-TTS-Tokenizer-12Hz")
 @strict
@@ -270,6 +275,11 @@ class Qwen3TTSTokenizerConfig(PreTrainedConfig):
                 f"`num_quantizers` ({self.quantizer_config.num_quantizers}): the codec encodes and decodes with one "
                 "quantizer."
             )
+
+    @property
+    def frame_size(self) -> int:
+        """Number of audio samples per code frame."""
+        return self.decoder_config.frame_size
 
 
 class Qwen3TTSTokenizerCausalConvNet(Qwen3OmniMoeCausalConvNet):
@@ -512,7 +522,6 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
 
     def __init__(self, config: Qwen3TTSTokenizerDecoderConfig):
         super().__init__(config)
-        self.total_upsample = math.prod(config.upsample_rates) * math.prod(config.upsampling_ratios)
         self.stem = Qwen3TTSTokenizerDecoderStem(config)
         self.conv_layers = nn.ModuleList(
             [Qwen3TTSTokenizerDecoderLayer(config, idx) for idx in range(len(config.upsample_rates))]
@@ -611,7 +620,7 @@ class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTok
             end_index = min(start_index + chunk_size, latents.shape[-1])
             context_size = left_context_size if start_index - left_context_size > 0 else start_index
             wav_chunk = self.decoder(latents[..., start_index - context_size : end_index]).audio_values
-            wavs.append(wav_chunk[..., context_size * self.decoder.total_upsample :])
+            wavs.append(wav_chunk[..., context_size * self.config.frame_size :])
             start_index = end_index
         audio_values = torch.cat(wavs, dim=-1)
 

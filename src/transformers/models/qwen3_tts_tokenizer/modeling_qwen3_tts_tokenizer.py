@@ -1302,7 +1302,6 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
 
     def __init__(self, config: Qwen3TTSTokenizerDecoderConfig):
         super().__init__(config)
-        self.total_upsample = math.prod(config.upsample_rates) * math.prod(config.upsampling_ratios)
         self.stem = Qwen3TTSTokenizerDecoderStem(config)
         self.conv_layers = nn.ModuleList(
             [Qwen3TTSTokenizerDecoderLayer(config, idx) for idx in range(len(config.upsample_rates))]
@@ -1826,7 +1825,7 @@ class Qwen3TTSTokenizerModel(Qwen3TTSTokenizerPreTrainedModel, PreTrainedAudioTo
             end_index = min(start_index + chunk_size, latents.shape[-1])
             context_size = left_context_size if start_index - left_context_size > 0 else start_index
             wav_chunk = self.decoder(latents[..., start_index - context_size : end_index]).audio_values
-            wavs.append(wav_chunk[..., context_size * self.decoder.total_upsample :])
+            wavs.append(wav_chunk[..., context_size * self.config.frame_size :])
             start_index = end_index
         audio_values = torch.cat(wavs, dim=-1)
 

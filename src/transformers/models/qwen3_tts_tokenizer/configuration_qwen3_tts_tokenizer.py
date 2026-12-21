@@ -228,6 +228,11 @@ class Qwen3TTSTokenizerDecoderConfig(PreTrainedConfig):
         """
         return ["sliding_attention"] * self.num_hidden_layers
 
+    @property
+    def frame_size(self) -> int:
+        """Number of audio samples per code frame."""
+        return math.prod(self.upsample_rates) * math.prod(self.upsampling_ratios)
+
 
 @auto_docstring(checkpoint="Qwen/Qwen3-TTS-Tokenizer-12Hz")
 @strict
@@ -305,6 +310,11 @@ class Qwen3TTSTokenizerConfig(PreTrainedConfig):
                 f"`num_quantizers` ({self.quantizer_config.num_quantizers}): the codec encodes and decodes with one "
                 "quantizer."
             )
+
+    @property
+    def frame_size(self) -> int:
+        """Number of audio samples per code frame."""
+        return self.decoder_config.frame_size
 
 
 __all__ = [
