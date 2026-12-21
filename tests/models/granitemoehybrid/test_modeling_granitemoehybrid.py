@@ -44,6 +44,7 @@ from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -79,7 +80,7 @@ class GraniteMoeHybridModelTest(
     PipelineTesterMixin,
     TensorParallelTesterMixin,
     ExpertParallelTesterMixin,
-    unittest.TestCase,
+    UnittestCompatMixin,
 ):
     model_tester_class = GraniteMoeHybridModelTester
     all_model_classes = (

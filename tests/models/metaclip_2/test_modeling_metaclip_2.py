@@ -39,6 +39,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin, is_flaky
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -187,7 +188,7 @@ class MetaClip2ModelTesterMixin(ModelTesterMixin):
 
 
 @require_torch
-class MetaClip2VisionModelTest(MetaClip2ModelTesterMixin, unittest.TestCase):
+class MetaClip2VisionModelTest(MetaClip2ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as MetaClip2 does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -370,7 +371,7 @@ class MetaClip2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MetaClip2TextModelTest(MetaClip2ModelTesterMixin, unittest.TestCase):
+class MetaClip2TextModelTest(MetaClip2ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = MetaClip2TextModelTester
 
     all_model_classes = (MetaClip2TextModel, MetaClip2TextModelWithProjection) if is_torch_available() else ()
@@ -505,7 +506,7 @@ class MetaClip2ModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MetaClip2ModelTest(MetaClip2ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MetaClip2ModelTest(MetaClip2ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = MetaClip2ModelTester
 
     all_model_classes = (MetaClip2Model,) if is_torch_available() else ()
@@ -633,7 +634,7 @@ class MetaClip2ForImageClassificationModelTester(MetaClip2ModelTester):
 
 
 @require_torch
-class MetaClip2ForImageClassificationModelTest(MetaClip2ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class MetaClip2ForImageClassificationModelTest(MetaClip2ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = MetaClip2ForImageClassificationModelTester
 
     all_model_classes = (MetaClip2ForImageClassification,) if is_torch_available() else ()
