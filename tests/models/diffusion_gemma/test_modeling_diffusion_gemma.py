@@ -38,6 +38,7 @@ from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -189,7 +190,7 @@ class DiffusionGemmaVisionText2TextModelTester(ModelTesterConfigMixin):
 
 @require_torch
 class DiffusionGemmaVisionText2TextModelTest(
-    ModelTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, UnittestCompatMixin
 ):
     model_tester_class = DiffusionGemmaVisionText2TextModelTester
 
