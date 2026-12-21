@@ -173,7 +173,7 @@ def create_config_from_checkpoint(
         "layer_types",
         "attention_dropout",
     }
-    keys_to_keep_top_level = {"num_code_groups", "text_hidden_size", "codec_eos_token_id", "text_vocab_size"}
+    keys_to_keep_top_level = {"num_code_groups", "text_hidden_size", "text_vocab_size"}
     prompt_settings = {
         "num_code_groups": talker_dict["num_code_groups"],
         "language_ids": talker_dict.get("codec_language_id") or {},
@@ -351,13 +351,12 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
         else GenerationConfig()
     )
     vocab_size = config.text_config.vocab_size
+    codec_eos_token_id = prompt_settings["codec_eos_token_id"]
     generation_config.update(
-        eos_token_id=config.codec_eos_token_id,
-        pad_token_id=config.codec_eos_token_id,
+        eos_token_id=codec_eos_token_id,
+        pad_token_id=codec_eos_token_id,
         min_new_tokens=2,
-        suppress_tokens=[
-            token for token in range(vocab_size - 1024, vocab_size) if token != config.codec_eos_token_id
-        ],
+        suppress_tokens=[token for token in range(vocab_size - 1024, vocab_size) if token != codec_eos_token_id],
         return_dict_in_generate=True,
     )
     model.generation_config = generation_config
