@@ -57,6 +57,8 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("beit", "BeitConfig"),
         ("bert", "BertConfig"),
         ("bert-generation", "BertGenerationConfig"),
+        ("bienenelfe1", "Bienenelfe1Config"),
+        ("bienenelfe1_1", "Bienenelfe1_1Config"),
         ("big_bird", "BigBirdConfig"),
         ("bigbird_pegasus", "BigBirdPegasusConfig"),
         ("biogpt", "BioGptConfig"),
@@ -526,6 +528,9 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("nemotron_asr_streaming_encoder", "NemotronAsrStreamingEncoderConfig"),
         ("nemotron_h", "NemotronHConfig"),
         ("nemotron_h_omni", "NemotronH_Omni_Reasoning_V3_Config"),
+        ("nemotron_parse", "NemotronParseConfig"),
+        ("nemotron_parse_text", "NemotronParseTextConfig"),
+        ("nemotron_parse_vision", "NemotronParseVisionConfig"),
         ("neomme", "NeoMMEConfig"),
         ("neucodec", "NeuCodecConfig"),
         ("nllb-moe", "NllbMoeConfig"),
@@ -578,6 +583,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("persimmon", "PersimmonConfig"),
         ("phi", "PhiConfig"),
         ("phi3", "Phi3Config"),
+        ("phi3_v", "Phi3VConfig"),
         ("phi4_multimodal", "Phi4MultimodalConfig"),
         ("phi4_multimodal_audio", "Phi4MultimodalAudioConfig"),
         ("phi4_multimodal_vision", "Phi4MultimodalVisionConfig"),
@@ -859,10 +865,20 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("yolos", "YolosConfig"),
         ("yoso", "YosoConfig"),
         ("youtu", "YoutuConfig"),
+        ("yue2_acoustic_tokenizer_decoder", "YuE2AcousticTokenizerDecoderConfig"),
+        ("yue2_acoustic_tokenizer_encoder", "YuE2AcousticTokenizerEncoderConfig"),
+        ("yue2_vae", "YuE2AcousticTokenizerConfig"),
+        ("zac", "ZacConfig"),
+        ("zac_decoder", "ZacDecoderConfig"),
+        ("zac_encoder", "ZacEncoderConfig"),
         ("zamba", "ZambaConfig"),
         ("zamba2", "Zamba2Config"),
         ("zaya", "ZayaConfig"),
         ("zoedepth", "ZoeDepthConfig"),
+        ("zonos3_mini", "Zonos3MiniConfig"),
+        ("zonos3_mini_speaker_encoder", "Zonos3MiniSpeakerEncoderConfig"),
+        ("zonos3_small", "Zonos3SmallConfig"),
+        ("zonos3_small_audio_encoder", "Zonos3SmallAudioEncoderConfig"),
     ]
 )
 
@@ -1059,6 +1075,8 @@ SPECIAL_MODEL_TYPE_TO_MODULE_NAME = OrderedDict(
         ("nemotron3_5_transcribe_word_timestamp", "nemotron3_5_transcribe"),
         ("nemotron3_diarization_audio", "nemotron3_diarization"),
         ("nemotron_asr_streaming_encoder", "nemotron_asr_streaming"),
+        ("nemotron_parse_text", "nemotron_parse"),
+        ("nemotron_parse_vision", "nemotron_parse"),
         ("nllb-moe", "nllb_moe"),
         ("omdet-turbo", "omdet_turbo"),
         ("omniasr_audio", "omniasr"),
@@ -1190,6 +1208,13 @@ SPECIAL_MODEL_TYPE_TO_MODULE_NAME = OrderedDict(
         ("xclip_vision_model", "x_clip"),
         ("xlm-roberta", "xlm_roberta"),
         ("xlm-roberta-xl", "xlm_roberta_xl"),
+        ("yue2_acoustic_tokenizer_decoder", "yue2_acoustic_tokenizer"),
+        ("yue2_acoustic_tokenizer_encoder", "yue2_acoustic_tokenizer"),
+        ("yue2_vae", "yue2_acoustic_tokenizer"),
+        ("zac_decoder", "zac"),
+        ("zac_encoder", "zac"),
+        ("zonos3_mini_speaker_encoder", "zonos3_mini"),
+        ("zonos3_small_audio_encoder", "zonos3_small"),
     ]
 )
 
@@ -1273,6 +1298,8 @@ FEATURE_EXTRACTOR_MAPPING_NAMES = OrderedDict(
         ("wavtokenizer", "WavTokenizerFeatureExtractor"),
         ("whisper", "WhisperFeatureExtractor"),
         ("xcodec2", "Xcodec2FeatureExtractor"),
+        ("zac", "ZacFeatureExtractor"),
+        ("zonos3_mini", "Zonos3MiniFeatureExtractor"),
     ]
 )
 
@@ -1380,6 +1407,7 @@ PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("nemotron3_diarization", "Nemotron3DiarizationProcessor"),
         ("nemotron_asr_streaming", "NemotronAsrStreamingProcessor"),
         ("nemotron_h_omni", "NemotronH_Omni_Reasoning_V3Processor"),
+        ("nemotron_parse", "NemotronParseProcessor"),
         ("neomme", "NeoMMEProcessor"),
         ("nougat", "NougatProcessor"),
         ("omdet-turbo", "OmDetTurboProcessor"),
@@ -1396,6 +1424,7 @@ PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("pe_audio_video", "PeAudioVideoProcessor"),
         ("pe_video", "PeVideoProcessor"),
         ("perception_lm", "PerceptionLMProcessor"),
+        ("phi3_v", "Phi3VProcessor"),
         ("phi4_multimodal", "Phi4MultimodalProcessor"),
         ("pi0", "PI0Processor"),
         ("pi05", "PI05Processor"),
@@ -1446,6 +1475,8 @@ PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("wav2vec2", "Wav2Vec2Processor"),
         ("wav2vec2-bert", "Wav2Vec2BertProcessor"),
         ("whisper", "WhisperProcessor"),
+        ("zonos3_mini", "Zonos3MiniProcessor"),
+        ("zonos3_small", "Zonos3SmallProcessor"),
     ]
 )
 
@@ -1530,6 +1561,7 @@ IMAGE_PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("molmo2", {"torchvision": "Molmo2ImageProcessor"}),
         ("muse_glimmer", {"torchvision": "MuseGlimmerImageProcessor"}),
         ("nemotron_h_omni", {"torchvision": "NemotronH_Omni_Reasoning_V3ImageProcessor"}),
+        ("nemotron_parse", {"torchvision": "NemotronParseImageProcessor"}),
         ("neomme", {"torchvision": "NeoMMEImageProcessor"}),
         ("nougat", {"pil": "NougatImageProcessorPil", "torchvision": "NougatImageProcessor"}),
         ("oneformer", {"pil": "OneFormerImageProcessorPil", "torchvision": "OneFormerImageProcessor"}),
@@ -1540,6 +1572,7 @@ IMAGE_PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("paddleocr_vl", {"pil": "PaddleOCRVLImageProcessorPil", "torchvision": "PaddleOCRVLImageProcessor"}),
         ("perceiver", {"pil": "PerceiverImageProcessorPil", "torchvision": "PerceiverImageProcessor"}),
         ("perception_lm", {"torchvision": "PerceptionLMImageProcessor"}),
+        ("phi3_v", {"torchvision": "Phi3VImageProcessor"}),
         ("phi4_multimodal", {"torchvision": "Phi4MultimodalImageProcessor"}),
         ("pi0", {"torchvision": "PI0ImageProcessor"}),
         ("pix2struct", {"pil": "Pix2StructImageProcessorPil", "torchvision": "Pix2StructImageProcessor"}),

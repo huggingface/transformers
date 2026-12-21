@@ -22,7 +22,7 @@ from huggingface_hub.dataclasses import strict
 from torchvision.transforms.v2 import functional as tvF
 
 from ... import initialization as init
-from ...activations import ACT2FN
+from ...activations import ACT2CLS, ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_backends import TorchvisionBackend
@@ -39,7 +39,7 @@ from ...masking_utils import (
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
-from ...processing_utils import ImagesKwargs, ProcessorMixin, Unpack
+from ...processing_utils import ImagesKwargs, MultiModalData, ProcessorMixin, Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
@@ -62,12 +62,14 @@ from ..inkling.modeling_inkling import (
 )
 from ..llama.modeling_llama import repeat_kv
 from ..llava.modeling_llava import LlavaMultiModalProjector
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mamba.modeling_mamba import (
+    apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
+)
 from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ..qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
-from ..qwen3_next.modeling_qwen3_next import (
-    apply_mask_to_padding_states,
-)
 from ..sam3.modeling_sam3 import Sam3ViTRotaryEmbedding
 from ..step3p7.configuration_step3p7 import Step3p7VisionConfig
 from ..step3p7.modeling_step3p7 import Step3p7VisionEncoderLayer
@@ -262,13 +264,17 @@ class Inkling2RMSNorm(Olmo2RMSNorm):
 
 
 class Inkling2UnweightedRMSNorm(DeepseekV4UnweightedRMSNorm):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.float()
-        hidden_states = hidden_states * torch.rsqrt(
-            hidden_states.square().mean(-1, keepdim=True) + self.variance_epsilon
-        )
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
         return hidden_states.to(input_dtype)
+
+    def extra_repr(self):
+        return f"eps={self.variance_epsilon}"
 
 
 class Inkling2L2Clip(nn.Module):
@@ -846,38 +852,17 @@ class Inkling2FullAttention(InklingAttention):
         return attn_output, attn_weights
 
 
-class Inkling2Softcap(nn.Module):
-    def __init__(self, softcap: float):
-        super().__init__()
-        self.softcap = softcap
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(hidden_states / self.softcap) * self.softcap
-
-
-class Inkling2SoftcappedSwiGLU(nn.Module):
-    """SwiGLU where the sigmoid sees the raw gate and the softcaps only bound the linear gate factor and `up`."""
-
-    def __init__(self, config: Inkling2TextConfig):
-        super().__init__()
-        self.gate_softcap = Inkling2Softcap(config.mlp_gate_softcap)
-        self.up_softcap = Inkling2Softcap(config.mlp_up_softcap)
-
-    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        input_dtype = gate.dtype
-        gate, up = gate.float(), up.float()
-        return (self.gate_softcap(gate) * torch.sigmoid(gate) * self.up_softcap(up)).to(input_dtype)
-
-
 @use_experts_implementation
 class Inkling2Experts(InklingExperts):
     def __init__(self, config: Inkling2TextConfig):
         super().__init__(config)
-        self.act_fn = Inkling2SoftcappedSwiGLU(config)
+        self.act_fn = ACT2CLS["situ"](beta=config.mlp_gate_softcap)
+        self.up_softcap = ACT2CLS["softcap"](beta=config.mlp_up_softcap)
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
-        gate, up = gate_up.chunk(2, dim=-1)
-        return self.act_fn(gate, up)
+        # SiTU-GLU in FP32
+        gate, up = gate_up.float().chunk(2, dim=-1)
+        return (self.act_fn(gate) * self.up_softcap(up)).to(gate_up.dtype)
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
@@ -1148,7 +1133,7 @@ class Inkling2VisionEmbeddings(nn.Module):
     ) -> torch.Tensor:
         merge, patch = self.merge_size, self.patch_size
         patches = pixel_values.reshape(-1, merge, patch, merge, patch, pixel_values.shape[-1]).transpose(2, 3)
-        patch_embeddings = self.patch_embedding(patches.reshape(-1, self.patch_embedding.in_features))
+        patch_embeddings = self.patch_embedding(patches.reshape(-1, patch * patch * pixel_values.shape[-1]))
 
         interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
             patch_grid_thw,
@@ -1314,7 +1299,7 @@ class Inkling2ForCausalLM(InklingForCausalLM):
     def __init__(self, config: Inkling2TextConfig):
         super().__init__(config)
         self.lm_head = nn.Linear(config.hidden_size, config.unpadded_vocab_size, bias=False)
-        self.logit_softcap = Inkling2Softcap(config.final_logit_softcapping)
+        self.logit_softcap = ACT2CLS["softcap"](beta=config.final_logit_softcapping)
 
     @can_return_tuple
     @auto_docstring
@@ -1582,7 +1567,7 @@ class Inkling2ForConditionalGeneration(InklingForConditionalGeneration):
     def __init__(self, config: Inkling2Config):
         super().__init__(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.unpadded_vocab_size, bias=False)
-        self.logit_softcap = Inkling2Softcap(config.text_config.final_logit_softcapping)
+        self.logit_softcap = ACT2CLS["softcap"](beta=config.text_config.final_logit_softcapping)
 
     @auto_docstring
     def get_image_features(
@@ -1766,6 +1751,31 @@ class Inkling2Processor(ProcessorMixin):
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
         return self.image_token * int(image_inputs["image_grid_thw"][image_idx].prod())
+
+    def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+        """
+        Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
+
+        Args:
+            image_sizes (`list[list[int]]`, *optional*):
+                The input sizes formatted as (height, width) per each image.
+
+        Returns:
+            `MultiModalData`: A `MultiModalData` object holding number of tokens per each of the provided
+            input modalities, along with other useful data.
+        """
+        vision_data = {}
+        if image_sizes is not None:
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["images_kwargs"]
+            )
+            size = images_kwargs["size"]
+            # Images are padded to whole tiles of `size`, not resized: one tile, one patch row, one image token
+            num_image_tokens = [
+                math.ceil(height / size["height"]) * math.ceil(width / size["width"]) for height, width in image_sizes
+            ]
+            vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_tokens})
+        return MultiModalData(**vision_data)
 
 
 __all__ = [

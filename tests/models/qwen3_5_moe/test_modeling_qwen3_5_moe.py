@@ -30,6 +30,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -72,7 +73,7 @@ class Qwen3_5MoeTextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Qwen3_5MoeTextModelTest(CausalLMModelTest, unittest.TestCase):
+class Qwen3_5MoeTextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3_5MoeTextModelTester
     config_class = Qwen3_5MoeTextConfig
 
@@ -281,7 +282,7 @@ class Qwen3_5MoeVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Qwen3_5MoeModelTest(VLMModelTest, unittest.TestCase):
+class Qwen3_5MoeModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3_5MoeVisionText2TextModelTester
 
     @parameterized.expand([("from_pretrained",), ("from_config",)])

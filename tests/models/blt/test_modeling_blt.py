@@ -36,6 +36,7 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     _test_eager_matches_sdpa_inference,
 )
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -145,7 +146,7 @@ class BltModelTester(CausalLMModelTester):
 
 
 @require_torch
-class BltModelTest(CausalLMModelTest, unittest.TestCase):
+class BltModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = BltModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`
@@ -155,8 +156,8 @@ class BltModelTest(CausalLMModelTest, unittest.TestCase):
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = BltForCausalLM if is_torch_available() else None
 
-    @pytest.mark.generate
     @parameterized.expand([("greedy", 1), ("beam search", 2)])
+    @pytest.mark.generate
     @unittest.skip(
         "Blt requires real token IDs for its hash-based embedding computation, making inputs_embeds generation incompatible with identical outputs"
     )

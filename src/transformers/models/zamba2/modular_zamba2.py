@@ -31,7 +31,7 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..bamba.modeling_bamba import BambaMixer
-from ..llama.modeling_llama import LlamaRotaryEmbedding, apply_rotary_pos_emb
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding, apply_rotary_pos_emb
 from ..mamba2.modeling_mamba2 import Mamba2RMSNormGated
 from ..zamba.modeling_zamba import (
     ZambaAttention,
@@ -41,7 +41,6 @@ from ..zamba.modeling_zamba import (
     ZambaHybridLayer,
     ZambaMambaDecoderLayer,
     ZambaModel,
-    ZambaRMSNorm,
     eager_attention_forward,
 )
 from .configuration_zamba2 import Zamba2Config
@@ -54,7 +53,7 @@ class Zamba2RMSNormGated(Mamba2RMSNormGated):
     pass
 
 
-class Zamba2RMSNorm(ZambaRMSNorm):
+class Zamba2RMSNorm(LlamaRMSNorm):
     pass
 
 

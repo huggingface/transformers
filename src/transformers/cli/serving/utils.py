@@ -16,14 +16,18 @@ Shared types, constants, and utilities for the serving layer.
 """
 
 import asyncio
+import collections
+import contextvars
 import copy
 import enum
 import gc
 import itertools
 import json
+import math
 import multiprocessing
 import os
 import queue
+import secrets
 import signal
 import threading
 import time
@@ -45,7 +49,7 @@ from transformers.utils.import_utils import is_serve_available
 
 if is_serve_available():
     from starlette.datastructures import Headers, MutableHeaders
-    from starlette.responses import StreamingResponse
+    from starlette.responses import JSONResponse, StreamingResponse
 
 
 if TYPE_CHECKING:
@@ -225,8 +229,8 @@ X_REQUEST_ID = "x-request-id"
 
 class RequestIdMiddleware:
     """
-    Gets or sets the request ID in the header. A plain ASGI middleware: `@app.middleware("http")` would pass every
-    chunk of a streamed response through an extra task.
+    Gets or sets the request ID in the header, and records the request's endpoint (see `request_endpoint`). A plain
+    ASGI middleware: `@app.middleware("http")` would pass every chunk of a streamed response through an extra task.
     """
 
     def __init__(self, app):
@@ -237,6 +241,7 @@ class RequestIdMiddleware:
             return await self.app(scope, receive, send)
         request_id = Headers(scope=scope).get(X_REQUEST_ID) or str(uuid.uuid4())
         scope.setdefault("state", {})["request_id"] = request_id
+        request_endpoint.set(scope["path"])
 
         async def send_with_request_id(message) -> None:
             if message["type"] == "http.response.start":
@@ -244,6 +249,26 @@ class RequestIdMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_request_id)
+
+
+class ApiKeyMiddleware:
+    """
+    Answers 401 to a request that doesn't send `Authorization: Bearer <api_key>`, except `/health` and CORS preflights.
+    A plain ASGI middleware, like `RequestIdMiddleware`.
+    """
+
+    def __init__(self, app, api_key: str):
+        self.app = app
+        self.api_key = api_key.encode()
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope["method"] == "OPTIONS" or scope["path"] == "/health":
+            return await self.app(scope, receive, send)
+        scheme, _, key = Headers(scope=scope).get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not secrets.compare_digest(key.encode(), self.api_key):
+            response = JSONResponse({"error": "Invalid or missing API key."}, status_code=401)
+            return await response(scope, receive, send)
+        await self.app(scope, receive, send)
 
 
 class CancelOnDisconnect:
@@ -303,6 +328,90 @@ if is_serve_available():
             await self.stream_response(send)
             if self.background is not None:
                 await self.background()
+
+
+# Usage data
+# The path of the request being handled, e.g. "/v1/chat/completions": what `ModelUsage` counts the requests by
+request_endpoint: contextvars.ContextVar[str] = contextvars.ContextVar("request_endpoint", default="other")
+
+
+class ModelUsage:
+    """Reports a model from its process, for as long as it runs: the "model" event once it is ready (its architecture
+    and how it runs, never its id, its path or a custom model's name), then a "heartbeat" event every 10 minutes, with
+    the number of requests the model received from each endpoint in that interval (see `count_request`) and the
+    interval's length. There is no event when the process stops, however it stops: the time between the first and
+    the last event is how long the model was served. `attention` is the attention implementation the server was asked
+    for, if any.
+    """
+
+    def __init__(self, attention: str | None):
+        self.attention = attention
+        self.requests = collections.Counter()
+
+    def count_request(self, endpoint: str) -> None:
+        """Counts a request under its endpoint's name: "/v1/chat/completions" as `chat_completions`."""
+        self.requests[endpoint.removeprefix("/v1/").replace("/", "_")] += 1
+
+    def send(self, event: str, **data) -> None:
+        """Sends anonymous usage data to the Hub, from a background thread, unless `HF_HUB_DISABLE_TELEMETRY=1`
+        or offline mode. `http_user_agent` adds the transformers, Python and torch versions."""
+        from huggingface_hub.utils import send_telemetry
+
+        from transformers import __version__
+        from transformers.utils.hub import http_user_agent
+
+        try:
+            send_telemetry(
+                f"transformers/serve/{event}",
+                library_name="transformers",
+                library_version=__version__,
+                user_agent=http_user_agent({key: value for key, value in data.items() if value is not None}),
+            )
+        except Exception as error:  # one event lost must not end the reporting: the next ones are still sent
+            logger.debug(f"Could not send the usage data of the {event} event: {error}")
+
+    def describe(self, model: "PreTrainedModel") -> dict:
+        """How the model runs: its dtype, its quantization and its devices."""
+        import torch
+
+        # The device's backend, e.g. `torch.cuda`: not all count their devices, and only some name them
+        backend = getattr(torch, model.device.type, None)
+        device_count = getattr(backend, "device_count", None)
+        get_device_name = getattr(backend, "get_device_name", None)
+        quantizer = getattr(model, "hf_quantizer", None)
+        quantization = None if quantizer is None else quantizer.quantization_config.quant_method
+        return {
+            "dtype": str(model.dtype).removeprefix("torch."),
+            "quantization": getattr(quantization, "value", quantization),
+            "device_type": model.device.type,
+            "device_count": None if device_count is None else device_count(),
+            "device_name": None if get_device_name is None else get_device_name(0),
+        }
+
+    def report(self, model: "PreTrainedModel", continuous_batching: bool, api_servers: int) -> None:
+        # Only the library's own classes: a custom model's name can say whose it is
+        is_library_model = type(model).__module__.startswith("transformers.")
+        model_architecture = type(model).__name__ if is_library_model else "other"
+        try:
+            description = self.describe(model)
+        except Exception as error:  # e.g. a backend that can't name its device: the model is reported without these
+            logger.debug(f"Could not describe the model for the usage data: {error}")
+            description = {}
+        self.send(
+            "model",
+            model_architecture=model_architecture,
+            attention=self.attention,
+            continuous_batching=continuous_batching,
+            api_servers=api_servers,
+            **description,
+        )
+        interval_seconds = 600
+        while True:
+            time.sleep(interval_seconds)
+            requests, self.requests = self.requests, collections.Counter()
+            self.send(
+                "heartbeat", model_architecture=model_architecture, interval_seconds=interval_seconds, **requests
+            )
 
 
 # Errors
@@ -932,7 +1041,7 @@ class CBGenerateRunner(GenerateRunner):
     A `GenerateRunner` that generates text with continuous batching: each request joins the running batch as it
     arrives, and leaves it once it ends. The batching manager starts with the runner, with the model's generation
     config. Each request has its own ``max_new_tokens`` and end of sequence tokens, and its own temperature, top-k and
-    top-p when the model's config sets them. The other settings are the model's.
+    top-p. The other settings are the model's.
     """
 
     def __init__(
@@ -977,10 +1086,15 @@ class CBGenerateRunner(GenerateRunner):
 
     def _build_continuous_batching_kwargs(self, generation_kwargs: dict) -> dict:
         """What the batching manager takes from a request's `generation_kwargs`."""
-        if generation_kwargs["do_sample"] and generation_kwargs["temperature"] != 0:
-            sampling = {name: generation_kwargs[name] for name in ("temperature", "top_k", "top_p")}
+        if generation_kwargs["do_sample"]:
+            # Every request sends the three: without a top-k or a top-p, what `generate` samples with
+            sampling = {
+                "temperature": generation_kwargs["temperature"],
+                "top_k": 50 if generation_kwargs["top_k"] is None else generation_kwargs["top_k"],
+                "top_p": 1.0 if generation_kwargs["top_p"] is None else generation_kwargs["top_p"],
+            }
         else:
-            sampling = {"top_k": 1}
+            sampling = {"temperature": 1.0, "top_k": 1, "top_p": 1.0}  # greedy: only the most likely token is left
         # Only the sampling settings the manager can set per request (those of the model's config), with its types
         supported = self.manager.logit_processor.supported_keys
         ignored = [name for name, value in sampling.items() if name not in supported and value is not None]
@@ -1013,6 +1127,21 @@ class CBGenerateRunner(GenerateRunner):
         self.send_results([], [], [(request_id, error)])
         return True
 
+    def _sampling_generation_config(self, model: "PreTrainedModel") -> "GenerationConfig":
+        """The model's generation config, set to sample with a temperature, a top-k and a top-p: the batching manager
+        only samples, and only lets a request set the three, if the config it starts with has them. The values here
+        are never used, as every request sends its own (see `_build_continuous_batching_kwargs`), but the manager
+        skips the ones that change nothing (a temperature of 1, a top-k of 0, a top-p of 1).
+
+        TODO: remove once the batching manager has the three for every request, whatever its generation config.
+        """
+        generation_config = copy.deepcopy(model.generation_config)
+        generation_config.do_sample = True
+        generation_config.temperature = 0.5
+        generation_config.top_k = 50
+        generation_config.top_p = 0.5
+        return generation_config
+
     def _start_continuous_batching(
         self, model: "PreTrainedModel", cb_config: "ContinuousBatchingConfig | None", context_length: int | None
     ) -> "ContinuousBatchingManager":
@@ -1024,7 +1153,11 @@ class CBGenerateRunner(GenerateRunner):
             cb_config = ContinuousBatchingConfig()
         cb_config.per_request_processors = True  # each request sets its own temperature, top-k and top-p
         hints = WorkloadHints(max_prompt_length=context_length) if context_length else None
-        manager = model.init_continuous_batching(continuous_batching_config=cb_config, workload_hints=hints)
+        manager = model.init_continuous_batching(
+            generation_config=self._sampling_generation_config(model),
+            continuous_batching_config=cb_config,
+            workload_hints=hints,
+        )
         manager.warmup()
         manager.start()
 
@@ -1322,7 +1455,7 @@ class BaseHandler:
         What the request generates with, on top of `model_generation_config` (see `GenerateRunner.generate`). It
         always has ``max_new_tokens`` (at least 1024), ``eos_token_id``, ``do_sample``, ``temperature``, ``top_k`` and
         ``top_p``. Here, the params all the endpoints take (temperature, top_p, seed, and `generation_config`, a JSON
-        of generation settings).
+        of generation settings). It samples unless the temperature is 0.
 
         Subclasses call ``super()._build_generation_kwargs(...)`` then add theirs (``max_tokens``, ``stop``, etc.).
         """
@@ -1339,10 +1472,18 @@ class BaseHandler:
                 raise HTTPException(status_code=422, detail="`trust_remote_code` can't be set by a request.")
             generation_kwargs.update(requested)
 
-        if body.get("temperature") is not None:
-            generation_kwargs["temperature"] = float(body["temperature"])
-            if generation_kwargs["temperature"] == 0.0:
-                generation_kwargs["do_sample"] = False
+        # Which temperature: the request's, else the model's generation config's, else 1.0
+        temperature = body.get("temperature")
+        if temperature is None:
+            temperature = generation_kwargs["temperature"]
+        if temperature is None:
+            temperature = 1.0
+        temperature = float(temperature)
+        if not math.isfinite(temperature) or temperature < 0:
+            raise HTTPException(status_code=422, detail="`temperature` must be a finite number, 0 or more.")
+        generation_kwargs["temperature"] = temperature
+        # Sample unless the temperature is 0. `generate` ignores the temperature when `do_sample` is off.
+        generation_kwargs["do_sample"] = temperature > 0
         if body.get("top_p") is not None:
             generation_kwargs["top_p"] = float(body["top_p"])
         if body.get("seed") is not None:
@@ -1413,6 +1554,9 @@ class BaseHandler:
 
         for message in messages:
             parsed = {"role": message["role"], "content": []}
+            for field in _REASONING_FIELDS:
+                if message.get(field) is not None:
+                    parsed[field] = message[field]
 
             # Parse function.arguments back to a dict — chat templates iterate it as a mapping.
             if message.get("tool_calls"):

@@ -32,6 +32,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -120,7 +121,7 @@ class Pix2StructVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Pix2StructVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class Pix2StructVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as Pix2Struct does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -281,7 +282,7 @@ class Pix2StructTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Pix2StructTextModelTest(ModelTesterMixin, unittest.TestCase):
+class Pix2StructTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Pix2StructTextModelTester
     all_model_classes = (Pix2StructTextModel,) if is_torch_available() else ()
 
@@ -398,7 +399,7 @@ class Pix2StructModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Pix2StructModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Pix2StructModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (Pix2StructForConditionalGeneration,) if is_torch_available() else ()
     pipeline_model_mapping = {"image-text-to-text": Pix2StructForConditionalGeneration} if is_torch_available() else {}
 

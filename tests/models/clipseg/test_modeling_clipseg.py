@@ -35,6 +35,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -120,7 +121,7 @@ class CLIPSegVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CLIPSegVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class CLIPSegVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as CLIPSeg does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -268,7 +269,7 @@ class CLIPSegTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CLIPSegTextModelTest(ModelTesterMixin, unittest.TestCase):
+class CLIPSegTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = CLIPSegTextModelTester
 
     all_model_classes = (CLIPSegTextModel,) if is_torch_available() else ()
@@ -402,7 +403,7 @@ class CLIPSegModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CLIPSegModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class CLIPSegModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = CLIPSegModelTester
 
     all_model_classes = (CLIPSegModel, CLIPSegForImageSegmentation) if is_torch_available() else ()

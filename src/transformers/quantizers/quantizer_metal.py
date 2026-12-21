@@ -13,7 +13,7 @@
 # limitations under the License.
 from typing import TYPE_CHECKING, Any
 
-from ..utils import is_kernels_available, is_torch_available, logging
+from ..utils import is_torch_available, logging
 from .base import HfQuantizer
 from .quantizers_utils import get_module_from_name
 
@@ -54,9 +54,6 @@ class MetalHfQuantizer(HfQuantizer):
                 return
             else:
                 raise RuntimeError("Metal quantization requires an Apple Silicon GPU (MPS). No MPS device found.")
-
-        if not is_kernels_available():
-            raise ImportError("Metal quantization requires kernels: `pip install kernels`")
 
         device_map = kwargs.get("device_map")
         if device_map is None:
@@ -99,6 +96,25 @@ class MetalHfQuantizer(HfQuantizer):
             quantization_config=self.quantization_config,
             pre_quantized=self.pre_quantized,
         )
+
+    def update_attn_implementation(self, config):
+        """Remember whether an attention was asked for. The default itself is set once the weights are loaded."""
+        self.attn_requested = config._is_attn_implementation_set()
+        return config
+
+    def _process_model_after_weight_loading(self, model: "PreTrainedModel", **kwargs):
+        """Attention goes to MLX's attention kernels unless the caller chose one."""
+        if self.quantization_config.dequantize:
+            return model
+        if not getattr(self, "attn_requested", False):
+            try:
+                model.set_attn_implementation("kernels-community/metal-flash-sdpa")
+            except Exception as error:
+                logger.warning(
+                    f"Could not use the `kernels-community/metal-flash-sdpa` attention kernel ({error}); keeping "
+                    f"`{model.config._attn_implementation}`. Pass `attn_implementation=` to choose one explicitly."
+                )
+        return model
 
     def is_serializable(self):
         return True

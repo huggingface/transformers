@@ -27,6 +27,7 @@ from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -336,7 +337,7 @@ class UniSpeechSatModelTester:
 
 
 @require_torch
-class UniSpeechSatModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class UniSpeechSatModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             UniSpeechSatForCTC,
@@ -525,7 +526,7 @@ class UniSpeechSatModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
 
 
 @require_torch
-class UniSpeechSatRobustModelTest(ModelTesterMixin, unittest.TestCase):
+class UniSpeechSatRobustModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (UniSpeechSatForCTC, UniSpeechSatForPreTraining, UniSpeechSatModel, UniSpeechSatForSequenceClassification)
         if is_torch_available()

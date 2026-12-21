@@ -34,6 +34,7 @@ from ...generation.test_utils import GenerationTesterMixin, assert_similar_gener
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -571,7 +572,7 @@ class T5GemmaModelTester:
 
 
 @require_torch
-class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             T5GemmaModel,
@@ -994,10 +995,6 @@ class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
                     list(self_attentions[0].shape[-3:]),
                     [self.model_tester.num_attention_heads, encoder_seq_length, encoder_key_length],
                 )
-
-    @unittest.skip("Mismatch issue doesn't exist in T5Gemma.")
-    def test_load_with_mismatched_shapes(self):
-        pass
 
     # Based on tests.generation.test_utils.GenerationTesterMixin.test_generate_continue_from_cache
     # Updated decoder_attention_mask to consider the appended bos token
@@ -1479,7 +1476,7 @@ class T5GemmaEncoderOnlyModelTester:
 
 
 @require_torch
-class T5GemmaEncoderOnlyModelTest(ModelTesterMixin, unittest.TestCase):
+class T5GemmaEncoderOnlyModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (T5GemmaEncoderModel, T5GemmaForTokenClassification) if is_torch_available() else ()
 
     test_resize_embeddings = False

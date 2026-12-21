@@ -30,6 +30,7 @@ from transformers.testing_utils import Expectations, require_torch, slow, torch_
 from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -129,7 +130,7 @@ class HYV4VLVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
+class HYV4VLModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = HYV4VLVisionText2TextModelTester
     # HYV4 routes each token to a subset of experts, so not every expert receives a gradient.
     test_all_params_have_gradient = False
@@ -265,6 +266,7 @@ class HYV4VLIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cpu", None): [-0.0391, 0.0135, 0.0313, -0.0234, 0.0115, -0.0174, 0.0262, 0.0399, 0.0332, -0.0241],
                 ("cuda", None): [-0.0391, 0.0135, 0.0313, -0.0234, 0.0115, -0.0174, 0.0262, 0.0399, 0.0332, -0.0241],
                 ("xpu", None): [-0.0391, 0.0135, 0.0313, -0.0234, 0.0115, -0.0174, 0.0262, 0.0399, 0.0332, -0.0241],
+                ("tpu", None): [-0.0391, 0.0135, 0.0313, -0.0234, 0.0115, -0.0174, 0.0262, 0.0399, 0.0332, -0.0241],
             }
         ).get_expectation()  # fmt: skip
         expected_ids = Expectations(
@@ -272,6 +274,7 @@ class HYV4VLIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("cpu", None): [16079, 84189, 20392, 17356, 59944, 48231, 55278, 119971, 84746, 97572],
                 ("cuda", None): [16079, 84189, 20392, 17356, 59944, 8939, 92382, 9537, 2002, 109634],
                 ("xpu", None): [16079, 84189, 20392, 17356, 59944, 8939, 92382, 9537, 2002, 109634],
+                ("tpu", None): [16079, 84189, 20392, 17356, 59944, 8939, 92382, 9537, 2002, 109634],
             }
         ).get_expectation()  # fmt: skip
         self.check_logits_and_generation(

@@ -43,6 +43,7 @@ from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -186,7 +187,7 @@ class Glm4vMoeVisionText2TextModelTester(ModelTesterConfigMixin):
 
 @require_torch
 class Glm4vMoeModelTest(
-    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, UnittestCompatMixin
 ):
     model_tester_class = Glm4vMoeVisionText2TextModelTester
 

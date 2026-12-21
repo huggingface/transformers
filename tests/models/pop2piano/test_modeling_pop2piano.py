@@ -35,6 +35,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -391,7 +392,7 @@ class Pop2PianoModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Pop2PianoModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Pop2PianoModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = Pop2PianoModelTester
 
     all_model_classes = (Pop2PianoForConditionalGeneration,) if is_torch_available() else ()

@@ -35,6 +35,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 from ..mbart.test_modeling_mbart import AbstractSeq2SeqIntegrationTest
 
 
@@ -210,7 +211,7 @@ class PegasusModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PegasusModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class PegasusModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = PegasusModelTester
 
     all_model_classes = (PegasusModel, PegasusForConditionalGeneration) if is_torch_available() else ()
@@ -532,7 +533,7 @@ class PegasusStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PegasusStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class PegasusStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = PegasusStandaloneDecoderModelTester
 
     all_model_classes = (PegasusDecoder, PegasusForCausalLM) if is_torch_available() else ()

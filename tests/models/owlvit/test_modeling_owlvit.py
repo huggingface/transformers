@@ -41,6 +41,7 @@ from ...test_modeling_common import (
     _test_eager_matches_sdpa_inference,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -127,7 +128,7 @@ class OwlViTVisionModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class OwlViTVisionModelTest(ModelTesterMixin, unittest.TestCase):
+class OwlViTVisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as OWLVIT does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -284,7 +285,7 @@ class OwlViTTextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class OwlViTTextModelTest(ModelTesterMixin, unittest.TestCase):
+class OwlViTTextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = OwlViTTextModelTester
 
     all_model_classes = (OwlViTTextModel,) if is_torch_available() else ()
@@ -404,7 +405,7 @@ class OwlViTModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class OwlViTModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class OwlViTModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = OwlViTModelTester
 
     all_model_classes = (OwlViTModel,) if is_torch_available() else ()
@@ -580,7 +581,7 @@ class OwlViTForObjectDetectionTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class OwlViTForObjectDetectionTest(ModelTesterMixin, unittest.TestCase):
+class OwlViTForObjectDetectionTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = OwlViTForObjectDetectionTester
 
     all_model_classes = (OwlViTForObjectDetection,) if is_torch_available() else ()
