@@ -309,6 +309,119 @@ class HYV4FlashKeyCompressor(nn.Module):
         return self.norm(pooled)
 
 
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
+def select_compression_indices(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Select causal groups, always including the query's own group within the token budget.
+    The top-k picks strictly earlier complete groups and appends all causal tokens of the
+    query's own group (even on the last token of a complete group), keeping the output width
+    fixed at `budget`.
+
+    Example with group_size=2 and budget=4:
+        Tokens:                     [PAD, A, B, PAD, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
+        Complete groups:            [AB, CD]
+        Selected prior group (q=E): 1 [CD]  -> ranks [2, 3]
+        Own group (q=E):            2 [E]   -> ranks [4, -1]
+        Physical indices:           [4, 5, 6, -1]
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+    """
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump in the counts marks a new packed sequence
+    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    first_group = sequence_starts // group_size
+
+    # The query's own group is always recalled; top-k competes only over strictly earlier complete groups
+    own_group = (query_counts - 1).clamp_min(0) // group_size
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    invalid = (candidates < first_group) | (candidates >= own_group)
+    scores = scores.masked_fill(invalid, float("-inf"))
+
+    prior_budget = budget - group_size
+    groups = select_topk_indices(scores, prior_budget // group_size)
+
+    # Expand prior groups into valid-token ranks, preserving -1 for invalid selections
+    offsets = torch.arange(group_size, device=scores.device)
+    prior_tokens = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
+    if prior_tokens.shape[-1] < prior_budget:
+        prior_tokens = F.pad(prior_tokens, (0, prior_budget - prior_tokens.shape[-1]), value=-1)
+
+    # Unconditionally include all causal tokens in the query's own group
+    own_tokens = own_group * group_size + offsets
+    own_tokens = own_tokens.masked_fill((query_counts == 0) | (own_tokens >= query_counts), -1)
+    indices = torch.cat((prior_tokens, own_tokens), dim=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
+class HYV4FlashIndexerSelector(nn.Module):
+    """
+    Scores the compressed indexer keys against each query and selects the top-k groups, expanded into tokens.
+
+    The scoring logic computes:
+        index_score[b,s,g] = Σ_h (weight[b,s,h] · softmax_scale · ReLU(q[b,s,h,:] · k[b,g,:]))
+    """
+
+    def __init__(self, config: HYV4FlashTextConfig):
+        super().__init__()
+        self.n_heads: int = config.index_n_heads
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False)
+        self.index_kpool = config.index_kpool
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each group: [B, Sq, H, D] @ [B, 1, D, G] -> [B, Sq, H, G]
+        scores = torch.einsum("bqhd,bgd->bqhg", q.float(), k.float())
+        scores = F.relu(scores)
+
+        # Weight per head and sum across heads: [B, Sq, 1, H] @ [B, Sq, H, G] -> [B, Sq, G]
+        weights = (
+            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+            * (self.n_heads**-0.5)
+            * self.softmax_scale
+        )
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        return select_compression_indices(
+            scores, attention_mask, self.index_topk, group_size=self.index_kpool, **kwargs
+        )
+
+
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
     x1 = x[..., 0::2]
@@ -348,18 +461,6 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     k_embed = (k.float() * cos) + (rotate_half(k).float() * sin)
 
     return q_embed.to(original_dtype), k_embed.to(original_dtype)
-
-
-def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
-    """Select the highest-scoring entries, returning -1 for masked selections."""
-    k = min(budget, scores.shape[-1])
-    if deterministic:
-        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
-        top_scores, indices = top_scores[..., :k], indices[..., :k]
-    else:
-        top_scores, indices = scores.topk(k, dim=-1)
-
-    return indices.masked_fill(top_scores == float("-inf"), -1)
 
 
 def prepare_compression_groups(
@@ -429,67 +530,7 @@ def prepare_compression_groups(
     return groups[:, :-1], tail
 
 
-def select_compression_indices(
-    scores: torch.Tensor,
-    attention_mask: torch.Tensor,
-    budget: int,
-    group_size: int,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Select causal groups, always including the query's own group within the token budget.
-    The top-k picks strictly earlier complete groups and appends all causal tokens of the
-    query's own group (even on the last token of a complete group), keeping the output width
-    fixed at `budget`.
-
-    Example with group_size=2 and budget=4:
-        Tokens:                     [PAD, A, B, PAD, C, D, E]
-        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
-        Complete groups:            [AB, CD]
-        Selected prior group (q=E): 1 [CD]  -> ranks [2, 3]
-        Own group (q=E):            2 [E]   -> ranks [4, -1]
-        Physical indices:           [4, 5, 6, -1]
-
-    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
-    """
-    attention_mask = torch.atleast_2d(attention_mask)
-    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
-    increments = counts.diff(dim=1)
-    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
-
-    # A jump in the counts marks a new packed sequence
-    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
-    first_group = sequence_starts // group_size
-
-    # The query's own group is always recalled; top-k competes only over strictly earlier complete groups
-    own_group = (query_counts - 1).clamp_min(0) // group_size
-    candidates = torch.arange(scores.shape[-1], device=scores.device)
-    invalid = (candidates < first_group) | (candidates >= own_group)
-    scores = scores.masked_fill(invalid, float("-inf"))
-
-    prior_budget = budget - group_size
-    groups = select_topk_indices(scores, prior_budget // group_size)
-
-    # Expand prior groups into valid-token ranks, preserving -1 for invalid selections
-    offsets = torch.arange(group_size, device=scores.device)
-    prior_tokens = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
-    if prior_tokens.shape[-1] < prior_budget:
-        prior_tokens = F.pad(prior_tokens, (0, prior_budget - prior_tokens.shape[-1]), value=-1)
-
-    # Unconditionally include all causal tokens in the query's own group
-    own_tokens = own_group * group_size + offsets
-    own_tokens = own_tokens.masked_fill((query_counts == 0) | (own_tokens >= query_counts), -1)
-    indices = torch.cat((prior_tokens, own_tokens), dim=-1)
-
-    # Convert ranks into KV indices
-    return (
-        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
-        - 1  # boundary
-        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
-    )
-
-
-class HYV4FlashCompressedIndexer(nn.Module):
+class HYV4FlashIndexer(nn.Module):
     """Compressed Lightning Indexer: pick which `index_kpool`-token groups a query may attend to.
 
     Every `index_kpool` valid tokens are pooled in fp32 by `HYV4FlashKeyCompressor`. Both queries and
@@ -512,8 +553,7 @@ class HYV4FlashCompressedIndexer(nn.Module):
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = HYV4FlashRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
-        self.softmax_scale = self.head_dim**-0.5
+        self.selector = HYV4FlashIndexerSelector(config)
         self.index_kpool = config.index_kpool
         self.key_compressor = HYV4FlashKeyCompressor(config)
 
@@ -560,15 +600,7 @@ class HYV4FlashCompressedIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score each group: [B, Sq, H, D] @ [B, 1, D, G] → [B, Sq, H, G]
-        scores = torch.einsum("bqhd,bgd->bqhg", q.float(), k.float())
-        scores = F.relu(scores)
-
-        # Weight per head and sum across heads: [B, Sq, 1, H] @ [B, Sq, H, G] → [B, Sq, G]
-        weights = self.weights_proj(hidden_states).float() * (self.n_heads**-0.5) * self.softmax_scale
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        return select_compression_indices(scores, attention_mask, self.index_topk, group_size=group_size, **kwargs)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -685,7 +717,7 @@ class HYV4FlashAttention(nn.Module):
         self.gate_proj = nn.Linear(config.hidden_size, self.num_heads * self.v_head_dim, bias=False)
         self.sinks = nn.Parameter(torch.full((self.num_heads,), config.learnable_sink_init, dtype=torch.float32))
         self.indexer = (
-            HYV4FlashCompressedIndexer(model_config, layer_idx) if self.attention_type == "indexed_attention" else None
+            HYV4FlashIndexer(model_config, layer_idx) if self.attention_type == "indexed_attention" else None
         )
 
     @conditional_kv_expansion
@@ -912,7 +944,7 @@ class HYV4FlashEngramLayer(nn.Module):
         main_signal = self.unified_pre_gamma * self.unified_rmsnorm(self.value_proj(embeddings))
         branch = self.unified_per_hc_scales(main_signal)
         engram_output = gates * main_signal.unsqueeze(2) + branch
-        return engram_output.masked_fill(~ple_mask[:, :, None, None], 0.0)
+        return engram_output.masked_fill(~ple_mask[:, :, None, None], 0.0).to(hidden_states.dtype)
 
 
 class HYV4FlashUnweightedRMSNorm(nn.Module):

@@ -43,7 +43,7 @@ from ...utils.generic import maybe_autocast
 from ..auto import AutoConfig, AutoModel
 from ..cohere_compass.modeling_cohere_compass import CohereCompassRotaryEmbedding
 from ..deepseek_v3.modeling_deepseek_v3 import DeepseekV3Attention
-from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer
+from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer, DeepseekV32IndexerSelector
 from ..ernie4_5.modeling_ernie4_5 import apply_rotary_pos_emb
 from ..glm5_next.modeling_glm5_next import prepare_compression_groups, select_topk_indices
 from ..hy_v4.modeling_hy_v4 import (
@@ -52,15 +52,15 @@ from ..hy_v4.modeling_hy_v4 import (
     HYV4Experts,
     HYV4MoE,
     HYV4PreTrainedModel,
-    HYV4RMSNorm,
 )
-from ..hy_v4_vl.configuration_hy_v4_vl import HYV4VLTextConfig
+from ..hy_v4_vl.configuration_hy_v4_vl import HYV4VLConfig, HYV4VLTextConfig
 from ..hy_v4_vl.modeling_hy_v4_vl import (
     HYV4VLForConditionalGeneration,
     HYV4VLModel,
     HYV4VLTextModel,
 )
 from ..hy_v4_vl.processing_hy_v4_vl import HYV4VLProcessor
+from ..llama.modeling_llama import LlamaRMSNorm
 from ..mimo_v2_flash.modeling_mimo_v2_flash import eager_attention_forward
 
 
@@ -318,7 +318,7 @@ class HYV4FlashTextConfig(HYV4VLTextConfig):
 
 @auto_docstring(checkpoint="tencent/Hy4-flash")
 @strict
-class HYV4FlashConfig(PreTrainedConfig):
+class HYV4FlashConfig(HYV4VLConfig):
     model_type = "hy_v4_flash"
     sub_configs_defaults = {
         "vision_config": SubConfigSpec(
@@ -335,21 +335,15 @@ class HYV4FlashConfig(PreTrainedConfig):
         "text_config": HYV4FlashTextConfig,
     }
 
-    text_config: dict | PreTrainedConfig | None = None
-    vision_config: dict | PreTrainedConfig | None = None
-    image_token_id: int = 120120
-    video_token_id: int = 120124
-    tie_word_embeddings: bool = False
-
     def __post_init__(self, **kwargs):
         # BC: Published checkpoints label `vision_config.model_type` as `"hy_v4_flash"`, which would recurse
         # under `AutoConfig` resolution; redirect it to `"hy_v4_vl_vision"` whose tower this model reuses.
         if isinstance(self.vision_config, dict) and self.vision_config.get("model_type") == self.model_type:
             self.vision_config = {**self.vision_config, "model_type": "hy_v4_vl_vision"}
-        super().__post_init__(**kwargs)
+        PreTrainedConfig.__post_init__(self, **kwargs)
 
 
-class HYV4FlashRMSNorm(HYV4RMSNorm):
+class HYV4FlashRMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -494,7 +488,44 @@ class HYV4FlashKeyCompressor(nn.Module):
         return self.norm(pooled)
 
 
-class HYV4FlashCompressedIndexer(DeepseekV32Indexer):
+class HYV4FlashIndexerSelector(DeepseekV32IndexerSelector):
+    """
+    Scores the compressed indexer keys against each query and selects the top-k groups, expanded into tokens.
+
+    The scoring logic computes:
+        index_score[b,s,g] = Σ_h (weight[b,s,h] · softmax_scale · ReLU(q[b,s,h,:] · k[b,g,:]))
+    """
+
+    def __init__(self, config: HYV4FlashTextConfig):
+        super().__init__(config)
+        self.index_kpool = config.index_kpool
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each group: [B, Sq, H, D] @ [B, 1, D, G] -> [B, Sq, H, G]
+        scores = torch.einsum("bqhd,bgd->bqhg", q.float(), k.float())
+        scores = F.relu(scores)
+
+        # Weight per head and sum across heads: [B, Sq, 1, H] @ [B, Sq, H, G] -> [B, Sq, G]
+        weights = (
+            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+            * (self.n_heads**-0.5)
+            * self.softmax_scale
+        )
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        return select_compression_indices(
+            scores, attention_mask, self.index_topk, group_size=self.index_kpool, **kwargs
+        )
+
+
+class HYV4FlashIndexer(DeepseekV32Indexer):
     """Compressed Lightning Indexer: pick which `index_kpool`-token groups a query may attend to.
 
     Every `index_kpool` valid tokens are pooled in fp32 by `HYV4FlashKeyCompressor`. Both queries and
@@ -551,15 +582,7 @@ class HYV4FlashCompressedIndexer(DeepseekV32Indexer):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score each group: [B, Sq, H, D] @ [B, 1, D, G] → [B, Sq, H, G]
-        scores = torch.einsum("bqhd,bgd->bqhg", q.float(), k.float())
-        scores = F.relu(scores)
-
-        # Weight per head and sum across heads: [B, Sq, 1, H] @ [B, Sq, H, G] → [B, Sq, G]
-        weights = self.weights_proj(hidden_states).float() * (self.n_heads**-0.5) * self.softmax_scale
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        return select_compression_indices(scores, attention_mask, self.index_topk, group_size=group_size, **kwargs)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 class HYV4FlashAttention(DeepseekV3Attention):
@@ -583,7 +606,7 @@ class HYV4FlashAttention(DeepseekV3Attention):
         self.sinks = nn.Parameter(torch.full((self.num_heads,), config.learnable_sink_init, dtype=torch.float32))
         self.is_mla = False
         self.indexer = (
-            HYV4FlashCompressedIndexer(model_config, layer_idx) if self.attention_type == "indexed_attention" else None
+            HYV4FlashIndexer(model_config, layer_idx) if self.attention_type == "indexed_attention" else None
         )
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -782,7 +805,7 @@ class HYV4FlashEngramLayer(nn.Module):
         main_signal = self.unified_pre_gamma * self.unified_rmsnorm(self.value_proj(embeddings))
         branch = self.unified_per_hc_scales(main_signal)
         engram_output = gates * main_signal.unsqueeze(2) + branch
-        return engram_output.masked_fill(~ple_mask[:, :, None, None], 0.0)
+        return engram_output.masked_fill(~ple_mask[:, :, None, None], 0.0).to(hidden_states.dtype)
 
 
 def _fp8_round_trip(x: torch.Tensor) -> torch.Tensor:

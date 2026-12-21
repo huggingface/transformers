@@ -284,7 +284,7 @@ def _build_checkpoint_conversion_mapping():
             ),
             WeightRenaming(
                 r"\.self_attn\.compressed_indexer\.head_weight_projection\.weight",
-                ".self_attn.indexer.weights_proj.weight",
+                ".self_attn.indexer.selector.weights_proj.weight",
             ),
             WeightRenaming(
                 r"\.self_attn\.compressed_indexer\.token_key_projection\.weight", ".self_attn.indexer.wk.weight"
