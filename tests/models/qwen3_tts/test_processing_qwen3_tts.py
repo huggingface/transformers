@@ -575,6 +575,12 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             self.assertFalse(holds_whole_text(conversation, **prompt_options))
             self.assertTrue(holds_whole_text(conversation, non_streaming_mode=True, **prompt_options))
 
+        # the processor's default, as the CustomVoice and VoiceDesign checkpoints set it, which a call still overrides
+        processor = self.processor_class.from_pretrained(self.tmpdirname, non_streaming_mode=True)
+        for conversation, prompt_options in ((cloned, {}), (plain, {"speaker": "Ryan"}), (instructed, {})):
+            self.assertTrue(holds_whole_text(conversation, **prompt_options))
+            self.assertFalse(holds_whole_text(conversation, non_streaming_mode=False, **prompt_options))
+
     def test_decode_batch_and_save_audio(self):
         processor = self.get_processor()
         codes = torch.randint(0, 8, (2, 6, NUM_CODE_GROUPS))
@@ -691,7 +697,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             np.testing.assert_array_equal(result["audio"], audio)
 
     def test_save_load_keeps_prompt_settings_and_audio_tokenizer_reference(self):
-        processor = self.get_processor()
+        processor = self.processor_class.from_pretrained(self.tmpdirname, non_streaming_mode=True)
         with tempfile.TemporaryDirectory() as directory:
             processor.save_pretrained(directory)
             with open(os.path.join(directory, "processor_config.json"), encoding="utf-8") as file:
@@ -708,6 +714,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertIsInstance(restored, Qwen3TTSProcessor)
         for name, value in PROMPT_SETTINGS.items():
             self.assertEqual(getattr(restored, name), value)
+        self.assertTrue(restored.non_streaming_mode)
         codes = torch.randint(0, 8, (6, NUM_CODE_GROUPS))
         torch.testing.assert_close(restored.decode(codes), processor.decode(codes))
 

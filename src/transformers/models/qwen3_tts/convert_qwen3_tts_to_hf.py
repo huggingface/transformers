@@ -188,6 +188,8 @@ def create_config_from_checkpoint(
         "codec_nothink_token_id": talker_dict["codec_nothink_id"],
         "codec_think_bos_token_id": talker_dict["codec_think_bos_id"],
         "codec_think_eos_token_id": talker_dict["codec_think_eos_id"],
+        # the original's CustomVoice and VoiceDesign modes pass the whole text in the prompt, its voice cloning does not
+        "non_streaming_mode": original_config["tts_model_type"] in ("custom_voice", "voice_design"),
     }
     keys_to_keep_code_predictor = keys_to_keep_text | {"num_code_groups"}
 
