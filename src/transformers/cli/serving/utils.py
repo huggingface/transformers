@@ -954,7 +954,7 @@ class CBGenerateRunner(GenerateRunner):
     A `GenerateRunner` that generates text with continuous batching: each request joins the running batch as it
     arrives, and leaves it once it ends. The batching manager starts with the runner, with the model's generation
     config. Each request has its own ``max_new_tokens`` and end of sequence tokens, and its own temperature, top-k and
-    top-p when the model's config sets them. The other settings are the model's.
+    top-p. The other settings are the model's.
     """
 
     def __init__(
@@ -999,10 +999,15 @@ class CBGenerateRunner(GenerateRunner):
 
     def _build_continuous_batching_kwargs(self, generation_kwargs: dict) -> dict:
         """What the batching manager takes from a request's `generation_kwargs`."""
-        if generation_kwargs["do_sample"] and generation_kwargs["temperature"] != 0:
-            sampling = {name: generation_kwargs[name] for name in ("temperature", "top_k", "top_p")}
+        if generation_kwargs["do_sample"]:
+            # Every request sends the three: without a top-k or a top-p, what `generate` samples with
+            sampling = {
+                "temperature": generation_kwargs["temperature"],
+                "top_k": 50 if generation_kwargs["top_k"] is None else generation_kwargs["top_k"],
+                "top_p": 1.0 if generation_kwargs["top_p"] is None else generation_kwargs["top_p"],
+            }
         else:
-            sampling = {"top_k": 1}
+            sampling = {"temperature": 1.0, "top_k": 1, "top_p": 1.0}  # greedy: only the most likely token is left
         # Only the sampling settings the manager can set per request (those of the model's config), with its types
         supported = self.manager.logit_processor.supported_keys
         ignored = [name for name, value in sampling.items() if name not in supported and value is not None]
@@ -1045,8 +1050,18 @@ class CBGenerateRunner(GenerateRunner):
         if cb_config is None:
             cb_config = ContinuousBatchingConfig()
         cb_config.per_request_processors = True  # each request sets its own temperature, top-k and top-p
+        # The manager only samples, and only has a temperature, a top-k and a top-p for the requests to set, if its
+        # generation config does: whatever the model's has. The values aren't used, as every request sends its own
+        # (see `_build_continuous_batching_kwargs`), but ones that change nothing (1, 0 and 1) would be skipped.
+        generation_config = copy.deepcopy(model.generation_config)
+        generation_config.do_sample = True
+        generation_config.temperature = 0.5
+        generation_config.top_k = 50
+        generation_config.top_p = 0.5
         hints = WorkloadHints(max_prompt_length=context_length) if context_length else None
-        manager = model.init_continuous_batching(continuous_batching_config=cb_config, workload_hints=hints)
+        manager = model.init_continuous_batching(
+            generation_config=generation_config, continuous_batching_config=cb_config, workload_hints=hints
+        )
         manager.warmup()
         manager.start()
 
