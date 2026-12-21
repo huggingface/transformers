@@ -1229,8 +1229,6 @@ class BaseHandler:
 
     _valid_params_class: type | None = None
     _unused_fields: set[str] = set()
-    # What a request samples with when neither it nor the model's generation config has a temperature
-    default_temperature = 1.0
     # One thread, shared by all the handlers, tokenizes the prompts (see `run_in_thread`)
     _tokenizer_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenizer")
 
@@ -1356,7 +1354,6 @@ class BaseHandler:
         generation_kwargs = {name: getattr(model_generation_config, name) for name in required}
         if model_generation_config.max_new_tokens is None or model_generation_config.max_new_tokens < 1024:
             generation_kwargs["max_new_tokens"] = 1024
-        requested = {}
         if body.get("generation_config") is not None:
             requested = json.loads(body["generation_config"])
             # They become arguments of `generate`, which runs a repository's code with this one
@@ -1364,21 +1361,18 @@ class BaseHandler:
                 raise HTTPException(status_code=422, detail="`trust_remote_code` can't be set by a request.")
             generation_kwargs.update(requested)
 
-        # The request's temperature, else its `generation_config`'s, else the model's, else `default_temperature`
-        if body.get("temperature") is not None:
-            generation_kwargs["temperature"] = body["temperature"]
-        if generation_kwargs["temperature"] is None:
-            generation_kwargs["temperature"] = self.default_temperature
-        temperature = float(generation_kwargs["temperature"])
+        # Which temperature: the request's, else the model's generation config's, else 1.0
+        temperature = body.get("temperature")
+        if temperature is None:
+            temperature = generation_kwargs["temperature"]
+        if temperature is None:
+            temperature = 1.0
+        temperature = float(temperature)
         if not math.isfinite(temperature) or temperature < 0:
             raise HTTPException(status_code=422, detail="`temperature` must be a finite number, 0 or more.")
         generation_kwargs["temperature"] = temperature
-        # The temperature alone says whether the request samples, 0 being greedy: `generate` only reads it when
-        # `do_sample` is set, and the model's own `do_sample` isn't read. A `do_sample` in the request's
-        # `generation_config` is kept, unless the request has a temperature of its own.
-        requested_do_sample = "do_sample" in requested and body.get("temperature") is None
-        if temperature == 0 or not requested_do_sample:
-            generation_kwargs["do_sample"] = temperature != 0
+        # Sample unless the temperature is 0. `generate` ignores the temperature when `do_sample` is off.
+        generation_kwargs["do_sample"] = temperature > 0
         if body.get("top_p") is not None:
             generation_kwargs["top_p"] = float(body["top_p"])
         if body.get("seed") is not None:
