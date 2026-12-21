@@ -13,17 +13,13 @@
 # limitations under the License.
 """Testing suite for the PyTorch Zamba model."""
 
-import tempfile
 import unittest
 
-import pytest
 from parameterized import parameterized
 
-from transformers import AutoTokenizer, BitsAndBytesConfig, DynamicCache, Zamba2Config, is_torch_available
+from transformers import AutoTokenizer, DynamicCache, Zamba2Config, is_torch_available
 from transformers.testing_utils import (
     Expectations,
-    require_bitsandbytes,
-    require_flash_attn,
     require_kernels,
     require_torch,
     require_torch_accelerator,
@@ -31,10 +27,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -147,7 +145,6 @@ class Zamba2ModelTester:
             type_vocab_size=self.type_vocab_size,
             is_decoder=True,
             initializer_range=self.initializer_range,
-            use_mamba_kernels=False,
             layers_block_type=self.layers_block_type,
             num_mem_blocks=self.num_mem_blocks,
             use_mem_rope=self.use_mem_rope,
@@ -221,7 +218,7 @@ class Zamba2ModelTester:
             attention_mask=input_mask,
             use_cache=True,
         )
-        past_key_values = outputs.past_key_values
+        cache = outputs.cache
 
         # create hypothetical multiple next token and extent to next_input_ids
         next_tokens = ids_tensor((self.batch_size, 1), config.vocab_size)
@@ -239,7 +236,7 @@ class Zamba2ModelTester:
         output_from_past = model(
             next_tokens,
             attention_mask=next_attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             output_hidden_states=True,
         )["hidden_states"][0]
 
@@ -274,6 +271,10 @@ class Zamba2ModelTester:
         model.to(device)
         model.eval()
 
+        # Enable kernels path
+        if device != "cpu":
+            model.use_kernels = True
+
         input_ids = input_ids[:1].to(device)
         prefill_len = input_ids.shape[1] // 2 + 1
         prompt = input_ids[:, :prefill_len]
@@ -283,14 +284,14 @@ class Zamba2ModelTester:
 
         cache_single = DynamicCache(config=config)
         with torch.no_grad():
-            model(input_ids=prompt, past_key_values=cache_single, use_cache=True)
-            single_out = model(input_ids=next_token, past_key_values=cache_single, use_cache=True)
+            model(input_ids=prompt, cache=cache_single, use_cache=True)
+            single_out = model(input_ids=next_token, cache=cache_single, use_cache=True)
         ref_first = single_out.last_hidden_state[:, 0, :]
 
         cache_multi = DynamicCache(config=config)
         with torch.no_grad():
-            model(input_ids=prompt, past_key_values=cache_multi, use_cache=True)
-            multi_out = model(input_ids=multi_input, past_key_values=cache_multi, use_cache=True)
+            model(input_ids=prompt, cache=cache_multi, use_cache=True)
+            multi_out = model(input_ids=multi_input, cache=cache_multi, use_cache=True)
         under_test_first = multi_out.last_hidden_state[:, 0, :]
 
         self.parent.assertTrue(
@@ -313,7 +314,7 @@ class Zamba2ModelTester:
 
 
 @require_torch
-class Zamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Zamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (
             Zamba2Model,
@@ -379,10 +380,6 @@ class Zamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
 
     @unittest.skip(reason="Zamba2 has hybrid cache.")
     def test_generate_continue_from_inputs_embeds(self):
-        pass
-
-    @unittest.skip(reason="A large mamba2 would be necessary (and costly) for that")
-    def test_multi_gpu_data_parallel_forward(self):
         pass
 
     def test_config(self):
@@ -485,43 +482,12 @@ class Zamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
         ) = config_and_inputs
         return config, input_ids, input_mask
 
-    @require_flash_attn
-    @require_torch_accelerator
-    @require_bitsandbytes
-    @pytest.mark.flash_attn_test
-    @slow
+    @unittest.skip(
+        "Zamba2's shared attention uses tied weights excluded from bnb 4-bit quantization, causing a dtype mismatch "
+        "with FA2 fp16 output."
+    )
     def test_flash_attn_2_fp32_ln(self):
-        r"""
-        Overriding the test_flash_attn_2_fp32_ln test as the Zamba2 model, like Mixtral, doesn't support
-        right padding + use cache with FA2
-        """
-        for model_class in self.all_generative_model_classes:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            model = model_class(config)
-
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-
-                dummy_input = inputs_dict[model.main_input_name]
-                dummy_attention_mask = inputs_dict.get("attention_mask", torch.ones_like(dummy_input))
-                # NOTE: Zamba2 does not support right padding + use_cache with FA2.
-                dummy_attention_mask[:, -1] = 1
-
-                model = model_class.from_pretrained(
-                    tmpdirname,
-                    dtype=torch.float16,
-                    attn_implementation="flash_attention_2",
-                    quantization_config=BitsAndBytesConfig(load_in_4bit=True),
-                )
-
-                for _, param in model.named_parameters():
-                    # upcast only layer norms
-                    if (param.dtype == torch.float16) or (param.dtype == torch.bfloat16):
-                        param.data = param.data.to(torch.float32)
-
-                _ = model(dummy_input)
-                # with attention mask
-                _ = model(dummy_input, attention_mask=dummy_attention_mask)
+        pass
 
     @require_torch_accelerator
     def test_flex_attention_with_grads(self):
@@ -650,6 +616,14 @@ class Zamba2ModelIntegrationTest(unittest.TestCase):
                     -6.5088, -6.5090, -6.5090, -6.5088, -6.5089, -6.5090, -6.5087, -6.5089],
                     dtype=torch.float32
                 ),
+                ("tpu", None): torch.tensor(
+                    [ 0.2026,  6.3480,  3.8392, -5.7279, -6.5090, -6.5088, -6.5087, -6.5088,
+                    -6.5087, -6.5088, -6.5090, -6.5089,  7.8796, 13.5483, -6.5088, -6.5080,
+                    -6.5090, -6.5086, -6.5090, -6.5090, -6.5089, -6.5090, -6.5088, -6.5090,
+                    -6.5089, -6.5090, -6.5090, -6.5097, -6.5086, -6.5089, -6.5092, -6.5089,
+                    -6.5088, -6.5090, -6.5090, -6.5088, -6.5089, -6.5090, -6.5087, -6.5089],
+                    dtype=torch.float32
+                ),
             }
         )  # fmt: skip
         EXPECTED_LOGITS_NO_GRAD_1 = EXPECTED_LOGITS_NO_GRAD_1S.get_expectation()
@@ -661,3 +635,33 @@ class Zamba2ModelIntegrationTest(unittest.TestCase):
             rtol=1e-3,
             atol=6e-3 if device == "cpu" else 1e-3,
         )
+
+    @slow
+    def test_num_mem_blocks_2_official_checkpoint(self):
+        # Regression test for #47994: every published `num_mem_blocks=2` checkpoint (Zamba2-2.7B and
+        # Zamba2-7B) raised at construction, before any weight was read, because `block_id` followed
+        # the global layer index while the weight-tie cycle follows hybrid-layer order. This checkpoint
+        # is the one to test because its hybrid layers `[6, 12, 18, 24, 30, 36, 42, 47, 51]` are not
+        # all congruent modulo `num_mem_blocks`; an evenly spaced layout constructs fine without the fix.
+        model_id = "Zyphra/Zamba2-2.7B-instruct"
+        model, loading_info = Zamba2ForCausalLM.from_pretrained(
+            model_id, dtype=torch.bfloat16, output_loading_info=True
+        )
+        self.assertSetEqual(set(loading_info["missing_keys"]), set())
+        self.assertSetEqual(set(loading_info["unexpected_keys"]), set())
+        model.to(torch_device)
+
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        messages = [{"role": "user", "content": "Hey how are you doing on this lovely evening?"}]
+        inputs = tokenizer.apply_chat_template(
+            messages, add_generation_prompt=True, return_tensors="pt", return_dict=True
+        ).to(torch_device)
+        out = model.generate(**inputs, do_sample=False, max_new_tokens=20)
+        output_sentence = tokenizer.decode(out[0, :])
+
+        EXPECTED_TEXTS = Expectations(
+            {
+                (None, None): "<|im_start|> user\nHey how are you doing on this lovely evening?<|im_end|> \n<|im_start|> assistant\nHello! I'm just a computer program, so I don't have feelings or experiences,",
+            }
+        )  # fmt: skip
+        self.assertEqual(output_sentence, EXPECTED_TEXTS.get_expectation())

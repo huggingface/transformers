@@ -32,6 +32,8 @@ You can find all the original Gemma 3 checkpoints under the [Gemma 3](https://hu
 
 > [!TIP]
 > Click on the Gemma 3 models in the right sidebar for more examples of how to apply Gemma to different vision and language tasks.
+>
+> Set `use_kernels=True` in [`~PreTrainedModel.from_pretrained`] to replace supported layers with optimized kernels from the Hub. Refer to [Loading kernels](../kernel_doc/loading_kernels) to learn more.
 
 The example below demonstrates how to generate text based on an image with [`Pipeline`] or the [`AutoModel`] class.
 
@@ -105,10 +107,11 @@ The example below uses [torchao](../quantization/torchao) to only quantize the w
 
 ```python
 # pip install torchao
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoProcessor, Gemma3ForConditionalGeneration, TorchAoConfig
 
 
-quantization_config = TorchAoConfig("int4_weight_only", group_size=128)
+quantization_config = TorchAoConfig(Int4WeightOnlyConfig(group_size=128))
 model = Gemma3ForConditionalGeneration.from_pretrained(
     "google/gemma-3-27b-it",
     device_map="auto",

@@ -20,13 +20,12 @@
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
-from ...modeling_rope_utils import RotaryEmbeddingConfigMixin
 from ...utils import auto_docstring
 
 
 @auto_docstring(checkpoint="skt/A.X-K2")
 @strict
-class AXK2Config(PreTrainedConfig, RotaryEmbeddingConfigMixin):
+class AXK2Config(PreTrainedConfig):
     r"""
     n_group (`int`, *optional*):
         Number of expert groups for grouped routing, used by the larger A.X-K2 releases. `None` (the
@@ -43,7 +42,7 @@ class AXK2Config(PreTrainedConfig, RotaryEmbeddingConfigMixin):
     index_n_heads (`int`, *optional*, defaults to 16):
         Number of heads for the indexer projections (DSA).
     gated_norm_rank (`int`, *optional*, defaults to 16):
-        Bottleneck rank for the low-rank input-dependent gate used by `AXK2GatedRMSNorm`. The gate wraps
+        Bottleneck rank for the low-rank input-dependent gate used by `AXK2RMSNormGated`. The gate wraps
         `input_layernorm` on every layer and `post_attention_layernorm` on MoE layers.
 
     ```python
@@ -60,16 +59,12 @@ class AXK2Config(PreTrainedConfig, RotaryEmbeddingConfigMixin):
     ```"""
 
     model_type = "axk2"
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     base_model_tp_plan = {
         "layers.*.self_attn.q_gate_proj": "colwise",
         "layers.*.self_attn.kv_a_proj_with_mqa": "mla_kv_a_proj",
         "layers.*.self_attn.kv_b_proj": "colwise",
         "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_experts.gate_proj": "colwise",
         "layers.*.mlp.shared_experts.up_proj": "colwise",
         "layers.*.mlp.shared_experts.down_proj": "rowwise",
@@ -83,10 +78,9 @@ class AXK2Config(PreTrainedConfig, RotaryEmbeddingConfigMixin):
         "norm": (["hidden_states"], ["hidden_states"]),
     }
     base_model_ep_plan = {
-        "layers.*.mlp.gate": "ep_router",
         "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
         "layers.*.mlp.experts.down_proj": "grouped_gemm",
-        "layers.*.mlp.experts": "moe_tp_experts",
+        "layers.*.mlp.experts": "ep_dispatch_experts",
     }
 
     attribute_map = {"num_local_experts": "n_routed_experts"}
@@ -100,6 +94,7 @@ class AXK2Config(PreTrainedConfig, RotaryEmbeddingConfigMixin):
     num_key_value_heads: int = 32
     n_shared_experts: int = 1
     n_routed_experts: int = 128
+    output_router_logits: bool = False
     routed_scaling_factor: float = 2.5
     kv_lora_rank: int = 128
     q_lora_rank: int = 384
@@ -149,9 +144,13 @@ class AXK2Config(PreTrainedConfig, RotaryEmbeddingConfigMixin):
 
         # Indexer cache needed so DSA to indicate correct cache
         if self.layer_types is None:
-            self.layer_types = ["deepseek_sparse_attention"] * self.num_hidden_layers
+            self.layer_types = ["indexed_attention"] * self.num_hidden_layers
 
         super().__post_init__(**kwargs)
+
+    @property
+    def index_group_size(self) -> int:
+        return 1
 
     def validate_architecture(self):
         super().validate_architecture()

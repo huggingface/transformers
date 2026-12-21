@@ -95,8 +95,9 @@ tokenizer = AutoTokenizer.from_pretrained(model_id)
 model = AutoModelForSequenceClassification.from_pretrained(
     model_id,
     quantization_config=quantization_config,
-    dtype="float16"
- device_map="auto")
+    dtype="float16",
+    device_map="auto",
+)
 
 inputs = tokenizer("DeBERTa-v2 is great at understanding context!", return_tensors="pt").to(model.device)
 outputs = model(**inputs)
@@ -116,10 +117,6 @@ print(f"Predicted label: {predicted_label}")
 [[autodoc]] DebertaV2Tokenizer
     - get_special_tokens_mask
     - save_vocabulary
-
-## DebertaV2TokenizerFast
-
-[[autodoc]] DebertaV2TokenizerFast
 
 ## DebertaV2Model
 

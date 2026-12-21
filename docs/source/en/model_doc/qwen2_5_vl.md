@@ -29,6 +29,8 @@ You can find all the original Qwen2.5-VL checkpoints under the [Qwen2.5-VL](http
 
 > [!TIP]
 > Click on the Qwen2.5-VL models in the right sidebar for more examples of how to apply Qwen2.5-VL to different vision and language tasks.
+>
+> Set `use_kernels=True` in [`~PreTrainedModel.from_pretrained`] to replace supported layers with optimized kernels from the Hub. Refer to [Loading kernels](../kernel_doc/loading_kernels) to learn more.
 
 The example below demonstrates how to generate text based on an image with [`Pipeline`] or the [`AutoModel`] class.
 
@@ -116,10 +118,11 @@ Quantization reduces the memory burden of large models by representing the weigh
 The example below uses [torchao](../quantization/torchao) to only quantize the weights to int4.
 
 ```python
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import Qwen2_5_VLForConditionalGeneration, TorchAoConfig
 
 
-quantization_config = TorchAoConfig("int4_weight_only", group_size=128)
+quantization_config = TorchAoConfig(Int4WeightOnlyConfig(group_size=128))
 model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
     "Qwen/Qwen2.5-VL-7B-Instruct",
     device_map="auto",
@@ -249,6 +252,11 @@ model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
 ## Qwen2_5_VLTextModel
 
 [[autodoc]] Qwen2_5_VLTextModel
+    - forward
+
+## Qwen2_5_VisionTransformerPretrainedModel
+
+[[autodoc]] Qwen2_5_VisionTransformerPretrainedModel
     - forward
 
 ## Qwen2_5_VLModel

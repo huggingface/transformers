@@ -72,11 +72,34 @@ The repository consistency check is similar to `make check-repo`, except it stop
 
 | Category | What it validates | Auto-fixed? |
 |---|---|---|
-| Init files | Every new public object must appear in both `_import_structure` (lazy loading) and the `if TYPE_CHECKING` block (type checker imports) in `__init__.py` | Manual |
+| Init files | `__init__.py` files in `src/transformers/models/` are up to date  | `make fix-repo` |
 | Copies and modular | `# Copied from` blocks match their source and modular-generated files are up to date | `make fix-repo` |
 | Docstrings and docs | Argument docstrings match function signatures and documentation table of contents | `make fix-repo` |
 | Auto-generated files | Dummies, pipeline typing, doctest list, metadata, dependency table | `make fix-repo` |
 | Config validation | Config classes have valid checkpoints in docstrings and config attributes match modeling file | Manual |
+| Reviewer assignment | Every model directory, and every rule in the reviewer file, still reaches a reviewer | Manual |
+
+## Reviewer assignment
+
+`.github/scripts/codeowners_for_review_action` records who reviews which files.
+
+Ownership is resolved per file, most specific first.
+
+| Where | Looks like | Use it for |
+|---|---|---|
+| The model file | `# Reviewers: @login` in the leading comment block of `modular_<model>.py` or `modeling_<model>.py` | a model that needs someone other than its modality owner. The modular converter copies the header into the generated modeling file, so the tag survives regeneration |
+| A path rule | `/src/transformers/<area>/ @login` in `.github/scripts/codeowners_for_review_action` | anything that is not a model |
+| The modality table | `@@modality/vision @login`, in the same file | every model whose doc page sits in that section of `docs/source/en/_toctree.yml` |
+| The catch-all | `* @Rocketknight1 @ArthurZucker` | whatever nothing else claims |
+
+A new model needs no entry anywhere: adding its documentation page to `_toctree.yml`, which the documentation table of contents check already requires, places it in a modality, and the modality table covers it from there.
+
+`make check-repository-consistency` runs `utils/check_reviewers.py`, which fails when a model reaches nobody but the catch-all, when a rule matches no file any more, or when the modality table disagrees with the table of contents. Its resolver is not a dependency of `transformers`; it is listed in `utils/checkers-requirements.txt`, which the checker runner installs on its first run in an environment. If the install cannot happen — offline, say — the check reports it and passes rather than blocking you.
+ Paths outside `src/transformers/models` that have no owner are reported as a note; list them with:
+
+```bash
+python utils/check_reviewers.py --strict
+```
 
 ## Tests
 
@@ -136,6 +159,21 @@ Run slow tests locally with the command below.
 ```bash
 RUN_SLOW=1 python -m pytest tests/models/my_model/ -v
 ```
+
+### Model integration contracts
+
+Model integration contracts (MICs) run the documented usage code of published models on small fixtures and compare the outputs with reviewed expected values, the baselines. The `fast-integration / transformers` job runs the contracts your changes select (see [Run Model Integration Contracts locally](./testing#run-model-integration-contracts-locally)), and its summary lists every red case.
+
+A red case is **blocked** when it is green on the PR's base and red on the PR, so the PR caused it. Any other red case is a warning that isn't yours to fix: `main` is already red, a setup error (a missing baseline, fixture drift), or a known failure that now passes. The job doesn't fail the PR yet, but a blocked case must be resolved before merge. A bot comment on the PR lists the blocked cases with links to the contracts run, and is marked resolved once nothing is blocked.
+
+For a blocked case, decide whether the new output is a regression or an intended change.
+
+- **Regression**: fix it in your PR. Reproduce it locally with `make run-mic MODEL=<model>`.
+- **Intended change** (a bug fix, a new default, a different but correct kernel): record new baselines for your PR from its own contracts run. See [Record new baselines](./testing#record-new-baselines) for how to request the recording and how the values propagate after merge.
+
+When recording isn't possible, a maintainer who reviewed the change as intended can add the `mic-intended-change` label instead. Blocked cases then only warn, and the baselines have to be updated separately or `main` turns red after the merge.
+
+A PR labeled `New model` never blocks on contracts: its red cases are warnings.
 
 ### Documentation build
 

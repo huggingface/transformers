@@ -24,12 +24,10 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -205,7 +203,7 @@ class PeAudioVideoEncoderTester:
 
 
 @require_torch
-class PeAudioVideoEncoderTest(ModelTesterMixin, unittest.TestCase):
+class PeAudioVideoEncoderTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (PeAudioVideoEncoder,)
     additional_model_inputs = ["pixel_values_videos", "padding_mask_videos"]
     test_resize_embeddings = False
@@ -231,6 +229,13 @@ class PeAudioVideoEncoderTest(ModelTesterMixin, unittest.TestCase):
 
     @unittest.skip(reason="PeAudioVideoEncoder does not have usual input embeddings")
     def test_model_get_set_embeddings(self):
+        pass
+
+    @unittest.skip(
+        "TimmWrapper sets _supports_sdpa=True (timm uses F.scaled_dot_product_attention internally) but does not "
+        "support flash-only dispatch via sdpa_kernel(enable_flash=True, enable_math=False, enable_mem_efficient=False)."
+    )
+    def test_sdpa_can_dispatch_on_flash(self):
         pass
 
     @unittest.skip("PeAudioVideoEncoder does not have language_model, vision_tower, multi_modal_projector.")
@@ -282,10 +287,10 @@ class PeAudioVideoModelIntegrationTest(unittest.TestCase):
     @unittest.skip(reason="TODO when released")
     def test(self):
         video_path = hf_hub_download(
-            repo_id="eustlb/dummy-video-dataset", filename="audiobox.mp4", repo_type="dataset"
+            repo_id="hf-internal-testing/fixtures_videos", filename="audiobox.mp4", repo_type="dataset"
         )
         audio_path = hf_hub_download(
-            repo_id="eustlb/dummy-video-dataset", filename="audiobox.mp4", repo_type="dataset"
+            repo_id="hf-internal-testing/fixtures_videos", filename="audiobox.mp4", repo_type="dataset"
         )
 
         inputs = self.processor(

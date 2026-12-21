@@ -31,6 +31,8 @@ You can find all the original Llama checkpoints under the [Huggy Llama](https://
 
 > [!TIP]
 > Click on the Llama models in the right sidebar for more examples of how to apply Llama to different language tasks.
+>
+> Set `use_kernels=True` in [`~PreTrainedModel.from_pretrained`] to replace supported layers with optimized kernels from the Hub. Refer to [Loading kernels](../kernel_doc/loading_kernels) to learn more.
 
 The example below demonstrates how to generate text with [`Pipeline`] or the [`AutoModel`], and from the command line.
 
@@ -79,10 +81,11 @@ The example below uses [torchao](../quantization/torchao) to only quantize the w
 
 ```python
 # pip install torchao
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoModelForCausalLM, AutoTokenizer, TorchAoConfig
 
 
-quantization_config = TorchAoConfig("int4_weight_only", group_size=128)
+quantization_config = TorchAoConfig(Int4WeightOnlyConfig(group_size=128))
 model = AutoModelForCausalLM.from_pretrained(
     "huggyllama/llama-30b",
     device_map="auto",
@@ -122,14 +125,12 @@ visualizer("Plants create energy through a process known as")
 
 [[autodoc]] LlamaTokenizer
     - get_special_tokens_mask
+    - update_post_processor
     - save_vocabulary
 
 ## LlamaTokenizerFast
 
 [[autodoc]] LlamaTokenizerFast
-    - get_special_tokens_mask
-    - update_post_processor
-    - save_vocabulary
 
 ## LlamaModel
 

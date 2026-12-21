@@ -118,6 +118,21 @@ class MllamaTextConfig(PreTrainedConfig):
     ```"""
 
     model_type = "mllama_text_model"
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.cross_attn.q_proj": "colwise",
+        "layers.*.cross_attn.k_proj": "colwise",
+        "layers.*.cross_attn.v_proj": "colwise",
+        "layers.*.cross_attn.q_norm": "replicated_with_grad_allreduce",
+        "layers.*.cross_attn.k_norm": "replicated_with_grad_allreduce",
+        "layers.*.cross_attn.o_proj": "rowwise",
+        "layers.*.mlp.gate_proj": "colwise",
+        "layers.*.mlp.up_proj": "colwise",
+        "layers.*.mlp.down_proj": "rowwise",
+    }
     base_config_key = "text_config"
     default_theta = 500000.0
 
@@ -172,29 +187,15 @@ class MllamaConfig(PreTrainedConfig):
     ```"""
 
     model_type = "mllama"
-    attribute_map = {
-        "image_token_id": "image_token_index",
+    attribute_map = {"image_token_id": "image_token_index"}
+    sub_configs_defaults = {
+        "text_config": MllamaTextConfig,
+        "vision_config": MllamaVisionConfig,
     }
-    sub_configs = {"text_config": MllamaTextConfig, "vision_config": MllamaVisionConfig}
 
     vision_config: dict | PreTrainedConfig | None = None
     text_config: dict | PreTrainedConfig | None = None
     image_token_index: int = 128256
-
-    def __post_init__(self, **kwargs):
-        if self.vision_config is None:
-            self.vision_config = MllamaVisionConfig()
-            logger.info("vision_config is None, using default mllama vision config")
-        elif isinstance(self.vision_config, dict):
-            self.vision_config = MllamaVisionConfig(**self.vision_config)
-
-        if self.text_config is None:
-            self.text_config = MllamaTextConfig()
-            logger.info("text_config is None, using default mllama text config")
-        elif isinstance(self.text_config, dict):
-            self.text_config = MllamaTextConfig(**self.text_config)
-
-        super().__post_init__(**kwargs)
 
 
 __all__ = ["MllamaConfig", "MllamaTextConfig", "MllamaVisionConfig"]

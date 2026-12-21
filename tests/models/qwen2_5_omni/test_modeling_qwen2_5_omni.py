@@ -19,7 +19,6 @@ import unittest
 from io import BytesIO
 from urllib.request import urlopen
 
-import librosa
 import pytest
 import requests
 
@@ -28,28 +27,35 @@ from transformers import (
     Qwen2_5OmniForConditionalGeneration,
     Qwen2_5OmniThinkerConfig,
     Qwen2_5OmniThinkerForConditionalGeneration,
+    Qwen2_5OmniThinkerModel,
     is_torch_available,
     is_vision_available,
 )
 from transformers.testing_utils import (
     Expectations,
     cleanup,
+    is_librosa_available,
+    require_deterministic_for_accelerator,
+    require_deterministic_for_xpu,
     require_flash_attn,
+    require_librosa,
     require_torch,
     require_torch_accelerator,
     slow,
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
+
+if is_librosa_available():
+    import librosa
 
 if is_torch_available():
     import torch
@@ -58,16 +64,16 @@ if is_vision_available():
     from PIL import Image
 
 
-class Qwen2_5OmniThinkerForConditionalGenerationTester:
-    def __init__(
-        self,
-        parent,
-        batch_size=3,
-        feat_seq_length=30,
-        num_channels=3,
-        image_size=14,
-        seq_length=39,
-        vision_config={
+class Qwen2_5OmniThinkerForConditionalGenerationTester(ModelTesterConfigMixin):
+    defaults = {}
+
+    small_config_overrides = {
+        "batch_size": 3,
+        "feat_seq_length": 30,
+        "num_channels": 3,
+        "image_size": 14,
+        "seq_length": 39,
+        "vision_config": {
             "depth": 2,
             "embed_dim": 32,
             "hidden_act": "quick_gelu",
@@ -82,7 +88,7 @@ class Qwen2_5OmniThinkerForConditionalGenerationTester:
             "fullatt_block_indexes": [0],
             "initializer_range": 0.02,
         },
-        audio_config={
+        "audio_config": {
             "d_model": 32,
             "encoder_attention_heads": 4,
             "encoder_ffn_dim": 32,
@@ -93,7 +99,7 @@ class Qwen2_5OmniThinkerForConditionalGenerationTester:
             "n_window": 100,
             "output_dim": 32,
         },
-        text_config={
+        "text_config": {
             "rope_parameters": {"mrope_section": [1, 1, 2], "rope_type": "default", "type": "default"},
             "vocab_size": 99,
             "hidden_size": 32,
@@ -114,45 +120,36 @@ class Qwen2_5OmniThinkerForConditionalGenerationTester:
             "pad_token_id": 0,
             "initializer_range": 0.02,
         },
-        audio_token_index=1,
-        image_token_index=2,
-        video_token_index=3,
-        position_id_per_seconds=25,
-        seconds_per_chunk=2,
-        audio_start_token_id=4,
-        audio_end_token_id=5,
-        user_token_id=6,
-        vision_start_token_id=7,
-        vision_end_token_id=8,
-        initializer_range=0.02,
-    ):
-        self.parent = parent
-        self.audio_config = audio_config
-        self.vision_config = vision_config
-        self.text_config = text_config
-        self.audio_token_index = audio_token_index
-        self.image_token_index = image_token_index
-        self.video_token_index = video_token_index
-        self.position_id_per_seconds = position_id_per_seconds
-        self.seconds_per_chunk = seconds_per_chunk
-        self.audio_start_token_id = audio_start_token_id
-        self.audio_end_token_id = audio_end_token_id
-        self.vision_start_token_id = vision_start_token_id
-        self.vision_end_token_id = vision_end_token_id
-        self.user_token_id = user_token_id
-        self.initializer_range = initializer_range
-        self.batch_size = batch_size
-        self.feat_seq_length = feat_seq_length
-        self.num_channels = num_channels
-        self.image_size = image_size
-        self.seq_length = seq_length
-        self.is_training = False
+        "audio_token_index": 1,
+        "image_token_index": 2,
+        "video_token_index": 3,
+        "position_id_per_seconds": 25,
+        "seconds_per_chunk": 2,
+        "audio_start_token_id": 4,
+        "audio_end_token_id": 5,
+        "user_token_id": 6,
+        "vision_start_token_id": 7,
+        "vision_end_token_id": 8,
+        "initializer_range": 0.02,
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values["is_training"] = False
 
         # Used from `self.model_tester` by common model tests
-        self.num_hidden_layers = self.text_config["num_hidden_layers"]
-        self.hidden_size = self.text_config["hidden_size"]
-        self.num_attention_heads = self.text_config["num_attention_heads"]
-        self.vocab_size = self.text_config["vocab_size"]
+        text_config = values["text_config"]
+        values["num_hidden_layers"] = text_config["num_hidden_layers"]
+        values["hidden_size"] = text_config["hidden_size"]
+        values["num_attention_heads"] = text_config["num_attention_heads"]
+        values["vocab_size"] = text_config["vocab_size"]
+        return values
+
+    def __init__(self, parent, **kwargs):
+        self.parent = parent
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def get_config(self):
         return Qwen2_5OmniThinkerConfig(
@@ -249,13 +246,22 @@ class Qwen2_5OmniThinkerForConditionalGenerationTester:
 
 @require_torch
 class Qwen2_5OmniThinkerForConditionalGenerationModelTest(
-    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin
 ):
     """
     Model tester for `Qwen2_5OmniThinkerForConditionalGeneration`.
     """
 
-    all_model_classes = (Qwen2_5OmniThinkerForConditionalGeneration,) if is_torch_available() else ()
+    model_tester_class = Qwen2_5OmniThinkerForConditionalGenerationTester
+
+    all_model_classes = (
+        (
+            Qwen2_5OmniThinkerModel,
+            Qwen2_5OmniThinkerForConditionalGeneration,
+        )
+        if is_torch_available()
+        else ()
+    )
     all_generative_model_classes = (Qwen2_5OmniThinkerForConditionalGeneration,) if is_torch_available() else ()
     # pipeline_model_mapping = (
     #     {
@@ -304,9 +310,28 @@ class Qwen2_5OmniThinkerForConditionalGenerationModelTest(
     def test_model_outputs_equivalence(self):
         pass
 
-    @unittest.skip("Qwen2Omni has no base model, model architecture is special")
-    def test_model_base_model_prefix(self):
-        pass
+    def test_inputs_embeds_matches_input_ids(self):
+        # overwrite because `get_rope_index` takes `audio_seqlens` instead of every forward input
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Qwen2_5OmniThinkerModel(config)
+        model.to(torch_device)
+        model.eval()
+
+        inputs = self._prepare_for_class(inputs_dict, Qwen2_5OmniThinkerModel)
+        inputs["position_ids"] = model.get_rope_index(
+            inputs["input_ids"],
+            image_grid_thw=inputs["image_grid_thw"],
+            attention_mask=inputs["attention_mask"],
+            audio_seqlens=inputs["feature_attention_mask"].sum(-1),
+        )[0]
+
+        wte = model.get_input_embeddings()
+        input_ids = inputs.pop("input_ids")
+        inputs_embeds = wte(input_ids)
+        with torch.no_grad():
+            out_ids = model(input_ids=input_ids, **inputs)[0]
+            out_embeds = model(inputs_embeds=inputs_embeds, **inputs)[0]
+        torch.testing.assert_close(out_embeds, out_ids)
 
     def test_sdpa_can_dispatch_composite_models(self):
         # overwrite because Qwen2 is audio+text model (not vision+text)
@@ -325,22 +350,22 @@ class Qwen2_5OmniThinkerForConditionalGenerationModelTest(
                 model_sdpa = model_class.from_pretrained(tmpdirname)
                 model_sdpa = model_sdpa.eval().to(torch_device)
 
-                text_attn = "sdpa" if model.model._supports_sdpa else "eager"
-                audio_attn = "sdpa" if model.audio_tower._supports_sdpa else "eager"
-                vision_attn = "sdpa" if model.visual._supports_sdpa else "eager"
+                text_attn = "sdpa" if model.base_model.language_model._supports_sdpa else "eager"
+                audio_attn = "sdpa" if model.base_model.audio_tower._supports_sdpa else "eager"
+                vision_attn = "sdpa" if model.base_model.visual._supports_sdpa else "eager"
                 # `None` as it is the requested one which will be assigned to each sub-config
                 # Sub-model will dispatch to SDPA if it can (checked below that `SDPA` layers are present)
                 self.assertTrue(model_sdpa.config._attn_implementation == "sdpa")
-                self.assertTrue(model.model.config._attn_implementation == text_attn)
-                self.assertTrue(model.audio_tower.config._attn_implementation == audio_attn)
-                self.assertTrue(model.visual.config._attn_implementation == vision_attn)
+                self.assertTrue(model.base_model.language_model.config._attn_implementation == text_attn)
+                self.assertTrue(model.base_model.audio_tower.config._attn_implementation == audio_attn)
+                self.assertTrue(model.base_model.visual.config._attn_implementation == vision_attn)
 
                 model_eager = model_class.from_pretrained(tmpdirname, attn_implementation="eager")
                 model_eager = model_eager.eval().to(torch_device)
                 self.assertTrue(model_eager.config._attn_implementation == "eager")
-                self.assertTrue(model_eager.model.config._attn_implementation == "eager")
-                self.assertTrue(model_eager.audio_tower.config._attn_implementation == "eager")
-                self.assertTrue(model_eager.visual.config._attn_implementation == "eager")
+                self.assertTrue(model_eager.base_model.language_model.config._attn_implementation == "eager")
+                self.assertTrue(model_eager.base_model.audio_tower.config._attn_implementation == "eager")
+                self.assertTrue(model_eager.base_model.visual.config._attn_implementation == "eager")
 
                 for name, submodule in model_eager.named_modules():
                     class_name = submodule.__class__.__name__
@@ -434,25 +459,6 @@ class Qwen2_5OmniThinkerForConditionalGenerationModelTest(
 
     @unittest.skip("Cannot generate from inputs embeds")
     def test_generate_from_inputs_embeds_with_static_cache(self):
-        pass
-
-    # TODO (joao, raushan): there are multiple standardization issues in this model that prevent this test from
-    # passing, fix me
-    @unittest.skip("Cannot handle 4D attention mask")
-    @pytest.mark.torch_compile_test
-    def test_generate_compile_model_forward_fullgraph(self):
-        pass
-
-    @unittest.skip("Cannot handle 4D attention mask")
-    def test_generate_compilation_all_outputs(self):
-        pass
-
-    @unittest.skip("Cannot handle 4D attention mask")
-    def test_generate_with_static_cache(self):
-        pass
-
-    @unittest.skip("Cannot handle 4D attention mask")
-    def test_custom_4d_attention_mask(self):
         pass
 
     def test_get_rope_index_video_with_audio(self):
@@ -594,16 +600,13 @@ class Qwen2_5OmniThinkerForConditionalGenerationModelTest(
 
 
 @require_torch
+@require_librosa
 class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
     def setUp(self):
         self.processor = AutoProcessor.from_pretrained("Qwen/Qwen2.5-Omni-7B")
-        self.audio_url = (
-            "https://huggingface.co/datasets/raushan-testing-hf/audio-test/resolve/main/glass-breaking-151256.mp3"
-        )
-        self.audio_url_additional = (
-            "https://huggingface.co/datasets/raushan-testing-hf/audio-test/resolve/main/f2641_0_throatclearing.wav"
-        )
-        self.image_url = "https://qianwen-res.oss-accelerate-overseas.aliyuncs.com/Qwen2-VL/demo_small.jpg"
+        self.audio_url = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/glass-breaking-151256.mp3"
+        self.audio_url_additional = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/f2641_0_throatclearing.wav"
+        self.image_url = "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/images/qwen2_vl_demo_small.jpg"
         self.messages = [
             {
                 "role": "user",
@@ -627,6 +630,7 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
         cleanup(torch_device, gc_collect=True)
 
     @slow
+    @require_deterministic_for_accelerator(devices=["rocm"])
     def test_small_model_integration_test(self):
         model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
             "Qwen/Qwen2.5-Omni-7B", dtype=torch.bfloat16, device_map="auto"
@@ -662,12 +666,12 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
 
         expected_pixel_slice = torch.tensor(
             [
-                [0.8792, 0.8792, 0.9084],
-                [1.1858, 1.1858, 1.2296],
-                [1.2004, 1.2004, 1.2150],
-                [1.4340, 1.4340, 1.4194],
-                [1.3902, 1.4048, 1.4194],
-                [1.5216, 1.5362, 1.5362],
+                [0.7344, 0.7344, 0.7344],
+                [0.7461, 0.7461, 0.7461],
+                [0.7344, 0.7344, 0.7344],
+                [0.7461, 0.7461, 0.7461],
+                [0.7344, 0.7344, 0.7344],
+                [0.7344, 0.7344, 0.7344],
             ],
             dtype=torch.bfloat16,
             device="cpu",
@@ -678,13 +682,11 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
         inputs = inputs.to(torch_device)
 
         output = model.generate(
-            **inputs, thinker_temperature=0, thinker_do_sample=False, return_audio=False, thinker_max_new_tokens=20
+            **inputs, thinker_temperature=0, thinker_do_sample=False, generation_mode="text", thinker_max_new_tokens=20
         )
 
         EXPECTED_DECODED_TEXT = Expectations({
-            ("xpu", None): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
-            ("cuda", (8, 6)): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is a glass shattering. The dog in the picture is a Labrador Retriever.",
-            ("rocm", (9, 4)): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
+            (None, None): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog appears to be a Labrador Retriever.",
         }).get_expectation()  # fmt: skip
 
         decoded_text = self.processor.decode(output[0], skip_special_tokens=True)
@@ -705,27 +707,12 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
         ).to(torch_device, dtype=torch.bfloat16)
 
         output = model.generate(
-            **inputs, thinker_temperature=0, thinker_do_sample=False, return_audio=False, thinker_max_new_tokens=20
+            **inputs, thinker_temperature=0, thinker_do_sample=False, generation_mode="text", thinker_max_new_tokens=20
         )
 
         EXPECTED_DECODED_TEXTS = Expectations(
             {
-                ("xpu", 3): [
-                    "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
-                    "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
-                ],
-                ("cuda", 7) : [
-                    "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is of glass shattering, and the dog in the picture is a Labrador Retriever",
-                    "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is of glass shattering, and the dog in the picture is a Labrador Retriever",
-                ],
-                ("cuda", 8): [
-                    "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is a glass shattering. The dog in the picture is a Labrador Retriever.",
-                    "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is a glass shattering. The dog in the picture is a Labrador Retriever.",
-                ],
-                ("rocm", (9, 4)): [
-                    "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
-                    "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
-                ],
+                (None, None): ["system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog appears to be a Labrador Retriever.", "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog appears to be a Labrador Retriever."],
             }
         ).get_expectation()  # fmt: skip
 
@@ -768,7 +755,7 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
         ).to(torch_device, dtype=torch.bfloat16)
 
         output = model.generate(
-            **inputs, thinker_temperature=0, thinker_do_sample=False, return_audio=False, thinker_max_new_tokens=20
+            **inputs, thinker_temperature=0, thinker_do_sample=False, generation_mode="text", thinker_max_new_tokens=20
         )
 
         EXPECTED_DECODED_TEXT = "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog appears to be a Labrador Retriever.\nuser\nHow about this one?\nassistant\nThe sound is a cough."
@@ -783,7 +770,7 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
         model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
             "Qwen/Qwen2.5-Omni-7B", dtype=torch.bfloat16, device_map="auto"
         )
-        audio_url = "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen2-Audio/audio/guess_age_gender.wav"
+        audio_url = "https://huggingface.co/datasets/hf-internal-testing/transformers-synthetic-assets/resolve/main/audio/voice_sample.wav"
 
         messages = [
             {
@@ -817,9 +804,7 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
 
         EXPECTED_DECODED_TEXTS = Expectations(
             {
-                ("xpu", None): "system\nYou are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nuser\n\nassistant\nWell, I can't really guess your age and gender just from your voice. There are so many",
-                ("cuda", 7): "system\nYou are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nuser\n\nassistant\nWell, I can try. But it's not always that accurate. I might be able to make",
-                ("cuda", 8): "system\nYou are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nuser\n\nassistant\nWell, I can't really guess your age and gender just from your voice. There are so many",
+                (None, None): 'system\nYou are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nuser\n\nassistant\n嗯，这声音听起来像是某种电子设备发出的提示音呢。可能是手机收到消息，',
             }
         )  # fmt: skip
         EXPECTED_DECODED_TEXT = EXPECTED_DECODED_TEXTS.get_expectation()
@@ -829,6 +814,88 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
         self.assertFalse(torch.isnan(output[1]).any().item())
 
     @slow
+    def test_small_model_integration_test_batch_audio_matches_single(self):
+        model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
+            "Qwen/Qwen2.5-Omni-7B", dtype=torch.bfloat16, device_map="auto"
+        )
+        texts = [
+            "Hello, I'm Qwen. How can I help you today?",
+            "The weather is nice today. Let's go for a walk.",
+        ]
+        conversations = [
+            [
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.",
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"Please read the following text aloud exactly as written, with no additional commentary:\n\n{text}",
+                        }
+                    ],
+                },
+            ]
+            for text in texts
+        ]
+
+        torch.manual_seed(0)
+        single_audio_outputs = []
+        for conversation in conversations:
+            inputs = self.processor.apply_chat_template(
+                [conversation],
+                tokenize=True,
+                add_generation_prompt=True,
+                return_dict=True,
+                return_tensors="pt",
+                processor_kwargs={"padding": True},
+            ).to(torch_device, dtype=torch.bfloat16)
+            output = model.generate(
+                **inputs,
+                generation_mode="audio",
+                thinker_temperature=0,
+                thinker_do_sample=False,
+                thinker_max_new_tokens=20,
+                talker_do_sample=False,
+                talker_max_new_tokens=10,
+            )
+            single_audio_outputs.append(output[1].reshape(-1))
+
+        torch.manual_seed(0)
+        inputs = self.processor.apply_chat_template(
+            conversations,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=True,
+            return_tensors="pt",
+            processor_kwargs={"padding": True},
+        ).to(torch_device, dtype=torch.bfloat16)
+        self.assertIn("attention_mask", inputs)
+        output = model.generate(
+            **inputs,
+            generation_mode="audio",
+            thinker_temperature=0,
+            thinker_do_sample=False,
+            thinker_max_new_tokens=20,
+            talker_do_sample=False,
+            talker_max_new_tokens=10,
+        )
+        batch_audio_output = output[1]
+
+        self.assertEqual(len(batch_audio_output), len(conversations))
+        for batch_audio, single_audio in zip(batch_audio_output, single_audio_outputs):
+            self.assertEqual(batch_audio.shape, single_audio.shape)
+            torch.testing.assert_close(batch_audio, single_audio, rtol=1e-3, atol=1e-3)
+
+    @slow
+    @require_deterministic_for_xpu
     def test_small_model_integration_test_token2wav_regression(self):
         """
         reproducer (for the expected values below): https://gist.github.com/ebezzam/12286028df44e91434f7c770efc4e5b5
@@ -887,6 +954,19 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
                     0.026562, 0.038278, 0.024461, -0.029035, 0.022179,
                     -0.024967, -0.020832, 0.000076, 0.005978, -0.004948,
                 ]),
+                ("xpu", 5): torch.tensor([
+                    0.000079, 0.000007, 0.000007, 0.000009, 0.000009,
+                    0.000009, 0.000009, 0.000009, 0.000007, 0.000007,
+                    0.000392, -0.016132, 0.006462, 0.009940, -0.009721,
+                    0.004198, -0.000167, -0.000574, 0.000044, 0.000064,
+                    -0.014700, -0.081764, -0.016464, 0.076095, -0.003524,
+                    -0.017313, 0.069877, -0.008103, -0.027808, 0.028201,
+                    -0.000133, 0.038952, -0.045097, 0.040710, 0.059897,
+                    -0.018854, -0.018391, -0.002326, 0.010772, 0.035893,
+                    0.026579, 0.038340, 0.024467, -0.029059, 0.022177,
+                    -0.024900, -0.020867, 0.000075, 0.005977, -0.004936,
+                ]),
+                ("tpu", None): torch.tensor([0.000079, 0.000007, 0.000007, 0.000009, 0.000009, 0.000009, 0.000009, 0.000009, 0.000008, 0.000007, 0.000212, 0.018790, 0.001398, 0.001358, -0.002449, 0.002275, -0.000332, -0.000340, -0.000240, -0.016284, 0.052364, 0.010209, 0.013958, -0.002384, -0.027108, -0.014367, -0.004363, -0.002195, 0.001068, 0.057613, 0.007047, 0.002064, 0.022291, 0.004377, -0.049748, 0.032778, 0.017848, 0.067838, 0.013756, 0.050506, -0.063753, -0.038897, 0.021005, -0.043925, -0.020362, -0.027115, 0.044673, -0.007522, 0.005693, 0.027139]),
             }
         )  # fmt: skip
         expected_signature = expected_signatures.get_expectation()
@@ -897,6 +977,8 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", 8): (0.027017, 0.027016),
                 ("cuda", 9): (0.027019, 0.027018),
+                ("xpu", 5): (0.027021, 0.027020),
+                ("tpu", None): (0.029475, 0.029474),
             }
         )  # fmt: skip
         expected_std, expected_rms = expected_stats.get_expectation()
@@ -923,12 +1005,10 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
             padding=True,
         ).to(torch_device)
 
-        output = model.generate(**inputs, thinker_temperature=0, thinker_do_sample=False, return_audio=False)
+        output = model.generate(**inputs, thinker_temperature=0, thinker_do_sample=False, generation_mode="text")
 
         EXPECTED_DECODED_TEXT = Expectations({
-            ("cuda", None): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog appears to be a Labrador Retriever.",
-            ("cuda", (8, 6)): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
-            ("rocm", (9, 4)): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
+            (None, None): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog appears to be a Labrador Retriever.",
         }).get_expectation()  # fmt: skip
 
         decoded_texts = self.processor.batch_decode(output, skip_special_tokens=True)
@@ -1031,3 +1111,26 @@ class Qwen2_5OmniToken2WavMaxPositionEmbeddingsTest(unittest.TestCase):
         self.assertEqual(output.shape[0], batch_size)
         self.assertEqual(output.shape[1], self.config.mel_dim)
         self.assertEqual(output.shape[2], 100)  # 50 tokens * 2 repeats
+
+    def test_batched_sample_with_classifier_free_guidance(self):
+        """Verify batched Token2Wav sampling works with classifier-free guidance enabled."""
+        batch_size = 2
+        num_speech_tokens = 4
+        num_frames = 200
+
+        conditioning_vector = torch.randn(batch_size, self.config.enc_emb_dim, device=torch_device)
+        reference_mel = torch.randn(batch_size, num_frames, self.config.mel_dim, device=torch_device)
+        quantized_code = torch.randint(0, self.config.num_embeds, (batch_size, num_speech_tokens), device=torch_device)
+
+        output = self.model.sample(
+            conditioning_vector=conditioning_vector,
+            reference_mel_spectrogram=reference_mel,
+            quantized_code=quantized_code,
+            num_steps=2,
+            guidance_scale=0.5,
+        )
+
+        self.assertEqual(len(output.shape), 3)
+        self.assertEqual(output.shape[0], batch_size)
+        self.assertEqual(output.shape[1], self.config.mel_dim)
+        self.assertEqual(output.shape[2], num_speech_tokens * self.config.repeats)

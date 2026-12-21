@@ -23,14 +23,14 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig
-from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...masking_utils import build_attention_mask_from_topk
 from ...modeling_layers import GenericForSequenceClassification, GenericForTokenClassification
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import auto_docstring, logging
+from ...utils import TransformersKwargs, auto_docstring, logging
+from ...utils.deprecation import deprecate_kwarg
 from ..clip.modeling_clip import CLIPMLP
 from ..deepseek_v3.modeling_deepseek_v3 import (
-    DeepseekV3RMSNorm,
     apply_rotary_pos_emb_interleave,
     eager_attention_forward,
 )
@@ -44,9 +44,10 @@ from ..deepseek_v32.modeling_deepseek_v32 import (
     DeepseekV32Model,
     DeepseekV32MoE,
     DeepseekV32PreTrainedModel,
-    DeepseekV32RotaryEmbedding,
     DeepseekV32TopkRouter,
+    yarn_apply_mscale,
 )
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 
 
 logger = logging.get_logger(__name__)
@@ -71,7 +72,7 @@ class AXK2Config(DeepseekV32Config):
     index_n_heads (`int`, *optional*, defaults to 16):
         Number of heads for the indexer projections (DSA).
     gated_norm_rank (`int`, *optional*, defaults to 16):
-        Bottleneck rank for the low-rank input-dependent gate used by `AXK2GatedRMSNorm`. The gate wraps
+        Bottleneck rank for the low-rank input-dependent gate used by `AXK2RMSNormGated`. The gate wraps
         `input_layernorm` on every layer and `post_attention_layernorm` on MoE layers.
 
     ```python
@@ -126,9 +127,6 @@ class AXK2Config(DeepseekV32Config):
         "layers.*.self_attn.kv_a_proj_with_mqa": "mla_kv_a_proj",
         "layers.*.self_attn.kv_b_proj": "colwise",
         "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_experts.gate_proj": "colwise",
         "layers.*.mlp.shared_experts.up_proj": "colwise",
         "layers.*.mlp.shared_experts.down_proj": "rowwise",
@@ -154,7 +152,7 @@ class AXK2Config(DeepseekV32Config):
 
         # Indexer cache needed so DSA to indicate correct cache
         if self.layer_types is None:
-            self.layer_types = ["deepseek_sparse_attention"] * self.num_hidden_layers
+            self.layer_types = ["indexed_attention"] * self.num_hidden_layers
 
         PreTrainedConfig.__post_init__(self, **kwargs)
 
@@ -179,7 +177,7 @@ class AXK2Config(DeepseekV32Config):
                 raise ValueError(f"`topk_group` ({self.topk_group}) cannot exceed `n_group` ({self.n_group}).")
 
 
-class AXK2RMSNorm(DeepseekV3RMSNorm):
+class AXK2RMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -191,16 +189,16 @@ class AXK2GateMLP(CLIPMLP):
         self.fc2 = nn.Linear(config.gated_norm_rank, config.hidden_size, bias=False)
 
 
-class AXK2GatedRMSNorm(nn.Module):
+class AXK2RMSNormGated(nn.Module):
     """RMSNorm followed by a low-rank input-dependent sigmoid gate (Megatron `GatedNormWrapper`):
 
     y = RMSNorm(x)
     return y * sigmoid(gate_mlp(y))
     """
 
-    def __init__(self, config: AXK2Config, eps: float):
+    def __init__(self, config: AXK2Config):
         super().__init__()
-        self.norm = AXK2RMSNorm(config.hidden_size, eps=eps)
+        self.norm = AXK2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp = AXK2GateMLP(config)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -208,14 +206,12 @@ class AXK2GatedRMSNorm(nn.Module):
         return (y * torch.sigmoid(self.mlp(y).float())).to(y.dtype)
 
 
-class AXK2RotaryEmbedding(DeepseekV32RotaryEmbedding):
+class AXK2RotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
 class AXK2Indexer(DeepseekV32Indexer):
-    def __init__(self, config: AXK2Config, layer_idx: int):
-        super().__init__(config, layer_idx)
-        self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-5)
+    pass
 
 
 class AXK2TopkRouter(DeepseekV32TopkRouter):
@@ -267,23 +263,61 @@ class AXK2MoE(DeepseekV32MoE):
 
 class AXK2Attention(DeepseekV32Attention):
     def __init__(self, config: AXK2Config, layer_idx: int):
-        super().__init__()
-        # Fused projection for q and gate, needs to be kept fused as the FP8 scales won't match otherwise in split variation
-        del self.q_proj
-        del self.q_b_proj
+        nn.Module.__init__(self)
+        self.config = config
+        self.layer_idx = layer_idx
+        self.attention_dropout = config.attention_dropout
+        self.hidden_size = config.hidden_size
+        self.num_heads = config.num_attention_heads
 
+        self.q_lora_rank = config.q_lora_rank
+        self.qk_rope_head_dim = config.qk_rope_head_dim
+        self.kv_lora_rank = config.kv_lora_rank
+        self.v_head_dim = config.v_head_dim
+        self.qk_nope_head_dim = config.qk_nope_head_dim
+        self.qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
+
+        self.is_causal = True
+        self.is_mla = False  # DSA attention always expands the latents for now
+        # Unlike DeepseekV3.2, this model does not use q_b_proj
+        self.q_a_proj = nn.Linear(self.hidden_size, self.q_lora_rank, bias=config.attention_bias)
+        self.q_a_layernorm = AXK2RMSNorm(self.q_lora_rank)
+        # Fused projection for q and gate, needs to be kept fused as the FP8 scales won't match otherwise when split
         self.q_gate_proj = nn.Linear(
-            2 * config.q_lora_rank, self.num_heads * (self.qk_head_dim + self.v_head_dim), bias=False
+            2 * self.q_lora_rank, self.num_heads * (self.qk_head_dim + self.v_head_dim), bias=False
         )
 
+        self.kv_a_proj_with_mqa = nn.Linear(
+            self.hidden_size,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            bias=config.attention_bias,
+        )
+        self.kv_a_layernorm = AXK2RMSNorm(self.kv_lora_rank)
+        self.kv_b_proj = nn.Linear(
+            self.kv_lora_rank,
+            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+            bias=False,
+        )
+
+        self.o_proj = nn.Linear(
+            self.num_heads * self.v_head_dim,
+            self.hidden_size,
+            bias=config.attention_bias,
+        )
+
+        self.scaling = yarn_apply_mscale(config.rope_parameters, self.qk_head_dim ** (-0.5))
+        self.indexer = AXK2Indexer(config, layer_idx)
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None = None,
+        attention_mask: torch.Tensor,
+        cache: Cache | None = None,
         position_ids: torch.Tensor | None = None,
-        **kwargs: Unpack[FlashAttentionKwargs],
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch_size, seq_length = hidden_states.shape[:-1]
         query_gate_shape = (batch_size, seq_length, -1, self.qk_head_dim + self.v_head_dim)
@@ -301,44 +335,37 @@ class AXK2Attention(DeepseekV32Attention):
 
         compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
         kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        k_pass = self.kv_a_layernorm(kv_pass)
+        # Both latents are viewed as single-head, 4D tensors, as expected by `expand_kv`
+        k_pass = self.kv_a_layernorm(kv_pass).view(batch_size, 1, seq_length, self.kv_lora_rank)
         k_rot = k_rot.view(batch_size, 1, seq_length, self.qk_rope_head_dim)
 
         cos, sin = position_embeddings
         q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin)
 
+        # Cache read / write is performed while latent KV is still compressed
+        if cache is not None:
+            k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
+
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
-
-        # The indexer scores against a 3D `[B, S, T]` mask; the attention mask is 4D `[B, 1, S, T]`.
-        indexer_mask = attention_mask[:, 0, :, :] if attention_mask is not None else None
+        # The indexer handles padding and causality; no dense causal mask is needed.
         topk_indices = self.indexer(
-            hidden_states,
-            q_compressed,
-            position_embeddings,
-            indexer_mask,
-            position_ids,
-            past_key_values=past_key_values,
+            hidden_states=hidden_states,
+            q_resid=q_resid,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            cache=cache,
+            **kwargs,
         )
 
-        sparse_indices = None
-        if self.config._attn_implementation in ("eager", "sdpa"):
-            index_mask = (
-                topk_indices.new_ones((batch_size, seq_length, key_states.shape[2]), dtype=torch.bool)
-                .scatter(-1, topk_indices.long(), False)
-                .unsqueeze(1)
-            )
-            if attention_mask is None:
-                key_positions = torch.arange(key_states.shape[2], device=hidden_states.device)
-                index_mask = index_mask | (key_positions[None, None, None, :] > position_ids[:, None, :, None])
-                attention_mask = hidden_states.new_zeros((batch_size, 1, seq_length, key_states.shape[2]))
-            attention_mask = attention_mask.masked_fill(index_mask, torch.finfo(hidden_states.dtype).min)
-        else:
-            sparse_indices = topk_indices
+        attention_mask = build_attention_mask_from_topk(
+            self.config,
+            topk_indices=topk_indices,
+            query_states=query_states,
+            kv_length=key_states.shape[2],
+        )
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -351,7 +378,7 @@ class AXK2Attention(DeepseekV32Attention):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
-            indices=sparse_indices,  # consumed by flash_mla_with_kvcache; ignored by eager / SDPA
+            indices=topk_indices,
             **kwargs,
         )
 
@@ -365,9 +392,9 @@ class AXK2Attention(DeepseekV32Attention):
 class AXK2DecoderLayer(DeepseekV32DecoderLayer):
     def __init__(self, config: AXK2Config, layer_idx: int):
         super().__init__(config, layer_idx)
-        self.input_layernorm = AXK2GatedRMSNorm(config, eps=config.rms_norm_eps)
+        self.input_layernorm = AXK2RMSNormGated(config)
         self.post_attention_layernorm = (
-            AXK2GatedRMSNorm(config, eps=config.rms_norm_eps)
+            AXK2RMSNormGated(config)
             if config.mlp_layer_types[layer_idx] == "sparse"
             else AXK2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         )
@@ -376,7 +403,6 @@ class AXK2DecoderLayer(DeepseekV32DecoderLayer):
 class AXK2PreTrainedModel(DeepseekV32PreTrainedModel):
     _keys_to_ignore_on_load_unexpected = ["inv_freq"]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
         if isinstance(module, AXK2TopkRouter):

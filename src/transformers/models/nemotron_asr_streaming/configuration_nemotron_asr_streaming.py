@@ -44,6 +44,8 @@ class NemotronAsrStreamingEncoderConfig(PreTrainedConfig):
         The kernel size of the subsampling convolution layers.
     subsampling_conv_stride (`int`, *optional*, defaults to 2):
         The stride of the subsampling convolution layers.
+    subsampler_hidden_act (`str`, *optional*, defaults to `"relu"`):
+        Activation function of the subsampling convolution layers.
     dropout_positions (`float`, *optional*, defaults to 0.0):
         The dropout ratio for the positions in the input sequence.
     scale_input (`bool`, *optional*, defaults to `True`):
@@ -72,13 +74,13 @@ class NemotronAsrStreamingEncoderConfig(PreTrainedConfig):
     """
 
     model_type = "nemotron_asr_streaming_encoder"
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     hidden_size: int = 1024
     num_hidden_layers: int = 24
     num_attention_heads: int = 8
     intermediate_size: int = 4096
     hidden_act: str = "silu"
+    subsampler_hidden_act: str = "relu"
     attention_bias: bool = True
     convolution_bias: bool = True
     conv_kernel_size: int = 9
@@ -119,10 +121,6 @@ class NemotronAsrStreamingEncoderConfig(PreTrainedConfig):
 @strict
 class NemotronAsrStreamingConfig(PreTrainedConfig):
     r"""
-    This is the NemotronAsrStreaming transducer configuration. The RNN-T (RNN Transducer) joint network emits token
-    logits only (so the joint head outputs just `vocab_size` logits), and during greedy decoding the encoder
-    frame pointer advances by exactly one frame on each blank emission.
-
     decoder_hidden_size (`int`, *optional*, defaults to 640):
         Hidden size of the LSTM prediction network (NeMo's `pred_hidden`). The joint network projects both
         encoder and decoder outputs to this size (NeMo's `joint_hidden`, which all known checkpoints set equal
@@ -154,7 +152,7 @@ class NemotronAsrStreamingConfig(PreTrainedConfig):
     """
 
     model_type = "nemotron_asr_streaming"
-    sub_configs = {"encoder_config": NemotronAsrStreamingEncoderConfig}
+    sub_configs_defaults = {"encoder_config": NemotronAsrStreamingEncoderConfig}
     vocab_size: int = 1025
     decoder_hidden_size: int = 640
     num_decoder_layers: int = 2
@@ -166,12 +164,8 @@ class NemotronAsrStreamingConfig(PreTrainedConfig):
     is_encoder_decoder: bool = True
 
     def __post_init__(self, **kwargs):
-        if isinstance(self.encoder_config, dict):
-            self.encoder_config = NemotronAsrStreamingEncoderConfig(**self.encoder_config)
-        elif self.encoder_config is None:
-            self.encoder_config = NemotronAsrStreamingEncoderConfig()
-        self.initializer_range = self.encoder_config.initializer_range
         super().__post_init__(**kwargs)
+        self.initializer_range = self.encoder_config.initializer_range
 
 
 __all__ = ["NemotronAsrStreamingConfig", "NemotronAsrStreamingEncoderConfig"]
