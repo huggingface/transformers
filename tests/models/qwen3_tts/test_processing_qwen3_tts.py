@@ -203,6 +203,8 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         super().setUp()
         if self._testMethodName.startswith("test_apply_chat_template_assistant_mask"):
             self.skipTest(reason="Qwen3-TTS generates audio: its `assistant` turns hold recordings, not text to mask.")
+        if self._testMethodName in ("test_apply_chat_template_audio_0", "test_apply_chat_template_audio_2"):
+            self.skipTest(reason="The processor returns PyTorch tensors only, not NumPy arrays.")
         if self._testMethodName.startswith(("test_apply_chat_template_audio", "test_subprocessor_defaults_0_text")):
             self.skipTest(
                 reason="`input_ids` is the model's text stream laid out from the rendered prompt (the control tokens' "
