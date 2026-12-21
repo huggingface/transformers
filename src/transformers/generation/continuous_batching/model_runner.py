@@ -264,14 +264,14 @@ class ModelRunner:
     def _sample(self, scores: torch.Tensor, output_ids: torch.Tensor, is_greedy: bool = False) -> None:
         """Private method to sample next tokens from the scores. A greedy batch takes the largest score of each row."""
         do_sample = self.do_sample and not is_greedy
-        use_kernel = do_sample and self.sampling_kernel is not None
+        kernel = self.sampling_kernel if do_sample else None
 
         # The kernel draws the tokens, and gives their log probabilities, without a softmax over the vocabulary
-        if use_kernel and self.return_logprobs:
-            next_tokens, logprobs = self.sampling_kernel.pick_tokens(scores[0], return_logprobs=True)
+        if kernel is not None and self.return_logprobs:
+            next_tokens, logprobs = kernel.random_sample(scores[0], return_logprobs=True)
             next_tokens = next_tokens.unsqueeze(-1)  # shape [num_logits, 1]
-        elif use_kernel:
-            next_tokens = self.sampling_kernel.pick_tokens(scores[0]).unsqueeze(-1)  # shape [num_logits, 1]
+        elif kernel is not None:
+            next_tokens = kernel.random_sample(scores[0]).unsqueeze(-1)  # shape [num_logits, 1]
         else:
             # Apply softmax if we are sampling or if we are generating log probabilities
             if self.return_logprobs or do_sample:

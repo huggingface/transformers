@@ -388,11 +388,10 @@ class ContinuousBatchProcessor:
         self.distributed_helper = distributed_helper
 
         # Generation-related attributes
-        self.do_sample = getattr(generation_config, "do_sample", True)
-        # Greedy by default: a request can still sample, by setting a temperature, a top-k or a top-p
-        sampling_processor = logit_processor.sampling_processor
-        if sampling_processor is not None and not sampling_processor.samples_by_default:
-            self.do_sample = True
+        # With the sampling processor, a request can sample whatever the config says, by setting one of its values
+        self.do_sample = (
+            getattr(generation_config, "do_sample", True) or logit_processor.sampling_processor is not None
+        )
         self.return_logprobs = continuous_batching_config.return_logprobs
 
         # Get an integer seed for the TP group. Also work for no TP.

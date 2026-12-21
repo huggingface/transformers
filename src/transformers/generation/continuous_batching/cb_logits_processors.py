@@ -320,7 +320,7 @@ class ContinuousBatchingFusedSamplingLogitsWarper(ContinuousBatchingLogitsProces
         top_p = tensor_args[2, :num_rows].view(dtype=torch.float32)
 
         if self.kernel is not None and scores.is_cuda:
-            return self.kernel.filter_scores(scores, temperature, top_k, top_p, self.filter_value)
+            return self.kernel.apply_top_k_top_p(scores, temperature, top_k, top_p, self.filter_value)
 
         scores = scores / temperature.unsqueeze(-1)
         num_candidates = vocab_size
