@@ -159,7 +159,7 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         for kwargs in ({"return_metadata": False}, {"videos_kwargs": {"return_metadata": False}}):
             output = self.get_processor()(
                 text="<video>",
-                videos=self.prepare_videos_inputs(),
+                videos=np.zeros((3, 32, 64, 3), dtype=np.uint8),
                 video_metadata=metadata,
                 temporal_patch_size=patch_size,
                 add_timestamps=bool(expected_times),

@@ -195,6 +195,10 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
         self.assertTrue(torch.isfinite(logits).all())
 
     def test_cached_video_generation(self):
+        """Cache the first video so only the second needs pixels or features on resume.
+
+        Use positions from the full prompt and compare generated tokens and logits with full recomputation.
+        """
         model = HYV4VLForConditionalGeneration(self.model_tester.get_config()).to(torch_device).eval()
         first, second = (self.model_tester.prepare_multimodal_inputs(video_grid=(n, 4, 4)) for n in (1, 2))
         media = {key: second[key] for key in ("pixel_values_videos", "video_grid_thw")}
