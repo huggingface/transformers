@@ -82,7 +82,6 @@ if is_torch_available():
     from torch.export.decomp_utils import CustomDecompTable
 
     from ..integrations.moe import _default_apply_gate
-    from ..integrations.sdpa_attention import repeat_kv
     from ..modeling_utils import PreTrainedModel
 
 
@@ -1556,16 +1555,8 @@ def _patch_interpolate(original):
 
 @register_patch("openvino", "torch.nn.functional.scaled_dot_product_attention")
 def _patch_sdpa(original):
-    """Pre-expand K/V to Q's head count before calling SDPA.
-
-    Also clamps the additive mask so fully-masked rows stay finite: such a row then gets the uniform
+    """Clamp the additive mask so fully-masked rows stay finite: such a row then gets the uniform
     average the mask describes, as transformers' eager attention gives it with a dtype-minimum mask.
-
-        OV's ``opset13::ScaledDotProductAttention`` op rejects GQA shapes (e.g. Q=[B,4,T,D],
-        K/V=[B,2,T,D]) with ``Key input shape not compatible with other inputs``. Repeating K/V with
-        ``repeat_kv`` (unsqueeze, expand, reshape) keeps the math identical and gives OV matching
-        shapes, in the form OV's CPU plugin fuses with a stateful KV cache: a ``repeat_interleave``
-        (a ``Gather``) between the cache and the attention leaves every attention decomposed.
     """
 
     def patch(query, key, value, attn_mask=None, *args, **kwargs):
@@ -1583,11 +1574,6 @@ def _patch_sdpa(original):
                 )
             else:
                 attn_mask = attn_mask.clamp_min(masked_value)
-        q_heads, k_heads = query.shape[-3], key.shape[-3]
-        if q_heads != k_heads and q_heads % k_heads == 0:
-            reps = q_heads // k_heads
-            key = repeat_kv(key, reps)
-            value = repeat_kv(value, reps)
         # OV's SDPA op takes no `scale` from the traced graph (the aten node's scalar `scale` isn't
         # surfaced as a frontend input), so it always applies its own default ``head_dim**-0.5``. Models
         # with a non-default scale (T5-family fold ``1/sqrt(d)`` into init and pass ``scale=1.0``) would be
@@ -2339,6 +2325,49 @@ def _convert_bmm(context):
     return [identity.output(0)]
 
 
+def _enable_gqa(context):
+    """Return whether the SDPA node has `enable_gqa=True`. `torch.export` stores it as a keyword."""
+    if not context.has_attribute("enable_gqa"):
+        return False
+    flag = context.get_input("enable_gqa")
+    return flag.get_node().get_type_name() == "Constant" and bool(flag.get_node().get_data())
+
+
+def _repeat_kv_heads(kv, query):
+    """Repeat `kv` heads to the query head count with `Unsqueeze -> Broadcast -> Reshape`.
+
+    Rank-4 SDPA batch dims must be broadcast-compatible: Q/K/V heads must match, unless the
+    KV head count is 1. Head counts come from `ShapeOf`: a static export can still leave the
+    head axis dynamic in the PartialShape. This is the same layout as `repeat_kv`, and the
+    form the CPU plugin fuses with a stateful KV cache.
+    """
+    shape = ov_ops.shape_of(kv, output_type="i64")
+    query_shape = ov_ops.shape_of(query, output_type="i64")
+    axis0 = ov_ops.constant([0])
+    step = ov_ops.constant([1])
+    rank = ov_ops.shape_of(shape, output_type="i64")
+    query_rank = ov_ops.shape_of(query_shape, output_type="i64")
+    kv_heads = ov_ops.slice(
+        shape, ov_ops.add(rank, ov_ops.constant([-3])), ov_ops.add(rank, ov_ops.constant([-2])), step, axis0
+    )
+    query_heads = ov_ops.slice(
+        query_shape,
+        ov_ops.add(query_rank, ov_ops.constant([-3])),
+        ov_ops.add(query_rank, ov_ops.constant([-2])),
+        step,
+        axis0,
+    )
+    repeats = ov_ops.divide(query_heads, kv_heads)
+    prefix = ov_ops.slice(shape, ov_ops.constant([0]), ov_ops.add(rank, ov_ops.constant([-2])), step, axis0)
+    suffix = ov_ops.slice(shape, ov_ops.add(rank, ov_ops.constant([-2])), rank, step, axis0)
+    # OpenVINO Unsqueeze axes are relative to the output rank: -3 maps [B, Hk, S, D] to [B, Hk, 1, S, D].
+    unsqueezed = ov_ops.unsqueeze(kv, ov_ops.constant(-3))
+    target = ov_ops.concat([prefix, repeats, suffix], axis=0)
+    broadcasted = ov_ops.broadcast(unsqueezed, target, broadcast_spec="BIDIRECTIONAL")
+    batch = ov_ops.slice(shape, ov_ops.constant([0]), ov_ops.add(rank, ov_ops.constant([-3])), step, axis0)
+    return ov_ops.reshape(broadcasted, ov_ops.concat([batch, query_heads, suffix], axis=0), special_zero=False)
+
+
 def _convert_sdpa(context):
     """Convert ``aten.scaled_dot_product_attention`` — wrapping OV's op with a mask-dtype fix.
 
@@ -2346,10 +2375,16 @@ def _convert_sdpa(context):
     ``aten.expand`` promotes bool masks to ``i64`` during OV translation, so we insert a
     ``Convert(→ boolean)`` on the mask input before instantiating the op.
 
+    OV SDPA has no `enable_gqa`. Rank-4 batch dims must be broadcast-compatible, so
+    `enable_gqa=True` with fewer KV heads expands K/V with `_repeat_kv_heads`.
+
     The aten node's scalar ``scale`` is not surfaced as a frontend input here, so OV always applies its
     own ``head_dim**-0.5`` default; a non-default scale is instead folded into the query up in
-    ``_patch_sdpa``. Q/K/V pass through unchanged."""
+    ``_patch_sdpa``."""
     q, k, v = context.get_input(0), context.get_input(1), context.get_input(2)
+    if _enable_gqa(context):
+        k = _repeat_kv_heads(k, q)
+        v = _repeat_kv_heads(v, q)
     # A ``None`` FX arg reaches the extension as an unconverted ``PtFrameworkNode``.
     mask = None
     if context.get_input_size() > 3:
