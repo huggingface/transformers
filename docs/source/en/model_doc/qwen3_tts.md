@@ -25,7 +25,9 @@ The abstract from the paper is the following:
 
 *We release Qwen3-TTS, a series of powerful speech generation models offering comprehensive support for voice clone, voice design, ultra-high-quality human-like speech generation, and natural language-based voice control. Powered by the self-developed Qwen3-TTS-Tokenizer-12Hz, it achieves efficient acoustic compression and high-dimensional semantic modeling of speech signals. Utilizing a discrete multi-codebook LM architecture, it realizes full-information end-to-end speech modeling that completely bypasses the information bottlenecks and cascading errors inherent in traditional LM+DiT schemes. It covers 10 major languages (Chinese, English, Japanese, Korean, German, French, Russian, Portuguese, Spanish, and Italian) and supports streaming generation with end-to-end latency as low as 97ms.*
 
-The model checkpoints can be found [here](https://huggingface.co/collections/Qwen/qwen3-tts-hf).
+The converted checkpoints are [Base](https://huggingface.co/shahvandit/qwen3-tts-base-hf) (voice cloning),
+[CustomVoice](https://huggingface.co/shahvandit/qwen3-tts-customvoice-hf) (built-in speakers) and
+[VoiceDesign](https://huggingface.co/shahvandit/qwen3-tts-voicedesign-hf) (voice descriptions).
 
 <!-- TODO: contact Qwen to add checkpoints to their org! -->
 
@@ -166,12 +168,24 @@ audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
 processor.save_audio(audio, "output_cloned.wav")
 ```
 
-For in-context cloning, put the reference transcript and recording in earlier turns, followed by the text to speak:
+For in-context cloning, the original's default cloning mode, put the reference transcript and recording in earlier
+turns, followed by the text to speak:
 
 ```python
+from datasets import Audio, load_dataset
+from transformers import AutoModelForTextToWaveform, AutoProcessor
+
+model_id = "shahvandit/qwen3-tts-base-hf"
+processor = AutoProcessor.from_pretrained(model_id)
+model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
+
+dataset = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
+dataset = dataset.cast_column("audio", Audio(sampling_rate=24000))
+reference = dataset[0]
+
 conversation = [
-    {"role": "user", "content": "The transcript of the reference recording."},
-    {"role": "assistant", "content": [{"type": "audio", "audio": reference_audio}]},
+    {"role": "user", "content": reference["text"]},
+    {"role": "assistant", "content": [{"type": "audio", "audio": reference["audio"]["array"]}]},
     {"role": "user", "content": "Text to speak in that voice."},
 ]
 inputs = processor.apply_chat_template(
@@ -179,6 +193,7 @@ inputs = processor.apply_chat_template(
 ).to(model.device)
 outputs = model.generate(**inputs)
 audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
+processor.save_audio(audio, "output_in_context.wav")
 ```
 
 ### Training
