@@ -21,12 +21,15 @@ from ...audio_utils import AudioInput, make_list_of_audio
 from ...feature_extraction_utils import BatchFeature
 from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import TextInput
-from ...utils import auto_docstring, is_torch_available
+from ...utils import auto_docstring, is_soundfile_available, is_torch_available, requires_backends
 from ...utils.import_utils import requires
 
 
 if is_torch_available():
     import torch
+
+if is_soundfile_available():
+    import soundfile as sf
 
 
 class Qwen3TTSProcessorKwargs(ProcessingKwargs, total=False):
@@ -575,7 +578,6 @@ class Qwen3TTSProcessor(ProcessorMixin):
             waveforms.append(waveform[: num_frames * samples_per_frame].float().cpu())
         return waveforms[0] if is_single else waveforms
 
-    @requires(backends=("soundfile",))
     def save_audio(
         self,
         audio: AudioInput,
@@ -592,8 +594,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
         sampling_rate (`int`, *optional*):
             Sampling rate of the waveforms, the feature extractor's (the audio tokenizer's) by default.
         """
-        import soundfile as sf
-
+        requires_backends(self, ["soundfile"])
         sampling_rate = self.feature_extractor.sampling_rate if sampling_rate is None else sampling_rate
         audio = make_list_of_audio(audio)
         if isinstance(saving_path, (str, Path)):
