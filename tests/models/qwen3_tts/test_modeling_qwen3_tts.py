@@ -516,6 +516,12 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
     def get_model(self):
         torch.manual_seed(0)
         model = Qwen3TTSForConditionalGeneration(Qwen3TTSModelTester(self).get_config()).to(torch_device).eval()
+        # the default initialization makes the text embeddings far smaller than the audio frames': scaled up to their
+        # size, both the text still to speak and the generated frames steer generation, and the tests see how it reads
+        # each of them
+        for parameter in model.model.text_projection.parameters():
+            parameter.data.normal_(std=0.05)
+        model.model.text_embedding.weight.data.normal_(std=1.0)
         model.generation_config = GenerationConfig(
             do_sample=False, max_new_tokens=6, return_dict_in_generate=True, subtalker_dosample=False
         )
