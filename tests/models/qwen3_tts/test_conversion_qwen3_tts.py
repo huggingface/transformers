@@ -245,6 +245,8 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 config.code_predictor_config.vocab_size = 2048
                 reference = Qwen3TTSForConditionalGeneration(config).eval()
                 original_config = _to_original_schema(config.to_dict())
+                # another id than the tokenizer's, which the model and the processor both take
+                original_config["tts_pad_token_id"] = 0
                 talker = original_config["talker_config"]
                 rope = talker.pop("rope_parameters")
                 talker["rope_theta"] = rope.pop("rope_theta")

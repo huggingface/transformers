@@ -568,6 +568,9 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         decoder_config = processor.audio_tokenizer.config.decoder_config
         samples_per_frame = int(np.prod(decoder_config.upsample_rates) * np.prod(decoder_config.upsampling_ratios))
         self.assertEqual([len(w) for w in waveforms], [6 * samples_per_frame, 4 * samples_per_frame])
+        # each row is the audio of its own codes, as decoded alone (up to the batch size's float rounding, which the
+        # random tiny codec amplifies to ~4e-4: another row's audio differs by ~1)
+        torch.testing.assert_close(waveforms[1], processor.decode(codes[1:], mask[1:])[0], atol=1e-3, rtol=0)
         # the decoder is causal: what pads a sample's frames does not change its audio
         other_padding = codes.clone()
         other_padding[1, 4:] = (codes[1, 4:] + 1) % 8

@@ -383,13 +383,12 @@ class Qwen3TTSTokenizerIntegrationTest(unittest.TestCase):
     """
 
     TARGET_SAMPLE_RATE = 24000
-    # On CPU (fp32) the pinned slices of the original's audio differ by at most 1.1e-8 from ours.
+    # The fixture's slices of the original's audio were rounded when saved: on CPU (fp32) ours differ by at most 1.1e-8.
     FIXTURE_ATOL = 1e-6
     # The fixture slices are the first 2048 samples, nearly silent (|value| <= 3e-3), so the check also looks at the
-    # 16 samples around each utterance's peak (|value| up to 0.54).
-    # Values from the original implementation decoding the pinned codes (CPU, fp32); ours match them exactly on CPU.
-    # The tolerance covers fp32 GPU-vs-CPU convolution differences (order 1e-5 to 1e-4) on the slow GPU CI.
-    SIGNAL_ATOL = 1e-4
+    # 16 samples around each utterance's peak (|value| up to 0.54): the original implementation's values decoding the
+    # pinned codes, which ours match exactly on CPU (fp32). Batched decoding moves them by up to 1e-6.
+    SIGNAL_ATOL = 1e-5
     EXPECTED_SIGNAL_SLICES = (
         (
             22840,
