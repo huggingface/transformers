@@ -173,7 +173,7 @@ class MuseSparkTopkRouter(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden_states = hidden_states.view(-1, self.hidden_dim)
-        # Different from MiniMaxM2: convert to float32 before linear projection and scale by output multiplier.
+        # Different from MiniMaxM2: scale by output multiplier.
         router_logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32))
         router_logits = router_logits * self.output_multiplier
         routing_weights = self.scoring_function(router_logits)

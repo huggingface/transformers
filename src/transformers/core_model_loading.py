@@ -535,7 +535,9 @@ class PermuteForRope(ConversionOps):
         dim0 = tensor.shape[0]
         if self.subconfig_key is not None:
             config = getattr(config, self.subconfig_key, config)
-        n_heads = getattr(config, "num_attention_heads", 1)
+        # With grouped-query attention, `k_proj` holds fewer heads than `q_proj`: count the heads from the head size
+        head_dim = getattr(config, "head_dim", None)
+        n_heads = dim0 // head_dim if head_dim is not None else getattr(config, "num_attention_heads", 1)
         half_head = dim0 // n_heads // 2
 
         head_shape = (2, half_head) if self.inverse else (half_head, 2)
@@ -1984,7 +1986,7 @@ def convert_and_load_state_dict_in_model(
                 # Skip params quantized on load. Casting them first would zero int8 storage or round fp8 twice.
                 _dtype = empty_param.dtype
             if hf_quantizer and hf_quantizer.pre_quantized:
-                _dtype = hf_quantizer.get_new_dtype(mapping, tensor, _dtype)
+                _dtype = hf_quantizer.get_new_dtype(mapping, tensor, _dtype, original_key)
 
             # A converter collects its checkpoint tensors into lists (e.g. one tensor per expert); the position in
             # the list lets the sharding op tell which slice of the param each one is

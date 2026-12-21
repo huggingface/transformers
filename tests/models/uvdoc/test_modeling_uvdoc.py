@@ -43,6 +43,7 @@ from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -226,7 +227,7 @@ class UVDocBackboneTest(BackboneTesterMixin, unittest.TestCase):
 
 
 @require_torch
-class UVDocModelTest(ModelTesterMixin, unittest.TestCase):
+class UVDocModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = UVDocModelTester
     all_model_classes = (UVDocModel,) if is_torch_available() else ()
 

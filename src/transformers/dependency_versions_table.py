@@ -80,6 +80,7 @@ deps = {
     "unidic_lite": "unidic_lite>=1.0.7",
     "urllib3": "urllib3>=2.8.0",
     "uvicorn": "uvicorn",
+    "zyphra-textnorm": "zyphra-textnorm",
     "pytest-rich": "pytest-rich",
     "libcst": "libcst",
     "rich": "rich",

@@ -1042,6 +1042,7 @@ class Qwen3OmniMoeVisionRotaryEmbedding(nn.Module):
         return torch.cat([freq, freq], dim=-1)
 
 
+@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class Qwen3OmniMoeTextTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -1338,6 +1339,7 @@ class Qwen3OmniMoeThinkerTextExperts(nn.Module):
         return final_hidden_states
 
 
+@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class Qwen3OmniMoeThinkerTextTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -2804,6 +2806,7 @@ class Qwen3OmniMoeTalkerTextMLP(nn.Module):
         return down_proj
 
 
+@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class Qwen3OmniMoeTalkerTextTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()

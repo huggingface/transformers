@@ -775,7 +775,7 @@ class MarianStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MarianStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class MarianStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = MarianStandaloneDecoderModelTester
 
     all_model_classes = (MarianDecoder, MarianForCausalLM) if is_torch_available() else ()

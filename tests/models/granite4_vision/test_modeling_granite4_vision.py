@@ -34,6 +34,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -102,7 +103,7 @@ class Granite4VisionModelTester(VLMModelTester):
 
 
 @require_torch
-class Granite4VisionModelTest(VLMModelTest, unittest.TestCase):
+class Granite4VisionModelTest(VLMModelTest, UnittestCompatMixin):
     """
     Model tester for `Granite4VisionForConditionalGeneration`.
     """
