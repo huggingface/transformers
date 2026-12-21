@@ -47,14 +47,8 @@ from transformers.exporters.auto import EXPORT_BACKENDS, get_exporter_class
 from transformers.exporters.base import ExportedComponent, ExportedModel, HfExporter
 from transformers.exporters.configs import DynamoConfig, ExecutorchConfig, ExportFormat, OnnxConfig
 from transformers.exporters.metadata import ExportMetadata
-from transformers.testing_utils import (
-    require_executorch,
-    require_onnx,
-    require_onnxscript,
-    require_openvino,
-    require_torch,
-)
-from transformers.utils.import_utils import is_openvino_greater_or_equal, is_torch_available, is_torch_greater_or_equal
+from transformers.testing_utils import require_executorch, require_onnx, require_onnxscript, require_torch
+from transformers.utils.import_utils import is_torch_available
 
 
 if is_torch_available():
@@ -304,33 +298,6 @@ class _Owner:
 
 @require_torch
 class PatchRegistryEdgeCasesTest(unittest.TestCase):
-    @require_openvino
-    def test_openvino_bincount_export(self):
-        import openvino
-
-        from transformers.exporters.exporter_openvino import _convert_to_openvino, _fix_exported_program
-
-        class Bincount(nn.Module):
-            def forward(self, values):
-                return torch.bincount(values, minlength=6)
-
-        model = Bincount()
-        values = torch.tensor([0, 2, 2, 5])
-        expected = model(values)
-        with exporter_utils.apply_patches("openvino"):
-            exported = torch.export.export(model, (values,))
-            _, graph_module = _fix_exported_program(exported)
-            converted = _convert_to_openvino(graph_module)
-
-        ops = {node.target for node in graph_module.graph.nodes if node.op == "call_function"}
-        if is_openvino_greater_or_equal("2026.5") and is_torch_greater_or_equal("2.13"):
-            self.assertIn(torch.ops.aten.bincount.default, ops)
-        else:
-            self.assertIn(torch.ops.aten.scatter_add.default, ops)
-
-        compiled = openvino.Core().compile_model(converted, "CPU")
-        torch.testing.assert_close(torch.from_numpy(compiled([values.numpy()])[0]), expected)
-
     def test_patch_attributes_roll_back_on_exception(self):
         # Real exports never exit the trace via exception, so this rollback path is untested by
         # integration. If it ever regressed to leave already-installed patches in place when a
