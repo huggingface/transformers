@@ -97,8 +97,8 @@ class Seq2SeqTrainer(Trainer):
 
     def _hp_search_setup(self, trial: "optuna.Trial | dict[str, Any] | None") -> None:
         super()._hp_search_setup(trial)
-        # With `model_init`, `train()` creates a new model, so the generation config applied in `__init__` is lost.
-        # Apply it again here, once the trial params (which may include `generation_config`) are set.
+        # `train()` re-creates the model with `model_init`, so apply `args.generation_config` (possibly set by the
+        # trial) to the new model.
         if self.model_init is not None:
             self._apply_generation_config()
 
@@ -108,7 +108,7 @@ class Seq2SeqTrainer(Trainer):
         Loads a `~generation.GenerationConfig` from the `Seq2SeqTrainingArguments.generation_config` arguments.
 
         Args:
-            gen_config_arg (`str`, `dict` or [`~generation.GenerationConfig]`):
+            gen_config_arg (`str` or [`~generation.GenerationConfig]`):
                 `Seq2SeqTrainingArguments.generation_config` argument.
 
         Returns:
@@ -118,9 +118,6 @@ class Seq2SeqTrainer(Trainer):
         # GenerationConfig provided, nothing to do
         if isinstance(gen_config_arg, GenerationConfig):
             gen_config = deepcopy(gen_config_arg)
-        # dict of generation parameters, e.g. from a hyperparameter search space
-        elif isinstance(gen_config_arg, dict):
-            gen_config = GenerationConfig.from_dict(gen_config_arg)
         else:
             # str or Path
             pretrained_model_name = Path(gen_config_arg) if isinstance(gen_config_arg, str) else gen_config_arg
