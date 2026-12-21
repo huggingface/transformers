@@ -376,7 +376,10 @@ class Qwen3TTSProcessor(ProcessorMixin):
         return codes.long().tolist()
 
     def _encode(self, waveform) -> list[list[int]]:
-        """Encodes one recording on its own: the codec's frames depend on the length it is given."""
+        """
+        Encodes one recording on its own, as the original encodes each reference. In a padded batch, a recording whose
+        length is not a whole number of frames gets a different last (partial) frame, as the padding enters it.
+        """
         audio_tokenizer = getattr(self, "audio_tokenizer", None)
         if audio_tokenizer is None:
             raise ValueError(
