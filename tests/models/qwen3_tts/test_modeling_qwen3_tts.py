@@ -860,8 +860,8 @@ class Qwen3TTSForConditionalGenerationIntegrationTest(unittest.TestCase):
         expected = json.loads((FIXTURES / "expected_results_customvoice.json").read_text(encoding="utf-8"))[case]
         model, processor = self.load("shahvandit/qwen3-tts-customvoice-hf")
         conversations = [[{"role": "user", "content": text}] for text in expected["texts"]]
-        # the original's `generate_custom_voice` defaults, which the processor's defaults follow
-        codes = self.generate(model, processor, conversations, speaker=expected["speakers"])
+        # the original's `generate_custom_voice` defaults
+        codes = self.generate(model, processor, conversations, speaker=expected["speakers"], non_streaming_mode=True)
         self.assertEqual(codes, expected["generated_codes"])
 
     @parameterized.expand([("single",), ("batch",)])
@@ -872,8 +872,9 @@ class Qwen3TTSForConditionalGenerationIntegrationTest(unittest.TestCase):
             [{"role": "system", "content": instruct}, {"role": "user", "content": text}]
             for text, instruct in zip(expected["texts"], expected["instructs"])
         ]
-        # the original's `generate_voice_design` defaults, which the processor's defaults follow
-        self.assertEqual(self.generate(model, processor, conversations), expected["generated_codes"])
+        # the original's `generate_voice_design` defaults
+        codes = self.generate(model, processor, conversations, non_streaming_mode=True)
+        self.assertEqual(codes, expected["generated_codes"])
 
     # The checkpoint's residual MLP activations overflow float16, so training uses float32 or bfloat16.
     @parameterized.expand(["float32", "bfloat16"])

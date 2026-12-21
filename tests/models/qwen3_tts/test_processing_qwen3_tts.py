@@ -527,7 +527,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         self.assertEqual(sanitized["input_ids"][0, 7 : 7 + len(literal)].tolist(), literal)
 
-    def test_streaming_mode_follows_the_original_modes(self):
+    def test_streaming_mode_is_chosen_per_call(self):
         processor = self.get_processor()
         text = "Hello there, how are you?"
         plain = [{"role": "user", "content": text}]
@@ -541,15 +541,10 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             inputs = self.render(processor, [conversation], **processor_kwargs)
             return inputs["trailing_text_ids"].shape[1] == 0
 
-        # the original's defaults: its CustomVoice and VoiceDesign modes hold the whole text, voice cloning does not
-        self.assertTrue(holds_whole_text(plain, speaker="Ryan"))
-        self.assertTrue(holds_whole_text(instructed))
-        self.assertFalse(holds_whole_text(cloned))
-        self.assertFalse(holds_whole_text(plain))
-        # the argument takes precedence
-        self.assertFalse(holds_whole_text(plain, speaker="Ryan", non_streaming_mode=False))
-        self.assertFalse(holds_whole_text(instructed, non_streaming_mode=False))
-        self.assertTrue(holds_whole_text(cloned, non_streaming_mode=True))
+        # by default, as the original's `generate`, whatever the prompt holds
+        for conversation, prompt_options in ((cloned, {}), (plain, {"speaker": "Ryan"}), (instructed, {})):
+            self.assertFalse(holds_whole_text(conversation, **prompt_options))
+            self.assertTrue(holds_whole_text(conversation, non_streaming_mode=True, **prompt_options))
 
     def test_decode_batch_and_save_audio(self):
         processor = self.get_processor()

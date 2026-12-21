@@ -46,9 +46,9 @@ This model was contributed by [Vandit Shah](https://huggingface.co/shahvandit).
 The processor renders a conversation with the checkpoint's chat template and builds two aligned input streams: text
 tokens and codec tokens. Pass its output to `generate`, then decode the returned audio codes with their mask.
 
-As in the original, prompts with a built-in speaker or a voice description hold the whole text to speak, and the other
-prompts (voice cloning) hold its first token, the model reading the rest while it generates. Pass `non_streaming_mode`
-in `processor_kwargs` to choose.
+By default, as in the original's `generate`, the prompt holds only the first token of the text to speak, and the model
+reads the rest while it generates. The original's CustomVoice and VoiceDesign modes put the whole text in the prompt
+instead: pass `non_streaming_mode=True` in `processor_kwargs` to do the same, as the examples below do.
 
 ### Text-to-Speech
 
@@ -77,7 +77,7 @@ from transformers import pipeline
 
 pipe = pipeline("text-to-speech", model="shahvandit/qwen3-tts-customvoice-hf", device_map="auto")
 conversation = [{"role": "user", "content": "Hello from the pipeline."}]
-result = pipe(conversation, processor_kwargs={"speaker": "Ryan", "language": "English"})
+result = pipe(conversation, processor_kwargs={"speaker": "Ryan", "language": "English", "non_streaming_mode": True})
 waveform, sampling_rate = result["audio"], result["sampling_rate"]
 ```
 
@@ -99,7 +99,7 @@ inputs = processor.apply_chat_template(
     tokenize=True,
     return_dict=True,
     add_generation_prompt=True,
-    processor_kwargs={"speaker": "Ryan", "language": "English"},
+    processor_kwargs={"speaker": "Ryan", "language": "English", "non_streaming_mode": True},
 ).to(model.device)
 outputs = model.generate(**inputs, do_sample=True, top_p=0.9, subtalker_top_p=0.9)
 audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
@@ -122,7 +122,11 @@ conversation = [
     {"role": "user", "content": "Good morning! Today is a beautiful day."},
 ]
 inputs = processor.apply_chat_template(
-    conversation, tokenize=True, return_dict=True, add_generation_prompt=True
+    conversation,
+    tokenize=True,
+    return_dict=True,
+    add_generation_prompt=True,
+    processor_kwargs={"non_streaming_mode": True},
 ).to(model.device)
 outputs = model.generate(**inputs)
 audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
