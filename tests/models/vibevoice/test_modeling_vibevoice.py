@@ -334,7 +334,7 @@ class VibeVoiceForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMi
 
     @pytest.mark.generate
     def test_audio_streaming(self):
-        config, input_ids, attention_mask = self.model_tester.prepare_config_and_inputs()
+        config, input_ids, attention_mask = self.model_tester.prepare_config_and_inputs(batch_size=1)
         model = VibeVoiceForConditionalGeneration(config).to(torch_device).eval()
         chunks = []
         streamer = Mock(spec=["put", "end"], put=chunks.append)
@@ -356,15 +356,30 @@ class VibeVoiceForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMi
             "num_diffusion_steps": 2,
         }
         with torch.no_grad():
-            set_seed(42)
-            model.generate(**kwargs, audio_streamer=streamer)
-            # Diffusion draws noise for every chunk, so the same seed gives the same audio
-            set_seed(42)
-            outputs = model.generate(**kwargs)
+            outputs = model.generate(**kwargs, audio_streamer=streamer)
 
         # The streamed chunks add up to the audio `generate` returns
         streamer.end.assert_called_once_with()
-        torch.testing.assert_close(torch.cat(chunks, dim=-1), torch.stack(outputs.audio).cpu())
+        self.assertTrue(torch.equal(torch.cat(chunks, dim=-1), torch.stack(outputs.audio).cpu()))
+
+    @pytest.mark.generate
+    def test_audio_streaming_rejects_batch(self):
+        config, input_ids, attention_mask = self.model_tester.prepare_config_and_inputs(batch_size=2)
+        model = VibeVoiceForConditionalGeneration(config).to(torch_device).eval()
+        streamer = Mock(spec=["put", "end"])
+
+        with self.assertRaisesRegex(ValueError, "`audio_streamer` only supports `batch_size=1`."):
+            model.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                noise_scheduler=DummyNoiseScheduler(),
+                max_new_tokens=1,
+                do_sample=False,
+                audio_streamer=streamer,
+            )
+
+        streamer.put.assert_not_called()
+        streamer.end.assert_not_called()
 
     @pytest.mark.generate
     def test_vibevoice_generate_max_new_tokens(self):

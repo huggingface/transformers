@@ -547,6 +547,8 @@ class VibeVoiceGenerationMixin(GenerationMixin):
 
         # keep track of which sequences are already finished
         batch_size = input_ids.shape[0]
+        if audio_streamer is not None and batch_size != 1:
+            raise ValueError("`audio_streamer` only supports `batch_size=1`.")
         this_peer_finished = False
         unfinished_sequences = torch.ones(batch_size, dtype=torch.long, device=input_ids.device)
 
