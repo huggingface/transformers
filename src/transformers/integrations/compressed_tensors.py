@@ -418,8 +418,7 @@ def _quantize_mx_blocks(x: torch.Tensor, num_bits: int) -> tuple[torch.Tensor, t
 
 
 def has_mxfp4_kernel() -> bool:
-    """Whether `torch.nn.functional.scaled_mm` can run a native MXFP4 x MXFP4 GEMM with unswizzled E8M0 block scales.
-    Only Intel XPU with native MXFP4 DPAS (Xe3P, GMD IP version >= 35) is supported."""
+    """Whether to use MXFP4 GEMM with unswizzled E8M0 block scales on Intel Xe3P+ with torch >= 2.15."""
     return is_torch_greater_or_equal("2.15", accept_dev=True) and _is_xpu_xe3p_or_newer()
 
 
@@ -479,8 +478,7 @@ class CompressedTensorsMXFP4Linear(nn.Module):
 
 
 def has_mxfp8_kernel() -> bool:
-    """Whether `torch.nn.functional.scaled_mm` can run an MXFP8 x MXFP8 GEMM with unswizzled E8M0 block scales.
-    Enabled only on Intel Xe3P+ with torch >= 2.15."""
+    """Whether to use MXFP8 GEMM with unswizzled E8M0 block scales on Intel Xe3P+ with torch >= 2.15."""
     return is_torch_greater_or_equal("2.15", accept_dev=True) and _is_xpu_xe3p_or_newer()
 
 
@@ -540,8 +538,7 @@ _NVFP4_BLOCK_SIZE = 16
 
 
 def has_nvfp4_kernel() -> bool:
-    """Whether `torch.nn.functional.scaled_mm` can run a two-level-scaled NVFP4 x NVFP4 GEMM with unswizzled FP8
-    block scales. Enabled only on Intel Xe3P+ with torch >= 2.15."""
+    """Whether to use two-level NVFP4 GEMM with unswizzled FP8 block scales on Intel Xe3P+ with torch >= 2.15."""
     return is_torch_greater_or_equal("2.15", accept_dev=True) and _is_xpu_xe3p_or_newer()
 
 
@@ -659,7 +656,7 @@ def replace_with_compressed_tensors_linear(
 
     if not replaced_names:
         logger.warning(
-            f"No linear modules were found to replace with {linear_cls.__name__} using compressed-tensors."
+            f"No linear modules were found to replace with {linear_cls.__name__} using compressed-tensors. "
             "Please double check your model architecture."
         )
     return replaced_names
