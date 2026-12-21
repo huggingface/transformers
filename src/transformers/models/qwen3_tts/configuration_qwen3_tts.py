@@ -29,27 +29,22 @@ from ..auto import AutoConfig
 @strict
 class Qwen3TTSSpeakerEncoderConfig(PreTrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a [`Qwen3TTSSpeakerEncoder`].
-    It is used to instantiate a Qwen3-TTS speaker encoder model according to the specified arguments,
-    defining the model architecture. The architecture is based on the ECAPA-TDNN model.
-
-    Args:
-        mel_dim (`int`, *optional*, defaults to 128):
-            The dimension of the input mel-spectrogram.
-        enc_dim (`int`, *optional*, defaults to 1024):
-            The dimension of the final speaker embedding.
-        enc_channels (`list[int]`, *optional*, defaults to `[512, 512, 512, 512, 1536]`):
-            A list of output channels for each TDNN/SERes2Net layer in the encoder.
-        enc_kernel_sizes (`list[int]`, *optional*, defaults to `[5, 3, 3, 3, 1]`):
-            A list of kernel sizes for each layer in the encoder, corresponding to `enc_channels`.
-        enc_dilations (`list[int]`, *optional*, defaults to `[1, 2, 3, 4, 1]`):
-            A list of dilations for each layer in the encoder, corresponding to `enc_channels`.
-        enc_attention_channels (`int`, *optional*, defaults to 128):
-            The number of attention channels in the `AttentiveStatisticsPooling` layer.
-        enc_res2net_scale (`int`, *optional*, defaults to 8):
-            The scale of the `Res2NetBlock` in the encoder.
-        enc_se_channels (`int`, *optional*, defaults to 128):
-            The number of channels in the squeeze part of the `SqueezeExcitationBlock`.
+    mel_dim (`int`, *optional*, defaults to 128):
+        The dimension of the input mel-spectrogram.
+    enc_dim (`int`, *optional*, defaults to 1024):
+        The dimension of the final speaker embedding.
+    enc_channels (`list[int]`, *optional*, defaults to `[512, 512, 512, 512, 1536]`):
+        A list of output channels for each TDNN/SERes2Net layer in the encoder.
+    enc_kernel_sizes (`list[int]`, *optional*, defaults to `[5, 3, 3, 3, 1]`):
+        A list of kernel sizes for each layer in the encoder, corresponding to `enc_channels`.
+    enc_dilations (`list[int]`, *optional*, defaults to `[1, 2, 3, 4, 1]`):
+        A list of dilations for each layer in the encoder, corresponding to `enc_channels`.
+    enc_attention_channels (`int`, *optional*, defaults to 128):
+        The number of attention channels in the `AttentiveStatisticsPooling` layer.
+    enc_res2net_scale (`int`, *optional*, defaults to 8):
+        The scale of the `Res2NetBlock` in the encoder.
+    enc_se_channels (`int`, *optional*, defaults to 128):
+        The number of channels in the squeeze part of the `SqueezeExcitationBlock`.
     """
 
     model_type = "qwen3_tts_speaker_encoder"
@@ -65,7 +60,7 @@ class Qwen3TTSSpeakerEncoderConfig(PreTrainedConfig):
     base_config_key = "speaker_encoder_config"
 
 
-@auto_docstring
+@auto_docstring(checkpoint="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
 @strict
 class Qwen3TTSCodePredictorConfig(PreTrainedConfig):
     r"""
