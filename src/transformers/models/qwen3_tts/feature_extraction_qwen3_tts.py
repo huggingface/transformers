@@ -15,11 +15,11 @@
 
 import numpy as np
 
-from ... import is_torch_available
-from ...audio_utils import mel_filter_bank
+from ...audio_utils import AudioInput, make_list_of_audio, mel_filter_bank
 from ...feature_extraction_sequence_utils import SequenceFeatureExtractor
 from ...feature_extraction_utils import BatchFeature
 from ...utils import PaddingStrategy, TensorType, logging
+from ...utils.import_utils import is_torch_available, requires
 
 
 if is_torch_available():
@@ -28,6 +28,7 @@ if is_torch_available():
 logger = logging.get_logger(__name__)
 
 
+@requires(backends=("torch",))
 class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
     r"""
     Constructs a Qwen3TTS feature extractor.
@@ -97,18 +98,13 @@ class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
             mel_scale="slaney",
         )
 
-    def _extract_mel_features(self, waveform: np.ndarray, device: str = "cpu") -> np.ndarray:
+    def _extract_mel_features(self, waveform: "torch.Tensor", device: str = "cpu") -> np.ndarray:
         """
-        Compute the mel spectrogram of the provided audio using dynamic range compression.
+        Compute the mel spectrogram of the provided mono waveform using dynamic range compression.
 
         Uses `log(clamp(x, min=1e-5))` compression matching the original Qwen3TTS implementation.
         """
-        if not is_torch_available():
-            raise ImportError("PyTorch is required for Qwen3TTS feature extraction.")
-
-        waveform = torch.from_numpy(waveform).to(device, torch.float32)
-        if waveform.dim() == 1:
-            waveform = waveform.unsqueeze(0)
+        waveform = waveform.to(device).unsqueeze(0)
 
         hann_window = torch.hann_window(self.win_length, device=device)
 
@@ -142,7 +138,7 @@ class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
 
     def __call__(
         self,
-        raw_speech: np.ndarray | list[float] | list[np.ndarray] | list[list[float]],
+        raw_speech: AudioInput,
         return_tensors: str | TensorType | None = None,
         return_attention_mask: bool | None = None,
         padding: bool | str | PaddingStrategy = "longest",
@@ -156,10 +152,9 @@ class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
         Main method to featurize and prepare for the model one or several sequence(s).
 
         Args:
-            raw_speech (`np.ndarray`, `list[float]`, `list[np.ndarray]`, `list[list[float]]`):
-                The sequence or batch of sequences to be processed. Each sequence can be a numpy array, a list of float
-                values, a list of numpy arrays or a list of list of float values. Must be mono channel audio, not
-                stereo, i.e. single float per timestep.
+            raw_speech (`np.ndarray`, `torch.Tensor`, `list[float]`, `list[np.ndarray]`, `list[torch.Tensor]`, `list[list[float]]`):
+                The mono waveform or batch of mono waveforms to be processed. Must be mono channel audio, not stereo,
+                i.e. single float per timestep.
             return_tensors (`str` or [`~utils.TensorType`], *optional*):
                 If set, will return tensors instead of list of python integers. Acceptable values are:
 
@@ -187,25 +182,15 @@ class Qwen3TTSFeatureExtractor(SequenceFeatureExtractor):
                 f" sampled with {self.sampling_rate} and not {sampling_rate}."
             )
 
-        is_batched_numpy = isinstance(raw_speech, np.ndarray) and len(raw_speech.shape) > 1
-        if is_batched_numpy and len(raw_speech.shape) > 2:
-            raise ValueError(f"Only mono-channel audio is supported for input to {self}")
-        is_batched = is_batched_numpy or (
-            isinstance(raw_speech, (list, tuple)) and (isinstance(raw_speech[0], (np.ndarray, list, tuple)))
-        )
-
-        if is_batched:
-            raw_speech = [np.asarray(speech, dtype=np.float32) for speech in raw_speech]
-        elif not is_batched and not isinstance(raw_speech, np.ndarray):
-            raw_speech = np.asarray(raw_speech, dtype=np.float32)
-        elif isinstance(raw_speech, np.ndarray) and raw_speech.dtype is np.dtype(np.float64):
-            raw_speech = raw_speech.astype(np.float32)
-
-        if not is_batched:
-            raw_speech = [raw_speech]
+        waveforms = []
+        for speech in make_list_of_audio(raw_speech):
+            speech = torch.as_tensor(speech, dtype=torch.float32)
+            if speech.ndim != 1:
+                raise ValueError(f"Audio should be mono, got shape: {tuple(speech.shape)}")
+            waveforms.append(speech)
 
         # (num_frames, num_mel_bins) per waveform, the speaker encoder's layout
-        features = [self._extract_mel_features(speech, device=device).squeeze(0).T for speech in raw_speech]
+        features = [self._extract_mel_features(speech, device=device).squeeze(0).T for speech in waveforms]
         return self.pad(
             BatchFeature({"input_features": features}),
             padding=padding,

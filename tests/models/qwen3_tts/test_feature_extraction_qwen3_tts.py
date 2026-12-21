@@ -160,6 +160,25 @@ class Qwen3TTSFeatureExtractionTest(SequenceFeatureExtractionTestMixin, unittest
         as_list = feature_extractor(audio_inputs[0].tolist(), sampling_rate=tester.sampling_rate).input_features
         np.testing.assert_allclose(features[0], as_list[0], atol=1e-6)
 
+    def test_batch_of_torch_tensors(self):
+        """A list of tensors is a batch, like a list of arrays, whether or not the waveforms share a length."""
+        import torch
+
+        feature_extractor = self.feature_extraction_class(**self.feat_extract_tester.prepare_feat_extract_dict())
+        audio_inputs = self.feat_extract_tester.prepare_waveforms()[:2]
+        sampling_rate = self.feat_extract_tester.sampling_rate
+
+        for waveforms in (audio_inputs, [audio_inputs[0], audio_inputs[0].copy()]):
+            expected = feature_extractor(waveforms, sampling_rate=sampling_rate, return_tensors="np")
+            from_tensors = feature_extractor(
+                [torch.from_numpy(waveform) for waveform in waveforms],
+                sampling_rate=sampling_rate,
+                return_tensors="np",
+            )
+            self.assertEqual(from_tensors.input_features.shape, expected.input_features.shape)
+            np.testing.assert_allclose(from_tensors.input_features, expected.input_features, atol=1e-6)
+            np.testing.assert_array_equal(from_tensors.attention_mask, expected.attention_mask)
+
     def test_sampling_rate_mismatch_raises(self):
         feature_extractor = self.feature_extraction_class(**self.feat_extract_tester.prepare_feat_extract_dict())
         with self.assertRaises(ValueError):

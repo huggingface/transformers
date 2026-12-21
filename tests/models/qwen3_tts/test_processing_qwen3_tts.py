@@ -361,6 +361,21 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         with self.assertRaises(ValueError):
             self.render(processor, conversation, speaker="ryan")
 
+    def test_voice_cloning_with_a_batch_of_tensors(self):
+        processor = self.get_processor()
+        conversations = [
+            [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "Hello."}]}],
+            [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "Hi there."}]}],
+        ]
+        prompts = processor.apply_chat_template(conversations, add_generation_prompt=True)
+        # recordings of different lengths, and of the same length
+        for voices in ([waveform(4800), waveform(2400)], [waveform(2400), waveform(2400, frequency=330.0)]):
+            expected = processor(text=prompts, audio=voices)
+            inputs = processor(text=prompts, audio=[torch.from_numpy(voice) for voice in voices])
+            self.assertEqual(inputs["input_features"].shape[0], 2)
+            torch.testing.assert_close(inputs["input_features"], expected["input_features"])
+            torch.testing.assert_close(inputs["feature_attention_mask"], expected["feature_attention_mask"])
+
     def test_cloned_voice_needs_its_recording_or_embedding(self):
         processor = self.get_processor()
         conversation = [
