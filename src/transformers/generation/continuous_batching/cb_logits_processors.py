@@ -34,7 +34,7 @@ class ContinuousBatchingLogitsProcessor(ABC):
     supported_kwargs: dict[str, type]
     # Kwargs that this processor recognizes but ignores
     ignored_kwargs: tuple[str, ...]
-    # Rows of per-request arguments this processor reads: called with the row if it reads one, with its rows otherwise
+    # Number of per-request arguments this processor reads, one row of the arguments tensor each
     tensors_required: int = 1
 
     @abstractmethod
@@ -51,9 +51,9 @@ class ContinuousBatchingLogitsProcessor(ABC):
         """Applies the logits processor in a per-token manner.
         Args:
             - scores (torch.Tensor): The scores to process, with shape [num_tokens, vocab_size]
-            - tensor_arg (torch.Tensor): The tensor argument to use for the logits processor, with shape
-                [max_num_tokens] and dtype torch.int32. The dtype might not be representative of the actual data, for
-                instance it's common to have a float32 tensor viewed as int32 (eg. temperature)
+            - tensor_arg (torch.Tensor): The tensor arguments to use for the logits processor, with shape
+                [tensors_required, max_num_tokens] and dtype torch.int32. The dtype might not be representative of the
+                actual data, for instance it's common to have a float32 tensor viewed as int32 (eg. temperature)
         Returns:
             - torch.Tensor: The processed scores, with shape [num_tokens, vocab_size]
         """
@@ -64,19 +64,17 @@ class ContinuousBatchingLogitsProcessor(ABC):
 class ContinuousBatchingLogitsProcessorList:
     """A class to hold logits processors for continuous batching (CB).
 
-    Each processor has a base class, which is the one used in regular `generate` and some have a per-request version
-    adapted for CB. The list of logits processors present is generated using  the `_get_logits_processor` method from
-    the model, which will only include processors if their presence is required by the generation config.
-
-    Temperature, top-k and top-p are the exception: a request can always set them, whatever the generation config,
-    which only gives their default values. See `ContinuousBatchingFusedSamplingLogitsWarper`.
+    The list of logits processors is generated using the `_get_logits_processor` method from the model, which only
+    includes the processors the generation config requires.
 
     On support of base processors:
         Some base processors are not supported by CB and will be dropped when this class is instantiated. Some
         processors have not yet been categorized as supported or not and will be kept but with a warning. All processors
         can be kept by setting the flag `drop_unsupported_processors` to False.
     On per-request processors:
-        Temperature, top-k and top-p are replaced by one processor that reads them per request.
+        Temperature, top-k and top-p are replaced by one processor, `ContinuousBatchingFusedSamplingLogitsWarper`,
+        which reads them per request. It is always there: a request can set them whatever the generation config,
+        which only gives their default values.
     """
 
     def __init__(
@@ -181,8 +179,6 @@ class ContinuousBatchingLogitsProcessorList:
         if unknown_keys:
             raise ValueError(
                 f"Unknown logit_processor_kwargs: {unknown_keys}. {self.supported_keys = } and {self.ignored_keys = }"
-                "If you expect a key to not be ignored, make sure its default value (in the generation config) is not "
-                "None. Eg. if temperature is None or 1.0 at creation time, no processor will be created for temperature"
             )
         # If there are none, throw a warning about the ignored keys
         logger.warning(
@@ -203,8 +199,7 @@ class ContinuousBatchingLogitsProcessorList:
         if self.sampling_processor is None:
             return False
         return all(
-            self.sampling_processor.request_settings(request.state.logit_processor_kwargs)[1] == 1
-            for request in requests_in_batch
+            self.sampling_processor.is_greedy(request.state.logit_processor_kwargs) for request in requests_in_batch
         )
 
     def prepare_tensor_args(
@@ -217,8 +212,6 @@ class ContinuousBatchingLogitsProcessorList:
             if not isinstance(processor, ContinuousBatchingLogitsProcessor):
                 continue
             num_rows = processor.tensors_required
-            if num_rows == 0:  # one setting for the whole batch: nothing to write per request
-                continue
             # One row per setting the processor reads, one column per request
             tensorized_arg = processor.prepare_tensor_args(requests_with_new_token)
             tensorized_arg = tensorized_arg.reshape(num_rows, len(requests_with_new_token))
@@ -242,7 +235,7 @@ class ContinuousBatchingLogitsProcessorList:
                 rows = logits_processor_args[current_arg_id : current_arg_id + processor.tensors_required]
                 # A greedy batch takes its largest scores, whatever the sampling processor would keep
                 if not (is_greedy and processor is self.sampling_processor):
-                    scores = processor(scores, rows[0] if processor.tensors_required == 1 else rows)
+                    scores = processor(scores, rows)
                 current_arg_id += processor.tensors_required
             else:
                 scores = processor(input_ids, scores)
@@ -299,6 +292,11 @@ class ContinuousBatchingFusedSamplingLogitsWarper(ContinuousBatchingLogitsProces
         if not samples or temperature == 0:
             return self.greedy_settings
         return temperature, top_k, top_p
+
+    def is_greedy(self, kwargs: dict) -> bool:
+        """Whether a request with these `logit_processor_kwargs` keeps its largest score only."""
+        top_k = self.request_settings(kwargs)[1]
+        return top_k == 1
 
     def _to_tensor(self, settings: list[tuple[float, int, float]]) -> torch.Tensor:
         """One row per setting, one column per request, with the floats viewed as int32."""

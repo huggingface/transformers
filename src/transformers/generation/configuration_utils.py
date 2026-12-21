@@ -1882,8 +1882,7 @@ class ContinuousBatchingConfig:
     # The parameters below are mostly useful in the context of serving
     max_queue_size: int = 0
 
-    # Enables per-request logits processor parameters. When enabled, each request can specify its own values (e.g.,
-    # temperature) via logits_processor_kwargs. When disabled, all requests use the default values.
+    # Deprecated and ignored: each request can always specify its own temperature, top_k and top_p.
     per_request_processors: bool | None = None
     # When True, processors explicitly marked as unsupported are removed with a warning. When False, all processors
     # are kept but warnings are logged for unsupported/unknown ones.
