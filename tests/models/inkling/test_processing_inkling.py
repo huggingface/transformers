@@ -90,14 +90,6 @@ class InklingProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "chat_template": "{{ bos_token }}\n{%- if messages[0]['role'] == 'system' -%}\n    {%- set first_user_prefix = messages[0]['content'][0]['text'] + '\n\n' -%}\n    {%- set loop_messages = messages[1:] -%}\n{%- else -%}\n    {%- set first_user_prefix = \"\" -%}\n    {%- set loop_messages = messages -%}\n{%- endif -%}\n{%- for message in loop_messages -%}\n    {%- if (message['role'] == 'user') != (loop.index0 % 2 == 0) -%}\n        {{ raise_exception(\"Conversation roles must alternate user/assistant/user/assistant/...\") }}\n    {%- endif -%}\n    {%- if (message['role'] == 'assistant') -%}\n        {%- set role = \"model\" -%}\n    {%- else -%}\n        {%- set role = message['role'] -%}\n    {%- endif -%}\n    {{ '<start_of_turn>' + role + '\n' + (first_user_prefix if loop.first else \"\") }}\n    {%- if message['content'] is string -%}\n        {{ message['content'] | trim }}\n    {%- elif message['content'] is iterable -%}\n        {%- for item in message['content'] -%}\n            {%- if item['type'] == 'image' -%}\n                {{ '<|image|>' }}\n       {%- elif item['type'] == 'video' -%}\n{{ '<video_soft_token>' }}\n.  {%- elif item['type'] == 'audio' -%}\n{{ '<audio_soft_token>' }}\n      {%- elif item['type'] == 'text' -%}\n                {{ item['text'] | trim }}\n            {%- endif -%}\n        {%- endfor -%}\n    {%- else -%}\n        {{ raise_exception(\"Invalid content type\") }}\n    {%- endif -%}\n    {{ '<end_of_turn>\n' }}\n{%- endfor -%}\n{%- if add_generation_prompt -%}\n    {{'<start_of_turn>model\n'}}\n{%- endif -%}\n",            "image_seq_length": 3,
         }  # fmt: skip
 
-    # Override as Inkling needs images to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
-
     def test_special_mm_token_truncation(self):
         """Tests that special vision tokens do not get truncated when `truncation=True` is set."""
 
@@ -122,32 +114,6 @@ class InklingProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 padding=True,
                 max_length=5,
             )
-
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
-        "Tests that the helper used internally in vLLM works correctly"
-
-        processor = self.get_processor()
-        if processor.tokenizer.pad_token_id is None:
-            processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
-
-        if not hasattr(processor, "_get_num_multimodal_tokens"):
-            self.skipTest("Processor doesn't support `_get_num_multimodal_tokens` yet")
-
-        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
-
-        # Overwritten because Gemma3 needs nested image inputs
-        image_inputs = []
-        for h, w in image_sizes:
-            image_inputs.append([np.random.randint(255, size=(h, w, 3), dtype=np.uint8)])
-
-        text = [f"This is an image {getattr(self, 'image_token', '')}"] * len(image_inputs)
-        inputs = processor(
-            text=text, images=image_inputs, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
-        )
-
-        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
-        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
-        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
     def test_get_num_audio_tokens(self):
         """Tests the audio path of the helper used internally in vLLM."""
@@ -178,8 +144,8 @@ class InklingProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         num_from_helper = processor._get_num_multimodal_tokens(audio_lengths=audio_lengths)["num_audio_tokens"]
         self.assertListEqual(num_from_helper, list(expected_num_tokens.values()))
 
-    @require_librosa
     @parameterized.expand([(1, "np"), (1, "pt"), (2, "np"), (2, "pt")])
+    @require_librosa
     def test_apply_chat_template_audio(self, batch_size: int, return_tensors: str):
         if return_tensors == "np":
             self.skipTest("Inkling audio quantization requires PyTorch tensors")

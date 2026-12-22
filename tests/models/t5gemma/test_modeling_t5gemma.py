@@ -1476,7 +1476,7 @@ class T5GemmaEncoderOnlyModelTester:
 
 
 @require_torch
-class T5GemmaEncoderOnlyModelTest(ModelTesterMixin, unittest.TestCase):
+class T5GemmaEncoderOnlyModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (T5GemmaEncoderModel, T5GemmaForTokenClassification) if is_torch_available() else ()
 
     test_resize_embeddings = False

@@ -92,14 +92,6 @@ class Lfm2VlProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         return {"chat_template": chat_template}
 
-    # Override as Lfm2VL needs images/video to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size=None):
-        """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
-
     def get_split_image_expected_tokens(self, processor, image_rows, image_cols, add_thumbnail, image_seq_len):
         text_split_images = [self.image_start_token_id]
         num_patches_tile = processor.image_processor.tile_size // processor.image_processor.encoder_patch_size

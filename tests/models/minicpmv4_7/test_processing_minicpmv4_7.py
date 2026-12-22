@@ -15,7 +15,6 @@
 import unittest
 
 import numpy as np
-from parameterized import parameterized
 
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 from transformers.utils import is_torch_available, is_vision_available
@@ -296,8 +295,3 @@ class MiniCPMV4_7ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # Regression test for #45290: tokenize=True used to raise KeyError when "content" was missing
         result = processor.apply_chat_template(messages, tokenize=True)
         self.assertIsInstance(result, torch.Tensor)
-
-    @parameterized.expand([(1, "pt")])
-    @unittest.skip("MiniCPM can't sample already decoded videos, have to turn off sampling!")
-    def test_apply_chat_template_decoded_video(self, batch_size: int, return_tensors: str):
-        pass

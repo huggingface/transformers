@@ -28,6 +28,7 @@ from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -135,7 +136,7 @@ class ZacModelTester:
 
 
 @require_torch
-class ZacModelTest(ModelTesterMixin, unittest.TestCase):
+class ZacModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (ZacModel,) if is_torch_available() else ()
     test_resize_embeddings = False
     additional_model_inputs = ["input_features"]

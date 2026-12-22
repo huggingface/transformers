@@ -37,6 +37,7 @@ from ...test_modeling_common import (
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -152,7 +153,7 @@ class OpenAIPrivacyFilterModelTester(ModelTesterConfigMixin):
 
 @require_torch
 class OpenAIPrivacyFilterModelTest(
-    ModelTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, UnittestCompatMixin
 ):
     model_tester_class = OpenAIPrivacyFilterModelTester
 
