@@ -50,6 +50,11 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          # The checkers diff against main (`git merge-base main HEAD`) to find what a branch changes.
+          fetch-depth: 0
+      - name: Make main known to git on branches
+        if: github.ref != 'refs/heads/main'
+        run: git branch -f main origin/main
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version-file: .python-version

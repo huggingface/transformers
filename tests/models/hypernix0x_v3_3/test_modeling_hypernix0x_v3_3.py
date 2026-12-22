@@ -72,6 +72,15 @@ class HyperNix0xV33ModelTest(CausalLMModelTest, unittest.TestCase):
     def is_pipeline_test_to_skip(self, *args):
         return True
 
+    def test_cached_decode_matches_cacheless(self):
+        # The compact cache keeps old keys and values at `kv_bits` (3 by default), which is approximate by design.
+        # Lossless (`kv_bits=0`), it must decode exactly what recomputing the sequence does, for any input.
+        self.model_tester.kv_bits = 0.0
+        try:
+            super().test_cached_decode_matches_cacheless()
+        finally:
+            del self.model_tester.kv_bits
+
     def test_reverse_loading_mapping(self, check_keys_were_modified=True):
         # HyperNix checkpoints have no base model prefix, so the names of the base model alone are not all mapped back.
         # Every renaming must match a key: build each part (prelude, coda, tool layer) the tiny default leaves out.
