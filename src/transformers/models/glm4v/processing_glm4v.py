@@ -167,7 +167,7 @@ class Glm4vProcessor(ProcessorMixin):
         # Then cast numpy as each input for faster indexing
         mm_token_type_ids = []
         for input in input_ids:
-            # Convert tensor rows to a list so `np.array` avoids NumPy 2.0's `__array__` copy-keyword deprecation.
+            # Avoid NumPy 2's `__array__` copy-keyword warning on torch tensors
             if not isinstance(input, list):
                 input = input.tolist()
             array_ids = np.array(input)
