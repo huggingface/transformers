@@ -31,6 +31,7 @@ from transformers.testing_utils import (
 )
 
 from ... import test_inputs_agnostic_mixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -90,7 +91,7 @@ class Step3p7VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
+class Step3p7ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Step3p7VisionText2TextModelTester
     # Vision encoder outputs hidden_size*4 channels after the stride-2 conv downsampler,
     # so last_hidden_state.shape[-1] != vision_config.hidden_size

@@ -735,7 +735,7 @@ class MvpStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MvpStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class MvpStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = MvpStandaloneDecoderModelTester
 
     all_model_classes = (MvpDecoder, MvpForCausalLM) if is_torch_available() else ()

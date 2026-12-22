@@ -127,7 +127,7 @@ class CohereAsrV2EncoderModelTester:
 
 
 @require_torch
-class CohereAsrV2EncoderModelTest(ModelTesterMixin, unittest.TestCase):
+class CohereAsrV2EncoderModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (CohereAsrV2Encoder,) if is_torch_available() else ()
     test_resize_embeddings = False
 

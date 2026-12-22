@@ -18,7 +18,15 @@ from transformers import (
 from transformers.generation.candidate_generator import (
     AssistantToTargetTranslator,
     AssistantVocabTranslatorCache,
+    PromptLookupCandidateGenerator,
     UniversalSpeculativeDecodingGenerator,
+)
+from transformers.generation.logits_process import (
+    LogitNormalization,
+    LogitsProcessorList,
+    TemperatureLogitsWarper,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
 )
 from transformers.modeling_layers import MtpModel
 from transformers.models.muse_glimmer_assistant import (
@@ -512,3 +520,47 @@ class TestCandidateGeneratorStaticCacheMaxLength(unittest.TestCase):
                     cache_implementation="static",
                 )
                 self.assertEqual(out_sample_static.shape, (1, input_ids.shape[1] + 5))
+
+    def test_prompt_lookup_drafts_within_max_length(self):
+        """Regression test: PromptLookupCandidateGenerator must not draft past max_length - 1."""
+        # The trailing [1, 2] matches at the start, so the continuation [3, 1, 2, 3, 1] is available
+        input_ids = torch.tensor([[1, 2, 3, 1, 2, 3, 1, 2]], device=torch_device)
+        for max_length, expected_drafted in ((9, 0), (10, 1), (12, 3), (20, 5)):
+            with self.subTest(max_length=max_length):
+                generator = PromptLookupCandidateGenerator(num_output_tokens=5, max_length=max_length)
+                candidate_ids, _ = generator.get_candidates(input_ids)
+                self.assertEqual(candidate_ids.shape[1] - input_ids.shape[1], expected_drafted)
+
+
+@require_torch
+class TestAssistedCandidateGeneratorLogitsProcessors(unittest.TestCase):
+    def test_assistant_applies_processors_once(self):
+        """With `do_sample=True`, the assistant's `generate` call rebuilds the sampling-specific logits processors,
+        but will have them already in `self.logits_processors`, so they must not be applied twice."""
+        config = LlamaConfig(vocab_size=32, hidden_size=32, intermediate_size=32, num_hidden_layers=1)
+        model = LlamaForCausalLM(config).to(torch_device).eval()
+        assistant = LlamaForCausalLM(config).to(torch_device).eval()
+        input_ids = torch.randint(1, 32, (1, 5), device=torch_device)
+
+        counter = []
+        original_call = LogitsProcessorList.__call__
+
+        def patched_call(self, input_ids, scores, **kwargs):
+            counter.append([type(processor) for processor in self])
+            return original_call(self, input_ids, scores, **kwargs)
+
+        with patch.object(LogitsProcessorList, "__call__", patched_call):
+            model.generate(
+                input_ids,
+                attention_mask=torch.ones_like(input_ids),
+                assistant_model=assistant,
+                do_sample=True,
+                temperature=0.5,
+                top_k=10,
+                top_p=0.9,
+                renormalize_logits=True,
+                max_new_tokens=6,
+            )
+        # They must have called only once for each `generate` call of the assistant
+        for processor_cls in (TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper, LogitNormalization):
+            self.assertTrue(all(called_processors.count(processor_cls) == 1 for called_processors in counter))

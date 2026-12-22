@@ -598,7 +598,7 @@ class Wav2Vec2RobustModelTester(Wav2Vec2ModelTester):
 
 
 @require_torch
-class Wav2Vec2RobustModelTest(ModelTesterMixin, unittest.TestCase):
+class Wav2Vec2RobustModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Wav2Vec2RobustModelTester
 
     all_model_classes = (
