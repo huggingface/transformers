@@ -264,9 +264,9 @@ class NemotronH_Omni_Reasoning_V3(NemotronH_Omni_Reasoning_V3PreTrainedModel, Ge
         if self.audio_tower is None:
             raise ValueError("Audio features were requested, but the model was initialized without an `audio_config`.")
 
-        input_features = input_features.to(self.audio_tower.device, self.audio_tower.dtype)
-        if input_features_mask is not None:
-            input_features_mask = input_features_mask.to(self.audio_tower.device)
+        # No device hop: with a `device_map` the tower's params may be offloaded (meta),
+        # and accelerate's hooks place the inputs on the tower's execution device.
+        input_features = input_features.to(self.audio_tower.dtype)
         audio_outputs = self.audio_tower(
             input_features=input_features, attention_mask=input_features_mask, return_dict=True, **kwargs
         )

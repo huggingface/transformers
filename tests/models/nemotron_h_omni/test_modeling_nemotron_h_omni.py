@@ -33,7 +33,9 @@ from transformers import (
 )
 from transformers.image_utils import load_image
 from transformers.testing_utils import (
+    backend_device_count,
     cleanup,
+    get_cpu_ram_total_gib,
     require_flash_attn,
     require_torch,
     require_torch_gpu,
@@ -521,6 +523,21 @@ class NemotronH_Omni_Reasoning_V3IntegrationTest(unittest.TestCase):
     num_video_frames = 8
     max_new_tokens = 12
 
+    @staticmethod
+    def get_max_memory():
+        # device_map="auto" fills the GPUs to ~100%, leaving no room for the MergeModulelist temporary
+        # buffer that stacks the per-expert MoE weights during from_pretrained, which OOMs on multi-GPU
+        # runners. A 70% per-GPU cap reserves that headroom.
+        n = backend_device_count(torch_device)
+        if n > 0 and torch_device != "cpu":
+            torch_accel = getattr(torch, torch_device)
+            per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)
+            max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+            max_memory["cpu"] = f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"
+        else:
+            max_memory = None
+        return max_memory
+
     @classmethod
     def setUpClass(cls):
         # The Hub repo still advertises the pre-port `NemotronH_Nano_Omni_Reasoning_V3*` classes via
@@ -534,10 +551,13 @@ class NemotronH_Omni_Reasoning_V3IntegrationTest(unittest.TestCase):
             tokenizer=tokenizer,
             chat_template=tokenizer.chat_template,
         )
+        cls.offload_dir = tempfile.TemporaryDirectory()
         cls.model = NemotronH_Omni_Reasoning_V3.from_pretrained(
             cls.model_id,
             dtype=torch.bfloat16,
             device_map="auto",
+            max_memory=cls.get_max_memory(),
+            offload_folder=cls.offload_dir.name,
             # ParakeetEncoder has no flash-attention kernel
             attn_implementation={"": "flash_attention_2", "audio_config": "sdpa"},
         )
@@ -545,10 +565,13 @@ class NemotronH_Omni_Reasoning_V3IntegrationTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         del cls.model
+        cls.offload_dir.cleanup()
         cleanup(torch_device, gc_collect=True)
 
     def _generate(self, inputs):
-        inputs = inputs.to(self.model.device)
+        # `self.model.device` is `meta` once `device_map` offloads params; the accelerate hooks place the
+        # inputs on each submodule's execution device.
+        inputs = inputs.to(torch_device)
         with torch.inference_mode():
             output = self.model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False)
         generated = output[0, inputs["input_ids"].shape[-1] :]
@@ -588,7 +611,7 @@ class NemotronH_Omni_Reasoning_V3IntegrationTest(unittest.TestCase):
         def sample_indices_fn(metadata, **kwargs):
             return np.linspace(0, metadata.total_num_frames - 1, self.num_video_frames).round().astype(int)
 
-        frames, _ = load_video(video_path, backend="decord", sample_indices_fn=sample_indices_fn)
+        frames, _ = load_video(video_path, backend="pyav", sample_indices_fn=sample_indices_fn)
         # The chat template only accepts pre-sampled frames, so the processor is called directly.
         text = self._chat(
             [{"type": "video", "video": None}, {"type": "text", "text": "Describe this video."}], tokenize=False

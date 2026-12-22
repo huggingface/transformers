@@ -110,7 +110,7 @@ class NemotronH_Omni_Reasoning_V3_Config(PreTrainedConfig):
             # the checkpoint stores `model_type: parakeet`, which is not a registered type; let the
             # sub-config class supply its own
             audio_config.pop("model_type", None)
-            self.audio_config = {"attention_bias": False, "scale_input": False, **self.audio_config}
+            self.audio_config = {"attention_bias": False, "scale_input": False, **audio_config}
 
         super().__post_init__(**kwargs)
 
