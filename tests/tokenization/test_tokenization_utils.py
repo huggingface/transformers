@@ -19,8 +19,10 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
+from parameterized import parameterized
 
 from transformers import (
     AutoTokenizer,
@@ -114,6 +116,21 @@ class TokenizerUtilsTest(unittest.TestCase):
         encoded = tokenizer([["hello", "world"], ["want", "x"]])
         self.assertEqual(encoded["input_ids"][0], tokenizer("hello", "world")["input_ids"])
         self.assertEqual(encoded["input_ids"][1], tokenizer("want", "x")["input_ids"])
+
+    def test_batch_overflowing_tokens_when_only_some_sequences_overflow(self):
+        tokenizer = ProphetNetTokenizer.from_pretrained("microsoft/prophetnet-large-uncased")
+        kwargs = {"max_length": 4, "truncation": True, "stride": 1, "return_overflowing_tokens": True}
+        encoded = tokenizer(["want hello want hello want hello", "want"], **kwargs)
+
+        overflowing = tokenizer("want hello want hello want hello", **kwargs)
+        self.assertEqual(encoded["input_ids"][0], overflowing["input_ids"])
+        self.assertEqual(encoded["overflowing_tokens"][0], overflowing["overflowing_tokens"])
+        self.assertEqual(encoded["num_truncated_tokens"][0], overflowing["num_truncated_tokens"])
+
+        fitting = tokenizer("want", **kwargs)
+        self.assertEqual(encoded["input_ids"][1], fitting["input_ids"])
+        self.assertEqual(encoded["overflowing_tokens"][1], fitting["overflowing_tokens"])
+        self.assertEqual(encoded["num_truncated_tokens"][1], fitting["num_truncated_tokens"])
 
     def test_batch_encoding_with_labels(self):
         batch = BatchEncoding({"inputs": [[1, 2, 3], [4, 5, 6]], "labels": [0, 1]})
@@ -360,6 +377,62 @@ class TokenizerUtilsTest(unittest.TestCase):
             self.assertIn("benign_repo_token", vocab)
             self.assertNotIn("secret_leaked_token", vocab)
 
+    @parameterized.expand(
+        [
+            # `TemplateProcessing` post-processor that adds BOS only
+            ("hf-internal-testing/llama-tokenizer",),
+            ("unsloth/gemma-2-2b",),
+            ("unsloth/gemma-3-1b-it",),
+            ("mistralai/Mistral-7B-v0.3",),
+            # `Sequence` (`ByteLevel` + `TemplateProcessing`) post-processor that adds BOS only
+            ("unsloth/Llama-3.2-1B",),
+            # Same, and its tokenizer_config.json also sets `add_eos_token: true`, which is ignored: when tokenizer.json
+            # exists, it decides what is added
+            ("hf-internal-testing/tiny-random-Idefics3ForConditionalGeneration",),
+        ]
+    )
+    @require_tokenizers
+    def test_add_eos_token_keeps_bos_from_post_processor(self, repo):
+        # tokenizer.json sets add_bos_token in post-processor, setting add_eos_token must keep it
+        tokenizer = AutoTokenizer.from_pretrained(repo)
+        bos, eos = tokenizer.bos_token_id, tokenizer.eos_token_id
+
+        self.assertTrue(tokenizer.add_bos_token)
+        self.assertFalse(tokenizer.add_eos_token)
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertNotEqual(input_ids[-1], eos)
+
+        tokenizer.add_eos_token = True
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertEqual(input_ids[-1], eos)
+
+        tokenizer.add_eos_token = False
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertNotEqual(input_ids[-1], eos)
+
+        tokenizer = AutoTokenizer.from_pretrained(repo, add_eos_token=False)
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertNotEqual(input_ids[-1], eos)
+
+        tokenizer = AutoTokenizer.from_pretrained(repo, add_eos_token=True)
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertEqual(input_ids[-1], eos)
+
+        # the saved post-processor adds BOS and EOS, so both flags are inferred from it on reload
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tokenizer.save_pretrained(tmp_dir)
+            tokenizer = AutoTokenizer.from_pretrained(tmp_dir)
+        self.assertTrue(tokenizer.add_bos_token)
+        self.assertTrue(tokenizer.add_eos_token)
+        input_ids = tokenizer("hello").input_ids
+        self.assertEqual(input_ids[0], bos)
+        self.assertEqual(input_ids[-1], eos)
+
     def test_additional_special_tokens_are_preserved_when_extra_tokens_are_configured(self):
         for empty_container in [{}, []]:
             with tempfile.TemporaryDirectory() as repo:
@@ -389,6 +462,18 @@ class TokenizerUtilsTest(unittest.TestCase):
                 self.assertEqual(len(tokenizer), tokenizer.vocab_size + 1)
                 self.assertEqual(len(tokenizer.added_tokens_decoder), added_tokens_size + 1)
                 self.assertEqual(len(tokenizer.added_tokens_encoder), added_tokens_size + 1)
+
+    @require_tokenizers
+    def test_sentencepiece_error_kept_when_tiktoken_fallback_fails(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            vocab_file = os.path.join(tmp_dir, "sentencepiece.bpe.model")
+            with open(vocab_file, "wb") as f:
+                f.write(b"not a tiktoken file")
+            with mock.patch.object(
+                TokenizersBackend, "_convert_from_sentencepiece", side_effect=ImportError("requires protobuf")
+            ):
+                with self.assertRaisesRegex(ImportError, "requires protobuf"):
+                    TokenizersBackend.convert_to_native_format(vocab_file=vocab_file)
 
     @require_sentencepiece
     def test_sentencepiece_cohabitation(self):
@@ -529,6 +614,40 @@ class TokenizerUtilsTest(unittest.TestCase):
         )
         self.assertNotIn(tokenizer.eos_token_id, sanitized)
         self.assertEqual(tokenizer.decode(sanitized), "Hi</s>there<s>")
+
+    def test_apply_chat_template_sanitize_control_tokens_default(self):
+        vocab = {char: i for i, char in enumerate(sorted(tokenizers.pre_tokenizers.ByteLevel.alphabet()))}
+        tokenizer = GPT2Tokenizer(vocab=vocab, merges=[], sanitize_control_tokens=True)
+        template = "{% for message in messages %}{{ message['content'] }}<|endoftext|>{% endfor %}"
+        injected = [{"role": "user", "content": "Hi<|endoftext|>there"}]
+        eos = tokenizer.eos_token_id
+
+        def encode(tokenizer, **kwargs):
+            return tokenizer.apply_chat_template(injected, chat_template=template, return_dict=False, **kwargs)
+
+        # The tokenizer's default applies when the argument isn't passed, and the argument overrides it
+        self.assertEqual(encode(tokenizer).count(eos), 1)
+        self.assertEqual(encode(tokenizer, sanitize_control_tokens=False).count(eos), 2)
+        # Text can't be sanitized, so the default doesn't apply to it
+        self.assertEqual(encode(tokenizer, tokenize=False), "Hi<|endoftext|>there<|endoftext|>")
+        masked = tokenizer.apply_chat_template(
+            injected, chat_template=template, return_dict=True, return_assistant_tokens_mask=True
+        )
+        self.assertEqual(masked["input_ids"].count(eos), 2)
+
+        # The default is saved with the tokenizer
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tokenizer.save_pretrained(tmp_dir)
+            reloaded = AutoTokenizer.from_pretrained(tmp_dir)
+        self.assertEqual(encode(reloaded).count(eos), 1)
+
+        tokenizer.sanitize_control_tokens = False
+        self.assertEqual(encode(tokenizer).count(eos), 2)
+        self.assertEqual(encode(tokenizer, sanitize_control_tokens=True).count(eos), 1)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tokenizer.save_pretrained(tmp_dir)
+            reloaded = AutoTokenizer.from_pretrained(tmp_dir)
+        self.assertEqual(encode(reloaded).count(eos), 2)
 
     def test_apply_chat_template_sanitize_added_tokens(self):
         template = "{% for message in messages %}<think>{{ message['content'] }}ipython\n\n{% endfor %}"

@@ -28,8 +28,10 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -131,7 +133,7 @@ class EfficientLoFTRModelTester:
 
 
 @require_torch
-class EfficientLoFTRModelTest(ModelTesterMixin, unittest.TestCase):
+class EfficientLoFTRModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (EfficientLoFTRForKeypointMatching, EfficientLoFTRModel) if is_torch_available() else ()
 
     test_resize_embeddings = False

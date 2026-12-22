@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -332,6 +333,18 @@ class HeterogeneousConfigMixin:
         if not self.is_heterogeneous:
             return None
         return self._heterogeneity_spec.per_layer_attributes
+
+    def get_layer_indices_by_value(self, attribute: str) -> dict[Any, list[int]]:
+        """
+        Groups the layer indices by their value of `attribute`, e.g. `{128: [0, 2, 3], 4096: [1]}`. A layer without
+        the attribute is grouped under `None`. The values must be hashable.
+        """
+        layer_indices_by_value = defaultdict(list)
+        for layer_idx, layer_config in enumerate(self.per_layer_config):
+            layer_value = getattr(layer_config, attribute, None)
+            if layer_value is not None:
+                layer_indices_by_value[layer_value].append(layer_idx)
+        return layer_indices_by_value
 
     @property
     def allow_global_per_layer_attribute_access(self) -> bool:
