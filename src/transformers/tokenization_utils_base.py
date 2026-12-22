@@ -705,6 +705,15 @@ class BatchEncoding(UserDict, Generic[_V]):
                     return torch.from_numpy(np.array(value))
                 if _is_empty(value) and dtype is None:
                     dtype = torch.int64
+                elif isinstance(value, list) and isinstance(value[0], list) and value[0] and type(value[0][0]) is int:
+                    # NumPy infers integer batch shapes and dtypes faster than torch.tensor on nested lists.
+                    try:
+                        array = np.asarray(value)
+                        if array.dtype in (np.int32, np.int64):
+                            value = array
+                            dtype = torch.int64
+                    except (TypeError, ValueError, RuntimeError):
+                        pass
                 return torch.tensor(value, dtype=dtype)
 
             is_tensor = torch.is_tensor

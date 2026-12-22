@@ -164,6 +164,24 @@ class TokenizerUtilsTest(unittest.TestCase):
         self.assertEqual(tensor_batch["labels"].shape, (1,))
 
     @require_torch
+    def test_batch_encoding_pytorch_numeric_batches(self):
+        import torch
+
+        for values in (
+            [[1, 2], [3, 4]],
+            [[1, 2], [3, 4.5]],
+            [[1, 2], [3, torch.tensor([4])]],
+            [[True, False], [False, True]],
+            [[np.int32(1)], [np.int32(2)]],
+        ):
+            with self.subTest(values=values):
+                batch = BatchEncoding({"input_ids": values}, tensor_type="pt")
+                torch.testing.assert_close(batch["input_ids"], torch.tensor(values), rtol=0, atol=0)
+
+        with self.assertRaisesRegex(ValueError, "Unable to create tensor"):
+            BatchEncoding({"input_ids": [[1, 2], [3]]}, tensor_type="pt")
+
+    @require_torch
     def test_batch_encoding_empty_values_default_to_int64(self):
         import torch
 
