@@ -272,8 +272,6 @@ class BrosModelTester:
 
 @require_torch
 class BrosModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
-    test_mismatched_shapes = False
-
     all_model_classes = (
         (
             BrosForTokenClassification,

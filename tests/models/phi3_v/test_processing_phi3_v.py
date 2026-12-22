@@ -70,7 +70,7 @@ class Phi3VProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     @parameterized.expand([1, 2])
     def test_apply_chat_template_image(self, batch_size):
         processor = self.get_processor()
-        image = self.prepare_images_inputs()
+        image = self.prepare_images_inputs(nested=False)[0]
         content = [{"type": "image", "image": image}, {"type": "text", "text": "What is shown?"}]
         messages = [[{"role": "user", "content": content}]] * batch_size
 

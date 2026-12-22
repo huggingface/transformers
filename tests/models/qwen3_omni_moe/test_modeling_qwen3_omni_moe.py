@@ -55,6 +55,7 @@ from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_librosa_available():
@@ -266,7 +267,7 @@ class Qwen3OmniMoeThinkerForConditionalGenerationTester:
 
 @require_torch
 class Qwen3OmniMoeThinkerForConditionalGenerationModelTest(
-    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, ExpertParallelTesterMixin, UnittestCompatMixin
 ):
     """
     Model tester for `Qwen3OmniMoeThinkerForConditionalGeneration`.
