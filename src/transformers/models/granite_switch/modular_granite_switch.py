@@ -1142,7 +1142,7 @@ class GraniteSwitchShadowResidualDecoderLayer(GradientCheckpointingLayer):
         self.post_attention_layernorm = GraniteSwitchRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         # The one place the base stream feeds the adapter stream. It has no base projection, only the selected
-        # adapter's delta, and `down_proj` is zero-initialized, so a freshly built layer injects exactly nothing.
+        # adapter's delta.
         self.cross_stream = GraniteSwitchAdapterExperts(
             config, config.hidden_size, config.hidden_size, rank=config.cross_stream_rank
         )
@@ -1261,16 +1261,15 @@ class GraniteSwitchPreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, GraniteSwitchAdapterExperts):
-            # A zero `down_proj` is what makes a fresh adapter the identity.
             init.kaiming_uniform_(module.up_proj, a=5**0.5)
-            init.zeros_(module.down_proj)
+            init.normal_(module.down_proj, mean=0.0, std=self.config.initializer_range)
         elif isinstance(module, GraniteSwitchCummaxInference):
             init.copy_(module.control_token_ids, torch.tensor(self.config.adapter_token_ids))
             init.copy_(module.substitute_token_ids, torch.tensor(self.config.adapter_substitute_token_ids))
             init.copy_(module.lora_row, build_lora_row_table(self.config))
         elif isinstance(module, GraniteSwitchProbeHead):
-            # A head that was never trained scores every label 0, the same convention as a zeroed `down_proj`: the
-            # slot exists and does nothing until a checkpoint fills it.
+            # A head that was never trained scores every label 0: the slot exists and does nothing until a checkpoint
+            # fills it.
             init.zeros_(module.weight)
             init.zeros_(module.bias)
             is_probe_slot, head_row, read_layer, control_token_ids = build_probe_tables(self.config)
