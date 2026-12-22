@@ -33,6 +33,7 @@ from .utils import (
     is_torch_xpu_available,
     logging,
 )
+from .utils.generic import is_flash_attention_requested
 from .utils.import_utils import _package_distribution_mapping, is_tracing
 
 
@@ -308,6 +309,31 @@ def lazy_import_flash_attention(
         (_flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn),
         (_process_flash_kwargs_fn, _process_with_kvcache_kwargs_fn),
     )
+
+
+def flash_attn_supports_fp8(implementation: str | None, with_kvcache: bool = False) -> bool:
+    """
+    Whether the flash attention `implementation` consumes FP8 key and value states, i.e. whether it takes the
+    per-tensor `k_descale` and `v_descale` of the FA3 API. With `with_kvcache`, this is checked for its paged
+    `flash_attn_with_kvcache` function instead of its varlen one.
+    """
+    if not is_flash_attention_requested(requested_attention_implementation=implementation):
+        return False
+    # The FP8 flash attention kernels on CUDA (FA3 and later) need Hopper or newer, even if they take the descales
+    if torch.cuda.is_available() and torch.version.hip is None and torch.cuda.get_device_capability() < (9, 0):
+        return False
+    _, (process_flash_kwargs_fn, process_kvcache_kwargs_fn) = lazy_import_flash_attention(implementation)
+    process_fn = process_kvcache_kwargs_fn if with_kvcache else process_flash_kwargs_fn
+    supports_mapping = getattr(process_fn, "keywords", {}).get("supports_mapping", {})
+    return all(supports_mapping.get(name, False) for name in ("k_descale", "v_descale"))
+
+
+def _quantize_fp8_per_tensor(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantizes `tensor` to FP8 with a per-tensor scale calibrated on its amplitude, returned with the scale."""
+    fp8_dtype = torch.float8_e4m3fn
+    # `clamp` guards against an all-zeros tensor, which would give a null scale
+    scale = (tensor.abs().amax().float() / torch.finfo(fp8_dtype).max).clamp(min=torch.finfo(torch.float32).tiny)
+    return (tensor.float() / scale).to(fp8_dtype), scale
 
 
 def _index_first_axis(tensor, indices):
@@ -604,7 +630,9 @@ def fa_peft_integration_check(
     """
     if target_dtype and q.dtype == torch.float32:
         logger.warning_once(f"Casting fp32 inputs back to {target_dtype} for flash-attn compatibility.")
-        q, k, v = q.to(target_dtype), k.to(target_dtype), v.to(target_dtype)
+        # FP8 key/value states are left as-is, they only make sense with their scales
+        q = q.to(target_dtype)
+        k, v = (x if x.dtype == torch.float8_e4m3fn else x.to(target_dtype) for x in (k, v))
     return q, k, v
 
 
@@ -646,6 +674,10 @@ def _process_flash_attention_kwargs(
     block_table: torch.Tensor | None = None,
     cache_seqlens: torch.Tensor | None = None,
     qv: torch.Tensor | None = None,
+    q_descale: torch.Tensor | None = None,
+    k_descale: torch.Tensor | None = None,
+    v_descale: torch.Tensor | None = None,
+    descale_shape: tuple[int, int] | None = None,
     **kwargs,
 ):
     """
@@ -687,6 +719,14 @@ def _process_flash_attention_kwargs(
         qv (`torch.Tensor`, *optional*):
             Only used in MLA models when attention is computed on compressed KV latents: `qv` are extra query states
             with the head dimension of the values, scored against the values and added to the attention scores.
+        q_descale (`torch.Tensor`, *optional*):
+            The 0-dim per-tensor scale of an FP8 query, which is dequantized as `q.float() * q_descale`.
+        k_descale (`torch.Tensor`, *optional*):
+            The 0-dim per-tensor scale of FP8 keys.
+        v_descale (`torch.Tensor`, *optional*):
+            The 0-dim per-tensor scale of FP8 values.
+        descale_shape (`tuple[int, int]`, *optional*):
+            The `(num_sequences, num_kv_heads)` shape the descales are expanded to, as in the FA3 API.
     Return:
         flash_kwargs (`dict`):
             A dict of kwargs that are requested and supported.
@@ -744,6 +784,12 @@ def _process_flash_attention_kwargs(
             raise ValueError("This flash attn implementation does not support `qv`. Expand the MLA latents instead.")
         flash_kwargs["qv"] = qv
 
+    for name, descale in (("q_descale", q_descale), ("k_descale", k_descale), ("v_descale", v_descale)):
+        if descale is not None:
+            if not supports_mapping[name]:
+                raise ValueError(f"This flash attention implementation does not support FP8 inputs (`{name}`).")
+            flash_kwargs[name] = descale.expand(descale_shape)
+
     # There is a limitation of the flash attention API, as the function `flash_attn_varlen_func`
     # may require `max_length_q`, `max_length_k` to be passed as `int` and not `torch.Tensor`.
     #
@@ -791,6 +837,7 @@ def _flash_attention_forward(
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
     qv: torch.Tensor | None = None,
+    fp8_query: bool | None = None,
     **kwargs,
 ):
     """
@@ -815,6 +862,11 @@ def _flash_attention_forward(
             Only used in MLA models when attention is computed on compressed KV latents: `qv` are extra query states
             with the head dimension of the values, scored against the values and added to the attention scores. Not
             supported with a block table yet.
+        fp8_query (`bool`, *optional*):
+            Only used with FP8 key and value states. Whether the query is quantized to FP8 (with a per-tensor
+            `q_descale`) before the kernel call, or left in its dtype. Kernels on CUDA (FA3) need the query in the
+            dtype of the keys, while others (e.g. on XPU) take a 16-bit query with FP8 keys. If `None`, the query is
+            quantized on CUDA only, when the kernel takes a `q_descale`.
     """
     (
         (flash_fn, flash_varlen_fn, flash_kvcache_fn, pad_fn, unpad_fn),
@@ -834,10 +886,21 @@ def _flash_attention_forward(
     is_fa_with_varlen_kwargs = all(x is not None for x in (cu_seq_lens_q, cu_seq_lens_k, max_length_q, max_length_k))
     # We can also use `flash_kvcache_fn` to update the paged cache during the call if the kwargs are provided
     is_fa_with_paged_kwargs = all(x is not None for x in (block_table, cu_seq_lens_k, k_cache, v_cache))
+    process_fn = process_paged_kwargs_fn if is_fa_with_paged_kwargs else process_flash_kwargs_fn
+
+    # FP8 key/value states (e.g. from `QuantizedCache(backend="fp8")`) come with their `k_descale` / `v_descale` in
+    # the kwargs. The query is quantized too if requested by `fp8_query`, and the output is cast back to its dtype
+    output_dtype = query_states.dtype
+    if key_states.dtype == torch.float8_e4m3fn and query_states.dtype != torch.float8_e4m3fn:
+        if fp8_query is None:
+            takes_q_descale = getattr(process_fn, "keywords", {}).get("supports_mapping", {}).get("q_descale", False)
+            fp8_query = query_states.device.type == "cuda" and takes_q_descale
+        if fp8_query:
+            query_states, kwargs["q_descale"] = _quantize_fp8_per_tensor(query_states)
 
     # Extract the flash attention kwargs that have been requested (and are supported by the implementation)
     flash_kwargs_fn = partial(
-        process_paged_kwargs_fn if is_fa_with_paged_kwargs else process_flash_kwargs_fn,
+        process_fn,
         query_length=query_length,
         key_length=key_states.size(1),
         is_causal=is_causal,
@@ -847,6 +910,7 @@ def _flash_attention_forward(
         use_top_left_mask=use_top_left_mask,
         softcap=softcap,
         deterministic=deterministic,
+        descale_shape=(batch_size, key_states.size(2)),
         **kwargs,
     )
 
@@ -859,11 +923,15 @@ def _flash_attention_forward(
         # NOTE: here k.size(0) is the number of sequences because this is decode only (for now)
         cache_seqlens = cu_seq_lens_k[1 : k.size(0) + 1] - cu_seq_lens_k[: k.size(0)] - 1
         flash_kwargs = flash_kwargs_fn(
-            max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, block_table=block_table, cache_seqlens=cache_seqlens
+            max_seqlen_q=max_length_q,
+            max_seqlen_k=max_length_k,
+            block_table=block_table,
+            cache_seqlens=cache_seqlens,
+            descale_shape=(k.size(0), k.size(2)),
         )
         out = flash_kvcache_fn(q, k_cache, v_cache, k, v, **flash_kwargs)
         out = out[0] if isinstance(out, tuple) else out
-        return out.view(batch_size, -1, *out.shape[-2:])
+        return out.view(batch_size, -1, *out.shape[-2:]).to(output_dtype)
 
     # Contains at least one padding token in the sequence: unpad compute cu_seqlen and max_length from attention mask
     if attention_mask is not None:
@@ -874,16 +942,21 @@ def _flash_attention_forward(
         flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
         out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
         out = out[0] if isinstance(out, tuple) else out
-        return pad_fn(out, indices_q, batch_size, query_length)
+        return pad_fn(out, indices_q, batch_size, query_length).to(output_dtype)
 
     # Padding free (i.e. sequences flattened into one total sequence) and cu_seqlen and max_length are provided
     if is_fa_with_varlen_kwargs:
         q, k, v = (x.reshape(-1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
         qv = qv.reshape(-1, *qv.shape[-2:]) if qv is not None else None
-        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
+        flash_kwargs = flash_kwargs_fn(
+            max_seqlen_q=max_length_q,
+            max_seqlen_k=max_length_k,
+            qv=qv,
+            descale_shape=(cu_seq_lens_q.size(0) - 1, k.size(1)),
+        )
         out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
         out = out[0] if isinstance(out, tuple) else out
-        return out.view(batch_size, -1, *out.shape[-2:])
+        return out.view(batch_size, -1, *out.shape[-2:]).to(output_dtype)
 
     # Padding free, but cu_seqlens or max_seqlen are not provided: infer them from position_ids if sequence lengths vary
     if _is_packed_sequence(position_ids, batch_size):  # this check is expensive so not precomputed
@@ -892,11 +965,17 @@ def _flash_attention_forward(
             query_states, key_states, value_states, position_ids
         )
         qv = qv.reshape(-1, *qv.shape[-2:]) if qv is not None else None
-        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
+        flash_kwargs = flash_kwargs_fn(
+            max_seqlen_q=max_length_q,
+            max_seqlen_k=max_length_k,
+            qv=qv,
+            descale_shape=(cu_seq_lens_q.size(0) - 1, k.size(1)),
+        )
         out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
         out = out[0] if isinstance(out, tuple) else out
-        return out.view(batch_size, -1, *out.shape[-2:])
+        return out.view(batch_size, -1, *out.shape[-2:]).to(output_dtype)
 
     # Padding free and same sequence lengths: we can run flash (no varlen)
     out = flash_fn(query_states, key_states, value_states, **flash_kwargs_fn(qv=qv))
-    return out[0] if isinstance(out, tuple) else out
+    out = out[0] if isinstance(out, tuple) else out
+    return out.to(output_dtype)
