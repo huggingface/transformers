@@ -29,7 +29,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, DynamicLayer, StaticLayer
 from ...generation import GenerationMixin
-from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
+from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
@@ -575,6 +575,7 @@ def apply_rotary_pos_emb_q_only(
     return (q * cos) + (rotate_half(q) * sin)
 
 
+@use_kernelized_func(apply_rotary_pos_emb)
 class GraniteSwitchAttention(nn.Module):
     """
     Granite attention with an adapter bank beside each projection, selected per token.
@@ -587,34 +588,41 @@ class GraniteSwitchAttention(nn.Module):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
-        self.hidden_size = config.hidden_size
-        self.num_heads = config.num_attention_heads
-        self.head_dim = config.head_dim
+        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
+        self.scaling = config.attention_multiplier  # Only diff with llama
         self.attention_dropout = config.attention_dropout
-        self.scaling = config.attention_multiplier
         self.is_causal = True
 
+        self.q_proj = nn.Linear(
+            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.k_proj = nn.Linear(
+            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.v_proj = nn.Linear(
+            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.o_proj = nn.Linear(
+            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+        )
+        hidden_size = config.hidden_size
         q_size = config.num_attention_heads * self.head_dim
         kv_size = config.num_key_value_heads * self.head_dim
-        self.q_proj = nn.Linear(self.hidden_size, q_size, bias=config.attention_bias)
-        self.k_proj = nn.Linear(self.hidden_size, kv_size, bias=config.attention_bias)
-        self.v_proj = nn.Linear(self.hidden_size, kv_size, bias=config.attention_bias)
-        self.o_proj = nn.Linear(q_size, self.hidden_size, bias=config.attention_bias)
 
         # CODEPATH: the banks are built on any adapter-bearing checkpoint; a `num_adapters == 0` skin has an empty
         # `lora_target_modules` and keeps only the plain projections.
         if "qkv_proj" in config.lora_target_modules:
-            self.q_adapters = GraniteSwitchAdapterExperts(config, self.hidden_size, q_size)
-            self.k_adapters = GraniteSwitchAdapterExperts(config, self.hidden_size, kv_size)
-            self.v_adapters = GraniteSwitchAdapterExperts(config, self.hidden_size, kv_size)
+            self.q_adapters = GraniteSwitchAdapterExperts(config, hidden_size, q_size)
+            self.k_adapters = GraniteSwitchAdapterExperts(config, hidden_size, kv_size)
+            self.v_adapters = GraniteSwitchAdapterExperts(config, hidden_size, kv_size)
         else:
             self.q_adapters = None
             self.k_adapters = None
             self.v_adapters = None
 
         if "o_proj" in config.lora_target_modules:
-            self.o_adapters = GraniteSwitchAdapterExperts(config, q_size, self.hidden_size)
+            self.o_adapters = GraniteSwitchAdapterExperts(config, q_size, hidden_size)
         else:
             self.o_adapters = None
 

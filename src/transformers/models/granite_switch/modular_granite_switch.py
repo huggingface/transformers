@@ -39,6 +39,7 @@ from ...utils.import_utils import is_torchdynamo_compiling
 from ...utils.output_capturing import capture_outputs
 from ..granitemoehybrid.configuration_granitemoehybrid import GraniteMoeHybridConfig
 from ..granitemoehybrid.modeling_granitemoehybrid import (
+    GraniteMoeHybridAttention,
     GraniteMoeHybridMLP,
     GraniteMoeHybridRMSNorm,
     GraniteMoeHybridRotaryEmbedding,
@@ -875,7 +876,7 @@ class GraniteSwitchMLP(GraniteMoeHybridMLP):
         return apply_adapters(self.output_linear(hidden_states), hidden_states, self.output_adapters, adapter_routing)
 
 
-class GraniteSwitchAttention(nn.Module):
+class GraniteSwitchAttention(GraniteMoeHybridAttention):
     """
     Granite attention with an adapter bank beside each projection, selected per token.
 
@@ -884,37 +885,24 @@ class GraniteSwitchAttention(nn.Module):
     """
 
     def __init__(self, config: GraniteSwitchConfig, layer_idx: int):
-        super().__init__()
-        self.config = config
-        self.layer_idx = layer_idx
-        self.hidden_size = config.hidden_size
-        self.num_heads = config.num_attention_heads
-        self.head_dim = config.head_dim
-        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
-        self.attention_dropout = config.attention_dropout
-        self.scaling = config.attention_multiplier
-        self.is_causal = True
-
+        super().__init__(config, layer_idx)
+        hidden_size = config.hidden_size
         q_size = config.num_attention_heads * self.head_dim
         kv_size = config.num_key_value_heads * self.head_dim
-        self.q_proj = nn.Linear(self.hidden_size, q_size, bias=config.attention_bias)
-        self.k_proj = nn.Linear(self.hidden_size, kv_size, bias=config.attention_bias)
-        self.v_proj = nn.Linear(self.hidden_size, kv_size, bias=config.attention_bias)
-        self.o_proj = nn.Linear(q_size, self.hidden_size, bias=config.attention_bias)
 
         # CODEPATH: the banks are built on any adapter-bearing checkpoint; a `num_adapters == 0` skin has an empty
         # `lora_target_modules` and keeps only the plain projections.
         if "qkv_proj" in config.lora_target_modules:
-            self.q_adapters = GraniteSwitchAdapterExperts(config, self.hidden_size, q_size)
-            self.k_adapters = GraniteSwitchAdapterExperts(config, self.hidden_size, kv_size)
-            self.v_adapters = GraniteSwitchAdapterExperts(config, self.hidden_size, kv_size)
+            self.q_adapters = GraniteSwitchAdapterExperts(config, hidden_size, q_size)
+            self.k_adapters = GraniteSwitchAdapterExperts(config, hidden_size, kv_size)
+            self.v_adapters = GraniteSwitchAdapterExperts(config, hidden_size, kv_size)
         else:
             self.q_adapters = None
             self.k_adapters = None
             self.v_adapters = None
 
         if "o_proj" in config.lora_target_modules:
-            self.o_adapters = GraniteSwitchAdapterExperts(config, q_size, self.hidden_size)
+            self.o_adapters = GraniteSwitchAdapterExperts(config, q_size, hidden_size)
         else:
             self.o_adapters = None
 
