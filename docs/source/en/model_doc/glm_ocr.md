@@ -40,6 +40,8 @@ The original code can be found [here](https://github.com/zai-org/GLM-OCR).
 
 ### Single image inference
 
+The generated sequence starts with the input tokens. Slice them off before decoding to keep the image placeholders and task prompt out of the OCR result.
+
 ```python
 
 from transformers import AutoProcessor, GlmOcrForConditionalGeneration
@@ -72,12 +74,13 @@ inputs = processor.apply_chat_template(
 ).to(model.device)
 
 output = model.generate(**inputs, max_new_tokens=512)
-print(processor.decode(output[0], skip_special_tokens=True))
+generated_ids = output[0, inputs["input_ids"].shape[1]:]
+print(processor.decode(generated_ids, skip_special_tokens=True))
 ```
 
 ### Batch inference
 
-The model supports batching multiple images for efficient processing.
+The model supports batching multiple images for efficient processing. Generation starts after the padded input width for every item in the batch, even when the images use different numbers of tokens.
 
 ```python
 
@@ -122,11 +125,12 @@ inputs = processor.apply_chat_template(
     add_generation_prompt=True,
     return_dict=True,
     return_tensors="pt",
-    padding=True,
+    processor_kwargs={"padding": True},
 ).to(model.device)
 
 output = model.generate(**inputs, max_new_tokens=128)
-print(processor.batch_decode(output, skip_special_tokens=True))
+generated_ids = output[:, inputs["input_ids"].shape[1]:]
+print(processor.batch_decode(generated_ids, skip_special_tokens=True))
 ```
 
 ### Flash Attention 2
