@@ -3838,6 +3838,20 @@ def patch_torch_compile_force_graph():
         torch.compile = patched
 
 
+def get_graph_break_reasons(fn: Callable, inputs: dict, function_name: str | None = None) -> list[str]:
+    """
+    Trace `fn(**inputs)` with `torch._dynamo.explain` and return the reason of every graph break, optionally keeping
+    only the breaks whose user stack goes through `function_name`.
+    """
+    torch._dynamo.reset()
+    explanation = torch._dynamo.explain(fn)(**inputs)
+    return [
+        reason.reason
+        for reason in explanation.break_reasons
+        if function_name is None or any(frame.name == function_name for frame in reason.user_stack)
+    ]
+
+
 def patch_psutil_cpu_memory(limit_bytes: int):
     """
     Patch `psutil.virtual_memory` to cap the reported CPU memory to `limit_bytes`.
