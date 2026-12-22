@@ -15,8 +15,6 @@
 helper mutates the config in place; `resolve_continuous_batching_config` orchestrates them in the required order."""
 
 import functools
-import shutil
-import subprocess
 import warnings
 from copy import deepcopy
 from math import ceil
@@ -264,39 +262,20 @@ def decide_use_cuda_graphs(cb_config: ContinuousBatchingConfig, is_attn_mask_nee
 @functools.lru_cache(maxsize=1)
 def _is_confidential_computing_enabled() -> bool:
     """Detect whether the CUDA GPU is running in NVIDIA Confidential Computing (CC) mode."""
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_available() or not is_pynvml_available():
         return False
 
-    if is_pynvml_available():
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
         try:
-            import pynvml
-
-            pynvml.nvmlInit()
-            try:
-                state = pynvml.nvmlSystemGetConfComputeState()
-                return bool(getattr(state, "ccFeature", 0))
-            finally:
-                pynvml.nvmlShutdown()
-        except Exception:
-            pass
-
-    nvidia_smi = shutil.which("nvidia-smi")
-    if nvidia_smi is not None:
-        try:
-            result = subprocess.run(
-                [nvidia_smi, "conf-compute", "-f"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-            if result.returncode == 0:
-                output = result.stdout.lower()
-                return "enabled" in output and "disabled" not in output
-        except Exception:
-            pass
-
-    return False
+            state = pynvml.nvmlSystemGetConfComputeState()
+            return bool(getattr(state, "ccFeature", 0))
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        return False
 
 
 def decide_use_async_batching(cb_config: ContinuousBatchingConfig, is_attn_mask_needed: bool) -> None:

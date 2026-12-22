@@ -3392,14 +3392,14 @@ class ContinuousBatchingAsyncDefaultTest(unittest.TestCase):
             decide_use_async_batching(cb_off, is_attn_mask_needed=False)
             self.assertTrue(cb_off.use_async_batching)
 
-    def test_is_confidential_computing_enabled_pynvml_and_nvidia_smi(self) -> None:
+    def test_is_confidential_computing_enabled_pynvml(self) -> None:
         from types import SimpleNamespace
         from unittest.mock import patch
 
         from transformers.generation.continuous_batching import initialization
 
         initialization._is_confidential_computing_enabled.cache_clear()
-        fake_pynvml = SimpleNamespace(
+        fake_pynvml_on = SimpleNamespace(
             nvmlInit=lambda: None,
             nvmlShutdown=lambda: None,
             nvmlSystemGetConfComputeState=lambda: SimpleNamespace(ccFeature=1),
@@ -3407,33 +3407,27 @@ class ContinuousBatchingAsyncDefaultTest(unittest.TestCase):
         with (
             patch.object(initialization.torch.cuda, "is_available", return_value=True),
             patch.object(initialization, "is_pynvml_available", return_value=True),
-            patch.dict("sys.modules", {"pynvml": fake_pynvml}),
+            patch.dict("sys.modules", {"pynvml": fake_pynvml_on}),
         ):
             self.assertTrue(initialization._is_confidential_computing_enabled())
+
+        initialization._is_confidential_computing_enabled.cache_clear()
+        fake_pynvml_off = SimpleNamespace(
+            nvmlInit=lambda: None,
+            nvmlShutdown=lambda: None,
+            nvmlSystemGetConfComputeState=lambda: SimpleNamespace(ccFeature=0),
+        )
+        with (
+            patch.object(initialization.torch.cuda, "is_available", return_value=True),
+            patch.object(initialization, "is_pynvml_available", return_value=True),
+            patch.dict("sys.modules", {"pynvml": fake_pynvml_off}),
+        ):
+            self.assertFalse(initialization._is_confidential_computing_enabled())
 
         initialization._is_confidential_computing_enabled.cache_clear()
         with (
             patch.object(initialization.torch.cuda, "is_available", return_value=True),
             patch.object(initialization, "is_pynvml_available", return_value=False),
-            patch.object(initialization.shutil, "which", return_value="/usr/bin/nvidia-smi"),
-            patch.object(
-                initialization.subprocess,
-                "run",
-                return_value=SimpleNamespace(returncode=0, stdout="CC status: ENABLED\n"),
-            ),
-        ):
-            self.assertTrue(initialization._is_confidential_computing_enabled())
-
-        initialization._is_confidential_computing_enabled.cache_clear()
-        with (
-            patch.object(initialization.torch.cuda, "is_available", return_value=True),
-            patch.object(initialization, "is_pynvml_available", return_value=False),
-            patch.object(initialization.shutil, "which", return_value="/usr/bin/nvidia-smi"),
-            patch.object(
-                initialization.subprocess,
-                "run",
-                return_value=SimpleNamespace(returncode=0, stdout="CC status: DISABLED\n"),
-            ),
         ):
             self.assertFalse(initialization._is_confidential_computing_enabled())
         initialization._is_confidential_computing_enabled.cache_clear()
