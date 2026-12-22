@@ -93,8 +93,9 @@ class Ernie4_5_VLMoeProcessor(ProcessorMixin):
             integer is the modality type ID for the corresponding token. Note that this is different
             from `mm_token_type_ids` since MoE encodes start/end of vision tokens as well
         """
-        array_ids = np.array(input_ids)
-        moe_mm_token_type_ids = np.zeros_like(input_ids)  # text
+        # Convert a tensor to a list so `np.array` avoids NumPy 2.0's `__array__` copy-keyword deprecation.
+        array_ids = np.array(input_ids if isinstance(input_ids, (list, np.ndarray)) else input_ids.tolist())
+        moe_mm_token_type_ids = np.zeros_like(array_ids)  # text
         moe_mm_token_type_ids[array_ids == self.image_token_id] = 1  # img
         moe_mm_token_type_ids[array_ids == self.video_token_id] = 2  # vid
 
