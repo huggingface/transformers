@@ -735,6 +735,12 @@ class TextGenerationPipelineTests(unittest.TestCase):
         greedy = generator(texts, batch_size=2, **args)
         self.assertTrue(all("scores" in group[0] for group in greedy))
 
+        token_outputs = generator(texts, batch_size=2, return_tensors=True, **args)
+        for text_group, token_group in zip(greedy, token_outputs):
+            self.assertIn("generated_token_ids", token_group[0])
+            self.assertNotIn("generated_text", token_group[0])
+            self.assertEqual(token_group[0]["scores"], text_group[0]["scores"])
+
         beam_args = dict(args, num_beams=3, num_return_sequences=2)
         inputs = generator.tokenizer(texts, padding=True, return_tensors="pt").to(generator.model.device)
         direct = generator.model.generate(**inputs, max_new_tokens=2, **beam_args)
