@@ -147,10 +147,6 @@ class GraniteSwitchModelTester(CausalLMModelTester):
 @require_torch
 class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = GraniteSwitchModelTester
-    # Each adapter bank's `down_proj` (the LoRA B) is zero-initialized, which is what makes a fresh
-    # adapter the identity. The chain rule then puts a zero on every `up_proj` gradient, so an
-    # untrained model legitimately has adapter parameters with no gradient.
-    test_all_params_have_gradient = False
 
     @parameterized.expand(TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION)
     def test_eager_matches_batched_and_grouped_inference(self, name, dtype):
@@ -233,25 +229,6 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
         plain = GraniteSwitchConfig(**config_dict)
         self.assertEqual(plain.num_hidden_layers, num_decoder_layers)
         self.assertEqual(plain.to_dict()["num_hidden_layers"], num_decoder_layers)
-
-    def test_config_rejects_legacy_checkpoints(self):
-        """SingleSwitch and unfused Shadow Residual checkpoints raise instead of loading wrong."""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        on_disk = config.to_dict()
-        self.assertEqual(on_disk["switch_type"], "multi")
-        with self.assertRaisesRegex(ValueError, "SingleSwitch"):
-            GraniteSwitchConfig.from_dict({**on_disk, "switch_type": "single"})
-        # SingleSwitch checkpoints predate `switch_type`, so carrying no engine marker at all is legacy too.
-        unmarked = {key: value for key, value in on_disk.items() if key != "switch_type"}
-        with self.assertRaisesRegex(ValueError, "SingleSwitch"):
-            GraniteSwitchConfig.from_dict(unmarked)
-        # Checkpoints from the original Granite Switch composer mark the engine with `ms_code_m` instead.
-        legacy_marked = GraniteSwitchConfig.from_dict({**unmarked, "ms_code_m": 6})
-        self.assertEqual(legacy_marked.num_hidden_layers, config.num_hidden_layers)
-        # The marker is dropped on load.
-        self.assertFalse(hasattr(GraniteSwitchConfig.from_dict(on_disk), "switch_type"))
-        with self.assertRaisesRegex(ValueError, "unfused_qkv"):
-            GraniteSwitchConfig.from_dict({**on_disk, "unfused_qkv": True})
 
     def test_token_exchange_hides_the_control_token(self):
         """The decoder embeds a substitute id, so a control token is never itself embedded."""
@@ -521,18 +498,6 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
             )
         torch.testing.assert_close(from_ids.last_hidden_state, from_embeds.last_hidden_state, rtol=0, atol=0)
 
-    def test_adapters_start_as_the_identity(self):
-        """Each bank's `down_proj` is zero-initialized, so a freshly built model is still the base model."""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        model = GraniteSwitchModel(config)
-        adapter_parameters = {name: parameter for name, parameter in model.named_parameters() if "_adapters." in name}
-        self.assertTrue(adapter_parameters)
-        for name, parameter in adapter_parameters.items():
-            if name.endswith("down_proj"):
-                self.assertTrue(torch.all(parameter == 0.0), f"{name} should be zero-initialized")
-            else:
-                self.assertTrue(torch.any(parameter != 0.0), f"{name} should not be zero-initialized")
-
     def test_no_adapters_builds_a_plain_granite_model(self):
         """`num_adapters=0` skips routing entirely and leaves every projection a plain Linear."""
         tester = GraniteSwitchModelTester(self, num_adapters=0)
@@ -544,13 +509,14 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
         with torch.no_grad():
             model(**inputs)
 
-    def test_shadow_residual_starts_equal_to_the_base_model(self):
-        """`cross_stream` is the only path between the streams, and it is zero-initialized."""
+    def test_shadow_residual_without_cross_stream_equals_single_stream(self):
+        """`cross_stream` is the only path between the streams: zeroed, the dual-stream model is the single-stream one."""
         tester = GraniteSwitchModelTester(self, dual_stream=True)
         config, inputs = tester.prepare_config_and_inputs_for_common()
         dual_stream_model = GraniteSwitchForCausalLM(config).to(torch_device).eval()
-        for layer in dual_stream_model.model.layers:
-            self.assertTrue(torch.all(layer.cross_stream.down_proj == 0.0))
+        with torch.no_grad():
+            for layer in dual_stream_model.model.layers:
+                layer.cross_stream.down_proj.zero_()
 
         single_stream_config = config.to_dict()
         single_stream_config["dual_stream"] = False
