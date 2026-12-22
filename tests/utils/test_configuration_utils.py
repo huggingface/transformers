@@ -202,6 +202,21 @@ class ConfigTestUtils(unittest.TestCase):
         config = BertConfig.from_pretrained("hf-internal-testing/tiny-random-bert-subfolder", subfolder="bert")
         self.assertIsNotNone(config)
 
+    def test_from_pretrained_missing_local_config(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for config_class in (BertConfig, PreTrainedConfig):
+                with self.subTest(config_class=config_class):
+                    with self.assertRaisesRegex(OSError, r"config\.json"):
+                        config_class.from_pretrained(tmp_dir)
+                    config_dict, _ = config_class.get_config_dict(tmp_dir)
+                    self.assertEqual(config_dict, {})
+
+            # An explicitly empty object requests defaults, unlike a missing file.
+            Path(tmp_dir, "config.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(BertConfig.from_pretrained(tmp_dir).hidden_size, BertConfig().hidden_size)
+            with self.assertRaisesRegex(OSError, r"config\.json"):
+                BertConfig.from_pretrained(tmp_dir, subfolder="missing")
+
     def test_saving_with_custom_fields(self):
         """
         Verifies that the serialized `json` file contains only keys that are

@@ -900,6 +900,7 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         kwargs["token"] = token
         kwargs["revision"] = revision
 
+        kwargs["_raise_on_missing_local_config"] = True
         config_dict, kwargs = cls.get_config_dict(pretrained_model_name_or_path, **kwargs)
         if cls.base_config_key and cls.base_config_key in config_dict:
             config_dict = config_dict[cls.base_config_key]
@@ -948,10 +949,15 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
             cache_dir=kwargs.get("cache_dir"),
         )
 
+        raise_on_missing = kwargs.pop("_raise_on_missing_local_config", False)
         original_kwargs = copy.deepcopy(kwargs)
         # Get config dict associated with the base config file
         config_dict, kwargs = cls._get_config_dict(pretrained_model_name_or_path, **kwargs)
         if config_dict is None:
+            # Direct get_config_dict callers may be probing for an optional config.
+            if raise_on_missing and os.path.isdir(pretrained_model_name_or_path):
+                folder = os.path.join(pretrained_model_name_or_path, original_kwargs.get("subfolder") or "")
+                raise OSError(f"Could not find {CONFIG_NAME} in {folder}.")
             return {}, kwargs
 
         # That config file may point us toward another config file to use.
