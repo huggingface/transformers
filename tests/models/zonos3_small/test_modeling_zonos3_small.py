@@ -104,15 +104,14 @@ class Zonos3SmallModelTester:
             },
             wave_encoder_config={
                 "sampling_rate": 8,
-                "internal_sampling_rate": 16,
+                "frame_rate": 2,
                 "patch_sizes": [4, 2],
                 "hidden_sizes": [16, 32],
                 "depths": [1, 1],
                 "sliding_windows": [4, 2],
                 "lookahead": 1,
                 "latent_size": self.audio_latent_size,
-                "head_dim": 8,
-                "max_position_embeddings": 64,
+                "head_dim": 16,
             },
             max_position_embeddings=64,
             # keeps the latents of the wave encoder above the float16 resolution of the audio encoder's input norm
@@ -130,7 +129,7 @@ class Zonos3SmallModelTester:
         input_ids[:, 6:9] = config.audio_token_id
         # one clip per item (the generation tests also build a batch of 1)
         lengths, strides = self.audio_latents_lengths[: self.batch_size], self.audio_latents_stride[: self.batch_size]
-        hop_length = config.wave_encoder_config.hop_length
+        hop_length = config.wave_encoder_config.sampling_rate // config.wave_encoder_config.frame_rate
         num_samples = torch.tensor(lengths, device=torch_device) * hop_length
         audio_values_mask = torch.arange(max(lengths) * hop_length, device=torch_device) < num_samples[:, None]
         inputs_dict = {
@@ -206,8 +205,9 @@ class Zonos3SmallModelTester:
         audio_values_mask[0, -1] = False
         num_samples = int(audio_values_mask[0].sum())
         with torch.no_grad():
-            latents, latents_mask = model.wave_encoder(audio_values, audio_values_mask)
-            single_latents, _ = model.wave_encoder(audio_values[:1, :num_samples])
+            outputs = model.wave_encoder(audio_values, audio_values_mask)
+            single_latents = model.wave_encoder(audio_values[:1, :num_samples]).last_hidden_state
+        latents, latents_mask = outputs.last_hidden_state, outputs.latents_mask
         self.parent.assertEqual(latents.shape, (self.batch_size, 6, self.audio_latent_size))
         self.parent.assertEqual(latents_mask.sum(-1).tolist(), self.audio_latents_lengths)
         torch.testing.assert_close(latents[:1, :3], single_latents, rtol=1e-3, atol=1e-8)
@@ -369,6 +369,26 @@ class Zonos3SmallForConditionalGenerationTest(ModelTesterMixin, GenerationTester
     def _run(self, name):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         getattr(self.model_tester, f"create_and_check_{name}")(config, inputs_dict)
+
+    @staticmethod
+    def _prepare_config_headdim(config, requested_dim):
+        # the common helper reads `hidden_size`, which the per-stage config of the wave encoder keeps off
+        wave_encoder_config = config.wave_encoder_config
+        if wave_encoder_config.head_dim < requested_dim:
+            raise ValueError(f"Set the wave encoder's `head_dim` to at least {requested_dim} in the model tester.")
+        config = copy.deepcopy(config)
+        config.wave_encoder_config = None
+        config = ModelTesterMixin._prepare_config_headdim(config, requested_dim)
+        config.wave_encoder_config = wave_encoder_config
+        return config
+
+    @unittest.skip(reason="scales the wave encoder too: dynamic RoPE reads `hidden_size`, which varies per stage")
+    def test_model_rope_scaling_from_config_1_dynamic(self):
+        pass
+
+    @unittest.skip(reason="scales the wave encoder too: YaRN reads `hidden_size`, which varies per stage")
+    def test_model_rope_scaling_from_config_2_yarn(self):
+        pass
 
     def test_embeddings(self):
         self._run("embeddings")
@@ -585,7 +605,7 @@ class Zonos3SmallIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     # TODO: at release, "Zyphra/ZONOS3-Small" without a revision, a public audio repo
     checkpoint = "Zyphra/ZONOS3-Small"
-    revision = "refs/pr/1"
+    revision = "refs/pr/4"
     # the goldens' audio inputs (a voice clip and two clips the goldens' run generated)
     audio_repo = "eustlb/zonos3-small-reproducers"
 

@@ -29,6 +29,7 @@ from transformers import (
     Zonos3SmallConfig,
     Zonos3SmallProcessor,
 )
+from transformers.core_model_loading import PermuteForRope
 
 
 # The weights load as they are, through the `zonos3_small` entry of `conversion_mapping.py`. This script writes the
@@ -54,11 +55,11 @@ WAVE_ENCODER_SHARD = "model-wave_encoder.safetensors"
 WAVE_ENCODER_RENAMES = {
     "norm1": "input_layernorm",
     "norm2": "post_attention_layernorm",
-    "attention_out": "attn.o_proj",
-    "attention_scale": "attn_layer_scale",
-    "ffn_scale": "mlp_layer_scale",
-    "ffn.0": "fc1",
-    "ffn.3": "fc2",
+    "attention_out": "self_attn.o_proj",
+    "attention_scale": "self_attn_layer_scale.scale",
+    "ffn_scale": "mlp_layer_scale.scale",
+    "ffn.0": "mlp.fc1",
+    "ffn.3": "mlp.fc2",
 }
 
 
@@ -133,7 +134,7 @@ def convert_wave_encoder_config(path: str) -> dict:
     return {
         "model_type": "zonos3_small_wave_encoder",
         "sampling_rate": layout["sample_rate"],
-        "internal_sampling_rate": layout["internal_sample_rate"],
+        "frame_rate": layout["sample_rate"] // layout["frame_samples"],
         "patch_sizes": [layout["patch_samples"], *(stage["merge_after"] for stage in stages[:-1])],
         "hidden_sizes": hidden_sizes,
         "depths": depths,
@@ -145,13 +146,16 @@ def convert_wave_encoder_config(path: str) -> dict:
     }
 
 
-def convert_wave_encoder(path: str, config: dict) -> dict[str, torch.Tensor]:
+def convert_wave_encoder(path: str, config: Zonos3SmallConfig) -> dict[str, torch.Tensor]:
     """
-    The wave encoder's weights under the model's names. The fused query / key / value rows are split, with the query
-    and key rows reordered from interleaved to rotate-half RoPE; a stage without an input projection gets the identity;
-    the columns of the input projections follow the model's order of the merged tokens.
+    The wave encoder's weights under the model's names. The fused query / key / value rows are split; a stage without
+    an input projection gets the identity; the columns of the input projections follow the model's order of the merged
+    tokens. The query and key rows are reordered from interleaved to rotate-half RoPE with the encoder's heads, then
+    back with the decoder's: loading reorders every `self_attn` projection with the decoder's `head_dim`.
     """
-    head_dim = config["head_dim"]
+    wave_config = config.wave_encoder_config
+    to_rotate_half = PermuteForRope(subconfig_key="wave_encoder_config")
+    to_saved = PermuteForRope(inverse=True)
     state_dict = {}
     with safe_open(path, framework="pt") as f:
         prefixes = [stage["prefix"] for stage in json.loads(f.metadata()["layout"])["stages"]]
@@ -162,16 +166,15 @@ def convert_wave_encoder(path: str, config: dict) -> dict[str, torch.Tensor]:
             name, tensor = key[len(prefixes[stage_idx]) + 1 :], f.get_tensor(key)
             target = f"model.wave_encoder.stages.{stage_idx}."
             if name.endswith("qkv.weight"):
-                query, key_, value = tensor.chunk(3)
-                for proj, weight in (("q_proj", query), ("k_proj", key_)):
-                    weight = weight.view(-1, head_dim // 2, 2, weight.shape[-1]).transpose(1, 2).reshape(weight.shape)
-                    state_dict[target + name.replace("qkv", f"attn.{proj}")] = weight.contiguous()
-                state_dict[target + name.replace("qkv", "attn.v_proj")] = value.contiguous()
+                for proj, weight in zip(("q_proj", "k_proj", "v_proj"), tensor.chunk(3)):
+                    if proj != "v_proj":
+                        weight = to_saved._permute_for_rope(to_rotate_half._permute_for_rope(weight, config), config)
+                    state_dict[target + name.replace("qkv", f"self_attn.{proj}")] = weight.contiguous()
                 continue
             for old, new in WAVE_ENCODER_RENAMES.items():
                 name = re.sub(rf"\.{re.escape(old)}(\.|$)", rf".{new}\1", name)
             state_dict[target + name] = tensor
-    for stage_idx, (hidden_size, patch_size) in enumerate(zip(config["hidden_sizes"], config["patch_sizes"])):
+    for stage_idx, (hidden_size, patch_size) in enumerate(zip(wave_config.hidden_sizes, wave_config.patch_sizes)):
         name = f"model.wave_encoder.stages.{stage_idx}.input_proj.weight"
         weight = state_dict.get(name, torch.eye(hidden_size))
         # the original stacks the merged tokens channel by channel, the model token by token
@@ -239,7 +242,7 @@ def convert(input_dir: str, output_dir: str, audio_tokenizer_repo: str):
         convert_processor_config(input_dir, config, tokenizer, audio_tokenizer_repo),
     )
     path = os.path.join(input_dir, config["wave_encoder"])
-    state_dict = convert_wave_encoder(path, config["wave_encoder_config"])
+    state_dict = convert_wave_encoder(path, Zonos3SmallConfig(**config))
     save_file(state_dict, os.path.join(output_dir, WAVE_ENCODER_SHARD), metadata={"format": "pt"})
     index = read_json(input_dir, "model.safetensors.index.json")
     index["weight_map"].update(dict.fromkeys(state_dict, WAVE_ENCODER_SHARD))

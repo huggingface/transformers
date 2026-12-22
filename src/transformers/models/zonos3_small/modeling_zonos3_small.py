@@ -54,7 +54,7 @@ from ...utils.generic import maybe_autocast, merge_with_config_defaults
 from ...utils.import_utils import is_torchdynamo_exporting
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..auto import AutoModel
-from .configuration_zonos3_small import Zonos3SmallAudioEncoderConfig, Zonos3SmallConfig
+from .configuration_zonos3_small import Zonos3SmallAudioEncoderConfig, Zonos3SmallConfig, Zonos3SmallWaveEncoderConfig
 from .generation_zonos3_small import Zonos3SmallGenerationMixin
 
 
@@ -72,6 +72,17 @@ class Zonos3SmallOutputWithPast(MoeCausalLMOutputWithPast):
     """
 
     audio_logits: torch.FloatTensor | None = None
+
+
+@auto_docstring
+@dataclass
+class Zonos3SmallWaveEncoderOutput(BaseModelOutput):
+    r"""
+    latents_mask (`torch.BoolTensor` of shape `(num_clips, num_frames)`):
+        Mask of the valid latent frames of `last_hidden_state`.
+    """
+
+    latents_mask: torch.BoolTensor | None = None
 
 
 class Zonos3SmallRMSNorm(nn.RMSNorm):
@@ -1072,15 +1083,15 @@ class Zonos3SmallAudioEncoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class Zonos3SmallResampler(torchaudio.transforms.Resample):
+class Zonos3SmallWaveResampler(torchaudio.transforms.Resample):
     """
-    `torchaudio`'s sinc resampler, between the `sampling_rate` and the `internal_sampling_rate` of the wave encoder: a
-    centred convolution, each block of `orig_freq // gcd` samples in becoming one sample per output channel.
+    `torchaudio`'s sinc resampler, as ZONOS3_SMALL_WAVE-1 uses it between `sampling_rate` and `internal_sampling_rate`: a centred
+    convolution, each block of `orig_freq // gcd` samples in becoming one sample per output channel.
     """
 
     def __init__(self, orig_freq: int, new_freq: int):
         # `torchaudio` computes the kernel on creation: on the CPU (`from_pretrained` builds on the meta device) and in
-        # float32 whatever the model's dtype, as ZONOS3_SMALL-1 resamples
+        # float32 whatever the model's dtype, as ZONOS3_SMALL_WAVE-1 resamples
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(torch.float32)
         try:
@@ -1104,29 +1115,61 @@ class Zonos3SmallResampler(torchaudio.transforms.Resample):
         return resampled.transpose(1, 2).flatten(1)[:, :num_samples].to(waveform.dtype)
 
 
-class Zonos3SmallWaveEncoderAttention(nn.Module):
-    def __init__(self, config: Zonos3SmallConfig, stage_idx: int):
-        super().__init__()
-        # the model's config: it holds the attention implementation
-        self.config = config
-        hidden_size = config.wave_encoder_config.hidden_sizes[stage_idx]
-        self.head_dim = config.wave_encoder_config.head_dim
-        self.num_key_value_groups = 1
-        self.scaling = self.head_dim**-0.5
-        self.attention_dropout = config.wave_encoder_config.attention_dropout
-        self.is_causal = False
-        self.q_proj = nn.Linear(hidden_size, hidden_size, bias=False)
-        self.k_proj = nn.Linear(hidden_size, hidden_size, bias=False)
-        self.v_proj = nn.Linear(hidden_size, hidden_size, bias=False)
-        self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+class Zonos3SmallWaveLayerScale(nn.Module):
+    """Layer scale from [Touvron et al 2021] (https://huggingface.co/papers/2103.17239).
+    This rescales diagonally the residual outputs close to 0, with a learnt scale.
+    """
 
+    def __init__(self, config: Zonos3SmallWaveEncoderConfig):
+        super().__init__()
+        channels = config.hidden_size
+        initial_scale = config.layer_scale_initial_scale
+        self.scale = nn.Parameter(torch.full((channels,), initial_scale, requires_grad=True))
+        self.initial_scale = config.layer_scale_initial_scale
+
+    def forward(self, x: torch.Tensor):
+        return self.scale * x
+
+
+class Zonos3SmallWaveAttention(nn.Module):
+    """Multi-headed attention from 'Attention Is All You Need' paper"""
+
+    def __init__(self, config: Zonos3SmallWaveEncoderConfig, layer_idx: int | None = None):
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+
+        self.attention_dropout = config.attention_dropout
+        self.hidden_size = config.hidden_size
+        self.num_heads = config.num_attention_heads
+        self.head_dim = config.head_dim
+        self.num_key_value_heads = config.num_key_value_heads
+        self.num_key_value_groups = self.num_heads // self.num_key_value_heads
+        self.max_position_embeddings = config.max_position_embeddings
+        self.is_causal = False
+        self.scaling = 1 / math.sqrt(config.head_dim)
+
+        if self.hidden_size % self.num_heads != 0:
+            raise ValueError(
+                f"hidden_size must be divisible by num_heads (got `hidden_size`: {self.hidden_size}"
+                f" and `num_heads`: {self.num_heads})."
+            )
+
+        self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=config.attention_bias)
+        self.k_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias)
+        self.v_proj = nn.Linear(self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=config.attention_bias)
+        self.sliding_window = config.sliding_window
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        cache: Cache | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
@@ -1134,10 +1177,11 @@ class Zonos3SmallWaveEncoderAttention(nn.Module):
         key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
-        # float32 cos/sin: the rotation runs in float32, as the original does
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-        query_states, key_states = query_states.to(value_states.dtype), key_states.to(value_states.dtype)
+
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -1151,68 +1195,102 @@ class Zonos3SmallWaveEncoderAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            sliding_window=self.sliding_window,
             **kwargs,
         )
+
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
 
 
-class Zonos3SmallWaveEncoderLayer(GradientCheckpointingLayer):
-    def __init__(self, config: Zonos3SmallConfig, stage_idx: int):
+class Zonos3SmallWaveMLP(nn.Module):
+    def __init__(self, config):
         super().__init__()
-        self.attn = Zonos3SmallWaveEncoderAttention(config, stage_idx)
-        config = config.wave_encoder_config
-        hidden_size = config.hidden_sizes[stage_idx]
-        self.input_layernorm = nn.LayerNorm(hidden_size, eps=config.norm_eps)
-        self.attn_layer_scale = nn.Parameter(torch.full((hidden_size,), config.layer_scale_initial_scale))
-        self.post_attention_layernorm = nn.LayerNorm(hidden_size, eps=config.norm_eps)
-        self.fc1 = nn.Linear(hidden_size, config.mlp_ratio * hidden_size, bias=False)
+        self.config = config
         self.activation_fn = ACT2FN[config.hidden_act]
-        self.fc2 = nn.Linear(config.mlp_ratio * hidden_size, hidden_size, bias=False)
-        self.mlp_layer_scale = nn.Parameter(torch.full((hidden_size,), config.layer_scale_initial_scale))
+        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
 
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.fc1(hidden_states)
+        hidden_states = self.activation_fn(hidden_states)
+        hidden_states = self.fc2(hidden_states)
+        return hidden_states
+
+
+class Zonos3SmallWaveTransformerLayer(GradientCheckpointingLayer):
+    def __init__(self, config: Zonos3SmallWaveEncoderConfig, layer_idx: int):
+        super().__init__()
+        model_config = config
+        config = config.per_layer_config[layer_idx]
+        self.hidden_size = config.hidden_size
+
+        self.self_attn = Zonos3SmallWaveAttention(config=config, layer_idx=layer_idx)
+
+        self.mlp = Zonos3SmallWaveMLP(config)
+        self.input_layernorm = nn.LayerNorm(config.hidden_size, eps=config.norm_eps)
+        self.post_attention_layernorm = nn.LayerNorm(config.hidden_size, eps=config.norm_eps)
+        self.self_attn_layer_scale = Zonos3SmallWaveLayerScale(config)
+        self.mlp_layer_scale = Zonos3SmallWaveLayerScale(config)
+        # the attention reads its implementation from the model's config, which `set_attn_implementation` updates
+        self.self_attn.config = model_config
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        cache: Cache | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         residual = hidden_states
-        hidden_states, _ = self.attn(
-            self.input_layernorm(hidden_states),
+
+        hidden_states = self.input_layernorm(hidden_states)
+
+        # Self Attention
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
             attention_mask=attention_mask,
+            cache=cache,
             position_embeddings=position_embeddings,
             **kwargs,
         )
-        hidden_states = residual + self.attn_layer_scale * hidden_states
+        hidden_states = residual + self.self_attn_layer_scale(hidden_states)
 
+        # Fully Connected
         residual = hidden_states
-        hidden_states = self.fc2(self.activation_fn(self.fc1(self.post_attention_layernorm(hidden_states))))
-        return residual + self.mlp_layer_scale * hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = residual + self.mlp_layer_scale(hidden_states)
+        return hidden_states
 
 
 class Zonos3SmallWaveEncoderStage(nn.Module):
     """
-    A stage of the wave encoder, as [`ZacEncoderStage`]: `patch_size` consecutive inputs merged into one token, then an
-    input projection, transformer layers and an output projection. Each token attends to the `sliding_window` tokens
-    up to itself and to the `config.lookahead` tokens after it.
+    An encoder stage: `patch_size` consecutive frames merged into one, then an input projection, transformer layers
+    and an output projection. Each token attends to the `sliding_window` tokens up to itself and to the `lookahead`
+    tokens after it.
     """
 
-    def __init__(self, config: Zonos3SmallConfig, stage_idx: int):
+    def __init__(self, config: Zonos3SmallWaveEncoderConfig, stage_idx: int):
         super().__init__()
         self.config = config
-        wave_config = config.wave_encoder_config
-        self.patch_size = wave_config.patch_sizes[stage_idx]
-        self.sliding_window = wave_config.sliding_windows[stage_idx]
-        self.lookahead = wave_config.lookahead
-        hidden_size = wave_config.hidden_sizes[stage_idx]
-        self.input_proj = nn.Linear(wave_config.input_sizes[stage_idx], hidden_size, bias=False)
+        self.sliding_window = config.sliding_windows[stage_idx]
+        self.patch_size = config.patch_sizes[stage_idx]
+
+        self.input_proj = nn.Linear(config.input_sizes[stage_idx], config.hidden_sizes[stage_idx], bias=False)
+
+        first_layer_idx = sum(config.depths[:stage_idx])
         self.layers = nn.ModuleList(
-            [Zonos3SmallWaveEncoderLayer(config, stage_idx) for _ in range(wave_config.depths[stage_idx])]
+            [
+                Zonos3SmallWaveTransformerLayer(config, first_layer_idx + layer_idx)
+                for layer_idx in range(config.depths[stage_idx])
+            ]
         )
-        self.output_proj = nn.Linear(hidden_size, wave_config.output_sizes[stage_idx], bias=False)
+
+        self.output_proj = nn.Linear(config.hidden_sizes[stage_idx], config.output_sizes[stage_idx], bias=False)
 
     def forward(
         self,
@@ -1224,7 +1302,7 @@ class Zonos3SmallWaveEncoderStage(nn.Module):
         hidden_states = hidden_states.unflatten(1, (-1, self.patch_size)).flatten(2)
         hidden_states = self.input_proj(hidden_states)
 
-        sliding_window, lookahead = self.sliding_window, self.lookahead
+        sliding_window, lookahead = self.sliding_window, self.config.lookahead
         attention_mask = create_bidirectional_mask(
             config=self.config,
             inputs_embeds=hidden_states,
@@ -1234,65 +1312,14 @@ class Zonos3SmallWaveEncoderStage(nn.Module):
             ),
         )
 
-        position_embeddings = tuple(embedding[:, : hidden_states.shape[1]] for embedding in position_embeddings)
-        for layer in self.layers:
-            hidden_states = layer(hidden_states, attention_mask, position_embeddings, **kwargs)
-        return self.output_proj(hidden_states)
-
-
-class Zonos3SmallWaveEncoder(nn.Module):
-    """
-    The wave encoder: a waveform to the latent frames the audio encoder reads. The audio is resampled, cut into
-    patches of samples and passed through transformer stages, each merging consecutive tokens of the previous one,
-    down to one latent per frame of `config.hop_length` samples.
-    """
-
-    def __init__(self, config: Zonos3SmallConfig):
-        super().__init__()
-        self.config = config.wave_encoder_config
-        self.resampler = Zonos3SmallResampler(self.config.sampling_rate, self.config.internal_sampling_rate)
-        self.rotary_emb = Zonos3SmallRotaryEmbedding(self.config)
-        self.stages = nn.ModuleList(
-            [Zonos3SmallWaveEncoderStage(config, stage_idx) for stage_idx in range(len(self.config.depths))]
+        position_embeddings = tuple(
+            embedding[:, : hidden_states.shape[1]].to(hidden_states.dtype) for embedding in position_embeddings
         )
-
-    def forward(
-        self,
-        audio_values: torch.Tensor,
-        audio_values_mask: torch.Tensor | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        `(num_clips, num_samples)` -> the latents `(num_clips, num_frames, latent_size)` and the mask of the frames of
-        each clip, `(num_clips, num_frames)`.
-        """
-        hop_length, internal_hop_length = self.config.hop_length, math.prod(self.config.patch_sizes)
-        if audio_values_mask is None:
-            audio_values_mask = torch.ones_like(audio_values, dtype=torch.bool)
-        audio_values = audio_values * audio_values_mask
-        num_frames = -(-audio_values_mask.sum(-1) // hop_length)
-        max_frames = int(num_frames.max())
-        latents_mask = torch.arange(max_frames, device=audio_values.device) < num_frames[:, None]
-
-        # resampled with one frame of silence before the clip and two after
-        num_samples = (max_frames + 3) * hop_length
-        audio_values = nn.functional.pad(audio_values, (hop_length, 0))[:, :num_samples]
-        audio_values = nn.functional.pad(audio_values, (0, num_samples - audio_values.shape[-1]))
-        hidden_states = self.resampler(audio_values.float())
-        hidden_states = hidden_states[:, internal_hop_length : (max_frames + 1) * internal_hop_length, None]
-        hidden_states = hidden_states.to(self.stages[0].input_proj.weight.dtype)
-
-        # positions of the first stage, the longest: each stage takes as many as it has tokens
-        num_tokens = hidden_states.shape[1] // self.config.patch_sizes[0]
-        position_ids = torch.arange(num_tokens, device=hidden_states.device)[None]
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
-
-        tokens_per_frame = internal_hop_length
-        for stage in self.stages:
-            tokens_per_frame = tokens_per_frame // stage.patch_size
-            padding_mask = latents_mask.repeat_interleave(tokens_per_frame, dim=1)
-            hidden_states = stage(hidden_states, padding_mask, position_embeddings, **kwargs)
-        return hidden_states, latents_mask
+        for layer in self.layers:
+            hidden_states = layer(
+                hidden_states, attention_mask=attention_mask, position_embeddings=position_embeddings, **kwargs
+            )
+        return self.output_proj(hidden_states)
 
 
 class Zonos3SmallAudioProjector(nn.Module):
@@ -1430,7 +1457,7 @@ class Zonos3SmallPreTrainedModel(PreTrainedModel):
     config: Zonos3SmallConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
-    _no_split_modules = ["Zonos3SmallDecoderLayer", "Zonos3SmallAudioEncoderLayer", "Zonos3SmallWaveEncoder"]
+    _no_split_modules = ["Zonos3SmallDecoderLayer", "Zonos3SmallAudioEncoderLayer", "Zonos3SmallWaveTransformerLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _can_record_outputs = {
@@ -1465,9 +1492,77 @@ class Zonos3SmallPreTrainedModel(PreTrainedModel):
             )
         elif isinstance(module, Zonos3SmallModel):
             init.zeros_(module.attention_residual_queries)
-        elif isinstance(module, Zonos3SmallWaveEncoderLayer):
-            init.constant_(module.attn_layer_scale, self.config.wave_encoder_config.layer_scale_initial_scale)
-            init.constant_(module.mlp_layer_scale, self.config.wave_encoder_config.layer_scale_initial_scale)
+        elif isinstance(module, Zonos3SmallWaveResampler):
+            init.copy_(module.kernel, Zonos3SmallWaveResampler(module.orig_freq, module.new_freq).kernel)
+        elif isinstance(module, Zonos3SmallWaveLayerScale):
+            init.constant_(module.scale, module.initial_scale)
+
+
+@auto_docstring(
+    custom_intro="""
+    The ZONOS3-Small wave encoder: the waveform of each context-audio clip is resampled, cut into patches of samples
+    and passed through transformer stages, each merging consecutive tokens of the previous one, down to the latent
+    frames the audio encoder reads.
+    """
+)
+class Zonos3SmallWaveEncoder(Zonos3SmallPreTrainedModel):
+    config: Zonos3SmallWaveEncoderConfig
+    main_input_name = "audio_values"
+    input_modalities = ("audio",)
+    # the stages pass their attention window as a mask overlay, which Flash Attention does not take
+    _supports_flash_attn = False
+    _can_record_outputs = {
+        "hidden_states": Zonos3SmallWaveTransformerLayer,
+        "attentions": Zonos3SmallWaveAttention,
+    }
+
+    def __init__(self, config: Zonos3SmallWaveEncoderConfig):
+        super().__init__(config)
+        self.resampler = Zonos3SmallWaveResampler(config.sampling_rate, config.internal_sampling_rate)
+        self.rotary_emb = Zonos3SmallRotaryEmbedding(config)
+        self.stages = nn.ModuleList([Zonos3SmallWaveEncoderStage(config, idx) for idx in range(len(config.depths))])
+        self.post_init()
+
+    @merge_with_config_defaults
+    @capture_outputs
+    @auto_docstring
+    def forward(
+        self,
+        audio_values: torch.FloatTensor,
+        audio_values_mask: torch.BoolTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | Zonos3SmallWaveEncoderOutput:
+        r"""
+        audio_values (`torch.FloatTensor` of shape `(num_clips, num_samples)`):
+            Waveforms of the context-audio clips, right-padded (see [`Zonos3SmallProcessor`]).
+        audio_values_mask (`torch.BoolTensor` of shape `(num_clips, num_samples)`, *optional*):
+            Mask of the valid samples of `audio_values`.
+        """
+        samples_per_frame, hop_length = self.config.sampling_rate // self.config.frame_rate, self.config.hop_length
+        if audio_values_mask is None:
+            audio_values_mask = torch.ones_like(audio_values, dtype=torch.bool)
+        audio_values = audio_values * audio_values_mask
+        num_frames = -(-audio_values_mask.sum(-1) // samples_per_frame)
+        max_frames = int(num_frames.max())
+        latents_mask = torch.arange(max_frames, device=audio_values.device) < num_frames[:, None]
+
+        # resampled with one frame of silence before the clip and two after
+        num_samples = (max_frames + 3) * samples_per_frame
+        audio_values = nn.functional.pad(audio_values, (samples_per_frame, 0))[:, :num_samples]
+        audio_values = nn.functional.pad(audio_values, (0, num_samples - audio_values.shape[-1]))
+        hidden_states = self.resampler(audio_values.float())[:, hop_length : (max_frames + 1) * hop_length, None]
+        hidden_states = hidden_states.to(self.stages[0].input_proj.weight.dtype)
+
+        # positions of the first stage, the longest: each stage takes as many as it has tokens
+        tokens_per_frame = hop_length // self.config.patch_sizes[0]
+        position_ids = torch.arange(max_frames * tokens_per_frame, device=hidden_states.device)[None]
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        for stage in self.stages:
+            hop_length = hop_length // stage.patch_size
+            padding_mask = latents_mask.repeat_interleave(hop_length, dim=1)
+            hidden_states = stage(hidden_states, padding_mask, position_embeddings, **kwargs)
+        return Zonos3SmallWaveEncoderOutput(last_hidden_state=hidden_states, latents_mask=latents_mask)
 
 
 @auto_docstring
@@ -1553,7 +1648,7 @@ class Zonos3SmallModel(Zonos3SmallPreTrainedModel):
         )
         self.audio_tower = AutoModel.from_config(config.audio_config)
         self.audio_projector = Zonos3SmallAudioProjector(config)
-        self.wave_encoder = Zonos3SmallWaveEncoder(config)
+        self.wave_encoder = Zonos3SmallWaveEncoder(config.wave_encoder_config)
         self.post_init()
 
     def get_placeholder_mask(
@@ -1615,10 +1710,8 @@ class Zonos3SmallModel(Zonos3SmallPreTrainedModel):
             Number of latent frames per context-audio token of each clip (2 for a voice reference, 4 for listened
             audio).
         """
-        audio_latents, audio_latents_mask = self.wave_encoder(audio_values, audio_values_mask)
-        # with a device map the wave encoder can sit on another device than the audio encoder
-        audio_latents = audio_latents.to(self.audio_projector.latents_proj.weight.device)
-        audio_latents_mask = audio_latents_mask.to(audio_latents.device)
+        wave_outputs = self.wave_encoder(audio_values, audio_values_mask, return_dict=True)
+        audio_latents, audio_latents_mask = wave_outputs.last_hidden_state, wave_outputs.latents_mask
         encoded = self.audio_tower(audio_latents, audio_latents_mask, return_dict=True).last_hidden_state
         audio_embeds = self.audio_projector(encoded, audio_latents, audio_latents_mask, audio_latents_stride)
         return BaseModelOutputWithPooling(last_hidden_state=encoded, pooler_output=audio_embeds)

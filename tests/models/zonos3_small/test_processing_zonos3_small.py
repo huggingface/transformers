@@ -47,7 +47,7 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     # TODO: at release, "Zyphra/ZONOS3-Small" without a revision
     checkpoint = "Zyphra/ZONOS3-Small"
-    revision = "refs/pr/1"
+    revision = "refs/pr/4"
 
     @classmethod
     def _setup_tokenizer(cls):
