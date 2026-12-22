@@ -14,8 +14,6 @@
 
 import unittest
 
-from parameterized import parameterized
-
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 from transformers.utils import is_vision_available
 
@@ -82,8 +80,3 @@ class Kimi_K25ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_tensors="pt",
         )
         self.assertEqual(inputs[self.images_input_name].shape[0], 800)
-
-    @parameterized.expand([(1, "pt")])
-    @unittest.skip("Kimi sampels with FPS by default which is not compatible with this test")
-    def test_apply_chat_template_decoded_video(self, batch_size: int, return_tensors: str):
-        pass

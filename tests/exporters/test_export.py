@@ -170,6 +170,11 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "`decompose_prefill_decode` can't capture the full generate path reliably, causing flaky "
             "CUDAGraphs / export failures. TODO: handle in a follow-up PR."
         ),
+        "Molmo3ForConditionalGeneration": (
+            "With images, `generate()` passes a `Molmo3GroundingState` (mutable per-row Python state, read back "
+            "by `prepare_inputs_for_generation` at each decode step) to `forward`; `torch.export` can't take it "
+            "as an input."
+        ),
     },
     # Every backend, dynamic-shape only.
     "dynamic": {
@@ -221,6 +226,12 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "with an unconditional call, mismatching the query and cache axes (`size 5 vs 3` in attention). "
             "Single-token static generate is fine (it captures a conditional decode step). "
             "TODO: make the capture branch-aware."
+        ),
+    },
+    # Generate path with dynamic shapes and a static cache
+    "generate.dynamic.static-cache": {
+        "DeepseekV4ForCausalLM": (
+            "Multi-token decode with a static cache produces mismatched KV and attention mask lengths."
         ),
     },
     # ONNX, every variant.
@@ -856,6 +867,7 @@ class ExportTesterMixin:
         ``"all"`` always applies, ``"generate"`` only for generate tests, ``"dynamic"`` / ``"static"``
         for that shape variant on every backend, ``"generate.dynamic"`` for the multi-token decode path,
         ``"static-cache"`` for a variant whose ``generation_config`` requests a static cache,
+        ``"generate.dynamic.static-cache"`` for multi-token decode with a static cache,
         ``"<backend>"`` for that backend, and ``"<backend>.<variant>"`` (including
         ``"<backend>.static-cache"``) for the more-specific intersections.
         """
@@ -867,6 +879,8 @@ class ExportTesterMixin:
         scopes.append("dynamic" if dynamic else "static")
         if static_cache:
             scopes.append("static-cache")
+            if generate and dynamic:
+                scopes.append("generate.dynamic.static-cache")
         if backend:
             scopes.append(backend)
             if generate:

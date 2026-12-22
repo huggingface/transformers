@@ -31,7 +31,12 @@ from transformers.distributed.tensor_parallel import (
     get_kv_heads_per_rank,
 )
 from transformers.distributed.utils import TransformersDeviceMesh
-from transformers.testing_utils import TestCasePlus, is_tensor_parallel_test, require_kernels
+from transformers.testing_utils import (
+    TestCasePlus,
+    is_tensor_parallel_test,
+    require_kernels,
+    require_torch_non_single_accelerator,
+)
 
 from ..distributed_testing_utils import run_distributed
 
@@ -61,11 +66,24 @@ def _test_checkpoint_with_both_tied_keys_impl(_rank, model_path, equal):
         torch.testing.assert_close(model_tp(input_ids).logits.cpu(), model(input_ids).logits.cpu())
 
 
+def _test_tied_keys_sharded_differently_impl(_rank, model_path):
+    distributed_config = DistributedConfig(tp_size=dist.get_world_size(), tp_plan={"lm_head": "replicate"})
+    model_tp = LlamaForCausalLM.from_pretrained(model_path, distributed_config=distributed_config)
+    model = LlamaForCausalLM.from_pretrained(model_path).to(model_tp.device)
+    assert "lm_head.weight" in model.all_tied_weights_keys
+    assert "lm_head.weight" not in model_tp.all_tied_weights_keys
+
+    input_ids = torch.arange(10, device=model_tp.device)[None]
+    with torch.no_grad():
+        torch.testing.assert_close(model_tp(input_ids).logits.cpu(), model(input_ids).logits.cpu())
+
+
 def _test_norm_grad_impl(_rank, model_id):
     distributed_config = DistributedConfig(tp_size=dist.get_world_size())
     input_ids = torch.arange(16)[None]
 
     model = AutoModelForCausalLM.from_pretrained(model_id, use_kernels=False, dtype=torch.float32)
+    model.train()
     model(input_ids, labels=input_ids).loss.backward()
     grad = model.model.layers[0].self_attn.q_norm.weight.grad
 
@@ -73,6 +91,7 @@ def _test_norm_grad_impl(_rank, model_id):
         model_tp = AutoModelForCausalLM.from_pretrained(
             model_id, distributed_config=distributed_config, use_kernels=use_kernels, dtype=torch.float32
         )
+        model_tp.train()
         model_tp(input_ids.to(model_tp.device), labels=input_ids.to(model_tp.device)).loss.backward()
         grad_tp = model_tp.model.layers[0].self_attn.q_norm.weight.grad
 
@@ -394,6 +413,7 @@ class TestTensorParallelLayer(TestCasePlus):
                 self.assertFalse(hasattr(module, "num_experts"))
 
     @require_kernels
+    @require_torch_non_single_accelerator
     def test_norm_grad_with_and_without_kernels(self):
         """A per-head norm only sees its rank's heads, so the ranks' gradients of its weight are summed. Kernels
         replace the norm's `forward` after the model is loaded: the sum must still happen."""
@@ -514,6 +534,7 @@ class TestUnitParallel(TestCasePlus):
 
 class TestTensorParallelTiedWeights(TestCasePlus):
     @parameterized.expand([("equal", True), ("different", False)])
+    @require_torch_non_single_accelerator
     def test_checkpoint_with_both_tied_keys_matches_tp1(self, _, equal):
         """A tying config whose checkpoint stores both keys: `tie_weights` ties them only if they are equal."""
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -525,3 +546,12 @@ class TestTensorParallelTiedWeights(TestCasePlus):
             model.save_pretrained(tmp_dir)
             _tiny_llama_config(tie_word_embeddings=True).save_pretrained(tmp_dir)
             run_distributed(world_size=2)(_test_checkpoint_with_both_tied_keys_impl)(tmp_dir, equal)
+
+    def test_checkpoint_with_both_tied_keys_sharded_differently(self):
+        """A plan that shards `embed_tokens` but not `lm_head`: one parameter cannot be both, so they stay untied."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model = LlamaForCausalLM(_tiny_llama_config(tie_word_embeddings=False))
+            model.lm_head.weight.data.copy_(model.model.embed_tokens.weight)
+            model.save_pretrained(tmp_dir)
+            _tiny_llama_config(tie_word_embeddings=True).save_pretrained(tmp_dir)
+            run_distributed(world_size=2)(_test_tied_keys_sharded_differently_impl)(tmp_dir)
