@@ -422,9 +422,12 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                     inputs = self.render(processor, [conversation], load_audio_backend="librosa", **kwargs)
                     torch.testing.assert_close(inputs["input_features"], expected["input_features"])
                     self.assertTrue(inputs["feature_attention_mask"].all())
-            # the processor itself also loads a recording from its path
+            # the processor itself also loads a recording from its path, with the default audio backend
             prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
             inputs = processor(text=prompt, audio=path)
+            expected = processor.feature_extractor(
+                load_audio(path, sampling_rate=sampling_rate), sampling_rate=sampling_rate, return_tensors="pt"
+            )
             torch.testing.assert_close(inputs["input_features"], expected["input_features"])
 
     @parameterized.expand([(False,), (True,)])
@@ -495,6 +498,41 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         with self.assertRaises(ValueError):
             self.render(processor, [conversation, conversation[:1]], add_generation_prompt=False)
 
+    def test_recording_roles(self):
+        processor = self.get_processor()
+        voice, target = waveform(4800), waveform(7200, frequency=330.0)
+        with torch.no_grad():
+            codes = processor.audio_tokenizer.encode(torch.tensor(target)[None, None]).audio_codes[0]
+        voice_features = processor.feature_extractor(voice, sampling_rate=24000, return_tensors="pt")
+
+        # the voice gives the speaker embedding, and only the target is encoded into codes
+        conversation = [
+            {"role": "user", "content": [{"type": "audio", "audio": voice}, {"type": "text", "text": "Hello there."}]},
+            {"role": "assistant", "content": [{"type": "audio", "audio": target}]},
+        ]
+        inputs = self.render(processor, conversation, add_generation_prompt=False)
+        torch.testing.assert_close(inputs["input_features"], voice_features["input_features"])
+        torch.testing.assert_close(inputs["labels"][0, -len(codes) - 1 : -1], codes)
+
+        # the target of a built-in speaker is encoded, and gives no speaker embedding
+        conversation = [{"role": "user", "content": "Hello there."}, conversation[1]]
+        inputs = self.render(processor, conversation, add_generation_prompt=False, speaker="ryan")
+        self.assertNotIn("input_features", inputs)
+        torch.testing.assert_close(inputs["labels"][0, -len(codes) - 1 : -1], codes)
+
+        # a placeholder written in sanitized text is spoken: it is not a recording
+        conversation = [
+            {
+                "role": "user",
+                "content": [{"type": "audio", "audio": voice}, {"type": "text", "text": "Say <|audio_pad|>."}],
+            }
+        ]
+        inputs = processor.apply_chat_template(
+            conversation, tokenize=True, return_dict=True, add_generation_prompt=True, sanitize_control_tokens=True
+        )
+        torch.testing.assert_close(inputs["input_features"], voice_features["input_features"])
+        self.assertEqual((inputs["input_ids"] == processor.audio_token_id).sum(), 1)
+
     def test_batch_padding(self):
         processor = self.get_processor()
         conversations = [
@@ -540,6 +578,14 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             processor(text=prompt, audio=[waveform(), waveform()])
+        # at most one recording in a turn, and one after it
+        for prompt in (
+            "<|im_start|>assistant\n<|audio_pad|><|audio_pad|>Hi.<|im_end|>\n<|im_start|>assistant\n",
+            "<|im_start|>assistant\nHi.<|im_end|>\n<|audio_pad|><|audio_pad|>"
+            "<|im_start|>assistant\nThere.<|im_end|>\n<|im_start|>assistant\n",
+        ):
+            with self.assertRaises(ValueError):
+                processor(text=prompt, audio=[waveform(), waveform()])
 
     def test_sanitize_control_tokens(self):
         processor = self.processor_class.from_pretrained(self.tmpdirname, non_streaming_mode=True)
