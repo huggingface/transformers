@@ -22,8 +22,10 @@ from parameterized import parameterized
 from transformers import TimesFm2_5Config, is_torch_available
 from transformers.testing_utils import require_flash_attn, require_torch, require_torch_accelerator, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin, floats_tensor
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -102,7 +104,7 @@ class TimesFm2_5ModelTester:
 
 
 @require_torch
-class TimesFm2_5ModelTest(ModelTesterMixin, unittest.TestCase):
+class TimesFm2_5ModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (TimesFm2_5ModelForPrediction,) if is_torch_available() else ()
     test_resize_embeddings = False
     is_encoder_decoder = False

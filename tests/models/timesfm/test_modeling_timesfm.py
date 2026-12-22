@@ -25,6 +25,7 @@ from transformers.testing_utils import require_torch, slow, torch_device
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -110,7 +111,7 @@ class TimesFmModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class TimesFmModelTest(ModelTesterMixin, unittest.TestCase):
+class TimesFmModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = TimesFmModelTester
 
     all_model_classes = (TimesFmModelForPrediction,) if is_torch_available() else ()
@@ -123,6 +124,18 @@ class TimesFmModelTest(ModelTesterMixin, unittest.TestCase):
     def setUp(self):
         self.model_tester = TimesFmModelTester(self)
         self.config_tester = ConfigTester(self, config_class=TimesFmConfig)
+
+    def _check_outputs_close(self, actual, expected, atol, rtol, check_device=True, inputs=None):
+        # past_values is left-padded to context_length: fully padded patches attend to nothing
+        if inputs is not None:
+            past_values = inputs["past_values"]
+            patch_length = self.model_tester.patch_length
+            valid_patches = (past_values.shape[-1] + patch_length - 1) // patch_length
+            batch_size, num_patches = expected["last_hidden_state"].shape[:2]
+            patch_positions = torch.arange(num_patches, device=past_values.device)
+            attention_mask = (patch_positions >= num_patches - valid_patches).expand(batch_size, -1)
+            inputs = {**inputs, "attention_mask": attention_mask}
+        super()._check_outputs_close(actual, expected, atol, rtol, check_device=check_device, inputs=inputs)
 
     def test_create_and_run_model(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()

@@ -39,6 +39,7 @@ class PPDocLayoutV2ImageProcessor(TorchvisionBackend):
     do_resize = True
     do_rescale = True
     do_normalize = True
+    do_convert_rgb = True
 
     # We require `self.resize(..., antialias=False)` to approximate the output of `cv2.resize`
     def _preprocess(
@@ -118,9 +119,6 @@ class PPDocLayoutV2ImageProcessor(TorchvisionBackend):
         order_seq.scatter_(1, order_pointers, ranks)
 
         return order_seq
-
-    def extract_custom_vertices(self):
-        raise AttributeError("Not needed for PPDocLayoutV2")
 
     def post_process_object_detection(
         self,

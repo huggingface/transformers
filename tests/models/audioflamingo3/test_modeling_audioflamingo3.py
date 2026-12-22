@@ -36,6 +36,7 @@ from transformers.testing_utils import (
 )
 
 from ...alm_tester import ALMModelTest, ALMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -75,7 +76,7 @@ class AudioFlamingo3ModelTester(ALMModelTester):
 
 
 @require_torch
-class AudioFlamingo3ForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class AudioFlamingo3ForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `AudioFlamingo3ForConditionalGeneration`.
     """
@@ -90,13 +91,6 @@ class AudioFlamingo3ForConditionalGenerationModelTest(ALMModelTest, unittest.Tes
         if is_torch_available()
         else {}
     )
-
-    @unittest.skip(
-        reason="This test does not apply to AudioFlamingo3 since inputs_embeds corresponding to audio tokens "
-        "are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
     def test_embed_positions_loaded_in_requested_dtype(self):
         audio_config = AudioFlamingo3EncoderConfig(
