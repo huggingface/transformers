@@ -1840,10 +1840,10 @@ class PreTrainedModel(
             if is_flash_attention_requested(requested_attention_implementation=applicable_attn_implementation):
                 lazy_import_flash_attention(applicable_attn_implementation)
 
-        # Flash kernels error out on head dims they do not take: warn at load rather than fail at the first forward
+        # Flash kernels error out on head dims they do not take: warn at load rather than fail at the first forward.
+        # Each submodel (text model, vision tower, ...) runs this check on its own config
         if is_flash_attention_requested(requested_attention_implementation=applicable_attn_implementation):
-            text_config = self.config.get_text_config(decoder=True)
-            unsupported_head_dims = find_head_dims_unsupported_by_flash(applicable_attn_implementation, text_config)
+            unsupported_head_dims = find_head_dims_unsupported_by_flash(applicable_attn_implementation, self.config)
             if unsupported_head_dims:
                 logger.warning_once(
                     f"{applicable_attn_implementation} does not take the (query, value) head dims "
