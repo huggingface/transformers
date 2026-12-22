@@ -44,31 +44,32 @@ if is_torch_available():
         torch_recurrent_gated_delta_rule,
     )
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     _test_eager_matches_sdpa_inference,
-    ids_tensor,
 )
+from ...unittest_compat import UnittestCompatMixin
 
 
 class Qwen3NextModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = Qwen3NextModel
 
-    def __init__(self, parent):
-        super().__init__(parent=parent)
+    small_config_overrides = {
         # NOTE(3outeille): must be 0.0 for TP backward tests. In train mode, non-zero dropout causes
         # different RNG states between the non-TP and TP model forward passes (they run sequentially),
         # leading to different dropout masks and mismatched losses.
-        self.attention_probs_dropout_prob = 0.0
-        self.hidden_act = "silu"
-        self.layer_types = ["linear_attention", "full_attention"]
-        self.linear_conv_kernel_dim = 2
-        self.linear_key_head_dim = 16
-        self.linear_value_head_dim = 16
-        self.linear_num_key_heads = 4
-        self.linear_num_value_heads = 8
+        "attention_probs_dropout_prob": 0.0,
+        "hidden_act": "silu",
+        "layer_types": ["linear_attention", "full_attention"],
+        "linear_conv_kernel_dim": 2,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_num_key_heads": 4,
+        "linear_num_value_heads": 8,
+    }
 
     def get_gated_delta_rule_inputs(
         self, batch_size, seq_length, num_k_heads, num_v_heads, k_head_dim, v_head_dim, requires_grad=False
@@ -88,7 +89,7 @@ class Qwen3NextModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Qwen3NextModelTest(CausalLMModelTest, unittest.TestCase):
+class Qwen3NextModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Qwen3NextModelTester
 
     def _get_conv_state_shape(self, batch_size: int, config):

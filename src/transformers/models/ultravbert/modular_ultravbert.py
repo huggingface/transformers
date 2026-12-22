@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import math
-from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -39,9 +38,9 @@ from ..idefics3.image_processing_idefics3 import (
     get_max_height_width,
     get_num_channels,
 )
+from ..llama.modeling_llama import LlamaRMSNorm
 from ..modernvbert.configuration_modernvbert import ModernVBertConfig
 from ..modernvbert.modeling_modernvbert import (
-    ModernVBertBaseModelOutput,
     ModernVBertConnector,
     ModernVBertForMaskedLM,
     ModernVBertForSequenceClassification,
@@ -50,7 +49,6 @@ from ..modernvbert.modeling_modernvbert import (
     ModernVBertModel,
     ModernVBertPreTrainedModel,
 )
-from ..ultrabert.modeling_ultrabert import UltrabertRMSNorm
 
 
 @auto_docstring(checkpoint="athrael-soju/UltraVBERT")
@@ -263,12 +261,12 @@ class UltraVBertImageProcessor(Idefics3ImageProcessor):
         Returns:
             `tuple[int, int, int]`: Number of patches per image, and the number of rows and columns they form.
         """
-        images_kwargs = images_kwargs or {}
-        if not images_kwargs.get("do_image_splitting", self.do_image_splitting):
+        images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
+        if not images_kwargs["do_image_splitting"]:
             return 0, 0, 0
-        size = images_kwargs.get("size", self.size)
-        tile_size = images_kwargs.get("max_image_size", self.max_image_size)["longest_edge"]
-        max_image_tiles = images_kwargs.get("max_image_tiles", self.max_image_tiles)
+        size = images_kwargs["size"]
+        tile_size = images_kwargs["max_image_size"]["longest_edge"]
+        max_image_tiles = images_kwargs["max_image_tiles"]
         longest_edge = get_capped_longest_edge(height, width, size["longest_edge"], tile_size, max_image_tiles)
         num_rows, num_cols = get_tile_grid(height, width, longest_edge, tile_size)
         if num_rows * num_cols == 1:
@@ -276,19 +274,11 @@ class UltraVBertImageProcessor(Idefics3ImageProcessor):
         return num_rows * num_cols + 1, num_rows, num_cols
 
 
-@auto_docstring
-@dataclass
-class UltraVBertBaseModelOutput(ModernVBertBaseModelOutput):
-    pass
-
-
-@auto_docstring
-@dataclass
 class UltraVBertMaskedLMOutput(ModernVBertMaskedLMOutput):
     pass
 
 
-class UltraVBertRMSNorm(UltrabertRMSNorm):
+class UltraVBertRMSNorm(LlamaRMSNorm):
     pass
 
 

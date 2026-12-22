@@ -214,17 +214,25 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         # SentencePiece model (with TikToken fallback)
         if isinstance(vocab_file, str) and os.path.isfile(vocab_file) and vocab_file.endswith(".model"):
             # Unless the name is a known Tiktoken pattern, try to use SentencePiece
+            sentencepiece_error = None
             if os.path.basename(vocab_file) != TIKTOKEN_LEGACY_NAME:
                 try:
                     local_kwargs = cls._convert_from_sentencepiece(vocab_file, local_kwargs)
                     return local_kwargs
                 except Exception as e:  # TODO only catch deserialization error here!
+                    sentencepiece_error = e
                     logger.warning(
                         f"Could not extract SentencePiece model from {vocab_file} using sentencepiece library due to"
                         f" {e}. Falling back to TikToken extractor."
                     )
             # If the name is a known Tiktoken pattern or the SentencePiece extraction failed, use TikToken
-            local_kwargs = cls._convert_from_tiktoken(vocab_file, local_kwargs)
+            try:
+                local_kwargs = cls._convert_from_tiktoken(vocab_file, local_kwargs)
+            except Exception as tiktoken_error:
+                # The file was most likely a SentencePiece model, so its error is the useful one
+                if sentencepiece_error is not None:
+                    raise sentencepiece_error from tiktoken_error
+                raise
             return local_kwargs
 
         # Fallback to standard vocab/merges files if they existed!
@@ -307,7 +315,9 @@ class TokenizersBackend(PreTrainedTokenizerBase):
 
     @classmethod
     def _convert_from_sentencepiece(cls, vocab_file: str, local_kwargs: dict[str, Any]) -> dict[str, Any]:
-        from .convert_slow_tokenizer import SentencePieceExtractor
+        from .convert_slow_tokenizer import SLOW_TO_FAST_CONVERTERS, SentencePieceExtractor
+
+        converter_class = SLOW_TO_FAST_CONVERTERS.get(cls.__name__)
 
         # 1. Extract vocab, merges, and spm_precompiled from the .model proto
         extractor = SentencePieceExtractor(vocab_file)
@@ -315,9 +325,6 @@ class TokenizersBackend(PreTrainedTokenizerBase):
 
         # 2. If a model-specific converter exists, use it.
         try:
-            from .convert_slow_tokenizer import SLOW_TO_FAST_CONVERTERS
-
-            converter_class = SLOW_TO_FAST_CONVERTERS.get(cls.__name__)
             if converter_class is not None and hasattr(converter_class, "convert_from_spm"):
                 local_kwargs = converter_class.convert_from_spm(**local_kwargs)
         except Exception as e:
@@ -332,24 +339,33 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         #    from the proto so normalizer/decoder are configured correctly.
         if "tokenizer_object" not in local_kwargs and (cls is TokenizersBackend or "__init__" not in cls.__dict__):
             vocab = local_kwargs.pop("vocab", None)
-            merges = local_kwargs.pop("merges", None)
+            # Regenerated from the piece scores by `build_tokenizer_from_spm_proto`
+            local_kwargs.pop("merges", None)
 
             # Replace placeholder tokens as specified in added_tokens_decoder
             added_tokens_decoder = local_kwargs.get("added_tokens_decoder") or {}
-            if vocab is not None and added_tokens_decoder:
-                id_to_token = {token_id: token for token, token_id in vocab.items()}
-                for token_id, new_token in added_tokens_decoder.items():
-                    token_id = int(token_id)
-                    new_token = str(new_token)
-                    current_token = id_to_token.get(token_id)
-                    if current_token and current_token != new_token and new_token not in vocab:
-                        vocab[new_token] = vocab.pop(current_token)
-                        id_to_token[token_id] = new_token
+            if isinstance(vocab, dict) and added_tokens_decoder:
+                names = {int(token_id): str(token) for token_id, token in added_tokens_decoder.items()}
+                # Skip a rename onto a piece that keeps its own id (two pieces may swap names)
+                kept = {token for token, token_id in vocab.items() if token_id not in names}
+                vocab = {(names[i] if i in names and names[i] not in kept else token): i for token, i in vocab.items()}
+
+            # User-defined pieces are handled by the backend tokenizer, not as special tokens
+            user_defined = {piece.piece for piece in extractor.proto.pieces if piece.type == 4}
+            if user_defined and local_kwargs.get("additional_special_tokens"):
+                local_kwargs["additional_special_tokens"] = [
+                    token for token in local_kwargs["additional_special_tokens"] if str(token) not in user_defined
+                ]
+
+            # Match added tokens on the raw text, so each chunk between them gets its own dummy prefix
+            if extractor.proto.normalizer_spec.add_dummy_prefix and added_tokens_decoder:
+                local_kwargs["added_tokens_decoder"] = {
+                    i: AddedToken(**{**t.__getstate__(), "normalized": False}) if isinstance(t, AddedToken) else t
+                    for i, t in added_tokens_decoder.items()
+                }
 
             tokenizer_object = SpmConverter.build_tokenizer_from_spm_proto(
-                proto=extractor.proto,
-                vocab=vocab,
-                merges=merges,
+                proto=extractor.proto, vocab=vocab, legacy=local_kwargs.get("legacy", True)
             )
             if tokenizer_object is not None:
                 local_kwargs["tokenizer_object"] = tokenizer_object
@@ -453,10 +469,12 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             kwargs["backend"] = "tokenizers"
 
         explicit_bos_eos_in_kwargs = "add_bos_token" in kwargs or "add_eos_token" in kwargs
-        self._add_bos_token = kwargs.get("add_bos_token", False)
-        self._add_eos_token = kwargs.get("add_eos_token", False)
         if post_processor := kwargs.pop("post_processor", None):  # most reliable way to get the post-processor
             self._tokenizer.post_processor = post_processor
+        # Flags that aren't passed default to what the loaded post-processor already does
+        adds_bos, adds_eos = self._post_processor_adds_bos_eos(kwargs.get("bos_token"), kwargs.get("eos_token"))
+        self._add_bos_token = kwargs.get("add_bos_token", adds_bos)
+        self._add_eos_token = kwargs.get("add_eos_token", adds_eos)
         self._should_update_post_processor = explicit_bos_eos_in_kwargs or self._tokenizer.post_processor is None
         # We call this after having initialized the backend tokenizer because we update it.
         super().__init__(**kwargs)
@@ -624,6 +642,28 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             push_to_hub=push_to_hub,
             **kwargs,
         )
+
+    def _post_processor_adds_bos_eos(self, bos_token, eos_token) -> tuple[bool, bool]:
+        """
+        Returns whether the `TemplateProcessing` post-processor adds `bos_token` at the start and `eos_token` at the
+        end of a single sequence. For example, `"<s> $A </s>"` adds both, and `"$A </s>"` only adds `eos_token`.
+        """
+        if self._tokenizer.post_processor is None:
+            return False, False
+
+        state = json.loads(self._tokenizer.post_processor.__getstate__())
+        processors = state["processors"] if state["type"] == "Sequence" else [state]
+
+        for processor in processors:
+            if processor["type"] != "TemplateProcessing":
+                continue
+            # Each piece is `{"SpecialToken": {"id": "<s>", ...}}` or `{"Sequence": {"id": "A", ...}}`
+            first_piece, last_piece = processor["single"][0], processor["single"][-1]
+            adds_bos = bos_token is not None and first_piece.get("SpecialToken", {}).get("id") == str(bos_token)
+            adds_eos = eos_token is not None and last_piece.get("SpecialToken", {}).get("id") == str(eos_token)
+            return adds_bos, adds_eos
+
+        return False, False
 
     def update_post_processor(self):
         """

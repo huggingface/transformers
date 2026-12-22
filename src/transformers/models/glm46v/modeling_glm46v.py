@@ -26,7 +26,11 @@ import torch.nn as nn
 
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
+from ...modeling_outputs import (
+    BaseModelOutputWithPooling,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import (
@@ -48,7 +52,6 @@ class Glm46VPreTrainedModel(PreTrainedModel):
     input_modalities = ("image", "video", "text")
     supports_gradient_checkpointing = True
     _no_split_modules = None
-    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn = True
     _supports_sdpa = True
 
@@ -208,7 +211,7 @@ class Glm46VModel(Glm46VPreTrainedModel):
                         current_pos, grid_thw, 1, spatial_merge_size, device=input_ids.device
                     )
                     llm_pos_ids_list.append(vision_position_ids)
-                    current_pos += max(grid_thw[1], grid_thw[2]) // spatial_merge_size
+                    current_pos = vision_position_ids.max() + 1
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
                 position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)
@@ -269,22 +272,33 @@ class Glm46VModel(Glm46VPreTrainedModel):
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
         """
+        device = inputs_embeds.device if inputs_embeds is not None else input_ids.device
         if input_ids is None:
-            special_image_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
+            special_mm_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.image_token_id, dtype=torch.long, device=device)
             )
-            special_image_mask = special_image_mask.all(-1)
-            special_video_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_token_id, dtype=torch.long, device=inputs_embeds.device)
+            special_mm_mask = special_mm_mask.all(-1)
+            video_start_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.video_start_token_id, dtype=torch.long, device=device)
             )
-            special_video_mask = special_video_mask.all(-1)
+            video_start_mask = video_start_mask.all(-1)
+            video_end_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.video_end_token_id, dtype=torch.long, device=device)
+            )
+            video_end_mask = video_end_mask.all(-1)
+            in_video_span = video_start_mask.cumsum(-1) > video_end_mask.cumsum(-1)
         else:
-            # GLM-4.1V and GLM-4.5V special_video_mask is special_image_mask
-            special_image_mask = input_ids == self.config.image_token_id
-            special_video_mask = input_ids == self.config.image_token_id
+            special_mm_mask = input_ids == self.config.image_token_id
+            in_video_span = (input_ids == self.config.video_start_token_id).cumsum(-1) > (
+                input_ids == self.config.video_end_token_id
+            ).cumsum(-1)
+
+        # Core difference to other VLMs as img token == vid token so we differentiate by start/end spans instead
+        special_image_mask = special_mm_mask & ~in_video_span
+        special_video_mask = special_mm_mask & in_video_span
 
         n_image_tokens = special_image_mask.sum()
-        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_image_mask = special_image_mask.unsqueeze(-1).to(device)
         if image_features is not None:
             torch_compilable_check(
                 n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
@@ -292,7 +306,7 @@ class Glm46VModel(Glm46VPreTrainedModel):
             )
 
         n_video_tokens = special_video_mask.sum()
-        special_video_mask = special_video_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_video_mask = special_video_mask.unsqueeze(-1).to(device)
         if video_features is not None:
             torch_compilable_check(
                 n_video_tokens * inputs_embeds.shape[-1] == video_features.numel(),
@@ -338,7 +352,7 @@ class Glm46VModel(Glm46VPreTrainedModel):
             batch_size, seq_length, _ = inputs_embeds.shape
             if attention_mask is not None:
                 position_ids = attention_mask.long().cumsum(-1) - 1
-                position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+                position_ids = position_ids.masked_fill(attention_mask == 0, 0)[:, -seq_length:]
                 position_ids = position_ids.view(1, batch_size, -1).repeat(3, 1, 1).to(inputs_embeds.device)
             else:
                 position_ids = torch.arange(cache_length, cache_length + seq_length)
@@ -367,7 +381,7 @@ class Glm46VModel(Glm46VPreTrainedModel):
         mm_token_type_ids: torch.IntTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPast:
+    ) -> tuple | MultimodalBaseModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -422,7 +436,9 @@ class Glm46VModel(Glm46VPreTrainedModel):
             **kwargs,
         )
 
-        return outputs
+        return MultimodalBaseModelOutputWithPast(
+            **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
+        )
 
 
 class Glm46VForConditionalGeneration(Glm46VPreTrainedModel, GenerationMixin):
@@ -483,7 +499,7 @@ class Glm46VForConditionalGeneration(Glm46VPreTrainedModel, GenerationMixin):
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | CausalLMOutputWithPast:
+    ) -> tuple | MultimodalCausalLMOutputWithPast:
         r"""
         Example:
 
@@ -543,12 +559,14 @@ class Glm46VForConditionalGeneration(Glm46VPreTrainedModel, GenerationMixin):
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
 
-        return CausalLMOutputWithPast(
+        return MultimodalCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
         )
 
     def _prepare_position_ids_for_generation(self, inputs_tensor, model_kwargs):
@@ -603,12 +621,13 @@ class Glm46VForConditionalGeneration(Glm46VPreTrainedModel, GenerationMixin):
         def repeat_tensor_or_list(inputs: list | torch.Tensor, repeat_times: int):
             # Tensor of size [bs, seqlen, dim] where `bs` is number of images in this text sample
             # Each text can have 1+ images associated with it
-            # Inteleaving on first dim does the same thing as `input_ids.repeat_interlave` in leading batch dim!
+            # Each expanded text sample needs the whole image group: [A, B] -> [A, B, A, B].
+            # Interleaving individual images would give [A, A, B, B] and break the placeholder order.
             if isinstance(inputs, torch.Tensor):
-                return inputs.repeat_interleave(repeat_times, dim=0)
+                return inputs.repeat((repeat_times,) + (1,) * (inputs.ndim - 1))
             else:
                 # List of `bs` length where each entry is a tensor (seqlen, dim) is also repeat interleaved
-                return [beam_entry for entry in inputs for beam_entry in [entry] * repeat_times]
+                return list(inputs) * repeat_times
 
         for modality in ["image", "video"]:
             modalily_outputs = mm_encoder_output.get(modality)
@@ -616,14 +635,13 @@ class Glm46VForConditionalGeneration(Glm46VPreTrainedModel, GenerationMixin):
                 continue
 
             # 1. compute cumulative number of placehlder tokens per sample and per each encoded mm-data
-            token_id_key = f"{modality}_token_id"
-            if (input_ids is None or input_ids.numel() == 0) and inputs_embeds is not None:
-                special_image_mask = inputs_embeds == self.get_input_embeddings()(
-                    torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
-                )
-                num_image_tokens_in_text = special_image_mask.all(-1).sum(-1)
-            else:
-                num_image_tokens_in_text = (input_ids == getattr(self.config, token_id_key)).sum(-1)
+            if input_ids is not None and input_ids.numel() == 0:
+                input_ids = None
+            special_image_mask, special_video_mask = self.model.get_placeholder_mask(input_ids, inputs_embeds)
+            num_image_tokens_in_text = (
+                (special_image_mask if modality == "image" else special_video_mask).squeeze(-1).sum(-1)
+            )
+
             num_image_tokens_in_vision = [len(out) for out in modalily_outputs.pooler_output]
             num_image_tokens_in_text = list(accumulate(num_image_tokens_in_text))
             num_image_tokens_in_vision = list(accumulate(num_image_tokens_in_vision))

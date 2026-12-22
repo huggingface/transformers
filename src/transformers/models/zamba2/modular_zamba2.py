@@ -31,8 +31,8 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..bamba.modeling_bamba import BambaMixer
-from ..llama.modeling_llama import LlamaRotaryEmbedding, apply_rotary_pos_emb
-from ..mamba2.modeling_mamba2 import MambaRMSNormGated
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding, apply_rotary_pos_emb
+from ..mamba2.modeling_mamba2 import Mamba2RMSNormGated
 from ..zamba.modeling_zamba import (
     ZambaAttention,
     ZambaAttentionDecoderLayer,
@@ -41,7 +41,6 @@ from ..zamba.modeling_zamba import (
     ZambaHybridLayer,
     ZambaMambaDecoderLayer,
     ZambaModel,
-    ZambaRMSNorm,
     eager_attention_forward,
 )
 from .configuration_zamba2 import Zamba2Config
@@ -50,11 +49,11 @@ from .configuration_zamba2 import Zamba2Config
 logger = logging.get_logger(__name__)
 
 
-class Zamba2RMSNormGated(MambaRMSNormGated):
+class Zamba2RMSNormGated(Mamba2RMSNormGated):
     pass
 
 
-class Zamba2RMSNorm(ZambaRMSNorm):
+class Zamba2RMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -395,11 +394,9 @@ class Zamba2PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["Zamba2HybridLayer", "Zamba2MambaDecoderLayer"]
-    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn = True
     _supports_flex_attn = True
     _supports_sdpa = True
-    _is_stateful = True
     _can_record_outputs = {
         "hidden_states": Zamba2MambaDecoderLayer,
         "attentions": Zamba2Attention,
@@ -408,6 +405,8 @@ class Zamba2PreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, Zamba2MambaMixer):
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
             dt = torch.exp(
                 torch.rand(self.config.n_mamba_heads)
                 * (math.log(self.config.time_step_max) - math.log(self.config.time_step_min))
@@ -573,11 +572,6 @@ class Zamba2ForCausalLM(ZambaForCausalLM):
 
 
 class Zamba2ForSequenceClassification(ZambaForSequenceClassification):
-    def __init__(self, config: Zamba2Config):
-        super().__init__(config)
-        self.model = Zamba2Model(config)
-        self.post_init()
-
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
