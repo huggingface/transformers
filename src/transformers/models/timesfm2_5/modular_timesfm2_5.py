@@ -635,10 +635,7 @@ class TimesFm2_5ModelForPrediction(TimesFmModelForPrediction):
             normalized_preds = full_forecast[:, :target_len]
             normalized_targets = self.model._revin(future_values, mu_global, sigma_global, reverse=False)
             loss = F.mse_loss(normalized_preds[..., decode_index], normalized_targets)
-            # Channel 0 is the point-forecast head, not a quantile level: channels `1..N-1` hold
-            # `config.quantiles` in the same order, so the pinball loss has to start at channel 1.
-            # Selecting the channels by `i != decode_index` instead shifts the lower half by one level
-            # and feeds the point-forecast head to `q=0.1`.
+            # Channel 0 is the point forecast. The remaining channels follow `config.quantiles` in order.
             if self.config.quantiles:
                 loss = loss + self._quantile_loss(normalized_preds[..., 1:], normalized_targets)
 
