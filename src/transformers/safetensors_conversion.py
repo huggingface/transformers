@@ -1,6 +1,4 @@
-from typing import Optional
-
-from huggingface_hub import Discussion, HfApi, get_repo_discussions
+from huggingface_hub import HfApi, get_repo_discussions
 from huggingface_hub.utils import httpx
 
 from .utils import cached_file, http_user_agent, logging
@@ -9,14 +7,17 @@ from .utils import cached_file, http_user_agent, logging
 logger = logging.get_logger(__name__)
 
 
-def previous_pr(api: HfApi, model_id: str, pr_title: str, token: str) -> Optional["Discussion"]:
+def previous_pr(api: HfApi, model_id: str, pr_title: str, token: str | None, *, require_bot: bool) -> str | None:
     main_commit = api.list_repo_commits(model_id, token=token)[0].commit_id
     for discussion in get_repo_discussions(repo_id=model_id, token=token):
+        if require_bot and discussion.author != "SFconvertbot":
+            continue
         if discussion.title == pr_title and discussion.status == "open" and discussion.is_pull_request:
             commits = api.list_repo_commits(model_id, revision=discussion.git_reference, token=token)
 
-            if main_commit == commits[1].commit_id:
-                return discussion
+            if len(commits) > 1 and main_commit == commits[1].commit_id:
+                # Pin downloads (including shards) to the commit we checked, not a moving PR ref.
+                return commits[0].commit_id
     return None
 
 
@@ -56,30 +57,24 @@ def spawn_conversion(token: str, private: bool, model_id: str):
             logger.warning(f"Error during conversion: {repr(e)}")
 
 
-def get_conversion_pr_reference(api: HfApi, model_id: str, **kwargs):
-    private = api.model_info(model_id).private
-
-    logger.info("Attempting to create safetensors variant")
+def get_conversion_pr_reference(api: HfApi, model_id: str, *, existing_only: bool = False, **kwargs):
     pr_title = "Adding `safetensors` variant of this model"
     token = kwargs.get("token")
+    if existing_only:
+        return previous_pr(api, model_id, pr_title, token, require_bot=True)
 
-    # This looks into the current repo's open PRs to see if a PR for safetensors was already open. If so, it
-    # returns it. It checks that the PR was opened by the bot and not by another user so as to prevent
-    # security breaches.
-    pr = previous_pr(api, model_id, pr_title, token=token)
-
-    if pr is None or (not private and pr.author != "SFconvertbot"):
+    private = api.model_info(model_id).private
+    sha = previous_pr(api, model_id, pr_title, token, require_bot=not private)
+    if sha is None:
         spawn_conversion(token, private, model_id)
-        pr = previous_pr(api, model_id, pr_title, token=token)
+        sha = previous_pr(api, model_id, pr_title, token, require_bot=not private)
     else:
         logger.info("Safetensors PR exists")
-    if pr is None:
+    if sha is None:
         raise OSError(
             "Could not create safetensors conversion PR. The repo does not appear to have a file named pytorch_model.bin or model.safetensors."
             "If you are loading with variant, use `use_safetensors=False` to load the original model."
         )
-
-    sha = f"refs/pr/{pr.num}"
 
     return sha
 
@@ -89,14 +84,17 @@ def auto_conversion(
     ignore_errors_during_conversion: bool = False,
     safe_weights_name: str = "model.safetensors",
     safe_weights_index_name: str = "model.safetensors.index.json",
+    existing_only: bool = False,
     **cached_file_kwargs,
 ):
     try:
         api = HfApi(token=cached_file_kwargs.get("token"), headers={"user-agent": http_user_agent()})
-        sha = get_conversion_pr_reference(api, pretrained_model_name_or_path, **cached_file_kwargs)
+        sha = get_conversion_pr_reference(
+            api, pretrained_model_name_or_path, existing_only=existing_only, **cached_file_kwargs
+        )
 
         if sha is None:
-            return None, None
+            return None, None, False
         cached_file_kwargs["revision"] = sha
 
         # This is an additional HEAD call that could be removed if we could infer sharded/non-sharded from the PR
