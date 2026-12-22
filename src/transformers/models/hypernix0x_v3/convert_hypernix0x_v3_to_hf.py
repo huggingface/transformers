@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Convert a HyperNix0xV3, V3-2, V3-3 or V4 (and V4-MoE) folder (what `hnx brew` saves) to Transformers.
+"""Convert a HyperNix0xV3, V3-2, V3-3, V4 or V4.1 (and V4-MoE, V4.1-MoE) folder (what `hnx brew` saves) to
+Transformers.
 
 ```bash
 python src/transformers/models/hypernix0x_v3/convert_hypernix0x_v3_to_hf.py --input_dir my-v3 --output_dir my-v3-hf
@@ -34,6 +35,8 @@ ARCHS = {
     "hypernix0x-v3-3": ("HyperNix0xV33Config", "HyperNix0xV33ForCausalLM"),
     "hypernix0x-v4": ("HyperNix0xV4Config", "HyperNix0xV4ForCausalLM"),
     "hypernix0x-v4-moe": ("HyperNix0xV4Config", "HyperNix0xV4ForCausalLM"),
+    "hypernix0x-v4.1": ("HyperNix0xV41Config", "HyperNix0xV41ForCausalLM"),
+    "hypernix0x-v4.1-moe": ("HyperNix0xV41Config", "HyperNix0xV41ForCausalLM"),
 }
 
 END_OF_TEXT = ("<|endoftext|>", "</s>", "<eos>", "<|end_of_text|>")
@@ -93,6 +96,27 @@ def convert_v4_config(native: dict, weights: Path | None = None) -> dict:
         "hidden_dropout": native.get("dropout", 0.0),
         "tie_word_embeddings": native.get("tie_embeddings", True),
     }
+
+
+def convert_v41_config(native: dict, weights: Path | None = None) -> dict:
+    """Transformers config arguments for a HyperNix0xV4.1 `config.json`: V4's, plus Tidepool, Keel and looping."""
+    out = convert_v4_config(native, weights)
+    n_layers = native["n_layers"]
+    attention = [i for i, kind in enumerate(out["layer_types"]) if kind == "sliding_attention"]
+    types = [str(t).lower() for t in native.get("attn_types", ["swa", "tidepool"])]
+    prelude, coda = native.get("n_prelude", -1), native.get("n_coda", -1)
+    out.update(
+        tidepool_layers=[layer for j, layer in enumerate(attention) if types[j % len(types)] == "tidepool"],
+        chunk_size=native.get("tide_chunk", 64),
+        max_summaries=native.get("max_summaries", 0),
+        num_slots=native.get("n_slots", 16),
+        slot_dim=native.get("slot_dim") or None,
+        num_prelude_layers=n_layers // 4 if prelude < 0 else prelude,
+        num_coda_layers=n_layers // 4 if coda < 0 else coda,
+        num_loops=native.get("n_loops", 2),
+        max_loops=native.get("max_loops") or None,
+    )
+    return out
 
 
 def convert_config(native: dict) -> dict:
@@ -160,7 +184,7 @@ def convert(input_dir: str, output_dir: str) -> None:
     native = json.loads((src / "config.json").read_text(encoding="utf-8"))
     arch = str(native.get("arch", "")).lower()
     if arch not in ARCHS:
-        raise ValueError(f"{src} is not a HyperNix0xV3-family or HyperNix0xV4 model (arch {arch!r})")
+        raise ValueError(f"{src} is not a HyperNix0xV3-family, V4 or V4.1 model (arch {arch!r})")
     config_name, model_name = ARCHS[arch]
     dst.mkdir(parents=True, exist_ok=True)
     tokenizer = src / "tokenizer.json" if (src / "tokenizer.json").is_file() else src / "tokenizer" / "tokenizer.json"
@@ -170,11 +194,13 @@ def convert(input_dir: str, output_dir: str) -> None:
         eos_id = next(
             t["id"] for t in json.loads(tokenizer.read_text(encoding="utf-8"))["added_tokens"] if t["content"] == eos
         )
-    arguments = (
-        convert_v4_config(native, src / "model.safetensors")
-        if arch.startswith("hypernix0x-v4")
-        else convert_config(native)
-    )
+    weights = src / "model.safetensors"
+    if arch.startswith("hypernix0x-v4.1"):
+        arguments = convert_v41_config(native, weights)
+    elif arch.startswith("hypernix0x-v4"):
+        arguments = convert_v4_config(native, weights)
+    else:
+        arguments = convert_config(native)
     config = getattr(transformers, config_name)(**arguments, eos_token_id=eos_id, pad_token_id=eos_id)
     config.architectures = [model_name]
     config.save_pretrained(dst)

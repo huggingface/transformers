@@ -345,6 +345,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("hypernix0x_v3_2", "HyperNix0xV32Config"),
         ("hypernix0x_v3_3", "HyperNix0xV33Config"),
         ("hypernix0x_v4", "HyperNix0xV4Config"),
+        ("hypernix0x_v4_1", "HyperNix0xV41Config"),
         ("ibert", "IBertConfig"),
         ("idefics", "IdeficsConfig"),
         ("idefics2", "Idefics2Config"),
