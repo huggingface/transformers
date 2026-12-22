@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from huggingface_hub import hf_hub_download
 
 from transformers import AutoTokenizer, TokenizersBackend
-from transformers.convert_slow_tokenizer import SentencePieceExtractor, SpmConverter
+from transformers.convert_slow_tokenizer import ParakeetConverter, SentencePieceExtractor, SpmConverter
 from transformers.testing_utils import get_tests_dir, require_sentencepiece, require_tokenizers
 from transformers.utils import is_sentencepiece_available
 
@@ -136,6 +136,44 @@ class SentencePieceModelConversionTest(unittest.TestCase):
                         continue
                     self.assertEqual(tokenizer.encode(text, add_special_tokens=False), ids, text)
                     self.assertEqual(tokenizer.decode(ids), sp.decode(ids), text)
+
+    def test_parakeet_converter_matches_sentencepiece(self):
+        # NeMo ASR tokenizers: Nemotron 3.5 ASR is a Unigram model, Parakeet TDT v3 and Canary are BPE models with
+        # `split_digits` and the digits as user-defined pieces
+        configs = {
+            "unigram": {"model_type": "unigram"},
+            "bpe_user_defined_digits": {
+                "model_type": "bpe",
+                "split_digits": True,
+                "user_defined_symbols": [str(digit) for digit in range(10)] + ["<|pnc|>"],
+            },
+        }
+        corpus = [
+            "the quick brown fox jumps over the lazy dog",
+            "a state of the art model for speech recognition",
+            "we transcribe audio into text in many languages",
+            "in 2019 I paid 25 dollars for 3 books",
+        ] * 50
+        texts = [
+            "the lazy dog jumps over the brown fox",
+            "transcribe many languages",
+            "I paid 25 dollars in 2019.",
+            "<|pnc|> speech 12345",
+        ]
+        for name, kwargs in configs.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp_dir:
+                spm.SentencePieceTrainer.train(
+                    sentence_iterator=iter(corpus),
+                    model_prefix=f"{tmp_dir}/tokenizer",
+                    vocab_size=100,
+                    hard_vocab_limit=False,
+                    minloglevel=2,
+                    **kwargs,
+                )
+                sp = spm.SentencePieceProcessor(model_file=f"{tmp_dir}/tokenizer.model")
+                tokenizer = ParakeetConverter(f"{tmp_dir}/tokenizer.model").converted()
+                for text in texts:
+                    self.assertEqual(tokenizer.encode(text, add_special_tokens=False).ids, sp.encode(text), text)
 
     def test_unigram_user_defined_pieces_keep_dummy_prefix(self):
         # These ALBERT and XLNet fine-tunes ship only a Unigram `spiece.model`, with punctuation as user-defined pieces,

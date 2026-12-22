@@ -1867,24 +1867,35 @@ class ParakeetConverter(SpmConverter):
     def tokenizer(self, proto):
         vocab_scores = self.vocab(proto)
 
-        bpe_vocab = {word: i for i, (word, score) in enumerate(vocab_scores)}
-        merges = generate_merges(bpe_vocab, vocab_scores)
-        tokenizer = Tokenizer(
-            BPE(
-                bpe_vocab,
-                merges,
-                unk_token=proto.trainer_spec.unk_piece,
-                fuse_unk=True,
-                byte_fallback=self.handle_byte_fallback,
-                dropout=None,
+        # Some NeMo tokenizers are Unigram (e.g. Nemotron 3.5 ASR): converting them to BPE keeps the vocab, so decoding
+        # works, but segments text differently from SentencePiece
+        if proto.trainer_spec.model_type == 1:
+            tokenizer = Tokenizer(
+                Unigram(vocab_scores, unk_id=self.unk_id(proto), byte_fallback=proto.trainer_spec.byte_fallback)
             )
-        )
+        else:
+            bpe_vocab = {word: i for i, (word, score) in enumerate(vocab_scores)}
+            merges = generate_merges(bpe_vocab, vocab_scores)
+            tokenizer = Tokenizer(
+                BPE(
+                    bpe_vocab,
+                    merges,
+                    unk_token=proto.trainer_spec.unk_piece,
+                    fuse_unk=True,
+                    byte_fallback=self.handle_byte_fallback,
+                    dropout=None,
+                    # user defined symbols are not built from merges, emit them whole
+                    ignore_merges=any(p.type == 4 and p.piece not in self.special_tokens for p in proto.pieces),
+                )
+            )
 
-        # Add user defined symbols and control tokens from sentencepiece model
+        # Add control tokens and special user defined symbols from sentencepiece model. The other user defined symbols
+        # (e.g. digits with `split_digits`) are isolated by the pre-tokenizer instead: as added tokens they would be
+        # split before the "▁" prefix is added, which moves the "▁" in front of them to the next piece.
         spm_added_tokens = [
-            (id, p.piece, p.type == 3 or p.piece in self.special_tokens)
+            (id, p.piece, True)
             for id, p in enumerate(proto.pieces)
-            if p.type in [3, 4]
+            if p.type == 3 or (p.type == 4 and p.piece in self.special_tokens)
         ]
         tokenizer.add_tokens(
             [
@@ -1894,6 +1905,15 @@ class ParakeetConverter(SpmConverter):
         )
 
         return tokenizer
+
+    def pre_tokenizer(self, replacement, add_prefix_space):
+        pre_tokenizer = super().pre_tokenizer(replacement, add_prefix_space)
+        # SentencePiece emits user defined symbols whole: isolate them after the "▁" prefix is added
+        user_defined = [p.piece for p in self.proto.pieces if p.type == 4 and p.piece not in self.special_tokens]
+        if not user_defined:
+            return pre_tokenizer
+        pattern = "|".join(re.escape(piece) for piece in sorted(user_defined, key=len, reverse=True))
+        return pre_tokenizers.Sequence([pre_tokenizer, pre_tokenizers.Split(Regex(pattern), behavior="isolated")])
 
 
 class CanaryConverter(ParakeetConverter):
