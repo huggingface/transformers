@@ -33,15 +33,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -173,7 +171,7 @@ class GlmOcrVisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class GlmOcrModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class GlmOcrModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = GlmOcrVisionText2TextModelTester
 
     all_model_classes = (GlmOcrModel, GlmOcrForConditionalGeneration) if is_torch_available() else ()

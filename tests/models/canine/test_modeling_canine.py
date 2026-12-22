@@ -20,10 +20,12 @@ import pytest
 from transformers import CanineConfig, is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -193,7 +195,7 @@ class CanineModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class CanineModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class CanineModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = CanineModelTester
 
     all_model_classes = (
@@ -218,7 +220,6 @@ class CanineModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         else {}
     )
 
-    test_mismatched_shapes = False
     test_resize_embeddings = False
 
     def setUp(self):

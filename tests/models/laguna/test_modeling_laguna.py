@@ -32,6 +32,7 @@ if is_torch_available():
 
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class LagunaModelTester(CausalLMModelTester):
@@ -49,7 +50,7 @@ class LagunaModelTester(CausalLMModelTester):
 
 
 @require_torch
-class LagunaModelTest(CausalLMModelTest, unittest.TestCase):
+class LagunaModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = LagunaModelTester
     model_split_percents = [0.5, 0.8, 0.9]
 
@@ -103,12 +104,14 @@ class LagunaIntegrationTest(unittest.TestCase):
             {
                 ("cuda", 8): [[0.0033, 0.0581, -0.1718], [-0.0559, -0.1834, 0.0085], [-0.0235, -0.0824, -0.0569]],
                 ("xpu", 5): [[0.0033, 0.0581, -0.1718], [-0.0559, -0.1834, 0.0085], [-0.0235, -0.0824, -0.0569]],
+                ("tpu", None): [[0.0033, 0.0581, -0.1718], [-0.0559, -0.1834, 0.0085], [-0.0235, -0.0824, -0.0569]],
             }
         )  # fmt: skip
         expected_right = Expectations(
             {
                 ("cuda", 8): [[0.0132, -0.0518, -0.1204], [-0.0231, -0.0547, 0.0684], [-0.1406, -0.2664, -0.1904]],
                 ("xpu", 5): [[0.0132, -0.0518, -0.1204], [-0.0231, -0.0547, 0.0684], [-0.1406, -0.2664, -0.1904]],
+                ("tpu", None): [[0.0132, -0.0518, -0.1204], [-0.0231, -0.0547, 0.0684], [-0.1406, -0.2664, -0.1904]],
             }
         )  # fmt: skip
         expected_left = torch.tensor(expected_left.get_expectation(), device=torch_device)

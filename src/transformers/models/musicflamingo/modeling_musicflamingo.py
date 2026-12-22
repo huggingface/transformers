@@ -30,11 +30,22 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, ModelOutput
+from ...modeling_outputs import (
+    BaseModelOutputWithPooling,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torch_available, torch_compilable_check
+from ...utils import (
+    TransformersKwargs,
+    auto_docstring,
+    can_return_tuple,
+    is_torch_available,
+    logging,
+    torch_compilable_check,
+)
 from ...utils.deprecation import deprecate_kwarg
 from ..auto import AutoModel
 from .configuration_musicflamingo import MusicFlamingoConfig
@@ -42,6 +53,9 @@ from .configuration_musicflamingo import MusicFlamingoConfig
 
 if is_torch_available():
     import torch
+
+
+logger = logging.get_logger(__name__)
 
 
 class MusicFlamingoRotaryEmbedding(nn.Module):
@@ -72,9 +86,7 @@ class MusicFlamingoRotaryEmbedding(nn.Module):
         self.position_angles = nn.Buffer(position_angles, persistent=False)
 
     @staticmethod
-    def compute_default_rope_parameters(
-        config: MusicFlamingoConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    def compute_default_rope_parameters(config: MusicFlamingoConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -92,7 +104,7 @@ class MusicFlamingoRotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @torch.no_grad()
     def forward(self, timestamps: Tensor, seq_len: int) -> tuple[Tensor, Tensor]:
@@ -140,14 +152,16 @@ class MusicFlamingoPreTrainedModel(PreTrainedModel):
             init.copy_(module.position_angles, buffer_value)
 
 
+@auto_docstring
 @dataclass
-class MusicFlamingoModelOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    audio_hidden_states (`torch.Tensor`, *optional*):
-        Projected audio hidden states.
-    """
-
-    audio_hidden_states: torch.Tensor | None = None
+class MusicFlamingoModelOutputWithPast(MultimodalBaseModelOutputWithPast):
+    @property
+    def audio_hidden_states(self):
+        logger.warning_once(
+            "`audio_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.audio_outputs.pooler_output
 
 
 class MusicFlamingoMultiModalProjector(nn.Module):
@@ -210,7 +224,7 @@ class MusicFlamingoModel(MusicFlamingoPreTrainedModel):
         self.audio_tower = AutoModel.from_config(config.audio_config)
         self.language_model = AutoModel.from_config(config.text_config)
         self.multi_modal_projector = MusicFlamingoMultiModalProjector(config)
-        self.pos_emb = MusicFlamingoRotaryEmbedding(config)
+        self.rotary_emb = MusicFlamingoRotaryEmbedding(config)
         self.post_init()
 
     @can_return_tuple
@@ -247,7 +261,7 @@ class MusicFlamingoModel(MusicFlamingoPreTrainedModel):
         hidden_states = audio_output.last_hidden_state
         _, post_lengths = self.audio_tower._get_feat_extract_output_lengths(input_features_mask.sum(-1).to(torch.long))
         audio_timestamps = self._build_audio_timestamps(audio_token_mask, post_lengths, hidden_states.shape[-2])
-        cos, sin = self.pos_emb(audio_timestamps.to(hidden_states.device), seq_len=hidden_states.shape[-2])
+        cos, sin = self.rotary_emb(audio_timestamps.to(hidden_states.device), seq_len=hidden_states.shape[-2])
         hidden_states = apply_rotary_time_emb(hidden_states, cos, sin)
         audio_embeds = self.multi_modal_projector(hidden_states)
 
@@ -303,17 +317,14 @@ class MusicFlamingoModel(MusicFlamingoPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        audio_embeds = None
+        audio_outputs = None
         if input_features is not None:
             special_audio_mask = self.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds)
-            audio_embeds = self.get_audio_features(
+            audio_outputs = self.get_audio_features(
                 input_features, input_features_mask, special_audio_mask=special_audio_mask, return_dict=True
-            ).pooler_output
-
-            # replace text-audio token placeholders with audio embeddings
-            inputs_embeds = inputs_embeds.masked_scatter(
-                special_audio_mask, audio_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             )
+            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            inputs_embeds = inputs_embeds.masked_scatter(special_audio_mask, audio_embeds)
 
         outputs = self.language_model(
             inputs_embeds=inputs_embeds,
@@ -329,7 +340,7 @@ class MusicFlamingoModel(MusicFlamingoPreTrainedModel):
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            audio_hidden_states=audio_embeds,
+            audio_outputs=audio_outputs,
         )
 
     def _build_audio_timestamps(
@@ -373,30 +384,16 @@ class MusicFlamingoModel(MusicFlamingoPreTrainedModel):
         return window_indices.unsqueeze(1) * max_post_length * audio_embed_frame_step + frame_offsets
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for MusicFlamingo causal language model (or autoregressive) outputs.
-    """
-)
+@auto_docstring
 @dataclass
-class MusicFlamingoCausalLMOutputWithPast(ModelOutput):
-    r"""
-    loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
-        Language modeling loss (for next-token prediction).
-    logits (`torch.Tensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-        Prediction scores of the language modeling head.
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance.
-    audio_hidden_states (`torch.Tensor`, *optional*):
-        Hidden states of the audio encoder after projection.
-    """
-
-    loss: torch.Tensor | None = None
-    logits: torch.Tensor | None = None
-    cache: Cache | None = None
-    hidden_states: tuple[torch.Tensor] | None = None
-    attentions: tuple[torch.Tensor] | None = None
-    audio_hidden_states: torch.Tensor | None = None
+class MusicFlamingoCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    @property
+    def audio_hidden_states(self):
+        logger.warning_once(
+            "`audio_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.audio_outputs.pooler_output
 
 
 @auto_docstring(
@@ -476,7 +473,7 @@ class MusicFlamingoForConditionalGeneration(MusicFlamingoPreTrainedModel, Genera
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            audio_hidden_states=outputs.audio_hidden_states,
+            audio_outputs=outputs.audio_outputs,
         )
 
 

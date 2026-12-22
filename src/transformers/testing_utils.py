@@ -185,6 +185,7 @@ from .utils import (
     is_triton_available,
     is_vision_available,
     is_vptq_available,
+    is_zyphra_textnorm_available,
     strtobool,
 )
 
@@ -605,6 +606,14 @@ def require_g2p_en(test_case):
     return unittest.skipUnless(is_g2p_en_available(), "test requires g2p_en")(test_case)
 
 
+def require_zyphra_textnorm(test_case):
+    """
+    Decorator marking a test that requires zyphra_textnorm. These tests are skipped when zyphra_textnorm isn't
+    installed.
+    """
+    return unittest.skipUnless(is_zyphra_textnorm_available(), "test requires zyphra_textnorm")(test_case)
+
+
 def require_rjieba(test_case):
     """
     Decorator marking a test that requires rjieba. These tests are skipped when rjieba isn't installed.
@@ -967,13 +976,18 @@ def require_torch_multi_accelerator(test_case):
     Decorator marking a test that requires a multi-accelerator (in PyTorch). These tests are skipped on a machine
     without multiple accelerators. To run *only* the multi_accelerator tests, assuming all test names contain
     multi_accelerator: $ pytest -sv ./tests -k "multi_accelerator"
+
+    These tests place tensors on several accelerators from the test process (e.g. `device_map` across devices), so
+    they are skipped on devices in `SINGLE_PROCESS_DEVICES` (e.g. TPU), where a process can only use one of the
+    visible accelerators.
     """
     if not is_torch_available():
         return unittest.skip(reason="test requires PyTorch")(test_case)
 
-    return unittest.skipUnless(backend_device_count(torch_device) > 1, "test requires multiple accelerators")(
-        test_case
-    )
+    return unittest.skipUnless(
+        backend_device_count(torch_device) > 1 and torch_device not in SINGLE_PROCESS_DEVICES,
+        "test requires multiple accelerators",
+    )(test_case)
 
 
 def require_torch_n_accelerators(n: int):
@@ -1009,6 +1023,19 @@ def require_torch_non_multi_accelerator(test_case):
         return unittest.skip(reason="test requires PyTorch")(test_case)
 
     return unittest.skipUnless(backend_device_count(torch_device) < 2, "test requires 0 or 1 accelerator")(test_case)
+
+
+def require_torch_non_single_accelerator(test_case):
+    """
+    Decorator marking a test that requires 0 or at least 2 accelerators setup (in PyTorch). Useful for distributed
+    tests with 2 ranks: they run on CPU, or with each rank on its own accelerator.
+    """
+    if not is_torch_available():
+        return unittest.skip(reason="test requires PyTorch")(test_case)
+
+    return unittest.skipIf(backend_device_count(torch_device) == 1, "test requires 0 or at least 2 accelerators")(
+        test_case
+    )
 
 
 def require_torch_up_to_2_gpus(test_case):
@@ -2047,6 +2074,12 @@ def set_model_for_less_flaky_test(model):
                 for attr in target_attrs:
                     if hasattr(module, attr):
                         setattr(module, attr, 1.0)
+
+
+def is_moe_model(model):
+    """Whether `model` routes tokens to experts: it holds an experts module (`@use_experts_implementation`, which
+    marks it with `has_gate`). Every model's config gets an `_experts_implementation`, so the config can't tell."""
+    return any(hasattr(module, "has_gate") for module in model.modules())
 
 
 class CaptureStd:

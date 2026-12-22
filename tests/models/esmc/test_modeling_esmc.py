@@ -18,10 +18,12 @@ import unittest
 from transformers import AutoTokenizer, EsmcConfig, is_torch_available
 from transformers.testing_utils import Expectations, require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -127,10 +129,9 @@ class EsmcModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class EsmcModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class EsmcModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = EsmcModelTester
 
-    test_mismatched_shapes = False
     test_resize_embeddings = False  # ESMC's lm_head decoder is untied (tie_word_embeddings=False)
 
     all_model_classes = (

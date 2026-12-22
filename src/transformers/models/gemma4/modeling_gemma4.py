@@ -34,13 +34,11 @@ from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
 from ...masking_utils import (
-    _preprocess_mask_arguments,
     blockwise_overlay,
     create_bidirectional_mask,
     create_causal_mask,
     create_masks_for_generate,
     create_sliding_window_causal_mask,
-    maybe_pad_block_sequence_ids,
     sliding_window_overlay,
 )
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
@@ -202,16 +200,15 @@ class Gemma4RMSNorm(nn.Module):
         if self.with_scale:
             self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=True)
 
-    def _norm(self, hidden_states: torch.Tensor):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
         mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.variance_epsilon
         # Use torch.pow() (over torch.sqrt() or torch.rsqrt()) to address compiler differences between Torch and JAX
-        return hidden_states * torch.pow(mean_squared, -0.5)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        normed_output = self._norm(hidden_states.float())
+        hidden_states = hidden_states * torch.pow(mean_squared, -0.5)
         if self.with_scale:
-            normed_output = normed_output * self.weight.float()
-        return normed_output.type_as(hidden_states)
+            hidden_states = hidden_states * self.weight.float()
+        return hidden_states.to(input_dtype)
 
 
 class Gemma4AudioRelPositionalEncoding(nn.Module):
@@ -707,7 +704,7 @@ class Gemma4VisionRotaryEmbedding(nn.Module):
     The final angles rotate over the whole head dim, no partial rotation involved.
     """
 
-    def __init__(self, config: Gemma4VisionConfig, device=None):
+    def __init__(self, config: Gemma4VisionConfig):
         super().__init__()
         self.config = config
 
@@ -721,7 +718,7 @@ class Gemma4VisionRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_axial_rope_parameters(config: Gemma4VisionConfig, device=None, **kwargs) -> tuple[torch.Tensor, float]:
+    def compute_axial_rope_parameters(config: Gemma4VisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -737,7 +734,7 @@ class Gemma4VisionRotaryEmbedding(nn.Module):
 
         attention_factor = 1.0  # Unused in this type of RoPE
         inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -746,9 +743,8 @@ class Gemma4VisionRotaryEmbedding(nn.Module):
 
         cos = self.recomposition_frequencies(cos)
         sin = self.recomposition_frequencies(sin)
-        return cos.to(x.dtype), sin.to(x.dtype)
+        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
-    # Ignore copy
     def recomposition_frequencies(self, freq):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
@@ -1068,40 +1064,35 @@ class Gemma4TextMLP(nn.Module):
 
 
 class Gemma4TextRotaryEmbedding(nn.Module):
-    def __init__(self, config: Gemma4TextConfig, device=None):
+    def __init__(self, config: Gemma4TextConfig):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
 
         self.config = config
         self.layer_types = sorted(set(config.layer_types))
-        self.rope_init_fns: dict[str, Callable[..., tuple[torch.Tensor, float]]] = {}
-        self.rope_type: dict[str, str] = {}
-
+        self.rope_type = {}
+        self.rope_init_fns = {}  # diff with Gemma3: kept for `_init_weights`
         for layer_type in self.layer_types:
             rope_params = self.config.rope_parameters[layer_type]
             if rope_params is None:
                 continue
 
-            if (rope_type := rope_params["rope_type"]) != "default":
-                rope_init_fn = ROPE_INIT_FUNCTIONS[rope_type]
-            else:
-                rope_init_fn = self.compute_default_rope_parameters
-
+            self.rope_type[layer_type] = rope_params["rope_type"]
+            rope_init_fn: Callable = self.compute_default_rope_parameters
+            if self.rope_type[layer_type] != "default":
+                rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
             self.rope_init_fns[layer_type] = rope_init_fn
-            self.rope_type[layer_type] = rope_type
-
-            # `inv_freq` depends on the head dim, which varies by layer type, so initialise
-            # from a config resolved for this layer type rather than the global one.
+            # diff with Gemma3: the head dim varies by layer type, so use the config resolved for this layer type
             rope_config = config.per_layer_config[layer_type]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(rope_config, device, layer_type=layer_type)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(rope_config, layer_type=layer_type)
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: Gemma4TextConfig, device=None, layer_type: str | None = None, **kwargs
+        config: Gemma4TextConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -1123,7 +1114,7 @@ class Gemma4TextRotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
@@ -2175,25 +2166,12 @@ def create_masks_for_vision_model(
     else:
         sliding_layer_idx = 0
 
-    # We need to manually pad the sequence IDs for the sliding mask
-    # as it's passed as an `or_mask_function` which bypasses internal padding.
-    early_exit, _, _, _, kv_length, _, kv_offset = _preprocess_mask_arguments(
-        **mask_kwargs,
-        layer_idx=sliding_layer_idx,
-    )
-    if early_exit:
-        padded_block_sequence_ids = block_sequence_ids
-    else:
-        padded_block_sequence_ids = maybe_pad_block_sequence_ids(
-            block_sequence_ids, attention_mask, kv_length, kv_offset
-        )
-
     # Sliding attention: AND(sliding_window, OR(causal, blockwise))
     # Pass blockwise as or_mask_function (applied as step 2 in create_causal_mask)
     # Pass sliding_window as and_mask_function (applied as step 3, after OR)
     sliding_mask = create_causal_mask(
         **mask_kwargs,
-        or_mask_function=blockwise_overlay(padded_block_sequence_ids),
+        or_mask_function=blockwise_overlay(block_sequence_ids),
         and_mask_function=sliding_window_overlay(config.sliding_window),
         layer_idx=sliding_layer_idx,
     )
@@ -2225,7 +2203,7 @@ def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: tor
 class Gemma4Model(Gemma4PreTrainedModel):
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
-    _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
+    _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
 
     def __init__(self, config: Gemma4Config):
         super().__init__(config)
@@ -2388,6 +2366,7 @@ class Gemma4Model(Gemma4PreTrainedModel):
             # embed_tokens is sharded so we try to skip it
             if llm_input_ids is None:
                 pad_embedding = self.language_model.embed_tokens.weight[self.config.text_config.pad_token_id, :]
+                pad_embedding = pad_embedding * self.config.text_config.hidden_size**0.5
                 multimodal_mask = multimodal_mask.to(inputs_embeds.device)
                 llm_inputs_embeds = torch.where(
                     multimodal_mask[..., None], pad_embedding.view(1, 1, -1), inputs_embeds
@@ -2539,6 +2518,19 @@ class Gemma4Model(Gemma4PreTrainedModel):
 
         return audio_outputs
 
+    def _check_and_adjust_attn_implementation(
+        self, attn_implementation: str | None, is_init_check: bool = False, allow_all_kernels: bool = False
+    ) -> str:
+        if self.config.get_text_config().use_bidirectional_attention == "vision" and is_flash_attention_requested(
+            requested_attention_implementation=attn_implementation
+        ):
+            raise ValueError(
+                f"{self.__class__.__name__} does not support Flash Attention with "
+                "`use_bidirectional_attention='vision'`, as it cannot represent the bidirectional mask over image "
+                "tokens. Use `'sdpa'` (default), `'eager'` or `'flex_attention'`."
+            )
+        return super()._check_and_adjust_attn_implementation(attn_implementation, is_init_check, allow_all_kernels)
+
     @can_return_tuple
     @auto_docstring(custom_intro="Projects the last hidden state from the vision encoder into language model space.")
     def get_video_features(
@@ -2595,7 +2587,7 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 
-    _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
+    _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
     accepts_loss_kwargs = False
     base_model_prefix = "model"
 
@@ -2717,6 +2709,19 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
 
     def set_per_layer_input_embeddings(self, value):
         self.model.set_per_layer_input_embeddings(value)
+
+    def _check_and_adjust_attn_implementation(
+        self, attn_implementation: str | None, is_init_check: bool = False, allow_all_kernels: bool = False
+    ) -> str:
+        if self.config.get_text_config().use_bidirectional_attention == "vision" and is_flash_attention_requested(
+            requested_attention_implementation=attn_implementation
+        ):
+            raise ValueError(
+                f"{self.__class__.__name__} does not support Flash Attention with "
+                "`use_bidirectional_attention='vision'`, as it cannot represent the bidirectional mask over image "
+                "tokens. Use `'sdpa'` (default), `'eager'` or `'flex_attention'`."
+            )
+        return super()._check_and_adjust_attn_implementation(attn_implementation, is_init_check, allow_all_kernels)
 
     @staticmethod
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")

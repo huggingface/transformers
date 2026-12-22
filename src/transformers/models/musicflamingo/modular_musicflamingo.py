@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
 from math import pi
 
 import torch.nn as nn
@@ -45,7 +44,7 @@ from ..audioflamingo3.modeling_audioflamingo3 import (
 )
 from ..audioflamingo3.processing_audioflamingo3 import AudioFlamingo3Processor
 from ..auto.configuration_auto import AutoConfig
-from ..moonshine.modeling_moonshine import MoonshineRotaryEmbedding
+from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
 
 
 logger = logging.get_logger(__name__)
@@ -193,7 +192,7 @@ def apply_rotary_time_emb(hidden_states, cos, sin):
     return torch.cat((rotated, passthrough), dim=-1).to(original_dtype)
 
 
-class MusicFlamingoRotaryEmbedding(MoonshineRotaryEmbedding):
+class MusicFlamingoRotaryEmbedding(GPTNeoXRotaryEmbedding):
     """Rotary time embedding module used by MusicFlamingo checkpoints.
 
     This is a checkpoint-faithful integration, not a direct implementation of the RoTE formulation described in
@@ -245,7 +244,6 @@ class MusicFlamingoPreTrainedModel(AudioFlamingo3PreTrainedModel):
             init.copy_(module.position_angles, buffer_value)
 
 
-@dataclass
 class MusicFlamingoModelOutputWithPast(AudioFlamingo3ModelOutputWithPast):
     pass
 
@@ -253,7 +251,7 @@ class MusicFlamingoModelOutputWithPast(AudioFlamingo3ModelOutputWithPast):
 class MusicFlamingoModel(AudioFlamingo3Model):
     def __init__(self, config: MusicFlamingoConfig):
         super().__init__(config)
-        self.pos_emb = MusicFlamingoRotaryEmbedding(config)
+        self.rotary_emb = MusicFlamingoRotaryEmbedding(config)
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor | None = None
@@ -353,7 +351,7 @@ class MusicFlamingoModel(AudioFlamingo3Model):
         hidden_states = audio_output.last_hidden_state
         _, post_lengths = self.audio_tower._get_feat_extract_output_lengths(input_features_mask.sum(-1).to(torch.long))
         audio_timestamps = self._build_audio_timestamps(audio_token_mask, post_lengths, hidden_states.shape[-2])
-        cos, sin = self.pos_emb(audio_timestamps.to(hidden_states.device), seq_len=hidden_states.shape[-2])
+        cos, sin = self.rotary_emb(audio_timestamps.to(hidden_states.device), seq_len=hidden_states.shape[-2])
         hidden_states = apply_rotary_time_emb(hidden_states, cos, sin)
         audio_embeds = self.multi_modal_projector(hidden_states)
 
@@ -385,17 +383,14 @@ class MusicFlamingoModel(AudioFlamingo3Model):
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        audio_embeds = None
+        audio_outputs = None
         if input_features is not None:
             special_audio_mask = self.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds)
-            audio_embeds = self.get_audio_features(
+            audio_outputs = self.get_audio_features(
                 input_features, input_features_mask, special_audio_mask=special_audio_mask, return_dict=True
-            ).pooler_output
-
-            # replace text-audio token placeholders with audio embeddings
-            inputs_embeds = inputs_embeds.masked_scatter(
-                special_audio_mask, audio_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             )
+            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            inputs_embeds = inputs_embeds.masked_scatter(special_audio_mask, audio_embeds)
 
         outputs = self.language_model(
             inputs_embeds=inputs_embeds,
@@ -411,7 +406,7 @@ class MusicFlamingoModel(AudioFlamingo3Model):
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            audio_hidden_states=audio_embeds,
+            audio_outputs=audio_outputs,
         )
 
 

@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -54,7 +55,7 @@ class DeepseekV2ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class DeepseekV2ModelTest(CausalLMModelTest, unittest.TestCase):
+class DeepseekV2ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = DeepseekV2ModelTester
     model_split_percents = [0.5, 0.7, 0.8]
 
@@ -189,6 +190,7 @@ class DeepseekV2IntegrationTest(unittest.TestCase):
                 "Simply put, the theory of relativity states that , the theory of relativity is a theory of space and time. It is a theory that explains the relationship between space and time.\nThe theory of relativity is a theory that explains the relationship between space",
                 "My favorite all time favorite condiment is ketchup. I love it on everything. I also love mustard, but I don\u2019t like it on hot dogs. I like it on hamburgers, and I like it on sandwiches. I like it",
             ],
+            ("tpu", None): ["Simply put, the theory of relativity states that , the theory of relativity is a theory of the structure of space and time. It is a theory of the very fabric of the universe.\n\n## What is the theory of relativity in simple terms", "My favorite all time favorite condiment is ketchup. I love it on everything. I love it on eggs, I love it on french fries, I love it on hot dogs, I love it on hamburgers, I love it on pizza,"],
         }).get_expectation()  # fmt: skip
 
         prompts = [

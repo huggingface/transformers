@@ -55,8 +55,22 @@ def inject_ci_badge(body, badge):
     return f"{badge}\n\n{existing_body.lstrip()}".rstrip()
 
 
+def has_unmarked_badge_link(body, dashboard_url):
+    """True when the dashboard link for this PR is in the body but its marker comments are not.
+
+    An author who edits the badge block by hand can drop the markers and keep the link; adding a
+    second badge on top of it would duplicate it. Both markers must survive for the block to be
+    rewritten in place: if only one is left, ``replace_marked_block`` can't match it, so the link is
+    treated as unmarked and left alone instead of being duplicated.
+    """
+    existing_body = body or ""
+    if BADGE_START in existing_body and BADGE_END in existing_body:
+        return False
+    return re.search(f"{re.escape(dashboard_url)}(?!\\d)", existing_body) is not None
+
+
 def main():
-    """Add the CI dashboard badge when a PR opens or is reopened."""
+    """Add the CI dashboard badge when a PR opens or is reopened, and restore it after an edit removes it."""
     token = os.environ["GITHUB_TOKEN"]
     repo = os.environ["GITHUB_REPOSITORY"]
     event_path = os.environ["GITHUB_EVENT_PATH"]
@@ -74,6 +88,9 @@ def main():
 
     print(f"Matched PR #{pr['number']}: {pr['html_url']}")
     dashboard_url = f"{DASHBOARD_URL}?var-pr={pr['number']}"
+    if has_unmarked_badge_link(pr.get("body"), dashboard_url):
+        print("Dashboard link is present without its markers, leaving the description alone")
+        return
     updated_body = inject_ci_badge(pr.get("body"), render_ci_badge(dashboard_url))
     if updated_body != (pr.get("body") or ""):
         github_request(

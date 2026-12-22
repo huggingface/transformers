@@ -28,7 +28,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ... import initialization as init
-from ...activations import ACT2FN
+from ...activations import ACT2CLS, ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import (
@@ -65,17 +65,21 @@ logger = logging.get_logger(__name__)
 
 
 class Inkling2LoopUnweightedRMSNorm(nn.Module):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
     def __init__(self, eps: float = 1.0e-6):
         super().__init__()
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.float()
-        hidden_states = hidden_states * torch.rsqrt(
-            hidden_states.square().mean(-1, keepdim=True) + self.variance_epsilon
-        )
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
         return hidden_states.to(input_dtype)
+
+    def extra_repr(self):
+        return f"eps={self.variance_epsilon}"
 
 
 class Inkling2LoopMessageGate(nn.Module):
@@ -310,10 +314,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -321,6 +326,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
@@ -438,6 +444,69 @@ class Inkling2LoopShortConvolution(nn.Module):
         return hidden_states.to(dtype=input_dtype)
 
 
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_update")
+def dynamic_causal_conv1d_update(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    **kwargs,
+) -> torch.Tensor:
+    batch_size, channels = hidden_states.shape[:2]
+    num_heads, kernel_size = dynamic_weights.shape[-2:]
+    weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
+
+    # The last `kernel_size` inputs end with the token, window[..., lag] is the token `lag` steps back
+    window = F.pad(hidden_states, (kernel_size - 1, 0))[..., -kernel_size:].flip(-1).float()
+    window = window.view(batch_size, 1, num_heads, -1, kernel_size)
+
+    return (window * weights).sum(-1).view(batch_size, 1, channels)
+
+
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_fn")
+def dynamic_causal_conv1d_fn(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    **kwargs,
+) -> torch.Tensor:
+    batch_size, channels = hidden_states.shape[:2]
+    seq_len, num_heads, kernel_size = dynamic_weights.shape[1:]
+    weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
+
+    # `hidden_states` may start with a conv state, windows[..., lag] is the token `lag` steps back
+    context = F.pad(hidden_states, (kernel_size - 1, 0))[..., -(seq_len + kernel_size - 1) :]
+    windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
+    windows = windows.reshape(*weights.shape)
+
+    return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
+
+
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_forward")
+def dynamic_causal_conv1d_forward(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    state_idx: int = 0,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    seq_len = hidden_states.shape[1]
+    kernel_size = dynamic_weights.shape[-1]
+    has_previous_state = cache is not None and cache.get_conv_state(layer_idx, state_idx=state_idx) is not None
+
+    context = hidden_states.transpose(1, 2)
+    if cache is not None:
+        context = cache.update_conv_state(context, layer_idx, state_idx=state_idx, conv_kernel_size=kernel_size)
+
+    # Single-token cached decode
+    if has_previous_state and seq_len == 1:
+        return dynamic_causal_conv1d_update(context, static_weight, dynamic_weights, **kwargs)
+
+    return dynamic_causal_conv1d_fn(context, static_weight, dynamic_weights, **kwargs)
+
+
+@use_kernelized_func([dynamic_causal_conv1d_update, dynamic_causal_conv1d_forward, dynamic_causal_conv1d_fn])
 class Inkling2LoopDynamicShortConvolution(nn.Module):
     """
     Short causal convolution whose taps are the sum of static per-channel weights and per-token weights projected from
@@ -472,30 +541,20 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
         """
         input_dtype = hidden_states.dtype
         batch_size, seq_len, hidden_size = hidden_states.shape
-        dynamic_weights = self.weight_proj(dynamic_input).float()
-        dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, self.conv_kernel_size)
-        weights = self.static_weight.float().T.view(self.num_heads, -1, self.conv_kernel_size) + dynamic_weights
+        dynamic_weights = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, -1)
 
         hidden_states = hidden_states.float()
         residual = hidden_states
-        context = apply_mask_to_padding_states(hidden_states, conv_mask).transpose(1, 2)
-        if cache is not None:
-            context = cache.update_conv_state(
-                context,
-                self.layer_idx + cache_offset,
-                state_idx=self.conv_idx,
-                conv_kernel_size=self.conv_kernel_size,
-            )
-        context = F.pad(context, (self.conv_kernel_size - 1, 0))[..., -(seq_len + self.conv_kernel_size - 1) :]
-        # windows[..., lag] is the token `lag` steps back
-        windows = context.unfold(-1, self.conv_kernel_size, 1).flip(-1).transpose(1, 2)
-        windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, self.conv_kernel_size)
-        if (seq_idx := kwargs.get("seq_idx")) is not None:
-            seq_idx = seq_idx.to(windows.device)
-            context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, self.conv_kernel_size - 1), seq_idx], dim=1)
-            window_seq_idx = context_seq_idx.unfold(-1, self.conv_kernel_size, 1).flip(-1)
-            windows = windows * (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
-        hidden_states = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
+        hidden_states = apply_mask_to_padding_states(hidden_states, conv_mask)
+        hidden_states = dynamic_causal_conv1d_forward(
+            hidden_states,
+            self.static_weight,
+            dynamic_weights,
+            cache,
+            self.layer_idx + cache_offset,
+            state_idx=self.conv_idx,
+            **kwargs,
+        )
         hidden_states = (hidden_states + residual) / math.sqrt(2 * self.conv_kernel_size + 1)
         return hidden_states.to(input_dtype)
 
@@ -792,29 +851,6 @@ class Inkling2LoopRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
-class Inkling2LoopSoftcap(nn.Module):
-    def __init__(self, softcap: float):
-        super().__init__()
-        self.softcap = softcap
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(hidden_states / self.softcap) * self.softcap
-
-
-class Inkling2LoopSoftcappedSwiGLU(nn.Module):
-    """SwiGLU where the sigmoid sees the raw gate and the softcaps only bound the linear gate factor and `up`."""
-
-    def __init__(self, config: Inkling2LoopTextConfig):
-        super().__init__()
-        self.gate_softcap = Inkling2LoopSoftcap(config.mlp_gate_softcap)
-        self.up_softcap = Inkling2LoopSoftcap(config.mlp_up_softcap)
-
-    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        input_dtype = gate.dtype
-        gate, up = gate.float(), up.float()
-        return (self.gate_softcap(gate) * torch.sigmoid(gate) * self.up_softcap(up)).to(input_dtype)
-
-
 @use_experts_implementation
 class Inkling2LoopExperts(nn.Module):
     """Collection of expert weights stored as 3D tensors."""
@@ -826,7 +862,8 @@ class Inkling2LoopExperts(nn.Module):
         self.intermediate_dim = config.moe_intermediate_size
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
         self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
-        self.act_fn = Inkling2LoopSoftcappedSwiGLU(config)
+        self.act_fn = ACT2CLS["situ"](beta=config.mlp_gate_softcap)
+        self.up_softcap = ACT2CLS["softcap"](beta=config.mlp_up_softcap)
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
@@ -851,8 +888,9 @@ class Inkling2LoopExperts(nn.Module):
         return final_hidden_states.to(hidden_states.dtype)
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
-        gate, up = gate_up.chunk(2, dim=-1)
-        return self.act_fn(gate, up)
+        # SiTU-GLU in FP32
+        gate, up = gate_up.float().chunk(2, dim=-1)
+        return (self.act_fn(gate) * self.up_softcap(up)).to(gate_up.dtype)
 
 
 class Inkling2LoopSparseMoeBlock(nn.Module):
@@ -1259,6 +1297,13 @@ class Inkling2LoopPreTrainedModel(PreTrainedModel):
         "attentions": [Inkling2LoopSlidingAttention, Inkling2LoopFullAttention],
         "router_logits": OutputRecorder(Inkling2LoopTopKRouter, index=0),
     }
+    # Not quantized to avoid downcasting the inputs of the message gates
+    _keep_in_fp32_modules = [
+        "q_message_gate.down_proj",
+        "k_message_gate.down_proj",
+        "v_message_gate.down_proj",
+        "mlp_message_gate.down_proj",
+    ]
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -1290,7 +1335,10 @@ class Inkling2LoopNormedEmbedding(nn.Embedding):
         return self.embed_norm(super().forward(input_ids))
 
 
-def get_relative_distance(inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool) -> torch.Tensor:
+@use_kernel_forward_from_hub("inkling2_loop_relative_distance")
+def get_relative_distance(
+    inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool, **kwargs: Unpack[TransformersKwargs]
+) -> torch.Tensor:
     """
     Distance from each query position to each key position, of shape `(query_length, key_length)`, for the full or
     sliding attention layers. The sizes and offsets come from the same cache layer as for the attention masks.
@@ -1313,6 +1361,7 @@ def get_relative_distance(inputs_embeds: torch.Tensor, cache: Cache | None, is_s
 
 
 @auto_docstring
+@use_kernelized_func(get_relative_distance)
 class Inkling2LoopTextModel(Inkling2LoopPreTrainedModel):
     config: Inkling2LoopTextConfig
 
@@ -1387,8 +1436,8 @@ class Inkling2LoopTextModel(Inkling2LoopPreTrainedModel):
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
         relative_distance_mapping = {
-            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
-            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
+            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False, **kwargs),
+            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True, **kwargs),
         }
 
         loop_start = self.config.loop_layer_index_start
@@ -1519,7 +1568,7 @@ class Inkling2LoopForCausalLM(Inkling2LoopPreTrainedModel, GenerationMixin):
         self.model = Inkling2LoopTextModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.unpadded_vocab_size, bias=False)
-        self.logit_softcap = Inkling2LoopSoftcap(config.final_logit_softcapping)
+        self.logit_softcap = ACT2CLS["softcap"](beta=config.final_logit_softcapping)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -1654,7 +1703,7 @@ class Inkling2LoopModel(Inkling2LoopPreTrainedModel):
         n_tokens = special_mask.sum()
         special_mask = special_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
         torch_compilable_check(
-            inputs_embeds[special_mask].numel() == features.numel(),
+            n_tokens * inputs_embeds.shape[-1] == features.numel(),
             f"Multimodal features and placeholder tokens do not match, tokens: {n_tokens}, features: {features.shape[0]}",
         )
         return special_mask
@@ -1774,7 +1823,7 @@ class Inkling2LoopForConditionalGeneration(Inkling2LoopPreTrainedModel, Generati
         super().__init__(config)
         self.model = Inkling2LoopModel(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.unpadded_vocab_size, bias=False)
-        self.logit_softcap = Inkling2LoopSoftcap(config.text_config.final_logit_softcapping)
+        self.logit_softcap = ACT2CLS["softcap"](beta=config.text_config.final_logit_softcapping)
         self.post_init()
 
     @auto_docstring
