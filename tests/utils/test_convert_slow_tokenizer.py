@@ -138,8 +138,7 @@ class SentencePieceModelConversionTest(unittest.TestCase):
                     self.assertEqual(tokenizer.decode(ids), sp.decode(ids), text)
 
     def test_parakeet_converter_matches_sentencepiece(self):
-        # NeMo ASR tokenizers: Nemotron 3.5 ASR is a Unigram model, Parakeet TDT v3 and Canary are BPE models with
-        # `split_digits` and the digits as user-defined pieces
+        # Like Nemotron 3.5 ASR (Unigram), and Parakeet TDT v3 and Canary (BPE with user-defined digits)
         configs = {
             "unigram": {"model_type": "unigram"},
             "bpe_user_defined_digits": {

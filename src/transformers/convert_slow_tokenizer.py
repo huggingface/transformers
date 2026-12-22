@@ -1867,9 +1867,7 @@ class ParakeetConverter(SpmConverter):
     def tokenizer(self, proto):
         vocab_scores = self.vocab(proto)
 
-        # Some NeMo tokenizers are Unigram (e.g. Nemotron 3.5 ASR): converting them to BPE keeps the vocab, so decoding
-        # works, but segments text differently from SentencePiece
-        if proto.trainer_spec.model_type == 1:
+        if proto.trainer_spec.model_type == 1:  # Unigram, e.g. Nemotron 3.5 ASR
             tokenizer = Tokenizer(
                 Unigram(vocab_scores, unk_id=self.unk_id(proto), byte_fallback=proto.trainer_spec.byte_fallback)
             )
@@ -1884,14 +1882,12 @@ class ParakeetConverter(SpmConverter):
                     fuse_unk=True,
                     byte_fallback=self.handle_byte_fallback,
                     dropout=None,
-                    # user defined symbols are not built from merges, emit them whole
+                    # user defined pieces are emitted whole
                     ignore_merges=any(p.type == 4 and p.piece not in self.special_tokens for p in proto.pieces),
                 )
             )
 
-        # Add control tokens and special user defined symbols from sentencepiece model. The other user defined symbols
-        # (e.g. digits with `split_digits`) are isolated by the pre-tokenizer instead: as added tokens they would be
-        # split before the "▁" prefix is added, which moves the "▁" in front of them to the next piece.
+        # Other user defined pieces are isolated in `pre_tokenizer`, so the "▁" before them stays in place
         spm_added_tokens = [
             (id, p.piece, True)
             for id, p in enumerate(proto.pieces)
@@ -1908,7 +1904,6 @@ class ParakeetConverter(SpmConverter):
 
     def pre_tokenizer(self, replacement, add_prefix_space):
         pre_tokenizer = super().pre_tokenizer(replacement, add_prefix_space)
-        # SentencePiece emits user defined symbols whole: isolate them after the "▁" prefix is added
         user_defined = [p.piece for p in self.proto.pieces if p.type == 4 and p.piece not in self.special_tokens]
         if not user_defined:
             return pre_tokenizer
