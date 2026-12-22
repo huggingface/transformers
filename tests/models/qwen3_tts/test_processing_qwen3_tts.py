@@ -422,6 +422,10 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                     inputs = self.render(processor, [conversation], load_audio_backend="librosa", **kwargs)
                     torch.testing.assert_close(inputs["input_features"], expected["input_features"])
                     self.assertTrue(inputs["feature_attention_mask"].all())
+            # the processor itself also loads a recording from its path
+            prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
+            inputs = processor(text=prompt, audio=path)
+            torch.testing.assert_close(inputs["input_features"], expected["input_features"])
 
     @parameterized.expand([(False,), (True,)])
     def test_in_context_cloning(self, non_streaming_mode):
