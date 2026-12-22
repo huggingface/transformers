@@ -190,24 +190,23 @@ class Qwen3TTSProcessor(ProcessorMixin):
             )
 
         _, text, _, audio = self.prepare_inputs_layout(text=text, audio=audio, **kwargs)
-        self.validate_inputs(text=text, audio=audio, **kwargs)
         speakers = self._per_prompt(speaker, len(text), "speaker")
         languages = self._per_prompt(language, len(text), "language")
-
-        processed_audio = {}
-        if audio is not None:
-            processed_audio = self._process_audio(
-                audio, *self._audio_roles(text, speakers), **output_kwargs["audio_kwargs"]
-            )
-            audio_codes = processed_audio.pop("audio_codes")
-        if audio_codes is not None:
-            audio_codes = iter(audio_codes)
-
         # the model's inputs are laid out from each rendered prompt's tokens
         token_ids = self.tokenizer(
             text, add_special_tokens=False, sanitize_control_tokens=text_kwargs.get("sanitize_control_tokens")
         )["input_ids"]
         conversations = [self._parse_prompt(ids) for ids in token_ids]
+        self.validate_inputs(text=text, audio=audio, **kwargs)
+
+        processed_audio = {}
+        if audio is not None:
+            processed_audio = self._process_audio(
+                audio, *self._audio_roles(conversations, speakers), **output_kwargs["audio_kwargs"]
+            )
+            audio_codes = processed_audio.pop("audio_codes")
+        if audio_codes is not None:
+            audio_codes = iter(audio_codes)
 
         samples = []
         num_cloned_voices = 0
@@ -262,25 +261,25 @@ class Qwen3TTSProcessor(ProcessorMixin):
         if audio is not None and len(audio) != num_placeholders:
             raise ValueError(f"Got {len(audio)} recordings for {num_placeholders} audio placeholders.")
 
-    def _audio_roles(self, text: list[str], speakers: list[str | None]) -> tuple[list[bool], list[bool]]:
+    @staticmethod
+    def _audio_roles(conversations, speakers: list[str | None]) -> tuple[list[bool], list[bool]]:
         """
-        Roles of the recordings, in the order of their placeholders: whether the audio tokenizer encodes it (a
-        reference or a training target, which the chat template places right after a turn), and whether it gives the
-        speaker embedding (the first recording of a conversation without a built-in speaker).
+        Roles of the recordings, in conversation order (reference, voice, target): whether the audio tokenizer encodes
+        it (a reference or a training target), and whether it gives the speaker embedding (the first recording of a
+        conversation without a built-in speaker).
         """
-        pattern = re.compile("(" + re.escape("<|im_end|>\n") + ")?" + _UNMARKED + re.escape(self.audio_token))
         encode_audio, speaker_audio = [], []
-        for prompt, speaker in zip(text, speakers):
-            for index, match in enumerate(pattern.finditer(prompt)):
-                encode_audio.append(match.group(1) is not None)
-                speaker_audio.append(index == 0 and speaker is None)
+        for ((_, reference, speech, has_target), _), speaker in zip(conversations, speakers):
+            encoded = [True] * (reference is not None) + [False] * speech.has_voice + [True] * has_target
+            encode_audio += encoded
+            speaker_audio += [index == 0 and speaker is None for index in range(len(encoded))]
         return encode_audio, speaker_audio
 
     def _process_audio(self, audio: AudioInput, encode_audio: list[bool], speaker_audio: list[bool], **kwargs):
         """
         The codes of the references and training targets (`audio_codes`), encoded by the audio tokenizer, and the mel
-        features of each cloned voice for the speaker encoder. The codes are laid out in the codec stream, so the
-        placeholders are not expanded in the text.
+        features of each cloned voice for the speaker encoder. It takes each recording's roles and returns no
+        placeholder replacements: the codes are laid out in the codec stream, not expanded in the text.
         """
         processed_audio = {
             "audio_codes": [self._encode(recording) for recording, encode in zip(audio, encode_audio) if encode]
@@ -337,7 +336,12 @@ class Qwen3TTSProcessor(ProcessorMixin):
                 raise malformed
             end = body.index(self.turn_end_token_id)
             content, tail = body[:end], body[end + 2 :]
-            if body[end + 1 : end + 2] != self.newline or any(token != self.audio_token_id for token in tail):
+            # at most one recording in the turn (the voice) and one after it (the reference or the target)
+            if (
+                body[end + 1 : end + 2] != self.newline
+                or tail not in ([], [self.audio_token_id])
+                or content.count(self.audio_token_id) > 1
+            ):
                 raise malformed
             text = [token for token in content if token != self.audio_token_id]
             speech_turns.append(
