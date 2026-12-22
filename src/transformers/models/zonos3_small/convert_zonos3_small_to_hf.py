@@ -20,7 +20,7 @@ import re
 
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 from transformers import (
     AutoTokenizer,
@@ -34,8 +34,7 @@ from transformers.core_model_loading import PermuteForRope
 
 # The weights load as they are, through the `zonos3_small` entry of `conversion_mapping.py`. This script writes the
 # three JSON files the checkpoint repo needs: every key the files already hold keeps its value, keys are only added.
-# It also writes the wave encoder's weights (the checkpoint's `wave_encoder.safetensors`) as one more shard, with the
-# index that lists it.
+# It also adds the wave encoder's weights (the checkpoint's `wave_encoder.safetensors`) to the last shard, and to the index.
 CONFIG_RENAMES = {
     "block_attnres_block_size": "attention_residual_block_size",
     "text_pad_token_id": "audio_token_id",
@@ -51,7 +50,6 @@ UNUSED_CONFIG_FIELDS = {
 
 AUDIO_TOKENIZER_REPO = "Zyphra/ZAC-1"
 
-WAVE_ENCODER_SHARD = "model-wave_encoder.safetensors"
 WAVE_ENCODER_RENAMES = {
     "norm1": "input_layernorm",
     "norm2": "post_attention_layernorm",
@@ -243,19 +241,22 @@ def convert(input_dir: str, output_dir: str, audio_tokenizer_repo: str):
     )
     path = os.path.join(input_dir, config["wave_encoder"])
     state_dict = convert_wave_encoder(path, Zonos3SmallConfig(**config))
-    save_file(state_dict, os.path.join(output_dir, WAVE_ENCODER_SHARD), metadata={"format": "pt"})
     index = read_json(input_dir, "model.safetensors.index.json")
-    index["weight_map"].update(dict.fromkeys(state_dict, WAVE_ENCODER_SHARD))
+    last_shard = max(index["weight_map"].values())
+    index["weight_map"].update(dict.fromkeys(state_dict, last_shard))
+    index["metadata"]["total_size"] += sum(tensor.nbytes for tensor in state_dict.values())
+    state_dict.update(load_file(os.path.join(input_dir, last_shard)))
+    save_file(state_dict, os.path.join(output_dir, last_shard), metadata={"format": "pt"})
     write_json(output_dir, "model.safetensors.index.json", index)
     print(f"Saved to {output_dir}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Write the transformers config files and the wave-encoder shard of a ZONOS3-Small checkpoint."
+        description="Write the transformers config files and the last shard, with the wave encoder, of a ZONOS3-Small checkpoint."
     )
     parser.add_argument("--input_dir", required=True, help="Local snapshot of the checkpoint.")
-    parser.add_argument("--output_dir", required=True, help="Where to write the JSON files and the shard.")
+    parser.add_argument("--output_dir", required=True, help="Where to write the JSON files and the last shard.")
     parser.add_argument(
         "--audio_tokenizer_repo", default=AUDIO_TOKENIZER_REPO, help="ZAC-1 repo (codec and feature extractor)."
     )

@@ -495,6 +495,8 @@ class Zonos3SmallForConditionalGenerationTest(ModelTesterMixin, GenerationTester
             "do_sample": False,
             "return_dict_in_generate": True,
             "output_scores": True,
+            # no end of text, as the common test: the continuation would go on after it
+            "eos_token_id": -1,
             **self._get_modality_bad_words_kwargs(config),
         }
         full = model.generate(**inputs_dict, max_new_tokens=4, **kwargs)
