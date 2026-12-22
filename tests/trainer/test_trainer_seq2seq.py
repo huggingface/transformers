@@ -13,8 +13,6 @@
 # limitations under the License.
 
 
-import tempfile
-
 from transformers import (
     AutoModelForSeq2SeqLM,
     BertConfig,
@@ -250,34 +248,11 @@ class Seq2SeqTrainerOptimizerClsAndKwargsTest(TestCasePlus):
             pad_token_id=0,
         )
         model = T5ForConditionalGeneration(config)
-
-        class TinySeq2SeqDataset(torch.utils.data.Dataset):
-            def __len__(self):
-                return 4
-
-            def __getitem__(self, idx):
-                return {
-                    "input_ids": torch.randint(2, 100, (8,)),
-                    "attention_mask": torch.ones(8, dtype=torch.long),
-                    "labels": torch.randint(2, 100, (8,)),
-                }
-
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            args = Seq2SeqTrainingArguments(
-                output_dir=tmp_dir,
-                per_device_train_batch_size=2,
-                max_steps=1,
-                report_to=[],
-            )
-            trainer = Seq2SeqTrainer(
-                model=model,
-                args=args,
-                train_dataset=TinySeq2SeqDataset(),
-                optimizer_cls_and_kwargs=(torch.optim.SGD, {"lr": 0.01, "momentum": 0.9}),
-            )
-            self.assertEqual(trainer.optimizer_cls_and_kwargs[0], torch.optim.SGD)
-            self.assertEqual(trainer.optimizer_cls_and_kwargs[1]["momentum"], 0.9)
-            trainer.create_optimizer()
-            self.assertIsInstance(trainer.optimizer, torch.optim.SGD)
-            self.assertEqual(trainer.optimizer.param_groups[0]["lr"], 0.01)
-            self.assertEqual(trainer.optimizer.param_groups[0]["momentum"], 0.9)
+        args = Seq2SeqTrainingArguments(self.get_auto_remove_tmp_dir(), report_to=[])
+        trainer = Seq2SeqTrainer(
+            model=model, args=args, optimizer_cls_and_kwargs=(torch.optim.SGD, {"lr": 0.01, "momentum": 0.9})
+        )
+        trainer.create_optimizer()
+        self.assertIsInstance(trainer.optimizer, torch.optim.SGD)
+        self.assertEqual(trainer.optimizer.param_groups[0]["lr"], 0.01)
+        self.assertEqual(trainer.optimizer.param_groups[0]["momentum"], 0.9)
