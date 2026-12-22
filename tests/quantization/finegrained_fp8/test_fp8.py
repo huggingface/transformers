@@ -749,6 +749,7 @@ class FP8ModulesToNotConvertTest(unittest.TestCase):
             )
         self.assertEqual({param.dtype for param in model.parameters()}, {torch.float32})
 
+
 class Fp8DequantizeTest(unittest.TestCase):
     def test_dequantize_partial_block(self):
         # Verify 576 rows with 128-block size (DeepSeek MLA kv_a_proj shape)
