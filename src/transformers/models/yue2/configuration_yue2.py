@@ -14,15 +14,15 @@
 
 from huggingface_hub.dataclasses import strict
 
-from ...configuration_utils import PreTrainedConfig
-from ...modeling_rope_utils import RopeParameters
+from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...utils import auto_docstring
 from ...utils.type_validators import interval, positive_int_field
+from ..auto import AutoConfig
 
 
 @auto_docstring(checkpoint="bezzam/yue2-3b")
 @strict
-class YuE2Config(PreTrainedConfig):
+class YuE2HeadConfig(PreTrainedConfig):
     r"""
     latent_dim (`int`, *optional*, defaults to 64):
         Dimension of the acoustic latents the model generates with flow matching (the latent dimension of the acoustic
@@ -36,20 +36,37 @@ class YuE2Config(PreTrainedConfig):
     timestep_shift (`float`, *optional*, defaults to 1.0):
         Shift of the flow-matching time schedule: a time `t` is mapped to `shift * t / (1 + (shift - 1) * t)`; 1 leaves
         it unchanged.
-    text_vocab_size (`int`, *optional*, defaults to 151643):
-        Number of ordinary text tokens, the ids below the special tokens: the symbolic score (ABC notation) is
-        generated among them.
-    abc_start_token_id (`int`, *optional*, defaults to 151847):
+    """
+
+    model_type = "yue2_head"
+
+    latent_dim: int = positive_int_field(default=64)
+    max_latent_frames: int = positive_int_field(default=24576)
+    frequency_embedding_size: int = positive_int_field(default=256)
+    max_period: float = interval(min=0.0)(default=10000.0)
+    timestep_shift: float = interval(min=0.0)(default=1.0)
+
+
+@auto_docstring(checkpoint="bezzam/yue2-3b")
+@strict
+class YuE2Config(PreTrainedConfig):
+    r"""
+    text_config (`Union[AutoConfig, dict]`, *optional*):
+        The config object or dictionary of the backbone, a mixture-of-transformers decoder (a `Qwen3Config` with the
+        sizes of YuE2-3B by default).
+    head_config (`Union[YuE2HeadConfig, dict]`, *optional*):
+        The config object or dictionary of the flow-matching head, which generates the acoustic latents.
+    music_score_start_token_id (`int`, *optional*, defaults to 151847):
         Token id opening the symbolic score (ABC notation) of the song.
-    abc_end_token_id (`int`, *optional*, defaults to 151848):
+    music_score_end_token_id (`int`, *optional*, defaults to 151848):
         Token id closing the symbolic score; the end of generation of the score.
-    music_start_token_id (`int`, *optional*, defaults to 151851):
+    semantic_start_token_id (`int`, *optional*, defaults to 151851):
         Token id opening the semantic (codec) tokens of the song.
-    music_end_token_id (`int`, *optional*, defaults to 151852):
+    semantic_end_token_id (`int`, *optional*, defaults to 151852):
         Token id closing the semantic tokens; the end of generation of the song.
-    codec_token_offset (`int`, *optional*, defaults to 151853):
-        Id of the first semantic token: semantic code `i` is token `codec_token_offset + i`.
-    codec_vocab_size (`int`, *optional*, defaults to 32768):
+    semantic_token_offset (`int`, *optional*, defaults to 151853):
+        Id of the first semantic token: semantic code `i` is token `semantic_token_offset + i`.
+    semantic_vocab_size (`int`, *optional*, defaults to 32768):
         Number of semantic codes. Each semantic token stands for one acoustic latent frame.
 
     Example:
@@ -69,52 +86,69 @@ class YuE2Config(PreTrainedConfig):
     """
 
     model_type = "yue2"
-    keys_to_ignore_at_inference = ["past_key_values"]
-    default_theta = 1000000.0
+    # the plan of the backbone, with the same entries for the layers of the acoustic latents (`nar_*`)
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.k_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.mlp.gate_proj": "colwise",
+        "layers.*.mlp.up_proj": "colwise",
+        "layers.*.mlp.down_proj": "rowwise",
+        "layers.*.nar_self_attn.q_proj": "colwise",
+        "layers.*.nar_self_attn.k_proj": "colwise",
+        "layers.*.nar_self_attn.v_proj": "colwise",
+        "layers.*.nar_self_attn.q_norm": "replicated_with_grad_allreduce",
+        "layers.*.nar_self_attn.k_norm": "replicated_with_grad_allreduce",
+        "layers.*.nar_self_attn.o_proj": "rowwise",
+        "layers.*.nar_mlp.gate_proj": "colwise",
+        "layers.*.nar_mlp.up_proj": "colwise",
+        "layers.*.nar_mlp.down_proj": "rowwise",
+    }
+    sub_configs_defaults = {
+        "text_config": SubConfigSpec(
+            config_class=AutoConfig,
+            model_type="qwen3",
+            init_kwargs={
+                "vocab_size": 184704,
+                "hidden_size": 2048,
+                "intermediate_size": 6144,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "max_position_embeddings": 24576,
+                "rope_parameters": {"rope_type": "default", "rope_theta": 1000000.0},
+            },
+        ),
+        "head_config": YuE2HeadConfig,
+    }
 
-    vocab_size: int = positive_int_field(default=184704)
-    hidden_size: int = positive_int_field(default=2048)
-    intermediate_size: int = positive_int_field(default=6144)
-    num_hidden_layers: int = positive_int_field(default=28)
-    num_attention_heads: int = positive_int_field(default=16)
-    num_key_value_heads: int | None = 8
-    head_dim: int = positive_int_field(default=128)
-    hidden_act: str = "silu"
-    max_position_embeddings: int = positive_int_field(default=24576)
-    initializer_range: float = interval(min=0.0, max=1.0)(default=0.02)
-    rms_norm_eps: float = interval(min=0.0)(default=1e-6)
-    use_cache: bool = True
-    tie_word_embeddings: bool = False
-    rope_parameters: RopeParameters | dict | None = None
-    attention_bias: bool = False
-    attention_dropout: float | int = 0.0
-    latent_dim: int = positive_int_field(default=64)
-    max_latent_frames: int = positive_int_field(default=24576)
-    frequency_embedding_size: int = positive_int_field(default=256)
-    max_period: float = interval(min=0.0)(default=10000.0)
-    timestep_shift: float = interval(min=0.0)(default=1.0)
-    text_vocab_size: int = positive_int_field(default=151643)
-    abc_start_token_id: int = 151847
-    abc_end_token_id: int = 151848
-    music_start_token_id: int = 151851
-    music_end_token_id: int = 151852
-    codec_token_offset: int = 151853
-    codec_vocab_size: int = positive_int_field(default=32768)
+    text_config: dict | PreTrainedConfig | None = None
+    head_config: dict | PreTrainedConfig | None = None
+    music_score_start_token_id: int = 151847
+    music_score_end_token_id: int = 151848
+    semantic_start_token_id: int = 151851
+    semantic_end_token_id: int = 151852
+    semantic_token_offset: int = 151853
+    semantic_vocab_size: int = positive_int_field(default=32768)
     pad_token_id: int | None = 151643
     bos_token_id: int | None = 151643
     eos_token_id: int | list[int] | None = 151852
 
     def __post_init__(self, **kwargs):
-        if self.num_key_value_heads is None:
-            self.num_key_value_heads = self.num_attention_heads
         super().__post_init__(**kwargs)
+        self.vocab_size = self.text_config.vocab_size
+        self.tie_word_embeddings = self.text_config.tie_word_embeddings
 
     def validate_architecture(self):
-        if self.codec_token_offset + self.codec_vocab_size > self.vocab_size:
+        if self.semantic_token_offset + self.semantic_vocab_size > self.text_config.vocab_size:
             raise ValueError(
-                f"The semantic tokens (`codec_token_offset` {self.codec_token_offset} + `codec_vocab_size` "
-                f"{self.codec_vocab_size}) must fit in the vocabulary (`vocab_size` {self.vocab_size})."
+                f"The semantic tokens (`semantic_token_offset` {self.semantic_token_offset} + `semantic_vocab_size` "
+                f"{self.semantic_vocab_size}) must fit in the vocabulary (`text_config.vocab_size` "
+                f"{self.text_config.vocab_size})."
             )
 
 
-__all__ = ["YuE2Config"]
+__all__ = ["YuE2Config", "YuE2HeadConfig"]

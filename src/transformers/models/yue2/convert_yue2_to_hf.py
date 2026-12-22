@@ -57,20 +57,24 @@ def convert_config(original_config: dict) -> YuE2Config:
     if original_config.get("latent_type", "vae") != "vae":
         raise ValueError("Only the released latent type (`vae`) is supported.")
     return YuE2Config(
-        vocab_size=original_config["vocab_size"],
-        hidden_size=original_config["hidden_size"],
-        intermediate_size=original_config["intermediate_size"],
-        num_hidden_layers=original_config["num_hidden_layers"],
-        num_attention_heads=original_config["num_attention_heads"],
-        num_key_value_heads=original_config["num_key_value_heads"],
-        head_dim=original_config["head_dim"],
-        max_position_embeddings=original_config["max_position_embeddings"],
-        rms_norm_eps=original_config["rms_norm_eps"],
-        tie_word_embeddings=original_config["tie_word_embeddings"],
-        rope_parameters={"rope_type": "default", "rope_theta": float(original_config["rope_theta"])},
-        latent_dim=original_config["latent_dim"],
-        max_latent_frames=original_config["max_latent_frames"],
-        timestep_shift=original_config["timestep_shift"],
+        text_config={
+            "vocab_size": original_config["vocab_size"],
+            "hidden_size": original_config["hidden_size"],
+            "intermediate_size": original_config["intermediate_size"],
+            "num_hidden_layers": original_config["num_hidden_layers"],
+            "num_attention_heads": original_config["num_attention_heads"],
+            "num_key_value_heads": original_config["num_key_value_heads"],
+            "head_dim": original_config["head_dim"],
+            "max_position_embeddings": original_config["max_position_embeddings"],
+            "rms_norm_eps": original_config["rms_norm_eps"],
+            "tie_word_embeddings": original_config["tie_word_embeddings"],
+            "rope_parameters": {"rope_type": "default", "rope_theta": float(original_config["rope_theta"])},
+        },
+        head_config={
+            "latent_dim": original_config["latent_dim"],
+            "max_latent_frames": original_config["max_latent_frames"],
+            "timestep_shift": original_config["timestep_shift"],
+        },
     )
 
 

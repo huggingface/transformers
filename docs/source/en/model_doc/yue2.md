@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2026-09-27 and contributed to Hugging Face Transformers on 2026-10-29.*
+*This model was published in HF papers on 2026-09-27 and contributed to Hugging Face Transformers on 2026-12-22.*
 
 # YuE2
 
@@ -39,11 +39,11 @@ This model was contributed by [Eric Bezzam](https://huggingface.co/bezzam). The 
 ```python
 import soundfile as sf
 import torch
-from transformers import AutoProcessor, YuE2ForConditionalGeneration
+from transformers import AutoModelForTextToWaveform, AutoProcessor
 
 model_id = "bezzam/yue2-3b"
 processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
-model = YuE2ForConditionalGeneration.from_pretrained(model_id, dtype=torch.bfloat16, device_map="auto")
+model = AutoModelForTextToWaveform.from_pretrained(model_id, dtype=torch.bfloat16, device_map="auto")
 
 lyrics = """[verse]
 Golden light on the morning street
@@ -95,6 +95,10 @@ The semantic tokens are sampled with the generation config (`temperature`, `top_
 ## YuE2Config
 
 [[autodoc]] YuE2Config
+
+## YuE2HeadConfig
+
+[[autodoc]] YuE2HeadConfig
 
 ## YuE2Processor
 

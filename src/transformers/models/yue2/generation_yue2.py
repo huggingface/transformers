@@ -44,8 +44,8 @@ class YuE2GenerateOutput(GenerateDecoderOnlyOutput):
 
     Args:
         sequences (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
-            Each prompt followed by its symbolic score (ABC notation, between `abc_start_token_id` and
-            `abc_end_token_id`), and its semantic tokens (between `music_start_token_id` and `music_end_token_id`),
+            Each prompt followed by its symbolic score (ABC notation, between `music_score_start_token_id` and
+            `music_score_end_token_id`), and its semantic tokens (between `semantic_start_token_id` and `semantic_end_token_id`),
             left-padded.
         audio_latents (`torch.FloatTensor` of shape `(batch_size, num_frames, latent_dim)`):
             The acoustic latents of the songs, one frame per semantic token, right-padded with zeros.
@@ -219,7 +219,7 @@ class YuE2GenerationMixin(GenerationMixin):
         prompts = [row[mask.bool()] for row, mask in zip(input_ids, attention_mask)]
 
         # 1. The symbolic score, for the prompts that end on an open score
-        needs_score = [row[-1].item() == config.abc_start_token_id for row in prompts]
+        needs_score = [row[-1].item() == config.music_score_start_token_id for row in prompts]
         if any(needs_score):
             score_config = copy.deepcopy(generation_config)
             score_config.update(**generation_config.abc_generation_config, allow_custom_entries=True)
@@ -228,11 +228,12 @@ class YuE2GenerationMixin(GenerationMixin):
             scores, _ = self._generate_tokens(
                 [prompts[index] for index in indices],
                 score_config,
-                allowed_tokens=(0, config.text_vocab_size),
-                end_token_id=config.abc_end_token_id,
+                # the padding token is the first special token: the ordinary text tokens are the ids below it
+                allowed_tokens=(0, config.pad_token_id),
+                end_token_id=config.music_score_end_token_id,
                 **model_kwargs,
             )
-            closing = input_ids.new_tensor([config.abc_end_token_id, config.music_start_token_id])
+            closing = input_ids.new_tensor([config.music_score_end_token_id, config.semantic_start_token_id])
             for index, score in zip(indices, scores):
                 prompts[index] = torch.cat([prompts[index], score, closing])
 
@@ -266,8 +267,8 @@ class YuE2GenerationMixin(GenerationMixin):
         codecs, ended = self._generate_tokens(
             prompts,
             music_config,
-            allowed_tokens=(config.codec_token_offset, config.codec_token_offset + config.codec_vocab_size),
-            end_token_id=config.music_end_token_id,
+            allowed_tokens=(config.semantic_token_offset, config.semantic_token_offset + config.semantic_vocab_size),
+            end_token_id=config.semantic_end_token_id,
             guidance_scales=guidance_scales,
             negative_prompts=negative_prompts,
             **model_kwargs,
@@ -282,14 +283,14 @@ class YuE2GenerationMixin(GenerationMixin):
         if not generation_config.return_dict_in_generate:
             return latents
 
-        music_end = input_ids.new_tensor([config.music_end_token_id])
+        music_end = input_ids.new_tensor([config.semantic_end_token_id])
         sequences = [
             torch.cat([prompt, codec, music_end] if has_ended else [prompt, codec])
             for prompt, codec, has_ended in zip(prompts, codecs, ended)
         ]
         sequences, _ = self._left_pad(sequences, generation_config.pad_token_id)
         num_frames = torch.tensor([latent.shape[0] for latent in latents])
-        audio_latents = latents[0].new_zeros(len(latents), int(num_frames.max()), config.latent_dim)
+        audio_latents = latents[0].new_zeros(len(latents), int(num_frames.max()), config.head_config.latent_dim)
         for index, latent in enumerate(latents):
             audio_latents[index, : latent.shape[0]] = latent
         audio_latents_mask = (torch.arange(audio_latents.shape[1]) < num_frames[:, None]).long()
@@ -352,8 +353,8 @@ class YuE2GenerationMixin(GenerationMixin):
 
     def _get_score(self, prompt: torch.LongTensor) -> torch.LongTensor | None:
         """The symbolic score ending the prompt, `None` when the prompt has none (generation without a score)."""
-        start = (prompt == self.config.abc_start_token_id).nonzero()[-1, 0]
-        end = (prompt == self.config.abc_end_token_id).nonzero()[-1, 0]
+        start = (prompt == self.config.music_score_start_token_id).nonzero()[-1, 0]
+        end = (prompt == self.config.music_score_end_token_id).nonzero()[-1, 0]
         score = prompt[start + 1 : end]
         return score if len(score) > 0 else None
 
@@ -364,13 +365,13 @@ class YuE2GenerationMixin(GenerationMixin):
         """
         config = self.config
         if score is None:
-            return torch.cat([instruction, instruction.new_tensor([config.music_start_token_id])])
+            return torch.cat([instruction, instruction.new_tensor([config.semantic_start_token_id])])
         return torch.cat(
             [
                 instruction,
-                instruction.new_tensor([config.abc_start_token_id]),
+                instruction.new_tensor([config.music_score_start_token_id]),
                 score,
-                instruction.new_tensor([config.abc_end_token_id, config.music_start_token_id]),
+                instruction.new_tensor([config.music_score_end_token_id, config.semantic_start_token_id]),
             ]
         )
 
@@ -395,8 +396,8 @@ class YuE2GenerationMixin(GenerationMixin):
         """
         config = self.config
         num_frames = len(codec)
-        noise = torch.randn(num_frames, config.latent_dim, dtype=torch.float32)
-        context = config.max_position_embeddings
+        noise = torch.randn(num_frames, config.head_config.latent_dim, dtype=torch.float32)
+        context = config.text_config.max_position_embeddings
         # each chunk holds its prompt, its semantic tokens (and their end), and their latents (and the two frames around)
         chunk_size = min((context - len(prompt) - 3) // 2, context)
         if num_frames == 0 or chunk_size < 1:
@@ -404,17 +405,17 @@ class YuE2GenerationMixin(GenerationMixin):
                 f"No room for the acoustic latents of {num_frames} frames after a prompt of {len(prompt)}."
             )
 
-        music_end = prompt.new_tensor([config.music_end_token_id])
+        music_end = prompt.new_tensor([config.semantic_end_token_id])
         latents = []
         for start in range(0, num_frames, chunk_size):
             end = min(start + chunk_size, num_frames)
             tokens = torch.cat([prompt, codec[start:end], music_end])[None].to(self.device)
-            past_key_values = DynamicCache(config=config)
-            self(input_ids=tokens, past_key_values=past_key_values, use_cache=True, logits_to_keep=1)
-            latents.append(self._solve_flow(noise[start:end], past_key_values, num_flow_steps))
+            cache = DynamicCache(config=config)
+            self(input_ids=tokens, cache=cache, use_cache=True, logits_to_keep=1)
+            latents.append(self._solve_flow(noise[start:end], cache, num_flow_steps))
         return torch.cat(latents)
 
-    def _solve_flow(self, noise: torch.FloatTensor, past_key_values, num_flow_steps: int) -> torch.FloatTensor:
+    def _solve_flow(self, noise: torch.FloatTensor, cache, num_flow_steps: int) -> torch.FloatTensor:
         """
         Integrates the flow-matching ODE from the noise (time 1) to the latents (time 0) with `num_flow_steps` midpoint
         steps, in the model's dtype, as the original.
@@ -424,10 +425,10 @@ class YuE2GenerationMixin(GenerationMixin):
         step_size = 1.0 / num_flow_steps
         for step in range(num_flow_steps):
             time = 1.0 - step * step_size
-            velocity = self.get_audio_latent_velocity(state, self._get_flow_timestep(time, dtype), past_key_values)
+            velocity = self.get_audio_latent_velocity(state, self._get_flow_timestep(time, dtype), cache)
             midpoint = state - velocity * (step_size / 2)
             velocity = self.get_audio_latent_velocity(
-                midpoint, self._get_flow_timestep(time - step_size / 2, dtype), past_key_values
+                midpoint, self._get_flow_timestep(time - step_size / 2, dtype), cache
             )
             state = state - velocity * step_size
         return state[0].float().cpu()
@@ -439,5 +440,5 @@ class YuE2GenerationMixin(GenerationMixin):
         """
         logit = torch.logit(torch.tensor(time, dtype=torch.float64)).clamp(-20, 20).item()
         timestep = torch.sigmoid(torch.tensor([logit], dtype=dtype, device=self.device))
-        shift = self.config.timestep_shift
+        shift = self.config.head_config.timestep_shift
         return shift * timestep / (1 + (shift - 1) * timestep)

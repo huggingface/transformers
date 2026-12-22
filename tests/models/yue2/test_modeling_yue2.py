@@ -19,9 +19,11 @@ from transformers import GenerationConfig, YuE2Config
 from transformers.testing_utils import require_torch, require_torch_accelerator, slow, torch_device
 from transformers.utils import is_torch_available
 
+from ..._helpers import ids_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -73,24 +75,27 @@ class YuE2ModelTester:
 
     def get_config(self):
         return YuE2Config(
-            vocab_size=self.vocab_size,
-            hidden_size=self.hidden_size,
-            intermediate_size=self.intermediate_size,
-            num_hidden_layers=self.num_hidden_layers,
-            num_attention_heads=self.num_attention_heads,
-            num_key_value_heads=self.num_key_value_heads,
-            head_dim=self.head_dim,
-            max_position_embeddings=self.max_position_embeddings,
-            latent_dim=self.latent_dim,
-            max_latent_frames=self.max_position_embeddings,
-            frequency_embedding_size=self.frequency_embedding_size,
-            text_vocab_size=self.text_vocab_size,
-            abc_start_token_id=30,
-            abc_end_token_id=31,
-            music_start_token_id=32,
-            music_end_token_id=33,
-            codec_token_offset=36,
-            codec_vocab_size=8,
+            text_config={
+                "vocab_size": self.vocab_size,
+                "hidden_size": self.hidden_size,
+                "intermediate_size": self.intermediate_size,
+                "num_hidden_layers": self.num_hidden_layers,
+                "num_attention_heads": self.num_attention_heads,
+                "num_key_value_heads": self.num_key_value_heads,
+                "head_dim": self.head_dim,
+                "max_position_embeddings": self.max_position_embeddings,
+            },
+            head_config={
+                "latent_dim": self.latent_dim,
+                "max_latent_frames": self.max_position_embeddings,
+                "frequency_embedding_size": self.frequency_embedding_size,
+            },
+            music_score_start_token_id=30,
+            music_score_end_token_id=31,
+            semantic_start_token_id=32,
+            semantic_end_token_id=33,
+            semantic_token_offset=36,
+            semantic_vocab_size=8,
             pad_token_id=20,
             bos_token_id=20,
             eos_token_id=33,
@@ -124,7 +129,7 @@ class YuE2ModelTester:
 
 
 @require_torch
-class YuE2ModelTest(ModelTesterMixin, unittest.TestCase):
+class YuE2ModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (YuE2Model, YuE2ForConditionalGeneration) if is_torch_available() else ()
     # `generate` produces songs from the prompts of `YuE2Processor` (an open score or the start of the music), not
     # continuations of arbitrary token prompts as the common generation tests expect: see `test_generate*` below
@@ -136,7 +141,7 @@ class YuE2ModelTest(ModelTesterMixin, unittest.TestCase):
 
     def setUp(self):
         self.model_tester = YuE2ModelTester(self)
-        self.config_tester = ConfigTester(self, config_class=YuE2Config, hidden_size=37)
+        self.config_tester = ConfigTester(self, config_class=YuE2Config)
 
     def test_config(self):
         self.config_tester.run_common_tests()
@@ -157,25 +162,23 @@ class YuE2ModelTest(ModelTesterMixin, unittest.TestCase):
         return YuE2ForConditionalGeneration(self.model_tester.get_config()).to(torch_device).eval()
 
     def _prefill(self, model, input_ids, attention_mask=None):
-        past_key_values = DynamicCache(config=model.config)
+        cache = DynamicCache(config=model.config)
         with torch.no_grad():
-            model(input_ids=input_ids, attention_mask=attention_mask, past_key_values=past_key_values, use_cache=True)
-        return past_key_values
+            model(input_ids=input_ids, attention_mask=attention_mask, cache=cache, use_cache=True)
+        return cache
 
     def test_audio_latent_velocity(self):
         model = self._get_model()
         input_ids = ids_tensor([1, 5], self.model_tester.text_vocab_size).to(torch_device)
-        past_key_values = self._prefill(model, input_ids)
+        cache = self._prefill(model, input_ids)
         latents = torch.randn(1, 6, self.model_tester.latent_dim, device=torch_device)
         with torch.no_grad():
-            velocity = model.get_audio_latent_velocity(
-                latents, torch.tensor([0.5], device=torch_device), past_key_values
-            )
+            velocity = model.get_audio_latent_velocity(latents, torch.tensor([0.5], device=torch_device), cache)
         self.assertEqual(velocity.shape, latents.shape)
         # the cache is left as it was, for the next step of the ODE
-        self.assertEqual(past_key_values.get_seq_length(), 5)
+        self.assertEqual(cache.get_seq_length(), 5)
         with torch.no_grad():
-            again = model.get_audio_latent_velocity(latents, torch.tensor([0.5], device=torch_device), past_key_values)
+            again = model.get_audio_latent_velocity(latents, torch.tensor([0.5], device=torch_device), cache)
         torch.testing.assert_close(again, velocity)
 
     def test_audio_latent_velocity_padding(self):
@@ -189,14 +192,14 @@ class YuE2ModelTest(ModelTesterMixin, unittest.TestCase):
 
             padded_ids = torch.cat([torch.full((1, 3), 20, device=torch_device), input_ids], dim=1)
             prefix_mask = torch.cat([torch.zeros(1, 3), torch.ones(1, 5)], dim=1).long().to(torch_device)
-            past_key_values = self._prefill(model, padded_ids, prefix_mask)
+            cache = self._prefill(model, padded_ids, prefix_mask)
             # the mask of the cached prefix and the latents (their two framing positions included)
             attention_mask = torch.cat([prefix_mask, torch.ones(1, 8, dtype=torch.long, device=torch_device)], dim=1)
             velocity = model(
                 audio_latents=latents,
                 timesteps=timesteps,
                 attention_mask=attention_mask,
-                past_key_values=past_key_values,
+                cache=cache,
             ).velocity
         torch.testing.assert_close(velocity, expected, rtol=1e-4, atol=1e-5)
 
@@ -258,26 +261,32 @@ class YuE2ModelTest(ModelTesterMixin, unittest.TestCase):
 
         for row, mask in zip(outputs.sequences, outputs.audio_latents_mask):
             sequence = row[row != config.pad_token_id].tolist()
-            score = sequence[sequence.index(config.abc_start_token_id) + 1 : sequence.index(config.abc_end_token_id)]
-            self.assertTrue(all(token < config.text_vocab_size for token in score))
-            codec = sequence[sequence.index(config.music_start_token_id) + 1 :]
-            codec = [token for token in codec if token != config.music_end_token_id]
-            codec_range = range(config.codec_token_offset, config.codec_token_offset + config.codec_vocab_size)
+            score = sequence[
+                sequence.index(config.music_score_start_token_id) + 1 : sequence.index(config.music_score_end_token_id)
+            ]
+            self.assertTrue(all(token < config.pad_token_id for token in score))
+            codec = sequence[sequence.index(config.semantic_start_token_id) + 1 :]
+            codec = [token for token in codec if token != config.semantic_end_token_id]
+            codec_range = range(
+                config.semantic_token_offset, config.semantic_token_offset + config.semantic_vocab_size
+            )
             self.assertTrue(all(token in codec_range for token in codec))
             # one latent frame per semantic token
             self.assertEqual(int(mask.sum()), len(codec))
         # the first row wrote its score, within the score's length bounds
         sequence = outputs.sequences[0].tolist()
-        score_length = sequence.index(config.abc_end_token_id) - sequence.index(config.abc_start_token_id) - 1
+        score_length = (
+            sequence.index(config.music_score_end_token_id) - sequence.index(config.music_score_start_token_id) - 1
+        )
         self.assertTrue(2 <= score_length <= 4)
-        self.assertEqual(outputs.audio_latents.shape[-1], config.latent_dim)
+        self.assertEqual(outputs.audio_latents.shape[-1], config.head_config.latent_dim)
 
         # without the dict, the latents of each song
         model.generation_config.return_dict_in_generate = False
         with torch.no_grad():
             latents = model.generate(**self._song_inputs())
         self.assertEqual(len(latents), 2)
-        self.assertEqual(latents[0].shape[-1], config.latent_dim)
+        self.assertEqual(latents[0].shape[-1], config.head_config.latent_dim)
 
     def test_generate_replaces_default_processors(self):
         """
@@ -312,7 +321,7 @@ class YuE2ModelTest(ModelTesterMixin, unittest.TestCase):
         timestep = model._get_flow_timestep(1.0, torch.float32)
         # the logit of 1 is clamped to 20, whose sigmoid is 1 in float32
         torch.testing.assert_close(timestep, torch.tensor([1.0], device=torch_device))
-        model.config.timestep_shift = 3.0
+        model.config.head_config.timestep_shift = 3.0
         timestep = model._get_flow_timestep(0.5, torch.float32)
         torch.testing.assert_close(timestep, torch.tensor([3 * 0.5 / (1 + 2 * 0.5)], device=torch_device))
 
@@ -379,9 +388,11 @@ class YuE2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             audio = processor.decode(outputs.audio_latents, outputs.audio_latents_mask)[0]
         sequence = outputs.sequences[0][outputs.sequences[0] != model.config.pad_token_id].tolist()
         score = sequence[
-            sequence.index(model.config.abc_start_token_id) + 1 : sequence.index(model.config.abc_end_token_id)
+            sequence.index(model.config.music_score_start_token_id) + 1 : sequence.index(
+                model.config.music_score_end_token_id
+            )
         ]
-        codec = sequence[sequence.index(model.config.music_start_token_id) + 1 :]
+        codec = sequence[sequence.index(model.config.semantic_start_token_id) + 1 :]
         return score, codec, outputs.audio_latents[0].cpu(), audio
 
     def test_generate(self):
