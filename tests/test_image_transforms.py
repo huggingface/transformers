@@ -624,6 +624,33 @@ class ImageTransformsTester(unittest.TestCase):
         with self.assertRaises(ValueError):
             backend.convert_to_rgb(invalid_tensor)
 
+    @require_torchvision
+    def test_torchvision_backend_preserves_pil_memory_layout(self):
+        backend = TorchvisionBackend()
+        for mode in ("RGB", "L", "LA", "P", "RGBA", "CMYK", "1"):
+            with self.subTest(mode=mode):
+                image = PIL.Image.new(mode, (5, 4))
+                expected = torch.from_numpy(np.array(image))
+                expected = expected.unsqueeze(0) if expected.ndim == 2 else expected.permute(2, 0, 1)
+
+                processed = backend.process_image(image)
+
+                self.assertTrue(torch.equal(processed, expected))
+                self.assertEqual(processed.is_contiguous(), expected.is_contiguous())
+
+    @require_torchvision
+    def test_torchvision_backend_keeps_non_pil_inputs_contiguous(self):
+        backend = TorchvisionBackend()
+        image = np.arange(4 * 5 * 3, dtype=np.uint8).reshape(4, 5, 3)
+
+        numpy_result = backend.process_image(image, input_data_format="channels_last")
+        tensor_input = torch.from_numpy(image).permute(2, 0, 1)
+        tensor_result = backend.process_image(tensor_input, input_data_format="channels_first")
+
+        self.assertTrue(numpy_result.is_contiguous())
+        self.assertTrue(tensor_result.is_contiguous())
+        self.assertTrue(torch.equal(numpy_result, tensor_result))
+
     @parameterized.expand(["RGB", "L", "P"])
     def test_convert_to_rgb_png_transparency(self, mode):
         image = PIL.Image.new(mode, (2, 1))

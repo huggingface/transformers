@@ -148,7 +148,11 @@ class TorchvisionBackend(BaseImageProcessor):
         if do_convert_rgb and image_type != ImageType.PIL:
             image = self.convert_to_rgb(image, input_data_format=ChannelDimension.FIRST)
 
-        image = image.contiguous()
+        # PIL images are converted from HWC to CHW with a permuted view. Keep that
+        # channels-last memory layout so torchvision resize can use its fast path.
+        # NumPy and tensor inputs may have arbitrary strides, so normalize those.
+        if image_type != ImageType.PIL:
+            image = image.contiguous()
         if device is not None:
             image = image.to(device)
         return image
