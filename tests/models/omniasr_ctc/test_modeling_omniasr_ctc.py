@@ -28,9 +28,11 @@ from transformers import (
 )
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import floats_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_datasets_available():
@@ -95,7 +97,7 @@ class OmniASRForCTCModelTester:
 
 
 @require_torch
-class OmniASRForCTCModelTest(ModelTesterMixin, unittest.TestCase):
+class OmniASRForCTCModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (OmniASRCTCModel, OmniASRForCTC) if is_torch_available() else ()
     all_generative_model_classes = ()  # OmniASRForCTC has a custom `generate`
     _is_composite = True

@@ -47,8 +47,7 @@ from ..clip.modeling_clip import CLIPAttention
 from ..deepseek_ocr2.modeling_deepseek_ocr2 import DeepseekOcr2ForConditionalGeneration, DeepseekOcr2Model
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts, DeepseekV4MLP
 from ..gemma.modeling_gemma import GemmaRMSNorm
-from ..gemma3.modeling_gemma3 import Gemma3TextModel, _bidirectional_window_overlay
-from ..kimi_k25.modeling_kimi_k25 import Kimi_K25VisionRotaryEmbedding
+from ..gemma3.modeling_gemma3 import Gemma3TextModel
 from ..laguna.modeling_laguna import (
     LagunaAttention,
     LagunaDecoderLayer,
@@ -62,6 +61,7 @@ from ..minimax_m3_vl.modeling_minimax_m3_vl import (
     MiniMaxM3VLTopKRouter,
     MiniMaxM3VLVisionMLP,
 )
+from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import apply_rotary_pos_emb_vision
 from ..siglip.configuration_siglip import SiglipVisionConfig
 from ..siglip.modeling_siglip import SiglipVisionEmbeddings
@@ -175,7 +175,6 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
     }
     default_theta = 10000.0
     gating = True
-    use_bidirectional_attention = False
     # Same as `MiniMaxM3VLTextConfig.base_model_tp_plan` plus `g_proj` (sharded like q/k/v, since it
     # gates their gathered output). Spelled out in full, not `{**MiniMaxM3VLTextConfig.base_model_tp_plan, ...}`:
     # generated files have no cross-model imports, so that name wouldn't resolve there.
@@ -263,18 +262,22 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
             if num_nextn_predict_layers:
                 self.mtp_layer_types = ["full_attention"] * num_nextn_predict_layers
 
+        # Legacy hub-config aliases for `mlp_layer_types`
+        moe_layers_enum = kwargs.pop("moe_layers_enum", None)
+        moe_layer_freq = kwargs.pop("moe_layer_freq", None)
         if self.mlp_layer_types is None:
-            # `moe_layers_enum` is the legacy hub-config alias for `mlp_layer_types`, read here only
-            # Derived over the padded range so the trailing MTP layers get an `mtp_mlp_layer_types` entry.
-            moe_layers_enum = kwargs.pop("moe_layers_enum", None)
             if moe_layers_enum is not None:
                 items = moe_layers_enum.split(",") if isinstance(moe_layers_enum, str) else moe_layers_enum
                 moe_set = {int(i) for i in items if str(i).strip()}
+                mlp_layer_types = ["sparse" if i in moe_set else "dense" for i in range(padded)]
+            elif moe_layer_freq is not None:
+                mlp_layer_types = ["sparse" if f else "dense" for f in moe_layer_freq]
             else:
                 moe_set = set(range(3, n))
-            mlp_layer_types = ["sparse" if i in moe_set else "dense" for i in range(padded)]
+                mlp_layer_types = ["sparse" if i in moe_set else "dense" for i in range(padded)]
+
             self.mlp_layer_types = mlp_layer_types[:n]
-            if num_nextn_predict_layers:
+            if num_nextn_predict_layers and len(mlp_layer_types) == padded:
                 self.mtp_mlp_layer_types = mlp_layer_types[n:padded]
 
         if self.num_sliding_attention_heads is None:
@@ -302,13 +305,16 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
             self.query_pre_attn_scalar = self.head_dim
 
         # `rope_theta`/`partial_rotary_factors` are per-layer (or `rope_theta` a single scalar shared
-        # by all layers). Pop before `super().__post_init__()`: its RoPE handling only supports one
+        # by all layers). Pop before `PreTrainedConfig.__post_init__()`: its RoPE handling only supports one
         # global scalar and would corrupt `self.rope_parameters` with a list.
         rope_theta = kwargs.pop("rope_theta", self.default_theta)
         partial_rotary_factors = kwargs.pop("partial_rotary_factors", None)
         rope_scaling = kwargs.pop("rope_scaling", None)
 
-        super().__post_init__(**kwargs)
+        PreTrainedConfig.__post_init__(self, **kwargs)
+
+        # Checkpoint declares "swigluoai", but the gate is computed inline, so normalize it to silu.
+        self.hidden_act = "silu"
 
         # `DSV4Config` pattern: if `rope_parameters` is already resolved per type (reload), keep
         # only those sub-dicts. Otherwise build fresh, taking each type's value from any one of its layers (they all agree).
@@ -600,7 +606,7 @@ class Step3p7ImageProcessor(TorchvisionBackend):
 #  Vision encoder
 
 
-class Step3p7VisionRotaryEmbedding(Kimi_K25VisionRotaryEmbedding):
+class Step3p7VisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
     def recomposition_frequencies(self, freq):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
@@ -1014,16 +1020,11 @@ class Step3p7TextModel(Gemma3TextModel):
                 "cache": cache,
                 "position_ids": position_ids,
             }
-            sliding_mask_kwargs = mask_kwargs.copy()
-
-            if self.config.use_bidirectional_attention:
-                mask_kwargs["or_mask_function"] = lambda *args: torch.tensor(True, dtype=torch.bool)
-                sliding_mask_kwargs["or_mask_function"] = _bidirectional_window_overlay(self.config.sliding_window)
 
             # Create the masks
             causal_mask_mapping = {
                 "full_attention": create_causal_mask(**mask_kwargs),
-                "sliding_attention": create_sliding_window_causal_mask(**sliding_mask_kwargs),
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
             }
 
         # embed positions

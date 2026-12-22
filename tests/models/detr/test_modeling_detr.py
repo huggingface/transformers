@@ -24,15 +24,16 @@ from parameterized import parameterized
 from transformers import DetrConfig, ResNetConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import Expectations, require_timm, require_torch, require_vision, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
     _test_eager_matches_sdpa_inference,
-    floats_tensor,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -167,7 +168,7 @@ class DetrModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = DetrModelTester
 
     all_model_classes = (
@@ -422,6 +423,25 @@ class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
 
             self.assertIsNotNone(outputs.auxiliary_outputs)
             self.assertEqual(len(outputs.auxiliary_outputs), self.model_tester.num_hidden_layers - 1)
+
+    def test_encoder_inputs_embeds_without_dropout(self):
+        """Regression test for checking that no initial dropout is applied to the encoder inputs.
+
+        https://github.com/huggingface/transformers/pull/52114
+        """
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config.dropout = 0.5
+
+        model = DetrModel(config)
+        model.to(torch_device)
+        model.train()
+
+        inputs_embeds = floats_tensor(
+            [self.model_tester.batch_size, self.model_tester.encoder_seq_length, self.model_tester.hidden_size]
+        )
+        outputs = model.encoder(inputs_embeds=inputs_embeds, output_hidden_states=True)
+
+        torch.testing.assert_close(outputs.hidden_states[0], inputs_embeds, rtol=0, atol=0)
 
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()

@@ -34,6 +34,7 @@ from zipfile import is_zipfile
 
 import torch
 from huggingface_hub import is_offline_mode, split_torch_state_dict_into_shards
+from huggingface_hub.utils import httpx
 from packaging import version
 from safetensors import safe_open
 from safetensors.torch import load as _safe_load_bytes
@@ -61,6 +62,7 @@ from .distributed.sharding_utils import _dtensor_from_local_like, _tied_params_a
 from .distributed.tensor_parallel import verify_tp_plan
 from .distributed.utils import is_local_dist_rank_0
 from .dynamic_module_utils import custom_object_save
+from .fusion_mapping import get_fusion_patch_mapping
 from .generation import CompileConfig, GenerationConfig
 from .integrations import PeftAdapterMixin, deepspeed_config, hub_kernels, is_deepspeed_zero3_enabled, is_fsdp_enabled
 from .integrations.accelerate import (
@@ -86,6 +88,7 @@ from .modeling_flash_attention_utils import (
     FLASH_ATTENTION_COMPATIBILITY_MATRIX,
     FLASH_ATTN_KERNEL_DEVICES,
     FLASH_ATTN_KERNEL_FALLBACK,
+    find_head_dims_unsupported_by_flash,
     lazy_import_flash_attention,
 )
 from .modeling_rope_utils import ROPE_INIT_FUNCTIONS
@@ -517,7 +520,8 @@ def _load_parameter_into_model(model: "PreTrainedModel", param_name: str, tensor
     """Cast a single parameter or buffer `param_name` into the `model`, with value `tensor`."""
     parent, param_type = get_module_from_name(model, param_name)
     if param_type in parent._parameters and not isinstance(tensor, nn.Parameter):
-        tensor = nn.Parameter(tensor, requires_grad=tensor.is_floating_point())
+        requires_grad = parent._parameters[param_type].requires_grad and tensor.is_floating_point()
+        tensor = nn.Parameter(tensor, requires_grad=requires_grad)
     # We need to use setattr here, as we set non-persistent buffers as well with this function (`load_state_dict`
     # does not allow to do it)
     setattr(parent, param_type, tensor)
@@ -1836,6 +1840,17 @@ class PreTrainedModel(
             if is_flash_attention_requested(requested_attention_implementation=applicable_attn_implementation):
                 lazy_import_flash_attention(applicable_attn_implementation)
 
+        # Flash kernels error out on head dims they do not take: warn at load rather than fail at the first forward.
+        # Each submodel (text model, vision tower, ...) runs this check on its own config
+        if is_flash_attention_requested(requested_attention_implementation=applicable_attn_implementation):
+            unsupported_head_dims = find_head_dims_unsupported_by_flash(applicable_attn_implementation, self.config)
+            if unsupported_head_dims:
+                logger.warning_once(
+                    f"{applicable_attn_implementation} does not take the (query, value) head dims "
+                    f"{sorted(unsupported_head_dims)} of {self.__class__.__name__} on this hardware, so its forward "
+                    'may fail. In that case, load the model with `attn_implementation="sdpa"`.'
+                )
+
         return applicable_attn_implementation
 
     def _check_and_adjust_experts_implementation(self, experts_implementation: str | None) -> str:
@@ -1890,7 +1905,7 @@ class PreTrainedModel(
         return applicable_attention
 
     def get_correct_experts_implementation(self, requested_experts: str | None) -> str:
-        applicable_experts = "grouped_mm" if requested_experts is None else requested_experts
+        applicable_experts = "auto" if requested_experts is None else requested_experts
         base_experts_fns = ["eager"] + list(set(ALL_EXPERTS_FUNCTIONS.keys()) | set(ALL_FP8_EXPERTS_FUNCTIONS.keys()))
         valid_experts_str_list = [f'`experts_implementation="{fn}"`' for fn in base_experts_fns]
         valid_experts_str_list[-1] = "and " + valid_experts_str_list[-1]
@@ -1903,7 +1918,8 @@ class PreTrainedModel(
             raise ValueError(message)
 
         # Perform relevant checks
-        if applicable_experts == "grouped_mm":
+        # `auto` picks between `grouped_mm` and `batched_mm`
+        if applicable_experts in ("grouped_mm", "auto"):
             try:
                 self._grouped_mm_can_dispatch()
             except (ValueError, ImportError) as e:
@@ -2043,7 +2059,9 @@ class PreTrainedModel(
                         id(submodule.config), (None, None, requested_implementation)
                     )
                     # Check the module can use correctly, otherwise we raise an error if requested attention can't be set for submodule
-                    sub_implementation = submodule.get_correct_attn_implementation(sub_implementation)
+                    sub_implementation = submodule._check_and_adjust_attn_implementation(
+                        sub_implementation, is_init_check=False, allow_all_kernels=allow_all_kernels
+                    )
                     submodule.config._attn_implementation_internal = sub_implementation
 
                 # Still add it as "changed" even if it was skipped, as we would otherwise try to set it in the dark afterwards
@@ -2150,8 +2168,12 @@ class PreTrainedModel(
         """
 
         def make_inputs_require_grads(module, input, output):
-            output.requires_grad_(True)
+            if torch.is_grad_enabled() and not output.requires_grad:
+                output.requires_grad_(True)
 
+        # remove existing hooks before registering new ones to prevent redundant
+        # execution and incomplete cleanup when enable is called multiple times.
+        self.disable_input_require_grads()
         hooks = []
         seen_modules = set()
         found_embeddings = False
@@ -3278,7 +3300,7 @@ class PreTrainedModel(
                 )
                 self.apply(partial(self._set_gradient_checkpointing, value=False))
 
-        if getattr(self, "_hf_peft_config_loaded", False):
+        if self.main_input_name == "input_ids" or getattr(self, "_hf_peft_config_loaded", False):
             self.disable_input_require_grads()
 
     def gradient_checkpointing_disable(self):
@@ -3809,10 +3831,17 @@ class PreTrainedModel(
 
     @classmethod
     def get_init_context(
-        cls, dtype: torch.dtype, is_quantized: bool, _is_ds_init_called: bool, allow_all_kernels: bool | None
+        cls,
+        dtype: torch.dtype,
+        is_quantized: bool,
+        _is_ds_init_called: bool,
+        allow_all_kernels: bool | None,
+        config: PreTrainedConfig | None = None,
     ):
         # Need to instantiate with correct dtype
         init_contexts = [local_torch_dtype(dtype, cls.__name__), init.no_tie_weights(), apply_patches()]
+        if fusion_config := getattr(config, "fusion_config", None):
+            init_contexts.append(apply_patches(get_fusion_patch_mapping(cls, config, fusion_config)))
         # Needed as we cannot forward the `allow_all_kernels` arg in the model's __init__
         if allow_all_kernels:
             init_contexts.append(allow_all_hub_kernels())
@@ -3862,6 +3891,7 @@ class PreTrainedModel(
         kernel_config: KernelConfig | None = None,
         mode: "Mode | None" = None,
         device_map: dict | None = None,
+        local_files_only: bool | None = None,
     ):
         """
         Set whether or not to use the `kernels` library to kernelize some layers of the model.
@@ -3869,13 +3899,19 @@ class PreTrainedModel(
             use_kernels (`bool`):
                 Whether or not to use the `kernels` library to kernelize some layers of the model.
             kernel_config (`KernelConfig`, *optional*):
-                The kernel configuration to use to kernelize the model. If `None`, the default kernel mapping will be used.
+                The kernel configuration to use. If omitted, reuse the model's configuration or the default mapping.
             mode (`Mode`, *optional*):
                 The mode that should be applied during `kernelize`. Optional, defaults to either training or inference mode
                 based on the internal `training` flag.
             device_map (`dict`, *optional*):
-                The resolved device map used to infer and cache the execution device when parameters are offloaded.
+                The resolved device map used to infer the execution device during model loading.
+            local_files_only (`bool`, *optional*):
+                Whether to fall back to PyTorch if the kernels can't be loaded. If omitted, reuse the last value
+                passed to `from_pretrained` or `set_use_kernels`, which defaults to `False`.
         """
+        if local_files_only is not None:
+            self._kernels_local_files_only = local_files_only
+
         if use_kernels:
             if not is_kernels_available():
                 raise ValueError(
@@ -3895,20 +3931,28 @@ class PreTrainedModel(
                         f"Expected `kernel_config` to be of type `KernelConfig` but got {type(kernel_config)}"
                     )
 
-                # Since kernel_config is a correct value, set it as an attribute of the model so it can be used.
-                self.kernel_config = kernel_config
-
-                # This will make sure the mapping is valid, and the layers are registered in the model
-                kernel_config.sanitize_kernel_mapping(self)
-
-                # This will create a compatible mapping for the model with the kernels library
-                kernel_config.create_compatible_mapping(self)
+                self.kernel_config = kernel_config.sanitize_kernel_mapping(self)
 
             # Save the mode it was kernelized with to allow rekernalization under special circumstances
             self._kernels_mode = (
                 self.kernels_mode or (Mode.INFERENCE if not self.training else Mode.TRAINING) if mode is None else mode
             )
-            kernelize(self, device_map=device_map)
+            try:
+                kernelize(self, device_map=device_map)
+            # Before ValueError: some Hub errors, like BadRequestError, are also ValueErrors
+            except httpx.HTTPError as e:
+                logger.warning_once(
+                    f"Hub error while loading the hub kernels, falling back to the reference PyTorch implementation: {e}"
+                )
+                self.reset_kernels()
+            except ValueError as e:
+                if not (getattr(self, "_kernels_local_files_only", False) or is_offline_mode()):
+                    raise e
+                logger.warning_once(
+                    f"Failed to load the hub kernels in offline mode, falling back to the reference PyTorch "
+                    f"implementation: {e}"
+                )
+                self.reset_kernels()
         else:
             # Reset kernelization
             self.use_kernels = False
@@ -4402,13 +4446,6 @@ class PreTrainedModel(
         if fusion_config is not None:
             config.fusion_config = copy.deepcopy(fusion_config)
 
-        # Register fusion patches
-        fusion_config = getattr(config, "fusion_config", None)
-        if fusion_config is not None:
-            from .fusion_mapping import register_fusion_patches
-
-            register_fusion_patches(cls, config, fusion_config)
-
         if not _kernels_enabled():  # Default is enabled
             if use_kernels is True:
                 logger.warning_once(
@@ -4426,9 +4463,9 @@ class PreTrainedModel(
             # For remote kernels, we need to apply the context manager
             allow_all_kernels_context = [allow_all_hub_kernels()] if allow_all_kernels else []
             with ContextManagers(allow_all_kernels_context):
-                register_kernel_replacements_and_fusions(cls, config, kernel_config)
+                kernel_config = register_kernel_replacements_and_fusions(cls, config, kernel_config, device_map)
 
-        model_init_context = cls.get_init_context(dtype, is_quantized, _is_ds_init_called, allow_all_kernels)
+        model_init_context = cls.get_init_context(dtype, is_quantized, _is_ds_init_called, allow_all_kernels, config)
 
         config = copy.deepcopy(config)  # We do not want to modify the config inplace in from_pretrained.
         with ContextManagers(model_init_context):
@@ -4441,7 +4478,6 @@ class PreTrainedModel(
                     dtype=dtype,
                     device_map=device_map,
                     checkpoint_files=checkpoint_files,
-                    use_kernels=use_kernels,
                 )
 
         if gguf_file:
@@ -4490,7 +4526,7 @@ class PreTrainedModel(
             )
             loading_info = cls._finalize_model_loading(model, load_config, loading_info)
         model.eval()  # Set model in evaluation mode to deactivate Dropout modules by default
-        model.set_use_kernels(use_kernels, kernel_config, kernels_mode, device_map)
+        model.set_use_kernels(use_kernels, kernel_config, kernels_mode, device_map, local_files_only)
 
         # If it is a model with generation capabilities, attempt to load generation files (generation config,
         # custom generate function)
@@ -4574,7 +4610,7 @@ class PreTrainedModel(
         if is_deepspeed_zero3_enabled() and not is_quantized:
             if state_dict is None:
                 # Only rank 0 copies checkpoint values into the model, the other ranks only need the keys and shapes
-                map_location = "cpu" if torch.distributed.get_rank() == 0 else "meta"
+                map_location = "cpu" if torch.distributed.get_rank() == 0 else "meta"  # ty: ignore
                 merged_state_dict = {}
                 for ckpt_file in checkpoint_files:
                     merged_state_dict.update(
@@ -4628,7 +4664,11 @@ class PreTrainedModel(
             elif checkpoint_files is not None:
                 merged_state_dict = {}
                 for ckpt_file in checkpoint_files:
-                    merged_state_dict.update(load_state_dict(ckpt_file, disable_mmap=load_config.disable_mmap))
+                    merged_state_dict.update(
+                        load_state_dict(
+                            ckpt_file, weights_only=load_config.weights_only, disable_mmap=load_config.disable_mmap
+                        )
+                    )
             else:
                 raise ValueError("Neither a state dict nor checkpoint files were found.")
 
@@ -4873,12 +4913,8 @@ class PreTrainedModel(
 
     def _default_compile_config(self) -> CompileConfig:
         """Build the default `CompileConfig` for `get_compiled_call`.
-
-        Inductor + `reduce-overhead` (the `CompileConfig` defaults) target CUDA.
-        torch_tpu registers its own TorchDynamo backend named `"tpu"`; route
-        `device.type == "tpu"` through it with static shapes to match the
-        common StaticCache + fixed-prefill usage. Neuron registers a `"neuron"`
-        backend and is handled the same way."""
+        For TPU and Neuron devices, the specific torch build registers its own TorchDynamo backend named "tpu"/"neuron" instead of
+        "inductor"."""
         if self.device.type in ("tpu", "neuron"):
             return CompileConfig(backend=self.device.type, dynamic=False, mode="default")
         return CompileConfig()
@@ -4889,8 +4925,6 @@ class PreTrainedModel(
         want to use compiled version to avoid recomputing the graph with new shapes) and iterative decoding
         (where we want the speed-ups of compiled version with static shapes)."""
         # Only reset it if not present or different from previous config
-        if "llama4" in self.config.model_type:  # TODO try to enable for FULL COMPILE HYBRID CACHE SUPPORT
-            return self.__call__
         compile_config = compile_config or self._default_compile_config()
         default_config = getattr(self.generation_config, "compile_config", None) or self._default_compile_config()
         if (
