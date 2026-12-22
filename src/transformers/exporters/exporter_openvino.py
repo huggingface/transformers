@@ -82,6 +82,7 @@ if is_torch_available():
     from torch.export.decomp_utils import CustomDecompTable
 
     from ..integrations.moe import _default_apply_gate
+    from ..integrations.sdpa_attention import repeat_kv
     from ..modeling_utils import PreTrainedModel
 
 
@@ -1555,8 +1556,21 @@ def _patch_interpolate(original):
 
 @register_patch("openvino", "torch.nn.functional.scaled_dot_product_attention")
 def _patch_sdpa(original):
-    """Clamp the additive mask so fully-masked rows stay finite: such a row then gets the uniform
+    """Pre-expand K/V to Q's head count before calling SDPA.
+
+    Also clamps the additive mask so fully-masked rows stay finite: such a row then gets the uniform
     average the mask describes, as transformers' eager attention gives it with a dtype-minimum mask.
+
+        OV's ``opset13::ScaledDotProductAttention`` op rejects GQA shapes (e.g. Q=[B,4,T,D],
+        K/V=[B,2,T,D]) with ``Key input shape not compatible with other inputs``. Repeating K/V with
+        ``repeat_kv`` (unsqueeze, expand, reshape) keeps the math identical and gives OV matching
+        shapes, in the form OV's CPU plugin fuses with a stateful KV cache: a ``repeat_interleave``
+        (a ``Gather``) between the cache and the attention leaves every attention decomposed.
+        After that expand, ``enable_gqa`` is cleared so native 2026.5 conversion keeps rank-4 SDPA.
+        Keep this expand through OpenVINO 2026.5: native ``enable_gqa`` lowering is rank-5 and CPU
+        decode does not fuse it with a stateful KV cache
+        (https://github.com/openvinotoolkit/openvino/issues/39385). OpenVINO 2027.0 repeats K/V
+        itself (https://github.com/openvinotoolkit/openvino/pull/39415); drop the expand then.
     """
 
     def patch(query, key, value, attn_mask=None, *args, **kwargs):
@@ -1574,6 +1588,19 @@ def _patch_sdpa(original):
                 )
             else:
                 attn_mask = attn_mask.clamp_min(masked_value)
+        # OpenVINO 2026.5 still needs this expand. Drop it once 2027.0 is the minimum supported release.
+        q_heads, k_heads = query.shape[-3], key.shape[-3]
+        if q_heads != k_heads and q_heads % k_heads == 0:
+            reps = q_heads // k_heads
+            key = repeat_kv(key, reps)
+            value = repeat_kv(value, reps)
+        # Native 2026.5 lowering still treats leftover `enable_gqa` as grouped-query attention after
+        # K/V already match Q, which leaves decode attention unfused with the stateful cache.
+        # Drop this clear together with the expand above on OpenVINO 2027.0.
+        if query.shape[-3] == key.shape[-3]:
+            if len(args) >= 4:
+                args = (*args[:3], False, *args[4:])
+            kwargs.pop("enable_gqa", None)
         # OV's SDPA op takes no `scale` from the traced graph (the aten node's scalar `scale` isn't
         # surfaced as a frontend input), so it always applies its own default ``head_dim**-0.5``. Models
         # with a non-default scale (T5-family fold ``1/sqrt(d)`` into init and pass ``scale=1.0``) would be
@@ -2325,66 +2352,17 @@ def _convert_bmm(context):
     return [identity.output(0)]
 
 
-def _enable_gqa(context):
-    """Return whether the SDPA node has `enable_gqa=True`. `torch.export` stores it as a keyword."""
-    if not context.has_attribute("enable_gqa"):
-        return False
-    flag = context.get_input("enable_gqa")
-    return flag.get_node().get_type_name() == "Constant" and bool(flag.get_node().get_data())
-
-
-def _repeat_kv_heads(kv, query):
-    """Repeat `kv` heads to the query head count with `Unsqueeze -> Broadcast -> Reshape`.
-
-    Rank-4 SDPA batch dims must be broadcast-compatible: Q/K/V heads must match, unless the
-    KV head count is 1. Head counts come from `ShapeOf`: a static export can still leave the
-    head axis dynamic in the PartialShape. This is the same layout as `repeat_kv`, and the
-    form the CPU plugin fuses with a stateful KV cache.
-    """
-    shape = ov_ops.shape_of(kv, output_type="i64")
-    query_shape = ov_ops.shape_of(query, output_type="i64")
-    axis0 = ov_ops.constant([0])
-    step = ov_ops.constant([1])
-    rank = ov_ops.shape_of(shape, output_type="i64")
-    query_rank = ov_ops.shape_of(query_shape, output_type="i64")
-    kv_heads = ov_ops.slice(
-        shape, ov_ops.add(rank, ov_ops.constant([-3])), ov_ops.add(rank, ov_ops.constant([-2])), step, axis0
-    )
-    query_heads = ov_ops.slice(
-        query_shape,
-        ov_ops.add(query_rank, ov_ops.constant([-3])),
-        ov_ops.add(query_rank, ov_ops.constant([-2])),
-        step,
-        axis0,
-    )
-    repeats = ov_ops.divide(query_heads, kv_heads)
-    prefix = ov_ops.slice(shape, ov_ops.constant([0]), ov_ops.add(rank, ov_ops.constant([-2])), step, axis0)
-    suffix = ov_ops.slice(shape, ov_ops.add(rank, ov_ops.constant([-2])), rank, step, axis0)
-    # OpenVINO Unsqueeze axes are relative to the output rank: -3 maps [B, Hk, S, D] to [B, Hk, 1, S, D].
-    unsqueezed = ov_ops.unsqueeze(kv, ov_ops.constant(-3))
-    target = ov_ops.concat([prefix, repeats, suffix], axis=0)
-    broadcasted = ov_ops.broadcast(unsqueezed, target, broadcast_spec="BIDIRECTIONAL")
-    batch = ov_ops.slice(shape, ov_ops.constant([0]), ov_ops.add(rank, ov_ops.constant([-3])), step, axis0)
-    return ov_ops.reshape(broadcasted, ov_ops.concat([batch, query_heads, suffix], axis=0), special_zero=False)
-
-
 def _convert_sdpa(context):
     """Convert ``aten.scaled_dot_product_attention`` — wrapping OV's op with a mask-dtype fix.
 
-    OV's ``opset13::ScaledDotProductAttention`` rejects int-typed masks. Under CUDA export
-    ``aten.expand`` promotes bool masks to ``i64`` during OV translation, so we insert a
-    ``Convert(→ boolean)`` on the mask input before instantiating the op.
-
-    OV SDPA has no `enable_gqa`. Rank-4 batch dims must be broadcast-compatible, so
-    `enable_gqa=True` with fewer KV heads expands K/V with `_repeat_kv_heads`.
+    Registered before OpenVINO 2026.5. OV's ``opset13::ScaledDotProductAttention`` rejects int-typed
+    masks. Under CUDA export ``aten.expand`` promotes bool masks to ``i64`` during OV translation, so
+    we insert a ``Convert(→ boolean)`` on the mask input before instantiating the op.
 
     The aten node's scalar ``scale`` is not surfaced as a frontend input here, so OV always applies its
     own ``head_dim**-0.5`` default; a non-default scale is instead folded into the query up in
-    ``_patch_sdpa``."""
+    ``_patch_sdpa``. Q/K/V pass through unchanged."""
     q, k, v = context.get_input(0), context.get_input(1), context.get_input(2)
-    if _enable_gqa(context):
-        k = _repeat_kv_heads(k, q)
-        v = _repeat_kv_heads(v, q)
     # A ``None`` FX arg reaches the extension as an unconverted ``PtFrameworkNode``.
     mask = None
     if context.get_input_size() > 3:
@@ -2509,7 +2487,6 @@ if is_openvino_available():
             ConversionExtension("aten._conj.default", _convert_conj),
             ConversionExtension("aten._to_copy.default", _convert_to_copy),
             ConversionExtension("aten.layer_norm.default", _convert_layer_norm),
-            ConversionExtension("aten.scaled_dot_product_attention.default", _convert_sdpa),
             ConversionExtension("aten.bitwise_not.default", _convert_bitwise_not),
             # SymInt builtins — see comment block above.
             ConversionExtension("<built-in function add>", _convert_sym_binop(ov_ops.add)),
@@ -2528,3 +2505,9 @@ if is_openvino_available():
             ConversionExtension(str(torch.sym_float), _convert_sym_unop(lambda x: ov_ops.convert(x, "f32"))),
         ]
     )
+    # OpenVINO 2026.5 lowers SDPA masks natively. Earlier releases still need the mask-dtype converter.
+    # `_convert_sdpa` can be deleted once 2026.5 is the minimum supported OpenVINO release.
+    if not is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        _OV_CONVERSION_EXTENSIONS.append(
+            ConversionExtension("aten.scaled_dot_product_attention.default", _convert_sdpa)
+        )
