@@ -1083,7 +1083,7 @@ class Step3p7Model(DeepseekOcr2Model):
             self.multi_modal_projector(
                 self.vision_model(pixel_values_local, **{**kwargs, "output_hidden_states": False}).last_hidden_state
             )
-            if pixel_values_local is not None
+            if pixel_values_local is not None and pixel_values_local.shape[0] > 0
             else None
         )
 
