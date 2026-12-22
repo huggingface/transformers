@@ -39,8 +39,6 @@ if is_tokenizers_available():
     from transformers import TokenizersBackend
 
 if is_vision_available():
-    from PIL import Image
-
     if is_torchvision_available():
         from transformers import (
             HunYuanVLImageProcessor,
@@ -97,13 +95,14 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             )
         }
 
-    def prepare_text_inputs(self, batch_size=None, modalities=None):
+    def prepare_text_inputs(self, batch_size=None, modalities=None, num_mm_per_sample=1):
         modalities = [modalities] if isinstance(modalities, str) else modalities or []
         placeholders = "".join(
             f"<{modality}_start><{modality}><{modality}_end>"
             for modality in [name.rstrip("s") for name in modalities]
             if modality in ("image", "video")
         )
+        placeholders *= num_mm_per_sample
         if batch_size is None:
             return f"lower newer {placeholders}"
         if batch_size < 1:
@@ -113,15 +112,8 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             for i in range(batch_size)
         ]
 
-    def prepare_images_inputs(self, batch_size=None, nested=False):
-        images = [Image.new("RGB", (64, 32), color=(10 + i, 20, 30)) for i in range(batch_size or 1)]
-        if batch_size is None:
-            return images[0]
-        return [[image] for image in images] if nested else images
-
-    def prepare_videos_inputs(self, batch_size=None):
-        videos = [np.full((3, 32, 64, 3), 10 + i, dtype=np.uint8) for i in range(batch_size or 1)]
-        return videos[0] if batch_size is None else videos
+    def prepare_images_inputs(self, *args, size: dict[str, int] | None = None, **kwargs):
+        return super().prepare_images_inputs(*args, **kwargs, size=size or {"height": 32, "width": 64})
 
     @parameterized.expand([("image",), ("video",), ("mixed",)])
     def test_visual_token_counts_and_batch(self, modality):
@@ -143,12 +135,31 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             expected = [int(t * (h // merge_size) * (w // merge_size + 1)) for t, h, w in grids]
             self.assertEqual((output.input_ids == token_id).sum(-1).tolist(), expected)
             self.assertEqual((output.mm_token_type_ids == (1 if name == "image" else 2)).sum(-1).tolist(), expected)
+            count = 2 + (output.video_grid_thw[:, 0].sum().item() if name == "image" and modality == "mixed" else 0)
             self.assertEqual(
-                (output.input_ids == getattr(processor.tokenizer, f"{name}_start_token_id")).sum().item(), 2
+                (output.input_ids == getattr(processor.tokenizer, f"{name}_start_token_id")).sum().item(), count
             )
             self.assertEqual(
-                (output.input_ids == getattr(processor.tokenizer, f"{name}_end_token_id")).sum().item(), 2
+                (output.input_ids == getattr(processor.tokenizer, f"{name}_end_token_id")).sum().item(), count
             )
+
+    @parameterized.expand([(1, [0, 1, 3]), (2, [0.5, 3]), (3, [1.5]), (2, []), (2, [0, 1], [])])
+    def test_video_frame_prompts(self, patch_size, expected_times, indices=(0, 4, 12)):
+        metadata = {"total_num_frames": 13, "frames_indices": list(indices), "fps": 4} if indices else None
+        frame = "<image_start>" + "<video>" * 3 + "<image_end>"
+        expected = "".join(f"<{t:.1f} seconds>{frame}" for t in expected_times) if expected_times else frame * 2
+        for kwargs in ({"return_metadata": False}, {"videos_kwargs": {"return_metadata": False}}):
+            output = self.get_processor()(
+                text="<video>",
+                videos=np.zeros((3, 32, 64, 3), dtype=np.uint8),
+                video_metadata=metadata,
+                temporal_patch_size=patch_size,
+                add_timestamps=bool(expected_times),
+                return_text_replacement_offsets=True,
+                **kwargs,
+            )
+            self.assertNotIn("video_metadata", output)
+            self.assertEqual(output.text_replacement_offsets[0][0]["replacement"], expected)
 
     @parameterized.expand(
         [

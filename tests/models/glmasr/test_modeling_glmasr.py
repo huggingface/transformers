@@ -31,6 +31,7 @@ from transformers.testing_utils import (
 
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -67,7 +68,7 @@ class GlmAsrModelTester(ALMModelTester):
 
 
 @require_torch
-class GlmAsrForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class GlmAsrForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `GlmAsrForConditionalGeneration`.
     """

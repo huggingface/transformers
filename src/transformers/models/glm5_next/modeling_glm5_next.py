@@ -374,7 +374,7 @@ class Glm5NextTextRMSNormGated(nn.Module):
         self.variance_epsilon = eps
         self.activation = "sigmoid"
 
-    def forward(self, hidden_states, gate=None) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
 
         # Strict FP32 norm (do not downcast on the weights)
@@ -1972,17 +1972,18 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
         """
+        device = inputs_embeds.device if inputs_embeds is not None else input_ids.device
         if input_ids is None:
             special_mm_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.image_token_id, dtype=torch.long, device=device)
             )
             special_mm_mask = special_mm_mask.all(-1)
             video_start_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_start_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.video_start_token_id, dtype=torch.long, device=device)
             )
             video_start_mask = video_start_mask.all(-1)
             video_end_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_end_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.video_end_token_id, dtype=torch.long, device=device)
             )
             video_end_mask = video_end_mask.all(-1)
             in_video_span = video_start_mask.cumsum(-1) > video_end_mask.cumsum(-1)
@@ -1997,7 +1998,7 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         special_video_mask = special_mm_mask & in_video_span
 
         n_image_tokens = special_image_mask.sum()
-        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_image_mask = special_image_mask.unsqueeze(-1).to(device)
         if image_features is not None:
             torch_compilable_check(
                 n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
@@ -2005,7 +2006,7 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
             )
 
         n_video_tokens = special_video_mask.sum()
-        special_video_mask = special_video_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_video_mask = special_video_mask.unsqueeze(-1).to(device)
         if video_features is not None:
             torch_compilable_check(
                 n_video_tokens * inputs_embeds.shape[-1] == video_features.numel(),
@@ -2319,12 +2320,13 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
         def repeat_tensor_or_list(inputs: list | torch.Tensor, repeat_times: int):
             # Tensor of size [bs, seqlen, dim] where `bs` is number of images in this text sample
             # Each text can have 1+ images associated with it
-            # Inteleaving on first dim does the same thing as `input_ids.repeat_interlave` in leading batch dim!
+            # Each expanded text sample needs the whole image group: [A, B] -> [A, B, A, B].
+            # Interleaving individual images would give [A, A, B, B] and break the placeholder order.
             if isinstance(inputs, torch.Tensor):
-                return inputs.repeat_interleave(repeat_times, dim=0)
+                return inputs.repeat((repeat_times,) + (1,) * (inputs.ndim - 1))
             else:
                 # List of `bs` length where each entry is a tensor (seqlen, dim) is also repeat interleaved
-                return [beam_entry for entry in inputs for beam_entry in [entry] * repeat_times]
+                return list(inputs) * repeat_times
 
         for modality in ["image", "video"]:
             modalily_outputs = mm_encoder_output.get(modality)
@@ -2332,14 +2334,13 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
                 continue
 
             # 1. compute cumulative number of placehlder tokens per sample and per each encoded mm-data
-            token_id_key = f"{modality}_token_id"
-            if (input_ids is None or input_ids.numel() == 0) and inputs_embeds is not None:
-                special_image_mask = inputs_embeds == self.get_input_embeddings()(
-                    torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
-                )
-                num_image_tokens_in_text = special_image_mask.all(-1).sum(-1)
-            else:
-                num_image_tokens_in_text = (input_ids == getattr(self.config, token_id_key)).sum(-1)
+            if input_ids is not None and input_ids.numel() == 0:
+                input_ids = None
+            special_image_mask, special_video_mask = self.model.get_placeholder_mask(input_ids, inputs_embeds)
+            num_image_tokens_in_text = (
+                (special_image_mask if modality == "image" else special_video_mask).squeeze(-1).sum(-1)
+            )
+
             num_image_tokens_in_vision = [len(out) for out in modalily_outputs.pooler_output]
             num_image_tokens_in_text = list(accumulate(num_image_tokens_in_text))
             num_image_tokens_in_vision = list(accumulate(num_image_tokens_in_vision))

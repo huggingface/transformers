@@ -54,6 +54,18 @@ class VoxtralRealtimeProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         cls.bos_token_id = processor.tokenizer.bos_token_id
         cls.streaming_pad_id = processor.tokenizer.convert_tokens_to_ids("[STREAMING_PAD]")
 
+    @parameterized.expand(
+        [
+            ("image_processor",),
+            ("tokenizer",),
+            ("feature_extractor",),
+            ("video_processor",),
+        ]
+    )
+    @unittest.skip("save_pretrained emits no model config.json, so a standalone save dir reloads as TokenizersBackend")
+    def test_args_overlap_kwargs(self):
+        pass
+
     @unittest.skip("save_pretrained emits no model config.json, so a standalone save dir reloads as TokenizersBackend")
     def test_processor_from_and_save_pretrained(self):
         pass

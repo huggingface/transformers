@@ -526,7 +526,7 @@ class UniSpeechSatModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompa
 
 
 @require_torch
-class UniSpeechSatRobustModelTest(ModelTesterMixin, unittest.TestCase):
+class UniSpeechSatRobustModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (
         (UniSpeechSatForCTC, UniSpeechSatForPreTraining, UniSpeechSatModel, UniSpeechSatForSequenceClassification)
         if is_torch_available()

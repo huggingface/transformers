@@ -1690,7 +1690,7 @@ class Sam3VideoModel(Sam3VideoPreTrainedModel):
             tracker_obj_scores_global,  # a dict: obj_id --> tracker frame-level scores
         )
 
-    @torch.inference_mode()
+    @torch.no_grad()
     @auto_docstring(custom_intro="Propagate the objects through a streamed video frame.")
     def forward(
         self,
@@ -1781,7 +1781,7 @@ class Sam3VideoModel(Sam3VideoPreTrainedModel):
             processing_order = range(start_frame_idx, end_frame_idx + 1)
         return processing_order, end_frame_idx
 
-    @torch.inference_mode()
+    @torch.no_grad()
     @auto_docstring(
         custom_intro="""
         Propagate the prompts to get grounding results for the entire video. Used when initializing an inference session with a whole video.

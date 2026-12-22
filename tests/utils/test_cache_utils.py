@@ -45,6 +45,7 @@ from transformers.utils import (
     is_hqq_available,
     is_kernels_available,
     is_optimum_quanto_available,
+    is_torch_flex_attn_available,
     is_torch_greater_or_equal,
 )
 
@@ -57,7 +58,6 @@ if is_torch_available():
         AutoTokenizer,
         Cache,
         CLIPVisionConfig,
-        CompileConfig,
         CTRLConfig,
         CTRLLMHeadModel,
         DynamicCache,
@@ -376,7 +376,7 @@ class CacheTest(unittest.TestCase):
         self.assertIsInstance(layers[3], StaticSlidingWindowLayer)
         self.assertEqual(layers[3].max_cache_len, 48)
 
-    def _sliding_window_model(self, attn_implementation="sdpa"):
+    def _sliding_window_model(self, attn_implementation="sdpa", sliding_window=4):
         config = Gemma3TextConfig(
             vocab_size=99,
             hidden_size=32,
@@ -385,7 +385,7 @@ class CacheTest(unittest.TestCase):
             num_attention_heads=4,
             num_key_value_heads=2,
             head_dim=16,
-            sliding_window=4,
+            sliding_window=sliding_window,
             layer_types=["sliding_attention", "full_attention"],
             pad_token_id=0,
         )
@@ -395,6 +395,8 @@ class CacheTest(unittest.TestCase):
             if not (is_kernels_available() and torch_device == "cuda"):
                 self.skipTest("Flash attention needs the kernels library and a CUDA device")
             model = model.to(torch.bfloat16)
+        if attn_implementation == "flex_attention" and not is_torch_flex_attn_available():
+            self.skipTest("FlexAttention is not available on this device")
         model.set_attn_implementation(attn_implementation)
         return model
 
@@ -456,17 +458,36 @@ class CacheTest(unittest.TestCase):
         model = self._sliding_window_model()
         input_ids = torch.randint(1, 99, (1, 3), device=torch_device)
         generation_kwargs = {"max_new_tokens": 10, "min_new_tokens": 10, "do_sample": False}
+        # The model knows which backend compiles on the device it sits on
+        compile_config = model._default_compile_config()
+        compile_config.dynamic = False
+        compile_config.fullgraph = True
         torch._dynamo.reset()
         torch._dynamo.utils.counters.clear()
         with torch._dynamo.config.patch(error_on_recompile=True):
             output = model.generate(
                 input_ids,
                 cache_implementation="static",
-                compile_config=CompileConfig(dynamic=False, fullgraph=True),
+                compile_config=compile_config,
                 **generation_kwargs,
             )
         self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], 1)
         self.assertTrue(torch.equal(output, model.generate(input_ids, **generation_kwargs)))
+
+    @require_torch_accelerator
+    def test_static_cache_with_sliding_layers_compiles_for_another_length(self):
+        """A second compiled generate with a different cache length, shorter than the window, matches eager."""
+        model = self._sliding_window_model(sliding_window=32)
+        input_ids = torch.randint(1, 99, (2, 4), device=torch_device)
+        torch._dynamo.reset()
+        for max_new_tokens in (5, 9):
+            generation_kwargs = {
+                "max_new_tokens": max_new_tokens,
+                "min_new_tokens": max_new_tokens,
+                "do_sample": False,
+            }
+            output = model.generate(input_ids, cache_implementation="static", **generation_kwargs)
+            self.assertTrue(torch.equal(output, model.generate(input_ids, **generation_kwargs)))
 
     def test_static_sliding_window_layer_mask_sizes(self):
         """The mask offsets map every slot of the ring buffer back to its position, negative if it is unwritten."""
@@ -1783,8 +1804,8 @@ class CacheHardIntegrationTest(unittest.TestCase):
         _ = model(**inputs)
         _ = model.generate(**inputs, max_new_tokens=2, cache_implementation="hybrid")
 
-    @require_torch_accelerator
     @parameterized.expand(TEST_CACHE_IMPLEMENTATIONS)
+    @require_torch_accelerator
     def test_cache_gptj_model(self, cache_implementation):
         """Tests caches with GPT-J model. Regression test for https://github.com/huggingface/transformers/pull/34799"""
         _skip_on_failed_cache_prerequisites(self, cache_implementation)

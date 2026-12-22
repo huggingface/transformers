@@ -130,7 +130,7 @@ class Owlv2VisionModelTester(ModelTesterConfigMixin):
 
 @require_torch
 # Copied from tests.models.owlvit.test_modeling_owlvit.OwlViTVisionModelTest with OwlViT->Owlv2, OWL-ViT->OwlV2, OWLVIT->OWLV2, owlvit-base-patch32->owlv2-base-patch16-ensemble
-class Owlv2VisionModelTest(ModelTesterMixin, unittest.TestCase):
+class Owlv2VisionModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Here we also overwrite some of the tests of test_modeling_common.py, as OWLV2 does not use input_ids, inputs_embeds,
     attention_mask and seq_length.
@@ -289,7 +289,7 @@ class Owlv2TextModelTester(ModelTesterConfigMixin):
 
 @require_torch
 # Copied from tests.models.owlvit.test_modeling_owlvit.OwlViTTextModelTest with OwlViT->Owlv2, OWL-ViT->OwlV2, OWLVIT->OWLV2, owlvit-base-patch32->owlv2-base-patch16-ensemble
-class Owlv2TextModelTest(ModelTesterMixin, unittest.TestCase):
+class Owlv2TextModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Owlv2TextModelTester
 
     all_model_classes = (Owlv2TextModel,) if is_torch_available() else ()
@@ -588,7 +588,7 @@ class Owlv2ForObjectDetectionTester(ModelTesterConfigMixin):
 
 @require_torch
 # Copied from tests.models.owlvit.test_modeling_owlvit.OwlViTForObjectDetectionTest with OwlViT->Owlv2, OWL-ViT->OwlV2, OWLVIT->OWLV2, owlvit-base-patch32->owlv2-base-patch16-ensemble
-class Owlv2ForObjectDetectionTest(ModelTesterMixin, unittest.TestCase):
+class Owlv2ForObjectDetectionTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = Owlv2ForObjectDetectionTester
 
     all_model_classes = (Owlv2ForObjectDetection,) if is_torch_available() else ()

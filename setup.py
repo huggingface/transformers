@@ -150,6 +150,7 @@ _deps = [
     "unidic_lite>=1.0.7",
     "urllib3>=2.8.0",
     "uvicorn",
+    "zyphra-textnorm",
     "pytest-rich",
     "libcst",
     "rich",
@@ -196,6 +197,7 @@ extras["serving"] = (
     deps_list("openai", "pydantic", "uvicorn", "fastapi", "starlette", "rich", "urllib3") + extras["torch"]
 )
 extras["num2words"] = deps_list("num2words")
+extras["zyphra-textnorm"] = deps_list("zyphra-textnorm")
 extras["benchmark"] = deps_list("optimum-benchmark")
 extras["ja"] = deps_list("fugashi", "ipadic", "unidic_lite", "unidic", "rhoknp")
 if PYTHON_MINOR_VERSION < 14:
@@ -245,6 +247,7 @@ extras["all"] = (
     + extras["tiktoken"]
     + extras["chat_template"]
     + extras["num2words"]
+    + extras["zyphra-textnorm"]
 )
 extras["all"] += extras["mistral-common"]
 

@@ -23,6 +23,7 @@ from transformers.testing_utils import cleanup, require_torch, require_torchaudi
 from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_datasets_available():
@@ -135,7 +136,7 @@ class GraniteSpeech5EncoderModelTester:
 
 
 @require_torch
-class GraniteSpeech5EncoderModelTest(ModelTesterMixin, unittest.TestCase):
+class GraniteSpeech5EncoderModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (GraniteSpeech5Encoder,) if is_torch_available() else ()
 
     has_attentions = False
@@ -206,7 +207,7 @@ class GraniteSpeech5ForCTCModelTester:
 
 
 @require_torch
-class GraniteSpeech5ForCTCModelTest(ModelTesterMixin, unittest.TestCase):
+class GraniteSpeech5ForCTCModelTest(ModelTesterMixin, UnittestCompatMixin):
     all_model_classes = (GraniteSpeech5ForCTC,) if is_torch_available() else ()
     all_generative_model_classes = ()  # GraniteSpeech5ForCTC has a custom generate method
     pipeline_model_mapping = (
