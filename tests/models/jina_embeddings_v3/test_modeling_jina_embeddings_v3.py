@@ -266,8 +266,8 @@ class JinaEmbeddingsV3ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestC
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_forward_beyond_max_position_embeddings(*config_and_inputs)
 
-    @unittest.skip("Model doesn't support scaling - due to non-RoPE related reasons")
     @parameterized.expand([("linear",), ("dynamic",), ("yarn",)])
+    @unittest.skip("Model doesn't support scaling - due to non-RoPE related reasons")
     def test_model_rope_scaling_from_config(self, scaling_type):
         pass
 

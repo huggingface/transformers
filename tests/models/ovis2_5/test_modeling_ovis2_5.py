@@ -37,6 +37,7 @@ from transformers.testing_utils import (
 )
 
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -112,7 +113,7 @@ class Ovis2_5VisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Ovis2_5ModelTest(VLMModelTest, unittest.TestCase):
+class Ovis2_5ModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Ovis2_5VisionText2TextModelTester
     # The visual-tokenizer head consumes the encoder state before post_layernorm.
     test_all_params_have_gradient = False

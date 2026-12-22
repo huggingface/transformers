@@ -39,6 +39,7 @@ from transformers.testing_utils import (
 from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -218,7 +219,7 @@ class InklingAudio2TextModelTester(ALMModelTester):
 
 
 @require_torch
-class InklingAudio2TextModelTest(ALMModelTest, unittest.TestCase):
+class InklingAudio2TextModelTest(ALMModelTest, UnittestCompatMixin):
     model_tester_class = InklingAudio2TextModelTester
     test_all_params_have_gradient = False  # e-score correction bias is only used for expert routing
     # Audio embeddings are packed per valid frame, so last_hidden_state[0] is the total frame count, not batch size
@@ -366,7 +367,7 @@ class InklingVision2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class InklingVision2TextModelTest(VLMModelTest, unittest.TestCase):
+class InklingVision2TextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = InklingVision2TextModelTester
     test_all_params_have_gradient = False  # e-score correction bias is only used for expert routing
     test_torch_exportable = False  # data-dependent control flow in the HMLP vision tower (time/space folding)

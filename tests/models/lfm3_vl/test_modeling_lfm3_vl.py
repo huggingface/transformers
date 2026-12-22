@@ -28,6 +28,7 @@ from transformers.testing_utils import Expectations, require_torch, require_torc
 from ..._helpers import floats_tensor
 from ...test_image_processing_common import load_test_image
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -98,7 +99,7 @@ class Lfm3VlVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Lfm3VlModelTest(VLMModelTest, unittest.TestCase):
+class Lfm3VlModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Lfm3VlVisionText2TextModelTester
 
     def _get_conv_state_shape(self, batch_size: int, config):

@@ -52,6 +52,7 @@ from transformers.cli.serving.utils import (
     GenerationState,
     Modality,
     ModelNotServedError,
+    ModelUsage,
     ToolCall,
     answer_questions,
     build_response_parser,
@@ -106,7 +107,9 @@ def _start_serve(**kwargs) -> tuple[multiprocessing.process.BaseProcess, int]:
     port = _find_free_port()
     spawn = multiprocessing.get_context("spawn")
     server = spawn.Process(target=Serve, kwargs={"port": port, **kwargs})
-    server.start()
+    # A test server is not usage: its processes read the opt-out when they start
+    with patch.dict("os.environ", {"HF_HUB_DISABLE_TELEMETRY": "1"}):
+        server.start()
     atexit.register(_stop_serve, server)  # if the tests are interrupted
     for _ in range(300):
         try:
@@ -508,11 +511,29 @@ class TestBuildGenerationConfig(unittest.TestCase):
         )
         self.assertEqual(result["max_new_tokens"], 7)
 
-    def test_temperature_zero_disables_sampling(self):
+    def test_temperature_sets_sampling(self):
+        """A request samples unless its temperature is 0: the request's, else the model's, else 1.0."""
+        from fastapi import HTTPException
+
         from transformers import GenerationConfig
 
-        result = self._make_handler()._build_generation_kwargs({"temperature": 0.0}, GenerationConfig(do_sample=True))
-        self.assertFalse(result["do_sample"])
+        # the request, the model's generation config, then the expected `do_sample` and temperature
+        cases = [
+            ({"temperature": 0.0}, GenerationConfig(do_sample=True), False, 0.0),
+            ({"temperature": 0.5}, GenerationConfig(), True, 0.5),
+            ({"temperature": 0.5}, GenerationConfig(do_sample=False), True, 0.5),
+            ({}, GenerationConfig(), True, 1.0),
+            ({}, GenerationConfig(do_sample=False, temperature=0.6), True, 0.6),
+        ]
+        for body, model_generation_config, do_sample, temperature in cases:
+            result = self._make_handler()._build_generation_kwargs(body, model_generation_config)
+            self.assertEqual(result["do_sample"], do_sample)
+            self.assertEqual(result["temperature"], temperature)
+
+        for temperature in (-1, float("nan"), float("inf")):
+            with self.assertRaises(HTTPException) as raised:
+                self._make_handler()._build_generation_kwargs({"temperature": temperature}, GenerationConfig())
+            self.assertEqual(raised.exception.status_code, 422)
 
     def test_frequency_penalty(self):
         from transformers import GenerationConfig
@@ -535,12 +556,12 @@ class TestBuildGenerationConfig(unittest.TestCase):
     def test_generation_config_json_overrides(self):
         from transformers import GenerationConfig
 
-        custom = GenerationConfig(max_new_tokens=5, do_sample=False)
+        custom = GenerationConfig(max_new_tokens=5, top_k=3)
         result = self._make_handler()._build_generation_kwargs(
             {"generation_config": custom.to_json_string()}, GenerationConfig(max_new_tokens=100)
         )
         self.assertEqual(result["max_new_tokens"], 5)
-        self.assertFalse(result["do_sample"])
+        self.assertEqual(result["top_k"], 3)
 
     def test_generation_config_json_no_defaults_applied(self):
         """When generation_config JSON is passed, serving defaults should NOT be applied."""
@@ -1019,6 +1040,74 @@ class TestAppRoutes(unittest.TestCase):
             headers = {"Authorization": f"Bearer {key}"} if key else None
             self.assertEqual(asyncio.run(get("/v1/models", headers)).status_code, status)
         self.assertEqual(asyncio.run(get("/health")).status_code, 200)
+
+
+@require_serve
+@require_torch
+class TestModelUsage(unittest.TestCase):
+    def test_reports_the_model_then_its_requests_per_endpoint(self):
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+
+        model = Qwen2ForCausalLM(
+            Qwen2Config(vocab_size=8, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2)
+        )
+        usage = ModelUsage(attention="sdpa")
+        for endpoint in ["/v1/chat/completions", "/v1/chat/completions", "/v1/audio/transcriptions"]:
+            usage.count_request(endpoint)
+
+        # The report never ends: stopped here at its second wait
+        with (
+            patch.object(ModelUsage, "send") as send,
+            patch("transformers.cli.serving.utils.time.sleep", side_effect=[None, InterruptedError]),
+            self.assertRaises(InterruptedError),
+        ):
+            usage.report(model, continuous_batching=False, api_servers=1)
+
+        model_event, heartbeat = send.call_args_list
+        self.assertEqual(model_event.args, ("model",))
+        # Nothing that names the model or the machine's user: no model id, no path
+        self.assertEqual(
+            set(model_event.kwargs),
+            {
+                "model_architecture",
+                "dtype",
+                "attention",
+                "quantization",
+                "continuous_batching",
+                "api_servers",
+                "device_type",
+                "device_count",
+                "device_name",
+            },
+        )
+        self.assertEqual(model_event.kwargs["model_architecture"], "Qwen2ForCausalLM")
+        self.assertEqual(model_event.kwargs["dtype"], "float32")
+        self.assertEqual(model_event.kwargs["attention"], "sdpa")
+        self.assertEqual(model_event.kwargs["device_type"], "cpu")
+        self.assertEqual(heartbeat.args, ("heartbeat",))
+        self.assertEqual(
+            heartbeat.kwargs,
+            {
+                "model_architecture": "Qwen2ForCausalLM",
+                "interval_seconds": 600,
+                "chat_completions": 2,
+                "audio_transcriptions": 1,
+            },
+        )
+        self.assertEqual(usage.requests, {})
+
+        # A custom model's class is not reported: its name can say whose model it is
+        class AcmeInternalModel(Qwen2ForCausalLM):
+            pass
+
+        model.__class__ = AcmeInternalModel
+        with (
+            patch.object(ModelUsage, "send") as send,
+            patch("transformers.cli.serving.utils.time.sleep", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            usage.report(model, continuous_batching=False, api_servers=1)
+        self.assertEqual(send.call_args.kwargs["model_architecture"], "other")
 
 
 @slow

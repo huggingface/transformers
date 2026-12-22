@@ -36,6 +36,7 @@ from transformers.testing_utils import (
 
 from ..._helpers import floats_tensor
 from ...test_image_processing_common import load_test_image
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -94,7 +95,7 @@ class LlavaNextVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class LlavaNextForConditionalGenerationModelTest(VLMModelTest, unittest.TestCase):
+class LlavaNextForConditionalGenerationModelTest(VLMModelTest, UnittestCompatMixin):
     """
     Model tester for `LlavaNextForConditionalGeneration`.
     """
