@@ -644,7 +644,11 @@ class YuE2ForConditionalGeneration(YuE2PreTrainedModel, YuE2GenerationMixin):
         )
 
     def get_audio_latent_velocity(
-        self, audio_latents: torch.FloatTensor, timesteps: torch.Tensor, cache: Cache
+        self,
+        audio_latents: torch.FloatTensor,
+        timesteps: torch.Tensor,
+        cache: Cache,
+        attention_mask: torch.LongTensor | None = None,
     ) -> torch.FloatTensor:
         """
         Flow-matching velocity of `audio_latents` conditioned on the cached tokens, leaving the cache as it was.
@@ -656,9 +660,14 @@ class YuE2ForConditionalGeneration(YuE2PreTrainedModel, YuE2GenerationMixin):
                 Their flow-matching time, after the shift of the time schedule.
             cache (`Cache`):
                 The cache of the tokens that condition the latents.
+            attention_mask (`torch.LongTensor` of shape `(batch_size, num_cached_tokens + num_frames + 2)`, *optional*):
+                The mask of the cached tokens followed by that of the latent positions (the two framing positions
+                included), for batches padded on either side.
         """
         num_cached_tokens = cache.get_seq_length()
-        velocity = self(audio_latents=audio_latents, timesteps=timesteps, cache=cache).velocity
+        velocity = self(
+            audio_latents=audio_latents, timesteps=timesteps, attention_mask=attention_mask, cache=cache
+        ).velocity
         # drop the latent positions this call appended
         cache.crop(num_cached_tokens - cache.get_seq_length())
         return velocity

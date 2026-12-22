@@ -175,8 +175,9 @@ class YuE2GenerationMixin(GenerationMixin):
         has no score and not at all otherwise, as the original. `num_flow_steps` is the number of midpoint steps of the
         flow-matching ODE.
 
-        The flow matching draws its initial noise from the global CPU random generator, the whole song at once, as the
-        original does with its seed: call `torch.manual_seed(seed)` before `generate` for reproducible audio.
+        The flow matching solves the songs together. It draws its initial noise from the global CPU random generator, the
+        whole song at once and song after song, as the original does with its seed: call `torch.manual_seed(seed)`
+        before `generate` for reproducible audio.
 
         Parameters:
             inputs (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
@@ -275,10 +276,7 @@ class YuE2GenerationMixin(GenerationMixin):
         )
 
         # 3. The acoustic latents, by flow matching
-        latents = [
-            self._sample_audio_latents(prompt, codec, generation_config.num_flow_steps)
-            for prompt, codec in zip(prompts, codecs)
-        ]
+        latents = self._sample_audio_latents(prompts, codecs, generation_config.num_flow_steps)
 
         if not generation_config.return_dict_in_generate:
             return latents
@@ -387,51 +385,77 @@ class YuE2GenerationMixin(GenerationMixin):
 
     @torch.no_grad()
     def _sample_audio_latents(
-        self, prompt: torch.LongTensor, codec: torch.LongTensor, num_flow_steps: int
-    ) -> torch.FloatTensor:
+        self, prompts: list[torch.LongTensor], codecs: list[torch.LongTensor], num_flow_steps: int
+    ) -> list[torch.FloatTensor]:
         """
-        Generates the acoustic latents of one song, one frame per semantic token, by flow matching. As the original, the
-        noise of the whole song is drawn at once (on the CPU, in float32), and songs too long for the context are cut
-        into chunks, each conditioned on the prompt and its own semantic tokens.
+        Generates the acoustic latents of the songs, one frame per semantic token, by flow matching. As the original, the
+        noise of each song is drawn at once (on the CPU, in float32, song after song), and songs too long for the context
+        are cut into chunks, each conditioned on the prompt and its own semantic tokens. The chunks of all the songs are
+        solved together, padded to the longest.
         """
         config = self.config
-        num_frames = len(codec)
-        noise = torch.randn(num_frames, config.head_config.latent_dim, dtype=torch.float32)
         context = config.text_config.max_position_embeddings
+        music_end = prompts[0].new_tensor([config.semantic_end_token_id])
         # each chunk holds its prompt, its semantic tokens (and their end), and their latents (and the two frames around)
-        chunk_size = min((context - len(prompt) - 3) // 2, context)
-        if num_frames == 0 or chunk_size < 1:
-            raise ValueError(
-                f"No room for the acoustic latents of {num_frames} frames after a prompt of {len(prompt)}."
-            )
+        chunk_tokens, chunk_noise, chunk_songs = [], [], []
+        for song, (prompt, codec) in enumerate(zip(prompts, codecs)):
+            num_frames = len(codec)
+            noise = torch.randn(num_frames, config.head_config.latent_dim, dtype=torch.float32)
+            chunk_size = min((context - len(prompt) - 3) // 2, context)
+            if num_frames == 0 or chunk_size < 1:
+                raise ValueError(
+                    f"No room for the acoustic latents of {num_frames} frames after a prompt of {len(prompt)}."
+                )
+            for start in range(0, num_frames, chunk_size):
+                end = min(start + chunk_size, num_frames)
+                chunk_tokens.append(torch.cat([prompt, codec[start:end], music_end]))
+                chunk_noise.append(noise[start:end])
+                chunk_songs.append(song)
 
-        music_end = prompt.new_tensor([config.semantic_end_token_id])
-        latents = []
-        for start in range(0, num_frames, chunk_size):
-            end = min(start + chunk_size, num_frames)
-            tokens = torch.cat([prompt, codec[start:end], music_end])[None].to(self.device)
-            cache = DynamicCache(config=config)
-            self(input_ids=tokens, cache=cache, use_cache=True, logits_to_keep=1)
-            latents.append(self._solve_flow(noise[start:end], cache, num_flow_steps))
-        return torch.cat(latents)
+        input_ids, attention_mask = self._left_pad(chunk_tokens, config.pad_token_id)
+        attention_mask = attention_mask.to(self.device)
+        cache = DynamicCache(config=config)
+        self(
+            input_ids=input_ids.to(self.device),
+            attention_mask=attention_mask,
+            cache=cache,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+        chunk_latents = self._solve_flow(chunk_noise, attention_mask, cache, num_flow_steps)
 
-    def _solve_flow(self, noise: torch.FloatTensor, cache, num_flow_steps: int) -> torch.FloatTensor:
+        song_latents = [[] for _ in prompts]
+        for song, latents in zip(chunk_songs, chunk_latents):
+            song_latents[song].append(latents)
+        return [torch.cat(latents) for latents in song_latents]
+
+    def _solve_flow(
+        self, noise: list[torch.FloatTensor], prefix_mask: torch.LongTensor, cache, num_flow_steps: int
+    ) -> list[torch.FloatTensor]:
         """
         Integrates the flow-matching ODE from the noise (time 1) to the latents (time 0) with `num_flow_steps` midpoint
-        steps, in the model's dtype, as the original.
+        steps, in the model's dtype, as the original. `noise` holds the `(num_frames, latent_dim)` noise of each row
+        of `cache`, whose tokens `prefix_mask` marks: the rows are padded to the longest, and the padding stays at zero.
         """
         dtype = self.velocity_head.weight.dtype
-        state = noise.to(self.device, dtype)[None]
+        num_frames = torch.tensor([len(row) for row in noise], device=self.device)
+        state = torch.nn.utils.rnn.pad_sequence(noise, batch_first=True).to(self.device, dtype)
+        frame_mask = torch.arange(state.shape[1], device=self.device) < num_frames[:, None]
+        # the positions of the latents of each row, the two framing zeros included, follow its prefix
+        position_mask = torch.arange(state.shape[1] + 2, device=self.device) < (num_frames + 2)[:, None]
+        attention_mask = torch.cat([prefix_mask, position_mask.long()], dim=1)
+        frame_mask = frame_mask[..., None].to(dtype)
+
         step_size = 1.0 / num_flow_steps
         for step in range(num_flow_steps):
             time = 1.0 - step * step_size
-            velocity = self.get_audio_latent_velocity(state, self._get_flow_timestep(time, dtype), cache)
+            timesteps = self._get_flow_timestep(time, dtype).expand(len(noise))
+            velocity = self.get_audio_latent_velocity(state, timesteps, cache, attention_mask) * frame_mask
             midpoint = state - velocity * (step_size / 2)
-            velocity = self.get_audio_latent_velocity(
-                midpoint, self._get_flow_timestep(time - step_size / 2, dtype), cache
-            )
+            timesteps = self._get_flow_timestep(time - step_size / 2, dtype).expand(len(noise))
+            velocity = self.get_audio_latent_velocity(midpoint, timesteps, cache, attention_mask) * frame_mask
             state = state - velocity * step_size
-        return state[0].float().cpu()
+        return [row[:length].float().cpu() for row, length in zip(state, num_frames.tolist())]
 
     def _get_flow_timestep(self, time: float, dtype: torch.dtype) -> torch.Tensor:
         """

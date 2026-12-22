@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from transformers import GenerationConfig, YuE2Config
@@ -203,6 +205,30 @@ class YuE2ModelTest(ModelTesterMixin, UnittestCompatMixin):
             ).velocity
         torch.testing.assert_close(velocity, expected, rtol=1e-4, atol=1e-5)
 
+    def test_sample_audio_latents_batch(self):
+        """Songs of different lengths solved together give the latents of each song alone: the padding is masked."""
+        model = self._get_model()
+        # large velocities: the padding frames, which must stay at zero, would otherwise drift unnoticed
+        model.velocity_head.weight.data *= 100
+        vocab_size = self.model_tester.text_vocab_size
+        # the last song is too long for the 256 positions of the model: two chunks
+        lengths = [(5, 3), (8, 6), (6, 130)]
+        prompts = [ids_tensor([prompt], vocab_size).to(torch_device) for prompt, _ in lengths]
+        codecs = [ids_tensor([codec], vocab_size).to(torch_device) for _, codec in lengths]
+
+        # the noise of the songs is drawn one after the other: alone, each song continues the stream
+        torch.manual_seed(0)
+        batch = model._sample_audio_latents(prompts, codecs, num_flow_steps=2)
+        torch.manual_seed(0)
+        alone = [
+            model._sample_audio_latents([prompt], [codec], num_flow_steps=2)[0]
+            for prompt, codec in zip(prompts, codecs)
+        ]
+
+        for batched, single, (_, num_frames) in zip(batch, alone, lengths):
+            self.assertEqual(batched.shape, (num_frames, self.model_tester.latent_dim))
+            torch.testing.assert_close(batched, single, rtol=1e-4, atol=1e-5)
+
     def test_audio_latents_and_labels_raise(self):
         model = self._get_model()
         with self.assertRaises(ValueError):
@@ -243,6 +269,23 @@ class YuE2ModelTest(ModelTesterMixin, UnittestCompatMixin):
         # on the raw logits, and only for the rows with a scale other than 1
         torch.testing.assert_close(processed[0], unconditional[0] + 1.5 * (scores[0] - unconditional[0]))
         torch.testing.assert_close(processed[1], scores[1])
+
+    def test_classifier_free_guidance_logits_processor_bfloat16(self):
+        # `generate` upcasts the logits to float32, but the original guides in the dtype of the model: the guided scores
+        # are rounded back, so that two scores a bfloat16 step apart are equal and the first token wins the argmax
+        model = self._get_model().to(torch.bfloat16)
+        negative_ids = ids_tensor([2, 3], self.model_tester.text_vocab_size).to(torch_device)
+        processor = YuE2ClassifierFreeGuidanceLogitsProcessor(
+            torch.tensor([1.5, 1.0]), model, negative_ids, torch.ones_like(negative_ids)
+        )
+        scores = torch.randn(2, self.model_tester.vocab_size, device=torch_device)
+        with torch.no_grad():
+            processed = processor(ids_tensor([2, 4], 20).to(torch_device), scores.clone())
+            unconditional = model(input_ids=negative_ids).logits[:, -1].float()
+        self.assertEqual(processed.dtype, torch.bfloat16)
+        guided = unconditional[0] + 1.5 * (scores[0] - unconditional[0])
+        torch.testing.assert_close(processed[0], guided.bfloat16(), rtol=0, atol=0)
+        torch.testing.assert_close(processed[1], scores[1].bfloat16(), rtol=0, atol=0)
 
     def _song_inputs(self):
         # row 0 asks for a score; row 1 has none (left-padded), so it is guided by default
@@ -331,31 +374,8 @@ class YuE2ModelTest(ModelTesterMixin, UnittestCompatMixin):
 class YuE2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     """
     Expected values from the original implementation, the `yue2_infer` 0.1.5 wheel shipped with
-    https://huggingface.co/m-a-p/YuE2-3B, in float32 with TF32 disabled, greedy (temperature 0) and short lengths:
-
-    ```python
-    import torch
-    from huggingface_hub import snapshot_download
-    from yue2.modeling_vae import YuE2VAE
-    from yue2.modeling_yue2 import YuE2ForCausalLM
-    from yue2.nar import synthesize
-    from yue2.protocol import CODEC_OFFSET, Sampling, SongRequest, negative_prefix, token_prefixes
-    from yue2.sampling import generate_tokens
-    from yue2.tokenization_yue2 import YuE2TextTokenizer
-
-    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
-    repo = snapshot_download("m-a-p/YuE2-3B")
-    tokenizer = YuE2TextTokenizer(f"{repo}/qwen.tiktoken")
-    model = YuE2ForCausalLM.from_pretrained(repo, torch_dtype=torch.float32).cuda().eval()
-    request = SongRequest(style="Pop, female vocal, piano", lyrics="[verse]\\nHello sunshine\\n", cot="full", seed=1234)
-    score, _, _ = generate_tokens(model, token_prefixes(request, tokenizer), Sampling(0.0, 1.0, 1, 1.005, 100, 32, 48), 1234, "abc", use_cuda_graph=False)
-    prefix = token_prefixes(request, tokenizer, score)
-    codec, _, _ = generate_tokens(model, prefix, Sampling(0.0, 1.0, 1, 1.2, 50, 20, 60), 1234, "semantic", use_cuda_graph=False)
-    latents = synthesize(model, prefix, [token - CODEC_OFFSET for token in codec], 1234, steps=32)
-    audio = YuE2VAE.from_pretrained("m-a-p/YuE2-Vae", device="cuda").decode(latents.T[None].cuda()).clamp(-1, 1)[0]
-    # with `cot="off"`, no score, and the semantic tokens guided by `request.guidance` (1.01):
-    # generate_tokens(model, prefix, ..., negative=negative_prefix(request, tokenizer), cfg_scale=request.guidance, legacy_off=True)
-    ```
+    https://huggingface.co/m-a-p/YuE2-3B, in float32 with TF32 disabled, greedy (temperature 0) and short lengths. The
+    fixtures in `tests/fixtures/yue2` are written by the reproducer of each test.
     """
 
     checkpoint = "bezzam/yue2-3b"
@@ -363,11 +383,20 @@ class YuE2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     lyrics = "[verse]\nHello sunshine\n"
     seed = 1234
 
-    def _generate(self, cot, dtype=torch.float32):
+    def _load_expected(self):
+        fixture_name = self._testMethodName.removeprefix("test_")
+        path = Path(__file__).parent.parent.parent / "fixtures/yue2" / f"expected_results_{fixture_name}.json"
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def _generate_songs(self, cot, lyrics, style):
+        """Generates a song per lyrics and style: the music score, the semantic tokens, the latents and the audio of each."""
         processor = YuE2Processor.from_pretrained(self.checkpoint)
         processor.audio_tokenizer.to(torch_device)
-        model = YuE2ForConditionalGeneration.from_pretrained(self.checkpoint, dtype=dtype, device_map=torch_device)
-        inputs = processor(lyrics=self.lyrics, style=self.style, cot=cot).to(torch_device)
+        model = YuE2ForConditionalGeneration.from_pretrained(
+            self.checkpoint, dtype=torch.float32, device_map=torch_device
+        )
+        inputs = processor(lyrics=lyrics, style=style, cot=cot).to(torch_device)
         torch.manual_seed(self.seed)
         # the original disables TF32; PyTorch's default only enables it for the convolutions (of the acoustic tokenizer)
         with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
@@ -385,45 +414,104 @@ class YuE2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "max_new_tokens": 48,
                 },
             )
-            audio = processor.decode(outputs.audio_latents, outputs.audio_latents_mask)[0]
-        sequence = outputs.sequences[0][outputs.sequences[0] != model.config.pad_token_id].tolist()
-        score = sequence[
-            sequence.index(model.config.music_score_start_token_id) + 1 : sequence.index(
-                model.config.music_score_end_token_id
+            audio = processor.decode(outputs.audio_latents, outputs.audio_latents_mask)
+        scores, codecs = [], []
+        for row in outputs.sequences:
+            sequence = row[row != model.config.pad_token_id].tolist()
+            scores.append(
+                sequence[
+                    sequence.index(model.config.music_score_start_token_id) + 1 : sequence.index(
+                        model.config.music_score_end_token_id
+                    )
+                ]
             )
-        ]
-        codec = sequence[sequence.index(model.config.semantic_start_token_id) + 1 :]
-        return score, codec, outputs.audio_latents[0].cpu(), audio
+            codecs.append(sequence[sequence.index(model.config.semantic_start_token_id) + 1 :])
+        return scores, codecs, outputs.audio_latents.cpu(), audio
+
+    def _generate(self, cot):
+        scores, codecs, latents, audio = self._generate_songs(cot, self.lyrics, self.style)
+        return scores[0], codecs[0], latents[0], audio[0]
 
     def test_generate(self):
-        score, codec, latents, audio = self._generate("full")
-        # fmt: off
-        EXPECTED_SCORE = [55, 25, 16, 198, 51, 510, 44, 25, 19, 14, 19, 198, 43, 25, 16, 14, 16, 21, 198, 48, 25, 16, 14, 19, 28, 24, 15, 198, 53, 25, 97303, 11299, 69, 28, 10157, 891, 829, 428, 53, 3683, 10978, 1076, 1, 4131, 76, 428, 53, 3683]
-        EXPECTED_CODEC = [163899, 156049, 166736, 176340, 183236, 160986, 165143, 183176, 163778, 155755, 152821, 156609, 153273, 154058, 172784, 168402, 156034, 180002, 172212, 154026, 181090, 166355, 179129, 169949, 152967, 183050, 179766, 169350, 156682, 175389, 157139, 153936, 166227, 175483, 164373, 174430, 167185, 159486, 163185, 178851, 180348, 167233, 175491, 167829, 170186, 180483, 172777, 152325, 160194, 180750, 158064, 167980, 152020, 152016, 164450, 153695, 162842, 164510, 179248, 184024]
-        EXPECTED_LATENTS = torch.tensor([[-1.331766, 0.177871, -1.008636, -0.888104], [-0.806621, 1.076993, -0.119775, -0.777846], [-1.819124, 0.034119, -1.690182, 0.367993]])
-        EXPECTED_AUDIO = torch.tensor([[-0.001092, -0.000622, -0.008549, -0.013638], [-0.003375, -0.002666, -0.010650, -0.016217]])
-        # fmt: on
-        self.assertEqual(score, EXPECTED_SCORE)
-        self.assertEqual(codec, EXPECTED_CODEC)
-        torch.testing.assert_close(latents[:3, :4], EXPECTED_LATENTS, rtol=0, atol=1e-4)
-        torch.testing.assert_close(audio[:, 2000:2004], EXPECTED_AUDIO, rtol=0, atol=1e-4)
+        """
+        reproducer: https://gist.github.com/ebezzam/d03a9cc1d2bfc31c39c8e3704f73e5bc#file-reproducer_generate-py (case `generate`: one song with a music score)
+        """
+        expected = self._load_expected()
+        score, codec, latents, audio = self._generate(cot="full")
 
-    def test_generate_without_score(self):
-        score, codec, latents, audio = self._generate("off")
-        # fmt: off
-        EXPECTED_CODEC = [163899, 156049, 166736, 176340, 183236, 156241, 175784, 169270, 157817, 181610, 181395, 155548, 154969, 154058, 175901, 155975, 160228, 156034, 167892, 156064, 169190, 159956, 177712, 179211, 161747, 173944, 157632, 161767, 172532, 183204, 166227, 175483, 164373, 163443, 174430, 152047, 159486, 183894, 174606, 160516, 181349, 169018, 166480, 178265, 175491, 183855, 163071, 184528, 152062, 154000, 169926, 167154, 159621, 158506, 170196, 169076, 158656, 169256, 166790, 156190]
-        EXPECTED_LATENTS = torch.tensor([[-1.159847, 0.045710, -0.471255, 0.048775], [-0.923010, 0.726798, 0.052259, -0.142347], [-0.801084, -0.577168, -1.101478, 0.885713]])
-        EXPECTED_AUDIO = torch.tensor([[-0.003638, 0.001854, 0.001642, -0.005559], [-0.003633, 0.001855, 0.001638, -0.005568]])
-        # fmt: on
+        self.assertEqual(score, expected["score"])
+        self.assertEqual(codec, expected["codec"])
+        latents_head = torch.tensor(expected["latents_head"])
+        torch.testing.assert_close(
+            latents[: latents_head.shape[0], : latents_head.shape[1]], latents_head, rtol=0, atol=1e-4
+        )
+        start, audio_slice = expected["audio_slice_start"], torch.tensor(expected["audio_slice"])
+        torch.testing.assert_close(
+            audio[:, start : start + audio_slice.shape[1]].cpu(), audio_slice, rtol=0, atol=1e-4
+        )
+
+    def test_generate_without_music_score(self):
+        """
+        reproducer: https://gist.github.com/ebezzam/d03a9cc1d2bfc31c39c8e3704f73e5bc#file-reproducer_generate-py (case `generate_without_music_score`: one song without a music score)
+        """
+        expected = self._load_expected()
+        score, codec, latents, audio = self._generate(cot="off")
+
         self.assertEqual(score, [])
-        self.assertEqual(codec, EXPECTED_CODEC)
-        torch.testing.assert_close(latents[:3, :4], EXPECTED_LATENTS, rtol=0, atol=1e-4)
-        torch.testing.assert_close(audio[:, 2000:2004], EXPECTED_AUDIO, rtol=0, atol=1e-4)
+        self.assertEqual(codec, expected["codec"])
+        latents_head = torch.tensor(expected["latents_head"])
+        torch.testing.assert_close(
+            latents[: latents_head.shape[0], : latents_head.shape[1]], latents_head, rtol=0, atol=1e-4
+        )
+        start, audio_slice = expected["audio_slice_start"], torch.tensor(expected["audio_slice"])
+        torch.testing.assert_close(
+            audio[:, start : start + audio_slice.shape[1]].cpu(), audio_slice, rtol=0, atol=1e-4
+        )
 
-    def test_generate_without_score_bfloat16(self):
-        # The original guides the semantic tokens in the dtype of the model. At the 27th token, the guided logits of
-        # 153969 and 157632 are only a bfloat16 step apart (11.14125 and 11.14375): rounded they are equal and the
-        # first one wins the argmax, whereas in float32 it is 157632 (see `test_generate_without_score`). Same
-        # reproducer as above, with `torch_dtype=torch.bfloat16`, `legacy_off=True` and `use_cuda_graph=False`.
-        _, codec, _, _ = self._generate("off", dtype=torch.bfloat16)
-        self.assertEqual(codec[26], 153969)
+    def test_generate_batch(self):
+        """
+        reproducer: https://gist.github.com/ebezzam/d03a9cc1d2bfc31c39c8e3704f73e5bc#file-reproducer_generate_batch-py (case `generate_batch`: two songs with a music score)
+        """
+        expected = self._load_expected()
+        songs = expected["input"]["songs"]
+        scores, codecs, latents, audio = self._generate_songs(
+            "full", [song["lyrics"] for song in songs], [song["style"] for song in songs]
+        )
+
+        start = expected["audio_slice_start"]
+        for index in range(len(songs)):
+            with self.subTest(song=index):
+                self.assertEqual(scores[index], expected["score"][index])
+                self.assertEqual(codecs[index], expected["codec"][index])
+                latents_head = torch.tensor(expected["latents_head"][index])
+                torch.testing.assert_close(
+                    latents[index, : latents_head.shape[0], : latents_head.shape[1]], latents_head, rtol=0, atol=1e-4
+                )
+                audio_slice = torch.tensor(expected["audio_slice"][index])
+                torch.testing.assert_close(
+                    audio[index][:, start : start + audio_slice.shape[1]], audio_slice, rtol=0, atol=1e-4
+                )
+
+    def test_generate_without_music_score_batch(self):
+        """
+        reproducer: https://gist.github.com/ebezzam/d03a9cc1d2bfc31c39c8e3704f73e5bc#file-reproducer_generate_batch-py (case `generate_without_music_score_batch`: two songs without a music score)
+        """
+        expected = self._load_expected()
+        songs = expected["input"]["songs"]
+        scores, codecs, latents, audio = self._generate_songs(
+            "off", [song["lyrics"] for song in songs], [song["style"] for song in songs]
+        )
+
+        start = expected["audio_slice_start"]
+        for index in range(len(songs)):
+            with self.subTest(song=index):
+                self.assertEqual(scores[index], [])
+                self.assertEqual(codecs[index], expected["codec"][index])
+                latents_head = torch.tensor(expected["latents_head"][index])
+                torch.testing.assert_close(
+                    latents[index, : latents_head.shape[0], : latents_head.shape[1]], latents_head, rtol=0, atol=1e-4
+                )
+                audio_slice = torch.tensor(expected["audio_slice"][index])
+                torch.testing.assert_close(
+                    audio[index][:, start : start + audio_slice.shape[1]], audio_slice, rtol=0, atol=1e-4
+                )
