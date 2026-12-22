@@ -11,13 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Convert a HyperNix0xV3, V3-2 or V3-3 folder (what `hnx brew` saves) to Transformers.
+"""Convert a HyperNix0xV3, V3-2, V3-3 or V4 (and V4-MoE) folder (what `hnx brew` saves) to Transformers.
 
 ```bash
 python src/transformers/models/hypernix0x_v3/convert_hypernix0x_v3_to_hf.py --input_dir my-v3 --output_dir my-v3-hf
 ```
 
-The folder's `config.json` says which of the three it is (its `arch`). Only the config changes: `model.safetensors`
+The folder's `config.json` says which it is (its `arch`). Only the config changes: `model.safetensors`
 is copied as it is, since Transformers renames HyperNix's tensor names as it loads them (see `conversion_mapping.py`).
 The tokenizer is copied, and given a `tokenizer_config.json` naming its end-of-text token if it has none.
 """
@@ -32,9 +32,67 @@ ARCHS = {
     "hypernix0x-v3": ("HyperNix0xV3Config", "HyperNix0xV3ForCausalLM"),
     "hypernix0x-v3-2": ("HyperNix0xV32Config", "HyperNix0xV32ForCausalLM"),
     "hypernix0x-v3-3": ("HyperNix0xV33Config", "HyperNix0xV33ForCausalLM"),
+    "hypernix0x-v4": ("HyperNix0xV4Config", "HyperNix0xV4ForCausalLM"),
+    "hypernix0x-v4-moe": ("HyperNix0xV4Config", "HyperNix0xV4ForCausalLM"),
 }
 
 END_OF_TEXT = ("<|endoftext|>", "</s>", "<eos>", "<|end_of_text|>")
+
+
+def _engram_table_size(weights: Path | None) -> int | None:
+    """The rows of the first Engram hash table, read from the `sizes` buffer saved with the weights."""
+    if weights is None or not weights.is_file():
+        return None
+    from safetensors import safe_open
+
+    with safe_open(str(weights), framework="pt") as f:
+        names = sorted(name for name in f.keys() if name.endswith("engram.sizes"))
+        return int(f.get_tensor(names[0])[0]) if names else None
+
+
+def convert_v4_config(native: dict, weights: Path | None = None) -> dict:
+    """Transformers config arguments for a HyperNix0xV4 `config.json`. HyperNix sizes the Engram tables from the
+    model's parameter budget; the weights' `sizes` buffer records the result."""
+    d_model, n_heads, attn_heads = native["d_model"], native.get("n_heads", 4), native.get("attn_heads", 8)
+    orders = native.get("ngram_orders", [2, 3])
+    every = native.get("attn_every", 2)
+    n_layers = native["n_layers"]
+    return {
+        "vocab_size": native["vocab_size"],
+        "hidden_size": d_model,
+        "intermediate_size": native.get("d_ff") or None,
+        "num_hidden_layers": n_layers,
+        "max_position_embeddings": native.get("max_seq_len", 4096),
+        "linear_num_heads": n_heads,
+        "linear_head_dim": native.get("head_dim") or None,
+        "linear_conv_kernel": native.get("conv_size", 4),
+        "linear_chunk_size": native.get("chunk_size", 64),
+        "erase_range": native.get("erase_range", 1.0),
+        "decay_floor": native.get("decay_floor", -1.0),
+        "layer_types": [
+            "sliding_attention" if every and (i + 1) % every == 0 else "linear_attention" for i in range(n_layers)
+        ],
+        "num_attention_heads": attn_heads,
+        "num_key_value_heads": native.get("n_kv_heads", 2),
+        "head_dim": native.get("attn_head_dim") or None,
+        "sliding_window": native.get("window", 2048),
+        "rope_parameters": {"rope_type": "default", "rope_theta": float(native.get("rope_theta", 10_000.0))},
+        "ngram_orders": orders,
+        "ngram_heads": native.get("ngram_heads", 4),
+        "ngram_dim": native.get("ngram_dim") or None,
+        "ngram_table_size": native.get("ngram_table") or _engram_table_size(weights) or 4099,
+        "ngram_layers": native.get("ngram_layers"),
+        "ngram_conv": native.get("ngram_conv", 4),
+        "ngram_seed": native.get("ngram_seed", 0),
+        "num_experts": native.get("n_experts", 0),
+        "num_experts_per_tok": native.get("experts_active", 2),
+        "num_shared_experts": native.get("n_shared_experts", 1),
+        "moe_intermediate_size": native.get("expert_d_ff") or None,
+        "router_aux_loss_coef": native.get("router_aux_weight", 0.01),
+        "rms_norm_eps": native.get("norm_eps", 1e-6),
+        "hidden_dropout": native.get("dropout", 0.0),
+        "tie_word_embeddings": native.get("tie_embeddings", True),
+    }
 
 
 def convert_config(native: dict) -> dict:
@@ -102,7 +160,7 @@ def convert(input_dir: str, output_dir: str) -> None:
     native = json.loads((src / "config.json").read_text(encoding="utf-8"))
     arch = str(native.get("arch", "")).lower()
     if arch not in ARCHS:
-        raise ValueError(f"{src} is not a HyperNix0xV3-family model (arch {arch!r})")
+        raise ValueError(f"{src} is not a HyperNix0xV3-family or HyperNix0xV4 model (arch {arch!r})")
     config_name, model_name = ARCHS[arch]
     dst.mkdir(parents=True, exist_ok=True)
     tokenizer = src / "tokenizer.json" if (src / "tokenizer.json").is_file() else src / "tokenizer" / "tokenizer.json"
@@ -112,7 +170,12 @@ def convert(input_dir: str, output_dir: str) -> None:
         eos_id = next(
             t["id"] for t in json.loads(tokenizer.read_text(encoding="utf-8"))["added_tokens"] if t["content"] == eos
         )
-    config = getattr(transformers, config_name)(**convert_config(native), eos_token_id=eos_id, pad_token_id=eos_id)
+    arguments = (
+        convert_v4_config(native, src / "model.safetensors")
+        if arch.startswith("hypernix0x-v4")
+        else convert_config(native)
+    )
+    config = getattr(transformers, config_name)(**arguments, eos_token_id=eos_id, pad_token_id=eos_id)
     config.architectures = [model_name]
     config.save_pretrained(dst)
     shutil.copy(src / "model.safetensors", dst / "model.safetensors")

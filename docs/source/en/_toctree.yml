@@ -753,6 +753,8 @@
         title: HyperNix0xV3-2
       - local: model_doc/hypernix0x_v3_3
         title: HyperNix0xV3-3
+      - local: model_doc/hypernix0x_v4
+        title: HyperNix0xV4
       - local: model_doc/hy_v3
         title: HYV3
       - local: model_doc/hy_v4
