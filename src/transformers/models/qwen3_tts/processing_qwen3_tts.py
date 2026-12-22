@@ -141,6 +141,8 @@ class Qwen3TTSProcessor(ProcessorMixin):
             "trailing_text_mask",
             "input_features",
             "feature_attention_mask",
+            "speaker_embeddings",
+            "labels",
         ]
 
     @auto_docstring

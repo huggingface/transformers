@@ -223,6 +223,22 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             },
         )
 
+    def test_model_input_names(self):
+        # overridden: no call returns every input. A recording gives its voice's mel features, a precomputed voice its
+        # `speaker_embeddings`, and a training target the `labels`
+        processor = self.get_processor()
+        cloning = processor(text=self.prepare_text_inputs(modalities=["audio"]), audio=self.prepare_audio_inputs())
+        conversation = [
+            {"role": "user", "content": "Hello there."},
+            {"role": "assistant", "content": [{"type": "audio", "audio": waveform(4800)}]},
+        ]
+        training = processor(
+            text=processor.apply_chat_template(conversation),
+            audio_codes=[torch.randint(0, 8, (5, NUM_CODE_GROUPS))],
+            speaker_embeddings=torch.zeros(1, 8),
+        )
+        self.assertSetEqual(set(cloning) | set(training), set(processor.model_input_names))
+
     # helpers
     def ids(self, processor, text):
         return processor.tokenizer.encode(text, add_special_tokens=False)
