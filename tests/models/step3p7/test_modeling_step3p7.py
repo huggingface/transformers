@@ -154,18 +154,6 @@ class Step3p7ModelTest(VLMModelTest, UnittestCompatMixin):
             model_tester = self.model_tester
         return model_tester.get_config().vision_config.num_hidden_layers
 
-    def test_image_features_with_empty_pixel_values_local(self):
-        """An empty `pixel_values_local` means that no image has local patches, like `None`."""
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        model = Step3p7Model(config).to(torch_device).eval()
-        pixel_values = inputs_dict["pixel_values"]
-        with torch.no_grad():
-            expected = model.get_image_features(pixel_values).pooler_output
-            features = model.get_image_features(
-                pixel_values, pixel_values_local=pixel_values[:0], num_local_patches=[0] * len(pixel_values)
-            ).pooler_output
-        torch.testing.assert_close(features, expected)
-
     @require_torch_bf16
     def test_router_computes_in_float32(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()

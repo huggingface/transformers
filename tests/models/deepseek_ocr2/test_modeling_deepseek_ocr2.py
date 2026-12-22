@@ -110,15 +110,11 @@ class DeepseekOcr2ModelTest(VLMModelTest, UnittestCompatMixin):
         pass
 
     def test_image_features_with_empty_pixel_values_local(self):
-        """An empty `pixel_values_local` means that no image has local patches, like `None`."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = DeepseekOcr2Model(config).to(torch_device).eval()
         pixel_values = inputs_dict["pixel_values"]
-        with torch.no_grad():
-            expected = model.get_image_features(pixel_values).pooler_output
-            features = model.get_image_features(
-                pixel_values, pixel_values_local=pixel_values[:0], num_local_patches=[0] * len(pixel_values)
-            ).pooler_output
+        expected = model.get_image_features(pixel_values).pooler_output
+        features = model.get_image_features(pixel_values, pixel_values[:0], [0] * len(pixel_values)).pooler_output
         torch.testing.assert_close(features, expected)
 
     def _image_features_prepare_config_and_inputs(self):
