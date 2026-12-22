@@ -235,6 +235,8 @@ class PagedAttentionCache:
         if self.fp8_kv_cache:
             # Whether the attention consumes the FP8 states, otherwise they are dequantized when read from the cache
             self.fp8_attention = flash_attn_supports_fp8(config._attn_implementation)
+            # Whether the attention quantizes the query as well, None to let it decide
+            self.fp8_query = continuous_batching_config.fp8_query
             # The 0-dim scales of the keys and values of each layer, each with its own storage as kernels may expect.
             # They are calibrated on the first batch (see `_quantize_kv`), a null scale meaning "not calibrated"
             self.kv_scales = {
@@ -557,6 +559,8 @@ class PagedAttentionCache:
                 k_cache, v_cache = k_cache.view(torch.float8_e4m3fn), v_cache.view(torch.float8_e4m3fn)
                 key_states, value_states = fp8_states
                 kwargs["k_descale"], kwargs["v_descale"] = k_scale, v_scale
+                if self.fp8_query is not None:
+                    kwargs["fp8_query"] = self.fp8_query
             kwargs["k_cache"] = k_cache
             kwargs["v_cache"] = v_cache
 
@@ -578,6 +582,8 @@ class PagedAttentionCache:
                     key_states, value_states = (x.view(torch.float8_e4m3fn) for x in (key_states, value_states))
                     if self.fp8_attention:
                         kwargs["k_descale"], kwargs["v_descale"] = k_scale, v_scale
+                        if self.fp8_query is not None:
+                            kwargs["fp8_query"] = self.fp8_query
                     else:
                         key_states = key_states.to(self.dtype) * k_scale
                         value_states = value_states.to(self.dtype) * v_scale

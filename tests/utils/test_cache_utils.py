@@ -15,6 +15,7 @@
 import copy
 import unittest
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import pytest
 from packaging import version
@@ -111,7 +112,11 @@ if is_torch_available():
     from transformers.integrations.heterogeneity.configuration_utils import (
         AmbiguousGlobalPerLayerAttributeError,
     )
-    from transformers.modeling_flash_attention_utils import _lazy_define_process_function
+    from transformers.modeling_flash_attention_utils import (
+        _flash_attention_forward,
+        _lazy_define_process_function,
+        flash_attn_supports_fp8,
+    )
 
 
 # FIXME: offloaded cache is skipped becase it needs `offload_only_non_sliding=False`
@@ -382,6 +387,43 @@ class CacheTest(unittest.TestCase):
             _lazy_define_process_function(flash_varlen_fn_no_fp8)(
                 query_length=1, key_length=4, is_causal=True, k_descale=descale, descale_shape=(3, 2)
             )
+
+    def test_flash_attention_fp8_query(self):
+        """
+        Tests that, with FP8 keys and values, the query is quantized with a `q_descale` only when `fp8_query` asks for
+        it (by default, only on CUDA), and that the output is cast back to the dtype of the query.
+        """
+        seen = {}
+
+        def flash_varlen_fn(q, k, v, cu_seqlens_q, cu_seqlens_k, q_descale=None, k_descale=None, v_descale=None):
+            pass
+
+        def flash_fn(q, k, v, q_descale=None, k_descale=None, v_descale=None, **kwargs):
+            seen["q_dtype"], seen["q_descale"] = q.dtype, q_descale
+            return torch.zeros(q.shape, dtype=torch.float32)
+
+        fns = (flash_fn, flash_varlen_fn, None, None, None), (_lazy_define_process_function(flash_varlen_fn), dict)
+        query = torch.randn(1, 3, 4, 8, dtype=torch.bfloat16)
+        keys, values = (torch.randn(1, 3, 2, 8).to(torch.float8_e4m3fn) for _ in range(2))
+        descale = torch.tensor(0.5)
+        with patch("transformers.modeling_flash_attention_utils.lazy_import_flash_attention", return_value=fns):
+            for fp8_query in (None, False, True):
+                out = _flash_attention_forward(
+                    query, keys, values, None, 3, True, k_descale=descale, v_descale=descale, fp8_query=fp8_query
+                )
+                self.assertEqual(out.dtype, torch.bfloat16)
+                self.assertEqual(seen["q_dtype"], torch.float8_e4m3fn if fp8_query else torch.bfloat16)
+                self.assertEqual(seen["q_descale"] is not None, bool(fp8_query))
+            torch.testing.assert_close(
+                seen["q_descale"][0, 0], query.abs().amax().float() / torch.finfo(torch.float8_e4m3fn).max
+            )
+
+        # The FP8 kernels on CUDA need Hopper or newer
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.get_device_capability", return_value=(8, 0)),
+        ):
+            self.assertFalse(flash_attn_supports_fp8("flash_attention_3"))
 
     def test_fp8_quantized_cache_rejects_group_wise_options(self):
         """Tests that the `fp8` backend, which quantizes per-tensor, does not silently drop the group-wise options."""

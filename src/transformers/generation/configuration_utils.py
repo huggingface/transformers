@@ -1740,6 +1740,10 @@ class ContinuousBatchingConfig:
             `"fp8"`) to halve the cache footprint: each layer then quantizes its keys and values with per-tensor scales,
             calibrated on the first batch. Flash attention kernels taking `k_descale` / `v_descale` consume the FP8
             states directly, other attention implementations get them dequantized.
+        fp8_query (`bool`, *optional*):
+            With an FP8 KV cache consumed by the attention kernel, whether the query is quantized to FP8 as well (with
+            a per-tensor scale) or left in the model dtype. If `None`, it is quantized on CUDA, where FA3 needs the
+            query in the dtype of the keys, and left in the model dtype elsewhere.
         use_async_batching (`bool`, *optional*):
             Whether to enable async double-buffering, which removes CPU overhead from the continuous batching
             loop at the cost of doubled VRAM usage. Auto-detected when `None`.
@@ -1837,6 +1841,9 @@ class ContinuousBatchingConfig:
 
     # The dtype of the KV cache. If None, the dtype of the model is used. Can be set to torch.float8_e4m3fn (or "fp8")
     kv_cache_dtype: Union["torch.dtype", str, None] = None
+
+    # With an FP8 KV cache, whether the query is quantized to FP8 too. If None, it is quantized on CUDA only
+    fp8_query: bool | None = None
 
     # Enables asynchronous batching. This removes the CPU overhead from the continuous batching loop, at the cost of
     # doubling the VRAM usage. If None, will be automatically detected.

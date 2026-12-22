@@ -957,6 +957,13 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(out_values.dtype, torch.float8_e4m3fn)
         self.assertIs(kwargs["k_descale"], k_scale)
         self.assertIs(kwargs["v_descale"], v_scale)
+        self.assertNotIn("fp8_query", kwargs)  # by default, the attention decides whether to quantize the query
+
+        # `fp8_query` is routed to the attention along with the descales
+        cache.fp8_query = False
+        _, _, _, _, kwargs = update(past_length=5, query_length=1, fp8_attention=True)
+        self.assertIs(kwargs["fp8_query"], False)
+        cache.fp8_query = None
 
         # The block table update returns the quantized new states, for the kernel to append them to the FP8 cache
         new_keys, _, out_keys, _, kwargs = update(

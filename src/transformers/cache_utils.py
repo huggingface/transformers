@@ -1186,14 +1186,19 @@ class Fp8QuantizedLayer(BaseQuantizedLayer):
             Whether the attention implementation consumes FP8 states (see `flash_attn_supports_fp8`). If so, the
             FP8 states are returned as-is, and their scales are routed to the attention through its kwargs, as
             `k_descale` and `v_descale`. Otherwise, the states are dequantized.
+        fp8_query (`bool`, *optional*):
+            With `fp8_attention`, whether the attention quantizes the query to FP8 as well, or leaves it in its dtype.
+            Routed to the attention through its kwargs. If `None`, the attention decides (see
+            `_flash_attention_forward`).
     """
 
     fp8_dtype = torch.float8_e4m3fn
     fp8_max = torch.finfo(fp8_dtype).max
 
-    def __init__(self, fp8_attention: bool = False):
+    def __init__(self, fp8_attention: bool = False, fp8_query: bool | None = None):
         super().__init__()
         self.fp8_attention = fp8_attention
+        self.fp8_query = fp8_query
 
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
         super().lazy_initialization(key_states, value_states)
@@ -1255,6 +1260,8 @@ class Fp8QuantizedLayer(BaseQuantizedLayer):
         if return_fp8:
             keys_to_return, kwargs["k_descale"] = self._quantized_keys
             values_to_return, kwargs["v_descale"] = self._quantized_values
+            if self.fp8_query is not None:
+                kwargs["fp8_query"] = self.fp8_query
             return keys_to_return, values_to_return
 
         keys_to_return = self._dequantize(self._quantized_keys)
@@ -2456,9 +2463,12 @@ class QuantizedCache(Cache):
             Quantization is done per-channel according to a set `q_group_size` for both keys and values.
         residual_length (`int`, *optional*, defaults to 128):
             Maximum capacity for the original precision cache.
+        fp8_query (`bool`, *optional*):
+            Only for the `fp8` backend, when the attention consumes the FP8 states: whether it quantizes the query to
+            FP8 as well. If `None`, the attention decides, see `_flash_attention_forward`.
 
-    The last five arguments configure the group-wise integer backends. The `fp8` backend quantizes per-tensor and
-    rejects them.
+    The group-wise arguments (`nbits` to `residual_length`) configure the integer backends. The `fp8` backend
+    quantizes per-tensor and rejects them.
     """
 
     def __init__(
@@ -2470,6 +2480,7 @@ class QuantizedCache(Cache):
         axis_value: int | None = None,
         q_group_size: int | None = None,
         residual_length: int | None = None,
+        fp8_query: bool | None = None,
     ):
         group_wise_kwargs = {
             "nbits": nbits,
@@ -2498,8 +2509,13 @@ class QuantizedCache(Cache):
                 )
             from .modeling_flash_attention_utils import flash_attn_supports_fp8
 
-            layer_kwargs = {"fp8_attention": flash_attn_supports_fp8(config._attn_implementation)}
+            layer_kwargs = {
+                "fp8_attention": flash_attn_supports_fp8(config._attn_implementation),
+                "fp8_query": fp8_query,
+            }
         else:
+            if fp8_query is not None:
+                raise ValueError("`fp8_query` is only supported by the `fp8` backend.")
             # The unset ones are left out, so that the layer's own defaults apply
             layer_kwargs = {name: value for name, value in group_wise_kwargs.items() if value is not None}
 
