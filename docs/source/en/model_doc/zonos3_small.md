@@ -26,7 +26,8 @@ ZONOS3-Small is an audio-language model by [Zyphra](https://huggingface.co/Zyphr
 ZONOS3-Small scales the [ZONOS3-Mini](./zonos3_mini) architecture ([technical report](https://huggingface.co/papers/2611.16525)) and makes it read audio and write text.
 
 - **Backbone**: 48 layers of width 2560 in the same pattern, three [Gated DeltaNet](https://huggingface.co/papers/2412.06464) layers then one attention layer, with 256-expert feed-forwards (eight per token).
-- **Audio encoder**: a 16-layer bidirectional transformer over [ZAC-1](./zac) latents replaces Mini's speaker encoder; the same encoder reads a voice reference, a recording to transcribe or a sound to describe.
+- **Wave encoder**: transformer stages over patches of the 44.1 kHz waveform, with attention limited to a sliding window, give one latent per 2940 samples of the audio the model listens to.
+- **Audio encoder**: a 16-layer bidirectional transformer over these latents replaces Mini's speaker encoder; the same encoder reads a voice reference, a recording to transcribe or a sound to describe.
 - **Two heads**: a text head next to the per-codebook audio heads.
 - **Block [attention residuals](https://huggingface.co/papers/2603.15031)**: sublayers mix blocks of four layers instead of every earlier output.
 
@@ -279,6 +280,10 @@ processor.save_audio(audio, "output_sound.wav")
 ## Zonos3SmallAudioEncoderConfig
 
 [[autodoc]] Zonos3SmallAudioEncoderConfig
+
+## Zonos3SmallWaveEncoderConfig
+
+[[autodoc]] Zonos3SmallWaveEncoderConfig
 
 ## Zonos3SmallProcessor
 

@@ -16,6 +16,11 @@ import argparse
 import json
 import math
 import os
+import re
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
 
 from transformers import (
     AutoTokenizer,
@@ -28,6 +33,8 @@ from transformers import (
 
 # The weights load as they are, through the `zonos3_small` entry of `conversion_mapping.py`. This script writes the
 # three JSON files the checkpoint repo needs: every key the files already hold keeps its value, keys are only added.
+# It also writes the wave encoder's weights (the checkpoint's `wave_encoder.safetensors`) as one more shard, with the
+# index that lists it.
 CONFIG_RENAMES = {
     "block_attnres_block_size": "attention_residual_block_size",
     "text_pad_token_id": "audio_token_id",
@@ -42,6 +49,17 @@ UNUSED_CONFIG_FIELDS = {
 }
 
 AUDIO_TOKENIZER_REPO = "Zyphra/ZAC-1"
+
+WAVE_ENCODER_SHARD = "model-wave_encoder.safetensors"
+WAVE_ENCODER_RENAMES = {
+    "norm1": "input_layernorm",
+    "norm2": "post_attention_layernorm",
+    "attention_out": "attn.o_proj",
+    "attention_scale": "attn_layer_scale",
+    "ffn_scale": "mlp_layer_scale",
+    "ffn.0": "fc1",
+    "ffn.3": "fc2",
+}
 
 
 def read_json(directory: str, name: str) -> dict:
@@ -96,8 +114,69 @@ def convert_config(input_dir: str, tokenizer) -> dict:
     added["audio_start_token_id"] = tokenizer.convert_tokens_to_ids("⟨audio⟩")
     if added["audio_start_token_id"] == tokenizer.unk_token_id:
         raise ValueError("The tokenizer has no `⟨audio⟩` token.")
+    added["wave_encoder_config"] = convert_wave_encoder_config(os.path.join(input_dir, original["wave_encoder"]))
     Zonos3SmallConfig(**{**original, **added})  # validates the merged fields
     return add_keys(original, added)
+
+
+def convert_wave_encoder_config(path: str) -> dict:
+    with safe_open(path, framework="pt") as f:
+        layout = json.loads(f.metadata()["layout"])
+        stages = layout["stages"]
+        widths = [f.get_slice(f"{stage['prefix']}.output_proj.weight").get_shape() for stage in stages]
+        depths = [
+            len({key.split(".layers.")[1].split(".")[0] for key in f.keys() if f"{stage['prefix']}.layers." in key})
+            for stage in stages
+        ]
+        mlp_size = f.get_slice(f"{stages[0]['prefix']}.layers.0.ffn.0.weight").get_shape()[0]
+    hidden_sizes = [hidden_size for _, hidden_size in widths]
+    return {
+        "model_type": "zonos3_small_wave_encoder",
+        "sampling_rate": layout["sample_rate"],
+        "internal_sampling_rate": layout["internal_sample_rate"],
+        "patch_sizes": [layout["patch_samples"], *(stage["merge_after"] for stage in stages[:-1])],
+        "hidden_sizes": hidden_sizes,
+        "depths": depths,
+        "sliding_windows": [stage["context"] for stage in stages],
+        "lookahead": layout["lookahead"],
+        "latent_size": widths[-1][0] * stages[-1]["merge_after"],
+        "head_dim": hidden_sizes[0] // stages[0]["heads"],
+        "mlp_ratio": mlp_size // hidden_sizes[0],
+    }
+
+
+def convert_wave_encoder(path: str, config: dict) -> dict[str, torch.Tensor]:
+    """
+    The wave encoder's weights under the model's names. The fused query / key / value rows are split, with the query
+    and key rows reordered from interleaved to rotate-half RoPE; a stage without an input projection gets the identity;
+    the columns of the input projections follow the model's order of the merged tokens.
+    """
+    head_dim = config["head_dim"]
+    state_dict = {}
+    with safe_open(path, framework="pt") as f:
+        prefixes = [stage["prefix"] for stage in json.loads(f.metadata()["layout"])["stages"]]
+        for key in f.keys():
+            stage_idx = max(
+                range(len(prefixes)), key=lambda idx: len(prefixes[idx]) * key.startswith(prefixes[idx] + ".")
+            )
+            name, tensor = key[len(prefixes[stage_idx]) + 1 :], f.get_tensor(key)
+            target = f"model.wave_encoder.stages.{stage_idx}."
+            if name.endswith("qkv.weight"):
+                query, key_, value = tensor.chunk(3)
+                for proj, weight in (("q_proj", query), ("k_proj", key_)):
+                    weight = weight.view(-1, head_dim // 2, 2, weight.shape[-1]).transpose(1, 2).reshape(weight.shape)
+                    state_dict[target + name.replace("qkv", f"attn.{proj}")] = weight.contiguous()
+                state_dict[target + name.replace("qkv", "attn.v_proj")] = value.contiguous()
+                continue
+            for old, new in WAVE_ENCODER_RENAMES.items():
+                name = re.sub(rf"\.{re.escape(old)}(\.|$)", rf".{new}\1", name)
+            state_dict[target + name] = tensor
+    for stage_idx, (hidden_size, patch_size) in enumerate(zip(config["hidden_sizes"], config["patch_sizes"])):
+        name = f"model.wave_encoder.stages.{stage_idx}.input_proj.weight"
+        weight = state_dict.get(name, torch.eye(hidden_size))
+        # the original stacks the merged tokens channel by channel, the model token by token
+        state_dict[name] = weight.unflatten(1, (-1, patch_size)).transpose(1, 2).flatten(1).contiguous()
+    return state_dict
 
 
 def convert_generation_config(input_dir: str, config: dict) -> dict:
@@ -107,11 +186,12 @@ def convert_generation_config(input_dir: str, config: dict) -> dict:
         # a sampled context-audio placeholder would open a context-audio position without audio
         suppress_tokens=[config["context_audio_token_id"]],
         do_sample=True,
-        temperature=1.2,
-        top_k=240,
-        top_p=0.8,
+        temperature=0.75,
+        top_k=80,
+        top_p=0.69,
+        repetition_penalty=2.4,
         max_new_tokens=2048,
-        # ZONOS3 fields: the frames and codebooks `repetition_penalty` applies to, when it is set
+        # ZONOS3 fields: the frames and codebooks `repetition_penalty` applies to
         repetition_window=96,
         repetition_codebooks=6,
     )
@@ -133,7 +213,7 @@ def convert_processor_config(input_dir: str, config: dict, tokenizer, audio_toke
         audio_stream_eos_id=config["audio_stream_eos_id"],
         audio_stream_bos_id=config["audio_stream_bos_id"],
         # the original's `refcomp_x` (listened audio) and `refcomp_x_tts` (voice references)
-        audio_latents_stride=original["refcomp_x"],
+        audio_latents_stride=original.get("refcomp_x_asr") or original["refcomp_x"],
         tts_audio_latents_stride=original["refcomp_x_tts"],
         audio_token=tokenizer.convert_ids_to_tokens(config["audio_token_id"]),
         context_audio_token=tokenizer.convert_ids_to_tokens(config["context_audio_token_id"]),
@@ -158,15 +238,21 @@ def convert(input_dir: str, output_dir: str, audio_tokenizer_repo: str):
         "processor_config.json",
         convert_processor_config(input_dir, config, tokenizer, audio_tokenizer_repo),
     )
+    path = os.path.join(input_dir, config["wave_encoder"])
+    state_dict = convert_wave_encoder(path, config["wave_encoder_config"])
+    save_file(state_dict, os.path.join(output_dir, WAVE_ENCODER_SHARD), metadata={"format": "pt"})
+    index = read_json(input_dir, "model.safetensors.index.json")
+    index["weight_map"].update(dict.fromkeys(state_dict, WAVE_ENCODER_SHARD))
+    write_json(output_dir, "model.safetensors.index.json", index)
     print(f"Saved to {output_dir}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Write the transformers config files of a ZONOS3-Small checkpoint; its weights are not rewritten."
+        description="Write the transformers config files and the wave-encoder shard of a ZONOS3-Small checkpoint."
     )
     parser.add_argument("--input_dir", required=True, help="Local snapshot of the checkpoint.")
-    parser.add_argument("--output_dir", required=True, help="Where to write the three JSON files.")
+    parser.add_argument("--output_dir", required=True, help="Where to write the JSON files and the shard.")
     parser.add_argument(
         "--audio_tokenizer_repo", default=AUDIO_TOKENIZER_REPO, help="ZAC-1 repo (codec and feature extractor)."
     )
