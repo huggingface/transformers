@@ -229,6 +229,15 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"^inject_scale", "model.inject_scale"),
             WeightRenaming(r"^loop_embed\.", "model.loop_embed."),
         ],
+        "hypernix0x_v4_2": [
+            WeightRenaming(r"^embed\.", "model.embed_tokens."),
+            WeightRenaming(r"^norm_out\.", "model.norm."),
+            WeightRenaming(r"^blocks\.", "model.layers."),
+            WeightRenaming(r"^compress", "model.compress"),
+            WeightRenaming(r"^inject_norm\.", "model.inject_norm."),
+            WeightRenaming(r"^inject_scale", "model.inject_scale"),
+            WeightRenaming(r"^loop_embed\.", "model.loop_embed."),
+        ],
         # Dory checkpoints store each decoder layer as an attention block followed by an mlp block
         "dory": [
             LayerPairCollapse(),

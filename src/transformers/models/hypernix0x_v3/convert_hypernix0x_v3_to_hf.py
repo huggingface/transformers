@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Convert a HyperNix0xV3, V3-2, V3-3, V4 or V4.1 (and V4-MoE, V4.1-MoE) folder (what `hnx brew` saves) to
+"""Convert a HyperNix0xV3, V3-2, V3-3, V4, V4.1 or V4.2 (and their MoE forms) folder (what `hnx brew` saves) to
 Transformers.
 
 ```bash
@@ -37,6 +37,8 @@ ARCHS = {
     "hypernix0x-v4-moe": ("HyperNix0xV4Config", "HyperNix0xV4ForCausalLM"),
     "hypernix0x-v4.1": ("HyperNix0xV41Config", "HyperNix0xV41ForCausalLM"),
     "hypernix0x-v4.1-moe": ("HyperNix0xV41Config", "HyperNix0xV41ForCausalLM"),
+    "hypernix0x-v4.2": ("HyperNix0xV42Config", "HyperNix0xV42ForCausalLM"),
+    "hypernix0x-v4.2-moe": ("HyperNix0xV42Config", "HyperNix0xV42ForCausalLM"),
 }
 
 END_OF_TEXT = ("<|endoftext|>", "</s>", "<eos>", "<|end_of_text|>")
@@ -119,6 +121,19 @@ def convert_v41_config(native: dict, weights: Path | None = None) -> dict:
     return out
 
 
+def convert_v42_config(native: dict, weights: Path | None = None) -> dict:
+    """Transformers config arguments for a HyperNix0xV4.2 `config.json`: V4.1's, plus its five switches."""
+    out = convert_v41_config(native, weights)
+    out.update(
+        value_residual=native.get("value_residual", True),
+        attn_gate=native.get("attn_gate", True),
+        qk_norm=native.get("qk_norm", True),
+        canon_kernel=native.get("canon_kernel", 4),
+        ln_scaling=native.get("ln_scaling", True),
+    )
+    return out
+
+
 def convert_config(native: dict) -> dict:
     """Transformers config arguments for a HyperNix V3-family `config.json`."""
     out = {
@@ -184,7 +199,7 @@ def convert(input_dir: str, output_dir: str) -> None:
     native = json.loads((src / "config.json").read_text(encoding="utf-8"))
     arch = str(native.get("arch", "")).lower()
     if arch not in ARCHS:
-        raise ValueError(f"{src} is not a HyperNix0xV3-family, V4 or V4.1 model (arch {arch!r})")
+        raise ValueError(f"{src} is not a HyperNix0xV3-family, V4, V4.1 or V4.2 model (arch {arch!r})")
     config_name, model_name = ARCHS[arch]
     dst.mkdir(parents=True, exist_ok=True)
     tokenizer = src / "tokenizer.json" if (src / "tokenizer.json").is_file() else src / "tokenizer" / "tokenizer.json"
@@ -195,7 +210,9 @@ def convert(input_dir: str, output_dir: str) -> None:
             t["id"] for t in json.loads(tokenizer.read_text(encoding="utf-8"))["added_tokens"] if t["content"] == eos
         )
     weights = src / "model.safetensors"
-    if arch.startswith("hypernix0x-v4.1"):
+    if arch.startswith("hypernix0x-v4.2"):
+        arguments = convert_v42_config(native, weights)
+    elif arch.startswith("hypernix0x-v4.1"):
         arguments = convert_v41_config(native, weights)
     elif arch.startswith("hypernix0x-v4"):
         arguments = convert_v4_config(native, weights)

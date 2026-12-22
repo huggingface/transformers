@@ -250,6 +250,7 @@ if TYPE_CHECKING:
     from .hypernix0x_v3_3 import *
     from .hypernix0x_v4 import *
     from .hypernix0x_v4_1 import *
+    from .hypernix0x_v4_2 import *
     from .ibert import *
     from .idefics import *
     from .idefics2 import *
