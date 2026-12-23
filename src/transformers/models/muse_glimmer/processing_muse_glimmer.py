@@ -57,14 +57,24 @@ class MuseGlimmerProcessor(ProcessorMixin):
         ``<|patch|>`` tokens per image and ``num_image_patches`` the number of pixel-value patch rows.
         """
         vision_data = {}
+        merged_kwargs = self._merge_kwargs(**kwargs)
         if image_sizes is not None:
             merge_size = self.image_processor.merge_size
             num_image_patches = [
-                self.image_processor.get_number_of_image_patches(height, width, kwargs)
+                self.image_processor.get_number_of_image_patches(height, width, merged_kwargs["images_kwargs"])
                 for height, width in image_sizes
             ]
             num_image_tokens = [patches // merge_size**2 for patches in num_image_patches]
             vision_data.update(num_image_tokens=num_image_tokens, num_image_patches=num_image_patches)
+
+        if video_sizes is not None:
+            videos_kwargs = self.video_processor._merge_and_standardize_kwargs(**merged_kwargs["videos_kwargs"])
+            merge_size = self.video_processor.merge_size
+            num_video_patches = [
+                self.video_processor.get_num_of_video_patches(*video_size, videos_kwargs) for video_size in video_sizes
+            ]
+            num_video_tokens = [(num_patches // merge_size**2) for num_patches in num_video_patches]
+            vision_data["num_video_tokens"] = num_video_tokens
         return MultiModalData(**vision_data)
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
@@ -94,8 +104,9 @@ class MuseGlimmerProcessor(ProcessorMixin):
             timestamps.append(timestamps[-1] if timestamps else 0.0)
 
         replacement_str = self.video_start_token
+        timestamp_format = self.video_processor.frame_timestamp_format
         for g, ts in enumerate(timestamps):
-            replacement_str += f"Time: {ts:.1f}s" + self.video_token * tokens_per_group
+            replacement_str += timestamp_format.format(timestamp=ts) + self.video_token * tokens_per_group
             replacement_str += self.video_sep_token if g < n_frames - 1 else self.video_end_token
         return replacement_str
 

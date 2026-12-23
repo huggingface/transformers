@@ -33,14 +33,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -175,7 +173,7 @@ class Glm46VVisionText2TextModelTester:
 
 
 @require_torch
-class Glm46VModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class Glm46VModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     all_model_classes = (Glm46VModel, Glm46VForConditionalGeneration) if is_torch_available() else ()
 
     model_split_percents = [0.7, 0.9]  # model too big to split at 0.5
@@ -272,6 +270,7 @@ class Glm46VIntegrationTest(unittest.TestCase):
         EXPECTED_DECODED_TEXTS = Expectations(
             {
                 (None, None): "\nWhat kind of dog is this?\n<think>Got it, let's look at the image. The animal in the picture doesn't look like a dog; it's actually a cat. Specifically",
+                ("cuda", (8, 6)): "\nWhat kind of dog is this?\n<think>Got it, let's look at the image. The animal in the picture doesn't look like a dog. Wait, it's a cat,",
                 ("xpu", 5): "\nWhat kind of dog is this?\n<think>Got it, let's look at the image. The animal in the picture doesn't look like a dog. Wait, it's a cat,",
             }
         )

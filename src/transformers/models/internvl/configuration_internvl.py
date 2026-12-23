@@ -108,7 +108,7 @@ class InternVLConfig(PreTrainedConfig):
     model_type = "internvl"
     sub_configs_defaults = {
         "text_config": SubConfigSpec(config_class=AutoConfig, model_type="qwen2"),
-        "vision_config": SubConfigSpec(config_class=InternVLVisionConfig),
+        "vision_config": InternVLVisionConfig,
     }
 
     vision_config: dict | PreTrainedConfig | None = None
@@ -119,7 +119,7 @@ class InternVLConfig(PreTrainedConfig):
     projector_hidden_act: str = "gelu"
     vision_feature_layer: int | list[int] = -1
     vision_feature_select_strategy: str = "default"
-    tie_word_embeddings: bool = True
+    tie_word_embeddings: bool = False
 
 
 __all__ = ["InternVLVisionConfig", "InternVLConfig"]

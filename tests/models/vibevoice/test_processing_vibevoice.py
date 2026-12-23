@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import tempfile
 import unittest
 
 from parameterized import parameterized
@@ -27,16 +26,10 @@ from ...test_processing_common import MODALITY_INPUT_DATA, ProcessorTesterMixin
 class VibeVoiceProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = VibeVoiceProcessor
     audio_input_name = "input_values"
+    model_id = "vibevoice/VibeVoice-1.5B-hf"
 
     @classmethod
-    def setUpClass(cls):
-        cls.checkpoint = "vibevoice/VibeVoice-1.5B-hf"
-        processor = VibeVoiceProcessor.from_pretrained(cls.checkpoint)
-        cls.tmpdirname = tempfile.mkdtemp()
-        processor.save_pretrained(cls.tmpdirname)
-        cls.full_tmpdirname = cls.tmpdirname
-
-    def prepare_processor_dict(self):
+    def prepare_processor_dict(cls):
         return {
             "chat_template": """{%- set system_prompt = system_prompt | default(" Transform the text provided by various speakers into speech output, utilizing the distinct voice of each respective speaker.\n") -%}
 {{ system_prompt -}}
@@ -82,8 +75,8 @@ class VibeVoiceProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 {%- endif %}"""
         }
 
-    @require_librosa
     @parameterized.expand([(1, "np"), (1, "pt"), (2, "np"), (2, "pt")])
+    @require_librosa
     def test_apply_chat_template_audio(self, batch_size: int, return_tensors: str):
         if return_tensors == "np":
             self.skipTest("VibeVoice only supports PyTorch tensors")

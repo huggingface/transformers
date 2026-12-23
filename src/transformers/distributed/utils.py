@@ -13,12 +13,18 @@
 # limitations under the License.
 from __future__ import annotations
 
+import math
 import os
 import warnings
 from datetime import timedelta
 from typing import TYPE_CHECKING, TypeGuard
 
-from ..utils import is_torch_available, is_torch_distributed_available, is_torch_greater_or_equal, logging
+from ..utils import (
+    is_torch_available,
+    is_torch_distributed_available,
+    is_torch_greater_or_equal,
+    logging,
+)
 
 
 logger = logging.get_logger(__name__)
@@ -35,6 +41,11 @@ if is_torch_available():
     import torch
 
 
+def _check_distributed_checkpointing_available() -> bool:
+    # `torch.distributed.checkpoint.hf_storage` (HuggingFaceStorageReader/Writer) first ships in torch 2.8.
+    return is_torch_distributed_available() and is_torch_greater_or_equal("2.8")
+
+
 def _is_torch_distributed_initialized() -> bool:
     if not is_torch_distributed_available():
         return False
@@ -49,10 +60,21 @@ def is_dtensor(obj: object) -> TypeGuard[DTensor]:
     return isinstance(obj, DTensor)
 
 
+def to_local(tensor: torch.Tensor) -> torch.Tensor:
+    """Returns the local shard of a DTensor, or the tensor itself otherwise."""
+    return tensor.to_local() if is_dtensor(tensor) else tensor
+
+
 def _get_torch_distributed_rank() -> int:
     if not _is_torch_distributed_initialized():
         return 0
     return torch.distributed.get_rank()
+
+
+def _warning_once_on_rank_zero(message: str) -> None:
+    """Log a warning once per process, on rank 0 only."""
+    if _get_torch_distributed_rank() == 0:
+        logger.warning_once(message)
 
 
 def _get_torch_distributed_world_size() -> int:
@@ -83,6 +105,16 @@ def get_distributed_backend(device_type: str) -> str | None:
     return dist_backend
 
 
+def _bind_local_device(device_type: str, local_rank: int) -> torch.device:
+    """Bind this process to its accelerator and return the device (no binding on CPU)."""
+    if device_type == "cpu":
+        return torch.device(device_type)
+    # torch_tpu gives each process a single chip, always at index 0
+    device_index = torch.accelerator.current_device_index() if device_type == "tpu" else local_rank
+    torch.accelerator.set_device_index(device_index)
+    return torch.device(device_type, device_index)
+
+
 def _ensure_torch_distributed(device_type: str | None = None):
     """Initialize torch.distributed if not already initialized.
 
@@ -106,10 +138,11 @@ def _ensure_torch_distributed(device_type: str | None = None):
             # Bind the accelerator before init so the process group is created with a
             # device_id, otherwise collectives like barrier() warn (and may spin up an
             # extra NCCL comm) about the missing device binding.
-            device_id = None
-            if device_type != "cpu":
-                torch.accelerator.set_device_index(local_rank)
-                device_id = torch.device(device_type, local_rank)
+            device = _bind_local_device(device_type, local_rank)
+            # Only pass device_id to backends that support communicator splitting, for now we limit
+            # it to NCCL: a bound device makes DeviceMesh create its subgroups with `split_group`,
+            # which fails on backends without split support (e.g. Neuron).
+            device_id = device if backend == "nccl" else None
             torch.distributed.init_process_group(
                 backend=backend,
                 rank=rank,
@@ -147,10 +180,10 @@ class TransformersDeviceMesh:
 
     dense layers and experts are sharded differently, so they need different views of the same ranks.
 
-        dense  : (pp, fsdp, tp)     attention, dense MLPs, embeddings, lm_heads
-        expert : (pp, efsdp, ep)    experts
+        dense  : (pp, dp_replicate, fsdp, tp)     attention, dense MLPs, embeddings, lm_heads
+        expert : (pp, dp_replicate, efsdp, ep)    experts
 
-    Both views cover the same world, so pp * fsdp * tp == pp * efsdp * ep.
+    Both views cover the same world, so pp * dp_replicate * fsdp * tp == pp * dp_replicate * efsdp * ep.
     efsdp is not something you pick, it is whatever is left once ep is fixed. The relationship is as follow:
     efsdp = fsdp * tp / ep. It is the FSDP axis for expert weights same role `fsdp` plays for the dense params.
     There is no etp (expert tensor parallel) axis: with EP on, experts are never tensor-sharded. (for now)
@@ -176,12 +209,31 @@ class TransformersDeviceMesh:
     def __init__(self, dense_mesh: DeviceMesh, expert_mesh: DeviceMesh):
         self._dense_mesh = dense_mesh
         self._expert_mesh = expert_mesh
+        self._unit_meshes: dict[int, DeviceMesh] = {}
 
     def get_mesh(self, dims: str | tuple[str, ...]) -> DeviceMesh:
         """Select expert axes for `ep`/`efsdp`, otherwise dense axes; DeviceMesh handles slicing."""
         dims = (dims,) if isinstance(dims, str) else dims
         mesh = self._expert_mesh if "ep" in dims or "efsdp" in dims else self._dense_mesh
         return mesh[dims]
+
+    def get_unit_mesh(self, unit_number: int) -> DeviceMesh:
+        """
+        A 2-D unit-view of the `tp` mesh. We reshape it as (units, replicas), so every rank owns whole units
+        (e.g. attention heads). Built once per number of groups: projections that agree on it share the mesh
+        and its process groups.
+        """
+        from torch.distributed.device_mesh import DeviceMesh
+
+        tp_mesh = self.get_mesh("tp")
+        groups = math.gcd(unit_number, tp_mesh.size())
+        if groups not in self._unit_meshes:
+            self._unit_meshes[groups] = DeviceMesh(
+                device_type=tp_mesh.device_type,
+                mesh=tp_mesh.mesh.reshape(groups, tp_mesh.size() // groups),
+                mesh_dim_names=["tp", "unit_replicate"],
+            )
+        return self._unit_meshes[groups]
 
 
 # Retained for the legacy transformers.integrations.tensor_parallel API.
@@ -211,9 +263,7 @@ def initialize_tensor_parallelism(
             )
             device_type = "cpu"
         if device_type != "cpu":
-            local_rank = int(os.environ["LOCAL_RANK"])
-            torch.accelerator.set_device_index(local_rank)
-            tp_device = torch.device(device_type, local_rank)
+            tp_device = _bind_local_device(device_type, int(os.environ.get("LOCAL_RANK", 0)))
             device_map = tp_device
         else:
             tp_device = torch.device(device_type)
@@ -228,7 +278,7 @@ def initialize_tensor_parallelism(
                     "Please provide a valid `device_mesh`."
                 )
             device_mesh = device_mesh["tp"]
-        device_map = torch.device(f"{device_mesh.device_type}:{int(os.environ['LOCAL_RANK'])}")
+        device_map = _bind_local_device(device_mesh.device_type, int(os.environ.get("LOCAL_RANK", 0)))
 
     return device_map, device_mesh
 
@@ -241,18 +291,13 @@ def initialize_fully_sharded_data_parallelism(distributed_config: DistributedCon
         stacklevel=2,
     )
     # `fully_shard` itself only needs torch>=2.6, but distributed checkpoint save/load
-    # (DCP + HuggingFaceStorageWriter) needs 2.7, so that is the effective requirement.
-    if distributed_config.fsdp_size > 1 and not is_torch_greater_or_equal("2.7"):
-        raise OSError("FSDP2 requires `torch>=2.7` (distributed checkpoint save/load).")
+    # (DCP + HuggingFaceStorageWriter) needs 2.8, so that is the effective requirement.
+    if distributed_config.fsdp_size > 1 and not is_torch_greater_or_equal("2.8"):
+        raise OSError("FSDP2 requires `torch>=2.8` (distributed checkpoint save/load).")
 
     device_type = torch._C._get_accelerator().type
 
-    if device_type != "cpu":
-        local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        torch.accelerator.set_device_index(local_rank)
-        device_map = torch.device(device_type, local_rank)
-    else:
-        device_map = torch.device(device_type)
+    device_map = _bind_local_device(device_type, int(os.environ.get("LOCAL_RANK", 0)))
 
     fsdp_size = distributed_config.fsdp_size
 
@@ -274,8 +319,13 @@ def initialize_distributed_mesh(
     distributed_config: DistributedConfig,
 ) -> tuple[torch.device | None, TransformersDeviceMesh | None]:
     """Create a device mesh containing every configured parallel dimension."""
-    mesh_shape = (distributed_config.pp_size, distributed_config.fsdp_size, distributed_config.tp_size)
-    if mesh_shape == (1, 1, 1):
+    mesh_shape = (
+        distributed_config.pp_size,
+        distributed_config.dp_replicate_size,
+        distributed_config.fsdp_size,
+        distributed_config.tp_size,
+    )
+    if mesh_shape == (1, 1, 1, 1):
         return None, None
 
     device_type = torch._C._get_accelerator().type
@@ -284,28 +334,28 @@ def initialize_distributed_mesh(
 
     _ensure_torch_distributed(device_type)
     world_size = torch.distributed.get_world_size()
-    expected_world_size = distributed_config.pp_size * distributed_config.fsdp_size * distributed_config.tp_size
+    expected_world_size = math.prod(mesh_shape)
     if expected_world_size != world_size:
         raise RuntimeError(
             f"The parallel mesh requires {expected_world_size} processes, but world_size is {world_size}."
         )
 
-    if device_type != "cpu":
-        local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        torch.accelerator.set_device_index(local_rank)
-        device_map = torch.device(device_type, local_rank)
-    else:
-        device_map = torch.device(device_type)
+    device_map = _bind_local_device(device_type, int(os.environ.get("LOCAL_RANK", 0)))
 
     dense_mesh = torch.distributed.init_device_mesh(
         device_type,
         mesh_shape,
-        mesh_dim_names=("pp", "fsdp", "tp"),
+        mesh_dim_names=("pp", "dp_replicate", "fsdp", "tp"),
     )
     expert_mesh = torch.distributed.init_device_mesh(
         device_type,
-        (distributed_config.pp_size, distributed_config.efsdp_size, distributed_config.ep_size),
-        mesh_dim_names=("pp", "efsdp", "ep"),
+        (
+            distributed_config.pp_size,
+            distributed_config.dp_replicate_size,
+            distributed_config.efsdp_size,
+            distributed_config.ep_size,
+        ),
+        mesh_dim_names=("pp", "dp_replicate", "efsdp", "ep"),
     )
     return device_map, TransformersDeviceMesh(dense_mesh, expert_mesh)
 
@@ -315,8 +365,8 @@ def gather_full_state_dict(model) -> dict[str, torch.Tensor]:
 
     Only rank 0 accumulates the result; other ranks return ``{}``.
     """
-    if not is_torch_greater_or_equal("2.7"):
-        raise OSError("Distributed checkpointing requires `torch>=2.7`.")
+    if not _check_distributed_checkpointing_available():
+        raise OSError("Distributed checkpointing requires `torch>=2.8` with `torch.distributed` available.")
 
     # Import here because otherwise it emits a warning every time it's imported on some hardware - this keeps the warning from
     # being emitted if the function is not used
@@ -327,65 +377,3 @@ def gather_full_state_dict(model) -> dict[str, torch.Tensor]:
     if _get_torch_distributed_rank() == 0:
         return full_state_dict
     return {}
-
-
-def save_model_checkpoint_distributed(model, checkpoint_dir: str) -> None:
-    """Save model parameters as standard HF-format sharded safetensors using
-    DCP + HuggingFaceStorageWriter with consolidation enabled.
-
-    Every rank first writes its own shard in parallel under
-    `<checkpoint_dir>/sharded/`, then a consolidation pass reads those shards
-    and emits HF-compatible `model-*-of-N.safetensors` (+ index) at
-    `<checkpoint_dir>/`. The result is a directory `from_pretrained` reads
-    through its normal path — no special flag needed at load time.
-    """
-    if not is_torch_greater_or_equal("2.7"):
-        raise OSError("Distributed checkpointing requires `torch>=2.7`.")
-
-    # Import here because otherwise it emits a warning every time it's imported on some hardware - this keeps the warning from
-    # being emitted if the function is not used
-    import torch.distributed.checkpoint as dcp
-    from torch.distributed.checkpoint.hf_storage import HuggingFaceStorageWriter
-    from torch.distributed.checkpoint.state_dict import get_model_state_dict
-
-    state_dict = get_model_state_dict(model)
-    dcp.save(
-        state_dict,
-        storage_writer=HuggingFaceStorageWriter(
-            path=checkpoint_dir,
-            save_distributed=True,
-            enable_consolidation=True,
-        ),
-    )
-    # Wait for rank 0 to finish writing the HF safetensors so other
-    # ranks don't return (and hit `from_pretrained`) before the files exist.
-    _distributed_barrier()
-
-
-def save_optimizer_distributed(model, optimizer, checkpoint_dir: str) -> None:
-    """Save optimizer state via DCP."""
-    if not is_torch_greater_or_equal("2.7"):
-        raise OSError("Distributed checkpointing requires `torch>=2.7`.")
-
-    # Import here because otherwise it emits a warning every time it's imported on some hardware - this keeps the warning from
-    # being emitted if the function is not used
-    import torch.distributed.checkpoint as dcp
-    from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
-
-    optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    dcp.save({"optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir)
-
-
-def load_optimizer_distributed(model, optimizer, checkpoint_dir: str) -> None:
-    """Load optimizer state via DCP."""
-    if not is_torch_greater_or_equal("2.7"):
-        raise OSError("Distributed checkpointing requires `torch>=2.7`.")
-
-    # Import here because otherwise it emits a warning every time it's imported on some hardware - this keeps the warning from
-    # being emitted if the function is not used
-    import torch.distributed.checkpoint as dcp
-    from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict, set_optimizer_state_dict
-
-    optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    dcp.load({"optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir)
-    set_optimizer_state_dict(model, optimizer, optimizer_state_dict)

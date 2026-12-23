@@ -45,7 +45,12 @@ class PhimoeConfig(PreTrainedConfig):
     ```"""
 
     model_type = "phimoe"
-    keys_to_ignore_at_inference = ["past_key_values"]
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        "layers.*.self_attn.o_proj": "rowwise",
+    }
     base_model_ep_plan = {
         "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
         "layers.*.mlp.experts.down_proj": "grouped_gemm",
@@ -53,6 +58,7 @@ class PhimoeConfig(PreTrainedConfig):
     }
 
     default_theta = 1000000.0
+    ignore_keys_at_rope_validation = {"short_mscale", "long_mscale"}
 
     vocab_size: int = 32064
     hidden_size: int = 4096

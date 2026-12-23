@@ -24,8 +24,11 @@ from transformers import (
     AutoTokenizer,
     GenerationConfig,
     GgufConfig,
+    Lfm2ForCausalLM,
+    Qwen2ForCausalLM,
     Qwen3_5ForCausalLM,
     Qwen3_5MoeForCausalLM,
+    Qwen3ForCausalLM,
 )
 from transformers.testing_utils import (
     require_gguf,
@@ -104,6 +107,13 @@ class GgufTokenizerTesterMixin:
                     from_gguf(text, add_special_tokens=False).input_ids,
                     reference(text, add_special_tokens=False).input_ids,
                 )
+
+    def test_tokenizer_matches_transformers_with_special_tokens(self):
+        """BOS and EOS come from the file's `add_bos_token` / `add_eos_token`, so they are added like the reference."""
+        from_gguf, reference = self.tokenizer, self.reference_tokenizer
+        for text in self.tokenizer_texts:
+            with self.subTest(text=text):
+                self.assertEqual(from_gguf(text).input_ids, reference(text).input_ids)
 
     def test_decodes_like_transformers(self):
         """The decoder comes from the tokenizer class, and nothing else here exercises it."""
@@ -480,6 +490,64 @@ class Qwen35MoeLargeGgufModelTest(GgufModelIntegrationTesterMixin, unittest.Test
     @unittest.skip("the bf16 checkpoint is ~70GB and split across shards the reader cannot open")
     def test_state_dict_matches_transformers(self):
         pass
+
+
+@require_torch_accelerator
+@slow
+class Lfm2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
+    gguf_repo = "LiquidAI/LFM2.5-230M-GGUF"
+    gguf_file = "LFM2.5-230M-BF16.gguf"
+    quantized_gguf_file = "LFM2.5-230M-Q4_K_M.gguf"
+    reference_repo = "LiquidAI/LFM2.5-230M"
+    model_class = Lfm2ForCausalLM
+
+    prompt = "The capital of France is Paris. The capital of Germany is"
+    expected_completion = " Berlin"
+
+
+@require_torch_accelerator
+@slow
+class Qwen2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
+    gguf_repo = "bartowski/Qwen2.5-0.5B-Instruct-GGUF"
+    gguf_file = "Qwen2.5-0.5B-Instruct-f16.gguf"
+    quantized_gguf_file = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+    reference_repo = "Qwen/Qwen2.5-0.5B-Instruct"
+    model_class = Qwen2ForCausalLM
+
+    prompt = "The capital of France is Paris. The capital of Germany is"
+    expected_completion = " Berlin"
+    # bartowski's unquantized GGUF is stored in float16 while the reference checkpoint is bfloat16, so
+    # tiny weights and biases near float16's subnormal floor differ by up to 2^-25 (~2.98e-8 abs, ~3.61e-7 rel).
+    inexact_params = {"weight": 1e-6, "bias": 1e-6}
+
+    def test_config_matches_transformers(self):
+        # Qwen2.5-0.5B-Instruct's config.json sets max_window_layers=21 even though
+        # use_sliding_window=False; GGUF does not record that unused field.
+        self.assertFalse(self.model.config.use_sliding_window)
+        self.assertIsNone(self.model.config.sliding_window)
+        ref_max_window = AutoConfig.from_pretrained(self.reference_repo).max_window_layers
+        with unittest.mock.patch.object(self.model.config, "max_window_layers", ref_max_window):
+            super().test_config_matches_transformers()
+
+
+@require_torch_accelerator
+@slow
+class Qwen3GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
+    gguf_repo = "unsloth/Qwen3-0.6B-GGUF"
+    gguf_file = "Qwen3-0.6B-BF16.gguf"
+    quantized_gguf_file = "Qwen3-0.6B-Q4_K_M.gguf"
+    reference_repo = "Qwen/Qwen3-0.6B"
+    model_class = Qwen3ForCausalLM
+
+    prompt = "The capital of France is Paris. The capital of Germany is"
+    expected_completion = " Berlin"
+
+
+@slow
+class Lfm2GgufTokenizerTest(GgufTokenizerTesterMixin, unittest.TestCase):
+    gguf_repo = "LiquidAI/LFM2.5-230M-GGUF"
+    quantized_gguf_file = "LFM2.5-230M-Q4_K_M.gguf"
+    reference_repo = "LiquidAI/LFM2.5-230M"
 
 
 @slow
