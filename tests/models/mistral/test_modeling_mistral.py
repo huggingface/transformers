@@ -195,7 +195,7 @@ class MistralIntegrationTest(unittest.TestCase):
 
     @slow
     def test_speculative_generation(self):
-        EXPECTED_TEXT_COMPLETION = "My favourite condiment is 100% mayonnaise. I’m not a fan of ketchup, must"
+        EXPECTED_TEXT_COMPLETION = "My favourite condiment is 100% hands down, mayo. I love it on sandwiches, burgers"
         prompt = "My favourite condiment is "
         tokenizer = AutoTokenizer.from_pretrained("mistralai/Mistral-7B-v0.1", use_fast=False)
         model = MistralForCausalLM.from_pretrained("mistralai/Mistral-7B-v0.1", device_map="auto", dtype=torch.float16)

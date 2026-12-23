@@ -277,12 +277,16 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_no_grounding(self):
         """Without a grounding, `grounding_indices` selects nothing."""
         processor = self.get_processor()
-        inputs = processor(text=processor.image_token, images=[self.prepare_images_inputs()], return_tensors="pt")
+        inputs = processor(
+            text=processor.image_token, images=self.prepare_images_inputs(nested=False), return_tensors="pt"
+        )
         self.assertEqual(tuple(inputs["grounding_indices"].shape), (1, len(inputs["input_ids"][0]), 3))
         self.assertTrue((inputs["grounding_indices"] == -1).all())
         # `return_tensors` given for the tokenizer applies to all outputs
         nested = processor(
-            text=processor.image_token, images=[self.prepare_images_inputs()], text_kwargs={"return_tensors": "pt"}
+            text=processor.image_token,
+            images=self.prepare_images_inputs(nested=False),
+            text_kwargs={"return_tensors": "pt"},
         )
         self.assertIsInstance(nested["grounding_indices"], torch.Tensor)
 
@@ -291,7 +295,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor = self.get_processor()
         answer = f'<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}">a</points>'
         with self.assertRaisesRegex(ValueError, "1 points and 0 masks, but its grounding has 0 points"):
-            processor(text=processor.image_token + answer, images=[self.prepare_images_inputs()])
+            processor(text=processor.image_token + answer, images=self.prepare_images_inputs(nested=False))
 
     def test_point_outside_image(self):
         """A point of a `points` block that is not on its image is rejected."""
@@ -301,7 +305,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 {
                     "role": "user",
                     "content": [
-                        {"type": "image", "image": self.prepare_images_inputs()},
+                        {"type": "image", "image": self.prepare_images_inputs(nested=False)[0]},
                         {"type": "points", "coordinates": [coordinate]},
                     ],
                 }
