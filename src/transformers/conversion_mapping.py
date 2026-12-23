@@ -43,6 +43,7 @@ from .fusion_mapping import get_fusion_weight_transforms
 
 
 if TYPE_CHECKING:
+    from .configuration_utils import PreTrainedConfig
     from .modeling_utils import PreTrainedModel
     from .quantizers import HfQuantizer
 
@@ -865,14 +866,18 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"\.block_sparse_moe\.(experts|shared_experts|gate|fc1_latent_proj|fc2_latent_proj|latent_norm)\.",
                 target_patterns=r"\.mlp\.\1\.",
             ),
+            WeightRenaming(source_patterns=r"\.mlp\.fc1_latent_proj\.", target_patterns=r"\.mlp\.pre_expert_proj\."),
+            WeightRenaming(source_patterns=r"\.mlp\.fc2_latent_proj\.", target_patterns=r"\.mlp\.post_expert_proj\."),
             WeightRenaming(
                 source_patterns=r"\.block_sparse_moe\.e_score_correction_bias",
                 target_patterns=r"\.mlp\.gate\.e_score_correction_bias",
             ),
             WeightRenaming(source_patterns=r"\.core_attention\.compressor\.", target_patterns=r"\.compressor\."),
             WeightRenaming(source_patterns=r"\.core_attention\.indexer\.", target_patterns=r"\.indexer\."),
-            WeightRenaming(source_patterns=r"\.core_attention\.attn_sink", target_patterns=r"\.sinks"),
-            WeightRenaming(source_patterns=r"\.core_attention\.softmax_offset", target_patterns=r"\.softmax_offset"),
+            # The indexer's head weights live in its selector
+            WeightRenaming(
+                source_patterns=r"\.indexer\.weights_proj\.", target_patterns=r"\.indexer\.selector\.weights_proj\."
+            ),
             WeightRenaming(source_patterns=r"\.self_attn\.gate_proj\.", target_patterns=r"\.self_attn\.o_gate\."),
             # HCA compressor
             WeightRenaming(source_patterns=r"\.compressor\.ape", target_patterns=r"\.compressor\.position_bias"),
@@ -903,7 +908,13 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(source_patterns=r"mhc_contract\.hc_head_base", target_patterns=r"hc_head\.hc_base"),
             WeightRenaming(source_patterns=r"mhc_contract\.hc_head_scale", target_patterns=r"hc_head\.hc_scale"),
             WeightRenaming(source_patterns=r"^model\.lm_head\.multimax_", target_patterns=r"lm_head\.multimax_"),
+            WeightRenaming(source_patterns=r"^lm_head\.multimax_", target_patterns=r"multimax\.multimax_"),
             # MoE
+            WeightConverter(
+                source_patterns=[r"\.mlp\.gate\.weight", r"\.mlp\.gate\.weight_1"],
+                target_patterns=r"\.mlp\.gate\.fused_weight",
+                operations=[Concatenate(dim=0)],
+            ),
             WeightRenaming(
                 source_patterns=r"\.shared_experts\.w1\.", target_patterns=r"\.shared_experts\.gate_proj\."
             ),
@@ -3249,6 +3260,25 @@ def extract_weight_conversions_for_model(
     return conversions
 
 
+def _get_ernie5_5_sink_renamings(
+    config: PreTrainedConfig, scope_prefix: str, base_model_prefix: str
+) -> list[WeightRenaming]:
+    renamings = []
+    for layer_idx, layer_type in enumerate(config.layer_types):
+        source_names = (
+            (r"^softmax_offset", r"^core_attention\.softmax_offset")
+            if layer_type == "indexed_attention"
+            else (r"^core_attention\.attn_sink",)
+        )
+        for source_name in source_names:
+            # Both attention types have `sinks`; scope reverse renames to the layer that supplied the source key.
+            renaming = WeightRenaming(source_patterns=source_name, target_patterns="sinks")
+            renaming.scope_prefix = f"{scope_prefix}layers.{layer_idx}.self_attn"
+            renaming.base_model_prefix = base_model_prefix
+            renamings.append(renaming)
+    return renamings
+
+
 def get_model_conversion_mapping(
     model: PreTrainedModel,
     key_mapping: dict[str, str] | None = None,
@@ -3323,6 +3353,7 @@ def get_model_conversion_mapping(
             continue
 
         is_root_model = module_name == ""
+        scope_prefix = ""
         if not is_root_model:
             # Scope each transform so it only matches keys under this sub-module's prefix - but we still allow to
             # arbitrary add/remove base_model_prefix to load ForXXX model from BaseModel and the opposite
@@ -3333,6 +3364,11 @@ def get_model_conversion_mapping(
                 transform.scope_prefix = scope_prefix
                 transform.base_model_prefix = model.base_model_prefix
         weight_conversions.extend(conversions)
+        if model_type == "ernie5_5_moe" and not found_via_class and model_type not in USER_REGISTERED_MAPPINGS:
+            layer_prefix = f"{scope_prefix}." if scope_prefix else ""
+            weight_conversions.extend(
+                _get_ernie5_5_sink_renamings(submodule.config, layer_prefix, model.base_model_prefix)
+            )
 
         seen_identifiers[class_name].append(module_name)
         # Only record model_type when the hit was via model_type. When the hit was via

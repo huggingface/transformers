@@ -14,9 +14,12 @@
 """Testing suite for the PyTorch ERNIE 5.5 MoE model."""
 
 import copy
+import tempfile
 import unittest
+from pathlib import Path
 
 from parameterized import parameterized
+from safetensors.torch import load_file, save_file
 
 from transformers import is_torch_available
 from transformers.testing_utils import (
@@ -37,6 +40,7 @@ class Ernie5_5_MoeModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = Ernie5_5_MoeModel
 
+    forced_config_args = [*CausalLMModelTester.forced_config_args, "per_layer_config"]
     small_config_overrides = {
         "hidden_size": 64,
         "intermediate_size": 64,
@@ -45,17 +49,15 @@ class Ernie5_5_MoeModelTester(CausalLMModelTester):
         "num_hidden_layers": 2,
         "max_position_embeddings": 64,
         "head_dim": 32,
-        "partial_rotary_factor": 0.25,
         "q_lora_rank": 32,
         "o_groups": 2,
         "o_lora_rank": 16,
         "n_routed_experts": 4,
         "num_experts_per_tok": 2,
         "moe_intermediate_size": 32,
-        "moe_latent_size": 48,
-        "first_k_dense_replace": 0,
+        "moe_hidden_size": 48,
+        "mlp_layer_types": ["sparse", "sparse"],
         "layer_types": ["heavily_compressed_attention", "indexed_attention"],
-        # Longer than the common tests' 7-token inputs, so their attention shapes see no compressed entries
         "compress_rates": {"heavily_compressed_attention": 8},
         "sliding_window": 4,
         "hc_mult": 2,
@@ -63,14 +65,19 @@ class Ernie5_5_MoeModelTester(CausalLMModelTester):
         "index_n_heads": 2,
         "index_head_dim": 16,
         "index_topk": 2,
-        "hybrid_mla_num_attention_heads": 4,
-        "hybrid_mla_q_lora_rank": 32,
-        "hybrid_mla_kv_lora_rank": 16,
-        "hybrid_mla_qk_nope_head_dim": 8,
-        "hybrid_mla_qk_rope_head_dim": 8,
-        "hybrid_mla_v_head_dim": 16,
-        "rope_theta": 10000.0,
-        "compress_rope_theta": 160000.0,
+        "per_layer_config": {
+            1: {
+                "head_dim": 16,
+                "kv_lora_rank": 16,
+                "qk_nope_head_dim": 8,
+                "qk_rope_head_dim": 8,
+                "v_head_dim": 16,
+            },
+        },
+        "rope_parameters": {
+            "heavily_compressed_attention": {"rope_theta": 160000.0, "partial_rotary_factor": 0.25},
+            "indexed_attention": {"rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+        },
     }
 
 
@@ -84,32 +91,12 @@ class Ernie5_5_MoeModelTest(CausalLMModelTest, unittest.TestCase):
     def is_pipeline_test_to_skip(self, *args, **kwargs):
         return True
 
-    @unittest.skip(
-        "The HCA compressor pools windows of `compress_rate` tokens before the mask is applied, so left padding "
-        "shifts the window boundaries (same limitation as DeepSeek-V4)."
-    )
-    def test_left_padding_compatibility(self):
-        pass
-
-    @unittest.skip(
-        "The HCA compressor pools windows of `compress_rate` tokens before the mask is applied, so the padded inputs "
-        "of this test give different compressed entries with and without the cache (same limitation as left padding)."
-    )
-    def test_cached_decode_matches_cacheless(self):
-        pass
-
-    @parameterized.expand([("random",), ("same",)])
-    @unittest.skip(
-        "Assisted decoding needs a cache that can be cropped; the HCA compressor state cannot be rolled back."
-    )
-    def test_assisted_decoding_matches_greedy_search(self, assistant_type):
-        pass
-
-    @unittest.skip(
-        "Assisted decoding needs a cache that can be cropped; the HCA compressor state cannot be rolled back."
-    )
-    def test_assisted_decoding_sample(self):
-        pass
+    def test_attention_outputs(self):
+        # The common checks use the first layer's key length. HCA also exposes a masked slot for an incomplete group.
+        seq_length = self.model_tester.seq_length
+        compress_rate = self.model_tester.compress_rates["heavily_compressed_attention"]
+        self.model_tester.key_length = seq_length + (seq_length + compress_rate - 1) // compress_rate
+        super().test_attention_outputs()
 
     def _check_attentions_for_generate(
         self, batch_size, attentions, prompt_length, output_length, config, decoder_cache
@@ -165,9 +152,153 @@ class Ernie5_5_MoeModelTest(CausalLMModelTest, unittest.TestCase):
         )
         self.assertEqual(config.mlp_layer_types, ["dense", "sparse", "sparse"])
         self.assertEqual(config.compress_rates, {"heavily_compressed_attention": 128})
+        config = Ernie5_5_MoeConfig(
+            num_hidden_layers=3, first_k_dense_replace=3, mlp_layer_types=["sparse", "dense", "sparse"]
+        )
+        self.assertEqual(config.mlp_layer_types, ["sparse", "dense", "sparse"])
+        self.assertNotIn("first_k_dense_replace", config.to_dict())
+
+    def test_config_preserves_checkpoint_aliases_and_extra_fields(self):
+        config = Ernie5_5_MoeConfig(
+            moe_latent_size=48,
+            moe_intermediate_size=32,
+            scoring_func="sigmoid",
+            norm_topk_prob=True,
+            routed_scaling_factor=3.0,
+            attention_bias=False,
+        )
+        self.assertEqual(config.moe_hidden_size, 48)
+        self.assertEqual(config.moe_latent_size, 48)
+        self.assertEqual(config.moe_intermediate_size, 32)
+        with tempfile.TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            reloaded = Ernie5_5_MoeConfig.from_pretrained(directory)
+        for name in (
+            "moe_hidden_size",
+            "moe_intermediate_size",
+            "scoring_func",
+            "norm_topk_prob",
+            "routed_scaling_factor",
+            "attention_bias",
+        ):
+            self.assertEqual(getattr(reloaded, name), getattr(config, name))
+
+    def test_model_rope_scaling_frequencies(self):
+        # The generic test assumes one rotary fraction and tests dynamic scaling. ERNIE uses per-type plain/YaRN RoPE.
+        config = Ernie5_5_MoeConfig(
+            num_hidden_layers=2,
+            layer_types=["heavily_compressed_attention", "indexed_attention"],
+            rope_theta=8_000_000,
+            compress_rope_theta=160_000,
+            qk_rope_head_dim=64,
+            rope_scaling={"type": "yarn", "factor": 16.0, "original_max_position_embeddings": 65536},
+        )
+        from transformers.models.ernie5_5_moe.modeling_ernie5_5_moe import Ernie5_5_MoeRotaryEmbedding
+
+        hca = "heavily_compressed_attention"
+        indexed = "indexed_attention"
+        self.assertEqual(config.rope_parameters[hca]["rope_type"], "yarn")
+        self.assertEqual(config.rope_parameters[hca]["attention_factor"], 1.0)
+        self.assertEqual(config.rope_parameters[hca]["partial_rotary_factor"], 0.125)
+        self.assertEqual(config.rope_parameters[indexed]["rope_type"], "default")
+        self.assertEqual(config.rope_parameters[indexed]["partial_rotary_factor"], 0.25)
+        with tempfile.TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            reloaded = Ernie5_5_MoeConfig.from_pretrained(directory)
+        self.assertEqual(reloaded.rope_parameters, config.rope_parameters)
+        rotary = Ernie5_5_MoeRotaryEmbedding(reloaded)
+        positions = torch.tensor([[0, 128, 65536]])
+        for layer_type in (hca, indexed):
+            cos, sin = rotary(torch.zeros(1), positions, layer_type=layer_type)
+            self.assertEqual(cos.shape, (1, 3, 64))
+            torch.testing.assert_close(cos[..., ::2], cos[..., 1::2], atol=0, rtol=0)
+            torch.testing.assert_close(sin[..., ::2], sin[..., 1::2], atol=0, rtol=0)
+            torch.testing.assert_close(cos[:, 0], torch.ones_like(cos[:, 0]), atol=0, rtol=0)
+        expected_inv_freq = 1.0 / (8_000_000 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64))
+        torch.testing.assert_close(rotary.indexed_attention_inv_freq, expected_inv_freq)
+
+    def test_reverse_loading_mapping(self):
+        # The generic test expects every renaming to match a serialized key. ERNIE also chains renamings and accepts
+        # older Transformers aliases. Check the released layout and the full state dict through both model entry points.
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        for model_class in self.all_model_classes:
+            with self.subTest(model_class=model_class.__name__), tempfile.TemporaryDirectory() as directory:
+                model = model_class(config)
+                model.save_pretrained(directory)
+                checkpoint = Path(directory) / "model.safetensors"
+                saved = load_file(checkpoint)
+                prefix = "model." if model_class is self.model_tester.causal_lm_class else ""
+                self.assertIn(f"{prefix}layers.0.self_attn.core_attention.attn_sink", saved)
+                self.assertIn(f"{prefix}layers.1.self_attn.core_attention.softmax_offset", saved)
+                self.assertIn(f"{prefix}layers.1.block_sparse_moe.fc1_latent_proj.weight", saved)
+                self.assertIn(f"{prefix}layers.1.block_sparse_moe.fc2_latent_proj.weight", saved)
+                self.assertIn(f"{prefix}layers.1.block_sparse_moe.gate.weight", saved)
+                self.assertIn(f"{prefix}layers.1.block_sparse_moe.gate.weight_1", saved)
+                reloaded, info = model_class.from_pretrained(directory, output_loading_info=True, use_kernels=False)
+                self.assertFalse(any(info.values()), info)
+                torch.testing.assert_close(reloaded.state_dict(), model.state_dict(), atol=0, rtol=0)
+                reloaded.save_pretrained(directory)
+                torch.testing.assert_close(load_file(checkpoint), saved, atol=0, rtol=0)
+
+    @torch.no_grad()
+    def test_replacing_lm_head_preserves_multimax_and_loss(self):
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        model = self.model_tester.causal_lm_class(config).to(torch_device).eval()
+        model.multimax.multimax_ranges.copy_(torch.tensor([0.2, 0.4, -0.1, 0.3], device=torch_device))
+        model.multimax.multimax_ts.copy_(torch.tensor([0.1, 0.2, 0.03, -0.04], device=torch_device))
+        replacement = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False).to(torch_device)
+        model.set_output_embeddings(replacement)
+        labels = inputs["input_ids"]
+        output = model(**inputs, labels=labels)
+        hidden_states = model.model(**inputs).last_hidden_state
+        raw_logits = replacement(hidden_states).float()
+        ranges = model.multimax.multimax_ranges
+        coefficients = model.multimax.multimax_ts
+        linear_corrected_logits = (
+            raw_logits
+            + coefficients[0] * torch.relu(ranges[0] - raw_logits)
+            + coefficients[1] * torch.relu(raw_logits - ranges[1])
+        )
+        expected_logits = (
+            linear_corrected_logits
+            + coefficients[2] * torch.relu(ranges[2] - linear_corrected_logits).square()
+            + coefficients[3] * torch.relu(linear_corrected_logits - ranges[3]).square()
+        )
+        torch.testing.assert_close(output.logits, expected_logits, atol=0, rtol=0)
+        torch.testing.assert_close(output.loss, model.loss_function(expected_logits, labels, config.vocab_size))
+
+    @parameterized.expand([("original",), ("previous_transformers",), ("split",), ("default_save",)])
+    @torch.no_grad()
+    def test_multimax_checkpoint_loading(self, layout):
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        model = self.model_tester.causal_lm_class(config).eval()
+        model.multimax.multimax_ranges.copy_(torch.tensor([0.2, 0.4, -0.1, 0.3]))
+        model.multimax.multimax_ts.copy_(torch.tensor([0.1, 0.2, 0.03, -0.04]))
+        inputs = {name: value.cpu() if isinstance(value, torch.Tensor) else value for name, value in inputs.items()}
+        expected_logits = model(**inputs).logits
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory, save_original_format=layout == "default_save")
+            legacy_prefix = {"original": "model.lm_head", "previous_transformers": "lm_head"}.get(layout)
+            if legacy_prefix is not None:
+                checkpoint = str(Path(directory) / "model.safetensors")
+                state_dict = load_file(checkpoint)
+                for name in ("multimax_ranges", "multimax_ts"):
+                    state_dict[f"{legacy_prefix}.{name}"] = state_dict.pop(f"multimax.{name}")
+                save_file(state_dict, checkpoint, metadata={"format": "pt"})
+            reloaded, info = self.model_tester.causal_lm_class.from_pretrained(
+                directory, output_loading_info=True, dtype=torch.bfloat16, use_kernels=False
+            )
+            self.assertFalse(info["missing_keys"])
+            self.assertFalse(info["unexpected_keys"])
+            self.assertEqual(reloaded.multimax.multimax_ranges.dtype, torch.float32)
+            self.assertEqual(reloaded.multimax.multimax_ts.dtype, torch.float32)
+            torch.testing.assert_close(reloaded.multimax.multimax_ranges, model.multimax.multimax_ranges)
+            torch.testing.assert_close(reloaded.multimax.multimax_ts, model.multimax.multimax_ts)
+            reloaded = self.model_tester.causal_lm_class.from_pretrained(directory, use_kernels=False).eval()
+            torch.testing.assert_close(reloaded(**inputs).logits, expected_logits, atol=0, rtol=0)
 
     def test_fp8_experts_run_in_latent_space(self):
-        # The routed experts sit between the latent projections, so their FP8 replacement must use `moe_latent_size`
+        # The routed experts sit between the latent projections, so their FP8 replacement must use `moe_hidden_size`
         from transformers import FineGrainedFP8Config
         from transformers.integrations.finegrained_fp8 import replace_with_fp8_linear
 
@@ -186,23 +317,36 @@ class Ernie5_5_MoeModelTest(CausalLMModelTest, unittest.TestCase):
             packing = 2 if expert_dtype == "fp4" else 1
             self.assertEqual(
                 experts.gate_up_proj.shape,
-                (config.n_routed_experts, 2 * config.moe_intermediate_size, config.moe_latent_size // packing),
+                (config.n_routed_experts, 2 * config.moe_intermediate_size, config.moe_hidden_size // packing),
             )
             self.assertEqual(
                 experts.down_proj.shape,
-                (config.n_routed_experts, config.moe_latent_size, config.moe_intermediate_size // packing),
+                (config.n_routed_experts, config.moe_hidden_size, config.moe_intermediate_size // packing),
             )
 
-    def test_incremental_decoding_matches_full_forward(self):
+    @parameterized.expand([("dynamic",), ("static",)])
+    def test_incremental_decoding_matches_full_forward(self, cache_implementation):
         # Exercises the sliding window, the HCA compressor and the DSA indexer caches past their warm-up
+        from transformers import DynamicCache, StaticCache
+
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
         model = self.model_tester.causal_lm_class(config).to(torch_device).eval()
         input_ids = torch.randint(3, config.vocab_size, (2, 24), device=torch_device)
+        input_ids[1, :3] = config.pad_token_id
+        attention_mask = input_ids.ne(config.pad_token_id).long()
+        cache = (
+            StaticCache(config=config, max_cache_len=input_ids.shape[1])
+            if cache_implementation == "static"
+            else DynamicCache(config=config)
+        )
         with torch.no_grad():
-            full = model(input_ids).logits
-            out = model(input_ids[:, :9], use_cache=True)
+            full = model(input_ids, attention_mask=attention_mask, use_cache=False).logits
+            out = model(input_ids[:, :9], attention_mask=attention_mask[:, :9], cache=cache, use_cache=True)
             steps = [out.logits]
-            for t in range(9, 24):
-                out = model(input_ids[:, t : t + 1], cache=out.cache, use_cache=True)
+            for t in range(9, input_ids.shape[1]):
+                out = model(
+                    input_ids[:, t : t + 1], attention_mask=attention_mask[:, : t + 1], cache=out.cache, use_cache=True
+                )
                 steps.append(out.logits)
-        torch.testing.assert_close(torch.cat(steps, dim=1), full, atol=1e-4, rtol=1e-4)
+        valid_tokens = attention_mask.bool()
+        torch.testing.assert_close(torch.cat(steps, dim=1)[valid_tokens], full[valid_tokens], atol=1e-4, rtol=1e-4)

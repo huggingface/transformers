@@ -25,10 +25,12 @@ import torch.nn.functional as F
 from torch import nn
 
 from ... import initialization as init
-from ...cache_utils import Cache, DynamicCache, DynamicSlidingWindowLayer
+from ...activations import ACT2CLS
+from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
-from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
+from ...integrations.latent_attention import conditional_kv_expansion
+from ...masking_utils import build_selection_mask, create_compression_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
@@ -71,8 +73,8 @@ class Ernie5_5_MoeUnweightedRMSNorm(nn.Module):
         return x * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.variance_epsilon).to(x.dtype)
 
 
-class Ernie5_5_MoeHyperConnectionNorm(nn.Module):
-    """Unweighted RMS norm of the mHC inputs. Unlike `Ernie5_5_MoeUnweightedRMSNorm`, `eps` is added to the RMS."""
+class Ernie5_5_MoeHCNorm(nn.Module):
+    """Unweighted RMS norm for mHC inputs with epsilon added after taking the square root."""
 
     def __init__(self, eps: float = 1.0e-6):
         super().__init__()
@@ -84,29 +86,14 @@ class Ernie5_5_MoeHyperConnectionNorm(nn.Module):
 
 
 class Ernie5_5_MoeRotaryEmbedding(nn.Module):
-    """
-    Multi-layer-type rotary embedding (Laguna pattern: partial rotary on top of
-    Gemma3's per-layer-type buffers), specialised for V4's *interleaved* RoPE.
-    Interleaved RoPE: one `θ_i` per pair (`rope_head_dim // 2` entries),
-    DIFF no end-to-end duplication. Same shape as `inv_freq @ position_ids`.
+    """Interleaved RoPE with separate main and compression frequencies."""
 
-    V4 deliberately decouples its architecture `layer_types`
-    (`sliding_attention` / `compressed_sparse_attention` /
-    `heavily_compressed_attention`) from its rope-type labels (`main` /
-    `compress`) — the latter live as keys in `config.rope_parameters` and
-    only differ in their `rope_theta` base. So this override replaces
-    Laguna's `set(config.layer_types)` iteration with `rope_parameters.keys()`
-    when building the per-type inv_freq buffers.
-    """
-
-    def __init__(self, config: Ernie5_5_MoeConfig, device=None):
+    def __init__(self, config: Ernie5_5_MoeConfig):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
         self.config = config
-        # Only the nested per-rope-type sub-dicts are real layer types — the top-level
-        # `rope_type` key that ``convert_rope_params_to_dict`` may leave on
-        # ``config.rope_parameters`` is a flat-shape leftover, not a layer.
+        # Ignore flat RoPE parameters left by config conversion.
         self.layer_types = [k for k, v in config.rope_parameters.items() if isinstance(v, dict)]
         self.rope_type = {}
         for layer_type in self.layer_types:
@@ -115,14 +102,14 @@ class Ernie5_5_MoeRotaryEmbedding(nn.Module):
             rope_init_fn = self.compute_default_rope_parameters
             if self.rope_type[layer_type] != "default":
                 rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            inv_freq, attention_scaling = rope_init_fn(config, device, layer_type=layer_type)
-            setattr(self, f"{layer_type}_inv_freq", nn.Buffer(inv_freq, persistent=False))
-            setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(inv_freq.clone(), persistent=False))
-            setattr(self, f"{layer_type}_attention_scaling", attention_scaling)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, layer_type=layer_type)
+            setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
+            setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
+            setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
 
-    @staticmethod
+    @classmethod
     def compute_default_rope_parameters(
-        config: Ernie5_5_MoeConfig, device=None, layer_type: str | None = None, **kwargs
+        cls, config: Ernie5_5_MoeConfig, device=None, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -136,6 +123,7 @@ class Ernie5_5_MoeRotaryEmbedding(nn.Module):
             Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
         """
+        config = config.per_layer_config[layer_type]
         base = config.rope_parameters[layer_type]["rope_theta"]
         # key difference to gemma3: partial rope
         partial_rotary_factor = config.rope_parameters[layer_type].get("partial_rotary_factor", 1.0)
@@ -146,140 +134,26 @@ class Ernie5_5_MoeRotaryEmbedding(nn.Module):
 
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
-    def forward(self, x, position_ids, layer_type=None):
-        # Key difference vs Laguna's forward: no `torch.cat([freqs, freqs], dim=-1)`
-        # duplication. V4's interleaved RoPE pairs consecutive channels, so we only need
-        # `rope_head_dim // 2` unique θ entries — the `apply_rotary_pos_emb` helper does
-        # the `repeat_interleave(2)` next to the rotation math, where the link between
-        # the doubled dim and `rotate_half` is local and obvious.
+    def forward(self, x, position_ids, layer_type):
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
         attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
         freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * attention_scaling
         sin = freqs.sin() * attention_scaling
+
+        cos = self.recomposition_frequencies(cos)
+        sin = self.recomposition_frequencies(sin)
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
-
-class Ernie5_5_MoeHCACache(DynamicSlidingWindowLayer):
-    r"""Cache layer for HCA blocks (paper §2.3.2). Holds the long-range compressor's
-    buffer / running compressed entries / count on top of the sliding-window K=V
-    branch. HCA uses *non-overlapping* windows, so there is *no* overlap state,
-    and HCA has *no* indexer either.
-
-    State is dict-keyed by entry name — HCA only uses `"compressor"`, but
-    :class:`Ernie5_5_MoeCSACache` adds `"indexer"` to the same dicts so a single
-    set of methods (`store_compression_weights` / `update_compressor_states`)
-    serves both:
-
-      * `compressed_kv[name]` — the running list of compressed KV entries
-        emitted so far (one every `compress_rate` source tokens; the long-range
-        KVs the attention concatenates onto its sliding-window keys / values).
-      * `buffer_kv[name]` / `buffer_gate[name]` — source tokens that arrived
-        between two full windows; once the buffer hits `compress_rate` tokens
-        the compressor closes a window, emits one entry, and drains the buffer.
-      * `entry_count[name]` — number of compressed entries emitted so far, so
-        `entry_count[name] * compress_rate` is the absolute position of the
-        *next* window's first source token. Tracked separately from
-        `position_ids` so prefill -> decode -> prefill stays consistent.
-    """
-
-    _layer_type = "heavily_compressed_attention"
-    is_croppable = False
-
-    def __init__(self, config: "Ernie5_5_MoeConfig", **kwargs):
-        super().__init__(sliding_window=config.sliding_window)
-        self.compress_rate = config.compress_rates["heavily_compressed_attention"]
-        self.buffer_kv: dict[str, torch.Tensor | None] = {"compressor": None}
-        self.buffer_gate: dict[str, torch.Tensor | None] = {"compressor": None}
-        self.compressed_kv: dict[str, torch.Tensor | None] = {"compressor": None}
-        self.entry_count: dict[str, int] = {"compressor": 0}
-
-    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs):
-        """
-        Shared sliding-window K=V update body. V4 uses shared-KV MQA, so `keys` and
-        `values` point to the same storage on every layer.
-        """
-        if not self.is_initialized:
-            self.lazy_initialization(key_states, value_states)
-            self.values = self.keys
-        self.cumulative_length += key_states.shape[-2]
-        full = torch.cat([self.keys, key_states], dim=-2)
-        self.keys = full[:, :, -self.sliding_window + 1 :, :]
-        self.values = self.keys
-        return full, full
-
-    def store_compression_weights(
-        self, name: str, kv: torch.Tensor, gate: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        r"""
-        Concatenate the new projected `(kv, gate)` (paper §2.3.2 eqs. 20–21:
-        `C = H·W^{KV}`, `Z = H·W^Z`) for entry `name` with what's already in
-        the buffer, peel off the longest window-aligned prefix (the chunk
-        ready to compress), keep the leftover in the buffer for next call,
-        and return `(chunk_kv, chunk_gate, first_window_position)`. The
-        returned chunk is softmax-aggregated by the compressor with
-        `position_bias` to emit one compressed entry per window of
-        `compress_rate` tokens.
-        """
-        first_window_position = self.entry_count[name] * self.compress_rate
-        buffered_kv, buffered_gate = self.buffer_kv[name], self.buffer_gate[name]
-        if buffered_kv is not None and buffered_kv.shape[1]:
-            kv = torch.cat([buffered_kv, kv], dim=1)
-            gate = torch.cat([buffered_gate, gate], dim=1)
-        # only return the longest prefix that's a multiple of compress_rate; the rest stays in the buffer for next time
-        usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
-        self.buffer_kv[name], self.buffer_gate[name] = kv[:, usable:], gate[:, usable:]
-        return kv[:, :usable], gate[:, :usable], first_window_position
-
-    def update_compressor_states(self, name: str, compressed: torch.Tensor) -> torch.Tensor:
-        r"""
-        Append freshly emitted compressed entries to `compressed_kv[name]`
-        (`C^{Comp}`, paper §2.3.2 eq. 23), bump `entry_count[name]`, and
-        return the running `compressed_kv[name]`.
-        """
-        if self.compressed_kv[name] is None:
-            self.compressed_kv[name] = compressed
-        elif compressed.shape[1] > 0:
-            self.compressed_kv[name] = torch.cat([self.compressed_kv[name], compressed], dim=1)
-        self.entry_count[name] += compressed.shape[1]
-        return self.compressed_kv[name]
-
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        super().reorder_cache(beam_idx)
-        for states in (self.buffer_kv, self.buffer_gate, self.compressed_kv):
-            for name, tensor in states.items():
-                if tensor is not None:
-                    states[name] = tensor.index_select(0, beam_idx.to(tensor.device))
-
-    def reset(self) -> None:
-        super().reset()
-        # Dropped rather than zeroed, as they grow by concatenation, like the main states
-        for name in self.compressed_kv:
-            self.buffer_kv[name] = self.buffer_gate[name] = self.compressed_kv[name] = None
-            self.entry_count[name] = 0
+    def recomposition_frequencies(self, freq):
+        return freq.repeat_interleave(2, dim=-1)
 
 
 class Ernie5_5_MoeGroupedLinear(nn.Linear):
-    """Block-diagonal grouped linear used by the grouped output projection
-    The core attention's stacked output is `num_attention_heads* head_dim`-dim,
-    which is *very* large (V4-Flash: 32768; V4-Pro: 65536). A direct
-    `num_attention_heads*head_dim → hidden_size` projection would dominate the per-token cost.
-
-    The paper sidesteps that by splitting the heads into `g` groups, projecting
-    each `num_attention_heads * head_dim/g`-dim group independently to a `d_g`-dim intermediate output
-    (with `d_g < num_attention_heads * head_dim/g`), and then mixing the resulting `g·d_g` vector to
-    `hidden_size` through a single follow-up linear (`self_attn.o_b_proj`). This
-    module owns the per-group block (`self_attn.o_a_proj`).
-
-    For V4-Flash (num_attention_heads=64, head_dim=512, o_groups=8, o_lora_rank=1024,
-    hidden_size=4096), g=8 groups of 4096-dim each are projected to 1024-dim, then
-    mixed to 4096-dim; for V4-Pro (num_attention_heads=128, head_dim=512, o_groups=16,
-    o_lora_rank=1024, hidden_size=7168), g=16 groups of 4096-dim each are projected
-    to 1024-dim, then mixed to 7168-dim.
-    """
+    """Block-diagonal linear projection over groups of attention heads."""
 
     def __init__(self, in_features_per_group: int, out_features: int, n_groups: int, bias: bool = False):
         super().__init__(in_features_per_group, out_features, bias=bias)
@@ -304,218 +178,310 @@ def rotate_half(x):
 def apply_rotary_pos_emb(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 1
 ) -> torch.Tensor:
-    """V4 interleaved RoPE applied to the *trailing* rope slice of `x`.
+    """Apply interleaved RoPE to the trailing rotary dimensions of x."""
+    cos = cos.unsqueeze(unsqueeze_dim)
+    sin = sin.unsqueeze(unsqueeze_dim)
+    rotary_dim = cos.shape[-1]
+    x_pass, x_rot = x.split([x.shape[-1] - rotary_dim, rotary_dim], dim=-1)
+    x_rot = (x_rot.float() * cos + rotate_half(x_rot).float() * sin).to(x.dtype)
+    return torch.cat((x_pass, x_rot), dim=-1)
 
-    `cos` / `sin` come in half-sized (one entry per interleaved pair, from
-    `Ernie5_5_MoeRotaryEmbedding`); we expand them to the full rope dim with
-    `repeat_interleave`, then rotate the last `2 * cos.shape[-1]` channels of `x`
-    with the standard `x*cos + rotate_half(x)*sin` formula in fp32 and leave the
-    leading nope channels untouched. V4-Flash lays each head out as `[nope | rope]`,
-    matching the reference's `x[..., -rd:]` indexing.
+
+def prepare_compression_groups(
+    states: torch.Tensor,
+    attention_mask: torch.Tensor,
+    group_size: int,
+    overlap_groups: int = 0,
+    tail: torch.Tensor | None = None,
+    **kwargs: Unpack[TransformersKwargs],
+) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    cos = cos.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    sin = sin.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    rope_dim = cos.shape[-1]
-    nope, rope = x[..., :-rope_dim], x[..., -rope_dim:]
-    rotated = ((rope.float() * cos) + (rotate_half(rope).float() * sin)).to(x.dtype)
-    return torch.cat([nope, rotated], dim=-1)
+    Combine retained history with incoming valid tokens. The attention mask contains
+    cumulative valid-token counts, allowing us to group tokens independently of padding.
+
+    HCA uses non-overlapping compression groups, while CSA retains the preceding group
+    alongside the current group.
+
+    Example with group_size=4:
+        Tokens:         [A, B, C, D, E, F]
+        Groups:         [ABCD, EF00]
+        Tail:           [E, F, 0, 0]
+
+    On the subsequent update:
+        Previous tail:  [E, F, 0, 0]
+        Incoming:       [G, H, I]
+        Groups:         [EFGH]
+        New tail:       [I, 0, 0, 0]
+
+    With overlap_groups=1 (CSA):
+        Tokens:         [A, B, C, D, E, F]
+        Groups:         [0000ABCD, ABCDEF00]
+        Tail:           [A, B, C, D, E, F, 0, 0]
+
+    On the subsequent update:
+        Previous tail:  [A, B, C, D, E, F, 0, 0]
+        Incoming:       [G, H, I]
+        Groups:         [ABCDEFGH]
+        New tail:       [E, F, G, H, I, 0, 0, 0]
+
+    Output shapes:
+        - Groups `(batch_size, ceil(seq_length / group_size), (1 + overlap_groups) * group_size, dim)`
+        - Tails `(batch_size, (1 + overlap_groups) * group_size, dim)`
+
+    NOTE:
+        - We keep incomplete groups into uniform shapes across the batch (unused slots == 0).
+          They will be filtered out later on during attention or in `select_compression_indices`.
+        - Packed sequences are not supported.
+    """
+    if attention_mask.ndim == 1:
+        raise NotImplementedError("Packed compression is not supported.")
+
+    batch_size, seq_length, dim = states.shape
+    device = states.device
+
+    num_candidates = (seq_length + group_size - 1) // group_size
+
+    counts = attention_mask[:, -(seq_length + 1) :]
+    history_length = (1 + overlap_groups) * group_size
+
+    past_groups = counts[:, :1] // group_size
+    new_groups = counts[:, -1:] // group_size - past_groups
+
+    if tail is None:
+        window = states.new_zeros(batch_size, history_length + num_candidates * group_size, dim)
+    else:
+        window = F.pad(tail, (0, 0, 0, num_candidates * group_size))
+
+    # Append valid tokens without overwriting retained history
+    slots = (counts[:, 1:] - 1 - (past_groups - overlap_groups) * group_size).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    window.scatter_add_(
+        1,
+        slots[..., None].expand_as(states),
+        states.masked_fill(~valid[..., None], 0),
+    )
+
+    # Ordinary and overlapping compression differ only in window width
+    groups = window.unfold(1, history_length, group_size).transpose(-1, -2)
+
+    batch_indices = torch.arange(batch_size, device=device)
+    tail = groups[batch_indices, new_groups.squeeze(1)]
+
+    return groups[:, :-1], tail
+
+
+def compress_kv(
+    kv: torch.Tensor,
+    gate: torch.Tensor,
+    position_bias: torch.Tensor,
+    attention_mask: torch.Tensor,
+    tail: torch.Tensor | None = None,
+    overlap_groups: int = 0,
+    **kwargs: Unpack[TransformersKwargs],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pool projected KV states and return the compressed entries, RoPE positions and new tail."""
+    seq_length = kv.shape[1]
+    group_size = position_bias.shape[0]
+    groups, tail = prepare_compression_groups(
+        torch.cat((kv, gate), dim=-1),
+        attention_mask,
+        group_size=group_size,
+        overlap_groups=overlap_groups,
+        tail=tail,
+        **kwargs,
+    )
+    kv, gate = groups.chunk(2, dim=-1)
+
+    # RoPE is applied at the start of each compression group.
+    past_groups = attention_mask[:, -(seq_length + 1) : -seq_length] // group_size
+    positions = (past_groups + torch.arange(groups.shape[1], device=kv.device)) * group_size
+
+    gate = gate + position_bias.repeat(1 + overlap_groups, 1)
+    if overlap_groups:
+        # Take Ca from the previous window and Cb from the current window.
+        kv_a, kv_b = kv.chunk(2, dim=-1)
+        gate_a, gate_b = gate.chunk(2, dim=-1)
+        kv = torch.cat((kv_a[:, :, :group_size], kv_b[:, :, group_size:]), dim=2)
+
+        # The first group has no preceding window.
+        gate_a = gate_a[:, :, :group_size].masked_fill(positions[..., None, None] == 0, float("-inf"))
+        gate = torch.cat((gate_a, gate_b[:, :, group_size:]), dim=2)
+
+    compressed = (kv * gate.softmax(dim=2, dtype=torch.float32).to(kv.dtype)).sum(dim=2)
+    return compressed, positions, tail, groups
 
 
 class Ernie5_5_MoeHCACompressor(nn.Module):
     """
-    Heavily Compressed Attention compressor (paper §2.3.2, eqs. 20–23). compresses
-    every `compress_rate_hca` (m'=128) source tokens into a single compressed KV
-    entry.
+    Compress KV states with learned, position-dependent softmax weights. HCA uses non-overlapping
+    groups; CSA uses overlapping groups and an indexer to select the most relevant entries.
 
-    Each closed window of m' tokens produces one compressed entry:
-    `C^{Comp}_i = Σ_{j∈window} softmax(Z_j + B)_j ⊙ C_j`. RoPE on the trailing
-    `rope_head_dim` slice is applied at the deterministic absolute position
-    `i * compress_rate_hca + first_window_position` so cross-call concatenation
-    stays causality-correct. Returns the running list of *all* compressed
-    entries emitted so far (shape `[B, 1, T, head_dim]` with
-    `T = entry_count["compressor"]`), so the attention can attend over the
-    full long-range history.
+    Example with a compression rate of 4 (HCA):
+        Tokens:         [A, B, C, D, E, F, G, H]
+        Groups:         [A B C D] [E F G H]
+        Compressed KV:  [   0   ] [   1   ]
 
-    When `cache is None` runs in stateless single-shot mode: compress
-    every complete window from `hidden_states` and discard the remainder
-    (instead of caching it).
+    With CSA, each token projects to two series, Ca and Cb. Each group combines Ca from the previous
+    window with Cb from the current window:
+
+        Tokens:         [A, B, C, D, E, F, G, H]
+        Group 0:        [  -   -   -   -  | A_b B_b C_b D_b]
+        Group 1:        [ A_a B_a C_a D_a | E_b F_b G_b H_b]
+
+    The missing preceding window has zero softmax weight. The cache retains the unfinished group
+    and, for CSA, the preceding window in the compression tail. Only completed groups are visible.
     """
 
-    rope_layer_type = "compress"
-
-    def __init__(self, config: Ernie5_5_MoeConfig):
+    def __init__(self, config: Ernie5_5_MoeConfig, layer_idx: int):
         super().__init__()
-        self.compress_rate = config.compress_rates["heavily_compressed_attention"]
+        model_config = config
+        config = config.per_layer_config[layer_idx]
+        self.layer_idx = layer_idx
+        layer_type = config.layer_types[layer_idx]
+        self.compress_rate = config.compress_rates[layer_type]
+        self.overlap_groups = int(layer_type == "compressed_sparse_attention")
         self.head_dim = config.head_dim
-        self.kv_proj = nn.Linear(config.hidden_size, self.head_dim, bias=False)
-        self.gate_proj = nn.Linear(config.hidden_size, self.head_dim, bias=False)
-        self.position_bias = nn.Parameter(torch.empty(self.compress_rate, self.head_dim, dtype=torch.float32))
+        projection_dim = (1 + self.overlap_groups) * self.head_dim
+        self.kv_proj = nn.Linear(config.hidden_size, projection_dim, bias=False)
+        self.gate_proj = nn.Linear(config.hidden_size, projection_dim, bias=False)
+        self.position_bias = nn.Parameter(torch.empty(self.compress_rate, projection_dim, dtype=torch.float32))
         self.kv_norm = Ernie5_5_MoeRMSNorm(self.head_dim, eps=config.rms_norm_eps).to(dtype=torch.float32)
-        self.rotary_emb = Ernie5_5_MoeRotaryEmbedding(config)
+        self.rotary_emb = Ernie5_5_MoeRotaryEmbedding(model_config)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
-        q_residual: torch.Tensor,
-        position_ids: torch.Tensor,
-        cache: Cache | None,
-        layer_idx: int,
+        attention_mask: torch.Tensor,
+        cache: Cache | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        batch, _, _ = hidden_states.shape
-        cache_layer: Ernie5_5_MoeHCACache = cache.layers[layer_idx] if cache is not None else None
-        kv = self.kv_proj(hidden_states)
-        gate = self.gate_proj(hidden_states)
-        if cache_layer is None:
-            usable = (kv.shape[1] // self.compress_rate) * self.compress_rate
-            chunk_kv, chunk_gate, first_window_position = kv[:, :usable], gate[:, :usable], 0
-        else:
-            chunk_kv, chunk_gate, first_window_position = cache_layer.store_compression_weights("compressor", kv, gate)
-
-        if chunk_kv.shape[1] > 0:  # there were at least self.compress_rate tokens
-            n_windows = chunk_kv.shape[1] // self.compress_rate
-            chunk_kv = chunk_kv.view(batch, n_windows, self.compress_rate, -1)
-            chunk_gate = chunk_gate.view(batch, n_windows, self.compress_rate, -1) + self.position_bias
-            compressed = self.kv_norm(
-                (chunk_kv * chunk_gate.softmax(dim=2, dtype=torch.float32).to(chunk_kv.dtype)).sum(dim=2)
-            )
-            positions = torch.arange(n_windows, device=compressed.device)
-            positions = (positions * self.compress_rate + first_window_position).unsqueeze(0).expand(batch, -1)
-            cos, sin = self.rotary_emb(compressed, position_ids=positions, layer_type=self.rope_layer_type)
-            compressed = apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin).squeeze(1)
-        else:
-            compressed = chunk_kv.new_zeros((batch, 0, self.head_dim))
-
-        if cache_layer is not None:
-            compressed = cache_layer.update_compressor_states("compressor", compressed)
-        compressed_kv = compressed.unsqueeze(1)
-
-        compressed_len = compressed_kv.shape[2]
-        seq_len = position_ids.shape[1]
-        if seq_len == 1 or compressed_len == 0:
-            return compressed_kv, None
-
-        # query `t` may only see cache entries at pos `w` t > w * compress_rate (ex: t=7, w=2 t does not attend to it).
-        entry_indices = torch.arange(compressed_len, device=compressed_kv.device)
-        causal_threshold = (position_ids + 1) // self.compress_rate  # [B, S]
-        block_bias = compressed_kv.new_zeros((batch, 1, seq_len, compressed_len))
-        block_bias = block_bias.masked_fill(
-            entry_indices.view(1, 1, 1, -1) >= causal_threshold.unsqueeze(1).unsqueeze(-1),
-            float("-inf"),
+        seq_length = hidden_states.shape[1]
+        tail = cache.get_compression_tail(self.layer_idx, name="compressor") if cache is not None else None
+        kv, positions, tail, groups = compress_kv(
+            self.kv_proj(hidden_states), self.gate_proj(hidden_states), self.position_bias, attention_mask, tail=tail
         )
-        return compressed_kv, block_bias
+        kv = self.kv_norm(kv)
+        cos, sin = self.rotary_emb(kv, position_ids=positions, layer_type="heavily_compressed_attention")
+        kv = apply_rotary_pos_emb(kv.unsqueeze(1), cos, sin).squeeze(1)
+        if cache is not None:
+            kv = cache.update_compressed_states(
+                kv,
+                self.layer_idx,
+                attention_mask,
+                seq_length,
+                group_size=self.compress_rate,
+                name="compressor",
+                tail=tail,
+                groups=groups,
+            )
+
+        counts = attention_mask[:, -(seq_length + 1) :]
+        query_counts = counts[:, 1:].masked_fill(counts.diff(dim=1) == 0, 0)
+        group_indices = torch.arange(kv.shape[1], device=kv.device)
+        block_mask = group_indices < query_counts.unsqueeze(-1) // self.compress_rate
+        return kv.unsqueeze(1), block_mask
 
 
 class Ernie5_5_MoeHyperConnection(nn.Module):
     r"""
-    A module to implement manifold-constrained Hyper-Connections (mHC) (Xie et al., 2026) which strengthens the
-    conventional residual connections between adjacent Transformer blocks.
+    Manifold-constrained Hyper-Connections (mHC) replace the conventional residual connection with `hc_mult` streams.
+    The streams are collapsed into one before each attention or MLP block and expanded back afterwards, while a
+    learned residual transform mixes the original streams.
 
-    When using mHC, each token is projected onto `hc_mult` streams, so the shape of decoder layer inputs changes from
-    [batch_size, sequence_length, hidden_size] to [batch_size, sequence_length, hc_mult, hidden_size].
-    To keep the same input shape for attention or MLP blocks, the streams are collapsed into one upon entering a block,
-    and expanded back into `hc_mult` streams upon exiting. There is also a weighted residual connection between the
-    input and output streams.
-    The weights used for collapsing (pre), expanding (post) and mixing (comb) are computed from the `hc_mult` input
-    streams through a learned projection (plus Sinkhorn-Knopp algorithm for the comb weight).
+    The pre, post and comb weights are computed from the input streams. Sinkhorn-Knopp normalization constrains
+    the comb matrix to be approximately doubly stochastic.
 
-    The diagram below shows the flow of the mHC streams (B = batch_size, S = seq_length, N = hc_mult, D = hidden_size):
+    B = batch_size, S = sequence_length, N = hc_mult, D = hidden_size.
 
-                                                  ┌───────────────────┐
-                             N input streams  ────│ FLATTEN + PROJECT |────> (pre, post, comb) weights
-                              [B, S, N, D]        └───────────────────┘      ([B, S, N],  [B, S, N],  [B, S, N, N])
-                                  │ │ │
-               ╭──────────────────┴─┼─┼──────────────────╮
-               │ ╭──────────────────┴─┼────────────────╮ │
-               │ │ ╭──────────────────┴──────────────╮ │ │
-               │ │ │                                 │ │ │
-        ┌─────────────────┐                          │ │ │
-        │ COLLAPSE (pre)  │                          │ │ │
-        └─────────────────┘                          │ │ │
-                 │                                   │ │ │
-            Block input                              │ │ │
-             [B, S, D]                               │ │ │
-                 │                                   │ │ │
-        ┌─────────────────┐                     ┌─────────────┐
-        │   ATTN or MLP   │                     │  MIX (comb) │
-        └─────────────────┘                     └─────────────┘
-                 │                                   │ │ │
-           Block output                              │ │ │
-             [B, S, D]                               │ │ │
-                 │                                   │ │ │
-        ┌─────────────────┐                          │ │ │
-        │  EXPAND (post)  │                          │ │ │
-        └─────────────────┘                          │ │ │
-               │ │ │                                 │ │ │
-        N expanded streams                    N residual streams
-           [B, S, N, D]                          [B, S, N, D]
-               │ │ │                                 │ │ │
-               │ │ ╰───────────┌─────────┐───────────╯ │ │
-               │ ╰─────────────│   ADD   │─────────────╯ │
-               ╰───────────────└─────────┘───────────────╯
-                                  │ │ │
-                                  ▼ ▼ ▼
-                            N output streams
-                              [B, S, N, D]
+                              N input streams
+                                [B, S, N, D]
+                                      │
+                  ┌───────────────────┼───────────────────┐
+                  │                   │                   │
+                  │         ┌───────────────────┐         │
+                  │         │ FLATTEN + RMSNORM │         │
+                  │         │     + PROJECT     │         │
+                  │         └───────────────────┘         │
+                  │                   │                   │
+                  │           (pre, post, comb)           │
+                  │        [B,S,N], [B,S,N], [B,S,N,N]    │
+                  │                                       │
+        ┌──────────────────┐                   ┌──────────────────┐
+        │  COLLAPSE (pre)  │                   │    MIX (comb)    │
+        │  sum(pre * x)    │                   │    comb.T @ x    │
+        └──────────────────┘                   └──────────────────┘
+                  │                                       │
+             [B, S, D]                                    │
+                  │                                       │
+        ┌──────────────────┐                              │
+        │  NORM + ATTN/MLP │                              │
+        └──────────────────┘                              │
+                  │                                       │
+             [B, S, D]                                    │
+                  │                                       │
+        ┌──────────────────┐                              │
+        │  EXPAND (post)   │                              │
+        └──────────────────┘                              │
+                  │                                       │
+            [B, S, N, D]                            [B, S, N, D]
+                  │                                       │
+                  └───────────────────┬───────────────────┘
+                                      │
+                                 ┌─────────┐
+                                 │   ADD   │
+                                 └─────────┘
+                                      │
+                              N output streams
+                                [B, S, N, D]
+
+    This module computes the collapsed input, post gates and comb matrix. The decoder layer applies the block,
+    expands its output and adds the mixed residual streams.
     """
 
     def __init__(self, config: Ernie5_5_MoeConfig):
         super().__init__()
-        self.hc_mult = config.hc_mult  # number of streams, referred as N below
+        self.hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
-        self.input_norm = Ernie5_5_MoeHyperConnectionNorm(eps=config.rms_norm_eps)
-        # The mHC projects the N inputs streams into 3 weights: pre (size: N), post (size: N) and comb (size: N*N)
-        # Hence the output size of the projection is 2 * N + N * N = (2 + N) * N.
+        self.input_norm = Ernie5_5_MoeHCNorm(eps=config.rms_norm_eps)
+        # Pre/post gates and the stream mixing matrix.
         concatenated_weights_size = (2 + self.hc_mult) * self.hc_mult
         self.fn = nn.Parameter(torch.empty(concatenated_weights_size, self.hc_mult * config.hidden_size))
         self.base = nn.Parameter(torch.empty(concatenated_weights_size))
-        # The mHC produces 3 outputs, each with their own scale parameter (the "pre", "post" and "comb" weights)
         self.scale = nn.Parameter(torch.empty(3))
 
     def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Computes the weights used to mix in the `hc_mult` streams with the input and output of the next layer, which can
-        be an attention or a MLP layer. This is done through three weights:
-
-        - pre: used to collapse the `hc_mult` input streams into one, creating an input tensor for the next layer
-        - post: used to expand the output of the next layer back into `hc_mult` streams
-        - comb: used to mix the `hc_mult` input streams with the `hc_mult` output streams
-
-        All weights are returned except "pre", which is consumed here.
-        """
+        """Return post gates, residual mixing weights and the collapsed input."""
         batch_size, seq_len = hidden_streams.shape[:2]
         hc = self.hc_mult
 
-        # Flatten and norm the hidden streams
+        # Flatten and normalize the streams before projecting the mixing weights.
         flattened = hidden_streams.view(batch_size, seq_len, -1).float()
         flattened = self.input_norm(flattened)
-        # Mix the streams together to infer the weight coefficients
         flattened = F.linear(flattened, self.fn.float())
-        # Split the weight coefficients
+
+        # Split the projected weights, biases and scales into pre, post and comb.
         pre_w, post_w, comb_w = flattened.split([hc, hc, hc * hc], dim=-1)
         pre_b, post_b, comb_b = self.base.split([hc, hc, hc * hc])
         pre_scale, post_scale, comb_scale = self.scale.unbind(0)
 
-        comb_w = comb_w.view(*comb_w.shape[:-1], hc, hc)  # these are matrix weights, unlike pre or post
+        comb_w = comb_w.view(*comb_w.shape[:-1], hc, hc)
         comb_b = comb_b.view(hc, hc)
 
-        # All weights are computed with a one layer perceptron. For pre and post, this is it.
+        # Pre and post are gates; comb mixes the residual streams.
         pre = torch.sigmoid(pre_w * pre_scale + pre_b) + self.hc_eps
         post = 2 * torch.sigmoid(post_w * post_scale + post_b)
         comb = torch.softmax(comb_w * comb_scale + comb_b, dim=-1) + self.hc_eps
 
-        # The comb weight is a bit different: it dictates how the input streams (In) are added to the output streams
-        # (Out) in this way: Mixed = In @ Comb + Out. To make sure the norm of "Mixed" does not blow up, we constrain
-        # the comb weight to be doubly-stochastic (ie. its rows and columns must sum to 1) with a few iterations of the
-        # Sinkhorn-Knopp algorithm, which iteratively normalizes the rows and columns to sum to 1.
+        # Sinkhorn-Knopp alternates row and column normalization to constrain the
+        # residual mixing matrix to be approximately doubly stochastic.
         comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
         for _ in range(self.hc_sinkhorn_iters - 1):
             comb = comb / (comb.sum(dim=-1, keepdim=True) + self.hc_eps)
             comb = comb / (comb.sum(dim=-2, keepdim=True) + self.hc_eps)
 
-        # Since "pre" is meant to be used with the input streams (available here as `hidden_streams`), we collapse the
-        # streams here and return `collapsed` tensor, which will be the input for the next attention or MLP block.
+        # Collapse the input streams for the attention or MLP block.
         collapsed = (pre.unsqueeze(-1) * hidden_streams).sum(dim=2).to(hidden_streams.dtype)
         return post, comb, collapsed
 
@@ -526,7 +492,7 @@ class Ernie5_5_MoeHyperHead(nn.Module):
     def __init__(self, config: Ernie5_5_MoeConfig):
         super().__init__()
         self.hc_mult = config.hc_mult
-        self.input_norm = Ernie5_5_MoeHyperConnectionNorm(eps=config.rms_norm_eps)
+        self.input_norm = Ernie5_5_MoeHCNorm(eps=config.rms_norm_eps)
         self.eps = config.hc_eps
         self.hc_fn = nn.Parameter(torch.empty(self.hc_mult, self.hc_mult * config.hidden_size))
         self.hc_base = nn.Parameter(torch.empty(self.hc_mult))
@@ -540,7 +506,7 @@ class Ernie5_5_MoeHyperHead(nn.Module):
 
 
 class Ernie5_5_MoeVHAPostMix(nn.Module):
-    """Low-rank head mixing of the attention output: `o[h] <- sum_g m[h, g] * o[g]` with `m = I + V @ U^T`."""
+    """Virtual Head Attention (VHA) post-mix: `o[h] <- sum_g m[h, g] * o[g]` with `m = I + V @ U^T`."""
 
     def __init__(self, num_heads: int, rank: int = 16):
         super().__init__()
@@ -548,7 +514,6 @@ class Ernie5_5_MoeVHAPostMix(nn.Module):
         self.V = nn.Parameter(torch.empty(num_heads, rank))
 
     def forward(self, attn_output: torch.Tensor) -> torch.Tensor:
-        # attn_output: [B, S, H, D]
         mix = torch.addmm(
             torch.eye(self.U.shape[0], device=self.U.device, dtype=torch.float32), self.V.float(), self.U.float().T
         )
@@ -605,12 +570,14 @@ class Ernie5_5_MoeHCAAttention(nn.Module):
     output is gated by `sigmoid(o_gate(q_lora))` before `o_proj`.
     """
 
-    rope_layer_type = "compress"
-
     def __init__(self, config: Ernie5_5_MoeConfig, layer_idx: int):
         super().__init__()
-        self.config = config
+        model_config = config
+        config = config.per_layer_config[layer_idx]
+        self.config = model_config
         self.layer_idx = layer_idx
+        self.layer_type = config.layer_types[layer_idx]
+        self.rope_layer_type = self.layer_type
         self.num_heads = config.num_attention_heads
         self.num_key_value_groups = config.num_attention_heads  # single KV head, broadcast to all
         self.head_dim = config.head_dim
@@ -618,29 +585,29 @@ class Ernie5_5_MoeHCAAttention(nn.Module):
         self.attention_dropout = config.attention_dropout
         self.is_causal = True
         self.scaling = self.head_dim**-0.5
-        o_dim = config.o_groups * config.o_lora_rank
-
-        self.q_down_proj = nn.Linear(config.hidden_size, config.q_lora_rank, bias=False)
-        self.q_norm = Ernie5_5_MoeRMSNorm(config.q_lora_rank, eps=config.rms_norm_eps).to(dtype=torch.float32)
-        self.q_up_proj = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
         self.q_b_norm = Ernie5_5_MoeUnweightedRMSNorm(eps=config.rms_norm_eps)
         self.kv_proj = nn.Linear(config.hidden_size, self.head_dim, bias=False)
         self.kv_norm = Ernie5_5_MoeRMSNorm(self.head_dim, eps=config.rms_norm_eps).to(dtype=torch.float32)
-        self.vha = Ernie5_5_MoeVHAPostMix(self.num_heads)
         self.o_a_proj = Ernie5_5_MoeGroupedLinear(
-            self.num_heads * self.head_dim // config.o_groups, o_dim, config.o_groups
+            self.num_heads * self.head_dim // config.o_groups, config.o_groups * config.o_lora_rank, config.o_groups
         )
+        self.sinks = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
+        self.compressor = Ernie5_5_MoeHCACompressor(model_config, layer_idx)
+        self.q_down_proj = nn.Linear(config.hidden_size, config.q_lora_rank, bias=False)
+        self.q_norm = Ernie5_5_MoeRMSNorm(config.q_lora_rank, eps=config.rms_norm_eps).to(dtype=torch.float32)
+        self.q_up_proj = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
+        self.vha = Ernie5_5_MoeVHAPostMix(self.num_heads)
+        o_dim = config.o_groups * config.o_lora_rank
         self.o_gate = nn.Linear(config.q_lora_rank, o_dim, bias=False)
         self.o_proj = nn.Linear(o_dim, config.hidden_size, bias=False)
-        self.sinks = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
-        self.compressor = Ernie5_5_MoeHCACompressor(config)
+        self.o_groups = config.o_groups
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
-        attention_mask: torch.Tensor | None,
+        attention_mask: dict[str, torch.Tensor],
         cache: Cache | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -656,16 +623,11 @@ class Ernie5_5_MoeHCAAttention(nn.Module):
         if cache is not None:  # sliding window, K == V
             kv = cache.update(kv, kv, self.layer_idx, kwargs=kwargs)[0]
 
-        compressed_kv, block_bias = self.compressor(
-            hidden_states, q_residual, kwargs["position_ids"], cache, self.layer_idx
-        )
+        compressed_kv, block_mask = self.compressor(hidden_states, attention_mask["compression"], cache)
         kv = torch.cat([kv, compressed_kv], dim=2)
-        # The mask covers the sliding-window keys; extend it with the per-query causality of the compressed entries
-        if isinstance(attention_mask, torch.Tensor) and kv.shape[2] > attention_mask.shape[-1]:
-            if block_bias is not None:
-                attention_mask = torch.cat([attention_mask, block_bias.to(attention_mask.dtype)], dim=-1)
-            else:
-                attention_mask = F.pad(attention_mask, (0, kv.shape[2] - attention_mask.shape[-1]), value=0.0)
+        sliding_mask = attention_mask["sliding_attention"]
+        block_bias = torch.zeros_like(block_mask, dtype=sliding_mask.dtype).masked_fill(~block_mask, float("-inf"))
+        sliding_mask = torch.cat([sliding_mask, block_bias.unsqueeze(1)], dim=-1)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -675,7 +637,7 @@ class Ernie5_5_MoeHCAAttention(nn.Module):
             q,
             kv,
             kv,
-            attention_mask,
+            sliding_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
             sliding_window=self.sliding_window,
@@ -687,32 +649,125 @@ class Ernie5_5_MoeHCAAttention(nn.Module):
         # the head axis and the inverse rope on the channel axis, so their order does not matter.
         attn_output = apply_rotary_pos_emb(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)
         attn_output = self.vha(attn_output)
-        grouped = attn_output.reshape(*input_shape, self.config.o_groups, -1)
+        grouped = attn_output.reshape(*input_shape, self.o_groups, -1)
         grouped = self.o_a_proj(grouped).flatten(2)
         output = self.o_proj(grouped * torch.sigmoid(self.o_gate(q_residual)))
         return output, attn_weights
 
 
-def apply_neox_rotary_pos_emb(
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
+class Ernie5_5_MoeIndexerSelector(nn.Module):
+    """Scores the indexer keys against each query and selects the top-k older tokens outside MLA's local window."""
+
+    def __init__(self, config: "Ernie5_5_MoeConfig"):
+        super().__init__()
+        self.n_heads: int = config.index_n_heads
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        local_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores * self.softmax_scale)
+
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)  # [B, Sq, Sk]
+
+        # The cache stores compacted keys, so subtract the number of visible local tokens from each query's
+        # cumulative count to locate the window start in the compacted sequence.
+        counts = attention_mask[:, -(hidden_states.shape[1] + 1) :]
+        older_token_counts = counts[:, 1:] - local_mask.sum(dim=-1)
+        older_token_counts = older_token_counts.masked_fill(counts.diff(dim=-1) == 0, 0)
+        key_ranks = torch.arange(scores.shape[-1], device=scores.device)
+        scores = scores.masked_fill(key_ranks >= older_token_counts.unsqueeze(-1), float("-inf"))
+        # Stable ties keep the same keys when the score tensor grows between decoding steps.
+        selected_ranks = select_topk_indices(scores, self.index_topk, deterministic=True)
+        physical_indices = torch.searchsorted(attention_mask, selected_ranks.flatten(1), right=True, out_int32=True)
+        physical_indices = physical_indices.reshape_as(selected_ranks) + attention_mask[0, 0] - 1
+        return physical_indices.masked_fill(selected_ranks < 0, -1)
+
+
+def prepare_indexer_keys(
+    keys: torch.Tensor,
+    attention_mask: torch.Tensor,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
+    allowing us to store indexer keys independently of padding.
+
+    Example:
+        Tokens:          [PAD, A, B, PAD, C]
+        Cumulative mask: [0, 0, 1, 2, 2, 3]
+        Indexer keys:    [A, B, C, 0, 0]
+
+    Output shape:
+        - Keys `(batch_size, seq_length, dim)`
+
+    NOTE:
+        - Unused slots are retained to keep uniform shapes across the batch.
+          They will be filtered out later on in `select_indexer_tokens`.
+        - Packed sequences may introduce additional slots at sequence boundaries.
+    """
+    batch_size, seq_length, dim = keys.shape
+
+    # Packed masks reserve additional capacity in their negative prefix
+    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
+
+    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
+
+    # Store valid tokens relative to the previously seen valid-token count
+    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    compacted = keys.new_zeros(batch_size, capacity, dim)
+    compacted.scatter_add_(
+        1,
+        slots[..., None].expand_as(keys),
+        keys.masked_fill(~valid[..., None], 0),
+    )
+
+    return compacted
+
+
+def apply_indexer_rotary_pos_emb(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 2
 ) -> torch.Tensor:
-    """Half-split (NeoX) RoPE on the *leading* `2 * cos.shape[-1]` channels of `x`, as used by the DSA indexer.
-
-    `cos` / `sin` are half-sized (one entry per rotated pair), like the ones the interleaved `apply_rotary_pos_emb`
-    consumes, so both helpers share the same rotary embedding.
-    """
-    cos = cos.unsqueeze(unsqueeze_dim).float()
-    sin = sin.unsqueeze(unsqueeze_dim).float()
-    half = cos.shape[-1]
-    x1, x2, x_pass = x[..., :half].float(), x[..., half : 2 * half].float(), x[..., 2 * half :]
-    rotated = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(x.dtype)
+    """Use the MLA frequencies to apply half-split RoPE to the leading channels of an indexer head."""
+    rotary_dim = cos.shape[-1]
+    cos = cos[..., ::2].unsqueeze(unsqueeze_dim).float()
+    sin = sin[..., ::2].unsqueeze(unsqueeze_dim).float()
+    x_rot, x_pass = x.split([rotary_dim, x.shape[-1] - rotary_dim], dim=-1)
+    first_half, second_half = x_rot.float().chunk(2, dim=-1)
+    rotated = torch.cat([first_half * cos - second_half * sin, second_half * cos + first_half * sin], dim=-1)
+    rotated = rotated.to(x.dtype)
     return torch.cat([rotated, x_pass], dim=-1)
 
 
 class Ernie5_5_MoeIndexer(nn.Module):
-    """DeepSeek-V3.2 lightning indexer, fed by the MLA query LoRA and the half-sized `main` cos / sin."""
+    """Select older causal tokens from outside MLA's local window."""
 
-    def __init__(self, config: Ernie5_5_MoeConfig, layer_idx: int):
+    def __init__(self, config: "Ernie5_5_MoeConfig", layer_idx: int):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
@@ -720,14 +775,14 @@ class Ernie5_5_MoeIndexer(nn.Module):
         self.hidden_size: int = config.hidden_size
         self.n_heads: int = config.index_n_heads
         self.head_dim: int = config.index_head_dim
-        self.qk_rope_head_dim = config.hybrid_mla_qk_rope_head_dim
+        self.qk_rope_head_dim: int = config.qk_rope_head_dim
         self.index_topk: int = config.index_topk
-        self.q_lora_rank = config.hybrid_mla_q_lora_rank
+        self.q_lora_rank: int = config.q_lora_rank
+
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
-        self.softmax_scale = self.head_dim**-0.5
+        self.selector = Ernie5_5_MoeIndexerSelector(config)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -737,50 +792,66 @@ class Ernie5_5_MoeIndexer(nn.Module):
         q_resid: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
+        local_mask: torch.Tensor,
         cache: Cache | None = None,
     ) -> torch.Tensor:
         """
-        Returns the `int32` indices `[B, S, topk]` of the keys with the highest
-        `sum_h w[h] * relu(q[h] . k) * softmax_scale` among those allowed by the boolean `attention_mask` `[B, S, T]`.
-        The reference Hadamard rotation of `q` / `k` is orthogonal (dot products are preserved), so it is skipped.
+        Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA).
+
+        This is the bf16 equivalent of the reference Indexer which uses `rotate_activation` (Hadamard transform)
+        and `fp8_index` (FP8 quantized scoring kernel). Since the Hadamard transform is orthogonal (dot products
+        are preserved: Hq·Hk = q·k), and FP8 quantization is a precision optimization, we skip both and compute
+        scores directly in bf16/fp32.
+
+        The scoring logic computes:
+            index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
+
+        Args:
+            hidden_states: Input hidden states `[B, S, hidden_size]`.
+            q_resid: Query residual from `q_a_layernorm(q_a_proj(x))`, shape `[B, S, q_lora_rank]`.
+            position_embeddings: `(cos, sin)` from RotaryEmbedding.
+            attention_mask: Right-aligned cumulative valid-token counts.
+            cache: Cache object containing the indexer key states for this layer.
+
+        Returns:
+            `torch.Tensor`: the `int32` top-k physical KV indices of shape `[B, S, topk]`, with -1 for
+                unavailable selections. The eager / SDPA paths turn these into additive / boolean masks,
+                respectively, while compatible sparse Flash Attention kernels consume them directly.
         """
         batch_size, seq_len, _ = hidden_states.shape
         cos, sin = position_embeddings
         q = self.wq_b(q_resid).view(batch_size, seq_len, self.n_heads, self.head_dim)
-        q = apply_neox_rotary_pos_emb(q, cos, sin)
+        q = apply_indexer_rotary_pos_emb(q, cos, sin)
         k = self.k_norm(self.wk(hidden_states)).unsqueeze(2)
-        k = apply_neox_rotary_pos_emb(k, cos, sin).squeeze(2)
+        k = apply_indexer_rotary_pos_emb(k, cos, sin).squeeze(2)
+        k = prepare_indexer_keys(k, attention_mask)
         if cache is not None:
-            k = cache.update_indexer(k, self.layer_idx)
+            k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        scores = F.relu(torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))) * self.softmax_scale
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
-        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)  # [B, S, T]
-        index_scores = index_scores.masked_fill(~attention_mask, float("-inf"))
-        topk = min(self.index_topk, index_scores.shape[-1])
-        return index_scores.topk(topk, dim=-1).indices.to(torch.int32)
+        return self.selector(q, k, hidden_states, attention_mask, local_mask)
 
 
 class Ernie5_5_MoeDSAAttention(nn.Module):
     r"""
     MLA attention whose keys are the sliding window plus the `index_topk` older tokens picked by the DSA indexer. The
     output heads are mixed by `vha` and gated by `sigmoid(o_gate(q_lora))` before `o_proj`; attention sinks as in
-    gpt-oss. RoPE is interleaved, at the `main` (plain) rope type.
+    gpt-oss. The MLA projections use interleaved RoPE and the indexer uses half-split RoPE.
     """
 
-    rope_layer_type = "main"
+    rope_layer_type = "indexed_attention"
 
     def __init__(self, config: Ernie5_5_MoeConfig, layer_idx: int):
         super().__init__()
         self.config = config
+        config = config.per_layer_config[layer_idx]
         self.layer_idx = layer_idx
         self.attention_dropout = config.attention_dropout
-        self.num_heads = config.hybrid_mla_num_attention_heads
-        self.q_lora_rank = config.hybrid_mla_q_lora_rank
-        self.kv_lora_rank = config.hybrid_mla_kv_lora_rank
-        self.qk_nope_head_dim = config.hybrid_mla_qk_nope_head_dim
-        self.qk_rope_head_dim = config.hybrid_mla_qk_rope_head_dim
-        self.v_head_dim = config.hybrid_mla_v_head_dim
+        self.num_heads = config.num_attention_heads
+        self.q_lora_rank = config.q_lora_rank
+        self.kv_lora_rank = config.kv_lora_rank
+        self.qk_nope_head_dim = config.qk_nope_head_dim
+        self.qk_rope_head_dim = config.qk_rope_head_dim
+        self.v_head_dim = config.v_head_dim
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         self.num_key_value_groups = 1  # `expand_kv` already returns one key / value per head
         self.sliding_window = config.sliding_window
@@ -798,10 +869,11 @@ class Ernie5_5_MoeDSAAttention(nn.Module):
         self.vha = Ernie5_5_MoeVHAPostMix(self.num_heads)
         self.o_gate = nn.Linear(self.q_lora_rank, self.num_heads * self.v_head_dim, bias=False)
         self.o_proj = nn.Linear(self.num_heads * self.v_head_dim, config.hidden_size, bias=False)
-        self.softmax_offset = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
+        self.sinks = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
         self.indexer = Ernie5_5_MoeIndexer(config, layer_idx)
 
-    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    @conditional_kv_expansion
+    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         """Expands the compressed latents into key and value states. Args:
             - kv_nope: key + value without positional encoding, shape [batch_size, 1, seqlen, self.kv_lora_rank]
             - k_rot: shared key with positional encoding, shape [batch_size, 1, seqlen, self.qk_rope_head_dim]
@@ -825,7 +897,7 @@ class Ernie5_5_MoeDSAAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
-        attention_mask: torch.Tensor | None,
+        attention_mask: dict[str, torch.Tensor],
         cache: Cache | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -845,23 +917,13 @@ class Ernie5_5_MoeDSAAttention(nn.Module):
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
         key_states, value_states = self.expand_kv(k_pass, k_rot)
 
-        # Keys inside the sliding window are always kept; older ones only if the indexer selects them
-        kv_length = key_states.shape[2]
-        key_idx = torch.arange(kv_length, device=hidden_states.device)
-        query_idx = key_idx[kv_length - seq_length :, None]
-        in_window = key_idx[None, :] > query_idx - self.sliding_window  # [S, T]
-        if attention_mask is None:
-            allowed = (key_idx[None, :] <= query_idx).expand(batch_size, -1, -1)
-        elif attention_mask.dtype == torch.bool:
-            allowed = attention_mask[:, 0]
-        else:
-            allowed = attention_mask[:, 0] == 0
-        candidates = allowed & ~in_window
-        topk_indices = self.indexer(hidden_states, q_resid, (cos, sin), candidates, cache=cache)
-        selected = torch.zeros_like(candidates).scatter(-1, topk_indices.long(), True)
-        keep = (selected & candidates) | (allowed & in_window)
-        attention_mask = torch.zeros(keep.shape, dtype=query_states.dtype, device=keep.device)
-        attention_mask = attention_mask.masked_fill(~keep, torch.finfo(query_states.dtype).min).unsqueeze(1)
+        local_mask = attention_mask["indexed_sliding_attention"][:, 0] == 0
+        topk_indices = self.indexer(
+            hidden_states, q_resid, (cos, sin), attention_mask["compression"], local_mask, cache
+        )
+        visible = local_mask | build_selection_mask(topk_indices, key_states.shape[2])
+        attention_bias = torch.zeros_like(visible, dtype=query_states.dtype)
+        attention_bias = attention_bias.masked_fill(~visible, torch.finfo(query_states.dtype).min).unsqueeze(1)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -871,7 +933,7 @@ class Ernie5_5_MoeDSAAttention(nn.Module):
             query_states,
             key_states,
             value_states,
-            attention_mask,
+            attention_bias,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
             s_aux=self.sinks,
@@ -881,61 +943,38 @@ class Ernie5_5_MoeDSAAttention(nn.Module):
         attn_output = self.o_proj(attn_output * torch.sigmoid(self.o_gate(q_resid)))
         return attn_output, attn_weights
 
-    @property
-    def sinks(self) -> torch.Tensor:
-        # The checkpoint names the DSA sinks `softmax_offset` (`attn_sink` for HCA); keeping both names makes the
-        # weight renaming invertible for `save_pretrained`, and the attention kernels read `module.sinks`
-        return self.softmax_offset
-
-
-class Ernie5_5_MoeSoftcap(nn.Module):
-    def __init__(self, softcap: float):
-        super().__init__()
-        self.softcap = softcap
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(hidden_states / self.softcap) * self.softcap
-
-
-class Ernie5_5_MoeSoftcappedSwiGLU(nn.Module):
-    """SiTU: `tanh(g / beta) * beta * sigmoid(g) * tanh(u / linear_beta) * linear_beta`."""
-
-    def __init__(self, config: Ernie5_5_MoeConfig):
-        super().__init__()
-        self.gate_softcap = Ernie5_5_MoeSoftcap(config.mlp_gate_softcap)
-        self.up_softcap = Ernie5_5_MoeSoftcap(config.mlp_up_softcap)
-
-    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        input_dtype = gate.dtype
-        gate, up = gate.float(), up.float()
-        return (self.gate_softcap(gate) * torch.sigmoid(gate) * self.up_softcap(up)).to(input_dtype)
-
 
 class Ernie5_5_MoeMLP(nn.Module):
     def __init__(self, config: Ernie5_5_MoeConfig, intermediate_size: int | None = None):
         super().__init__()
-        intermediate_size = intermediate_size or config.intermediate_size
-        self.gate_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
-        self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
-        self.down_proj = nn.Linear(intermediate_size, config.hidden_size, bias=False)
-        self.act_fn = Ernie5_5_MoeSoftcappedSwiGLU(config)
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.intermediate_size = intermediate_size or config.intermediate_size
+        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
+        self.act_fn = ACT2CLS["situ"](beta=config.mlp_gate_softcap)
+        self.up_softcap = ACT2CLS["softcap"](beta=config.mlp_up_softcap)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(self.act_fn(self.gate_proj(hidden_states), self.up_proj(hidden_states)))
+    def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None) -> torch.Tensor:
+        # SiTU-GLU in FP32
+        gate, up = self.gate_proj(hidden_states), self.up_proj(hidden_states)
+        return self.down_proj((self.act_fn(gate.float()) * self.up_softcap(up.float())).to(gate.dtype))
 
 
 @use_experts_implementation
 class Ernie5_5_MoeExperts(nn.Module):
-    """Routed experts, running in the `moe_latent_size` space."""
+    """Routed experts, running in the `moe_hidden_size` space."""
 
     def __init__(self, config: Ernie5_5_MoeConfig):
         super().__init__()
         self.num_experts = config.n_routed_experts
-        self.hidden_dim = config.moe_latent_size
+        self.hidden_dim = config.moe_hidden_size
         self.intermediate_dim = config.moe_intermediate_size
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
         self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
-        self.act_fn = Ernie5_5_MoeSoftcappedSwiGLU(config)
+        self.act_fn = ACT2CLS["situ"](beta=config.mlp_gate_softcap)
+        self.up_softcap = ACT2CLS["softcap"](beta=config.mlp_up_softcap)
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
@@ -960,13 +999,14 @@ class Ernie5_5_MoeExperts(nn.Module):
         return final_hidden_states.to(hidden_states.dtype)
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
-        gate, up = gate_up.chunk(2, dim=-1)
-        return self.act_fn(gate, up)
+        # SiTU-GLU in FP32
+        gate, up = gate_up.float().chunk(2, dim=-1)
+        return (self.act_fn(gate) * self.up_softcap(up)).to(gate_up.dtype)
 
 
 class Ernie5_5_MoeTopKRouter(nn.Module):
     """
-    Two sigmoid routing heads (`weight`, `weight_1`) whose scores are summed. Experts are picked on the scores plus
+    Two routing heads share a projection. Their sigmoid scores are summed and experts are picked on the scores plus
     `e_score_correction_bias`; the normalized weights are scaled by a learnable per-expert factor.
     """
 
@@ -975,17 +1015,15 @@ class Ernie5_5_MoeTopKRouter(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.n_routed_experts
         self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, dtype=torch.float32))
-        self.weight_1 = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, dtype=torch.float32))
+        self.fused_weight = nn.Parameter(torch.empty(2 * self.num_experts, self.hidden_dim, dtype=torch.float32))
         self.routed_scaling_factor_param = nn.Parameter(torch.ones(self.num_experts, dtype=torch.float32))
         self.e_score_correction_bias = nn.Buffer(torch.zeros(self.num_experts, dtype=torch.float32))
 
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # routing runs in fp32, as in the original
         flat = hidden_states.reshape(-1, self.hidden_dim).float()
-        scores = torch.sigmoid(F.linear(flat, self.weight.float())) + torch.sigmoid(
-            F.linear(flat, self.weight_1.float())
-        )
+        first_logits, second_logits = F.linear(flat, self.fused_weight.float()).chunk(2, dim=-1)
+        scores = first_logits.sigmoid() + second_logits.sigmoid()
         indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
         weights = scores.gather(1, indices)
         weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20)
@@ -993,22 +1031,22 @@ class Ernie5_5_MoeTopKRouter(nn.Module):
 
 
 class Ernie5_5_MoeSparseMoeBlock(nn.Module):
-    """Routed experts run in the `moe_latent_size` space between `fc1_latent_proj` and `fc2_latent_proj`."""
+    """Routed experts run in the `moe_hidden_size` space between `pre_expert_proj` and `post_expert_proj`."""
 
     def __init__(self, config: Ernie5_5_MoeConfig):
         super().__init__()
         self.gate = Ernie5_5_MoeTopKRouter(config)
         self.experts = Ernie5_5_MoeExperts(config)
-        self.fc1_latent_proj = nn.Linear(config.hidden_size, config.moe_latent_size, bias=False)
-        self.latent_norm = Ernie5_5_MoeRMSNorm(config.moe_latent_size, eps=config.rms_norm_eps).to(dtype=torch.float32)
-        self.fc2_latent_proj = nn.Linear(config.moe_latent_size, config.hidden_size, bias=False)
+        self.pre_expert_proj = nn.Linear(config.hidden_size, config.moe_hidden_size, bias=False)
+        self.latent_norm = Ernie5_5_MoeRMSNorm(config.moe_hidden_size, eps=config.rms_norm_eps).to(dtype=torch.float32)
+        self.post_expert_proj = nn.Linear(config.moe_hidden_size, config.hidden_size, bias=False)
         self.shared_experts = Ernie5_5_MoeMLP(config, config.moe_intermediate_size * config.n_shared_experts)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None) -> torch.Tensor:
         batch, seq_len, hidden_dim = hidden_states.shape
         _, weights, indices = self.gate(hidden_states)
-        latent = self.fc1_latent_proj(hidden_states.view(-1, hidden_dim))
-        routed = self.fc2_latent_proj(self.latent_norm(self.experts(latent, indices, weights)))
+        latent = self.pre_expert_proj(hidden_states.view(-1, hidden_dim))
+        routed = self.post_expert_proj(self.latent_norm(self.experts(latent, indices, weights)))
         return routed.view(batch, seq_len, hidden_dim) + self.shared_experts(hidden_states)
 
 
@@ -1018,8 +1056,13 @@ class Ernie5_5_MoeDecoderLayer(GradientCheckpointingLayer):
     def __init__(self, config: Ernie5_5_MoeConfig, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
-        self.attention_type = config.layer_types[layer_idx]
-        if self.attention_type == "indexed_attention":
+        self.input_layernorm = Ernie5_5_MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps).to(dtype=torch.float32)
+        self.post_attention_layernorm = Ernie5_5_MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps).to(
+            dtype=torch.float32
+        )
+        self.attn_hc = Ernie5_5_MoeHyperConnection(config).to(dtype=torch.float32)
+        self.ffn_hc = Ernie5_5_MoeHyperConnection(config).to(dtype=torch.float32)
+        if config.layer_types[layer_idx] == "indexed_attention":
             self.self_attn = Ernie5_5_MoeDSAAttention(config, layer_idx)
         else:
             self.self_attn = Ernie5_5_MoeHCAAttention(config, layer_idx)
@@ -1027,27 +1070,46 @@ class Ernie5_5_MoeDecoderLayer(GradientCheckpointingLayer):
             self.mlp = Ernie5_5_MoeSparseMoeBlock(config)
         else:
             self.mlp = Ernie5_5_MoeMLP(config)
-        self.input_layernorm = Ernie5_5_MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps).to(dtype=torch.float32)
-        self.post_attention_layernorm = Ernie5_5_MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps).to(
-            dtype=torch.float32
-        )
-        self.attn_hc = Ernie5_5_MoeHyperConnection(config).to(dtype=torch.float32)
-        self.ffn_hc = Ernie5_5_MoeHyperConnection(config).to(dtype=torch.float32)
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs: Unpack[TransformersKwargs]) -> torch.Tensor:
-        # hidden_states: [B, S, hc_mult, hidden]; `comb` mixes the residual streams along its first hc axis
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        attention_mask: dict[str, torch.Tensor] | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache: Cache | None = None,
+        position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
         dtype = hidden_states.dtype
-        post, comb, collapsed = self.attn_hc(hidden_states)
-        attn_output, _ = self.self_attn(self.input_layernorm(collapsed), **kwargs)
-        hidden_states = post.to(dtype).unsqueeze(-1) * attn_output.unsqueeze(-2) + torch.matmul(
-            comb.to(dtype).transpose(-1, -2), hidden_states
+
+        # Self Attention
+        residual = hidden_states
+        post, comb, hidden_states = self.attn_hc(hidden_states)
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        # Mix residual streams along the input HC axis (comb.T @ residual).
+        hidden_states = post.to(dtype).unsqueeze(-1) * hidden_states.unsqueeze(-2) + torch.matmul(
+            comb.to(dtype).transpose(-1, -2), residual
         )
 
-        post, comb, collapsed = self.ffn_hc(hidden_states)
-        mlp_output = self.mlp(self.post_attention_layernorm(collapsed))
-        return post.to(dtype).unsqueeze(-1) * mlp_output.unsqueeze(-2) + torch.matmul(
-            comb.to(dtype).transpose(-1, -2), hidden_states
+        # Feed Forward
+        residual = hidden_states
+        post, comb, hidden_states = self.ffn_hc(hidden_states)
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states, input_ids=input_ids)
+        hidden_states = post.to(dtype).unsqueeze(-1) * hidden_states.unsqueeze(-2) + torch.matmul(
+            comb.to(dtype).transpose(-1, -2), residual
         )
+        return hidden_states
 
 
 @auto_docstring
@@ -1056,33 +1118,11 @@ class Ernie5_5_MoePreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["Ernie5_5_MoeDecoderLayer"]
-    # V4 ships eager-only. The non-eager backends are off for the following reasons:
-    #
-    #   * FlashAttention 2 / 3 cap the head dim at 256; V4's `head_dim=512`
-    #     (V4-Flash and V4-Pro both) is structurally incompatible — `flash_attention_2`
-    #     and the `kernels-community/vllm-flash-attn3` kernel both fail with
-    #     `RuntimeError: FlashAttention forward only supports head dimension at most
-    #     256`. FA4 has the same 256 cap, so it's off too.
-    #   * SDPA: torch's SDPA kernel doesn't carry the per-head learnable sink term V4
-    #     inherits from gpt-oss-style attention.
-    #   * FlexAttention: V4 attention concatenates compressor entries onto the KV
-    #     axis *inside* the attention block, after the model-level mask was built,
-    #     so the resulting KV length doesn't match the BlockMask's `kv_len`.
-    #     BlockMask has no runtime resize, and rebuilding it per-block would require
-    #     teaching the compressor's variable output count to a `mask_mod` — not
-    #     worth it for a path the compressor already owns its own causality
-    #     bookkeeping for.
     _supports_flash_attn = False
     _supports_sdpa = False
     _supports_flex_attn = False
-    # The compressor's rolling-window buffer / compressed-entries / overlap state
-    # lives on the per-layer cache (:class:`Ernie5_5_MoeHCACache` /
-    # :class:`Ernie5_5_MoeCSACache`) and isn't compatible with :class:`StaticCache`
-    # — that path would hand the compressor a :class:`StaticSlidingWindowLayer`
-    # with no `store_compression_weights` method. Disabling fullgraph compile
-    # keeps generation tests on the dynamic cache build that does dispatch to
-    # V4's own cache layers.
-    _can_compile_fullgraph = False
+
+    _can_compile_fullgraph = True
     _supports_attention_backend = True
     _can_record_outputs = {
         "router_logits": OutputRecorder(Ernie5_5_MoeTopKRouter, index=0),
@@ -1094,7 +1134,6 @@ class Ernie5_5_MoePreTrainedModel(PreTrainedModel):
         "ffn_hc",
         "hc_head",
         "sinks",
-        "softmax_offset",
         "position_bias",
         # The router, not the dense MLP `gate_proj`
         r"mlp\.gate(?!_)",
@@ -1112,7 +1151,7 @@ class Ernie5_5_MoePreTrainedModel(PreTrainedModel):
         "self_attn.compressor.kv_proj",
         "self_attn.compressor.gate_proj",
         "indexer.wk",
-        "indexer.weights_proj",
+        "indexer.selector.weights_proj",
     ]
     # The MTP layer (`mtp.*`, or `model.layers.43.*` in the Base checkpoint) is not instantiated; the indexer gating
     # weights are unused at inference
@@ -1127,17 +1166,14 @@ class Ernie5_5_MoePreTrainedModel(PreTrainedModel):
         super()._init_weights(module)
         std = self.config.initializer_range
         if isinstance(module, Ernie5_5_MoeTopKRouter):
-            init.normal_(module.weight, mean=0.0, std=std)
-            init.normal_(module.weight_1, mean=0.0, std=std)
+            init.normal_(module.fused_weight, mean=0.0, std=std)
             init.ones_(module.routed_scaling_factor_param)
             init.zeros_(module.e_score_correction_bias)
         elif isinstance(module, Ernie5_5_MoeExperts):
             init.normal_(module.gate_up_proj, mean=0.0, std=std)
             init.normal_(module.down_proj, mean=0.0, std=std)
-        elif isinstance(module, Ernie5_5_MoeHCAAttention):
+        elif isinstance(module, (Ernie5_5_MoeHCAAttention, Ernie5_5_MoeDSAAttention)):
             init.zeros_(module.sinks)
-        elif isinstance(module, Ernie5_5_MoeDSAAttention):
-            init.zeros_(module.softmax_offset)
         elif isinstance(module, Ernie5_5_MoeVHAPostMix):
             init.zeros_(module.U)
             init.zeros_(module.V)
@@ -1151,7 +1187,7 @@ class Ernie5_5_MoePreTrainedModel(PreTrainedModel):
             init.ones_(module.hc_scale)
         elif isinstance(module, Ernie5_5_MoeHCACompressor):
             init.zeros_(module.position_bias)
-        elif isinstance(module, Ernie5_5_MoeMultimaxLMHead):
+        elif isinstance(module, Ernie5_5_MoeMultimax):
             init.zeros_(module.multimax_ranges)
             init.zeros_(module.multimax_ts)
         elif isinstance(module, Ernie5_5_MoeRotaryEmbedding):
@@ -1162,6 +1198,36 @@ class Ernie5_5_MoePreTrainedModel(PreTrainedModel):
                 curr_inv_freq, _ = rope_init_fn(module.config, layer_type=layer_type)
                 init.copy_(getattr(module, f"{layer_type}_inv_freq"), curr_inv_freq)
                 init.copy_(getattr(module, f"{layer_type}_original_inv_freq"), curr_inv_freq)
+
+
+def create_ernie5_5_moe_masks(
+    config: Ernie5_5_MoeConfig,
+    inputs_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    cache: Cache | None,
+    position_ids: torch.LongTensor | None = None,
+    block_sequence_ids: torch.LongTensor | None = None,
+    **kwargs,
+) -> dict[str, torch.Tensor]:
+    mask_kwargs = {
+        "config": config,
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": attention_mask,
+        "cache": cache,
+        "position_ids": position_ids,
+        "block_sequence_ids": block_sequence_ids,
+    }
+    masks = {"compression": create_compression_mask(**mask_kwargs)}
+    # HCA keeps a sliding KV cache. DSA's local window is a mask over the full latent KV cache.
+    for layer_type, mask_type in (
+        ("heavily_compressed_attention", "sliding_attention"),
+        ("indexed_attention", "indexed_sliding_attention"),
+    ):
+        if layer_type in config.layer_types:
+            masks[mask_type] = create_sliding_window_causal_mask(
+                **mask_kwargs, layer_idx=config.layer_types.index(layer_type), allow_is_causal_skip=False
+            )
+    return masks
 
 
 @auto_docstring
@@ -1176,7 +1242,7 @@ class Ernie5_5_MoeModel(Ernie5_5_MoePreTrainedModel):
             [Ernie5_5_MoeDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.norm = Ernie5_5_MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps).to(dtype=torch.float32)
-        self.rotary_emb = Ernie5_5_MoeRotaryEmbedding(config)
+        self.rotary_emb = Ernie5_5_MoeRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
         self.hc_head = Ernie5_5_MoeHyperHead(config).to(dtype=torch.float32)
 
@@ -1190,7 +1256,7 @@ class Ernie5_5_MoeModel(Ernie5_5_MoePreTrainedModel):
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
-        attention_mask: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | dict[str, torch.Tensor] | None = None,
         position_ids: torch.LongTensor | None = None,
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
@@ -1203,37 +1269,26 @@ class Ernie5_5_MoeModel(Ernie5_5_MoePreTrainedModel):
             cache = DynamicCache(config=self.config)
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-        if position_ids is None:
-            past_seen = cache.get_seq_length() if cache is not None else 0
-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen
-            position_ids = position_ids.unsqueeze(0)
-
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": position_ids,
-            }
-            causal_mask_mapping = {
-                "heavily_compressed_attention": create_sliding_window_causal_mask(**mask_kwargs),
-                # Always materialized: the indexer needs it to stay causal
-                "indexed_attention": create_causal_mask(**mask_kwargs, allow_is_causal_skip=False),
-            }
+            causal_mask_mapping = create_ernie5_5_moe_masks(
+                self.config, inputs_embeds, attention_mask, cache, position_ids, kwargs.get("block_sequence_ids")
+            )
+        if position_ids is None:
+            position_ids = (causal_mask_mapping["compression"][:, -inputs_embeds.shape[1] :] - 1).clamp_min(0)
 
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         position_embeddings = {
-            "main": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="main"),
-            "compress": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="compress"),
+            layer_type: self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type=layer_type)
+            for layer_type in self.rotary_emb.layer_types
         }
         for layer in self.layers:
             hidden_states = layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
                 position_ids=position_ids,
-                attention_mask=causal_mask_mapping[layer.attention_type],
+                attention_mask=causal_mask_mapping,
+                input_ids=input_ids,
                 cache=cache,
                 **kwargs,
             )
@@ -1242,22 +1297,31 @@ class Ernie5_5_MoeModel(Ernie5_5_MoePreTrainedModel):
         return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
 
-class Ernie5_5_MoeMultimaxLMHead(nn.Linear):
+class Ernie5_5_MoeMultimax(nn.Module):
     """
-    LM head followed by the learned "multimax" reshaping of the fp32 logits:
-    `x + t0 * relu(r0 - x) + t1 * relu(x - r1) + t2 * relu(r2 - x)**2 + t3 * relu(x - r3)**2`.
+    Learned "multimax" reshaping of the fp32 logits.
+    With `y = x + t0 * relu(r0 - x) + t1 * relu(x - r1)`, the output is
+    `y + t2 * relu(r2 - y)**2 + t3 * relu(y - r3)**2`.
+
+    See the [ERNIE 5.5 Flash Base](https://ernie.baidu.com/release/ernie-5-5-flash-base/) and
+    [ERNIE 5.5 Flash Preview](https://ernie.baidu.com/release/ernie-5-5-flash-preview/) technical reports.
     """
 
-    def __init__(self, in_features: int, out_features: int):
-        super().__init__(in_features, out_features, bias=False)
+    def __init__(self):
+        super().__init__()
         self.multimax_ranges = nn.Parameter(torch.zeros(4, dtype=torch.float32))
         self.multimax_ts = nn.Parameter(torch.zeros(4, dtype=torch.float32))
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        logits = F.linear(hidden_states, self.weight).float()
-        r, t = self.multimax_ranges, self.multimax_ts
-        logits = logits + t[0] * F.relu(r[0] - logits) + t[1] * F.relu(logits - r[1])
-        return logits + t[2] * F.relu(r[2] - logits).square() + t[3] * F.relu(logits - r[3]).square()
+    def forward(self, logits: torch.Tensor) -> torch.Tensor:
+        logits = logits.float()
+        ranges = self.multimax_ranges
+        coefficients = self.multimax_ts
+        logits = logits + coefficients[0] * F.relu(ranges[0] - logits) + coefficients[1] * F.relu(logits - ranges[1])
+        return (
+            logits
+            + coefficients[2] * F.relu(ranges[2] - logits).square()
+            + coefficients[3] * F.relu(logits - ranges[3]).square()
+        )
 
 
 def load_balancing_loss_func(
@@ -1336,22 +1400,26 @@ def load_balancing_loss_func(
 class Ernie5_5_MoeForCausalLM(Ernie5_5_MoePreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
-    _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
+    _pp_plan = {
+        "lm_head": (["hidden_states"], ["logits"]),
+        "multimax": (["logits"], ["logits"]),
+    }
     _fsdp_plan = {"lm_head": "keep_full_weight"}
+    create_masks_for_generate = staticmethod(create_ernie5_5_moe_masks)
     _keep_in_fp32_modules_strict = [
-        *Ernie5_5_MoePreTrainedModel._keep_in_fp32_modules_strict,
-        "multimax_ranges",
-        "multimax_ts",
+        "multimax.multimax_ranges",
+        "multimax.multimax_ts",
     ]
 
     def __init__(self, config: Ernie5_5_MoeConfig):
         super().__init__(config)
         self.model = Ernie5_5_MoeModel(config)
         self.vocab_size = config.vocab_size
-        self.lm_head = Ernie5_5_MoeMultimaxLMHead(config.hidden_size, config.vocab_size)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.router_aux_loss_coef = config.router_aux_loss_coef
         self.num_experts = config.num_local_experts
         self.num_experts_per_tok = config.num_experts_per_tok
+        self.multimax = Ernie5_5_MoeMultimax()
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -1385,12 +1453,9 @@ class Ernie5_5_MoeForCausalLM(Ernie5_5_MoePreTrainedModel, GenerationMixin):
         >>> generate_ids = model.generate(**inputs, max_new_tokens=16)
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True)[0]
         ```"""
-
         output_router_logits = (
             output_router_logits if output_router_logits is not None else self.config.output_router_logits
         )
-
-        # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs: MoeModelOutputWithPast = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -1401,10 +1466,8 @@ class Ernie5_5_MoeForCausalLM(Ernie5_5_MoePreTrainedModel, GenerationMixin):
             output_router_logits=output_router_logits,
             **kwargs,
         )
-
-        hidden_states = outputs.last_hidden_state
-        hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
-        logits = self.lm_head(hidden_states)
+        hidden_states = slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep)
+        logits = self.multimax(self.lm_head(hidden_states))
 
         loss = None
         if labels is not None:
@@ -1419,7 +1482,7 @@ class Ernie5_5_MoeForCausalLM(Ernie5_5_MoePreTrainedModel, GenerationMixin):
                 attention_mask,
             )
             if labels is not None:
-                loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
+                loss += self.router_aux_loss_coef * aux_loss.to(loss.device)
 
         return MoeCausalLMOutputWithPast(
             loss=loss,

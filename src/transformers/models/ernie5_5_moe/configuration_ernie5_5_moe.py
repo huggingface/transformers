@@ -17,6 +17,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from typing import ClassVar
+
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
@@ -24,26 +26,15 @@ from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 
 
-ERNIE5_5_ATTENTION_LAYER_TYPES = ("heavily_compressed_attention", "indexed_attention")
-ERNIE5_5_MLP_LAYER_TYPES = ("dense", "sparse")
-
-
 @auto_docstring(checkpoint="baidu/ERNIE-5.5-Flash-Base")
 @strict
 class Ernie5_5_MoeConfig(PreTrainedConfig):
     r"""
-    scoring_func (`str`):
-        Router activation, applied to both routing heads.
-    rope_theta (`float`):
-        RoPE base of the MLA (`indexed_attention`) layers and of their indexer.
     layer_types (`list[str]`):
-        Per-layer attention type, `"heavily_compressed_attention"` or `"indexed_attention"`. BC: the per-layer
-        `compress_ratios` of the original configs (`128` for HCA, a non-positive value for MLA + DSA) are folded in at
-        `__post_init__` time. Defaults to MLA + DSA on every 7th layer.
+        Per-layer attention type, `"heavily_compressed_attention"` or `"indexed_attention"`.
+        By default, every seventh layer after layer zero uses MLA with a DSA indexer.
     compress_rates (`dict[str, int]`):
         Compression rate of the HCA layers.
-    compress_rope_theta (`float`):
-        RoPE base of the HCA layers and of their compressor (paired with `rope_scaling` for YaRN).
     hc_mult (`int`):
         Manifold-Constrained Hyper-Connection (mHC) expansion factor.
     hc_sinkhorn_iters (`int`):
@@ -51,7 +42,7 @@ class Ernie5_5_MoeConfig(PreTrainedConfig):
     hc_eps (`float`):
         Numerical floor for the Sinkhorn-Knopp normalization.
     mlp_layer_types (`list[str]`):
-        Per-layer MLP type, `"dense"` or `"sparse"`. Defaults to `first_k_dense_replace` dense layers, then MoE.
+        Per-layer MLP type, `"dense"` or `"sparse"`. Defaults to one dense layer followed by routed MoE layers.
     sliding_window (`int`):
         Local window size of every attention layer.
     o_groups (`int`):
@@ -66,28 +57,14 @@ class Ernie5_5_MoeConfig(PreTrainedConfig):
         Number of compressed-away tokens each query keeps through the DSA indexer (on top of the sliding window).
     num_nextn_predict_layers (`int`):
         MTP layer count in the original checkpoint (not instantiated here).
-    partial_rotary_factor (`float`, *optional*):
-        Fraction of `head_dim` that gets RoPE. Defaults to `qk_rope_head_dim / head_dim`.
-    first_k_dense_replace (`int`):
-        Number of leading layers with a dense MLP.
-    moe_latent_size (`int`):
-        Hidden size of the latent space the routed experts run in.
-    activation_situ_beta (`float`):
-        Softcap of the gate branch of the SiTU activation.
-    activation_situ_linear_beta (`float`):
-        Softcap of the up branch of the SiTU activation.
-    hybrid_mla_num_attention_heads (`int`):
-        Number of attention heads of the MLA layers.
-    hybrid_mla_q_lora_rank (`int`):
-        Query LoRA rank of the MLA layers.
-    hybrid_mla_kv_lora_rank (`int`):
-        Key-value LoRA rank of the MLA layers.
-    hybrid_mla_qk_nope_head_dim (`int`):
-        Non-rotary query/key head dimension of the MLA layers.
-    hybrid_mla_qk_rope_head_dim (`int`):
-        Rotary query/key head dimension of the MLA layers.
-    hybrid_mla_v_head_dim (`int`):
-        Value head dimension of the MLA layers.
+    rope_parameters (`dict`, *optional*):
+        RoPE parameters keyed by attention layer type. Each entry can set its own `partial_rotary_factor`.
+    moe_hidden_size (`int`, *optional*, defaults to 2048):
+        Hidden size of the latent space the routed experts run in. The checkpoint name `moe_latent_size` is an alias.
+    mlp_gate_softcap (`float`, *optional*, defaults to 4.0):
+        Softcap of the gate branch of the SiTU activation. The checkpoint name `activation_situ_beta` is an alias.
+    mlp_up_softcap (`float`, *optional*, defaults to 25.0):
+        Softcap of the up branch of the SiTU activation. The checkpoint name `activation_situ_linear_beta` is an alias.
 
     ```python
     >>> from transformers import Ernie5_5_MoeConfig, Ernie5_5_MoeModel
@@ -100,8 +77,9 @@ class Ernie5_5_MoeConfig(PreTrainedConfig):
     model_type = "ernie5_5_moe"
     attribute_map = {
         "num_local_experts": "n_routed_experts",
-        "mlp_gate_softcap": "activation_situ_beta",
-        "mlp_up_softcap": "activation_situ_linear_beta",
+        "moe_latent_size": "moe_hidden_size",
+        "activation_situ_beta": "mlp_gate_softcap",
+        "activation_situ_linear_beta": "mlp_up_softcap",
     }
 
     base_model_pp_plan = {
@@ -128,20 +106,16 @@ class Ernie5_5_MoeConfig(PreTrainedConfig):
     num_key_value_heads: int = 1
     head_dim: int = 512
     q_lora_rank: int = 1024
-    default_partial_rotary_factor = 64 / 512  # `qk_rope_head_dim` (64) / `head_dim` (512)
     num_experts_per_tok: int = 10
     n_routed_experts: int = 512
     n_shared_experts: int = 1
-    scoring_func: str = "sigmoid"
-    norm_topk_prob: bool = True
-    routed_scaling_factor: float = 1.0
     max_position_embeddings: int = 1048576
-    rope_theta: float | int = 8000000
+    rope_theta: ClassVar[None] = None
 
     layer_types: list[str] | None = None
     compress_rates: dict | None = None
     default_compress_rates = {"heavily_compressed_attention": 128}
-    compress_rope_theta: float | int = 160000.0
+    compress_rope_theta: ClassVar[None] = None
     hc_mult: int = 4
     hc_sinkhorn_iters: int = 20
     hc_eps: float = 1.0e-6
@@ -152,7 +126,7 @@ class Ernie5_5_MoeConfig(PreTrainedConfig):
     index_n_heads: int = 64
     index_head_dim: int = 128
     index_topk: int = 2048
-    num_nextn_predict_layers: int = 0
+    num_nextn_predict_layers: int = 1
 
     output_router_logits: bool = False
     router_aux_loss_coef: float = 0.001
@@ -165,52 +139,28 @@ class Ernie5_5_MoeConfig(PreTrainedConfig):
     eos_token_id: int | list[int] | None = 2
     tie_word_embeddings: bool = False
     rope_parameters: RopeParameters | dict | None = None
-    partial_rotary_factor: float | None = None
-    attention_bias: bool = False
+    partial_rotary_factor: ClassVar[None] = None
     attention_dropout: float = 0.0
-
-    # V4's `rope_parameters` is keyed by *rope-type* labels (`main` / `compress`) — not
-    # by `layer_types`. The base `validate_rope` checks `keys ⊆ layer_types` and falls
-    # back to wrapping the whole dict as a single set of params when the subset check
-    # fails, which then warns about `main` / `compress` as unrecognized keys. Override
-    # to iterate the rope-type-keyed sub-dicts directly.
-    _rope_type_labels = ("main", "compress")
+    _rope_type_labels = ("heavily_compressed_attention", "indexed_attention")
     intermediate_size: int = 14336
-    first_k_dense_replace: int = 1
-    moe_latent_size: int = 2048
-    activation_situ_beta: float = 4.0
-    activation_situ_linear_beta: float = 25.0
-    hybrid_mla_num_attention_heads: int = 64
-    hybrid_mla_q_lora_rank: int = 1024
-    hybrid_mla_kv_lora_rank: int = 512
-    hybrid_mla_qk_nope_head_dim: int = 192
-    hybrid_mla_qk_rope_head_dim: int = 64
-    hybrid_mla_v_head_dim: int = 256
+    default_theta = {"heavily_compressed_attention": 160_000.0, "indexed_attention": 8_000_000.0}
+    default_hca_rope_scaling = {
+        "rope_type": "yarn",
+        "factor": 16.0,
+        "beta_fast": 32,
+        "beta_slow": 1,
+        "original_max_position_embeddings": 65536,
+    }
+    moe_hidden_size: int = 2048
+    mlp_gate_softcap: float | None = None
+    mlp_up_softcap: float | None = None
+    kv_lora_rank: int = 512
+    qk_nope_head_dim: int = 448
+    qk_rope_head_dim: int | None = 64
+    v_head_dim: int = 512
 
     def validate_rope(self):
-        rope_parameters_dict = getattr(self, "rope_parameters", None) or {}
-        ignore_keys = self.ignore_keys_at_rope_validation
-        # The yarn / longrope / llama3 validators in
-        # :class:`RotaryEmbeddingConfigMixin` read `self.rope_parameters[<key>]`
-        # directly (e.g. `original_max_position_embeddings`). With V4's
-        # rope-type-keyed nesting, the top-level dict only has `main` / `compress`,
-        # so those reads fail. Temporarily point `self.rope_parameters` at the
-        # rope-type-specific sub-dict for the duration of the validation call,
-        # then restore it.
-        for rope_type_label in self._rope_type_labels:
-            rope_parameters = rope_parameters_dict.get(rope_type_label)
-            if not isinstance(rope_parameters, dict):
-                continue
-            rope_type = rope_parameters.get("rope_type", rope_parameters.get("type", "default"))
-            rope_parameters["rope_type"] = rope_type
-            validation_fn = getattr(self, f"_validate_{rope_type}_rope_parameters", None)
-            if validation_fn is None:
-                continue
-            self.rope_parameters = rope_parameters
-            try:
-                validation_fn(rope_parameters, ignore_keys=ignore_keys)
-            finally:
-                self.rope_parameters = rope_parameters_dict
+        super().validate_rope()
 
     def validate_layer_type(self):
         """V4 narrows the global `ALLOWED_LAYER_TYPES` to the three attention-block
@@ -220,8 +170,8 @@ class Ernie5_5_MoeConfig(PreTrainedConfig):
         if self.num_hidden_layers is None:
             return
         for name, types, allowed in (
-            ("layer_types", self.layer_types, ERNIE5_5_ATTENTION_LAYER_TYPES),
-            ("mlp_layer_types", self.mlp_layer_types, ERNIE5_5_MLP_LAYER_TYPES),
+            ("layer_types", self.layer_types, ("heavily_compressed_attention", "indexed_attention")),
+            ("mlp_layer_types", self.mlp_layer_types, ("dense", "sparse")),
         ):
             if types is None:
                 continue
@@ -234,10 +184,16 @@ class Ernie5_5_MoeConfig(PreTrainedConfig):
                 raise ValueError(f"`{name}` entries must be one of {allowed} for ERNIE 5.5; got {bad}.")
 
     def __post_init__(self, **kwargs):
-        # Original configs ship per-layer `compress_ratios`, the rope dim and a top-level `rope_type` label
+        # Explicit canonical fields take precedence when both names are present.
+        gate_softcap = kwargs.pop("activation_situ_beta", 4.0)
+        up_softcap = kwargs.pop("activation_situ_linear_beta", 25.0)
+        if self.mlp_gate_softcap is None:
+            self.mlp_gate_softcap = gate_softcap
+        if self.mlp_up_softcap is None:
+            self.mlp_up_softcap = up_softcap
+
         compress_ratios = kwargs.pop("compress_ratios", None)
-        qk_rope_head_dim = kwargs.pop("qk_rope_head_dim", None)
-        kwargs.pop("rope_type", None)
+        first_k_dense_replace = kwargs.pop("first_k_dense_replace", 1)
         n = self.num_hidden_layers
         if self.layer_types is None:
             if compress_ratios is not None:
@@ -246,8 +202,29 @@ class Ernie5_5_MoeConfig(PreTrainedConfig):
                 ratios = [-1 if i and i % 7 == 0 else 128 for i in range(n)]
             self.layer_types = ["heavily_compressed_attention" if r > 0 else "indexed_attention" for r in ratios]
         if self.mlp_layer_types is None:
-            n_dense = min(self.first_k_dense_replace, n)
+            n_dense = min(first_k_dense_replace, n)
             self.mlp_layer_types = ["dense"] * n_dense + ["sparse"] * (n - n_dense)
+
+        # Released checkpoints use separate MLA dimensions for indexed attention layers.
+        mla_overrides = {
+            name: kwargs.pop(f"hybrid_mla_{name}", default)
+            for name, default in {
+                "num_attention_heads": 64,
+                "q_lora_rank": 1024,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 192,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 256,
+            }.items()
+        }
+        mla_overrides["num_key_value_heads"] = kwargs.pop(
+            "hybrid_mla_num_key_value_heads", mla_overrides["num_attention_heads"]
+        )
+        mla_overrides["head_dim"] = mla_overrides["qk_nope_head_dim"] + mla_overrides["qk_rope_head_dim"]
+        kwargs.setdefault(
+            "per_layer_config",
+            {i: mla_overrides for i, layer_type in enumerate(self.layer_types) if layer_type == "indexed_attention"},
+        )
         super().__post_init__(**kwargs)
 
         # `FineGrainedFP8Config` calls the MXFP4 routed experts of the W4A8 checkpoints `fp4`
@@ -260,35 +237,55 @@ class Ernie5_5_MoeConfig(PreTrainedConfig):
             self.compress_rates = (
                 {"heavily_compressed_attention": hca_ratios[0]} if hca_ratios else dict(self.default_compress_rates)
             )
-        if self.partial_rotary_factor is None:
-            self.partial_rotary_factor = (
-                qk_rope_head_dim / self.head_dim
-                if qk_rope_head_dim is not None
-                else self.default_partial_rotary_factor
-            )
-        self.qk_rope_head_dim = int(self.head_dim * self.partial_rotary_factor)
 
-        # Two rope types: `main` (plain RoPE at `rope_theta`, MLA + indexer) and `compress` (YaRN at
-        # `compress_rope_theta`, HCA). As in DeepSeek-V4, YaRN does not rescale cos/sin (`attention_factor=1`).
-        rp = self.rope_parameters or {}
-        if isinstance(rp.get("main"), dict) and isinstance(rp.get("compress"), dict):
-            self.rope_parameters = {"main": rp["main"], "compress": rp["compress"]}
-        else:
-            yarn = {k: v for k, v in rp.items() if k not in ("main", "compress")}
-            main = {
-                "rope_type": "default",
-                "rope_theta": self.rope_theta,
-                "partial_rotary_factor": self.partial_rotary_factor,
-            }
-            compress = {
-                **yarn,
-                "rope_theta": self.compress_rope_theta,
-                "partial_rotary_factor": self.partial_rotary_factor,
-            }
-            compress.setdefault("rope_type", "default")
-            if compress["rope_type"] == "yarn":
-                compress.setdefault("attention_factor", 1.0)
-            self.rope_parameters = {"main": main, "compress": compress}
+    def convert_rope_params_to_dict(self, **kwargs):
+        """Translate the released checkpoints and the earlier `main` / `compress` layout."""
+        indexed = "indexed_attention"
+        hca = "heavily_compressed_attention"
+        theta = {
+            indexed: kwargs.pop("rope_theta", self.default_theta[indexed]),
+            hca: kwargs.pop("compress_rope_theta", self.default_theta[hca]),
+        }
+        legacy_fraction = kwargs.pop("partial_rotary_factor", None)
+        kwargs.pop("rope_type", None)  # The released configs label the indexed RoPE as "rope".
+        kwargs.pop("hca_rope_type", None)
+        rope_scaling = kwargs.pop("rope_scaling", None)
+        params = self.rope_parameters or {}
+        legacy_keys = {indexed: "main", hca: "compress"}
+        nested_keys = (*legacy_keys, *legacy_keys.values())
+        hca_scaling = rope_scaling or {key: value for key, value in params.items() if key not in nested_keys}
+        if rope_scaling is None and not params:
+            hca_scaling = dict(self.default_hca_rope_scaling)
+
+        # The shared post-init applies per-layer overrides after calling this conversion hook.
+        per_layer_config = {int(i): values for i, values in (kwargs.get("per_layer_config") or {}).items()}
+        self.rope_parameters = {}
+        for layer_type in self.default_theta:
+            if layer_type not in self.layer_types:
+                continue
+            overrides = per_layer_config.get(self.layer_types.index(layer_type), {})
+            head_dim = overrides.get("head_dim", self.head_dim)
+            rotary_dim = overrides.get("qk_rope_head_dim", self.qk_rope_head_dim)
+            fraction = rotary_dim / head_dim if rotary_dim is not None else 0.125
+            if layer_type == hca and legacy_fraction is not None:
+                fraction = legacy_fraction
+
+            legacy_params = dict(params.get(legacy_keys[layer_type]) or {})
+            if layer_type == indexed and "partial_rotary_factor" in legacy_params:
+                # The old layout used the global HCA head size for both RoPE fractions.
+                legacy_params["partial_rotary_factor"] *= self.head_dim / head_dim
+            rope = {**(hca_scaling if layer_type == hca else {}), **legacy_params, **(params.get(layer_type) or {})}
+            rope.setdefault("rope_theta", theta[layer_type])
+            rope.setdefault("rope_type", rope.pop("type", "default"))
+            rope.setdefault("partial_rotary_factor", fraction)
+            if layer_type == hca and rope["rope_type"] == "yarn":
+                # The checkpoint's YaRN applies no amplitude scaling to cos/sin.
+                rope.setdefault("attention_factor", 1.0)
+            self.rope_parameters[layer_type] = rope
+
+        if self.rope_parameters:
+            return super().convert_rope_params_to_dict(**kwargs)
+        return kwargs
 
 
 __all__ = ["Ernie5_5_MoeConfig"]

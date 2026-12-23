@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-26.*
+*This model was contributed to Hugging Face Transformers on 2026-12-22.*
 
 # ERNIE 5.5
 
@@ -26,12 +26,15 @@ components are:
   window plus the `index_topk` older tokens chosen by a learned indexer (`"indexed_attention"`). The schedule is stored
   in `config.layer_types`; the per-layer `compress_ratios` of the original configs are converted when the config is
   loaded.
-* **Head mixing and output gate.** Both attention types apply a low-rank head mixing to the attention output, followed
-  by a sigmoid gate.
-* **Latent MoE.** The routed experts run in a smaller `moe_latent_size` space. The first `first_k_dense_replace` layers
-  use a dense MLP.
+* **Head mixing and output gate.** Both attention types apply low-rank Virtual Head Attention (VHA) post-mixing,
+  followed by a sigmoid gate.
+* **Latent MoE.** The routed experts run in a smaller `moe_hidden_size` space (`moe_latent_size` in the original
+  checkpoints). `mlp_layer_types` selects the dense or routed MoE MLP in each layer.
 * **SiTU activation.** A soft-capped SwiGLU: `tanh(g / 4) * 4 * sigmoid(g) * tanh(u / 25) * 25`.
-* **Multimax LM head.** The fp32 logits go through a learned piecewise-quadratic reshaping.
+* **Multimax.** A separate module applies a learned piecewise-quadratic reshaping to the LM head's fp32 logits.
+
+The architecture is described in the [ERNIE 5.5 Flash Base](https://ernie.baidu.com/release/ernie-5-5-flash-base/) and
+[ERNIE 5.5 Flash Preview](https://ernie.baidu.com/release/ernie-5-5-flash-preview/) technical reports.
 
 The multi-token prediction layer of the original checkpoints is not loaded.
 
@@ -44,7 +47,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 model_id = "baidu/ERNIE-5.5-Flash-Base"
 tokenizer = AutoTokenizer.from_pretrained(model_id)
-model = AutoModelForCausalLM.from_pretrained(model_id, dtype="auto", device_map="auto")
+model = AutoModelForCausalLM.from_pretrained(model_id, device_map="auto")
 
 inputs = tokenizer("The capital of France is", return_tensors="pt").to(model.device)
 outputs = model.generate(**inputs, max_new_tokens=64)
@@ -56,7 +59,7 @@ The Chat model ship their own chat tokenizer, so load it with `trust_remote_code
 ```py
 model_id = "baidu/ERNIE-5.5-Flash-Preview"
 tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-model = AutoModelForCausalLM.from_pretrained(model_id, dtype="auto", device_map="auto")
+model = AutoModelForCausalLM.from_pretrained(model_id, device_map="auto")
 
 messages = [{"role": "user", "content": "Introduce Beijing in one sentence."}]
 input_ids = tokenizer.apply_chat_template(
