@@ -4357,6 +4357,10 @@ class GenerationMixin(ContinuousMixin):
                 is_first_iteration=is_first_iteration,
                 **model_kwargs,
             )
+            if cache is not None and cache.is_compileable and hasattr(self.forward, "_torchdynamo_orig_callable"):
+                # A cache created in a compiled prefill can't be marked static, so cudagraphs would overwrite it
+                with torch.compiler.set_stance("force_eager"):
+                    return self(**model_inputs, return_dict=True)
             return self(**model_inputs, return_dict=True)
 
         # Chunked prefill (for very large contexts)
@@ -4383,6 +4387,10 @@ class GenerationMixin(ContinuousMixin):
             will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
             # If we compile, maybe override a few compilation options if they are incompatible with the cache
             model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
+            # In the usual prefill: the first chunk creates the cache, so it must run outside of cudagraphs
+            eager_first_chunk = cache.is_compileable and (
+                will_compile or hasattr(self.forward, "_torchdynamo_orig_callable")
+            )
 
             attention_mask = model_kwargs.pop("attention_mask", None)
             position_ids = model_kwargs.pop("position_ids", None)
@@ -4428,7 +4436,11 @@ class GenerationMixin(ContinuousMixin):
                 if chunk_mm_encoder_outputs[chunk_idx]:
                     model_inputs["mm_encoder_outputs"] = chunk_mm_encoder_outputs[chunk_idx]
 
-                outputs = model_forward(**model_inputs, return_dict=True)
+                if chunk_idx == 0 and eager_first_chunk:
+                    with torch.compiler.set_stance("force_eager"):
+                        outputs = self(**model_inputs, return_dict=True)
+                else:
+                    outputs = model_forward(**model_inputs, return_dict=True)
 
                 model_kwargs["cache"] = outputs.cache
                 past_length = current_length

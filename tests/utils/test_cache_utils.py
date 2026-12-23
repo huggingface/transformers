@@ -489,6 +489,23 @@ class CacheTest(unittest.TestCase):
             output = model.generate(input_ids, cache_implementation="static", **generation_kwargs)
             self.assertTrue(torch.equal(output, model.generate(input_ids, **generation_kwargs)))
 
+    @parameterized.expand([("usual", None), ("chunked", 2)])
+    def test_static_cache_with_compiled_forward_is_marked_static(self, _, prefill_chunk_size):
+        """With a user-compiled forward, the prefill (or its first chunk) runs eagerly, so the cache is static."""
+        model = self._sliding_window_model()
+        model.forward = torch.compile(model.forward, backend="eager")
+        input_ids = torch.randint(1, 99, (1, 3), device=torch_device)
+        out = model.generate(
+            input_ids,
+            max_new_tokens=3,
+            cache_implementation="static",
+            prefill_chunk_size=prefill_chunk_size,
+            return_dict_in_generate=True,
+        )
+        # Marked as static addresses for cudagraphs
+        for layer in out.cache.layers:
+            self.assertTrue(hasattr(layer.keys, "_dynamo_static_input_type"))
+
     def test_static_sliding_window_layer_mask_sizes(self):
         """The mask offsets map every slot of the ring buffer back to its position, negative if it is unwritten."""
         layer = StaticSlidingWindowLayer(max_cache_len=8, sliding_window=4)
