@@ -657,9 +657,18 @@ class ContinuousBatchProcessor:
             # Loop over the requests to fork and accumulate the block copies to do
             fork_src_and_dst = {name: ([], []) for name in self.cache.cache_allocators}
             while self.scheduler._requests_to_fork:
-                # Get the number of children and reset it so the request is not forked again
                 state_to_fork = self.scheduler._requests_to_fork.pop()
+                # Skip if the request was finished, failed or offloaded between scheduling and update (async mode)
+                if state_to_fork.status in (RequestStatus.FINISHED, RequestStatus.FAILED, RequestStatus.PENDING):
+                    if self.use_async_batching:
+                        continue
+                    raise RuntimeError(
+                        f"Tried to fork {state_to_fork.status.name} request {state_to_fork.request_id} in sync mode."
+                    )
+                # Get the number of children and reset it so the request is not forked again
                 num_children = state_to_fork.num_children
+                if num_children == 0:
+                    continue
                 state_to_fork.num_children = 0
                 new_request_ids = [f"{state_to_fork.request_id}__child#{i}" for i in range(num_children)]
                 # Fork the cache of as many children as it can hold and register them as active requests
