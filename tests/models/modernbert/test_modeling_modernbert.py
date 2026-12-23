@@ -266,6 +266,37 @@ class ModernBertModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatM
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_for_masked_lm(*config_and_inputs)
 
+    def test_mean_pooling_fp16_does_not_overflow_on_long_sequences(self):
+        config = self.model_tester.get_config()
+        config.num_labels = 2
+        config.classifier_pooling = "mean"
+        model = ModernBertForSequenceClassification(config).half().eval()
+
+        from transformers.modeling_outputs import BaseModelOutput
+
+        class MockEncoder(torch.nn.Module):
+            def __init__(self, hidden_states):
+                super().__init__()
+                self.hidden_states = hidden_states
+
+            def forward(self, **kwargs):
+                return BaseModelOutput(last_hidden_state=self.hidden_states)
+
+        hidden_states = torch.zeros((2, 4096, config.hidden_size), dtype=torch.float16)
+        hidden_states[..., 0] = 30
+        attention_mask = torch.ones((2, 4096), dtype=torch.long)
+        attention_mask[1, 2048:] = 0
+        model.model = MockEncoder(hidden_states)
+
+        outputs = model(input_ids=torch.zeros((2, 4096), dtype=torch.long), attention_mask=attention_mask)
+        pooled = (hidden_states.float() * attention_mask.unsqueeze(-1)).sum(dim=1) / attention_mask.sum(
+            dim=1, keepdim=True
+        )
+        expected_logits = model.classifier(model.drop(model.head(pooled.half())))
+
+        self.assertTrue(torch.isfinite(outputs.logits).all())
+        torch.testing.assert_close(outputs.logits, expected_logits)
+
     def test_for_sequence_classification(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_for_sequence_classification(*config_and_inputs)
