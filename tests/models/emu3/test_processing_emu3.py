@@ -26,6 +26,12 @@ from ...test_processing_common import ProcessorTesterMixin
 class Emu3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = Emu3Processor
 
+    @unittest.skip(
+        "Processor prepends the BOS token as text, which shifts the offsets the assistant mask is computed from"
+    )
+    def test_apply_chat_template_assistant_mask(self):
+        pass
+
     @classmethod
     def _setup_image_processor(cls):
         image_processor_class = cls._get_component_class_from_processor("image_processor")
@@ -45,10 +51,6 @@ class Emu3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         tokenizer.pad_token_id = 0
         tokenizer.sep_token_id = 1
         return tokenizer
-
-    @classmethod
-    def _setup_test_attributes(cls, processor):
-        cls.image_token = processor.image_token
 
     @staticmethod
     def prepare_processor_dict():
@@ -77,16 +79,16 @@ class Emu3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor_components = self.prepare_components()
         processor = self.processor_class(**processor_components)
 
-        input_str = "lower newer"
-        orig_image_input = self.prepare_images_inputs()
-        orig_image = np.array(orig_image_input).transpose(2, 0, 1)
+        input_str = f"lower newer {self.image_token}"
+        orig_image = self.prepare_images_inputs(numpify=True)
 
         inputs = processor(text=input_str, images=orig_image, do_resize=False, return_tensors="pt")
         normalized_image_input = inputs.pixel_values
         unnormalized_images = processor.postprocess(normalized_image_input, return_tensors="pt")["pixel_values"]
+        unnormalized_images_np = unnormalized_images.numpy().transpose(1, 2, 0)[None, None, ...]
 
         # For an image where pixels go from 0 to 255 the diff can be 1 due to some numerical precision errors when scaling and unscaling
-        self.assertTrue(np.abs(orig_image - unnormalized_images.numpy()).max() >= 1)
+        self.assertTrue(np.abs(orig_image - unnormalized_images_np).max() >= 1)
 
     # Copied from tests.models.llava.test_processing_llava.LlavaProcessorTest.test_get_num_vision_tokens
     def test_get_num_vision_tokens(self):

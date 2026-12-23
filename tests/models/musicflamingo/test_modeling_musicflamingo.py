@@ -20,12 +20,10 @@ import unittest
 from pathlib import Path
 
 from transformers import (
-    AudioFlamingo3EncoderConfig,
     AutoProcessor,
     MusicFlamingoConfig,
     MusicFlamingoForConditionalGeneration,
     MusicFlamingoModel,
-    Qwen2Config,
     is_torch_available,
 )
 from transformers.testing_utils import (
@@ -37,8 +35,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import ids_tensor
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -54,15 +53,19 @@ class MusicFlamingoModelTester(ALMModelTester):
     config_class = MusicFlamingoConfig
     base_model_class = MusicFlamingoModel
     conditional_generation_class = MusicFlamingoForConditionalGeneration
-    text_config_class = Qwen2Config
-    audio_config_class = AudioFlamingo3EncoderConfig
+
     audio_mask_key = "input_features_mask"
 
-    def __init__(self, parent, **kwargs):
+    small_config_overrides = {
         # feat_seq_length=60 → (60-1)//2+1=30 → (30-2)//2+1=15 audio embed tokens.
-        kwargs.setdefault("feat_seq_length", 60)
-        kwargs.setdefault("max_source_positions", (kwargs["feat_seq_length"] - 1) // 2 + 1)
-        super().__init__(parent, **kwargs)
+        "feat_seq_length": 60,
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values.setdefault("max_source_positions", (values["feat_seq_length"] - 1) // 2 + 1)
+        return values
 
     def get_audio_embeds_mask(self, audio_mask):
         # AudioFlamingo3Encoder._get_feat_extract_output_lengths: conv2 (k=3,s=2) then avg_pool (k=2,s=2).
@@ -77,11 +80,12 @@ class MusicFlamingoModelTester(ALMModelTester):
         # MusicFlamingoConfig requires rope_parameters.
         config = super().get_config()
         config.rope_parameters = {"rope_type": "default", "rope_theta": 2048, "partial_rotary_factor": 0.5}
+        config.max_position_embeddings = 2048  # config syncs it with theta in `post-init`
         return config
 
 
 @require_torch
-class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
+class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, UnittestCompatMixin):
     """
     Model tester for `MusicFlamingoForConditionalGeneration`.
     """
@@ -98,7 +102,7 @@ class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, unittest.Test
 
     def test_rotary_window_axis_resets_per_audio(self):
         config = self.model_tester.get_config()
-        pos_emb = MusicFlamingoForConditionalGeneration(config).model.pos_emb.to(torch_device)
+        pos_emb = MusicFlamingoForConditionalGeneration(config).model.rotary_emb.to(torch_device)
 
         timestamps = torch.tensor(
             [
@@ -146,14 +150,9 @@ class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, unittest.Test
             ]
         )
 
-        inferred = model.model._build_audio_timestamps(input_ids, post_lengths, max_post_length)
+        audio_token_mask = input_ids == config.audio_token_id
+        inferred = model.model._build_audio_timestamps(audio_token_mask, post_lengths, max_post_length)
         torch.testing.assert_close(inferred, audio_timestamps)
-
-    @unittest.skip(
-        reason="This test does not apply to MusicFlamingo since High-level inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
 
 @require_torch
@@ -231,6 +230,7 @@ class MusicFlamingoForConditionalGenerationIntegrationTest(unittest.TestCase):
                     [1986, 3754, 374, 458, 94509, 19461, 98875, 55964, 3528, 1163, 681, 55964, 11598, 55564, 429, 57843, 279, 9842, 3040, 55964, 263, 55964, 1782, 55964, 30449, 27235, 315, 11416, 19461, 98875, 448, 279, 68897, 11, 10581, 52760, 42898, 975, 14260, 315, 6481, 97431, 55964, 13573, 2591, 2420, 13, 220, 576, 8090],
                     [334, 68043, 220, 16, 1019, 33648, 9287, 88828, 304, 51454, 11, 12711, 28347, 261, 304, 279, 3054, 11, 24353, 20783, 18707, 30789, 11, 22502, 4614, 389, 2518, 49293, 271, 334, 68043, 220, 17, 1019, 26843, 2367, 98091, 389, 279, 39612, 11, 304, 17172, 582, 6950, 11, 14697, 41315, 311, 279],
                 ]),
+                ("tpu", None): torch.tensor([[1986, 3754, 374, 458, 94509, 19461, 98875, 55964, 3528, 1163, 681, 55964, 11598, 55564, 429, 57843, 279, 9842, 3040, 55964, 263, 55964, 1782, 55964, 30449, 27235, 315, 11416, 19461, 98875, 448, 279, 68897, 11, 10581, 52760, 42898, 975, 14260, 315, 6481, 97431, 55964, 13573, 2591, 2420, 13, 220, 576, 8090], [334, 68043, 220, 16, 1019, 33648, 9287, 88828, 304, 51454, 11, 12711, 28347, 261, 304, 279, 3054, 11, 24353, 20783, 18707, 30789, 11, 22502, 4614, 389, 697, 49293, 271, 334, 68043, 220, 17, 1019, 26843, 2367, 98091, 389, 279, 39612, 11, 304, 17172, 582, 6950, 11, 14697, 41315, 311, 279]]),
             }
         ).get_expectation()
         exp_txt = Expectations(
@@ -243,6 +243,7 @@ class MusicFlamingoForConditionalGenerationIntegrationTest(unittest.TestCase):
                     "This track is an uplifting Eurodance‑style Trance‑Pop anthem that blends the driving four‑on‑the‑floor pulse of classic Eurodance with the soaring, melodic synth work typical of modern trance‑infused pop.  The duration",
                     "**Verse 1**\nMidnight cravings in bloom, lights flicker in the room, pepperoni dreams arise, pizza party on red skies\n\n**Verse 2**\nCheese melts on the crust, in flavor we trust, boxes stacked to the",
                 ],
+                ("tpu", None): ["This track is an uplifting Eurodance‑style Trance‑Pop anthem that blends the driving four‑on‑the‑floor pulse of classic Eurodance with the soaring, melodic synth work typical of modern trance‑infused pop.  The duration", "**Verse 1**\nMidnight cravings in bloom, lights flicker in the room, pepperoni dreams arise, pizza party on your skies\n\n**Verse 2**\nCheese melts on the crust, in flavor we trust, boxes stacked to the"],
             }
         ).get_expectation()
         # fmt: on

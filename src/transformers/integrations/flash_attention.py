@@ -1,7 +1,12 @@
 import torch
 
-from ..modeling_flash_attention_utils import _flash_attention_forward, flash_attn_supports_top_left_mask
+from ..modeling_flash_attention_utils import (
+    _flash_attention_forward,
+    flash_attn_supports_top_left_mask,
+    flash_supports_head_dims,
+)
 from ..utils import logging
+from .latent_attention import per_head_matmul, precompute_mla_tensors
 
 
 logger = logging.get_logger(__name__)
@@ -31,7 +36,7 @@ def flash_attention_forward(
     attention_mask: torch.Tensor | None,
     dropout: float = 0.0,
     scaling: float | None = None,
-    sliding_window: int | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
     softcap: float | None = None,
     is_causal: bool | None = None,
     s_aux: torch.Tensor | None = None,  # alias: learnable attention sink
@@ -46,21 +51,34 @@ def flash_attention_forward(
     # This is before the transpose
     seq_len = query.shape[2]
 
-    if any(dim == 0 for dim in query.shape):
+    if any(dim == 0 for dim in query.shape):  # TODO (remi-or) remove this check, it was added because of a TP error
         raise ValueError(
             "Tensor query has shape  with a zero dimension.\n"
             "FlashAttention does not support inputs with dim=0.\n"
             "Please check your input shapes or use SDPA instead."
         )
-    # FA2 uses non-transposed inputs
+
+    # FA uses non-transposed inputs. After this, shape is [batch_size, seq_len, num_heads, head_dim]
     query = query.transpose(1, 2)
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
 
-    # FlashAttention requires the query and value to share a head dim; pad `value` up to the
-    # query head dim (e.g. MLA, where `v_head_dim < qk_head_dim`) and crop the output below.
+    # If the module is an MLA layer and if the latents are not expanded, some tensors need to be precomputed
+    if getattr(module, "is_mla", False):
+        query, qv, value_weight = precompute_mla_tensors(module, query, key, value)
+    else:
+        qv, value_weight = None, None
+
+    # FA2 and FA3 (outside a few shapes) require the query and value to share a head dim, so pad `value` up to the query
+    # head dim. FA4 supports different head dims for some specific shapes, hence the small (cached) helper
     head_dim, v_head_dim = query.shape[-1], value.shape[-1]
-    if v_head_dim != head_dim:
+    attn_implementation = module.config._attn_implementation  # type: ignore <- the config is cached on the module
+    pad_value = (
+        qv is None
+        and head_dim > v_head_dim
+        and not flash_supports_head_dims(attn_implementation, head_dim, v_head_dim)
+    )
+    if pad_value:
         value = torch.nn.functional.pad(value, [0, head_dim - v_head_dim])
 
     # In PEFT, usually we cast the layer norms in float32 for training stability reasons
@@ -86,17 +104,18 @@ def flash_attention_forward(
         softcap=softcap,
         use_top_left_mask=_use_top_left_mask,
         target_dtype=target_dtype,
-        attn_implementation=module.config._attn_implementation,
+        attn_implementation=attn_implementation,
         layer_idx=module.layer_idx if hasattr(module, "layer_idx") else None,
-        s_aux=(
-            s_aux.to(query.dtype)  # FA only accepts half precision
-            if s_aux is not None
-            else None
-        ),
+        s_aux=(s_aux.to(query.dtype) if s_aux is not None else None),  # FA only accepts half precision
+        qv=qv,
         **kwargs,
     )
 
-    if v_head_dim != head_dim:
+    # The output of MLA layers is still a latent per head, which needs to be expanded to the original head dim
+    if value_weight is not None:
+        attn_output = per_head_matmul(attn_output, value_weight.transpose(1, 2))
+    # If we padded the value, crop the output to the original head dim
+    elif pad_value:
         attn_output = attn_output[..., :v_head_dim]
 
     return attn_output, None

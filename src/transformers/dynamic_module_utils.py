@@ -26,11 +26,12 @@ import shutil
 import signal
 import sys
 import threading
+import uuid
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from huggingface_hub import is_offline_mode, try_to_load_from_cache
+from huggingface_hub import ResolvedRevision, is_offline_mode, try_to_load_from_cache
 from packaging import version
 
 from .utils import (
@@ -343,6 +344,24 @@ def _compute_local_source_files_hash(
     return source_files_hash.hexdigest()[:16]
 
 
+def _atomic_copy(source: str | Path, destination: str | Path):
+    """
+    Copy `source` to `destination` atomically. This is used to avoid race conditions when several processes (such as running
+    `torchrun`) try to concurrently check if the file exists and otherwise would copy it.
+    Note that to mimic atomic copy, it basically copies to the same directory under a temporary name, then rename it atomically.
+    """
+    destination = Path(destination).absolute()
+    temporary_destination = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        shutil.copy2(source, temporary_destination)
+        # This is the atomic step
+        os.replace(temporary_destination, destination)
+    except BaseException:
+        # On any error, remove the temporary file - on normal execution, the `replace` effectively removes it
+        temporary_destination.unlink(missing_ok=True)
+        raise
+
+
 def get_cached_module_file(
     pretrained_model_name_or_path: str | os.PathLike,
     module_file: str,
@@ -353,7 +372,6 @@ def get_cached_module_file(
     revision: str | None = None,
     local_files_only: bool = False,
     repo_type: str | None = None,
-    _commit_hash: str | None = None,
     **deprecated_kwargs,
 ) -> str:
     """
@@ -412,7 +430,7 @@ def get_cached_module_file(
     if not is_local:
         submodule = os.path.sep.join(map(_sanitize_module_name, pretrained_model_name_or_path.split("/")))
         cached_module = try_to_load_from_cache(
-            pretrained_model_name_or_path, module_file, cache_dir=cache_dir, revision=_commit_hash, repo_type=repo_type
+            pretrained_model_name_or_path, module_file, cache_dir=cache_dir, revision=revision, repo_type=repo_type
         )
 
     new_files = []
@@ -428,7 +446,6 @@ def get_cached_module_file(
             token=token,
             revision=revision,
             repo_type=repo_type,
-            _commit_hash=_commit_hash,
         )
         if not is_local and cached_module != resolved_module_file:
             new_files.append(module_file)
@@ -458,7 +475,7 @@ def get_cached_module_file(
             resolved_module_file, str(submodule_path / module_file)
         ):
             (submodule_path / module_file).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(resolved_module_file, submodule_path / module_file)
+            _atomic_copy(resolved_module_file, submodule_path / module_file)
             importlib.invalidate_caches()
         for source_file in get_relative_import_files(resolved_module_file):
             try:
@@ -468,11 +485,11 @@ def get_cached_module_file(
                 continue
             if not target_path.exists() or not filecmp.cmp(source_file, str(target_path)):
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source_file, target_path)
+                _atomic_copy(source_file, target_path)
                 importlib.invalidate_caches()
     else:
         # Get the commit hash
-        commit_hash = extract_commit_hash(resolved_module_file, _commit_hash)
+        commit_hash = extract_commit_hash(resolved_module_file, None)
 
         # The module file will end up being placed in a subfolder with the git hash of the repo. This way we get the
         # benefit of versioning.
@@ -482,25 +499,29 @@ def get_cached_module_file(
         create_dynamic_module(Path(full_submodule_module_file_path).parent)
 
         if not (submodule_path / module_file).exists():
-            shutil.copyfile(resolved_module_file, submodule_path / module_file)
+            _atomic_copy(resolved_module_file, submodule_path / module_file)
             importlib.invalidate_caches()
         # Make sure we also have every file with relative
         for module_needed in modules_needed:
             if not ((submodule_path / module_file).parent / f"{module_needed}.py").exists():
+                # `module_file` is a Hub-relative path, which always uses forward slashes; `Path(...)`
+                # would produce backslashes on Windows, and the Hub lookup would fail to find the file.
+                module_needed_path = (Path(module_file).parent / module_needed).as_posix() + ".py"
                 get_cached_module_file(
                     pretrained_model_name_or_path,
-                    f"{Path(module_file).parent / module_needed}.py",
+                    module_needed_path,
                     cache_dir=cache_dir,
                     force_download=force_download,
                     proxies=proxies,
                     token=token,
                     revision=revision,
                     local_files_only=local_files_only,
-                    _commit_hash=commit_hash,
                 )
                 new_files.append(f"{module_needed}.py")
 
-    if len(new_files) > 0 and revision is None:
+    # `revision` has most likely been resolved to a commit hash by the caller; `initial` is what the user asked for
+    requested_revision = revision.initial if isinstance(revision, ResolvedRevision) else revision
+    if len(new_files) > 0 and requested_revision is None:
         new_files = "\n".join([f"- {f}" for f in new_files])
         repo_type_str = "" if repo_type is None else f"{repo_type}s/"
         url = f"https://huggingface.co/{repo_type_str}{pretrained_model_name_or_path}"
@@ -810,7 +831,7 @@ def check_python_requirements(path_or_repo_id, requirements_file="requirements.t
     failed = []  # error messages regarding requirements
     try:
         requirements = cached_file(path_or_repo_id=path_or_repo_id, filename=requirements_file, **kwargs)
-        with open(requirements, "r") as f:
+        with open(requirements, "r", encoding="utf-8") as f:
             requirements = f.readlines()
 
         for requirement in requirements:

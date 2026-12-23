@@ -25,6 +25,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -43,12 +44,8 @@ class GraniteMoeSWAModelTester(CausalLMModelTester):
 
 
 @require_torch
-class GraniteMoeSWAModelTest(CausalLMModelTest, unittest.TestCase):
+class GraniteMoeSWAModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = GraniteMoeSWAModelTester
-
-    @unittest.skip("GraniteMoeSWA sliding attention layers are not compatible with QuantizedCache.")
-    def test_generate_with_quant_cache(self):
-        pass
 
 
 @slow
@@ -74,14 +71,16 @@ class GraniteMoeSWAIntegrationTest(unittest.TestCase):
                 ("cuda", (8, 6)): torch.tensor([[-1.3672, -2.0312, -1.3516, -1.4922, -2.5156]]),
                 ("cuda", 9): torch.tensor([[-1.3594, -2.0156, -1.3594, -1.4922, -2.5156]]),
                 ("xpu", None): torch.tensor([[-1.3672, -2.0312, -1.3516, -1.4766, -2.5156]]),
+                ("tpu", None): torch.tensor([[-1.3672, -2.0000, -1.3281, -1.4766, -2.5312]]),
             }
         )
         EXPECTED_SLICES = Expectations(
             {
                 ("cuda", 8): torch.tensor([0.4883, 4.3438, -0.0464, -0.2812, 1.8750, 1.3438, 2.3438, -0.7227, 3.5938, 1.9844, 1.4922, 3.7031, 1.7734, 3.5938, 2.8438]),
-                ("cuda", (8, 6)): torch.tensor([ 0.4902,  4.4375, -0.0206, -0.2363,  1.8984,  1.3828,  2.4062, -0.7031, 3.7031,  2.0312,  1.5156,  3.7500,  1.8125,  3.6562,  2.8438]),
+                ("cuda", (8, 6)): torch.tensor([0.4434, 4.3750, -0.1123, -0.3398, 1.8594, 1.3047, 2.3438, -0.7617, 3.5938, 1.9531, 1.4688, 3.7188, 1.7656, 3.6250, 2.8594]),
                 ("cuda", 9): torch.tensor([0.4883, 4.4062, -0.0430, -0.2637, 1.8750, 1.3438, 2.3438, -0.7266, 3.6250, 2.0000, 1.5078, 3.7188, 1.8125, 3.5938, 2.8281]),
                 ("xpu", None): torch.tensor([0.5352, 4.4375, -0.0038, -0.2559, 1.9219, 1.3594, 2.4375, -0.6758, 3.6719, 2.0312, 1.4844, 3.7969, 1.8359, 3.7188, 2.9062]),
+                ("tpu", None): torch.tensor([0.5312, 4.4375, -0.0103, -0.2480, 1.8906, 1.3359, 2.4062, -0.6992, 3.7031, 2.0312, 1.4766, 3.7812, 1.7969, 3.6719, 2.8438]),
             }
         )
         # fmt: on
@@ -107,6 +106,9 @@ class GraniteMoeSWAIntegrationTest(unittest.TestCase):
                     "The capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France"
                 ),
                 ("xpu", None): (
+                    "The capital of France is Paris.\nThe capital of France is also known as the City of Light.\nThe capital of France is"
+                ),
+                ("tpu", None): (
                     "The capital of France is Paris.\nThe capital of France is also known as the City of Light.\nThe capital of France is"
                 ),
             }

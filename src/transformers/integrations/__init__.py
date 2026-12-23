@@ -61,10 +61,7 @@ _import_structure = {
     "ggml": [
         "GGUF_CONFIG_DEFAULTS_MAPPING",
         "GGUF_CONFIG_MAPPING",
-        "GGUF_TOKENIZER_MAPPING",
         "_gguf_parse_value",
-        "load_dequant_gguf_tensor",
-        "load_gguf",
     ],
     "higgs": [
         "HiggsLinear",
@@ -80,7 +77,6 @@ _import_structure = {
         "register_kernel_mapping",
         "replace_kernel_forward_from_hub",
         "use_kernel_forward_from_hub",
-        "use_kernel_func_from_hub",
         "use_kernel_func_from_hub_with_fallback",
         "use_kernelized_func",
     ],
@@ -221,10 +217,7 @@ if TYPE_CHECKING:
     from .ggml import (
         GGUF_CONFIG_DEFAULTS_MAPPING,
         GGUF_CONFIG_MAPPING,
-        GGUF_TOKENIZER_MAPPING,
         _gguf_parse_value,
-        load_dequant_gguf_tensor,
-        load_gguf,
     )
     from .higgs import HiggsLinear, dequantize_higgs, quantize_with_higgs, replace_with_higgs_linear
     from .hqq import prepare_for_hqq_linear
@@ -235,7 +228,6 @@ if TYPE_CHECKING:
         register_kernel_mapping,
         replace_kernel_forward_from_hub,
         use_kernel_forward_from_hub,
-        use_kernel_func_from_hub,
         use_kernel_func_from_hub_with_fallback,
         use_kernelized_func,
     )

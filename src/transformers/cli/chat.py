@@ -22,7 +22,6 @@ from collections.abc import AsyncIterator, Awaitable
 from typing import Annotated, Any
 from urllib.parse import urljoin, urlparse, urlunparse
 
-import requests
 import typer
 import yaml
 from huggingface_hub import AsyncInferenceClient, ChatCompletionStreamOutput
@@ -127,13 +126,14 @@ class RichInterface:
             start_time = time.time()
             finish_reason: str | None = None
             async for token in await stream:
-                outputs = token.choices[0].delta.content
-                finish_reason = getattr(token.choices[0], "finish_reason", finish_reason)
-
                 usage = getattr(token, "usage", None)
                 if usage is not None:
                     completion_tokens = getattr(usage, "completion_tokens", completion_tokens)
+                if not token.choices:  # the usage, in a last chunk of its own
+                    continue
 
+                outputs = token.choices[0].delta.content
+                finish_reason = getattr(token.choices[0], "finish_reason", finish_reason)
                 if not outputs:
                     continue
 
@@ -216,11 +216,6 @@ class RichInterface:
         self._console.print()
 
     def print_model_load(self, model: str):
-        response = requests.post(
-            urljoin(get_service_root_url(self.base_url) + "/", "load_model"), json={"model": model}, stream=True
-        )
-        response.raise_for_status()
-
         class StatsColumn(ProgressColumn):
             def render(self, task):
                 if not task.total:
@@ -266,9 +261,14 @@ class RichInterface:
         task_id = progress.add_task(_label("processor"), total=None)
         cached = False
 
-        with Live(progress, console=self._console, transient=True):
+        url = urljoin(get_service_root_url(self.base_url) + "/", "load_model")
+        with (
+            httpx.stream("POST", url, json={"model": model}, timeout=None) as response,
+            Live(progress, console=self._console, transient=True),
+        ):
+            response.raise_for_status()
             for line in response.iter_lines():
-                if not line or not line.startswith(b"data: "):
+                if not line or not line.startswith("data: "):
                     continue
                 event = json.loads(line[6:])
                 status = event.get("status")
@@ -369,7 +369,7 @@ class Chat:
 
         # Load examples
         if examples_path:
-            with open(examples_path) as f:
+            with open(examples_path, encoding="utf-8") as f:
                 self.examples = yaml.safe_load(f)
         else:
             self.examples = DEFAULT_EXAMPLES
@@ -574,6 +574,7 @@ class Chat:
                     stream = client.chat_completion(
                         chat,
                         stream=True,
+                        stream_options={"include_usage": True},
                         model=self.model_id,
                         extra_body=extra_body,
                     )
@@ -633,7 +634,10 @@ def parse_generate_flags(generate_flags: list[str] | None) -> dict:
         s = s.removeprefix("-")
         return s.replace(".", "", 1).isdigit()
 
-    generate_flags_as_dict = {k: f'"{v}"' if not is_number(v) else v for k, v in generate_flags_as_dict.items()}
+    generate_flags_as_dict = {
+        k: v if v.startswith("[") and v.endswith("]") else json.dumps(v) if not is_number(v) else v
+        for k, v in generate_flags_as_dict.items()
+    }
     # 2. c. [no processing needed] lists are lists of ints because `generate` doesn't take lists of strings :)
     # We also mention in the help message that we only accept lists of ints for now.
 
@@ -669,7 +673,7 @@ def new_chat_history(system_prompt: str | None = None) -> list[dict]:
 def save_chat(filename: str, chat: list[dict], settings: dict) -> str:
     """Saves the chat history to a file."""
     os.makedirs(os.path.dirname(filename), exist_ok=True)
-    with open(filename, "w") as f:
+    with open(filename, "w", encoding="utf-8") as f:
         json.dump({"settings": settings, "chat_history": chat}, f, indent=4)
     return os.path.abspath(filename)
 

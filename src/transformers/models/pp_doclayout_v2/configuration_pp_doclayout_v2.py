@@ -20,8 +20,7 @@
 
 from huggingface_hub.dataclasses import strict
 
-from ...backbone_utils import consolidate_backbone_kwargs_to_config
-from ...configuration_utils import PreTrainedConfig
+from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...utils import auto_docstring
 from ..auto import AutoConfig
 
@@ -34,6 +33,9 @@ class PPDocLayoutV2ReadingOrderConfig(PreTrainedConfig):
         Whether or not to use a relative attention bias in the self-attention mechanism.
     has_spatial_attention_bias (`bool`, *optional*, defaults to `True`):
         Whether or not to use a spatial attention bias in the self-attention mechanism.
+    train_relative_position_bias (`bool`, *optional*, defaults to `False`):
+        Whether or not to compute gradients for the relative attention bias tables, so that they are trained. This makes
+        training slower. By default, the tables keep their current values during training.
     rel_pos_bins (`int`, *optional*, defaults to 32):
         The number of relative position bins to be used in the self-attention mechanism.
     max_rel_pos (`int`, *optional*, defaults to 128):
@@ -74,6 +76,7 @@ class PPDocLayoutV2ReadingOrderConfig(PreTrainedConfig):
     attention_probs_dropout_prob: float | int = 0.1
     has_relative_attention_bias: bool = False
     has_spatial_attention_bias: bool = True
+    train_relative_position_bias: bool = False
     layer_norm_eps: float = 1e-5
     hidden_dropout_prob: float | int = 0.1
     intermediate_size: int = 2048
@@ -182,7 +185,22 @@ class PPDocLayoutV2Config(PreTrainedConfig):
     ```"""
 
     model_type = "pp_doclayout_v2"
-    sub_configs = {"backbone_config": AutoConfig, "reading_order_config": PPDocLayoutV2ReadingOrderConfig}
+    sub_configs_defaults = {
+        "backbone_config": SubConfigSpec(
+            config_class=AutoConfig,
+            model_type="hgnet_v2",
+            init_kwargs={
+                "arch": "L",
+                "return_idx": [1, 2, 3],
+                "freeze_stem_only": True,
+                "freeze_at": 0,
+                "freeze_norm": True,
+                "lr_mult_list": [0, 0.05, 0.05, 0.05, 0.05],
+                "out_features": ["stage2", "stage3", "stage4"],
+            },
+        ),
+        "reading_order_config": PPDocLayoutV2ReadingOrderConfig,
+    }
 
     layer_types = ("basic", "bottleneck")
     attribute_map = {
@@ -233,26 +251,6 @@ class PPDocLayoutV2Config(PreTrainedConfig):
     reading_order_config: PreTrainedConfig | dict | None = None
 
     def __post_init__(self, **kwargs):
-        if isinstance(self.reading_order_config, dict):
-            self.reading_order_config = self.sub_configs["reading_order_config"](**self.reading_order_config)
-        elif self.reading_order_config is None:
-            self.reading_order_config = self.sub_configs["reading_order_config"]()
-
-        self.backbone_config, kwargs = consolidate_backbone_kwargs_to_config(
-            backbone_config=self.backbone_config,
-            default_config_type="hgnet_v2",
-            default_config_kwargs={
-                "arch": "L",
-                "return_idx": [1, 2, 3],
-                "freeze_stem_only": True,
-                "freeze_at": 0,
-                "freeze_norm": True,
-                "lr_mult_list": [0, 0.05, 0.05, 0.05, 0.05],
-                "out_features": ["stage2", "stage3", "stage4"],
-            },
-            **kwargs,
-        )
-
         self.encoder_in_channels = list(self.encoder_in_channels)
         self.feat_strides = list(self.feat_strides)
         self.encode_proj_layers = list(self.encode_proj_layers)

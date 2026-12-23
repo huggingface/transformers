@@ -14,8 +14,6 @@
 
 import unittest
 
-from parameterized import parameterized
-
 from transformers.testing_utils import require_torch, require_vision
 from transformers.utils import is_vision_available
 
@@ -36,6 +34,9 @@ class Glm46VProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     @classmethod
     def _setup_test_attributes(cls, processor):
         cls.image_token = processor.image_token
+        # Glm46V uses the same token for images and video, so a video's tokens only count as
+        # video inside the begin/end span
+        cls.video_token = f"<|begin_of_video|>{processor.video_token}<|end_of_video|>"
 
     @classmethod
     def _setup_from_pretrained(cls, model_id, **kwargs):
@@ -55,19 +56,3 @@ class Glm46VProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"do_sample_frames": False, "fps": 2, "expected_dim": 0, "output_length": 24},
             {"do_sample_frames": False, "expected_dim": 0, "output_length": 24},
         ]
-
-    def test_model_input_names(self):
-        processor = self.get_processor()
-
-        text = self.prepare_text_inputs(modalities=["image", "video"])
-        image_input = self.prepare_images_inputs()
-        video_inputs = self.prepare_videos_inputs()
-        inputs_dict = {"text": text, "images": image_input, "videos": video_inputs}
-        inputs = processor(**inputs_dict, return_tensors="pt", do_sample_frames=False)
-
-        self.assertSetEqual(set(inputs.keys()), set(processor.model_input_names))
-
-    @parameterized.expand([(1, "pt")])
-    @unittest.skip("Mode requires metadata to be always passed by users")
-    def test_apply_chat_template_decoded_video(self, batch_size: int, return_tensors: str):
-        pass

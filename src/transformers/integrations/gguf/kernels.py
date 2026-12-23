@@ -13,7 +13,7 @@
 # limitations under the License.
 import torch
 
-from ...utils import is_kernels_available, logging
+from ...utils import logging
 from .dequant import dequantize
 
 
@@ -94,7 +94,7 @@ def get_gguf_kernel() -> "GgufKernel | bool":
     try:
         from ..hub_kernels import get_kernel
 
-        module = get_kernel("transformers-community/ggml-quantization", version=1)
+        module = get_kernel("ggml-org/ggml-quantization", version=1)
         _gguf_kernel = GgufKernel(module)
     except Exception as error:  # noqa: BLE001
         logger.info(
@@ -122,7 +122,7 @@ def get_ggml_layer_mapping() -> dict:
         "RMSNormZeroCentered": {
             "mps": {
                 Mode.INFERENCE: LayerRepository(
-                    repo_id="transformers-community/ggml-norm",
+                    repo_id="ggml-org/ggml-norm",
                     layer_name="RMSNormZeroCentered",
                     version=1,
                 )
@@ -131,7 +131,7 @@ def get_ggml_layer_mapping() -> dict:
         "Qwen3_5GatedDeltaNet": {
             "mps": {
                 Mode.INFERENCE: LayerRepository(
-                    repo_id="transformers-community/ggml-gated-delta-net",
+                    repo_id="ggml-org/ggml-gated-delta-net",
                     layer_name="Qwen3_5GatedDeltaNet",
                     version=1,
                 )
@@ -142,9 +142,6 @@ def get_ggml_layer_mapping() -> dict:
 
 def kernelize_ggml_layers(model) -> None:
     """Graft ggml's layer kernels onto a GGUF model, and nothing else."""
-    if not is_kernels_available():
-        return
-
     from kernels import Mode, kernelize, register_kernel_mapping, use_kernel_mapping
 
     # Resolve first and keep what answers: `kernelize` stops at the first entry it cannot fetch.
