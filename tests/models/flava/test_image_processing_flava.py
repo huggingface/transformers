@@ -197,7 +197,7 @@ class FlavaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             )
 
     def test_call_numpy(self):
-        self._test_call_framework(np.ndarray, prepare_kwargs={"numpify": True})
+        self._test_call_framework(np.ndarray, prepare_kwargs={"return_tensors": "np"})
 
     def test_call_numpy_4_channels(self):
         # Get the first backend class to modify num_channels
@@ -206,21 +206,23 @@ class FlavaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             first_backend_class.num_channels if hasattr(first_backend_class, "num_channels") else None
         )
         first_backend_class.num_channels = 4
-        self._test_call_framework(np.ndarray, prepare_kwargs={"numpify": True})
+        self._test_call_framework(np.ndarray, prepare_kwargs={"return_tensors": "np"})
         if original_num_channels is not None:
             first_backend_class.num_channels = original_num_channels
         else:
             delattr(first_backend_class, "num_channels")
 
     def test_call_pytorch(self):
-        self._test_call_framework(torch.Tensor, prepare_kwargs={"torchify": True})
+        self._test_call_framework(torch.Tensor, prepare_kwargs={"return_tensors": "torch"})
 
     def test_masking(self):
         for image_processing_class in self.image_processing_classes.values():
             # Initialize image_processing
             random.seed(1234)
             image_processing = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
 
             # Test not batched input
             encoded_images = image_processing(image_inputs[0], return_image_mask=True, return_tensors="pt")

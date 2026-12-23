@@ -88,11 +88,8 @@ class Idefics2ImageProcessingTester(ImageProcessingTester):
         num_images=None,
         size_divisor=None,
         equal_resolution=False,
-        numpify=False,
-        torchify=False,
+        return_tensors="pil",
     ):
-        assert not (numpify and torchify), "You cannot specify both numpy and PyTorch tensors at the same time"
-
         batch_size = batch_size if batch_size is not None else self.batch_size
         min_resolution = min_resolution if min_resolution is not None else self.min_resolution
         max_resolution = max_resolution if max_resolution is not None else self.max_resolution
@@ -112,13 +109,11 @@ class Idefics2ImageProcessingTester(ImageProcessingTester):
                 images.append(np.random.randint(255, size=(num_channels, width, height), dtype=np.uint8))
             images_list.append(images)
 
-        if not numpify and not torchify:
+        if return_tensors == "pil":
             images_list = [[Image.fromarray(np.moveaxis(image, 0, -1)) for image in images] for images in images_list]
-
-        if torchify:
+        elif return_tensors == "torch":
             images_list = [[torch.from_numpy(image) for image in images] for images in images_list]
-
-        if numpify:
+        elif return_tensors == "np":
             images_list = [[image.transpose(1, 2, 0) for image in images] for images in images_list]
 
         return images_list
@@ -132,7 +127,9 @@ class Idefics2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
     def test_call_numpy(self):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for sample_images in image_inputs:
                 for image in sample_images:
                     self.assertIsInstance(image, np.ndarray)
@@ -154,7 +151,9 @@ class Idefics2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             image_processor_dict["image_std"] = [0.5, 0.5, 0.5, 0.5]
             image_processing = image_processing_class(**image_processor_dict)
             self.image_processor_tester.num_channels = 4
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
 
             for sample_images in image_inputs:
                 for image in sample_images:
@@ -195,7 +194,9 @@ class Idefics2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
     def test_call_pytorch(self):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
 
             for images in image_inputs:
                 for image in images:
@@ -219,7 +220,7 @@ class Idefics2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             image_processing = image_processing_class(**image_processor_dict)
 
             image_inputs = self.image_processor_tester.prepare_image_inputs(
-                equal_resolution=True, torchify=True, num_images=1
+                equal_resolution=True, return_tensors="torch", num_images=1
             )
 
             result = image_processing(image_inputs[0], return_tensors="pt")
@@ -240,7 +241,9 @@ class Idefics2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             image_processor_dict["do_pad"] = True
             image_processing = image_processing_class(**image_processor_dict)
 
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
 
             result = image_processing(image_inputs, return_tensors="pt")
             self.assertIn("pixel_attention_mask", result)
@@ -251,7 +254,9 @@ class Idefics2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             image_processor_dict["do_image_splitting"] = False
             image_processing = image_processing_class(**image_processor_dict)
 
-            equal_size_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+            equal_size_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=True, return_tensors="torch"
+            )
 
             result = image_processing(equal_size_inputs, return_tensors="pt")
             self.assertNotIn("pixel_attention_mask", result)
@@ -262,7 +267,7 @@ class Idefics2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             self.skipTest(reason="Skipping backends equivalence test as there are less than 2 backends")
 
         dummy_images = self.image_processor_tester.prepare_image_inputs(
-            equal_resolution=False, num_images=5, torchify=True
+            equal_resolution=False, num_images=5, return_tensors="torch"
         )
         indices_to_pop = [i if np.random.random() < 0.5 else None for i in range(len(dummy_images))]
         for i in indices_to_pop:

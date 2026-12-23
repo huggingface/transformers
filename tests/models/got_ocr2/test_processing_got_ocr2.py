@@ -80,8 +80,8 @@ class GotOcr2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         """
         processor = self.get_processor()
         pil_image = self.prepare_images_inputs()
-        numpy_image = self.prepare_images_inputs(numpify=True)
-        torch_image = self.prepare_images_inputs(torchify=True)
+        numpy_image = self.prepare_images_inputs(return_tensors="np")
+        torch_image = self.prepare_images_inputs(return_tensors="torch")
         for image in [pil_image, numpy_image, torch_image]:
             with self.subTest(image_type=type(image).__name__):
                 inputs = processor(image, return_tensors="pt", box=[0, 0, 100, 10])

@@ -86,13 +86,13 @@ class GraniteDoclingImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
 
     def test_call_numpy(self):
         self._test_call(
-            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True), np.ndarray
+            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np"), np.ndarray
         )
 
     def test_call_numpy_4_channels(self):
         # Images are always converted to RGB, so the output always has 3 channels
         self._test_call(
-            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True), np.ndarray
+            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np"), np.ndarray
         )
 
     def test_call_pil(self):
@@ -100,7 +100,8 @@ class GraniteDoclingImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
 
     def test_call_pytorch(self):
         self._test_call(
-            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True), torch.Tensor
+            self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch"),
+            torch.Tensor,
         )
 
     def test_tiles_and_grid(self):

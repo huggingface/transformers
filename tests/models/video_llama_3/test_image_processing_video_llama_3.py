@@ -51,15 +51,14 @@ class VideoLlama3ImageProcessingTester(ImageProcessingTester):
 
         super().__init__(**kwargs)
 
-    def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
+    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
         images = prepare_image_inputs(
             batch_size=self.batch_size,
             num_channels=self.num_channels,
             min_resolution=self.min_resolution,
             max_resolution=self.max_resolution,
             equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
+            return_tensors=return_tensors,
         )
         return [[image] for image in images]
 
@@ -117,7 +116,7 @@ class VideoLlama3ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="np")
             for image in image_inputs:
                 self.assertIsInstance(image[0], np.ndarray)
 
@@ -144,7 +143,9 @@ class VideoLlama3ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=True, return_tensors="torch"
+            )
 
             for image in image_inputs:
                 self.assertIsInstance(image[0], torch.Tensor)
@@ -266,7 +267,7 @@ class VideoLlama3ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase
                 reason="Skipping as do_center_crop is True and center_crop functions are not equivalent for fast and slow processors"
             )
 
-        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
 
         encodings = {}
         for backend_name, image_processing_class in self.image_processing_classes.items():

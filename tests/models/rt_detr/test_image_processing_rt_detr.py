@@ -50,15 +50,14 @@ class RTDetrImageProcessingTester(ImageProcessingTester):
     def expected_output_image_shape(self, images):
         return self.num_channels, self.size["height"], self.size["width"]
 
-    def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
+    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
         return prepare_image_inputs(
             batch_size=self.batch_size,
             num_channels=self.num_channels,
             min_resolution=30,
             max_resolution=400,
             equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
+            return_tensors=return_tensors,
         )
 
 

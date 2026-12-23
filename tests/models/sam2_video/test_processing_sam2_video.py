@@ -42,8 +42,8 @@ class Sam2VideoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         pass
 
     def prepare_mask_inputs(self):
-        """This function prepares a list of PIL images, or a list of numpy arrays if one specifies numpify=True,
-        or a list of PyTorch tensors if one specifies torchify=True.
+        """This function prepares a list of PIL images, or a list of numpy arrays if one specifies `return_tensors="np"`,
+        or a list of PyTorch tensors if one specifies `return_tensors="torch"`,
         """
         mask_inputs = torch.randint(0, 256, size=(1, 30, 400), dtype=torch.uint8)
         # mask_inputs = [Image.fromarray(x) for x in mask_inputs]

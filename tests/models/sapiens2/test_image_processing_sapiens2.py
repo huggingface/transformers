@@ -64,7 +64,9 @@ class Sapiens2ImageProcessingTest(
     def test_call_segmentation_maps(self):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
             maps = [torch.zeros(image.shape[-2:]).long() for image in image_inputs]
 
             # Single image + map
@@ -192,7 +194,7 @@ class Sapiens2ImageProcessingTest(
             image_processor.post_process_image_matting(outputs, target_sizes=[(100, 100)])
 
     def test_pose_estimation_keypoint_preprocessing(self):
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
         image = image_inputs[0]
 
         for image_processing_class in self.image_processing_classes.values():

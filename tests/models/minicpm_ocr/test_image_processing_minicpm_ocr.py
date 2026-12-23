@@ -95,7 +95,9 @@ class MiniCPMOcrImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase)
     def test_call_numpy(self):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for image in image_inputs:
                 self.assertIsInstance(image, np.ndarray)
 
@@ -112,7 +114,9 @@ class MiniCPMOcrImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase)
     def test_call_pytorch(self):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
             for image in image_inputs:
                 self.assertIsInstance(image, torch.Tensor)
 
@@ -132,7 +136,7 @@ class MiniCPMOcrImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase)
 
     def test_downsample_modes(self):
         for image_processing_class in self.image_processing_classes.values():
-            images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+            images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="torch")
 
             processor_16x = image_processing_class(**{**self.image_processor_dict, "downsample_mode": "16x"})
             result_16x = processor_16x(images, return_tensors="pt")

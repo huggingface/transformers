@@ -276,7 +276,7 @@ class OneFormerProcessingTest(unittest.TestCase):
         # Initialize processor
         processor = self.processing_class(**self.processor_dict)
         # create random numpy tensors
-        image_inputs = self.processing_tester.prepare_images_inputs(equal_resolution=False, numpify=True)
+        image_inputs = self.processing_tester.prepare_images_inputs(equal_resolution=False, return_tensors="np")
         for image in image_inputs:
             self.assertIsInstance(image, np.ndarray)
 
@@ -328,7 +328,7 @@ class OneFormerProcessingTest(unittest.TestCase):
         # Initialize processor
         processor = self.processing_class(**self.processor_dict)
         # create random PyTorch tensors
-        image_inputs = self.processing_tester.prepare_images_inputs(equal_resolution=False, torchify=True)
+        image_inputs = self.processing_tester.prepare_images_inputs(equal_resolution=False, return_tensors="torch")
         for image in image_inputs:
             self.assertIsInstance(image, torch.Tensor)
 

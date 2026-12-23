@@ -53,14 +53,16 @@ class DeepseekOcr2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCas
             image_processor = image_processing_class(**self.image_processor_dict)
             tile_size = self.image_processor_tester.tile_size
             if backend_name == "pil":
-                image = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, numpify=True)[0]
+                image = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="np")[0]
                 processed_images = image_processor.crop_image_to_patches(
                     image, min_patches=1, max_patches=6, tile_size=tile_size
                 )
                 self.assertGreater(len(processed_images), 0)
                 self.assertEqual(processed_images[0].shape[:2], (tile_size, tile_size))
             else:
-                image = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)[0]
+                image = self.image_processor_tester.prepare_image_inputs(
+                    equal_resolution=True, return_tensors="torch"
+                )[0]
                 stacked_patches, n_patches = image_processor.crop_image_to_patches(
                     image.unsqueeze(0).float(), min_patches=1, max_patches=6, tile_size=tile_size
                 )
@@ -71,7 +73,7 @@ class DeepseekOcr2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCas
         """Test preprocessing without crop_to_patches (global view only)."""
         for image_processing_class in self.image_processing_classes.values():
             image_processor = image_processing_class(**self.image_processor_dict, crop_to_patches=False)
-            images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, numpify=False)
+            images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True)
             result = image_processor(images, return_tensors="pt")
             self.assertIn("pixel_values", result)
             self.assertEqual(len(result["num_local_patches"]), len(images))
@@ -97,7 +99,9 @@ class DeepseekOcr2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCas
         if len(self.image_processing_classes) < 2:
             self.skipTest(reason="Skipping backends equivalence test as there are less than 2 backends")
 
-        dummy_image = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)[0]
+        dummy_image = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="torch")[
+            0
+        ]
 
         encodings = {}
         for backend_name, image_processing_class in self.image_processing_classes.items():
@@ -127,7 +131,7 @@ class DeepseekOcr2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCas
         if len(self.image_processing_classes) < 2:
             self.skipTest(reason="Skipping backends equivalence test as there are less than 2 backends")
 
-        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
 
         encodings = {}
         for backend_name, image_processing_class in self.image_processing_classes.items():

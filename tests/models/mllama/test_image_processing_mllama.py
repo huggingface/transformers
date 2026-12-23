@@ -52,15 +52,13 @@ class MllamaImageProcessingTester(ImageProcessingTester):
         num_images=None,
         size_divisor=None,
         equal_resolution=False,
-        numpify=False,
-        torchify=False,
+        return_tensors="pil",
     ):
-        """This function prepares a list of PIL images, or a list of numpy arrays if one specifies numpify=True,
-        or a list of PyTorch tensors if one specifies torchify=True.
+        """This function prepares a list of PIL images, or a list of numpy arrays if one specifies `return_tensors="np"`,
+        or a list of PyTorch tensors if one specifies `return_tensors="torch"`,
 
         One can specify whether the images are of the same resolution or not.
         """
-        assert not (numpify and torchify), "You cannot specify both numpy and PyTorch tensors at the same time"
 
         batch_size = batch_size if batch_size is not None else self.batch_size
         min_resolution = min_resolution if min_resolution is not None else self.min_resolution
@@ -83,11 +81,10 @@ class MllamaImageProcessingTester(ImageProcessingTester):
                 images.append(np.random.randint(255, size=(num_channels, width, height), dtype=np.uint8))
             images_list.append(images)
 
-        if not numpify and not torchify:
+        if return_tensors == "pil":
             # PIL expects the channel dimension as last dimension
             images_list = [[Image.fromarray(np.moveaxis(image, 0, -1)) for image in images] for images in images_list]
-
-        if torchify:
+        elif return_tensors == "torch":
             images_list = [[torch.from_numpy(image) for image in images] for images in images_list]
 
         return images_list
@@ -113,7 +110,9 @@ class MllamaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for sample_images in image_inputs:
                 for image in sample_images:
                     self.assertIsInstance(image, np.ndarray)
@@ -198,7 +197,9 @@ class MllamaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
 
             for images in image_inputs:
                 for image in images:

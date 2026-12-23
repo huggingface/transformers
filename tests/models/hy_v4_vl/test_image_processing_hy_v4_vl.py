@@ -99,13 +99,13 @@ class HYV4VLImageProcessorTest(ImageProcessingTestMixin, unittest.TestCase):
 
     def test_call_numpy(self):
         processor = HYV4VLImageProcessor(**self.image_processor_dict)
-        images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, numpify=True)
+        images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="np")
         self._assert_output(processor(images[0], return_tensors="pt"), 1)
         self._assert_output(processor(images, return_tensors="pt"), len(images))
 
     def test_call_pytorch(self):
         processor = HYV4VLImageProcessor(**self.image_processor_dict)
-        images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+        images = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="torch")
         self._assert_output(processor(images[0], return_tensors="pt"), 1)
         self._assert_output(processor(images, return_tensors="pt"), len(images))
 

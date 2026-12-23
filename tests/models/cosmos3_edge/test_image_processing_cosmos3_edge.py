@@ -36,7 +36,7 @@ class Cosmos3EdgeImageProcessingTester(ImageProcessingTester):
 
         super().__init__(**kwargs)
 
-    def prepare_image_inputs(self, equal_resolution=False, numpify=False, torchify=False):
+    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
         """Wrap one image per sample to exercise Edge's nested multimodal input form."""
         images = prepare_image_inputs(
             batch_size=self.batch_size,
@@ -44,8 +44,7 @@ class Cosmos3EdgeImageProcessingTester(ImageProcessingTester):
             min_resolution=self.min_resolution,
             max_resolution=self.max_resolution,
             equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
+            return_tensors=return_tensors,
         )
         return [[image] for image in images]
 
@@ -81,7 +80,7 @@ class Cosmos3EdgeImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase
         """Adapt the shared NumPy test to Edge's packed patch output layout."""
         for image_processing_class in self.image_processing_classes.values():
             image_processor = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, return_tensors="np")
             for image in image_inputs:
                 self.assertIsInstance(image[0], np.ndarray)
 
@@ -95,7 +94,9 @@ class Cosmos3EdgeImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase
         """Adapt the shared PyTorch test to Edge's packed patch output layout."""
         for image_processing_class in self.image_processing_classes.values():
             image_processor = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=True, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=True, return_tensors="torch"
+            )
 
             output = image_processor(image_inputs[0], return_tensors="pt")
             self.assert_packed_output(output, batch_size=1)

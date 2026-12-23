@@ -53,7 +53,9 @@ class DonutImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
     def test_image_processor_preprocess_with_kwargs(self):
         for image_processing_class in self.image_processing_classes.values():
             image_processing = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
 
             height = 84
             width = 42
@@ -107,7 +109,9 @@ class DonutImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Set seed for deterministic test - ensures reproducible image generation
             set_seed(42)
             image_processing = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for image in image_inputs:
                 self.assertIsInstance(image, np.ndarray)
 
@@ -139,7 +143,9 @@ class DonutImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             # Set seed for deterministic test - ensures reproducible image generation
             set_seed(42)
             image_processing = image_processing_class(**self.image_processor_dict)
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
             for image in image_inputs:
                 self.assertIsInstance(image, torch.Tensor)
 

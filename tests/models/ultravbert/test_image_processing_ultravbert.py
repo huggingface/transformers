@@ -65,18 +65,18 @@ class UltraVBertImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase)
         self.check_pixel_values_shape(image_inputs)
 
     def test_call_numpy(self):
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
         self.assertIsInstance(image_inputs[0][0], np.ndarray)
         self.check_pixel_values_shape(image_inputs)
 
     def test_call_pytorch(self):
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
         self.assertIsInstance(image_inputs[0][0], torch.Tensor)
         self.check_pixel_values_shape(image_inputs)
 
     def test_call_numpy_4_channels(self):
         self.image_processor_tester.num_channels = 4
-        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+        image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="np")
         self.check_pixel_values_shape(
             image_inputs,
             do_convert_rgb=False,

@@ -88,7 +88,6 @@ def load_test_image(url: str):
 
 
 # TODO: use only `size` arg as a dict to control size and delete `max/min_resolution/equal_resolution`
-# and remove torchify/numpify in favor of `return_tensors` (@raushan)
 def prepare_image_inputs(
     batch_size,
     min_resolution,
@@ -96,18 +95,16 @@ def prepare_image_inputs(
     num_channels,
     size_divisor=None,
     equal_resolution=False,
-    numpify=False,
-    torchify=False,
+    return_tensors="pil",
     size=None,
     nested=False,
 ):
-    """This function prepares a list of PIL images, or a list of numpy arrays if one specifies numpify=True,
-    or a list of PyTorch tensors if one specifies torchify=True.
+    """This function prepares a list of PIL images, or a list of numpy arrays if one specifies `return_tensors="np"`,
+    or a list of PyTorch tensors if one specifies `return_tensors="torch".
 
     One can specify whether the images are of the same resolution or not.
     """
 
-    assert not (numpify and torchify), "You cannot specify both numpy and PyTorch tensors at the same time"
     assert batch_size >= 1, "batch_size must be greater than 0"
 
     image_inputs = []
@@ -124,15 +121,12 @@ def prepare_image_inputs(
             width, height = np.random.choice(np.arange(min_resolution, max_resolution), 2)
         image_inputs.append(np.random.randint(255, size=(num_channels, width, height), dtype=np.uint8))
 
-    if not numpify and not torchify:
+    if return_tensors == "pil":
         # PIL expects the channel dimension as last dimension
         image_inputs = [Image.fromarray(np.moveaxis(image, 0, -1)) for image in image_inputs]
-
-    if torchify:
+    elif return_tensors == "torch":
         image_inputs = [torch.from_numpy(image) for image in image_inputs]
-
-    if numpify:
-        # Numpy images are typically in channels last format
+    elif return_tensors == "np":
         image_inputs = [image.transpose(1, 2, 0) for image in image_inputs]
 
     if nested:
@@ -222,8 +216,7 @@ class ImageProcessingTester:
         num_channels=None,
         size_divisor=None,
         equal_resolution=False,
-        numpify=False,
-        torchify=False,
+        return_tensors="pil",
     ):
         return prepare_image_inputs(
             batch_size=self.batch_size if batch_size is None else batch_size,
@@ -232,8 +225,7 @@ class ImageProcessingTester:
             max_resolution=self.max_resolution if max_resolution is None else max_resolution,
             size_divisor=size_divisor,
             equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
+            return_tensors=return_tensors,
         )
 
     def prepare_processor_inputs(self, **kwargs):
@@ -406,7 +398,7 @@ class ImageProcessingTestMixin:
         if len(self.image_processing_classes) < 2:
             self.skipTest(reason="Skipping backends equivalence test as there are less than 2 backends")
 
-        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+        dummy_images = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, return_tensors="torch")
 
         # Create processors for each backend
         encodings = {}
@@ -662,7 +654,9 @@ class ImageProcessingTestMixin:
                 image_processor = image_processing_class(**self.image_processor_dict)
 
                 # create random PyTorch tensors
-                image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+                image_inputs = self.image_processor_tester.prepare_image_inputs(
+                    equal_resolution=False, return_tensors="torch"
+                )
 
                 encoding = image_processor(image_inputs, return_tensors="pt")
                 # for layoutLM compatibility
@@ -715,7 +709,9 @@ class ImageProcessingTestMixin:
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random numpy tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
             for image in image_inputs:
                 self.assertIsInstance(image, np.ndarray)
 
@@ -736,7 +732,9 @@ class ImageProcessingTestMixin:
             # Initialize image_processing
             image_processing = image_processing_class(**self.image_processor_dict)
             # create random PyTorch tensors
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, torchify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="torch"
+            )
 
             for image in image_inputs:
                 self.assertIsInstance(image, torch.Tensor)
@@ -762,7 +760,9 @@ class ImageProcessingTestMixin:
 
             # create random numpy tensors
             self.image_processor_tester.num_channels = 4
-            image_inputs = self.image_processor_tester.prepare_image_inputs(equal_resolution=False, numpify=True)
+            image_inputs = self.image_processor_tester.prepare_image_inputs(
+                equal_resolution=False, return_tensors="np"
+            )
 
             # Test not batched input
             encoded_images = image_processor(
