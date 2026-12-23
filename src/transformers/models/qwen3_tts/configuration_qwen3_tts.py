@@ -132,7 +132,7 @@ class Qwen3TTSCodePredictorConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-@auto_docstring(checkpoint="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
+@auto_docstring(checkpoint="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice")
 @strict
 class Qwen3TTSConfig(PreTrainedConfig):
     r"""

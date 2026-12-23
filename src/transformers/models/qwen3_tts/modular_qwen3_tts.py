@@ -137,7 +137,7 @@ class Qwen3TTSCodePredictorConfig(Qwen3Config):
     eos_token_id = AttributeError()
 
 
-@auto_docstring(checkpoint="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
+@auto_docstring(checkpoint="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice")
 @strict
 class Qwen3TTSConfig(PreTrainedConfig):
     r"""
