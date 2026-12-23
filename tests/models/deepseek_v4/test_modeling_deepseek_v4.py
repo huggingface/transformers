@@ -385,11 +385,17 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(dequantize=True)
         config = AutoConfig.from_pretrained(self.model_id)
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        # The dequantized checkpoint does not fit the runner's GPUs, so `device_map="auto"` offloads
+        # the tail to disk; dequantization rewrites those weights, so they must be re-saved and
+        # `from_pretrained` needs an `offload_folder` to write them to.
+        offload_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(offload_dir.cleanup)
         model = AutoModelForCausalLM.from_pretrained(
             self.model_id,
             config=config,
             dtype="auto",
             device_map="auto",
+            offload_folder=offload_dir.name,
             attn_implementation="eager",
             quantization_config=quantization_config,
         )
@@ -503,11 +509,16 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
         quantization_config = FineGrainedFP8Config(dequantize=True)
         config = AutoConfig.from_pretrained(self.model_id)
         tokenizer = AutoTokenizer.from_pretrained(self.model_id)
+        # Same as `test_v4_flash_dequantized_generation`: the disk-offloaded, dequantized weights
+        # have to be re-saved, which requires an `offload_folder`.
+        offload_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(offload_dir.cleanup)
         model = AutoModelForCausalLM.from_pretrained(
             self.model_id,
             config=config,
             dtype="auto",
             device_map="auto",
+            offload_folder=offload_dir.name,
             attn_implementation="eager",
             quantization_config=quantization_config,
         )
