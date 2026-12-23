@@ -213,6 +213,7 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
         self.assertEqual(result[0]["content"][0]["type"], "text")
         self.assertEqual(result[0]["content"][1], {"type": "image", "url": "https://example.com/img.png"})
 
+    @require_serve
     def test_request_media_cannot_reach_local_addresses_or_files(self):
         """A media URL is downloaded by the server, unless it points to a local address, and a path (here one that is
         also valid base64) never reaches the processor as one."""
@@ -260,6 +261,7 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
             ["data:image/;base64,/usr/bin/env", "data:audio/;base64,/usr/bin/env", "data:audio/;base64,/usr/bin/env"],
         )
 
+    @require_serve
     def test_allowed_media_domains_are_fetched_from_a_local_address(self):
         """`--allowed-media-domains`: a URL on a local address is refused, unless its host is one of them."""
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -284,9 +286,9 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
         handler = object.__new__(BaseHandler)
         handler.allowed_media_domains = ()
         with self.assertRaises(HTTPException):
-            handler._fetch_media(url)
+            handler.fetch_safe_media(url)
         handler.allowed_media_domains = ("127.0.0.1",)
-        self.assertEqual(handler._fetch_media(url), b"media")
+        self.assertEqual(handler.fetch_safe_media(url), b"media")
 
     def test_llm_multi_turn_conversation(self):
         """Multi-turn conversation with string content should pass through as-is."""

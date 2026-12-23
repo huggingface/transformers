@@ -1405,7 +1405,7 @@ class BaseHandler:
             for t in tools
         ]
 
-    def _fetch_media(self, url: str) -> bytes:
+    def fetch_safe_media(self, url: str) -> bytes:
         """Downloads a media URL sent in a request with `safehttpx`, which only connects to public addresses and checks
         every redirect the same way."""
         import httpx2
@@ -1431,7 +1431,7 @@ class BaseHandler:
     def _secure_media(self, processor_inputs: list[dict], video_dir: str | None) -> None:
         """Makes the media of a request safe to hand to the processor, whose loading helpers download a URL wherever
         it points and open a bare string as a local file when one exists at that path. A URL is downloaded here, with
-        `_fetch_media`: images and audios are passed as `data:` URIs, videos as files in `video_dir`."""
+        `fetch_safe_media`: images and audios are passed as `data:` URIs, videos as files in `video_dir`."""
         from fastapi import HTTPException
 
         for message in processor_inputs:
@@ -1447,11 +1447,11 @@ class BaseHandler:
                     # The loaders pick a decoder from the extension
                     extension = os.path.splitext(urlparse(media).path)[1]
                     with tempfile.NamedTemporaryFile(dir=video_dir, suffix=extension, delete=False) as video_file:
-                        video_file.write(self._fetch_media(media))
+                        video_file.write(self.fetch_safe_media(media))
                     part["path"] = video_file.name
                     continue
                 if is_url:
-                    media = base64.b64encode(self._fetch_media(media)).decode("ascii")
+                    media = base64.b64encode(self.fetch_safe_media(media)).decode("ascii")
                 part["url"] = self._as_data_uri(media, part["type"])
 
     @staticmethod
