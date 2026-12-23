@@ -93,8 +93,6 @@ class Qwen3TTSTokenizerQuantizerConfig(PreTrainedConfig):
 @strict
 class Qwen3TTSTokenizerEncoderConfig(MimiConfig):
     r"""
-    audio_channels (`int`, *optional*, defaults to 1):
-        Number of channels in the audio data. Either 1 for mono or 2 for stereo.
     num_filters (`int`, *optional*, defaults to 64):
         Number of convolution kernels of first `Qwen3TTSTokenizerConv1d` down sampling layer.
     num_residual_layers (`int`,  *optional*, defaults to 1):
