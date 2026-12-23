@@ -576,3 +576,28 @@ class ConfigSubclassKwOnlyTest(unittest.TestCase):
         cfg = BertWithPooling(pooling="mean", hidden_size=256)
         self.assertEqual(cfg.pooling, "mean")
         self.assertEqual(cfg.hidden_size, 256)
+
+class ConfigId2LabelTest(unittest.TestCase):
+    def test_num_labels_does_not_overwrite_custom_id2label(self):
+        config = BertConfig(
+            num_labels=2,
+            id2label={0: "negative", 1: "positive"},
+            label2id={"negative": 0, "positive": 1},
+        )
+        self.assertEqual(config.id2label, {0: "negative", 1: "positive"})
+        self.assertEqual(config.label2id, {"negative": 0, "positive": 1})
+        self.assertEqual(config.num_labels, 2)
+
+        reloaded = BertConfig.from_dict(config.to_dict())
+        self.assertEqual(reloaded.id2label, {0: "negative", 1: "positive"})
+        self.assertEqual(reloaded.label2id, {"negative": 0, "positive": 1})
+
+    def test_num_labels_mismatch_keeps_custom_id2label(self):
+        config = BertConfig(
+            num_labels=3,
+            id2label={0: "negative", 1: "positive"},
+            label2id={"negative": 0, "positive": 1},
+        )
+        self.assertEqual(config.id2label, {0: "negative", 1: "positive"})
+        self.assertEqual(config.label2id, {"negative": 0, "positive": 1})
+        self.assertEqual(config.num_labels, 2)
