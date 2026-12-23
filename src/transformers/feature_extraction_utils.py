@@ -70,6 +70,9 @@ class BatchFeature(UserDict):
             initialization.
         skip_tensor_conversion (`list[str]` or `set[str]`, *optional*):
             List or set of keys that should NOT be converted to tensors, even when `tensor_type` is specified.
+        skip_dtype_conversion (`list[str]` or `set[str]`, *optional*):
+            List or set of keys whose floating-point dtype should NOT be cast by [`BatchFeature.to`], while still
+            moving them to `device` when specified.
     """
 
     def __init__(
@@ -77,9 +80,11 @@ class BatchFeature(UserDict):
         data: dict[str, Any] | None = None,
         tensor_type: None | str | TensorType = None,
         skip_tensor_conversion: list[str] | set[str] | None = None,
+        skip_dtype_conversion: list[str] | set[str] | None = None,
     ):
         super().__init__(data)
         self.skip_tensor_conversion = skip_tensor_conversion
+        self.skip_dtype_conversion = skip_dtype_conversion
         self.convert_to_tensors(tensor_type=tensor_type)
 
     def __getitem__(self, item: str) -> Any:
@@ -246,20 +251,21 @@ class BatchFeature(UserDict):
                 raise ValueError(f"Attempting to cast a BatchFeature to type {str(arg)}. This is not supported.")
 
         # We cast only floating point tensors to avoid issues with tokenizers casting `LongTensor` to `FloatTensor`
-        def maybe_to(v):
+        def maybe_to(v, skip_dtype: bool = False):
             # check if v is a floating point tensor
-            if isinstance(v, torch.Tensor) and torch.is_floating_point(v):
+            if isinstance(v, torch.Tensor) and torch.is_floating_point(v) and not skip_dtype:
                 # cast and send to device
                 return v.to(*args, **kwargs)
             elif isinstance(v, torch.Tensor) and device is not None:
                 return v.to(device=device, non_blocking=non_blocking)
             # recursively handle lists and tuples
             elif isinstance(v, (list, tuple)):
-                return type(v)(maybe_to(item) for item in v)
+                return type(v)(maybe_to(item, skip_dtype=skip_dtype) for item in v)
             else:
                 return v
 
-        self.data = {k: maybe_to(v) for k, v in self.items()}
+        skip_dtype_keys = getattr(self, "skip_dtype_conversion", None) or ()
+        self.data = {k: maybe_to(v, skip_dtype=k in skip_dtype_keys) for k, v in self.items()}
         return self
 
 

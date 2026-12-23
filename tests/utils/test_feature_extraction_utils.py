@@ -212,6 +212,21 @@ class BatchFeatureTester(unittest.TestCase):
         self.assertIsInstance(batch_fp16["tuple_tensors"], tuple)
         self.assertEqual(batch_fp16["tuple_tensors"][0].dtype, torch.float16)
 
+    @require_torch
+    def test_batch_feature_to_skip_dtype_conversion(self):
+        """Test skip_dtype_conversion keeps specified floating-point tensors in original dtype."""
+        batch = BatchFeature(
+            {
+                "pixel_values_videos": torch.tensor([1.0, 2.0], dtype=torch.float32),
+                "video_second_per_grid": torch.tensor([1 / 3], dtype=torch.float32),
+            },
+            skip_dtype_conversion={"video_second_per_grid"},
+        )
+
+        batch_bf16 = batch.to(torch.bfloat16)
+        self.assertEqual(batch_bf16["pixel_values_videos"].dtype, torch.bfloat16)
+        self.assertEqual(batch_bf16["video_second_per_grid"].dtype, torch.float32)
+
 
 class FeatureExtractorUtilTester(unittest.TestCase):
     def test_cached_files_are_used_when_internet_is_down(self):
