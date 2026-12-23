@@ -62,49 +62,6 @@ from ...vision_utils import get_vision_attention_seqlens
 from .configuration_hy_v4_vl import HYV4VLConfig, HYV4VLTextConfig, HYV4VLVisionConfig
 
 
-def prepare_indexer_keys(
-    keys: torch.Tensor,
-    attention_mask: torch.Tensor,
-    **kwargs: Unpack[TransformersKwargs],
-) -> torch.Tensor:
-    """
-    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
-    allowing us to store indexer keys independently of padding.
-
-    Example:
-        Tokens:          [PAD, A, B, PAD, C]
-        Cumulative mask: [0, 0, 1, 2, 2, 3]
-        Indexer keys:    [A, B, C, 0, 0]
-
-    Output shape:
-        - Keys `(batch_size, seq_length, dim)`
-
-    NOTE:
-        - Unused slots are retained to keep uniform shapes across the batch.
-          They will be filtered out later on in `select_indexer_tokens`.
-        - Packed sequences may introduce additional slots at sequence boundaries.
-    """
-    batch_size, seq_length, dim = keys.shape
-
-    # Packed masks reserve additional capacity in their negative prefix
-    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
-
-    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
-
-    # Store valid tokens relative to the previously seen valid-token count
-    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
-    valid = counts.diff(dim=1) > 0
-
-    compacted = keys.new_zeros(batch_size, capacity, dim)
-    compacted.scatter_add_(
-        1,
-        slots[..., None].expand_as(keys),
-        keys.masked_fill(~valid[..., None], 0),
-    )
-
-    return compacted
-
-
 def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
     """Select the highest-scoring entries, returning -1 for masked selections."""
     k = min(budget, scores.shape[-1])
@@ -161,6 +118,89 @@ def select_indexer_tokens(
         - 1  # boundary
         + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
     )
+
+
+class HYV4VLIndexerSelector(nn.Module):
+    """
+    Scores the indexer keys against each query and selects the top-k tokens.
+
+    The scoring logic computes:
+        index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
+    """
+
+    def __init__(self, config: HYV4VLConfig):
+        super().__init__()
+        self.n_heads: int = config.index_n_heads
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False, dtype=torch.float32)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores)
+
+        # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
+        # Apply softmax scale later
+        weights = (
+            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+            * (self.n_heads**-0.5)
+            * self.softmax_scale
+        )
+        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Convert selection back to its token indices
+        return select_indexer_tokens(index_scores, attention_mask, self.index_topk, **kwargs)
+
+
+def prepare_indexer_keys(
+    keys: torch.Tensor,
+    attention_mask: torch.Tensor,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
+    allowing us to store indexer keys independently of padding.
+
+    Example:
+        Tokens:          [PAD, A, B, PAD, C]
+        Cumulative mask: [0, 0, 1, 2, 2, 3]
+        Indexer keys:    [A, B, C, 0, 0]
+
+    Output shape:
+        - Keys `(batch_size, seq_length, dim)`
+
+    NOTE:
+        - Unused slots are retained to keep uniform shapes across the batch.
+          They will be filtered out later on in `select_indexer_tokens`.
+        - Packed sequences may introduce additional slots at sequence boundaries.
+    """
+    batch_size, seq_length, dim = keys.shape
+
+    # Packed masks reserve additional capacity in their negative prefix
+    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
+
+    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
+
+    # Store valid tokens relative to the previously seen valid-token count
+    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    compacted = keys.new_zeros(batch_size, capacity, dim)
+    compacted.scatter_add_(
+        1,
+        slots[..., None].expand_as(keys),
+        keys.masked_fill(~valid[..., None], 0),
+    )
+
+    return compacted
 
 
 def apply_rotary_pos_emb_interleave(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
@@ -230,8 +270,7 @@ class HYV4VLIndexer(nn.Module):
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=config.rms_norm_eps, dtype=torch.float32)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False, dtype=torch.float32)
-        self.softmax_scale = self.head_dim**-0.5
+        self.selector = HYV4VLIndexerSelector(config)
 
     @torch.no_grad()
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -290,21 +329,7 @@ class HYV4VLIndexer(nn.Module):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
-        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
-        scores = F.relu(scores)
-
-        # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
-        # Apply softmax scale later
-        weights = (
-            self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-            * (self.n_heads**-0.5)
-            * self.softmax_scale
-        )
-        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        # Convert selection back to its token indices
-        return select_indexer_tokens(index_scores, attention_mask, self.index_topk, **kwargs)
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -1424,6 +1449,8 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
             mrope_position_deltas (`torch.Tensor` of shape `(batch_size)`)
         """
         spatial_merge_size = self.config.vision_config.spatial_merge_size
+        if isinstance(attention_mask, dict):
+            raise ValueError("Computing position IDs requires a 2D attention mask.")
 
         mrope_position_deltas = []
         position_ids = torch.zeros(
@@ -1433,6 +1460,9 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
             dtype=input_ids.dtype,
             device=input_ids.device,
         )
+        if video_grid_thw is not None:
+            video_grid_thw = torch.repeat_interleave(video_grid_thw, video_grid_thw[:, 0], dim=0)
+            video_grid_thw[:, 0] = 1
         grid_iters = {
             1: iter(image_grid_thw) if image_grid_thw is not None else None,
             2: iter(video_grid_thw) if video_grid_thw is not None else None,
@@ -1461,8 +1491,10 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
                         torch.arange(text_len, device=input_ids.device).view(1, -1).expand(3, -1) + current_pos
                     )
                     current_pos += text_len
+                    continue
                 # image == 1, video == 2
-                else:
+                # Legacy prompts can pack several frames into a single video span.
+                while start_idx < end_idx:
                     grid_thw = next(grid_iters[modality_type])
                     vision_position_ids = self.get_vision_position_ids(
                         current_pos, grid_thw, 1, spatial_merge_size, device=input_ids.device
@@ -1470,6 +1502,7 @@ class HYV4VLModel(HYV4VLPreTrainedModel):
                     llm_pos_ids_list.append(vision_position_ids)
                     # Key difference: the next token starts after the last frame's block, including the newline column
                     current_pos = vision_position_ids.max().item() + 1
+                    start_idx += vision_position_ids.shape[1]
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
                 position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)

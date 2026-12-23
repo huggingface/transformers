@@ -53,11 +53,13 @@ from ..gemma3.modeling_gemma3 import (
 )
 from ..higgs_audio_v2.modeling_higgs_audio_v2 import HiggsAudioV2Embeddings
 from ..llama.modeling_llama import LlamaRMSNorm, repeat_kv
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
-from ..mixtral.modeling_mixtral import MixtralExperts
-from ..qwen3_next.modeling_qwen3_next import (
+from ..mamba.modeling_mamba import (
     apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
 )
+from ..mixtral.modeling_mixtral import MixtralExperts
 
 
 if is_scipy_available():

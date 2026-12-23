@@ -40,6 +40,7 @@ from transformers import (
     DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
+    LlavaForConditionalGeneration,
     Qwen2_5_VLForConditionalGeneration,
     Qwen2AudioForConditionalGeneration,
     Qwen3VLForConditionalGeneration,
@@ -99,6 +100,7 @@ from transformers.utils.generic import is_flash_attention_requested
 
 from ..distributed_testing_utils import run_distributed
 from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
+from ..models.llava.test_modeling_llava import LlavaVisionText2TextModelTester
 from ..models.qwen2_5_vl.test_modeling_qwen2_5_vl import Qwen2_5_VLVisionText2TextModelTester
 from ..models.qwen2_audio.test_modeling_qwen2_audio import Qwen2AudioModelTester
 from ..models.qwen3_vl.test_modeling_qwen3_vl import Qwen3VLVisionText2TextModelTester
@@ -924,6 +926,37 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(len(outputs["req_0"].generated_tokens), 5)
         self.assertEqual(outputs["req_0"].generated_tokens, expected["req_0"].generated_tokens)
 
+    def test_iterating_after_stop_yields_the_flushed_results(self) -> None:
+        """`stop` waits for the queued requests to finish: iterating afterwards must still yield their results."""
+        tokenizer, model = get_tokenizer_and_model(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", "sdpa", torch_device, dtype=torch.float32
+        )
+        input_ids = get_generation_inputs(["Where is Paris?"], tokenizer, for_continuous_batching=True)[0]
+        manager = model.init_continuous_batching(
+            generation_config=GenerationConfig(do_sample=False, max_new_tokens=5, eos_token_id=-1),
+            continuous_batching_config=ContinuousBatchingConfig(
+                use_cuda_graph=False,
+                use_async_batching=False,
+                auto_switch_to_flash=False,
+                num_blocks=16,
+                max_batch_tokens=256,
+            ),
+        )
+        manager.start()
+        try:
+            manager.add_request(input_ids=input_ids, request_id="req_0")
+            manager.add_request(input_ids=input_ids, request_id="req_1", streaming=True)
+            manager.stop(block=True)
+
+            chunks = list(manager.request_id_iter("req_1"))
+            self.assertEqual(len(chunks), 5)
+            self.assertTrue(chunks[-1].is_finished())
+            # Only `req_0`'s result is left: iterating over `req_1` again must terminate instead of requeueing forever
+            self.assertEqual(list(manager.request_id_iter("req_1")), [])
+            self.assertEqual([output.request_id for output in manager], ["req_0"])
+        finally:
+            manager.destroy()
+
     def test_generate_batch_requests_too_big_for_the_cache(self) -> None:
         """A request whose prompt fits in the cache but not with all its new tokens fails once it fills the cache, and
         one whose prompt doesn't fit is denied, both along with their return sequences, instead of crashing the
@@ -1151,6 +1184,26 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(num_matched_tokens[0], 0)
         self.assertGreater(num_matched_tokens[1], first_image_token)
         self.assertEqual(num_matched_tokens[2], first_image_token)
+
+    def test_switch_to_cb_friendly_attn_multimodal(self) -> None:
+        """Checks that continuous batching switches the attention implementation of the text model of a multimodal
+        model, and restores only that one when it stops. The vision tower stays on sdpa all along. Restoring the whole
+        model instead would move it to eager, the original implementation of the text model."""
+        config = LlavaVisionText2TextModelTester(self).get_config()
+        model = LlavaForConditionalGeneration(config).to(torch_device).eval()
+        model.set_attn_implementation({"text_config": "eager", "vision_config": "sdpa"})
+
+        # Without flash, the text model goes from eager to paged|eager, the only eager implementation CB supports
+        cb_config = ContinuousBatchingConfig(auto_switch_to_flash=False, num_blocks=_TEST_NUM_BLOCKS)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        self.assertEqual(model.config.text_config._attn_implementation, "paged|eager")
+        self.assertEqual(model.config.vision_config._attn_implementation, "sdpa")
+
+        # The restore only happens when stopping a started manager
+        manager.start()
+        manager.stop(block=True)
+        self.assertEqual(model.config.text_config._attn_implementation, "eager")
+        self.assertEqual(model.config.vision_config._attn_implementation, "sdpa")
 
     def test_output_router_deliver_to_queue(self):
         """Test that OutputRouter.deliver places outputs on the queue when no handler is registered."""
@@ -2042,6 +2095,26 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     def test_streaming_and_non_streaming_requests_can_alternate(self) -> None:
         self._test_streaming_or_not_request(with_streaming=True, with_non_streaming=True)
+
+    def test_cancel_request_in_running_batch(self) -> None:
+        """Test that cancelling a request which is in the running batch does not break that batch's update. The loop
+        is stepped by hand, so that the cancellation lands between two batches."""
+        tokenizer, model = get_tokenizer_and_model("Qwen/Qwen2.5-0.5B-Instruct", "sdpa", torch_device)
+        cb_config = ContinuousBatchingConfig(use_async_batching=True, max_memory_percent=0.2)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        batch_processor = manager._get_batch_processor()
+        manager.batch_processor = batch_processor
+        manager.current_batch = 0
+
+        # Longer than one cache page, so that the request completes blocks
+        input_ids = tokenizer("The sailor walked along the harbour and counted the boats. " * 80)["input_ids"]
+        request_id = manager.add_request(input_ids, max_new_tokens=10)
+        manager._generation_loop_body(batch_processor, bootstrapping=True)  # the request is in the running batch
+        manager.cancel_request(request_id)
+        manager.add_request(input_ids[8:], max_new_tokens=10)
+        manager._generation_loop_body(batch_processor, bootstrapping=False)  # next batch, then the first one's update
+
+        self.assertNotIn(request_id, batch_processor.scheduler.active_requests)
 
     @parameterized.expand([1, 2])
     def test_split_prefill_registers_all_blocks_with_async_batching(self, max_new_tokens: int) -> None:
