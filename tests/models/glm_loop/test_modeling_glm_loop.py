@@ -41,38 +41,45 @@ from ...vlm_tester import VLMModelTest, VLMModelTester
 _GLM_5_4_CHECKPOINT = "zai-org/GLM-5.4"
 
 
+def _expected_num_hidden_layers(values):
+    return values["num_hidden_layers"] + (values["loop_cycles"] - 1) * values["loop_layers"] + 1
+
+
 class GlmLoopTextModelTester(CausalLMModelTester):
     base_model_class = GlmLoopTextModel
     causal_lm_class = GlmLoopForCausalLM
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("hidden_size", 48)
-        kwargs.setdefault("num_hidden_layers", 2)
-        kwargs.setdefault("num_attention_heads", 2)
-        kwargs.setdefault("num_key_value_heads", 2)
-        kwargs.setdefault("intermediate_size", 32)
-        kwargs.setdefault("moe_intermediate_size", 16)
-        kwargs.setdefault("n_routed_experts", 8)
-        kwargs.setdefault("num_experts_per_tok", 2)
-        kwargs.setdefault("q_lora_rank", 32)
-        kwargs.setdefault("kv_lora_rank", 16)
-        kwargs.setdefault("qk_nope_head_dim", 16)
-        kwargs.setdefault("qk_rope_head_dim", 8)
-        kwargs.setdefault("v_head_dim", 16)
-        kwargs.setdefault("index_head_dim", 16)
-        kwargs.setdefault("index_n_heads", 2)
+    small_config_overrides = {
+        "hidden_size": 48,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "intermediate_size": 32,
+        "moe_intermediate_size": 16,
+        "n_routed_experts": 8,
+        "num_experts_per_tok": 2,
+        "q_lora_rank": 32,
+        "kv_lora_rank": 16,
+        "qk_nope_head_dim": 16,
+        "qk_rope_head_dim": 8,
+        "v_head_dim": 16,
+        "index_head_dim": 16,
+        "index_n_heads": 2,
         # Include all valid keys in common equivalence tests to avoid hard Top-K tie sensitivity.
-        kwargs.setdefault("index_topk", 64)
-        kwargs.setdefault("first_k_dense_replace", 1)
-        kwargs.setdefault("loop_prelude_layers", 1)
-        kwargs.setdefault("loop_layers", 1)
-        kwargs.setdefault("loop_cycles", 2)
-        kwargs.setdefault("loop_coda_layers", 0)
-        kwargs.setdefault(
-            "rope_parameters", {"rope_type": "default", "rope_theta": 1000000, "mrope_section": [1, 1, 2]}
-        )
-        super().__init__(parent, **kwargs)
-        self.expected_num_hidden_layers = self.num_hidden_layers + (self.loop_cycles - 1) * self.loop_layers + 1
+        "index_topk": 64,
+        "first_k_dense_replace": 1,
+        "loop_prelude_layers": 1,
+        "loop_layers": 1,
+        "loop_cycles": 2,
+        "loop_coda_layers": 0,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1000000, "mrope_section": [1, 1, 2]},
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values["expected_num_hidden_layers"] = _expected_num_hidden_layers(values)
+        return values
 
 
 class GlmLoopOutputTesterMixin:
@@ -144,30 +151,32 @@ class GlmLoopVisionText2TextModelTester(VLMModelTester):
     text_config_class = GlmLoopTextConfig
     vision_config_class = GlmLoopVisionConfig
 
-    def __init__(self, parent, **kwargs):
-        text_tester = GlmLoopTextModelTester(parent)
-        for key in text_tester.config_args:
-            if hasattr(text_tester, key) and key != "self":
-                kwargs.setdefault(key, getattr(text_tester, key))
-        kwargs.setdefault("image_size", 28)
-        kwargs.setdefault("patch_size", 14)
-        kwargs.setdefault("depth", 2)
-        kwargs.setdefault("out_hidden_size", 48)
-        kwargs.setdefault("num_heads", 2)
-        kwargs.setdefault("spatial_merge_size", 1)
-        kwargs.setdefault("temporal_patch_size", 2)
-        kwargs.setdefault("projection_intermediate_size", 64)
-        kwargs.setdefault("num_image_tokens", 4)
-        kwargs.setdefault("seq_length", 11)
-        kwargs.setdefault("video_start_token_id", 3)
-        kwargs.setdefault("video_end_token_id", 4)
-        kwargs.setdefault("image_start_token_id", 5)
-        kwargs.setdefault("image_end_token_id", 6)
-        kwargs.setdefault("image_token_id", 7)
-        kwargs.setdefault("video_token_id", 8)
-        super().__init__(parent, **kwargs)
-        self.expected_num_hidden_layers = self.num_hidden_layers + (self.loop_cycles - 1) * self.loop_layers + 1
-        self.vision_config = {"num_hidden_layers": self.depth}
+    defaults = {**VLMModelTester.defaults, **GlmLoopTextModelTester.small_config_overrides}
+    small_config_overrides = {
+        "image_size": 28,
+        "patch_size": 14,
+        "depth": 2,
+        "out_hidden_size": 48,
+        "num_heads": 2,
+        "spatial_merge_size": 1,
+        "temporal_patch_size": 2,
+        "projection_intermediate_size": 64,
+        "num_image_tokens": 4,
+        "seq_length": 11,
+        "video_start_token_id": 3,
+        "video_end_token_id": 4,
+        "image_start_token_id": 5,
+        "image_end_token_id": 6,
+        "image_token_id": 7,
+        "video_token_id": 8,
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values["expected_num_hidden_layers"] = _expected_num_hidden_layers(values)
+        values["vision_config"] = {"num_hidden_layers": values["depth"]}
+        return values
 
     @property
     def _special_token_ids(self):
