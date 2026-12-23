@@ -148,7 +148,56 @@ audio = processor.decode(outputs.audio_sequences, outputs.sequences)
 processor.save_audio(audio, "output_voice_design.wav")
 ```
 
+### Dialogue
+
+```python
+from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
+
+
+model_id = "Zyphra/ZONOS3-Small"
+revision = "refs/pr/4"  # TODO: drop at release
+processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+
+conversation = [
+    {
+        "role": "system",
+        "content": [
+            {"type": "text", "text": "[speaker:1] A cheerful young woman. [speaker:2] A calm older man with a deep voice."}
+        ],
+    },
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "[speaker:1] Did you hear the news? [speaker:2] No, what happened? [speaker:1] We won the first prize!"}
+        ],
+    },
+]
+
+inputs = processor.apply_chat_template(
+    conversation,
+    task="tts",
+    add_generation_prompt=True,
+    tokenize=True,
+    return_dict=True,
+).to(model.device)
+
+outputs = model.generate(**inputs, return_dict_in_generate=True)
+audio = processor.decode(outputs.audio_sequences, outputs.sequences)
+processor.save_audio(audio, "output_dialogue.wav")
+```
+
+### Prompting
+
+Control the speech from the text and the system message:
+
+- `[laughs]`, `[sighs]` or any short description in square brackets in the text adds a sound or changes the delivery.
+- `[pause:1.5]` in the text pauses for 1.5 seconds. Pass `pauses=True` to `apply_chat_template` with it.
+- A system message such as `"Whispering, close to the microphone."` sets the delivery or the recording conditions.
+
 ### Speech recognition
+
+Pass `prompt` to change the output, for example `prompt="Translate the speech into French."` for a translation.
 
 ```python
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
@@ -242,6 +291,8 @@ print(text)
 
 ### Sound generation
 
+State the length of the clip in the prompt, as in the prompts the model was trained on.
+
 ```python
 from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
@@ -255,7 +306,7 @@ conversation = [
     {
         "role": "system",
         "content": [
-            {"type": "text", "text": "Heavy rain falling on a tin roof."}
+            {"type": "text", "text": "A man laughing out loud.\nDuration: 5 s."}
         ],
     }
 ]
