@@ -27,7 +27,6 @@ if is_vision_available():
 class FuyuImageProcessingTester(ImageProcessingTester):
     def __init__(self, **kwargs):
         # Random test inputs kwargs
-        kwargs.setdefault("nested", True)
         kwargs.setdefault("batch_size", 3)
         kwargs.setdefault("max_resolution", 360)
 
