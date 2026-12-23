@@ -57,6 +57,7 @@ from .configuration_utils import PreTrainedConfig
 from .data.data_collator import DataCollator, DataCollatorWithPadding, default_data_collator
 from .debug_utils import DebugOption, DebugUnderflowOverflow
 from .distributed.fsdp import get_fsdp_ckpt_kwargs, is_fsdp_managed_module, update_fsdp_plugin_peft
+from .distributed.sharding_utils import shard_state_dict_for_load
 from .feature_extraction_sequence_utils import SequenceFeatureExtractor
 from .feature_extraction_utils import FeatureExtractionMixin
 from .hyperparameter_search import ALL_HYPERPARAMETER_SEARCH_BACKENDS, default_hp_search_backend
@@ -650,12 +651,14 @@ class Trainer:
         self._mixed_mesh_grads: bool | None = None
         if (
             self.is_distributed_loading_by_transformers
+            and is_torch_xla_available()
             and args.save_strategy != SaveStrategy.NO
             and not args.save_only_model
         ):
             raise ValueError(
-                "Resuming is not supported for models sharded at load time (`DistributedConfig`), so their "
-                "optimizer state cannot be checkpointed. Pass `save_only_model=True` or `save_strategy='no'`."
+                "Checkpointing optimizer state is not supported for models sharded at load time (`DistributedConfig`) "
+                "with XLA (TPU, Neuron), where `Trainer` saves the optimizer state through its XLA paths. Pass "
+                "`save_only_model=True` or `save_strategy='no'`."
             )
 
         self.control = self.callback_handler.on_init_end(self.args, self.state, self.control)
@@ -3675,9 +3678,12 @@ class Trainer:
             save_fsdp_optimizer(
                 self.accelerator.state.fsdp_plugin, self.accelerator, self.optimizer, self.model, output_dir
             )
+        elif self.is_distributed_loading_by_transformers:
+            os.makedirs(output_dir, exist_ok=True)
+            torch.save(self.optimizer.state_dict(), self._get_optimizer_file(output_dir))
         elif self.args.should_save:
             # deepspeed.save_checkpoint above saves model/optim/sched
-            torch.save(self.optimizer.state_dict(), os.path.join(output_dir, OPTIMIZER_NAME))
+            torch.save(self.optimizer.state_dict(), self._get_optimizer_file(output_dir))
 
         # Save SCHEDULER & SCALER
         is_deepspeed_custom_scheduler = self.is_deepspeed_enabled and not isinstance(
@@ -3806,6 +3812,9 @@ class Trainer:
                     check_torch_load_is_safe()
                     state_dict = torch.load(weights_file, map_location="cpu", weights_only=True)
 
+                if self.is_distributed_loading_by_transformers:
+                    state_dict = shard_state_dict_for_load(state_dict, model)
+
                 # workaround for FSDP bug https://github.com/pytorch/pytorch/issues/82963
                 # which takes *args instead of **kwargs
                 load_result = model.load_state_dict(state_dict, False)
@@ -3844,7 +3853,12 @@ class Trainer:
                 logger.warning(f"Could not load adapter model, make sure to have PEFT >= {MIN_PEFT_VERSION} installed")
         else:
             # We load the sharded checkpoint
-            load_result = load_sharded_checkpoint(model, resume_from_checkpoint, strict=is_sagemaker_mp_enabled())
+            load_result = load_sharded_checkpoint(
+                model,
+                resume_from_checkpoint,
+                strict=is_sagemaker_mp_enabled(),
+                shard_on_load=self.is_distributed_loading_by_transformers,
+            )
             if not is_sagemaker_mp_enabled():
                 self._issue_warnings_after_load(load_result)
 
@@ -3934,6 +3948,9 @@ class Trainer:
                         check_torch_load_is_safe()
                         state_dict = torch.load(best_model_path, map_location="cpu", weights_only=True)
 
+                    if self.is_distributed_loading_by_transformers:
+                        state_dict = shard_state_dict_for_load(state_dict, model)
+
                     # If the model is on the GPU, it still works!
                     # workaround for FSDP bug https://github.com/pytorch/pytorch/issues/82963
                     # which takes *args instead of **kwargs
@@ -3944,7 +3961,10 @@ class Trainer:
             os.path.join(self.state.best_model_checkpoint, WEIGHTS_INDEX_NAME)
         ):
             load_result = load_sharded_checkpoint(
-                model, self.state.best_model_checkpoint, strict=is_sagemaker_mp_enabled()
+                model,
+                self.state.best_model_checkpoint,
+                strict=is_sagemaker_mp_enabled(),
+                shard_on_load=self.is_distributed_loading_by_transformers,
             )
             if not is_sagemaker_mp_enabled():
                 self._issue_warnings_after_load(load_result)
@@ -3999,6 +4019,19 @@ class Trainer:
         if is_torch_musa_available():
             set_rng_state_for_device("MUSA", torch.musa, checkpoint_rng_state, is_distributed)
 
+    def _get_optimizer_file(self, checkpoint: str) -> str:
+        """Path of the optimizer state to write or read for this rank.
+
+        Under a model sharded at load time, each rank holds a different shard of every parameter, so its optimizer
+        state is its own, written to a file named after the rank. A single shared file loads without error and gives
+        every rank rank 0's moments.
+        """
+        if self.is_distributed_loading_by_transformers:
+            return os.path.join(
+                checkpoint, f"rank{self.args.process_index}-of-{self.args.world_size}-{OPTIMIZER_NAME}"
+            )
+        return os.path.join(checkpoint, OPTIMIZER_NAME)
+
     def _load_optimizer_and_scheduler(self, checkpoint: str | None) -> None:
         """If optimizer and scheduler states exist, load them."""
         if checkpoint is None:
@@ -4033,9 +4066,14 @@ class Trainer:
         )
         checkpoint_file_exists = (
             glob.glob(os.path.join(checkpoint, f"rank*-of-{self.args.world_size}-{OPTIMIZER_NAME}"))
-            if self.is_fsdp_xla_v1_enabled
+            if self.is_fsdp_xla_v1_enabled or self.is_distributed_loading_by_transformers
             else checkpoint_file_exists
         )
+        if self.is_distributed_loading_by_transformers and not checkpoint_file_exists:
+            logger.warning(
+                f"No optimizer state for {self.args.world_size} ranks found at {checkpoint}. The optimizer starts "
+                "from scratch."
+            )
         if checkpoint_file_exists and os.path.isfile(os.path.join(checkpoint, SCHEDULER_NAME)):
             # Load in optimizer and scheduler states
             if is_torch_xla_available():
@@ -4094,11 +4132,12 @@ class Trainer:
                         )
                     else:
                         check_torch_load_is_safe()
-                        self.optimizer.load_state_dict(
-                            torch.load(
-                                os.path.join(checkpoint, OPTIMIZER_NAME), map_location=map_location, weights_only=True
+                        with safe_globals():
+                            self.optimizer.load_state_dict(
+                                torch.load(
+                                    self._get_optimizer_file(checkpoint), map_location=map_location, weights_only=True
+                                )
                             )
-                        )
                 with warnings.catch_warnings(record=True) as caught_warnings:
                     check_torch_load_is_safe()
                     self.lr_scheduler.load_state_dict(
@@ -4843,7 +4882,7 @@ class Trainer:
             # Update the `TrainerControl` state to where we are currently
             self.state.stateful_callbacks["TrainerControl"] = self.control.state()
             self.state.save_to_json(os.path.join(output_dir, TRAINER_STATE_NAME))
-            torch.save(self.optimizer.state_dict(), os.path.join(output_dir, OPTIMIZER_NAME))
+            torch.save(self.optimizer.state_dict(), self._get_optimizer_file(output_dir))
             torch.save(self.lr_scheduler.state_dict(), os.path.join(output_dir, SCHEDULER_NAME))
 
     # ---- Callbacks ----

@@ -83,6 +83,14 @@ class TestTrainerDistributedConfig(TestCasePlus):
             self.get_torchrun_cmd("grad_accum_distributed_config.py", script_args), env=self.get_env()
         )
 
+    @parameterized.expand([("fsdp",), ("tp",)])
+    def test_resume(self, parallelism):
+        """A model sharded at load time saves its optimizer state per rank and resumes from a checkpoint."""
+        script_args = ["--output_dir", self.get_auto_remove_tmp_dir(), "--parallelism", parallelism]
+        execute_subprocess_async(
+            self.get_torchrun_cmd("resume_distributed_config.py", script_args), env=self.get_env()
+        )
+
     def test_train_after_evaluate(self):
         """Training after an evaluation updates every parameter of a model sharded at load time."""
         script_args = ["--output_dir", self.get_auto_remove_tmp_dir()]

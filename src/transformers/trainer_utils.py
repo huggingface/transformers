@@ -1111,7 +1111,7 @@ def check_target_module_exists(optim_target_modules, key: str, return_is_regex: 
     return target_module_found
 
 
-def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True):
+def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True, shard_on_load=False):
     """
     This is the same as
     [`torch.nn.Module.load_state_dict`](https://pytorch.org/docs/stable/generated/torch.nn.Module.html?highlight=load_state_dict#torch.nn.Module.load_state_dict)
@@ -1128,6 +1128,9 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True):
         prefer_safe (`bool`, *optional*, defaults to `True`):
             If both safetensors and PyTorch save files are present in checkpoint and `prefer_safe` is True, the
             safetensors files will be loaded. Otherwise, PyTorch files are always loaded when possible.
+        shard_on_load (`bool`, *optional*, defaults to `False`):
+            Whether the checkpoint holds whole tensors while the model holds shards of them (a model sharded at load
+            time by `DistributedConfig`). Each checkpoint tensor is then split over the mesh of its parameter.
 
     Returns:
         `NamedTuple`: A named tuple with `missing_keys` and `unexpected_keys` fields
@@ -1177,6 +1180,10 @@ def load_sharded_checkpoint(model, folder, strict=True, prefer_safe=True):
 
     for shard_file in shard_files:
         state_dict = loader(os.path.join(folder, shard_file))
+        if shard_on_load:
+            from .distributed.sharding_utils import shard_state_dict_for_load
+
+            state_dict = shard_state_dict_for_load(state_dict, model)
         model.load_state_dict(state_dict, strict=False)
 
         # Make sure memory is freed before we load the next state dict.

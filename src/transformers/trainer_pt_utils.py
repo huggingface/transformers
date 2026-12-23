@@ -43,6 +43,7 @@ from .integrations.deepspeed import is_deepspeed_zero3_enabled
 from .utils import (
     is_sagemaker_mp_enabled,
     is_torch_available,
+    is_torch_distributed_available,
     is_torch_xla_available,
     is_training_run_on_sagemaker,
     logging,
@@ -57,6 +58,9 @@ if is_torch_xla_available():
 
 if is_torch_available():
     from torch.optim.lr_scheduler import LRScheduler
+
+if is_torch_distributed_available():
+    from torch.distributed.tensor.placement_types import _StridedShard
 
 
 logger = logging.get_logger(__name__)
@@ -1674,5 +1678,8 @@ def safe_globals():
     # numpy >1.25 defines numpy.dtypes.UInt32DType, but below works for
     # all versions of numpy
     allowlist += [type(np.dtype(np.uint32))]
+    # Optimizer moments of a 2-D-sharded model carry `_StridedShard` placements.
+    if is_torch_distributed_available():
+        allowlist += [_StridedShard]
 
     return torch.serialization.safe_globals(allowlist)
