@@ -27,6 +27,10 @@ class YuE2HeadConfig(PreTrainedConfig):
     latent_dim (`int`, *optional*, defaults to 64):
         Dimension of the acoustic latents the model generates with flow matching (the latent dimension of the acoustic
         tokenizer).
+    hidden_size (`int`, *optional*, defaults to 2048):
+        Hidden size of the embeddings of the acoustic latents, which must match that of the text config.
+    hidden_act (`str`, *optional*, defaults to `"silu"`):
+        Activation function of the embedding of the flow-matching time, which must match that of the text config.
     max_latent_frames (`int`, *optional*, defaults to 24576):
         Number of positions of the sinusoidal position embedding of the acoustic latents.
     frequency_embedding_size (`int`, *optional*, defaults to 256):
@@ -41,6 +45,8 @@ class YuE2HeadConfig(PreTrainedConfig):
     model_type = "yue2_head"
 
     latent_dim: int = positive_int_field(default=64)
+    hidden_size: int = positive_int_field(default=2048)
+    hidden_act: str = "silu"
     max_latent_frames: int = positive_int_field(default=24576)
     frequency_embedding_size: int = positive_int_field(default=256)
     max_period: float = interval(min=0.0)(default=10000.0)
@@ -86,26 +92,17 @@ class YuE2Config(PreTrainedConfig):
     """
 
     model_type = "yue2"
-    # the plan of the backbone, with the same entries for the layers of the acoustic latents (`nar_*`)
+    # the plan of the layers of the acoustic latents: the layers of the tokens follow that of the text config
     base_model_tp_plan = {
-        "layers.*.self_attn.q_proj": "colwise",
-        "layers.*.self_attn.k_proj": "colwise",
-        "layers.*.self_attn.v_proj": "colwise",
-        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
-        "layers.*.self_attn.k_norm": "replicated_with_grad_allreduce",
-        "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.gate_proj": "colwise",
-        "layers.*.mlp.up_proj": "colwise",
-        "layers.*.mlp.down_proj": "rowwise",
-        "layers.*.nar_self_attn.q_proj": "colwise",
-        "layers.*.nar_self_attn.k_proj": "colwise",
-        "layers.*.nar_self_attn.v_proj": "colwise",
-        "layers.*.nar_self_attn.q_norm": "replicated_with_grad_allreduce",
-        "layers.*.nar_self_attn.k_norm": "replicated_with_grad_allreduce",
-        "layers.*.nar_self_attn.o_proj": "rowwise",
-        "layers.*.nar_mlp.gate_proj": "colwise",
-        "layers.*.nar_mlp.up_proj": "colwise",
-        "layers.*.nar_mlp.down_proj": "rowwise",
+        "latent_layers.*.self_attn.q_proj": "colwise",
+        "latent_layers.*.self_attn.k_proj": "colwise",
+        "latent_layers.*.self_attn.v_proj": "colwise",
+        "latent_layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
+        "latent_layers.*.self_attn.k_norm": "replicated_with_grad_allreduce",
+        "latent_layers.*.self_attn.o_proj": "rowwise",
+        "latent_layers.*.mlp.gate_proj": "colwise",
+        "latent_layers.*.mlp.up_proj": "colwise",
+        "latent_layers.*.mlp.down_proj": "rowwise",
     }
     sub_configs_defaults = {
         "text_config": SubConfigSpec(
@@ -143,6 +140,16 @@ class YuE2Config(PreTrainedConfig):
         self.tie_word_embeddings = self.text_config.tie_word_embeddings
 
     def validate_architecture(self):
+        if self.head_config.hidden_size != self.text_config.hidden_size:
+            raise ValueError(
+                f"`head_config.hidden_size` ({self.head_config.hidden_size}) must match `text_config.hidden_size` "
+                f"({self.text_config.hidden_size})."
+            )
+        if self.head_config.hidden_act != self.text_config.hidden_act:
+            raise ValueError(
+                f"`head_config.hidden_act` ({self.head_config.hidden_act}) must match `text_config.hidden_act` "
+                f"({self.text_config.hidden_act})."
+            )
         if self.semantic_token_offset + self.semantic_vocab_size > self.text_config.vocab_size:
             raise ValueError(
                 f"The semantic tokens (`semantic_token_offset` {self.semantic_token_offset} + `semantic_vocab_size` "

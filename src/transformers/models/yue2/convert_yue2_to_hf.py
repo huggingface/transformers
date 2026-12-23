@@ -27,10 +27,12 @@ python src/transformers/models/yue2/convert_yue2_to_hf.py \
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 import torch
 from huggingface_hub import snapshot_download
+from safetensors.torch import load_file
 
 from transformers import (
     AddedToken,
@@ -52,6 +54,24 @@ SPECIAL_TOKENS += [f"<extra_{index}>" for index in range(200)]
 SPECIAL_TOKENS[204:206] = ["<abc>", "</abc>"]
 SPECIAL_TOKENS += ["<music>", "</music>"]
 
+# The names of the original, converted to those of the model.
+# fmt: off
+STATE_DICT_MAPPING = {
+    r"^model\.layers\.(\d+)\.nar_input_layernorm\.": r"model.latent_layers.\1.input_layernorm.",
+    r"^model\.layers\.(\d+)\.nar_self_attn\.": r"model.latent_layers.\1.self_attn.",
+    r"^model\.layers\.(\d+)\.nar_pre_mlp_layernorm\.": r"model.latent_layers.\1.post_attention_layernorm.",
+    r"^model\.layers\.(\d+)\.nar_mlp\.": r"model.latent_layers.\1.mlp.",
+    r"^model\.layers\.": "model.language_model.layers.",
+    r"^model\.embed_tokens\.": "model.language_model.embed_tokens.",
+    r"^model\.norm\.": "model.language_model.norm.",
+    r"^vae2llm\.": "model.multi_modal_projector.",
+    r"^llm2vae\.": "velocity_head.",
+    r"^time_embedder\.mlp\.0\.": "model.timestep_embedding.fc1.",
+    r"^time_embedder\.mlp\.2\.": "model.timestep_embedding.fc2.",
+    r"^latent_pos_embed\.pe": "model.latent_position_embedding.embedding",
+}
+# fmt: on
+
 
 def convert_config(original_config: dict) -> YuE2Config:
     if original_config.get("latent_type", "vae") != "vae":
@@ -72,6 +92,7 @@ def convert_config(original_config: dict) -> YuE2Config:
         },
         head_config={
             "latent_dim": original_config["latent_dim"],
+            "hidden_size": original_config["hidden_size"],
             "max_latent_frames": original_config["max_latent_frames"],
             "timestep_shift": original_config["timestep_shift"],
         },
@@ -120,6 +141,17 @@ def convert_tokenizer(tiktoken_file: str) -> Qwen2Tokenizer:
     return tokenizer
 
 
+def load_original_weights(checkpoint_dir: Path) -> dict[str, torch.Tensor]:
+    """The original weights, with the names of the layers of the acoustic latents converted."""
+    weights = {}
+    for shard in sorted(checkpoint_dir.glob("*.safetensors")):
+        for name, weight in load_file(shard).items():
+            for pattern, replacement in STATE_DICT_MAPPING.items():
+                name = re.sub(pattern, replacement, name)
+            weights[name] = weight
+    return weights
+
+
 def convert_checkpoint(checkpoint: str, acoustic_tokenizer: str, output_dir: str, push_to_hub: str | None = None):
     checkpoint_dir = Path(checkpoint)
     if not checkpoint_dir.is_dir():
@@ -128,9 +160,12 @@ def convert_checkpoint(checkpoint: str, acoustic_tokenizer: str, output_dir: str
         )
 
     config = convert_config(json.loads((checkpoint_dir / "config.json").read_text()))
-    # the original weight names load through the `yue2` entry of `conversion_mapping.py`
     model, loading_info = YuE2ForConditionalGeneration.from_pretrained(
-        checkpoint_dir, config=config, dtype=torch.bfloat16, output_loading_info=True
+        None,
+        config=config,
+        state_dict=load_original_weights(checkpoint_dir),
+        dtype=torch.bfloat16,
+        output_loading_info=True,
     )
     if loading_info["missing_keys"] or loading_info["unexpected_keys"]:
         raise ValueError(f"The original weights did not load cleanly: {loading_info}")

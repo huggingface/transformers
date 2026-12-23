@@ -89,6 +89,7 @@ class YuE2ModelTester:
             },
             head_config={
                 "latent_dim": self.latent_dim,
+                "hidden_size": self.hidden_size,
                 "max_latent_frames": self.max_position_embeddings,
                 "frequency_embedding_size": self.frequency_embedding_size,
             },
@@ -153,11 +154,6 @@ class YuE2ModelTest(ModelTesterMixin, UnittestCompatMixin):
         if return_labels and model_class is YuE2ForConditionalGeneration:
             inputs_dict["labels"] = inputs_dict["input_ids"].clone()
         return inputs_dict
-
-    def test_reverse_loading_mapping(self):
-        # the original checkpoint's renamed modules (`vae2llm`, `llm2vae`, `time_embedder`, `latent_pos_embed`) are top-level
-        # modules of `YuE2ForConditionalGeneration`: the base model has none of them
-        super().test_reverse_loading_mapping(skip_base_model=True)
 
     def _get_model(self):
         torch.manual_seed(0)

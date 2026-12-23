@@ -27,20 +27,19 @@ from torch import nn
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...cache_utils import Cache, DynamicCache
+from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
-from ...masking_utils import create_bidirectional_mask, create_causal_mask
+from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
-from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ..auto import AutoModel
 from .configuration_yue2 import YuE2Config, YuE2HeadConfig
 from .generation_yue2 import YuE2GenerationMixin
 
@@ -71,74 +70,14 @@ class YuE2RMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # The original's arithmetic: the inverse root mean square is computed in float32 but applied in the input dtype.
-        variance = hidden_states.float().pow(2).mean(-1, keepdim=True)
-        return hidden_states * torch.rsqrt(variance + self.variance_epsilon).to(hidden_states.dtype) * self.weight
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return self.weight * hidden_states.to(input_dtype)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
-
-
-class YuE2MLP(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-        self.hidden_size = config.hidden_size
-        self.intermediate_size = config.intermediate_size
-        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
-        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
-        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
-        self.act_fn = ACT2FN[config.hidden_act]
-
-    def forward(self, x):
-        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
-        return down_proj
-
-
-class YuE2RotaryEmbedding(nn.Module):
-    def __init__(self, config: YuE2Config):
-        super().__init__()
-        self.max_seq_len_cached = config.max_position_embeddings
-        self.original_max_seq_len = config.max_position_embeddings
-
-        self.config = config
-
-        self.rope_type = self.config.rope_parameters["rope_type"]
-        rope_init_fn: Callable = self.compute_default_rope_parameters
-        if self.rope_type != "default":
-            rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
-        inv_freq, self.attention_scaling = rope_init_fn(self.config)
-
-        self.inv_freq = nn.Buffer(inv_freq, persistent=False)
-        self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
-
-    @staticmethod
-    def compute_default_rope_parameters(config: YuE2Config, **kwargs) -> tuple[torch.Tensor, float]:
-        """
-        Computes the inverse frequencies according to the original RoPE implementation
-        Args:
-            config ([`~transformers.PreTrainedConfig`]):
-                The model configuration.
-        Returns:
-            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
-            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
-        """
-        base = config.rope_parameters["rope_theta"]
-        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
-
-        attention_factor = 1.0  # Unused in this type of RoPE
-        # Compute the inverse frequencies
-        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq, attention_factor
-
-    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
-    def forward(self, x, position_ids):
-        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * self.attention_scaling
-        sin = emb.sin() * self.attention_scaling
-
-        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
 def rotate_half(x):
@@ -212,18 +151,19 @@ def eager_attention_forward(
 
 
 @use_kernelized_func(apply_rotary_pos_emb)
-class YuE2Attention(nn.Module):
-    """Multi-headed attention from 'Attention Is All You Need' paper"""
+class YuE2LatentAttention(nn.Module):
+    """The attention of the acoustic latents: they attend to each other in both directions."""
 
     def __init__(self, config: PreTrainedConfig, layer_idx: int):
         super().__init__()
+        self.layer_type = config.layer_types[layer_idx] if hasattr(config, "layer_types") else None
         self.config = config
         self.layer_idx = layer_idx
         self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
-        self.is_causal = True
+        self.is_causal = False
 
         self.q_proj = nn.Linear(
             config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
@@ -239,6 +179,7 @@ class YuE2Attention(nn.Module):
         )
         self.q_norm = YuE2RMSNorm(self.head_dim, eps=config.rms_norm_eps)  # unlike olmo, only on the head dim!
         self.k_norm = YuE2RMSNorm(self.head_dim, eps=config.rms_norm_eps)  # thus post q_norm does not need reshape
+        self.sliding_window = config.sliding_window if self.layer_type == "sliding_attention" else None
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -274,6 +215,7 @@ class YuE2Attention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            sliding_window=self.sliding_window,  # diff with Llama
             **kwargs,
         )
 
@@ -282,27 +224,33 @@ class YuE2Attention(nn.Module):
         return attn_output, attn_weights
 
 
-class YuE2DecoderLayer(GradientCheckpointingLayer):
-    """
-    A mixture-of-transformers layer: one set of weights (attention, MLP and norms) for the autoregressive tokens and
-    another, the `nar_*` modules, for the acoustic latents generated by flow matching. The latents attend to the tokens
-    before them, and to each other in both directions.
-    """
+class YuE2MLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.intermediate_size = config.intermediate_size
+        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
+        self.act_fn = ACT2FN[config.hidden_act]
+
+    def forward(self, x):
+        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        return down_proj
+
+
+class YuE2LatentDecoderLayer(GradientCheckpointingLayer):
+    """A decoder layer of the acoustic latents: their attention is bidirectional."""
 
     def __init__(self, config: PreTrainedConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
-
-        self.self_attn = YuE2Attention(config=config, layer_idx=layer_idx)
+        self.self_attn = YuE2LatentAttention(config=config, layer_idx=layer_idx)
 
         self.mlp = YuE2MLP(config)
         self.input_layernorm = YuE2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = YuE2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.nar_input_layernorm = YuE2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.nar_self_attn = YuE2Attention(config=config, layer_idx=layer_idx)
-        self.nar_self_attn.is_causal = False
-        self.nar_pre_mlp_layernorm = YuE2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.nar_mlp = YuE2MLP(config)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -313,19 +261,12 @@ class YuE2DecoderLayer(GradientCheckpointingLayer):
         cache: Cache | None = None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        is_latent: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        if is_latent:
-            input_layernorm, self_attn = self.nar_input_layernorm, self.nar_self_attn
-            post_attention_layernorm, mlp = self.nar_pre_mlp_layernorm, self.nar_mlp
-        else:
-            input_layernorm, self_attn = self.input_layernorm, self.self_attn
-            post_attention_layernorm, mlp = self.post_attention_layernorm, self.mlp
-
         residual = hidden_states
-        hidden_states = input_layernorm(hidden_states)
-        hidden_states, _ = self_attn(
+        hidden_states = self.input_layernorm(hidden_states)
+        # Self Attention
+        hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -336,9 +277,10 @@ class YuE2DecoderLayer(GradientCheckpointingLayer):
         )
         hidden_states = residual + hidden_states
 
+        # Fully Connected
         residual = hidden_states
-        hidden_states = post_attention_layernorm(hidden_states)
-        hidden_states = mlp(hidden_states)
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
         return hidden_states
 
@@ -363,13 +305,12 @@ class YuE2TimestepSinusoidalEmbedding(nn.Module):
 class YuE2TimestepEmbedding(nn.Module):
     """Sinusoidal embedding of the flow-matching time followed by a two-layer MLP."""
 
-    def __init__(self, config: YuE2Config):
+    def __init__(self, config: YuE2HeadConfig):
         super().__init__()
-        hidden_size = config.text_config.hidden_size
-        self.sinusoidal_embedding = YuE2TimestepSinusoidalEmbedding(config.head_config)
-        self.fc1 = nn.Linear(config.head_config.frequency_embedding_size, hidden_size)
-        self.act_fn = ACT2FN[config.text_config.hidden_act]
-        self.fc2 = nn.Linear(hidden_size, hidden_size)
+        self.sinusoidal_embedding = YuE2TimestepSinusoidalEmbedding(config)
+        self.fc1 = nn.Linear(config.frequency_embedding_size, config.hidden_size)
+        self.act_fn = ACT2FN[config.hidden_act]
+        self.fc2 = nn.Linear(config.hidden_size, config.hidden_size)
 
     def forward(self, timesteps: torch.Tensor) -> torch.Tensor:
         embedding = self.sinusoidal_embedding(timesteps.reshape(-1)).to(self.fc1.weight.dtype)
@@ -384,19 +325,18 @@ class YuE2LatentPositionEmbedding(nn.Module):
     them, so it is loaded rather than computed.
     """
 
-    def __init__(self, config: YuE2Config):
+    def __init__(self, config: YuE2HeadConfig):
         super().__init__()
         self.embedding = nn.Buffer(self.compute_default_embedding(config))
 
     @staticmethod
-    def compute_default_embedding(config: YuE2Config) -> torch.Tensor:
-        hidden_size = config.text_config.hidden_size
-        positions = torch.arange(config.head_config.max_latent_frames, dtype=torch.float32)[:, None]
+    def compute_default_embedding(config: YuE2HeadConfig) -> torch.Tensor:
+        positions = torch.arange(config.max_latent_frames, dtype=torch.float32)[:, None]
         div_term = torch.exp(
-            torch.arange(0, hidden_size, 2, dtype=torch.float32)
-            * (-math.log(config.head_config.max_period) / hidden_size)
+            torch.arange(0, config.hidden_size, 2, dtype=torch.float32)
+            * (-math.log(config.max_period) / config.hidden_size)
         )
-        embedding = torch.zeros(config.head_config.max_latent_frames, hidden_size)
+        embedding = torch.zeros(config.max_latent_frames, config.hidden_size)
         embedding[:, 0::2] = torch.sin(positions * div_term)
         embedding[:, 1::2] = torch.cos(positions * div_term)
         return embedding
@@ -410,17 +350,13 @@ class YuE2PreTrainedModel(PreTrainedModel):
     config: YuE2Config
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
-    _no_split_modules = ["YuE2DecoderLayer"]
+    _no_split_modules = ["YuE2LatentDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
 
     _can_compile_fullgraph = True
     _supports_attention_backend = True
-    _can_record_outputs = {
-        "hidden_states": YuE2DecoderLayer,
-        "attentions": YuE2Attention,
-    }
     input_modalities = ("text", "audio")
 
     @torch.no_grad()
@@ -429,7 +365,7 @@ class YuE2PreTrainedModel(PreTrainedModel):
         if isinstance(module, YuE2TimestepSinusoidalEmbedding):
             init.copy_(module.freq, module.compute_default_freq(self.config.head_config))
         elif isinstance(module, YuE2LatentPositionEmbedding):
-            init.copy_(module.embedding, module.compute_default_embedding(self.config))
+            init.copy_(module.embedding, module.compute_default_embedding(self.config.head_config))
 
 
 @auto_docstring(
@@ -441,42 +377,20 @@ class YuE2PreTrainedModel(PreTrainedModel):
 class YuE2Model(YuE2PreTrainedModel):
     def __init__(self, config: YuE2Config):
         super().__init__(config)
-        text_config = config.text_config
-        # the layers are not a PreTrainedModel of their own, so the text config gets the attention implementation here
-        text_config._attn_implementation = config._attn_implementation
-        # no padding index: the padding token is also the beginning of every prompt
-        self.embed_tokens = nn.Embedding(text_config.vocab_size, text_config.hidden_size)
-        self.layers = nn.ModuleList(
-            [YuE2DecoderLayer(text_config, layer_idx) for layer_idx in range(text_config.num_hidden_layers)]
+        self.language_model = AutoModel.from_config(config.text_config)
+        self.multi_modal_projector = nn.Linear(config.head_config.latent_dim, config.head_config.hidden_size)
+        self.latent_layers = nn.ModuleList(
+            [
+                YuE2LatentDecoderLayer(config.text_config, layer_idx)
+                for layer_idx in range(config.text_config.num_hidden_layers)
+            ]
         )
-        self.norm = YuE2RMSNorm(text_config.hidden_size, eps=text_config.rms_norm_eps)
-        self.rotary_emb = YuE2RotaryEmbedding(config=text_config)
-        self.latent_proj = nn.Linear(config.head_config.latent_dim, text_config.hidden_size)
-        self.timestep_embedding = YuE2TimestepEmbedding(config)
-        self.latent_position_embedding = YuE2LatentPositionEmbedding(config)
-        self.gradient_checkpointing = False
-
-        # Initialize weights and apply final processing
+        self.timestep_embedding = YuE2TimestepEmbedding(config.head_config)
+        self.latent_position_embedding = YuE2LatentPositionEmbedding(config.head_config)
         self.post_init()
-
-    def embed_audio_latents(self, audio_latents: torch.FloatTensor, timesteps: torch.Tensor) -> torch.FloatTensor:
-        """
-        Embeds noisy acoustic latents at flow-matching time `timesteps`. The latent positions open and close with a frame
-        of zeros (the original's latent start and end positions), so `num_frames` latents fill `num_frames + 2`
-        positions.
-        """
-        latents = nn.functional.pad(audio_latents, (0, 0, 1, 1)).to(self.latent_proj.weight.dtype)
-        hidden_states = self.latent_proj(latents)
-        # embedded at every position, as the original: one row per position in its MLP's matmuls, whose rounding in
-        # half precision depends on the number of rows
-        timesteps = timesteps[:, None].expand(-1, latents.shape[1])
-        hidden_states = hidden_states + self.timestep_embedding(timesteps)
-        position_ids = torch.arange(latents.shape[1], device=latents.device)
-        return hidden_states + self.latent_position_embedding(position_ids)[None].to(hidden_states.dtype)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     @merge_with_config_defaults
-    @capture_outputs
     @auto_docstring
     def forward(
         self,
@@ -492,56 +406,47 @@ class YuE2Model(YuE2PreTrainedModel):
     ) -> BaseModelOutputWithPast:
         r"""
         audio_latents (`torch.FloatTensor` of shape `(batch_size, num_frames, latent_dim)`, *optional*):
-            Noisy acoustic latents, in place of `input_ids`: the layers then run their `nar_*` weights, with the latents
+            Noisy acoustic latents, in place of `input_ids`: the `latent_layers` then run, with the latents
             attending to `cache` (the cache of the tokens that condition them) and to each other in both
             directions. Two positions of zeros frame the latents, so the outputs hold `num_frames + 2` positions.
         timesteps (`torch.Tensor` of shape `(batch_size,)`, *optional*):
             Flow-matching time of `audio_latents`, from 1 (noise) to 0 (data), after the shift of the time schedule.
         """
-        is_latent = audio_latents is not None
-        if is_latent:
+        if audio_latents is not None:
             if input_ids is not None or inputs_embeds is not None:
                 raise ValueError("Pass either `audio_latents` or the tokens (`input_ids` or `inputs_embeds`).")
             if timesteps is None:
                 raise ValueError("`audio_latents` need their flow-matching `timesteps`.")
             inputs_embeds = self.embed_audio_latents(audio_latents, timesteps)
-        elif (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
+        if position_ids is None and attention_mask is not None and attention_mask.ndim == 2:
+            # positions skip the left padding, as `generate` derives them
+            num_positions = (input_ids if input_ids is not None else inputs_embeds).shape[1]
+            position_ids = attention_mask.long().cumsum(-1)[:, -num_positions:] - 1
 
-        if use_cache and cache is None:
-            cache = DynamicCache(config=self.config.text_config)
-
-        if position_ids is None:
-            if attention_mask is not None and attention_mask.ndim == 2:
-                # positions skip the left padding, as `generate` derives them
-                position_ids = attention_mask.long().cumsum(-1)[:, -inputs_embeds.shape[1] :] - 1
-            else:
-                past_seen_tokens = cache.get_seq_length() if cache is not None else 0
-                position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
-                position_ids = position_ids.unsqueeze(0)
-
-        mask_kwargs = {
-            "config": self.config.text_config,
-            "inputs_embeds": inputs_embeds,
-            "attention_mask": attention_mask,
-            "cache": cache,
-        }
-        if is_latent:
-            # the latents see the whole cached prefix and each other
-            attention_mask = create_bidirectional_mask(**mask_kwargs)
-        elif not isinstance(attention_mask, dict):
-            attention_mask = create_causal_mask(**mask_kwargs, position_ids=position_ids)
-        else:
-            # it may already have been prepared by `generate`
-            attention_mask = attention_mask["full_attention"]
+        if audio_latents is None:
+            return self.language_model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
 
         hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        if position_ids is None:
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device) + past_seen_tokens
+            position_ids = position_ids.unsqueeze(0)
 
-        for decoder_layer in self.layers[: self.config.text_config.num_hidden_layers]:
+        # the latents see the whole cached prefix and each other
+        attention_mask = create_bidirectional_mask(
+            config=self.config.text_config, inputs_embeds=hidden_states, attention_mask=attention_mask, cache=cache
+        )
+        position_embeddings = self.language_model.rotary_emb(hidden_states, position_ids)
+        for decoder_layer in self.latent_layers:
             hidden_states = decoder_layer(
                 hidden_states,
                 attention_mask=attention_mask,
@@ -549,15 +454,26 @@ class YuE2Model(YuE2PreTrainedModel):
                 position_ids=position_ids,
                 cache=cache,
                 use_cache=use_cache,
-                is_latent=is_latent,
                 **kwargs,
             )
-
-        hidden_states = self.norm(hidden_states)
         return BaseModelOutputWithPast(
-            last_hidden_state=hidden_states,
-            cache=cache if use_cache else None,
+            last_hidden_state=self.language_model.norm(hidden_states), cache=cache if use_cache else None
         )
+
+    def embed_audio_latents(self, audio_latents: torch.FloatTensor, timesteps: torch.Tensor) -> torch.FloatTensor:
+        """
+        Embeds noisy acoustic latents at flow-matching time `timesteps`. The latent positions open and close with a frame
+        of zeros (the original's latent start and end positions), so `num_frames` latents fill `num_frames + 2`
+        positions.
+        """
+        latents = nn.functional.pad(audio_latents, (0, 0, 1, 1)).to(self.multi_modal_projector.weight.dtype)
+        hidden_states = self.multi_modal_projector(latents)
+        # embedded at every position, as the original: one row per position in its MLP's matmuls, whose rounding in
+        # half precision depends on the number of rows
+        timesteps = timesteps[:, None].expand(-1, latents.shape[1])
+        hidden_states = hidden_states + self.timestep_embedding(timesteps)
+        position_ids = torch.arange(latents.shape[1], device=latents.device)
+        return hidden_states + self.latent_position_embedding(position_ids)[None].to(hidden_states.dtype)
 
 
 @auto_docstring(
@@ -568,14 +484,19 @@ class YuE2Model(YuE2PreTrainedModel):
     """
 )
 class YuE2ForConditionalGeneration(YuE2PreTrainedModel, YuE2GenerationMixin):
+    _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
+    _fsdp_plan = {"lm_head": "keep_full_weight"}
 
     def __init__(self, config: YuE2Config):
         super().__init__(config)
         self.model = YuE2Model(config)
+        self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.velocity_head = nn.Linear(config.text_config.hidden_size, config.head_config.latent_dim)
+
+        # Initialize weights and apply final processing
         self.post_init()
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
