@@ -239,6 +239,42 @@ Generation options are passed to `generate` or saved in `generation_config.json`
 Residual-codebook sampling has separate `subtalker_dosample`, `subtalker_top_k`, `subtalker_top_p`, and
 `subtalker_temperature` settings.
 
+### Torch compile
+
+With a static cache, `generate` compiles the language model's decoding step with `torch.compile`. The first calls
+compile it, so run a few warmup calls before measuring.
+
+```python
+import torch
+from transformers import AutoModelForTextToWaveform, AutoProcessor, CompileConfig
+
+model_id = "shahvandit/qwen3-tts-customvoice-hf"
+processor = AutoProcessor.from_pretrained(model_id)
+model = AutoModelForTextToWaveform.from_pretrained(model_id, dtype=torch.bfloat16, device_map="auto")
+
+conversation = [{"role": "user", "content": "Compiled generation sounds the same, only faster."}]
+inputs = processor.apply_chat_template(
+    conversation,
+    tokenize=True,
+    return_dict=True,
+    add_generation_prompt=True,
+    processor_kwargs={"speaker": "Ryan", "language": "English"},
+).to(model.device)
+generate_kwargs = dict(
+    **inputs,
+    max_new_tokens=256,
+    cache_implementation="static",
+    compile_config=CompileConfig(mode="default", dynamic=False),
+)
+
+with torch.inference_mode():
+    for _ in range(3):  # warmup
+        model.generate(**generate_kwargs)
+    outputs = model.generate(**generate_kwargs)
+audio = processor.decode(outputs.audio_codes, outputs.audio_codes_mask)
+processor.save_audio(audio, "output_compiled.wav")
+```
+
 ## Qwen3TTSConfig
 
 [[autodoc]] Qwen3TTSConfig
