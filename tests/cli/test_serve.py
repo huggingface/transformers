@@ -21,6 +21,7 @@ import atexit
 import contextlib
 import json
 import multiprocessing
+import os
 import queue
 import socket
 import tempfile
@@ -214,6 +215,83 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
         self.assertEqual(len(result[0]["content"]), 2)
         self.assertEqual(result[0]["content"][0]["type"], "text")
         self.assertEqual(result[0]["content"][1], {"type": "image", "url": "https://example.com/img.png"})
+
+    @require_serve
+    def test_request_media_cannot_reach_local_addresses_or_files(self):
+        """A media URL is downloaded by the server, unless it points to a local address, and a path (here one that is
+        also valid base64) never reaches the processor as one."""
+        from fastapi import HTTPException
+
+        received = []
+
+        class Processor:
+            def apply_chat_template(self, messages, **kwargs):
+                received.extend(messages[0]["content"])
+
+        handler = object.__new__(BaseHandler)
+        handler.chat_template_kwargs = {}
+        handler.allowed_media_domains = ()
+        engine = SimpleNamespace(modality=Modality.MULTIMODAL, processor=Processor(), use_cb=False)
+
+        def render(media):
+            parts = [
+                {"type": "image_url", "image_url": {"url": media}},
+                {"type": "audio_url", "audio_url": {"url": media}},
+                {"type": "input_audio", "input_audio": {"data": media}},
+                {"type": "video_url", "video_url": {"url": media}},
+            ]
+            received.clear()
+            for part in parts:
+                handler.render_messages(engine, [{"role": "user", "content": [part]}], {})
+
+        with patch("safehttpx.get_sync", return_value=MagicMock(content=b"media")):
+            render("https://example.com/media.mp4")
+        image, audio_url, input_audio, video = received
+        self.assertEqual(image["url"], "data:image/;base64,bWVkaWE=")
+        self.assertEqual(audio_url["url"], "data:audio/;base64,bWVkaWE=")
+        self.assertEqual(input_audio["url"], "data:audio/;base64,bWVkaWE=")
+        self.assertTrue(video["path"].endswith(".mp4"))
+        self.assertFalse(os.path.exists(video["path"]))
+
+        with self.assertRaises(HTTPException):
+            render("http://127.0.0.1:8000/media")
+        self.assertEqual(received, [])
+
+        with self.assertRaises(HTTPException):
+            render("/usr/bin/env")
+        self.assertEqual(
+            [part["url"] for part in received],
+            ["data:image/;base64,/usr/bin/env", "data:audio/;base64,/usr/bin/env", "data:audio/;base64,/usr/bin/env"],
+        )
+
+    @require_serve
+    def test_allowed_media_domains_are_fetched_from_a_local_address(self):
+        """`--allowed-media-domains`: a URL on a local address is refused, unless its host is one of them."""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from fastapi import HTTPException
+
+        class Media(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"media")
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Media)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/media"
+
+        handler = object.__new__(BaseHandler)
+        handler.allowed_media_domains = ()
+        with self.assertRaises(HTTPException):
+            handler.fetch_safe_media(url)
+        handler.allowed_media_domains = ("127.0.0.1",)
+        self.assertEqual(handler.fetch_safe_media(url), b"media")
 
     def test_llm_multi_turn_conversation(self):
         """Multi-turn conversation with string content should pass through as-is."""
