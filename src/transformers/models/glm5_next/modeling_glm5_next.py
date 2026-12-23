@@ -38,6 +38,7 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
+from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
@@ -373,7 +374,7 @@ class Glm5NextTextRMSNormGated(nn.Module):
         self.variance_epsilon = eps
         self.activation = "sigmoid"
 
-    def forward(self, hidden_states, gate=None) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
 
         # Strict FP32 norm (do not downcast on the weights)
@@ -818,9 +819,6 @@ class Glm5NextTextLinearAttention(nn.Module):
             all_outputs.append(chunked_attn_out)
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_attn_out, last_recurrent_state = recurrent_kimi_delta_attention(
@@ -871,11 +869,122 @@ def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool =
     return indices.masked_fill(top_scores == float("-inf"), -1)
 
 
+def select_compression_indices(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int,
+    include_tail: bool = True,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Select causal groups, excluding incomplete groups from the top-k selection.
+    The budget counts tokens and selected groups are expanded into physical KV indices.
+
+    With `include_tail=True`, up to `group_size-1` additional tokens are selected outside
+    the token budget.
+
+    Example with group_size=2, budget=2 and include_tail=True:
+        Tokens:                     [PAD, A, B, PAD, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
+        Complete groups:            [AB, CD]
+        Selected group:             1 [CD]
+        Valid-token ranks in mask:  [2, 3]
+        Physical indices:           [4, 5]
+        Tail indices:               [6]
+        Final selection:            [4, 5, 6]
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+    """
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump in the counts marks a new packed sequence
+    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    first_group = sequence_starts // group_size
+
+    # Only complete groups are visible
+    complete_groups = query_counts // group_size
+
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    invalid = (candidates < first_group) | (candidates >= complete_groups)
+    scores = scores.masked_fill(invalid, float("-inf"))
+
+    group_budget = budget // group_size
+    groups = select_topk_indices(scores, group_budget)
+
+    # Expand groups into valid-token ranks, preserving -1 for invalid selections
+    offsets = torch.arange(group_size, device=scores.device)
+    indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
+
+    if indices.shape[-1] < budget:
+        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+
+    # Optionally append the unfinished group outside the budget
+    if include_tail:
+        tail = complete_groups * group_size + offsets[:-1]
+        indices = torch.cat((indices, tail.masked_fill(tail >= query_counts, -1)), dim=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
+class Glm5NextTextIndexerSelector(nn.Module):
+    """
+    Scores the compressed indexer keys against each query and selects the top-k groups, expanded into tokens.
+
+    The scoring logic computes:
+        index_score[b,s,g] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,g,:])))
+    """
+
+    def __init__(self, config):
+        super().__init__()
+        self.n_heads: int = config.index_n_heads
+        self.index_topk: int = config.index_topk
+        self.softmax_scale = config.index_head_dim**-0.5
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False)
+        self.index_kpool = config.index_kpool
+        self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Score groups of tokens: [B, Sq, H, D] @ [B, 1, D, Sk] → [B, Sq, H, Sk]
+        scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
+        scores = F.relu(scores * self.softmax_scale)
+
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        return select_compression_indices(
+            scores,
+            attention_mask,
+            self.index_topk,
+            group_size=self.index_kpool,
+            # The tail is not scored but directly taken if true or just dropped if false
+            include_tail=self.index_kpool_always_select_tail,
+            **kwargs,
+        )
+
+
 def prepare_compression_groups(
     states: torch.Tensor,
     attention_mask: torch.Tensor,
     group_size: int,
     tail: torch.Tensor | None = None,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Combine retained history with incoming valid tokens. The attention mask contains
@@ -937,71 +1046,6 @@ def prepare_compression_groups(
     return groups[:, :-1], tail
 
 
-def select_compression_indices(
-    scores: torch.Tensor,
-    attention_mask: torch.Tensor,
-    budget: int,
-    group_size: int,
-    include_tail: bool = True,
-) -> torch.Tensor:
-    """
-    Select causal groups, excluding incomplete groups from the top-k selection.
-    The budget counts tokens and selected groups are expanded into physical KV indices.
-
-    With `include_tail=True`, up to `group_size-1` additional tokens are selected outside
-    the token budget.
-
-    Example with group_size=2, budget=2 and include_tail=True:
-        Tokens:                     [PAD, A, B, PAD, C, D, E]
-        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
-        Complete groups:            [AB, CD]
-        Selected group:             1 [CD]
-        Valid-token ranks in mask:  [2, 3]
-        Physical indices:           [4, 5]
-        Tail indices:               [6]
-        Final selection:            [4, 5, 6]
-
-    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
-    """
-    attention_mask = torch.atleast_2d(attention_mask)
-    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
-    increments = counts.diff(dim=1)
-    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
-
-    # A jump in the counts marks a new packed sequence
-    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
-    first_group = sequence_starts // group_size
-
-    # Only complete groups are visible
-    complete_groups = query_counts // group_size
-
-    candidates = torch.arange(scores.shape[-1], device=scores.device)
-    invalid = (candidates < first_group) | (candidates >= complete_groups)
-    scores = scores.masked_fill(invalid, float("-inf"))
-
-    group_budget = budget // group_size
-    groups = select_topk_indices(scores, group_budget)
-
-    # Expand groups into valid-token ranks, preserving -1 for invalid selections
-    offsets = torch.arange(group_size, device=scores.device)
-    indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
-
-    if indices.shape[-1] < budget:
-        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
-
-    # Optionally append the unfinished group outside the budget
-    if include_tail:
-        tail = complete_groups * group_size + offsets[:-1]
-        indices = torch.cat((indices, tail.masked_fill(tail >= query_counts, -1)), dim=-1)
-
-    # Convert ranks into KV indices
-    return (
-        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
-        - 1  # boundary
-        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
-    )
-
-
 class Glm5NextTextIndexer(nn.Module):
     """GLM DSA indexer with learned key-pool compression."""
 
@@ -1020,11 +1064,9 @@ class Glm5NextTextIndexer(nn.Module):
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
-        self.weights_proj = nn.Linear(self.hidden_size, self.n_heads, bias=False)
-        self.softmax_scale = self.head_dim**-0.5
+        self.selector = Glm5NextTextIndexerSelector(config)
 
         self.index_kpool = config.index_kpool
-        self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
         self.index_kpool_compress_ape = nn.Parameter(torch.zeros(self.index_kpool, self.head_dim))
         self.index_kpool_compress_gate = nn.Parameter(torch.zeros(self.head_dim, self.hidden_size))
 
@@ -1073,7 +1115,7 @@ class Glm5NextTextIndexer(nn.Module):
         states = torch.cat((k, gates), dim=-1)
 
         # Get pools and tails (of keys and gates) of size index_kpool
-        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail, **kwargs)
 
         # Compress groups by weighted average
         keys, gates = groups.split(self.head_dim, dim=-1)
@@ -1085,22 +1127,7 @@ class Glm5NextTextIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_len, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
-        weights = weights * self.n_heads**-0.5
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
-
-        return select_compression_indices(
-            scores,
-            attention_mask,
-            self.index_topk,
-            group_size=group_size,
-            # The tail is not scored but directly taken if true or just dropped if false
-            include_tail=self.index_kpool_always_select_tail,
-        )
+        return self.selector(q, k, hidden_states, attention_mask, **kwargs)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -1166,6 +1193,7 @@ class Glm5NextTextAttention(nn.Module):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = False  # DSA attention always expands the latents for now
         self.q_a_proj = nn.Linear(self.hidden_size, self.q_lora_rank, bias=config.attention_bias)
         self.q_a_layernorm = Glm5NextTextRMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
         self.q_b_proj = nn.Linear(self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False)
@@ -1195,7 +1223,8 @@ class Glm5NextTextAttention(nn.Module):
             not self.skip_topk and config.indexer_types[min(layer_idx + 1, len(config.indexer_types) - 1)] == "shared"
         )
 
-    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    @conditional_kv_expansion
+    def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         """Expands the compressed latents into key and value states. Args:
             - kv_nope: key + value without positional encoding, shape [batch_size, 1, seqlen, self.kv_lora_rank]
             - k_rot: shared key with positional encoding, shape [batch_size, 1, seqlen, self.qk_rope_head_dim]
@@ -1239,7 +1268,7 @@ class Glm5NextTextAttention(nn.Module):
         if cache is not None:
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         if self.indexer is not None:
             topk_indices = self.indexer(
@@ -1943,17 +1972,18 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
         equal to the length of multimodal features. If the lengths are different, an error is raised.
         """
+        device = inputs_embeds.device if inputs_embeds is not None else input_ids.device
         if input_ids is None:
             special_mm_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.image_token_id, dtype=torch.long, device=device)
             )
             special_mm_mask = special_mm_mask.all(-1)
             video_start_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_start_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.video_start_token_id, dtype=torch.long, device=device)
             )
             video_start_mask = video_start_mask.all(-1)
             video_end_mask = inputs_embeds == self.get_input_embeddings()(
-                torch.full((), self.config.video_end_token_id, dtype=torch.long, device=inputs_embeds.device)
+                torch.full((), self.config.video_end_token_id, dtype=torch.long, device=device)
             )
             video_end_mask = video_end_mask.all(-1)
             in_video_span = video_start_mask.cumsum(-1) > video_end_mask.cumsum(-1)
@@ -1968,7 +1998,7 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         special_video_mask = special_mm_mask & in_video_span
 
         n_image_tokens = special_image_mask.sum()
-        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_image_mask = special_image_mask.unsqueeze(-1).to(device)
         if image_features is not None:
             torch_compilable_check(
                 n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
@@ -1976,7 +2006,7 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
             )
 
         n_video_tokens = special_video_mask.sum()
-        special_video_mask = special_video_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_video_mask = special_video_mask.unsqueeze(-1).to(device)
         if video_features is not None:
             torch_compilable_check(
                 n_video_tokens * inputs_embeds.shape[-1] == video_features.numel(),
@@ -2195,7 +2225,6 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
         pixel_values_videos: torch.Tensor | None = None,
         image_grid_thw: torch.LongTensor | None = None,
         video_grid_thw: torch.LongTensor | None = None,
-        output_router_logits: bool | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
@@ -2232,11 +2261,6 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
         >>> generated_ids = model.generate(**inputs, max_new_tokens=64)
         ```
         """
-
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
-        )
-
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -2248,7 +2272,6 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             mm_encoder_outputs=mm_encoder_outputs,
             **kwargs,
         )
@@ -2264,7 +2287,7 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             )
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,
@@ -2297,12 +2320,13 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
         def repeat_tensor_or_list(inputs: list | torch.Tensor, repeat_times: int):
             # Tensor of size [bs, seqlen, dim] where `bs` is number of images in this text sample
             # Each text can have 1+ images associated with it
-            # Inteleaving on first dim does the same thing as `input_ids.repeat_interlave` in leading batch dim!
+            # Each expanded text sample needs the whole image group: [A, B] -> [A, B, A, B].
+            # Interleaving individual images would give [A, A, B, B] and break the placeholder order.
             if isinstance(inputs, torch.Tensor):
-                return inputs.repeat_interleave(repeat_times, dim=0)
+                return inputs.repeat((repeat_times,) + (1,) * (inputs.ndim - 1))
             else:
                 # List of `bs` length where each entry is a tensor (seqlen, dim) is also repeat interleaved
-                return [beam_entry for entry in inputs for beam_entry in [entry] * repeat_times]
+                return list(inputs) * repeat_times
 
         for modality in ["image", "video"]:
             modalily_outputs = mm_encoder_output.get(modality)
@@ -2310,14 +2334,13 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
                 continue
 
             # 1. compute cumulative number of placehlder tokens per sample and per each encoded mm-data
-            token_id_key = f"{modality}_token_id"
-            if (input_ids is None or input_ids.numel() == 0) and inputs_embeds is not None:
-                special_image_mask = inputs_embeds == self.get_input_embeddings()(
-                    torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
-                )
-                num_image_tokens_in_text = special_image_mask.all(-1).sum(-1)
-            else:
-                num_image_tokens_in_text = (input_ids == getattr(self.config, token_id_key)).sum(-1)
+            if input_ids is not None and input_ids.numel() == 0:
+                input_ids = None
+            special_image_mask, special_video_mask = self.model.get_placeholder_mask(input_ids, inputs_embeds)
+            num_image_tokens_in_text = (
+                (special_image_mask if modality == "image" else special_video_mask).squeeze(-1).sum(-1)
+            )
+
             num_image_tokens_in_vision = [len(out) for out in modalily_outputs.pooler_output]
             num_image_tokens_in_text = list(accumulate(num_image_tokens_in_text))
             num_image_tokens_in_vision = list(accumulate(num_image_tokens_in_vision))

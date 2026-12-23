@@ -45,15 +45,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_librosa_available():
@@ -248,7 +246,7 @@ class Qwen2_5OmniThinkerForConditionalGenerationTester(ModelTesterConfigMixin):
 
 @require_torch
 class Qwen2_5OmniThinkerForConditionalGenerationModelTest(
-    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase
+    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, UnittestCompatMixin
 ):
     """
     Model tester for `Qwen2_5OmniThinkerForConditionalGeneration`.
@@ -968,6 +966,7 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
                     0.026579, 0.038340, 0.024467, -0.029059, 0.022177,
                     -0.024900, -0.020867, 0.000075, 0.005977, -0.004936,
                 ]),
+                ("tpu", None): torch.tensor([0.000079, 0.000007, 0.000007, 0.000009, 0.000009, 0.000009, 0.000009, 0.000009, 0.000008, 0.000007, 0.000212, 0.018790, 0.001398, 0.001358, -0.002449, 0.002275, -0.000332, -0.000340, -0.000240, -0.016284, 0.052364, 0.010209, 0.013958, -0.002384, -0.027108, -0.014367, -0.004363, -0.002195, 0.001068, 0.057613, 0.007047, 0.002064, 0.022291, 0.004377, -0.049748, 0.032778, 0.017848, 0.067838, 0.013756, 0.050506, -0.063753, -0.038897, 0.021005, -0.043925, -0.020362, -0.027115, 0.044673, -0.007522, 0.005693, 0.027139]),
             }
         )  # fmt: skip
         expected_signature = expected_signatures.get_expectation()
@@ -979,6 +978,7 @@ class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
                 ("cuda", 8): (0.027017, 0.027016),
                 ("cuda", 9): (0.027019, 0.027018),
                 ("xpu", 5): (0.027021, 0.027020),
+                ("tpu", None): (0.029475, 0.029474),
             }
         )  # fmt: skip
         expected_std, expected_rms = expected_stats.get_expectation()

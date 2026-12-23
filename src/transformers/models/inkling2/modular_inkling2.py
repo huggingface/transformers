@@ -22,13 +22,13 @@ from huggingface_hub.dataclasses import strict
 from torchvision.transforms.v2 import functional as tvF
 
 from ... import initialization as init
-from ...activations import ACT2FN
+from ...activations import ACT2CLS, ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_backends import TorchvisionBackend
 from ...image_processing_utils import BatchFeature
 from ...image_utils import ChannelDimension, ImageInput, ImageType, SizeDict, get_image_type
-from ...integrations import use_experts_implementation, use_kernelized_func
+from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import (
     create_causal_mask,
@@ -39,7 +39,7 @@ from ...masking_utils import (
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
-from ...processing_utils import ImagesKwargs, ProcessorMixin, Unpack
+from ...processing_utils import ImagesKwargs, MultiModalData, ProcessorMixin, Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
@@ -62,12 +62,14 @@ from ..inkling.modeling_inkling import (
 )
 from ..llama.modeling_llama import repeat_kv
 from ..llava.modeling_llava import LlavaMultiModalProjector
-from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mamba.modeling_mamba import (
+    apply_mask_to_padding_states,
+    causal_conv1d_fn,
+    causal_conv1d_forward,
+    causal_conv1d_update,
+)
 from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ..qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
-from ..qwen3_next.modeling_qwen3_next import (
-    apply_mask_to_padding_states,
-)
 from ..sam3.modeling_sam3 import Sam3ViTRotaryEmbedding
 from ..step3p7.configuration_step3p7 import Step3p7VisionConfig
 from ..step3p7.modeling_step3p7 import Step3p7VisionEncoderLayer
@@ -262,13 +264,17 @@ class Inkling2RMSNorm(Olmo2RMSNorm):
 
 
 class Inkling2UnweightedRMSNorm(DeepseekV4UnweightedRMSNorm):
+    """Weightless RMSNorm that computes in fp32 and casts back to the input dtype once, at the end."""
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.float()
-        hidden_states = hidden_states * torch.rsqrt(
-            hidden_states.square().mean(-1, keepdim=True) + self.variance_epsilon
-        )
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
         return hidden_states.to(input_dtype)
+
+    def extra_repr(self):
+        return f"eps={self.variance_epsilon}"
 
 
 class Inkling2L2Clip(nn.Module):
@@ -334,7 +340,10 @@ class Inkling2LogScaledL2Clip(nn.Module):
         return self.log_scale(hidden_states, position_ids)
 
 
-def get_relative_distance(inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool) -> torch.Tensor:
+@use_kernel_forward_from_hub("inkling2_relative_distance")
+def get_relative_distance(
+    inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool, **kwargs: Unpack[TransformersKwargs]
+) -> torch.Tensor:
     """
     Distance from each query position to each key position, of shape `(query_length, key_length)`, for the full or
     sliding attention layers. The sizes and offsets come from the same cache layer as for the attention masks.
@@ -432,6 +441,69 @@ class Inkling2ShortConvolution(InklingShortConvolution):
         return hidden_states.to(dtype=input_dtype)
 
 
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_update")
+def dynamic_causal_conv1d_update(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    **kwargs,
+) -> torch.Tensor:
+    batch_size, channels = hidden_states.shape[:2]
+    num_heads, kernel_size = dynamic_weights.shape[-2:]
+    weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
+
+    # The last `kernel_size` inputs end with the token, window[..., lag] is the token `lag` steps back
+    window = F.pad(hidden_states, (kernel_size - 1, 0))[..., -kernel_size:].flip(-1).float()
+    window = window.view(batch_size, 1, num_heads, -1, kernel_size)
+
+    return (window * weights).sum(-1).view(batch_size, 1, channels)
+
+
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_fn")
+def dynamic_causal_conv1d_fn(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    **kwargs,
+) -> torch.Tensor:
+    batch_size, channels = hidden_states.shape[:2]
+    seq_len, num_heads, kernel_size = dynamic_weights.shape[1:]
+    weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
+
+    # `hidden_states` may start with a conv state, windows[..., lag] is the token `lag` steps back
+    context = F.pad(hidden_states, (kernel_size - 1, 0))[..., -(seq_len + kernel_size - 1) :]
+    windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
+    windows = windows.reshape(*weights.shape)
+
+    return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
+
+
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_forward")
+def dynamic_causal_conv1d_forward(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    state_idx: int = 0,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    seq_len = hidden_states.shape[1]
+    kernel_size = dynamic_weights.shape[-1]
+    has_previous_state = cache is not None and cache.get_conv_state(layer_idx, state_idx=state_idx) is not None
+
+    context = hidden_states.transpose(1, 2)
+    if cache is not None:
+        context = cache.update_conv_state(context, layer_idx, state_idx=state_idx, conv_kernel_size=kernel_size)
+
+    # Single-token cached decode
+    if has_previous_state and seq_len == 1:
+        return dynamic_causal_conv1d_update(context, static_weight, dynamic_weights, **kwargs)
+
+    return dynamic_causal_conv1d_fn(context, static_weight, dynamic_weights, **kwargs)
+
+
+@use_kernelized_func([dynamic_causal_conv1d_update, dynamic_causal_conv1d_forward, dynamic_causal_conv1d_fn])
 class Inkling2DynamicShortConvolution(nn.Module):
     """
     Short causal convolution whose taps are the sum of static per-channel weights and per-token weights projected from
@@ -466,30 +538,20 @@ class Inkling2DynamicShortConvolution(nn.Module):
         """
         input_dtype = hidden_states.dtype
         batch_size, seq_len, hidden_size = hidden_states.shape
-        dynamic_weights = self.weight_proj(dynamic_input).float()
-        dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, self.conv_kernel_size)
-        weights = self.static_weight.float().T.view(self.num_heads, -1, self.conv_kernel_size) + dynamic_weights
+        dynamic_weights = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, -1)
 
         hidden_states = hidden_states.float()
         residual = hidden_states
-        context = apply_mask_to_padding_states(hidden_states, conv_mask).transpose(1, 2)
-        if cache is not None:
-            context = cache.update_conv_state(
-                context,
-                self.layer_idx + cache_offset,
-                state_idx=self.conv_idx,
-                conv_kernel_size=self.conv_kernel_size,
-            )
-        context = F.pad(context, (self.conv_kernel_size - 1, 0))[..., -(seq_len + self.conv_kernel_size - 1) :]
-        # windows[..., lag] is the token `lag` steps back
-        windows = context.unfold(-1, self.conv_kernel_size, 1).flip(-1).transpose(1, 2)
-        windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, self.conv_kernel_size)
-        if (seq_idx := kwargs.get("seq_idx")) is not None:
-            seq_idx = seq_idx.to(windows.device)
-            context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, self.conv_kernel_size - 1), seq_idx], dim=1)
-            window_seq_idx = context_seq_idx.unfold(-1, self.conv_kernel_size, 1).flip(-1)
-            windows = windows * (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
-        hidden_states = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
+        hidden_states = apply_mask_to_padding_states(hidden_states, conv_mask)
+        hidden_states = dynamic_causal_conv1d_forward(
+            hidden_states,
+            self.static_weight,
+            dynamic_weights,
+            cache,
+            self.layer_idx + cache_offset,
+            state_idx=self.conv_idx,
+            **kwargs,
+        )
         hidden_states = (hidden_states + residual) / math.sqrt(2 * self.conv_kernel_size + 1)
         return hidden_states.to(input_dtype)
 
@@ -790,38 +852,17 @@ class Inkling2FullAttention(InklingAttention):
         return attn_output, attn_weights
 
 
-class Inkling2Softcap(nn.Module):
-    def __init__(self, softcap: float):
-        super().__init__()
-        self.softcap = softcap
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(hidden_states / self.softcap) * self.softcap
-
-
-class Inkling2SoftcappedSwiGLU(nn.Module):
-    """SwiGLU where the sigmoid sees the raw gate and the softcaps only bound the linear gate factor and `up`."""
-
-    def __init__(self, config: Inkling2TextConfig):
-        super().__init__()
-        self.gate_softcap = Inkling2Softcap(config.mlp_gate_softcap)
-        self.up_softcap = Inkling2Softcap(config.mlp_up_softcap)
-
-    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        input_dtype = gate.dtype
-        gate, up = gate.float(), up.float()
-        return (self.gate_softcap(gate) * torch.sigmoid(gate) * self.up_softcap(up)).to(input_dtype)
-
-
 @use_experts_implementation
 class Inkling2Experts(InklingExperts):
     def __init__(self, config: Inkling2TextConfig):
         super().__init__(config)
-        self.act_fn = Inkling2SoftcappedSwiGLU(config)
+        self.act_fn = ACT2CLS["situ"](beta=config.mlp_gate_softcap)
+        self.up_softcap = ACT2CLS["softcap"](beta=config.mlp_up_softcap)
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
-        gate, up = gate_up.chunk(2, dim=-1)
-        return self.act_fn(gate, up)
+        # SiTU-GLU in FP32
+        gate, up = gate_up.float().chunk(2, dim=-1)
+        return (self.act_fn(gate) * self.up_softcap(up)).to(gate_up.dtype)
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
@@ -1092,7 +1133,7 @@ class Inkling2VisionEmbeddings(nn.Module):
     ) -> torch.Tensor:
         merge, patch = self.merge_size, self.patch_size
         patches = pixel_values.reshape(-1, merge, patch, merge, patch, pixel_values.shape[-1]).transpose(2, 3)
-        patch_embeddings = self.patch_embedding(patches.reshape(-1, self.patch_embedding.in_features))
+        patch_embeddings = self.patch_embedding(patches.reshape(-1, patch * patch * pixel_values.shape[-1]))
 
         interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
             patch_grid_thw,
@@ -1169,6 +1210,7 @@ class Inkling2PreTrainedModel(InklingPreTrainedModel):
 
 
 @auto_docstring
+@use_kernelized_func(get_relative_distance)
 class Inkling2TextModel(InklingTextModel):
     def __init__(self, config: Inkling2TextConfig):
         super().__init__(config)
@@ -1224,8 +1266,8 @@ class Inkling2TextModel(InklingTextModel):
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
         relative_distance_mapping = {
-            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
-            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
+            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False, **kwargs),
+            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True, **kwargs),
         }
 
         hidden_states = inputs_embeds
@@ -1257,7 +1299,7 @@ class Inkling2ForCausalLM(InklingForCausalLM):
     def __init__(self, config: Inkling2TextConfig):
         super().__init__(config)
         self.lm_head = nn.Linear(config.hidden_size, config.unpadded_vocab_size, bias=False)
-        self.logit_softcap = Inkling2Softcap(config.final_logit_softcapping)
+        self.logit_softcap = ACT2CLS["softcap"](beta=config.final_logit_softcapping)
 
     @can_return_tuple
     @auto_docstring
@@ -1381,7 +1423,7 @@ class Inkling2VisionModel(Inkling2PreTrainedModel):
         patch_index = torch.arange(num_patches) + torch.repeat_interleave(image_ids, patches_per_image)
         patch_index = patch_index.to(device, non_blocking=True)
 
-        pixel_values = pixel_values.to(self.embeddings.patch_embedding.weight.dtype)
+        pixel_values = pixel_values.to(self.dtype)
         hidden_states = self.embeddings(pixel_values, patch_grid_thw, patch_index, **kwargs)
         hidden_states = self.pre_layernorm(hidden_states)
 
@@ -1525,7 +1567,7 @@ class Inkling2ForConditionalGeneration(InklingForConditionalGeneration):
     def __init__(self, config: Inkling2Config):
         super().__init__(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.unpadded_vocab_size, bias=False)
-        self.logit_softcap = Inkling2Softcap(config.text_config.final_logit_softcapping)
+        self.logit_softcap = ACT2CLS["softcap"](beta=config.text_config.final_logit_softcapping)
 
     @auto_docstring
     def get_image_features(
@@ -1709,6 +1751,31 @@ class Inkling2Processor(ProcessorMixin):
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
         return self.image_token * int(image_inputs["image_grid_thw"][image_idx].prod())
+
+    def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+        """
+        Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
+
+        Args:
+            image_sizes (`list[list[int]]`, *optional*):
+                The input sizes formatted as (height, width) per each image.
+
+        Returns:
+            `MultiModalData`: A `MultiModalData` object holding number of tokens per each of the provided
+            input modalities, along with other useful data.
+        """
+        vision_data = {}
+        if image_sizes is not None:
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["images_kwargs"]
+            )
+            size = images_kwargs["size"]
+            # Images are padded to whole tiles of `size`, not resized: one tile, one patch row, one image token
+            num_image_tokens = [
+                math.ceil(height / size["height"]) * math.ceil(width / size["width"]) for height, width in image_sizes
+            ]
+            vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_tokens})
+        return MultiModalData(**vision_data)
 
 
 __all__ = [

@@ -32,9 +32,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -147,7 +149,7 @@ class MimiModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MimiModelTest(ModelTesterMixin, unittest.TestCase):
+class MimiModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = MimiModelTester
 
     all_model_classes = (MimiModel,) if is_torch_available() else ()

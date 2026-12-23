@@ -34,6 +34,7 @@ from transformers.utils import is_torchao_available
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...distributed_testing_utils import run_distributed
 from ...test_tensor_parallel_mixin import _test_tp_generation_quantized_impl
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -58,7 +59,7 @@ class Olmo3ModelTester(CausalLMModelTester):
 
 
 @require_torch
-class Olmo3ModelTest(CausalLMModelTest, unittest.TestCase):
+class Olmo3ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_tester_class = Olmo3ModelTester
 
     # Need to use `0.8` instead of `0.9` for `test_cpu_offload`
@@ -124,6 +125,7 @@ class Olmo3InternalIntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", 8): [[2.0097, -2.5104, 0.6044, 1.4389, -0.4990, -0.9521, -2.7803, -1.0300]],
+                ("tpu", None): [[2.0156, -2.4998, 0.6017, 1.4210, -0.4990, -0.9775, -2.7589, -1.0357]],
             }
         )
         EXPECTED_MEAN = torch.tensor(expectations.get_expectation(), device=torch_device)
@@ -132,6 +134,7 @@ class Olmo3InternalIntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", 8): [8.5625, 5.8125, 4.5, 2.75, 3.15625, 4.875, 5.78125, 3.484375, 2.484375, 2.15625, 4.03125, 5.5, 3.5625, 5.15625, 2.84375, 8.8125, 9.4375, 9.0625, 8.5, 8.1875, 7.875, 7.53125, 7.3125, 7.3125, 7.0, 2.625, 4.0625, 3.234375, 7.6875, 4.625],
+                ("tpu", None): [8.5625, 5.8125, 4.5, 2.75, 3.15625, 4.875, 5.78125, 3.484375, 2.484375, 2.15625, 4.03125, 5.5, 3.5625, 5.15625, 2.84375, 8.8125, 9.4375, 9.0625, 8.5, 8.1875, 7.875, 7.53125, 7.3125, 7.3125, 7.0, 2.625, 4.0625, 3.234375, 7.6875, 4.625],
             }
         )  # fmt: skip
         EXPECTED_SLICE = torch.tensor(expectations.get_expectation(), device=torch_device)
@@ -142,6 +145,7 @@ class Olmo3InternalIntegrationTest(unittest.TestCase):
             {
                 ("cuda", None): """Simply put, the theory of relativity states that 1) the laws of physics are the same for all observers, and 2) the speed of light is the same for all observers. The first part of the theory is called the principle of relativity, and the second part is called the principle of the constancy of the speed of light. The theory of rel""",
                 ("xpu", 5): """Simply put, the theory of relativity states that 1) the laws of physics are the same for all observers, and 2) the speed of light is the same for all observers. The first part of the theory is called the principle of relativity, and the second part is called the principle of the constancy of the speed of light. The theory of rel""",
+                ("tpu", None): """Simply put, the theory of relativity states that 1) the laws of physics are the same for all observers, and 2) the speed of light is the same for all observers. The first part of the theory is called the principle of relativity, and the second part is called the principle of the constancy of the speed of light. The theory of rel""",
             }
         )  # fmt: skip
         prompt = "Simply put, the theory of relativity states that "
@@ -237,6 +241,8 @@ class Olmo3IntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", None): 'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nWho would win in a fight - a dinosaur or a cow named Moo Moo?\nassistant\nThis is a fun and imaginative question! Let’s break it down:\n\n### 1. **A Dinosaur (General Case)**\nDinosaurs were a huge and diverse group, spanning from tiny feathered raptors to massive sauropods like *Brachiosaurus* or *Tyrannosaurus rex',
+                ("xpu", 5): 'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nWho would win in a fight - a dinosaur or a cow named Moo Moo?\nassistant\nThis is a fun and imaginative question! Let’s break it down:\n\n### 1. **A Dinosaur (General Case)**\nDinosaurs were a huge and diverse group, spanning from tiny feathered raptors to massive sauropods like *Brachiosaurus* or *Tyrannosaurus rex',
+                ("tpu", None): 'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nWho would win in a fight - a dinosaur or a cow named Moo Moo?\nassistant\nThis is a fun and imaginative question! Let’s break it down:\n\n### 1. **A Dinosaur (General Case)**\nDinosaurs were a huge and diverse group, spanning from tiny feathered raptors to massive sauropods like *Brachiosaurus* or *Tyrannosaurus rex',
             }
         )  # fmt: skip
 
@@ -253,6 +259,14 @@ class Olmo3IntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", None): [
+                    'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nWho would win in a fight - a dinosaur or a cow named Moo Moo?\nassistant\nThis is a fun and imaginative question! Let’s break it down:\n\n### 1. **A Dinosaur (General Case)**\nDinosaurs were a huge and diverse group, spanning from tiny feathered raptors to massive sauropods like *Brachiosaurus* or *Tyrannosaurus rex',
+                    'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nSimply put, the theory of relativity\nassistant\nSure! In simple terms, **the theory of relativity** is Einstein\u2019s explanation of how space, time, and gravity work. It has two main parts:\n\n1. **Special Relativity (1905):**  \n   This says that the laws of physics are the same for everyone moving at a constant speed (',
+                ],
+                ("xpu", 5): [
+                    'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nWho would win in a fight - a dinosaur or a cow named Moo Moo?\nassistant\nThis is a fun and imaginative question! Let’s break it down:\n\n### 1. **A Dinosaur (General Case)**\nDinosaurs were a huge and diverse group, spanning from tiny feathered raptors to massive sauropods like *Brachiosaurus* or *Tyrannosaurus rex',
+                    'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nSimply put, the theory of relativity\nassistant\nSure! In simple terms, **the theory of relativity** is Einstein\u2019s explanation of how space, time, and gravity work. It has two main parts:\n\n1. **Special Relativity (1905):**  \n   This says that the laws of physics are the same for everyone moving at constant speed (not',
+                ],
+                ("tpu", None): [
                     'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nWho would win in a fight - a dinosaur or a cow named Moo Moo?\nassistant\nThis is a fun and imaginative question! Let’s break it down:\n\n### 1. **A Dinosaur (General Case)**\nDinosaurs were a huge and diverse group, spanning from tiny feathered raptors to massive sauropods like *Brachiosaurus* or *Tyrannosaurus rex',
                     'system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions>\nuser\nSimply put, the theory of relativity\nassistant\nSure! In simple terms, **the theory of relativity** is Einstein\u2019s explanation of how space, time, and gravity work. It has two main parts:\n\n1. **Special Relativity (1905):**  \n   This says that the laws of physics are the same for everyone moving at a constant speed (',
                 ],
@@ -276,6 +290,8 @@ class Olmo3IntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 ("cuda", None): """It looks like you've pasted a very lengthy and repetitive list of "This is a nice place""",
+                ("xpu", 5): """It looks like you've pasted a very long list of "This is a nice place" statements""",
+                ("tpu", None): """It looks like you've pasted a very lengthy and repetitive list of "This is a nice place""",
             }
         )  # fmt: skip
 

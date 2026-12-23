@@ -37,7 +37,8 @@ from transformers.testing_utils import (
 )
 from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
 
-from ...test_modeling_common import floats_tensor
+from ..._helpers import floats_tensor
+from ...unittest_compat import UnittestCompatMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -141,7 +142,7 @@ class Glm5NextVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Glm5NextModelTest(VLMModelTest, unittest.TestCase):
+class Glm5NextModelTest(VLMModelTest, UnittestCompatMixin):
     model_tester_class = Glm5NextVisionText2TextModelTester
     test_all_params_have_gradient = False  # MoE
     model_split_percents = [0.5, 0.8, 0.9]

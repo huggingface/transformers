@@ -19,10 +19,12 @@ from transformers import FunnelConfig, FunnelTokenizer, is_torch_available
 from transformers.models.auto import get_values
 from transformers.testing_utils import require_sentencepiece, require_tokenizers, require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -341,7 +343,7 @@ class FunnelBaseModelTester(FunnelModelTester):
 
 
 @require_torch
-class FunnelModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class FunnelModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     model_tester_class = FunnelModelTester
 
     all_model_classes = (
@@ -419,7 +421,7 @@ class FunnelModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
 
 
 @require_torch
-class FunnelBaseModelTest(ModelTesterMixin, unittest.TestCase):
+class FunnelBaseModelTest(ModelTesterMixin, UnittestCompatMixin):
     model_tester_class = FunnelBaseModelTester
 
     all_model_classes = (
