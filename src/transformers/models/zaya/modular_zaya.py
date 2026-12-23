@@ -286,15 +286,19 @@ class ZayaQKNorm(nn.Module):
         self.temp = nn.Parameter(torch.zeros(config.num_key_value_heads))
 
     def forward(self, query_states: torch.Tensor, key_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        norm_eps = torch.finfo(query_states.dtype).eps
+        # The norm and rescaling run in fp32: in fp16 the norm can overflow to inf and zero out the states.
+        input_dtype = query_states.dtype
+        norm_eps = torch.finfo(input_dtype).eps
+        query_states = query_states.float()
+        key_states = key_states.float()
         query_states = query_states * (
             self.head_dim_scale / query_states.norm(p=2, dim=-1, keepdim=True).clamp_min(norm_eps)
         )
         key_states = key_states * (
             self.head_dim_scale / key_states.norm(p=2, dim=-1, keepdim=True).clamp_min(norm_eps)
         )
-        key_states = key_states * self.temp[None, None, :, None]
-        return query_states, key_states
+        key_states = key_states * self.temp.float()[None, None, :, None]
+        return query_states.to(input_dtype), key_states.to(input_dtype)
 
 
 class ZayaAttention(Phi3Attention):

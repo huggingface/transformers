@@ -31,7 +31,7 @@ if is_torch_available():
         LinearAttentionAndFullAttentionLayer,
         LinearAttentionAndSlidingWindowAttentionLayer,
     )
-    from transformers.models.zaya.modeling_zaya import ZayaCCAProjection
+    from transformers.models.zaya.modeling_zaya import ZayaCCAProjection, ZayaQKNorm
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...unittest_compat import UnittestCompatMixin
@@ -273,6 +273,26 @@ class ZayaModelTest(CausalLMModelTest, UnittestCompatMixin):
         self.assertFalse(cache.has_previous_state(0))
         self.assertEqual(cache.layers[0].conv_states[0].sum().item(), 0)
         self.assertEqual(cache.layers[0].recurrent_states[0].sum().item(), 0)
+
+
+@require_torch
+class ZayaQKNormTest(unittest.TestCase):
+    def test_fp16_norm_does_not_overflow(self):
+        config = ZayaConfig(
+            hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8, num_hidden_layers=1
+        )
+        qk_norm = ZayaQKNorm(config).half()
+        qk_norm.temp.data.fill_(1.0)
+        # L2 norm of each head is ~1.6e5 in fp32, which overflows fp16.
+        query = torch.full((1, 3, 4, 8), 6e4, dtype=torch.float16)
+        key = torch.full((1, 3, 2, 8), 6e4, dtype=torch.float16)
+        out_q, out_k = qk_norm(query, key)
+        self.assertEqual(out_q.dtype, torch.float16)
+        self.assertEqual(out_k.dtype, torch.float16)
+        ref_q, ref_k = qk_norm.float()(query.float(), key.float())
+        torch.testing.assert_close(out_q.float(), ref_q, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(out_k.float(), ref_k, atol=1e-2, rtol=1e-2)
+        self.assertTrue((out_k != 0).all())
 
 
 @require_torch
