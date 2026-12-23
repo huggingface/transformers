@@ -703,13 +703,12 @@ class TrainingArguments:
                 - min_num_params (`int`, *optional*, defaults to `0`):
                     Minimum number of parameters per module for size-based auto-wrapping (used with
                     `auto_wrap_policy="SIZE_BASED_WRAP"`).
-                - ignored_modules (`str` or `Iterable[torch.nn.Module]`, *optional*):
-                    Regex string or iterable of `torch.nn.Module` objects to ignore during sharding
-                    (leaves them unsharded). The regex must match the full module name as listed by
-                    `model.named_modules()`: `"lm_head"` or `".*head"` match `lm_head`, `"head"` matches
-                    nothing. Prefer the regex string, in particular when configuring via JSON or CLI. Freeze
-                    the ignored modules (`requires_grad_(False)`): with FSDP2 the optimizer step fails when
-                    trainable parameters mix sharded and unsharded tensors.
+                - ignored_modules (`str`, *optional*):
+                    Regex selecting the modules to ignore during sharding (leaves them unsharded). It must
+                    match the full module name as listed by `model.named_modules()`: `"lm_head"` or
+                    `".*head"` match `lm_head`, `"head"` matches nothing. Freeze the ignored modules
+                    (`requires_grad_(False)`): with FSDP2 the optimizer step fails when trainable parameters
+                    mix sharded and unsharded tensors.
                 - xla (`bool`, *optional*, defaults to `False`):
                     Whether to use PyTorch/XLA Fully Sharded Data Parallel Training. Experimental.
                 - xla_fsdp_settings (`dict`, *optional*):
