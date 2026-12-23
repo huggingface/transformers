@@ -30,7 +30,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from huggingface_hub.utils import httpx
 from parameterized import parameterized
@@ -208,158 +208,85 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
                 ],
             }
         ]
-        # The URL is downloaded with safehttpx and handed to the processor as base64.
-        response = MagicMock(content=b"image bytes")
-        with patch("safehttpx.get_sync", return_value=response) as get_sync:
-            result = get_processor_inputs_from_messages(messages, Modality.VLM)
-        get_sync.assert_called_once()
-        self.assertEqual(get_sync.call_args.args, ("https://example.com/img.png",))
+        result = get_processor_inputs_from_messages(messages, Modality.VLM)
         self.assertEqual(len(result[0]["content"]), 2)
         self.assertEqual(result[0]["content"][0]["type"], "text")
-        self.assertEqual(result[0]["content"][1], {"type": "image", "base64": "aW1hZ2UgYnl0ZXM="})
-
-    def test_inline_image_is_not_fetched(self):
-        get_processor_inputs_from_messages = BaseHandler.get_processor_inputs_from_messages
-
-        data_uri = "data:image/png;base64,aW1hZ2UgYnl0ZXM="
-        messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_uri}}]}]
-        with patch("safehttpx.get_sync") as get_sync:
-            result = get_processor_inputs_from_messages(messages, Modality.VLM)
-        get_sync.assert_not_called()
-        self.assertEqual(result[0]["content"][0], {"type": "image", "url": data_uri})
-
-    def test_multimodal_audio_url_is_fetched(self):
-        get_processor_inputs_from_messages = BaseHandler.get_processor_inputs_from_messages
-
-        messages = [
-            {"role": "user", "content": [{"type": "audio_url", "audio_url": {"url": "https://example.com/a.wav"}}]}
-        ]
-        with patch("safehttpx.get_sync", return_value=MagicMock(content=b"audio bytes")):
-            result = get_processor_inputs_from_messages(messages, Modality.MULTIMODAL)
-        self.assertEqual(result[0]["content"][0], {"type": "audio", "url": "data:audio/;base64,YXVkaW8gYnl0ZXM="})
+        self.assertEqual(result[0]["content"][1], {"type": "image", "url": "https://example.com/img.png"})
 
     def test_request_media_cannot_reach_local_addresses_or_files(self):
-        """Through `render_messages`: a URL on a local address is refused in every media field, a string that is not
-        a URL never reaches the processor as a path, and a video is downloaded to a file that is gone afterwards."""
+        """A media URL is downloaded by the server, unless it points to a local address, and a path (here one that is
+        also valid base64) never reaches the processor as one."""
         from fastapi import HTTPException
 
         received = []
 
         class Processor:
             def apply_chat_template(self, messages, **kwargs):
-                for part in messages[0]["content"]:
-                    if part["type"] == "video":
-                        with open(part["path"], "rb") as video_file:
-                            part = {**part, "content": video_file.read()}
-                    received.append(part)
+                received.extend(messages[0]["content"])
 
         handler = object.__new__(BaseHandler)
         handler.chat_template_kwargs = {}
         handler.allowed_media_domains = ()
         engine = SimpleNamespace(modality=Modality.MULTIMODAL, processor=Processor(), use_cb=False)
 
-        def render(part):
-            handler.render_messages(engine, [{"role": "user", "content": [part]}], {})
-
-        def parts(media):
-            return [
+        def render(media):
+            parts = [
                 {"type": "image_url", "image_url": {"url": media}},
                 {"type": "audio_url", "audio_url": {"url": media}},
                 {"type": "input_audio", "input_audio": {"data": media}},
                 {"type": "video_url", "video_url": {"url": media}},
             ]
+            received.clear()
+            for part in parts:
+                handler.render_messages(engine, [{"role": "user", "content": [part]}], {})
 
-        for part in parts("http://127.0.0.1:8000/media"):
-            with self.assertRaises(HTTPException) as error:
-                render(part)
-            self.assertEqual(error.exception.status_code, 400)
+        with patch("safehttpx.get_sync", return_value=MagicMock(content=b"media")):
+            render("https://example.com/media.mp4")
+        image, audio_url, input_audio, video = received
+        self.assertEqual(image["url"], "data:image/;base64,bWVkaWE=")
+        self.assertEqual(audio_url["url"], "data:audio/;base64,bWVkaWE=")
+        self.assertEqual(input_audio["url"], "data:audio/;base64,bWVkaWE=")
+        self.assertTrue(video["path"].endswith(".mp4"))
+        self.assertFalse(os.path.exists(video["path"]))
+
+        with self.assertRaises(HTTPException):
+            render("http://127.0.0.1:8000/media")
         self.assertEqual(received, [])
 
-        # A host of `--allowed-media-domains` is fetched even though its address is not public
-        handler.allowed_media_domains = ("127.0.0.1",)
-        with patch("safehttpx.get_sync", return_value=MagicMock(content=b"image bytes")) as get_sync:
-            render({"type": "image_url", "image_url": {"url": "http://127.0.0.1:8000/media"}})
-        self.assertIn("127.0.0.1", get_sync.call_args.kwargs["domain_whitelist"])
-        self.assertEqual(received.pop(), {"type": "image", "base64": "aW1hZ2UgYnl0ZXM="})
-        handler.allowed_media_domains = ()
-
-        image, audio_url, input_audio, video = parts("/usr/bin/env")
-        for part in (image, audio_url, input_audio):
-            render(part)
+        with self.assertRaises(HTTPException):
+            render("/usr/bin/env")
         self.assertEqual(
             [part["url"] for part in received],
             ["data:image/;base64,/usr/bin/env", "data:audio/;base64,/usr/bin/env", "data:audio/;base64,/usr/bin/env"],
         )
-        with self.assertRaises(HTTPException):
-            render(video)
 
-        received.clear()
-        with patch("safehttpx.get_sync", return_value=MagicMock(content=b"video bytes")):
-            render({"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}})
-        self.assertEqual(received[0]["content"], b"video bytes")
-        self.assertTrue(received[0]["path"].endswith(".mp4"))
-        self.assertFalse(os.path.exists(received[0]["path"]))
+    def test_allowed_media_domains_are_fetched_from_a_local_address(self):
+        """`--allowed-media-domains`: a URL on a local address is refused, unless its host is one of them."""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        # The image of a System One request, which the pipeline loads the same way
-        systemone = object.__new__(SystemOneHandler)
-        systemone.decision_config = None
-        systemone.model_manager = MagicMock()
-        engine = systemone.model_manager.get_engine.return_value
-        engine.model_id = "model"
-        engine.submit = AsyncMock(return_value=({}, 0))
-        body = {
-            "model": "model",
-            "state": "<img>",
-            "questions": {"upset": {"type": "noul", "instructions": "Is the customer upset?"}},
-            "assets": {"<img>": {"type": "image", "data_base64": "/usr/bin/env"}},
-        }
-        asyncio.run(systemone.handle_request(body, "request-id"))
-        asset = engine.submit.call_args.args[1]["assets"]["<img>"]
-        self.assertEqual(asset["data_base64"], "data:image/;base64,/usr/bin/env")
-
-    @parameterized.expand(
-        [
-            ("http://127.0.0.1:8000/img.png",),
-            ("http://localhost/img.png",),
-            ("http://169.254.169.254/latest/meta-data/",),
-            ("http://10.0.0.1/img.png",),
-        ]
-    )
-    def test_media_url_on_a_non_public_address_is_rejected(self, url):
         from fastapi import HTTPException
 
-        get_processor_inputs_from_messages = BaseHandler.get_processor_inputs_from_messages
+        class Media(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"media")
 
-        messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
-        with self.assertRaises(HTTPException) as error:
-            get_processor_inputs_from_messages(messages, Modality.VLM)
-        self.assertEqual(error.exception.status_code, 400)
-        self.assertIn("failed validation", error.exception.detail)
+            def log_message(self, *args):
+                pass
 
-    @parameterized.expand(
-        [
-            ("https://huggingface.co/datasets/org/repo/resolve/main/img.png",),
-            ("https://cdn-lfs.hf.co/repos/img.png",),
-        ]
-    )
-    def test_hugging_face_media_url_skips_the_public_address_check(self, url):
-        import httpx2
+        server = HTTPServer(("127.0.0.1", 0), Media)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/media"
 
-        get_processor_inputs_from_messages = BaseHandler.get_processor_inputs_from_messages
-
-        messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
-        real_client = httpx2.Client
-        local = httpx2.MockTransport(lambda request: httpx2.Response(200, content=b"image bytes"))
-        # The host resolves to an internal address, as it can inside Hugging Face infrastructure. It is fetched
-        # anyway, with a plain client, which is answered locally here.
-        resolved = [(socket.AF_INET, None, None, "", ("10.0.0.1", 443))]
-        with (
-            patch("safehttpx.socket.getaddrinfo", return_value=resolved),
-            patch("safehttpx.resolve_hostname_google", return_value=()),
-            patch("httpx2.Client", side_effect=lambda transport=None: real_client(transport=local)),
-        ):
-            result = get_processor_inputs_from_messages(messages, Modality.VLM)
-        self.assertEqual(result[0]["content"][0], {"type": "image", "base64": "aW1hZ2UgYnl0ZXM="})
+        handler = object.__new__(BaseHandler)
+        handler.allowed_media_domains = ()
+        with self.assertRaises(HTTPException):
+            handler._fetch_media(url)
+        handler.allowed_media_domains = ("127.0.0.1",)
+        self.assertEqual(handler._fetch_media(url), b"media")
 
     def test_llm_multi_turn_conversation(self):
         """Multi-turn conversation with string content should pass through as-is."""

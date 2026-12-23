@@ -122,8 +122,7 @@ class TranscriptionHandler:
     def _prepare_audio_inputs(file_bytes: bytes, audio_processor: "ProcessorMixin") -> dict:
         """Load audio bytes and convert to model inputs."""
         sampling_rate = audio_processor.feature_extractor.sampling_rate
-        # As a `data:` URI: `load_audio` opens a bare string as a local file when one exists at that path, and the
-        # base64 of an uploaded file can spell a path (`/usr/bin/env`).
+        # As a `data:` URI: `load_audio` opens bare base64 as a local file when it spells an existing path
         audio = "data:audio/;base64," + base64.b64encode(file_bytes).decode("ascii")
         audio_array = load_audio(audio, sampling_rate=sampling_rate)
         return dict(audio_processor(audio_array, sampling_rate=sampling_rate, return_tensors="pt"))
