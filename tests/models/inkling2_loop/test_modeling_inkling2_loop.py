@@ -144,6 +144,15 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, UnittestCompatMixin):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
         _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
 
+    def test_unsupported_quantization_config_is_not_saved(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config.quantization_config = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            Inkling2LoopForCausalLM(config).save_pretrained(tmp_dir)
+            self.assertTrue(hasattr(Inkling2LoopTextConfig.from_pretrained(tmp_dir), "quantization_config"))
+            Inkling2LoopForCausalLM.from_pretrained(tmp_dir).save_pretrained(tmp_dir)
+            self.assertFalse(hasattr(Inkling2LoopTextConfig.from_pretrained(tmp_dir), "quantization_config"))
+
     @require_bitsandbytes
     @require_torch_gpu
     def test_bnb_4bit_message_gates(self):
