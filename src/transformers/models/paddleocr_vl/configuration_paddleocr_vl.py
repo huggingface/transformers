@@ -93,7 +93,6 @@ class PaddleOCRTextConfig(PreTrainedConfig):
     ```"""
 
     model_type = "paddleocr_vl_text"
-    keys_to_ignore_at_inference = ["cache"]
     default_theta = 500000.0
     # Default tensor parallel plan for base model `PaddleOCRTextModel`
     base_model_tp_plan = {
@@ -163,7 +162,6 @@ class PaddleOCRVLConfig(PreTrainedConfig):
         "vision_config": PaddleOCRVisionConfig,
         "text_config": PaddleOCRTextConfig,
     }
-    keys_to_ignore_at_inference = ["cache"]
 
     text_config: dict | PreTrainedConfig | None = None
     vision_config: dict | PreTrainedConfig | None = None
@@ -189,11 +187,6 @@ class PaddleOCRVLConfig(PreTrainedConfig):
             self.vision_config["model_type"] = "paddleocr_vl_vision"
 
         super().__post_init__(**kwargs)
-        # BC: pre-v5 saves placed `tie_word_embeddings` inside text_config. Forward it to the outer
-        # config (where v5's tying logic looks) when the root value is the default. Checked after
-        # text_config init so it also covers a text config passed as an already-initialized instance.
-        if not self.tie_word_embeddings and getattr(self.text_config, "tie_word_embeddings", False):
-            self.tie_word_embeddings = True
 
 
 __all__ = ["PaddleOCRVLConfig", "PaddleOCRVisionConfig", "PaddleOCRTextConfig"]

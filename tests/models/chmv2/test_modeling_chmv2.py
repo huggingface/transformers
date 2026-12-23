@@ -21,9 +21,11 @@ from transformers import CHMv2Config
 from transformers.file_utils import is_torch_available, is_vision_available
 from transformers.testing_utils import require_torch, require_vision, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -130,7 +132,7 @@ class CHMv2ModelTester:
 
 
 @require_torch
-class CHMv2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class CHMv2ModelTest(ModelTesterMixin, PipelineTesterMixin, UnittestCompatMixin):
     all_model_classes = (CHMv2ForDepthEstimation,) if is_torch_available() else ()
     pipeline_model_mapping = {"depth-estimation": CHMv2ForDepthEstimation} if is_torch_available() else {}
 

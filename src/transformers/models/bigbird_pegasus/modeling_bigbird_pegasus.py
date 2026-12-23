@@ -87,9 +87,8 @@ class BigBirdPegasusLearnedPositionalEmbedding(nn.Embedding):
 
         if position_ids is None:
             bsz, seq_len = input_ids_shape[:2]
-            position_ids = torch.arange(
-                cache_length, cache_length + seq_len, dtype=torch.long, device=self.weight.device
-            )
+            # Offsetting a fixed-length arange keeps the length static when `cache_length` is data-dependent
+            position_ids = torch.arange(seq_len, dtype=torch.long, device=self.weight.device) + cache_length
         return super().forward(position_ids)
 
 
@@ -1443,7 +1442,6 @@ class BigBirdPegasusPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["BigBirdPegasusEncoderLayer", "BigBirdPegasusDecoderLayer"]
-    _skip_keys_device_placement = ["cache"]
     _can_compile_fullgraph = True
 
     def _init_weights(self, module):

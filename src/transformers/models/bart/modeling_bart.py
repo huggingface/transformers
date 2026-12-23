@@ -88,9 +88,10 @@ class BartLearnedPositionalEmbedding(nn.Embedding):
 
         if position_ids is None:
             bsz, seq_len = input_ids.shape[:2]
-            position_ids = torch.arange(
-                cache_length, cache_length + seq_len, dtype=torch.long, device=self.weight.device
-            ).expand(bsz, -1)
+            # Offsetting a fixed-length arange keeps the length static when `cache_length` is data-dependent
+            position_ids = (torch.arange(seq_len, dtype=torch.long, device=self.weight.device) + cache_length).expand(
+                bsz, -1
+            )
         else:
             position_ids = position_ids.unsqueeze(0)
 
@@ -422,7 +423,6 @@ class BartPreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = True
     _keys_to_ignore_on_load_unexpected = ["encoder.version", "decoder.version"]
     _no_split_modules = [r"BartEncoderLayer", r"BartDecoderLayer"]
-    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True

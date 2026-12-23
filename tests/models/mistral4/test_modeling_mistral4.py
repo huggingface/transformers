@@ -27,6 +27,7 @@ from transformers.testing_utils import (
     require_flash_attn,
     require_torch,
     require_torch_accelerator,
+    skip_tpu,
     slow,
     torch_device,
 )
@@ -41,6 +42,7 @@ if is_torch_available():
 
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...unittest_compat import UnittestCompatMixin
 
 
 class Mistral4ModelTester(CausalLMModelTester):
@@ -50,8 +52,7 @@ class Mistral4ModelTester(CausalLMModelTester):
 
 @require_torch
 @unittest.skip("Causing a lot of failures on CI")
-class Mistral4ModelTest(CausalLMModelTest, unittest.TestCase):
-    _is_stateful = True
+class Mistral4ModelTest(CausalLMModelTest, UnittestCompatMixin):
     model_split_percents = [0.5, 0.6]
     model_tester_class = Mistral4ModelTester
 
@@ -77,6 +78,7 @@ class Mistral4ModelTest(CausalLMModelTest, unittest.TestCase):
 
 
 @require_torch
+@skip_tpu("checkpoint is too big for the runner")
 class Mistral4IntegrationTest(unittest.TestCase):
     def tearDown(self):
         cleanup(torch_device, gc_collect=True)

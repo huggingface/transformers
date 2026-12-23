@@ -29,6 +29,7 @@ from ...processing_utils import Unpack
 from ...utils import auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import TransformersKwargs, is_flash_attention_requested
+from ..inkling2.modeling_inkling2 import Inkling2UnweightedRMSNorm
 from ..llama.configuration_llama import LlamaConfig
 from ..llama.modeling_llama import (
     LlamaAttention,
@@ -40,7 +41,6 @@ from ..llama.modeling_llama import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..nanochat.modeling_nanochat import NanoChatRMSNorm
 
 
 logger = logging.get_logger(__name__)
@@ -138,7 +138,7 @@ class HrmTextConfig(LlamaConfig):
         PreTrainedConfig._attn_implementation.__set__(self, value)
 
 
-class HrmTextRMSNorm(NanoChatRMSNorm):
+class HrmTextUnweightedRMSNorm(Inkling2UnweightedRMSNorm):
     pass
 
 
@@ -218,8 +218,8 @@ class HrmTextAttention(LlamaAttention):
 class HrmTextDecoderLayer(LlamaDecoderLayer):
     def __init__(self, config: HrmTextConfig, layer_idx: int):
         super().__init__()
-        self.input_layernorm = HrmTextRMSNorm(eps=config.rms_norm_eps)
-        self.post_attention_layernorm = HrmTextRMSNorm(eps=config.rms_norm_eps)
+        self.input_layernorm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.post_attention_layernorm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
 
 
 class HrmTextStack(nn.Module):
@@ -230,7 +230,7 @@ class HrmTextStack(nn.Module):
         self.layers = nn.ModuleList(
             [HrmTextDecoderLayer(config, layer_idx) for layer_idx in range(config.num_layers_per_stack)]
         )
-        self.final_norm = HrmTextRMSNorm(eps=config.rms_norm_eps)
+        self.final_norm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -272,7 +272,6 @@ class HrmTextPreTrainedModel(LlamaPreTrainedModel):
             self, attn_implementation, is_init_check, allow_all_kernels
         )
 
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
         if isinstance(module, HrmTextModel):

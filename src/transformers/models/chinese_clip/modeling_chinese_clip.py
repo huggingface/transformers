@@ -530,7 +530,6 @@ class ChineseCLIPPreTrainedModel(PreTrainedModel):
         "attentions": ChineseCLIPVisionAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -788,7 +787,7 @@ class ChineseCLIPTextModel(ChineseCLIPPreTrainedModel):
 
 
 # contrastive loss function, adapted from
-# https://sachinruk.github.io/blog/2021-03-07-chinese_clip.html
+# https://sachinruk.github.io/blog/2021-03-07-clip.html
 def contrastive_loss(logits: torch.Tensor) -> torch.Tensor:
     return nn.functional.cross_entropy(logits, torch.arange(len(logits), device=logits.device))
 
