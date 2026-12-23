@@ -2714,8 +2714,9 @@ class PreTrainedModel(
         self.config.get_text_config().vocab_size = vocab_size
         self.vocab_size = vocab_size
 
-        # Tie weights again if needed
-        self.tie_weights()
+        # Tie weights again if needed. Do not recompute the mapping, as the config may ask to tie an `lm_head` that
+        # `from_pretrained` kept separate because its values differ in the checkpoint (e.g. flan-t5)
+        self.tie_weights(recompute_mapping=False)
 
         return model_embeds
 
