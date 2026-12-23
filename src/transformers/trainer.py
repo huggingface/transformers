@@ -549,9 +549,12 @@ class Trainer:
         ) is ForCausalLMLoss and not getattr(getattr(model_to_inspect, "config", None), "is_encoder_decoder", False)
 
         if self.args.label_smoothing_factor != 0:
-            if getattr(self.model.config, "problem_type", None) == "multi_label_classification":
+            problem_type = getattr(getattr(self.model, "config", None), "problem_type", None)
+            if problem_type == "regression":
+                # Regression targets with several values have the shape of multi-label targets, so
+                # `LabelSmoother` would smooth them and apply a classification loss.
                 warnings.warn(
-                    "Label smoothing is not compatible with multi-label classification. "
+                    "Label smoothing is not compatible with regression. "
                     "Disabling label smoothing for this training run.",
                     UserWarning,
                 )
@@ -4580,6 +4583,10 @@ class Trainer:
         # Same for the training arguments
         torch.save(self.args, os.path.join(self.args.output_dir, TRAINING_ARGS_NAME))
 
+        def warn_on_upload_failure(folder, job):
+            if not job.cancelled() and (error := job.exception()) is not None:
+                logger.warning(f"Failed to upload '{folder}' to the Hub: {error}")
+
         if push_to_repo:
             if self.args.save_strategy == SaveStrategy.STEPS:
                 commit_message = f"Training in progress, step {self.state.global_step}"
@@ -4587,17 +4594,17 @@ class Trainer:
                 commit_message = f"Training in progress, epoch {int(self.state.epoch)}"
 
             # Model snapshot
-            push_jobs.append(
-                hf_api().upload_folder(
-                    repo_id=self.hub_model_id,
-                    folder_path=self.args.output_dir,
-                    commit_message=commit_message,
-                    token=self.args.hub_token,
-                    run_as_future=True,
-                    ignore_patterns=["_*", f"{PREFIX_CHECKPOINT_DIR}-*"],
-                    revision=self.args.hub_revision,
-                )
+            model_push_job = hf_api().upload_folder(
+                repo_id=self.hub_model_id,
+                folder_path=self.args.output_dir,
+                commit_message=commit_message,
+                token=self.args.hub_token,
+                run_as_future=True,
+                ignore_patterns=["_*", f"{PREFIX_CHECKPOINT_DIR}-*"],
+                revision=self.args.hub_revision,
             )
+            model_push_job.add_done_callback(partial(warn_on_upload_failure, self.args.output_dir))
+            push_jobs.append(model_push_job)
 
             # Full checkpoint
             if self.args.hub_strategy in [HubStrategy.CHECKPOINT, HubStrategy.ALL_CHECKPOINTS]:
@@ -4606,33 +4613,33 @@ class Trainer:
                     if self.args.hub_strategy == HubStrategy.CHECKPOINT
                     else Path(checkpoint_folder).name
                 )
-                push_jobs.append(
-                    hf_api().upload_folder(
-                        repo_id=self.hub_model_id,
-                        folder_path=checkpoint_folder,
-                        path_in_repo=repo_leaf,
-                        commit_message=commit_message + ", checkpoint",
-                        token=self.args.hub_token,
-                        run_as_future=True,
-                        revision=self.args.hub_revision,
-                    )
+                checkpoint_push_job = hf_api().upload_folder(
+                    repo_id=self.hub_model_id,
+                    folder_path=checkpoint_folder,
+                    path_in_repo=repo_leaf,
+                    commit_message=commit_message + ", checkpoint",
+                    token=self.args.hub_token,
+                    run_as_future=True,
+                    revision=self.args.hub_revision,
                 )
+                checkpoint_push_job.add_done_callback(partial(warn_on_upload_failure, checkpoint_folder))
+                push_jobs.append(checkpoint_push_job)
 
         # Sync output_dir (model snapshot + checkpoints), under the bucket prefix when one was given
         if self.args.push_to_bucket:
             bucket_dest = f"hf://buckets/{self._bucket_id}"
             if self._bucket_prefix:
                 bucket_dest = f"{bucket_dest}/{self._bucket_prefix}"
-            push_jobs.append(
-                hf_api().run_as_future(
-                    hf_api().sync_bucket,
-                    self.args.output_dir,
-                    bucket_dest,
-                    delete=False,
-                    token=self.args.hub_token,
-                    quiet=True,
-                )
+            bucket_sync_job = hf_api().run_as_future(
+                hf_api().sync_bucket,
+                self.args.output_dir,
+                bucket_dest,
+                delete=False,
+                token=self.args.hub_token,
+                quiet=True,
             )
+            bucket_sync_job.add_done_callback(partial(warn_on_upload_failure, self.args.output_dir))
+            push_jobs.append(bucket_sync_job)
 
         if not push_jobs:
             return
