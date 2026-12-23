@@ -1017,11 +1017,11 @@ class Trainer:
                 The test dataset to use. If it is a [`~datasets.Dataset`], columns not accepted by the
                 `model.forward()` method are automatically removed.
         """
+        # Predictions are returned in dataloader order, so keep the default sequential sampler.
         return self._get_dataloader(
             dataset=test_dataset,
             description="test",
             batch_size=self.args.eval_batch_size,
-            sampler_fn=self._get_eval_sampler,
         )
 
     def num_examples(self, dataloader: DataLoader) -> int:
