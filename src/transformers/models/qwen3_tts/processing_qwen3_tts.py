@@ -13,13 +13,12 @@
 # limitations under the License.
 """Processor for Qwen3-TTS."""
 
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ...audio_utils import AudioInput, make_list_of_audio
 from ...feature_extraction_utils import BatchFeature
-from ...processing_utils import _UNMARKED, ProcessingKwargs, ProcessorMixin, Unpack
+from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import TextInput
 from ...utils import auto_docstring, is_soundfile_available, is_torch_available
 from ...utils.import_utils import requires
@@ -191,22 +190,34 @@ class Qwen3TTSProcessor(ProcessorMixin):
                 "Pass the recordings either as waveforms (`audio`) or precomputed (`audio_codes`, `speaker_embeddings`)."
             )
 
-        _, text, _, audio = self.prepare_inputs_layout(text=text, audio=audio, **kwargs)
+        text = [text] if isinstance(text, str) else text
         speakers = self._per_prompt(speaker, len(text), "speaker")
         languages = self._per_prompt(language, len(text), "language")
-        # the model's inputs are laid out from each rendered prompt's tokens
-        token_ids = self.tokenizer(
-            text, add_special_tokens=False, sanitize_control_tokens=text_kwargs.get("sanitize_control_tokens")
-        )["input_ids"]
-        conversations = [self._parse_prompt(ids) for ids in token_ids]
-        self.validate_inputs(text=text, audio=audio, **kwargs)
 
-        processed_audio = {}
+        inputs = super().__call__(text=text, audio=audio, **kwargs)
+
+        # the model's inputs are laid out from each rendered prompt's tokens
+        conversations = [
+            self._parse_prompt(ids[mask.bool()].tolist())
+            for ids, mask in zip(inputs["input_ids"], inputs["attention_mask"])
+        ]
+        # of the recordings, in conversation order, keep the codes of the references and training targets, and the
+        # mel features of the cloned voices
+        speaker_features = {}
         if audio is not None:
-            processed_audio = self._process_audio(
-                audio, *self._audio_roles(conversations, speakers), **output_kwargs["audio_kwargs"]
-            )
-            audio_codes = processed_audio.pop("audio_codes")
+            encode_audio, speaker_audio = self._audio_roles(conversations, speakers)
+            if "audio_codes" in inputs:
+                audio_codes = [
+                    codes[mask.bool()]
+                    for codes, mask, encode in zip(inputs["audio_codes"], inputs["audio_codes_mask"], encode_audio)
+                    if encode
+                ]
+            elif any(encode_audio):
+                raise ValueError(
+                    f"{self.__class__.__name__} has no audio tokenizer to encode recordings: pass them as `audio_codes`."
+                )
+            if any(speaker_audio):
+                speaker_features = self._speaker_features(inputs, speaker_audio, **output_kwargs["audio_kwargs"])
         if audio_codes is not None:
             audio_codes = iter(audio_codes)
 
@@ -249,7 +260,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
         if any(has_targets) and not all(has_targets):
             raise ValueError("Either every conversation of a batch holds a training target, or none does.")
 
-        data = {**self._pad_streams(samples, text_kwargs), **processed_audio}
+        data = {**self._pad_streams(samples, text_kwargs), **speaker_features}
         if speaker_embeddings is not None:
             data["speaker_embeddings"] = torch.as_tensor(speaker_embeddings)
         return BatchFeature(data=data, tensor_type="pt")
@@ -257,9 +268,9 @@ class Qwen3TTSProcessor(ProcessorMixin):
     def validate_inputs(
         self, text: list[str] | None = None, audio: AudioInput | None = None, **kwargs: Unpack[ProcessingKwargs]
     ):
-        # without `audio`, the recordings come precomputed (`audio_codes`, `speaker_embeddings`): those are checked
-        # against the parsed prompts
-        num_placeholders = sum(len(re.findall(_UNMARKED + re.escape(self.audio_token), prompt)) for prompt in text)
+        # Do not call super: without `audio`, the recordings come precomputed (`audio_codes`, `speaker_embeddings`), and
+        # those are checked against the parsed prompts
+        num_placeholders = sum(prompt.count(self.audio_token) for prompt in text)
         if audio is not None and len(audio) != num_placeholders:
             raise ValueError(f"Got {len(audio)} recordings for {num_placeholders} audio placeholders.")
 
@@ -277,21 +288,39 @@ class Qwen3TTSProcessor(ProcessorMixin):
             speaker_audio += [index == 0 and speaker is None for index in range(len(encoded))]
         return encode_audio, speaker_audio
 
-    def _process_audio(self, audio: AudioInput, encode_audio: list[bool], speaker_audio: list[bool], **kwargs):
+    def _process_audio(self, audio: AudioInput, **kwargs):
         """
-        The codes of the references and training targets (`audio_codes`), encoded by the audio tokenizer, and the mel
-        features of each cloned voice for the speaker encoder. It takes each recording's roles and returns no
-        placeholder replacements: the codes are laid out in the codec stream, not expanded in the text.
+        Every recording's mel features for the speaker encoder and, with an audio tokenizer, its codes, right-padded with
+        their masks: `__call__` keeps the codes of the references and training targets, and the features of the cloned
+        voices. No placeholder is expanded: the codes are laid out in the codec stream, not in the text.
         """
+        features = self.feature_extractor(audio, **{**kwargs, "return_tensors": "pt"})
         processed_audio = {
-            "audio_codes": [self._encode(recording) for recording, encode in zip(audio, encode_audio) if encode]
+            "input_features": features["input_features"],
+            "feature_attention_mask": features["attention_mask"].long(),
         }
-        speaker_recordings = [recording for recording, is_speaker in zip(audio, speaker_audio) if is_speaker]
-        if speaker_recordings:
-            features = self.feature_extractor(speaker_recordings, **{**kwargs, "return_tensors": "pt"})
-            processed_audio["input_features"] = features["input_features"]
-            processed_audio["feature_attention_mask"] = features["attention_mask"].long()
-        return processed_audio
+        if getattr(self, "audio_tokenizer", None) is not None:
+            codes = [self._encode(recording) for recording in audio]
+            processed_audio["audio_codes"] = torch.nn.utils.rnn.pad_sequence(codes, batch_first=True)
+            processed_audio["audio_codes_mask"] = torch.nn.utils.rnn.pad_sequence(
+                [torch.ones(len(row), dtype=torch.long) for row in codes], batch_first=True
+            )
+        return processed_audio, []
+
+    def _speaker_features(self, inputs: BatchFeature, speaker_audio: list[bool], **kwargs) -> dict:
+        """The mel features of the cloned voices alone, padded as the feature extractor pads them."""
+        rows = [
+            features[mask.bool()]
+            for features, mask, is_speaker in zip(
+                inputs["input_features"], inputs["feature_attention_mask"], speaker_audio
+            )
+            if is_speaker
+        ]
+        padding_kwargs = {key: kwargs[key] for key in ("padding", "max_length", "pad_to_multiple_of") if key in kwargs}
+        padded = self.feature_extractor.pad(
+            BatchFeature({"input_features": rows}), return_attention_mask=True, return_tensors="pt", **padding_kwargs
+        )
+        return {"input_features": padded["input_features"], "feature_attention_mask": padded["attention_mask"].long()}
 
     @staticmethod
     def _per_prompt(value, num_prompts, name):
@@ -394,11 +423,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
         Encodes one recording on its own, as the original encodes each reference. In a padded batch, a recording whose
         length is not a whole number of frames gets a different last (partial) frame, as the padding enters it.
         """
-        audio_tokenizer = getattr(self, "audio_tokenizer", None)
-        if audio_tokenizer is None:
-            raise ValueError(
-                f"{self.__class__.__name__} has no audio tokenizer to encode recordings: pass them as `audio_codes`."
-            )
+        audio_tokenizer = self.audio_tokenizer
         waveform = torch.as_tensor(waveform, device=audio_tokenizer.device, dtype=audio_tokenizer.dtype)
         with torch.no_grad():
             codes = audio_tokenizer.encode(waveform[None, None], return_dict=True).audio_codes[0]
