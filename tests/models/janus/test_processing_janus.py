@@ -422,12 +422,12 @@ class JanusProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor = self.processor_class(**processor_components)
 
         input_str = f"lower newer {self.image_token}"
-        orig_image_input = self.prepare_images_inputs()
-        orig_image = np.array(orig_image_input).transpose(2, 0, 1)
+        orig_image = self.prepare_images_inputs(numpify=True)
 
         inputs = processor(text=input_str, images=orig_image, do_resize=False, do_pad=False, return_tensors="pt")
         normalized_image_input = inputs.pixel_values
         unnormalized_images = processor.postprocess(normalized_image_input, return_tensors="pt")["pixel_values"]
+        unnormalized_images_np = unnormalized_images.numpy().transpose(0, 2, 3, 1)[None, ...]
 
         # For an image where pixels go from 0 to 255 the diff can be 1 due to some numerical precision errors when scaling and unscaling
-        self.assertTrue(np.abs(orig_image - unnormalized_images.numpy()).max() >= 1)
+        self.assertTrue(np.abs(orig_image - unnormalized_images_np).max() >= 1)

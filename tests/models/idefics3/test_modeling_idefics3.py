@@ -38,6 +38,7 @@ from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin
+from ...unittest_compat import UnittestCompatMixin
 
 
 if is_torch_available():
@@ -166,7 +167,7 @@ class Idefics3VisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Idefics3ModelTest(ModelTesterMixin, unittest.TestCase):
+class Idefics3ModelTest(ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `Idefics3`.
     """
@@ -207,7 +208,7 @@ class Idefics3ModelTest(ModelTesterMixin, unittest.TestCase):
 
 
 @require_torch
-class Idefics3ForConditionalGenerationModelTest(GenerationTesterMixin, ModelTesterMixin, unittest.TestCase):
+class Idefics3ForConditionalGenerationModelTest(GenerationTesterMixin, ModelTesterMixin, UnittestCompatMixin):
     """
     Model tester for `Idefics3ForConditionalGeneration`.
     """
@@ -301,6 +302,7 @@ class Idefics3ForConditionalGenerationIntegrationTest(unittest.TestCase):
                 ("cuda", None): " the Statue of Liberty, which is a colossal ne",
                 ("xpu", 5): " the Statue of Liberty, which is green in color",
                 ("rocm", (9, 4)): " the Statue of Liberty, which is a symbol of",
+                ("tpu", None): " the Statue of Liberty, which is green in color",
             }
         ).get_expectation()
         self.assertEqual(generated_texts[0], expected_generated_text)

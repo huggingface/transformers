@@ -602,7 +602,7 @@ class PLBartStandaloneDecoderModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class PLBartStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class PLBartStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, UnittestCompatMixin):
     model_tester_class = PLBartStandaloneDecoderModelTester
 
     all_model_classes = (PLBartDecoder, PLBartForCausalLM) if is_torch_available() else ()
