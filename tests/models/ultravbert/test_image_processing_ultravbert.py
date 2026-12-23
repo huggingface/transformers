@@ -41,8 +41,29 @@ class UltraVBertImageProcessingTester(ImageProcessingTester):
         # Inputs of 30 to 40 pixels resize to a 40-pixel longest edge: 2 x 2 tiles plus the global image.
         return 5, self.num_channels, self.max_image_size["longest_edge"], self.max_image_size["longest_edge"]
 
-    def prepare_image_inputs(self, **kwargs):
-        return [[image] for image in super().prepare_image_inputs(**kwargs)]
+    def prepare_image_inputs(
+        self,
+        batch_size=None,
+        min_resolution=None,
+        max_resolution=None,
+        num_channels=None,
+        num_images=None,
+        size_divisor=None,
+        equal_resolution=False,
+        return_tensors="pil",
+        nested=True,
+    ):
+        return super().prepare_image_inputs(
+            batch_size=batch_size,
+            num_images=num_images,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=size_divisor,
+            equal_resolution=equal_resolution,
+            return_tensors=return_tensors,
+            nested=nested,
+        )
 
 
 @require_torch

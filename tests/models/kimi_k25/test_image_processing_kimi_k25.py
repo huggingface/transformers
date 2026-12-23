@@ -23,7 +23,6 @@ from ...test_image_processing_common import (
     ImageProcessingTester,
     ImageProcessingTestMixin,
     load_coco_image,
-    prepare_image_inputs,
 )
 
 
@@ -37,6 +36,7 @@ if is_vision_available():
 class Kimi26ImageProcessingTester(ImageProcessingTester):
     def __init__(self, **kwargs):
         # Random test inputs kwargs
+        kwargs.setdefault("nested", True)
         kwargs.setdefault("num_frames", 10)
         kwargs.setdefault("min_resolution", 56)
         kwargs.setdefault("max_resolution", 1024)
@@ -46,17 +46,6 @@ class Kimi26ImageProcessingTester(ImageProcessingTester):
         kwargs.setdefault("max_patches", 36)
 
         super().__init__(**kwargs)
-
-    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
-        images = prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            return_tensors=return_tensors,
-        )
-        return [[image] for image in images]
 
 
 @require_torch

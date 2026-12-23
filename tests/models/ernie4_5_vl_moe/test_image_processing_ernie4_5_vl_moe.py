@@ -23,7 +23,7 @@ from transformers.models.ernie4_5_vl_moe.image_processing_ernie4_5_vl_moe import
 from transformers.testing_utils import require_torch, require_vision
 from transformers.utils import is_torch_available, is_vision_available
 
-from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin, prepare_image_inputs
+from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -37,6 +37,7 @@ if is_vision_available():
 class Ernie4_5_VLMoeImageProcessingTester(ImageProcessingTester):
     def __init__(self, **kwargs):
         # Random test inputs kwargs
+        kwargs.setdefault("nested", True)
         kwargs.setdefault("min_resolution", 56)
         kwargs.setdefault("max_resolution", 1024)
 
@@ -44,17 +45,6 @@ class Ernie4_5_VLMoeImageProcessingTester(ImageProcessingTester):
         kwargs.setdefault("size", {"shortest_edge": 56 * 56, "longest_edge": 6177 * 28 * 28})
 
         super().__init__(**kwargs)
-
-    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
-        images = prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            return_tensors=return_tensors,
-        )
-        return [[image] for image in images]
 
 
 @require_torch

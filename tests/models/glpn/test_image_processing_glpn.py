@@ -50,17 +50,6 @@ class GLPNImageProcessingTester(ImageProcessingTester):
 
         return self.num_channels, height, width
 
-    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
-        return prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            size_divisor=self.size_divisor,
-            equal_resolution=equal_resolution,
-            return_tensors=return_tensors,
-        )
-
     def prepare_depth_outputs(self):
         if not is_torch_available():
             return None

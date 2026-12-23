@@ -19,7 +19,7 @@ import numpy as np
 from transformers.testing_utils import require_torch, require_vision
 from transformers.utils import is_torch_available, is_torchvision_available, is_vision_available
 
-from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin, prepare_image_inputs
+from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 
 
 if is_torch_available():
@@ -88,16 +88,6 @@ class Glm5NextImageProcessingTester(ImageProcessingTester):
         return (
             seq_len,
             hidden_dim,
-        )
-
-    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
-        return prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            return_tensors=return_tensors,
         )
 
 

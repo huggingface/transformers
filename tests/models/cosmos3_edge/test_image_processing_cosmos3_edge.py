@@ -20,12 +20,13 @@ import numpy as np
 
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 
-from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin, prepare_image_inputs
+from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 
 
 class Cosmos3EdgeImageProcessingTester(ImageProcessingTester):
     def __init__(self, **kwargs):
         # Random test inputs kwargs
+        kwargs.setdefault("nested", True)
         kwargs.setdefault("batch_size", 3)
         kwargs.setdefault("min_resolution", 32)
         kwargs.setdefault("max_resolution", 64)
@@ -35,18 +36,6 @@ class Cosmos3EdgeImageProcessingTester(ImageProcessingTester):
         kwargs.setdefault("size", {"shortest_edge": 32 * 32, "longest_edge": 64 * 64})
 
         super().__init__(**kwargs)
-
-    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
-        """Wrap one image per sample to exercise Edge's nested multimodal input form."""
-        images = prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            return_tensors=return_tensors,
-        )
-        return [[image] for image in images]
 
 
 @require_torch

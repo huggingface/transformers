@@ -40,6 +40,7 @@ if is_vision_available():
 class CohereCompassImageProcessingTester(ImageProcessingTester):
     def __init__(self, **kwargs):
         # Random test inputs kwargs
+        kwargs.setdefault("nested", True)
         kwargs.setdefault("batch_size", 7)
         kwargs.setdefault("num_channels", 3)
         kwargs.setdefault("min_resolution", 56)
@@ -64,17 +65,6 @@ class CohereCompassImageProcessingTester(ImageProcessingTester):
             "temporal_patch_size": self.temporal_patch_size,
             "merge_size": self.merge_size,
         }
-
-    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
-        images = super().prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            return_tensors=return_tensors,
-        )
-        return [[image] for image in images]
 
 
 @require_torch

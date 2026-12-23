@@ -27,7 +27,6 @@ from ...test_image_processing_common import (
     ImageProcessingTester,
     ImageProcessingTestMixin,
     load_coco_image,
-    prepare_image_inputs,
 )
 
 
@@ -50,17 +49,6 @@ class Qwen2VLImageProcessingTester(ImageProcessingTester):
         kwargs.setdefault("max_pixels", 28 * 28 * 1280)
 
         super().__init__(**kwargs)
-
-    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
-        images = prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            return_tensors=return_tensors,
-        )
-        return [[image] for image in images]
 
 
 @require_torch

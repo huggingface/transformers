@@ -25,7 +25,7 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
-from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin, prepare_image_inputs
+from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -49,16 +49,6 @@ class RTDetrImageProcessingTester(ImageProcessingTester):
 
     def expected_output_image_shape(self, images):
         return self.num_channels, self.size["height"], self.size["width"]
-
-    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
-        return prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=30,
-            max_resolution=400,
-            equal_resolution=equal_resolution,
-            return_tensors=return_tensors,
-        )
 
 
 @require_torch

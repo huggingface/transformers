@@ -35,6 +35,7 @@ class AriaImageProcessingTester(ImageProcessingTester):
         # Random test inputs kwargs
         kwargs.setdefault("max_resolution", 40)
         kwargs.setdefault("num_images", 1)
+        kwargs.setdefault("nested", True)
 
         # Image processor init kwargs
         kwargs.setdefault("max_image_size", 980)
@@ -46,40 +47,6 @@ class AriaImageProcessingTester(ImageProcessingTester):
 
     def expected_output_image_shape(self, images):
         return self.num_channels, self.max_image_size, self.max_image_size
-
-    def prepare_image_inputs(
-        self,
-        batch_size=None,
-        min_resolution=None,
-        max_resolution=None,
-        num_channels=None,
-        num_images=None,
-        size_divisor=None,
-        equal_resolution=False,
-        return_tensors="pil",
-    ):
-        """This function prepares a list of PIL images, or a list of numpy arrays if one specifies `return_tensors="np"`,
-        or a list of PyTorch tensors if one specifies `return_tensors="torch"`,
-
-        One can specify whether the images are of the same resolution or not.
-        """
-        batch_size = batch_size if batch_size is not None else self.batch_size
-        num_images = num_images if num_images is not None else self.num_images
-        # super() must be called outside list comprehension on Python <= 3.12
-        prepare_images = super().prepare_image_inputs
-        image_inputs = [
-            prepare_images(
-                batch_size=num_images,
-                min_resolution=min_resolution,
-                max_resolution=max_resolution,
-                num_channels=num_channels,
-                size_divisor=size_divisor,
-                equal_resolution=equal_resolution,
-                return_tensors=return_tensors,
-            )
-            for _ in range(batch_size)
-        ]
-        return image_inputs
 
 
 @require_torch
@@ -190,7 +157,6 @@ class AriaImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             image_input = self.image_processor_tester.prepare_image_inputs(
                 batch_size=1,
                 max_resolution=400,
-                num_images=1,
                 equal_resolution=True,
                 return_tensors=return_tensors,
             )[0][0]

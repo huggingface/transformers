@@ -93,6 +93,7 @@ def prepare_image_inputs(
     min_resolution,
     max_resolution,
     num_channels,
+    num_images=1,
     size_divisor=None,
     equal_resolution=False,
     return_tensors="pil",
@@ -130,7 +131,7 @@ def prepare_image_inputs(
         image_inputs = [image.transpose(1, 2, 0) for image in image_inputs]
 
     if nested:
-        image_inputs = [[image] for image in image_inputs]
+        image_inputs = [[image] * num_images for image in image_inputs]
     return image_inputs
 
 
@@ -158,16 +159,20 @@ class ImageProcessingTester:
         self,
         parent,
         batch_size: int = 7,
+        num_images: int = 1,
         num_channels: int = 3,
         min_resolution: int = 30,
         max_resolution: int = 400,
+        nested: bool = False,
         **kwargs,
     ):
         self.parent = parent
         self.batch_size = batch_size
+        self.num_images = num_images  # num of images per sublist in nested format
         self.num_channels = num_channels
         self.min_resolution = min_resolution
         self.max_resolution = max_resolution
+        self.nested = nested
 
         for key, value in kwargs.items():
             setattr(self, key, value)
@@ -214,18 +219,22 @@ class ImageProcessingTester:
         min_resolution=None,
         max_resolution=None,
         num_channels=None,
+        num_images=None,
         size_divisor=None,
         equal_resolution=False,
         return_tensors="pil",
+        nested=False,
     ):
         return prepare_image_inputs(
             batch_size=self.batch_size if batch_size is None else batch_size,
             num_channels=self.num_channels if num_channels is None else num_channels,
             min_resolution=self.min_resolution if min_resolution is None else min_resolution,
             max_resolution=self.max_resolution if max_resolution is None else max_resolution,
+            num_images=self.num_images if num_images is None else num_images,
             size_divisor=size_divisor,
             equal_resolution=equal_resolution,
             return_tensors=return_tensors,
+            nested=self.nested if nested is None else nested,
         )
 
     def prepare_processor_inputs(self, **kwargs):

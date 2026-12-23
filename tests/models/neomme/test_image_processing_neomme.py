@@ -20,7 +20,7 @@ import numpy as np
 from transformers.testing_utils import require_torch, require_vision
 from transformers.utils import is_vision_available
 
-from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin, prepare_image_inputs
+from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 
 
 if is_vision_available():
@@ -67,16 +67,6 @@ class NeoMMEImageProcessingTester(ImageProcessingTester):
     def expected_output_image_shape(self, images) -> tuple[int, int]:
         """Return the shape of the concatenated, unpadded patch table."""
         return sum(self.expected_num_patches(image) for image in images), 3 * self.patch_size**2
-
-    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil"):
-        return prepare_image_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            return_tensors=return_tensors,
-        )
 
 
 @require_torch

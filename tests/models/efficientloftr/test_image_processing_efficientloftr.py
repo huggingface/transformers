@@ -26,7 +26,7 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
-from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin, prepare_image_inputs
+from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 
 
 if is_torch_available():
@@ -58,16 +58,8 @@ class EfficientLoFTRImageProcessingTester(ImageProcessingTester):
     def expected_output_image_shape(self, images):
         return 2, self.num_channels, self.size["height"], self.size["width"]
 
-    def prepare_image_inputs(self, equal_resolution=False, return_tensors="pil", pairs=True, batch_size=None):
-        batch_size = batch_size if batch_size is not None else self.batch_size
-        image_inputs = prepare_image_inputs(
-            batch_size=batch_size,
-            num_channels=self.num_channels,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            return_tensors=return_tensors,
-        )
+    def prepare_image_inputs(self, pairs=True, **kwargs):
+        image_inputs = super().prepare_image_inputs(**kwargs)
         if pairs:
             image_inputs = [image_inputs[i : i + 2] for i in range(0, len(image_inputs), 2)]
         return image_inputs
