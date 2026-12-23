@@ -95,6 +95,12 @@ class Serve:
                 help="The longest a request can be, prompt and answer, in tokens. Defaults to the model's context length."
             ),
         ] = None,
+        tensor_parallel_size: Annotated[
+            int,
+            typer.Option(
+                help="GPUs to split each model over (tensor parallelism), a process each. Needs --continuous-batching."
+            ),
+        ] = 1,
         # Continuous batching tuning
         cb_block_size: Annotated[
             int | None, typer.Option(help="KV cache block size in tokens for continuous batching.")
@@ -170,6 +176,7 @@ class Serve:
             attn_implementation=attn_implementation,
             quantization=quantization,
             continuous_batching=continuous_batching,
+            tensor_parallel_size=tensor_parallel_size,
         )
 
         self.chat_template_kwargs = self.parse_chat_template_kwargs(chat_template_kwargs, reasoning)
@@ -291,7 +298,7 @@ class Serve:
             signal.signal(stop_signal, lambda *_: sys.exit(0))
 
         socket = uvicorn.Config(app=None, host=self.host, port=self.port).bind_socket()
-        model_process, requests, results = EngineClient.start_process(
+        model_processes, requests, results = EngineClient.start_process(
             self.force_model, self.loader, self.generation_state, api_servers=count
         )
         spawn = multiprocessing.get_context("spawn")
@@ -301,7 +308,7 @@ class Serve:
             )
             for index in range(count)
         ]
-        processes = [model_process, *servers]
+        processes = [*model_processes, *servers]
         for server in servers:
             server.start()
         try:

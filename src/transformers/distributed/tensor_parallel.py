@@ -354,6 +354,40 @@ class EmbeddingParallel(TensorParallelLayer):
             output = output.redistribute(placements=[Replicate()])
         return output.to_local() if self.use_local_output else output
 
+    def install_forward(self, module, mesh):
+        """Vocab-parallel lookups run on plain tensors: each rank looks up the ids of its slice of the vocabulary, the
+        others give zeros, and the ranks' outputs are summed. DTensor's own lookup keeps the mask of the ids on a
+        placement that torch's redistribute cache shares across threads, so after a forward in another thread (a CUDA
+        graph warmed up before the generation thread starts), the cached placement has no mask and the sum fails."""
+        original_forward = module.forward
+        module = super().install_forward(module, mesh)
+        if self.shard_dim != 0:
+            return module
+        dtensor_forward = module.forward
+
+        def vocab_parallel_forward(input_ids, *args, **kwargs):
+            if self.should_use_local_tensors(module):
+                return dtensor_forward(input_ids, *args, **kwargs)
+            if isinstance(input_ids, DTensor):
+                input_ids = input_ids.redistribute(placements=[Replicate()]).to_local()
+            weight = module.weight
+            rows = weight.to_local().size(0) if isinstance(weight, DTensor) else weight.size(0)
+            start = -(-module.num_embeddings // mesh.size()) * mesh.get_local_rank()  # as `torch.chunk` splits it
+            outside = (input_ids < start) | (input_ids >= start + rows)
+            padding_idx = module.padding_idx  # the forward checks it is a row of the slice
+            if padding_idx is not None:
+                module.padding_idx = padding_idx - start if start <= padding_idx < start + rows else None
+            try:
+                with _use_local_dtensor_params(module):
+                    output = original_forward((input_ids - start).masked_fill(outside, 0), *args, **kwargs)
+            finally:
+                module.padding_idx = padding_idx
+            output = output.masked_fill(outside.unsqueeze(-1), 0)
+            return self.transform_output_post_forward(module, output, mesh)
+
+        module.forward = vocab_parallel_forward
+        return module
+
 
 class ReplicatedWithGradAllReduce(TensorParallelLayer):
     """Replicated parameter whose gradient is partial.

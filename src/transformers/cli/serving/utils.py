@@ -24,6 +24,8 @@ import json
 import multiprocessing
 import os
 import queue
+import random
+import socket
 import threading
 import time
 import uuid
@@ -207,6 +209,29 @@ def exit_with_parent() -> None:
         os._exit(1)
 
     threading.Thread(target=wait_and_exit, name="exit-with-parent", daemon=True).start()
+
+
+def pick_tensor_parallel_port() -> int:
+    """A local port for the group the model's ranks form: one nothing listens on, below those the system gives to
+    outgoing connections (32768 and up on Linux), which could be taken before rank 0 opens it."""
+    port = None
+    while port is None:
+        candidate = random.randrange(22000, 30000)
+        with socket.socket() as sock:
+            if sock.connect_ex(("127.0.0.1", candidate)) != 0:
+                port = candidate
+    return port
+
+
+def set_tensor_parallel_environment(rank: int, size: int, port: int) -> None:
+    """Sets, in the process of rank `rank` of a model split over `size` GPUs, the environment variables its ranks
+    form their group from when the model loads (those `torchrun` sets): the model's shard of this rank then goes on
+    GPU `rank`, and the ranks meet on the local port `port`."""
+    os.environ.update(
+        RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(size), MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port)
+    )
+    # Before the group starts: continuous batching's CUDA graphs are faster without NCCL's graph mixing
+    os.environ.setdefault("NCCL_GRAPH_MIXING_SUPPORT", "0")
 
 
 def freeze_garbage_collector() -> None:
@@ -950,7 +975,11 @@ class CBGenerateRunner(GenerateRunner):
 
     def generate(self, request_id: int, inputs: dict, generation_kwargs: dict, stream: bool) -> None:
         seed = generation_kwargs.pop("seed", None)  # the request's: continuous batching shares the random numbers
-        if seed is not None:
+        if seed is not None and self.manager.distributed_helper.tp_size > 1:
+            logger.warning_once(
+                "Requests' seeds are ignored with tensor parallelism: all ranks draw the same numbers."
+            )
+        elif seed is not None:
             set_torch_seed(seed)
         if self._fail_if_worker_died(request_id):
             return
