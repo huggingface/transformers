@@ -44,13 +44,11 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = Zonos3SmallProcessor
     audio_input_name = "audio_values"
 
-    # TODO: at release, "Zyphra/ZONOS3-Small" without a revision
     checkpoint = "Zyphra/ZONOS3-Small"
-    revision = "refs/pr/4"
 
     @classmethod
     def _setup_tokenizer(cls):
-        return AutoTokenizer.from_pretrained(cls.checkpoint, revision=cls.revision)
+        return AutoTokenizer.from_pretrained(cls.checkpoint)
 
     @classmethod
     def _setup_feature_extractor(cls):
@@ -68,7 +66,7 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             codec_config.encoder_config.semantic_chunk_length = 2
             ZacModel(codec_config).save_pretrained(cls._audio_tokenizer_dir)
         with open(
-            hf_hub_download(cls.checkpoint, "chat_template.jinja", revision=cls.revision),
+            hf_hub_download(cls.checkpoint, "chat_template.jinja"),
             encoding="utf-8",
         ) as f:
             chat_template = f.read()
@@ -437,8 +435,8 @@ class Zonos3SmallProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         Checkpoint processor, tokenizer and codec token layout == model config: special ids, codebooks, strides, and
         every control token of the chat template and the text marks is a single token.
         """
-        processor = Zonos3SmallProcessor.from_pretrained(self.checkpoint, revision=self.revision)
-        config = AutoConfig.from_pretrained(self.checkpoint, revision=self.revision)
+        processor = Zonos3SmallProcessor.from_pretrained(self.checkpoint)
+        config = AutoConfig.from_pretrained(self.checkpoint)
         tokenizer, codec_config = processor.tokenizer, processor.audio_tokenizer.config
         control_tokens = [
             *("⟨system⟩", "⟨user⟩", "⟨assistant⟩", "⟨audio⟩", "⟨end⟩", "⟨stream⟩", "⟨pauses⟩"),

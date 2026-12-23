@@ -605,9 +605,8 @@ class Zonos3SmallIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     # our top logit minus our logit of the original's greedy code, every step and codebook: worst 0.344
     GREEDY_GAP = 0.4
 
-    # TODO: at release, "Zyphra/ZONOS3-Small" without a revision, a public audio repo
+    # TODO: at release, a public audio repo
     checkpoint = "Zyphra/ZONOS3-Small"
-    revision = "refs/pr/4"
     # the goldens' audio inputs (a voice clip and two clips the goldens' run generated)
     audio_repo = "eustlb/zonos3-small-reproducers"
 
@@ -618,10 +617,8 @@ class Zonos3SmallIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         with open(FIXTURES_PATH, encoding="utf-8") as f:
             cls.expected = json.load(f)
-        cls.processor = AutoProcessor.from_pretrained(cls.checkpoint, revision=cls.revision)
-        cls.model = Zonos3SmallForConditionalGeneration.from_pretrained(
-            cls.checkpoint, revision=cls.revision, device_map="auto"
-        )
+        cls.processor = AutoProcessor.from_pretrained(cls.checkpoint)
+        cls.model = Zonos3SmallForConditionalGeneration.from_pretrained(cls.checkpoint, device_map="auto")
 
     def _audio(self, name):
         return hf_hub_download(self.audio_repo, f"zonos3_small/{name}", repo_type="dataset")

@@ -40,9 +40,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/4"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -73,9 +72,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/4"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -116,9 +114,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/4"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -155,9 +152,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/4"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -204,9 +200,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/4"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 inputs = processor.apply_transcription_request(
     audio="https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/en-Carter_man.wav",
@@ -224,9 +219,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/4"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -260,9 +254,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/4"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
@@ -298,9 +291,8 @@ from transformers import AutoProcessor, Zonos3SmallForConditionalGeneration
 
 
 model_id = "Zyphra/ZONOS3-Small"
-revision = "refs/pr/4"  # TODO: drop at release
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, revision=revision, device_map="auto")
+processor = AutoProcessor.from_pretrained(model_id, device_map="auto")
+model = Zonos3SmallForConditionalGeneration.from_pretrained(model_id, device_map="auto")
 
 conversation = [
     {
