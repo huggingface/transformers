@@ -289,14 +289,9 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
     original_state_dict = load_original_checkpoint(Path(checkpoint_path))
     logger.info(f"Number of parameters in original state dict: {len(original_state_dict)}")
 
-    # Original key prefix -> converted key prefix, first match wins. `Qwen3TTSForConditionalGeneration` holds the
-    # base `model` (language model, text embedding/projection, speaker encoder), the first-codebook `lm_head`, and
-    # the residual-codebook `code_predictor`.
-    #   * The talker's codec embedding is the language model's input embedding, `embed_tokens`; the residual
-    #     codebooks' embeddings (a `ModuleList`) move from the code predictor to the base model's `codec_embedding`,
-    #     which the code predictor ties to.
-    #   * The text projection reuses Voxtral's `MultiModalProjector` (`linear_1` / `linear_2` instead of
-    #     `linear_fc1` / `linear_fc2`).
+    # Original key prefix -> converted key prefix, first match wins. The talker's codec embedding becomes the language
+    # model's `embed_tokens`; the residual codebooks' embeddings move to the base model's `codec_embedding`, which the
+    # code predictor ties to. The text projection reuses Voxtral's `MultiModalProjector` (`linear_1` / `linear_2`).
     key_renames = [
         (r"^talker\.model\.codec_embedding\.", "model.language_model.embed_tokens."),
         (r"^talker\.model\.text_embedding\.", "model.text_embedding."),
