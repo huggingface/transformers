@@ -21,6 +21,7 @@ import atexit
 import contextlib
 import json
 import multiprocessing
+import os
 import queue
 import socket
 import tempfile
@@ -29,7 +30,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from huggingface_hub.utils import httpx
 from parameterized import parameterized
@@ -235,7 +236,86 @@ class TestProcessorInputsFromMessages(unittest.TestCase):
         ]
         with patch("safehttpx.get_sync", return_value=MagicMock(content=b"audio bytes")):
             result = get_processor_inputs_from_messages(messages, Modality.MULTIMODAL)
-        self.assertEqual(result[0]["content"][0], {"type": "audio", "url": "YXVkaW8gYnl0ZXM="})
+        self.assertEqual(result[0]["content"][0], {"type": "audio", "url": "data:audio/;base64,YXVkaW8gYnl0ZXM="})
+
+    def test_request_media_cannot_reach_local_addresses_or_files(self):
+        """Through `render_messages`: a URL on a local address is refused in every media field, a string that is not
+        a URL never reaches the processor as a path, and a video is downloaded to a file that is gone afterwards."""
+        from fastapi import HTTPException
+
+        received = []
+
+        class Processor:
+            def apply_chat_template(self, messages, **kwargs):
+                for part in messages[0]["content"]:
+                    if part["type"] == "video":
+                        with open(part["path"], "rb") as video_file:
+                            part = {**part, "content": video_file.read()}
+                    received.append(part)
+
+        handler = object.__new__(BaseHandler)
+        handler.chat_template_kwargs = {}
+        handler.allowed_media_domains = ()
+        engine = SimpleNamespace(modality=Modality.MULTIMODAL, processor=Processor(), use_cb=False)
+
+        def render(part):
+            handler.render_messages(engine, [{"role": "user", "content": [part]}], {})
+
+        def parts(media):
+            return [
+                {"type": "image_url", "image_url": {"url": media}},
+                {"type": "audio_url", "audio_url": {"url": media}},
+                {"type": "input_audio", "input_audio": {"data": media}},
+                {"type": "video_url", "video_url": {"url": media}},
+            ]
+
+        for part in parts("http://127.0.0.1:8000/media"):
+            with self.assertRaises(HTTPException) as error:
+                render(part)
+            self.assertEqual(error.exception.status_code, 400)
+        self.assertEqual(received, [])
+
+        # A host of `--allowed-media-domains` is fetched even though its address is not public
+        handler.allowed_media_domains = ("127.0.0.1",)
+        with patch("safehttpx.get_sync", return_value=MagicMock(content=b"image bytes")) as get_sync:
+            render({"type": "image_url", "image_url": {"url": "http://127.0.0.1:8000/media"}})
+        self.assertIn("127.0.0.1", get_sync.call_args.kwargs["domain_whitelist"])
+        self.assertEqual(received.pop(), {"type": "image", "base64": "aW1hZ2UgYnl0ZXM="})
+        handler.allowed_media_domains = ()
+
+        image, audio_url, input_audio, video = parts("/usr/bin/env")
+        for part in (image, audio_url, input_audio):
+            render(part)
+        self.assertEqual(
+            [part["url"] for part in received],
+            ["data:image/;base64,/usr/bin/env", "data:audio/;base64,/usr/bin/env", "data:audio/;base64,/usr/bin/env"],
+        )
+        with self.assertRaises(HTTPException):
+            render(video)
+
+        received.clear()
+        with patch("safehttpx.get_sync", return_value=MagicMock(content=b"video bytes")):
+            render({"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}})
+        self.assertEqual(received[0]["content"], b"video bytes")
+        self.assertTrue(received[0]["path"].endswith(".mp4"))
+        self.assertFalse(os.path.exists(received[0]["path"]))
+
+        # The image of a System One request, which the pipeline loads the same way
+        systemone = object.__new__(SystemOneHandler)
+        systemone.decision_config = None
+        systemone.model_manager = MagicMock()
+        engine = systemone.model_manager.get_engine.return_value
+        engine.model_id = "model"
+        engine.submit = AsyncMock(return_value=({}, 0))
+        body = {
+            "model": "model",
+            "state": "<img>",
+            "questions": {"upset": {"type": "noul", "instructions": "Is the customer upset?"}},
+            "assets": {"<img>": {"type": "image", "data_base64": "/usr/bin/env"}},
+        }
+        asyncio.run(systemone.handle_request(body, "request-id"))
+        asset = engine.submit.call_args.args[1]["assets"]["<img>"]
+        self.assertEqual(asset["data_base64"], "data:image/;base64,/usr/bin/env")
 
     @parameterized.expand(
         [

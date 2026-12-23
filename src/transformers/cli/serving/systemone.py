@@ -101,10 +101,14 @@ class SystemOneHandler(BaseHandler):
         engine = self.model_manager.get_engine(body.get("model"))
         request_logger.info("Request %s: model %s, %d questions", request_id, engine.model_id, len(request.questions))
 
+        decision_request = request.model_dump(include={"state", "questions", "assets"})
+        # The pipeline loads an asset with `load_image`, which would fetch or open a bare string that is a URL or a path
+        for asset in decision_request["assets"].values():
+            if isinstance(asset.get("data_base64"), str):
+                asset["data_base64"] = self._as_data_uri(asset["data_base64"], "image")
+
         try:
-            answers, input_tokens = await engine.submit(
-                answer_questions, request.model_dump(include={"state", "questions", "assets"}), self.decision_config
-            )
+            answers, input_tokens = await engine.submit(answer_questions, decision_request, self.decision_config)
         except ValueError as error:  # e.g. labels that aren't single tokens, or images for a text model
             raise HTTPException(status_code=400, detail=str(error)) from error
         return JSONResponse(

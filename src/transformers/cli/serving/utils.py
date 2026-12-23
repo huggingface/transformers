@@ -26,6 +26,7 @@ import multiprocessing
 import os
 import queue
 import signal
+import tempfile
 import threading
 import time
 import uuid
@@ -34,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from huggingface_hub import scan_cache_dir
 from tqdm import tqdm
@@ -1211,6 +1213,9 @@ class BaseHandler:
             How the models generate.
         chat_template_kwargs (`dict`, *optional*):
             The chat template's arguments for every request (a request's own override them).
+        allowed_media_domains (`list[str]`, *optional*):
+            Hosts whose image, audio and video URLs are fetched even when they resolve to a non-public address
+            (`--allowed-media-domains`).
     """
 
     _valid_params_class: type | None = None
@@ -1223,10 +1228,12 @@ class BaseHandler:
         model_manager: "ModelManager",
         generation_state: GenerationState,
         chat_template_kwargs: dict | None = None,
+        allowed_media_domains: list[str] | None = None,
     ):
         self.model_manager = model_manager
         self.generation_state = generation_state
         self.chat_template_kwargs = chat_template_kwargs or {}
+        self.allowed_media_domains = tuple(allowed_media_domains or ())
 
     def _validate_request(self, body: dict) -> None:
         """Validate request fields against the handler's params class and unused fields."""
@@ -1369,7 +1376,9 @@ class BaseHandler:
     def render_messages(self, engine: "EngineClient", messages: list[dict], body: dict) -> dict:
         """OpenAI messages → the model's inputs: the processor's messages, with the request's tools, through the chat
         template, tokenized. Token ids as lists for continuous batching, as tensors otherwise."""
-        processor_inputs = self.get_processor_inputs_from_messages(messages, engine.modality)
+        processor_inputs = self.get_processor_inputs_from_messages(
+            messages, engine.modality, self.allowed_media_domains
+        )
         has_video = any(
             part.get("type") == "video"
             for message in processor_inputs
@@ -1378,16 +1387,24 @@ class BaseHandler:
         # 32 video frames (Gemma 4's default) unless the template's arguments set it: some processors load them all
         kwargs: dict = {"num_frames": 32} if has_video else {}
         kwargs.update(self._chat_template_kwargs(body))
-        return engine.processor.apply_chat_template(
-            processor_inputs,
-            add_generation_prompt=True,
-            tools=self._normalize_tools(body.get("tools")),
-            return_tensors=None if engine.use_cb else "pt",
-            return_dict=True,
-            tokenize=True,
-            load_audio_from_video=engine.modality == Modality.MULTIMODAL and has_video,
-            **kwargs,
-        )
+        # Videos are read from a file, which only has to live until the processor has decoded it
+        video_dir = tempfile.TemporaryDirectory() if has_video else None
+        try:
+            if video_dir is not None:
+                self._download_videos(processor_inputs, video_dir.name, self.allowed_media_domains)
+            return engine.processor.apply_chat_template(
+                processor_inputs,
+                add_generation_prompt=True,
+                tools=self._normalize_tools(body.get("tools")),
+                return_tensors=None if engine.use_cb else "pt",
+                return_dict=True,
+                tokenize=True,
+                load_audio_from_video=engine.modality == Modality.MULTIMODAL and has_video,
+                **kwargs,
+            )
+        finally:
+            if video_dir is not None:
+                video_dir.cleanup()
 
     @staticmethod
     def _normalize_tools(tools: list[dict] | None) -> list[dict] | None:
@@ -1407,26 +1424,72 @@ class BaseHandler:
         return isinstance(url, str) and url.startswith(("http://", "https://"))
 
     @staticmethod
-    def _fetch_as_base64(url: str) -> str:
-        """Downloads a media URL sent in a request and returns its content as a base64 string, which the processor
-        decodes like any other inline media. The URL is fetched with `safehttpx`, which only connects to public
+    def _fetch_media(url: str, allowed_media_domains: tuple[str, ...] = ()) -> bytes:
+        """Downloads a media URL sent in a request. The URL is fetched with `safehttpx`, which only connects to public
         addresses and checks every redirect, rather than by the processor's own loading helpers. Hugging Face hosts
-        (`MEDIA_URL_DOMAIN_WHITELIST`) are exempt from the public address check."""
+        (`MEDIA_URL_DOMAIN_WHITELIST`) and the hosts of `allowed_media_domains` (`--allowed-media-domains`) are
+        exempt from the public address check."""
         import httpx2
         import safehttpx
         from fastapi import HTTPException
 
         try:
             response = safehttpx.get_sync(
-                url, domain_whitelist=MEDIA_URL_DOMAIN_WHITELIST, follow_redirects=True, timeout=MEDIA_URL_TIMEOUT
+                url,
+                domain_whitelist=[*MEDIA_URL_DOMAIN_WHITELIST, *allowed_media_domains],
+                follow_redirects=True,
+                timeout=MEDIA_URL_TIMEOUT,
             )
             response.raise_for_status()
         except (ValueError, httpx2.HTTPError) as e:
             raise HTTPException(status_code=400, detail=f"Could not fetch the media URL: {e}") from e
-        return base64.b64encode(response.content).decode("ascii")
+        return response.content
 
     @staticmethod
-    def get_processor_inputs_from_messages(messages: list[dict], modality: Modality) -> list[dict]:
+    def _fetch_as_base64(url: str, allowed_media_domains: tuple[str, ...] = ()) -> str:
+        """Downloads a media URL sent in a request and returns its content as a base64 string, which the processor
+        decodes like any other inline media."""
+        return base64.b64encode(BaseHandler._fetch_media(url, allowed_media_domains)).decode("ascii")
+
+    @staticmethod
+    def _as_data_uri(media: str, media_type: str) -> str:
+        """Inline media sent in a request (base64, or already a `data:` URI) as a `data:` URI. The loading helpers
+        open a bare string as a local file when one exists at that path, and a path can be valid base64
+        (`/usr/bin/env`). A `data:` URI is only ever decoded."""
+        if media.startswith("data:"):
+            return media
+        return f"data:{media_type}/;base64,{media}"
+
+    @staticmethod
+    def _download_videos(
+        processor_inputs: list[dict], video_dir: str, allowed_media_domains: tuple[str, ...] = ()
+    ) -> None:
+        """Downloads the video URLs of `processor_inputs` into `video_dir` and points each video at its file. The
+        video loader only takes a URL, which it would download itself, or a local path, which a request must not be
+        able to choose: so only `http(s)` URLs are accepted."""
+        from fastapi import HTTPException
+
+        video_count = 0
+        for message in processor_inputs:
+            content = message["content"] if isinstance(message["content"], list) else []
+            for part in content:
+                if part["type"] != "video":
+                    continue
+                url = part.pop("url")
+                if not BaseHandler._is_remote_url(url):
+                    raise HTTPException(status_code=400, detail="A video must be an http(s) URL.")
+                # The loaders pick a decoder from the extension
+                extension = os.path.splitext(urlparse(url).path)[1]
+                video = BaseHandler._fetch_media(url, allowed_media_domains)
+                part["path"] = os.path.join(video_dir, f"video_{video_count}{extension}")
+                video_count += 1
+                with open(part["path"], "wb") as video_file:
+                    video_file.write(video)
+
+    @staticmethod
+    def get_processor_inputs_from_messages(
+        messages: list[dict], modality: Modality, allowed_media_domains: tuple[str, ...] = ()
+    ) -> list[dict]:
         """Convert OpenAI-format messages to the format expected by HF processors.
 
         All modalities extract text. VLM additionally handles ``image_url`` and ``video_url``.
@@ -1436,6 +1499,7 @@ class BaseHandler:
         Args:
             messages (`list[dict]`): OpenAI-format chat messages.
             modality (`Modality`): The model modality (LLM, VLM, or MULTIMODAL).
+            allowed_media_domains (`tuple[str, ...]`, *optional*): Hosts exempt from the public address check.
 
         Returns:
             `list[dict]`: Processor-compatible messages.
@@ -1476,9 +1540,11 @@ class BaseHandler:
                     if isinstance(url, dict):
                         url = url["url"]
                     if BaseHandler._is_remote_url(url):
-                        parsed["content"].append({"type": "image", "base64": BaseHandler._fetch_as_base64(url)})
+                        parsed["content"].append(
+                            {"type": "image", "base64": BaseHandler._fetch_as_base64(url, allowed_media_domains)}
+                        )
                     else:
-                        parsed["content"].append({"type": "image", "url": url})
+                        parsed["content"].append({"type": "image", "url": BaseHandler._as_data_uri(url, "image")})
                 # Audio: OpenAI's input_audio is {"data": <base64>, "format": "wav"|"mp3"}, enabling URI for load_audio
                 # If format is missing, we can just hand over raw base64 and let load_audio sniff the format from the bytes.
                 elif content_type == "input_audio" and modality == Modality.MULTIMODAL:
@@ -1489,15 +1555,18 @@ class BaseHandler:
                         url = f"data:audio/{fmt};base64,{audio_b64}" if fmt else audio_b64
                     else:
                         url = input_audio
-                    parsed["content"].append({"type": "audio", "url": url})
+                    # `load_audio` would download a URL sent in place of the base64 data
+                    if BaseHandler._is_remote_url(url):
+                        url = BaseHandler._fetch_as_base64(url, allowed_media_domains)
+                    parsed["content"].append({"type": "audio", "url": BaseHandler._as_data_uri(url, "audio")})
                 # Extensions (not part of the OpenAI API standard)
                 elif content_type == "video_url" and modality in (Modality.VLM, Modality.MULTIMODAL):
                     parsed["content"].append({"type": "video", "url": content["video_url"]["url"]})
                 elif content_type == "audio_url" and modality == Modality.MULTIMODAL:
                     url = content["audio_url"]["url"]
                     if BaseHandler._is_remote_url(url):
-                        url = BaseHandler._fetch_as_base64(url)
-                    parsed["content"].append({"type": "audio", "url": url})
+                        url = BaseHandler._fetch_as_base64(url, allowed_media_domains)
+                    parsed["content"].append({"type": "audio", "url": BaseHandler._as_data_uri(url, "audio")})
 
             # LLMs expect plain text, not a list of content parts
             if modality == Modality.LLM:
