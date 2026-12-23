@@ -855,12 +855,17 @@ class Qwen3TTSForwardTest(unittest.TestCase):
             base = AutoModel.from_pretrained(directory)
         # stored once, as the base model's: `AutoModel` loads them from a full checkpoint
         self.assertIn("model.codec_embedding.0.weight", saved)
-        self.assertNotIn("code_predictor.model.codec_embedding.0.weight", saved)
+        self.assertNotIn("code_predictor.codec_embedding.0.weight", saved)
         torch.testing.assert_close(base.codec_embedding[0].weight, model.model.codec_embedding[0].weight.cpu())
         # the code predictor reads the same parameter
-        self.assertIs(
-            reloaded.code_predictor.model.codec_embedding[0].weight, reloaded.model.codec_embedding[0].weight
-        )
+        self.assertIs(reloaded.code_predictor.codec_embedding[0].weight, reloaded.model.codec_embedding[0].weight)
+
+    def test_device_map_auto_loads_the_shared_embeddings(self):
+        model = self.get_model()
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            reloaded = Qwen3TTSForConditionalGeneration.from_pretrained(directory, device_map="auto")
+        self.assertIs(reloaded.code_predictor.codec_embedding[0].weight, reloaded.model.codec_embedding[0].weight)
 
     def test_logits_to_keep(self):
         model = self.get_model()

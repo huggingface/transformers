@@ -275,10 +275,10 @@ class Qwen3TTSPreTrainedModel(Qwen3PreTrainedModel):
 
 
 class Qwen3TTSCodePredictorModel(Qwen3Model):
-    """Code predictor backbone, with one `codec_embedding` per residual codebook instead of `embed_tokens`."""
+    """Code predictor backbone. It takes `inputs_embeds`: each residual codebook has its own embedding, held by
+    [`Qwen3TTSCodePredictorForConditionalGeneration`]."""
 
     config: Qwen3TTSCodePredictorConfig
-    _input_embed_layer = "codec_embedding"
     _can_record_outputs = {
         "hidden_states": Qwen3TTSDecoderLayer,
         "attentions": Qwen3TTSAttention,
@@ -286,12 +286,7 @@ class Qwen3TTSCodePredictorModel(Qwen3Model):
 
     def __init__(self, config: Qwen3TTSCodePredictorConfig):
         super().__init__(config)
-        # Per-codebook input embeddings; `Qwen3TTSForConditionalGeneration` sums these externally and feeds
-        # `inputs_embeds`, so there is no single `embed_tokens`.
         del self.embed_tokens
-        self.codec_embedding = nn.ModuleList(
-            [nn.Embedding(config.vocab_size, config.input_hidden_size) for _ in range(config.num_code_groups - 1)]
-        )
 
     @merge_with_config_defaults
     @capture_outputs
@@ -369,6 +364,9 @@ class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, Gen
 
     def __init__(self, config: Qwen3TTSCodePredictorConfig):
         super().__init__(config)
+        self.codec_embedding = nn.ModuleList(
+            [nn.Embedding(config.vocab_size, config.input_hidden_size) for _ in range(config.num_code_groups - 1)]
+        )
         self.model = Qwen3TTSCodePredictorModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, (config.num_code_groups - 1) * config.vocab_size, bias=False)
@@ -407,7 +405,7 @@ class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, Gen
         if inputs_embeds is None:
             if generation_steps is None:
                 raise ValueError("`generation_steps` is required when providing code predictor `input_ids`.")
-            inputs_embeds = self.model.get_input_embeddings()[generation_steps - 1](input_ids)
+            inputs_embeds = self.codec_embedding[generation_steps - 1](input_ids)
 
         inputs_embeds = self.small_to_mtp_projection(inputs_embeds)
 
@@ -677,7 +675,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
     """Main Qwen3-TTS model for text-to-acoustic generation."""
 
     # The code predictor reads the residual-codebook embeddings of the base model's codec stream
-    _tied_weights_keys = {"code_predictor.model.codec_embedding": "model.codec_embedding"}
+    _tied_weights_keys = {"code_predictor.codec_embedding": "model.codec_embedding"}
     accepts_loss_kwargs = False
 
     def __init__(self, config: Qwen3TTSConfig):
