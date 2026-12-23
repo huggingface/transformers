@@ -276,6 +276,9 @@ class TrainingArguments:
             Label smoothing factor to prevent overconfidence. Replaces hard 0/1 targets with soft
             targets: 0 becomes `ε/num_labels` and 1 becomes `1 - ε + ε/num_labels`, where
             ε = `label_smoothing_factor`. Zero means no smoothing. Typical range: 0.0 to 0.1.
+            For multi-label classification (labels with the same shape as the logits), the smoothing
+            keeps the sum of each row of targets: with `n` active labels, 0 becomes `ε * n / num_labels`
+            and 1 becomes `1 - ε + ε * n / num_labels`. Not supported for regression.
 
         > Mixed Precision Training
 
