@@ -1541,7 +1541,7 @@ class PreTrainedModel(
 
         # Under ZeRO-3, parameters were partitioned into empty tensors during construction,
         # so weight init was suppressed. Re-initialize using the ZeRO-3 variant which gathers
-        # the parameters of each module before initializing it.
+        # each module's parameters before init to avoid OOM on large models.
         if needs_zero3_init:
             from .integrations.deepspeed import initialize_weights_zero3
 
