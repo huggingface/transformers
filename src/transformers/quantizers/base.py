@@ -89,6 +89,8 @@ class HfQuantizer(ABC):
     def __init__(self, quantization_config: QuantizationConfigMixin, **kwargs):
         self.quantization_config = quantization_config
         self.pre_quantized = kwargs.pop("pre_quantized", True)
+        # Pairs of (conversion used to load, the model's own conversion it comes from)
+        self.model_weight_conversions = []
 
         if not self.pre_quantized and self.requires_calibration:
             raise ValueError(
@@ -237,7 +239,8 @@ class HfQuantizer(ABC):
         if hasattr(model, "quantization_method"):
             del model.quantization_method
         if hasattr(model, "_weight_conversions"):
-            del model._weight_conversions
+            # Keep the model's own conversions that were used, without the quantizer's
+            model._weight_conversions = [own for loaded, own in self.model_weight_conversions if loaded.was_used()]
         model.is_quantized = False
 
     def dequantize(self, model, dtype=None):
@@ -353,9 +356,10 @@ class HfQuantizer(ABC):
 
         param_names = "\n".join(name for name, _ in model.named_parameters())
         dequantize = self.get_load_operations().get("dequantize") if self.pre_quantized else None
-        updated = []
+        updated, loaded = [], []
         for converter in weight_conversions:
             updated.append(converter)
+            loaded.append(converter)
             if not isinstance(converter, WeightConverter):
                 continue
             sources, targets = converter._original_source_patterns, converter._original_target_patterns
@@ -379,6 +383,8 @@ class HfQuantizer(ABC):
                 updated[-1] = converter.copy(
                     all_sources, targets, operations=[dequantize(self)] + converter.operations
                 )
+                loaded[-1] = updated[-1]
+        self.model_weight_conversions = list(zip(loaded, weight_conversions))
         return updated + self.get_weight_conversions()
 
 

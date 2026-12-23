@@ -638,6 +638,39 @@ class FP8DequantizedSaveTest(unittest.TestCase):
         for name, param in model.state_dict().items():
             torch.testing.assert_close(reloaded_state_dict[name], param, rtol=0, atol=0)
 
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_save_dequantized_model_keeps_checkpoint_names(self):
+        """A model loaded with `dequantize=True` saves its weights under the names of its checkpoint"""
+        from safetensors import safe_open
+
+        from transformers import Mistral3Config, Mistral3ForConditionalGeneration
+
+        def get_names(folder):
+            with safe_open(f"{folder}/model.safetensors", "pt") as f:
+                return set(f.keys())
+
+        config = Mistral3Config(
+            text_config={
+                "model_type": "mistral", "vocab_size": 64, "hidden_size": 128, "intermediate_size": 256,
+                "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 4,
+            },
+            vision_config={
+                "model_type": "pixtral", "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 1,
+                "num_attention_heads": 4, "image_size": 28, "patch_size": 14,
+            },
+        )  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            Mistral3ForConditionalGeneration(config).save_pretrained(f"{tmp}/bf16", save_original_format=False)
+            quantized = Mistral3ForConditionalGeneration.from_pretrained(
+                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(), device_map="cpu"
+            )
+            quantized.save_pretrained(f"{tmp}/fp8")
+            model = Mistral3ForConditionalGeneration.from_pretrained(
+                f"{tmp}/fp8", quantization_config=FineGrainedFP8Config(dequantize=True), device_map="cpu"
+            )
+            model.save_pretrained(f"{tmp}/dequantized")
+            self.assertEqual(get_names(f"{tmp}/dequantized"), get_names(f"{tmp}/bf16"))
+
 
 class FP8Ue8m0LoadingTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(torch, "float8_e8m0fnu"), "needs torch.float8_e8m0fnu")
